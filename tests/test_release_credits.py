@@ -68,7 +68,55 @@ def test_an_outside_line_gets_the_credit_and_a_credited_one_stays() -> None:
 
 def test_an_outside_pr_without_a_line_is_reported() -> None:
     _, missing = rc.credit_entry(ENTRY, REPO, [C(12, "ann"), C(13, "bob")], [])
-    assert missing == [13]
+    assert missing == [C(13, "bob")]
+
+
+def test_a_line_crediting_the_author_another_way_is_left_and_still_names_the_pr() -> None:
+    linked = (
+        f"* PIR motion, by [@Ann](https://github.com/Ann) (library 0.4.8) ([#12]({URL}/issues/12))"
+    )
+    bare = f"* PIR motion by @ANN in #12 ([#12]({URL}/issues/12))"
+    for line in (linked, bare):
+        text, missing = rc.credit_entry(f"## [1](x)\n\n{line}\n", REPO, [C(12, "ann")], [])
+        assert (text, missing) == (f"## [1](x)\n\n{line}\n", [])
+
+
+def test_another_login_with_the_same_start_is_no_credit() -> None:
+    line = f"* fix by @ann-b ([#12]({URL}/issues/12))"
+    text, _ = rc.credit_entry(line, REPO, [C(12, "ann")], [])
+    assert text == f"* fix by @ann-b, by [@ann](https://github.com/ann) in [#12]({URL}/issues/12)"
+
+
+def test_every_line_of_a_pr_is_credited_and_a_mention_is_no_line() -> None:
+    entry = "\n".join(
+        [_line("first", 12), _line("second", 12), f"* follow-up to [#13]({URL}/issues/13)"]
+    )
+    text, missing = rc.credit_entry(entry, REPO, [C(12, "ann"), C(13, "bob")], [])
+    assert text.split("\n")[:2] == [_credited("first", 12, "ann"), _credited("second", 12, "ann")]
+    assert missing == [C(13, "bob")]
+
+
+def test_an_entry_without_a_final_newline_keeps_none() -> None:
+    text, _ = rc.credit_entry(_line("fix", 12), REPO, [C(12, "ann")], [C(12, "ann")])
+    assert text.endswith(f"[PR 12]({URL}/pull/12)")
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "expected"),
+    [
+        ("feat: x", None, True),
+        ("fix(devices): x", "", True),
+        ("docs: x", None, True),
+        ("refactor!: x", None, True),
+        ("test: x", None, False),
+        ("chore(deps): x", None, False),
+        ("ci: x", "BEGIN_COMMIT_OVERRIDE\ntest: a\nfix(push): b\nEND_COMMIT_OVERRIDE", True),
+        ("feat: x", "BEGIN_COMMIT_OVERRIDE\nrefactor: a\nEND_COMMIT_OVERRIDE", False),
+        ("Add a thing", None, False),
+    ],
+)
+def test_listed_by_override_lines_else_title(title: str, body: str | None, expected: bool) -> None:
+    assert rc.listed(title, body) is expected
 
 
 def test_first_contributors_get_a_section_at_the_end_of_the_entry() -> None:
@@ -143,8 +191,15 @@ class FakeApi:
         return self.answers[(method, path)]
 
 
-def _pull(n: int, login: str, sha: str | None, kind: str = "User") -> dict[str, Any]:
-    return {"number": n, "merge_commit_sha": sha, "user": {"login": login, "type": kind}}
+def _pull(
+    n: int, login: str, sha: str | None, kind: str = "User", title: str = "feat: x"
+) -> dict[str, Any]:
+    return {
+        "number": n,
+        "merge_commit_sha": sha,
+        "user": {"login": login, "type": kind},
+        "title": title,
+    }
 
 
 def _search(login: str, *items: tuple[int, str]) -> tuple[tuple[str, str], Any]:
@@ -184,6 +239,26 @@ def test_contributions_and_first_timers_from_the_range() -> None:
     assert rc.first_timers(api, REPO, release) == [C(11, "ann")]
 
 
+def test_the_first_contribution_is_the_earliest_merged_not_the_lowest_number() -> None:
+    api = FakeApi(
+        dict([_search("ann", (11, "2026-01-03T00:00:00Z"), (12, "2026-01-01T00:00:00Z"))])
+    )
+    assert rc.first_timers(api, REPO, [C(11, "ann"), C(12, "ann")]) == [C(12, "ann")]
+
+
+def test_a_range_longer_than_one_compare_page_stops() -> None:
+    api = FakeApi(
+        {
+            ("GET", f"/repos/{REPO}/compare/a...b?per_page=250"): {
+                "commits": [],
+                "total_commits": 251,
+            }
+        }
+    )
+    with pytest.raises(SystemExit, match="more than 0 commits"):
+        rc.contributions(api, REPO, "owner", "a", "b")
+
+
 BODY_TEMPLATE = (
     ":robot: release\n---\n\n\n{entry}\n---\nThis PR was generated with Release Please.\n"
 )
@@ -198,8 +273,14 @@ def _pr_api(entry: str) -> FakeApi:
     answers = _range("v0.2.0", branch)
     answers |= {
         ("GET", f"/repos/{REPO}/pulls?state=open&per_page=100"): [
-            {"number": 7, "head": {"ref": "feature"}, "body": ""},
-            {"number": 15, "head": {"ref": branch}, "body": BODY_TEMPLATE.format(entry=entry)},
+            {"number": 7, "head": {"ref": "feature", "repo": {"full_name": REPO}}, "body": ""},
+            {"number": 8, "head": {"ref": branch, "repo": {"full_name": "fork/lib"}}, "body": "x"},
+            {"number": 16, "head": {"ref": branch, "repo": None}, "body": "x"},
+            {
+                "number": 15,
+                "head": {"ref": branch, "repo": {"full_name": REPO}},
+                "body": BODY_TEMPLATE.format(entry=entry),
+            },
         ],
         ("GET", f"/repos/{REPO}/releases/latest"): {"tag_name": "v0.2.0"},
         ("GET", f"/repos/{REPO}/contents/CHANGELOG.md?ref={branch}"): {
@@ -251,11 +332,22 @@ def test_an_outside_pr_without_a_line_fails_after_writing_the_rest(
     assert "::error::outside PR(s) [14]" in capsys.readouterr().out
 
 
+def test_a_hidden_type_without_a_line_only_warns(capsys: pytest.CaptureFixture[str]) -> None:
+    api = _pr_api(ENTRY)
+    api.answers[("GET", f"/repos/{REPO}/commits/s14/pulls")] = [
+        _pull(14, "bob", "s14", title="test: x")
+    ]
+    assert rc.run(api, REPO, None) == 0
+    out = capsys.readouterr().out
+    assert "::warning::outside PR(s) [14]" in out
+    assert "::error::" not in out
+
+
 def test_no_open_release_pr_is_nothing_to_do() -> None:
     api = FakeApi(
         {
             ("GET", f"/repos/{REPO}/pulls?state=open&per_page=100"): [
-                {"number": 7, "head": {"ref": "x"}}
+                {"number": 7, "head": {"ref": "x", "repo": {"full_name": REPO}}}
             ]
         }
     )
@@ -284,6 +376,10 @@ def test_a_release_gets_its_notes_from_the_release_before_it() -> None:
             ENTRY_14, REPO, [C(11, "ann"), C(12, "ann"), C(14, "bob")], [C(11, "ann")]
         )[0]
     )
+    answers[("GET", f"/repos/{REPO}/releases/tags/v0.2.1")] = {"id": 5, "body": body["body"]}
+    api = FakeApi(answers)
+    assert rc.run(api, REPO, "v0.2.1") == 0
+    assert api.sent == []
 
 
 def test_the_first_release_has_no_range() -> None:

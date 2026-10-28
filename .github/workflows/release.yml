@@ -32,8 +32,10 @@ jobs:
 
   # release-please neither credits outside authors nor lists first-time contributors: after
   # each of its runs this adds both to the open release PR (CHANGELOG.md on its branch and
-  # its body, which the GitHub release is made from) and to a release just created. Its own
-  # job, so a failure shows red without holding the build.
+  # its body, which the GitHub release is made from) and to a release just created.
+  # release-please resets the PR on its next run (force push, regenerated body); this job
+  # adds them again in the same workflow run. Its own job, so a failure shows red without
+  # holding the build.
   credits:
     needs: release-please
     if: ${{ !cancelled() && needs.release-please.result == 'success' }}
@@ -52,10 +54,12 @@ jobs:
           CREATED: ${{ needs.release-please.outputs.release_created }}
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
+          rc=0
           if [ "$CREATED" = true ]; then
-            python3 scripts/release_credits.py --repo "$REPO" --release "$TAG"
+            python3 scripts/release_credits.py --repo "$REPO" --release "$TAG" || rc=1
           fi
-          python3 scripts/release_credits.py --repo "$REPO"
+          python3 scripts/release_credits.py --repo "$REPO" || rc=1
+          exit "$rc"
 
   build:
     needs: release-please

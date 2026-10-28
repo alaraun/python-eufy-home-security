@@ -11,8 +11,9 @@ repository is in the release. No open release PR: nothing to do.
 With ``--release TAG``: the same on that GitHub release's notes (the range starts at the
 release before it).
 
-Idempotent: credited lines stay as they are, the section is rebuilt. Exits 1 when an
-outside PR has no line to credit (a PR whose override lines name no ``#N``). Reads the
+Idempotent: lines already crediting their author stay as they are, the section is
+rebuilt. Exits 1 when an outside PR of a type the changelog always lists (feat, fix, perf,
+revert, docs, deps, or breaking) has no line naming it; other types only warn. Reads the
 token from ``GH_TOKEN`` or ``GITHUB_TOKEN`` (contents and pull-requests write).
 """
 
@@ -33,6 +34,10 @@ API = "https://api.github.com"
 RELEASE_BRANCH = "release-please--branches--"
 SECTION = "### New contributors"
 CHANGELOG = "CHANGELOG.md"
+# conventional-commit types release-please always gives a changelog line
+LISTED = frozenset({"feat", "fix", "perf", "revert", "docs", "deps"})
+_TYPE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<bang>!)?:", re.MULTILINE)
+_OVERRIDE = re.compile(r"BEGIN_COMMIT_OVERRIDE(?P<lines>.*?)END_COMMIT_OVERRIDE", re.DOTALL)
 
 # (method, path, body) -> decoded JSON answer
 Transport = Callable[[str, str, dict[str, Any] | None], Any]
@@ -44,6 +49,14 @@ class Contribution:
 
     number: int
     login: str
+    listed: bool = True  # its type always gets a changelog line
+
+
+def listed(title: str, body: str | None) -> bool:
+    """Whether release-please always lists the PR: by its override lines, else its title."""
+    override = _OVERRIDE.search(body or "")
+    text = override["lines"].strip() if override else title
+    return any(m["type"] in LISTED or m["bang"] for m in _TYPE.finditer(text))
 
 
 def http_transport(token: str) -> Transport:
@@ -79,14 +92,19 @@ def contributions(
     api: Transport, repo: str, owner: str, base: str, head: str
 ) -> list[Contribution]:
     """Outside authors' PRs merged between ``base`` and ``head``, in commit order."""
-    commits = api("GET", f"/repos/{repo}/compare/{base}...{head}?per_page=250", None)["commits"]
+    compare = api("GET", f"/repos/{repo}/compare/{base}...{head}?per_page=250", None)
+    commits = compare["commits"]
+    if compare.get("total_commits", len(commits)) > len(commits):
+        raise SystemExit(f"{base}...{head}: more than {len(commits)} commits, not all read")
     found: dict[int, Contribution] = {}
     for commit in commits:
         pulls = api("GET", f"/repos/{repo}/commits/{commit['sha']}/pulls", None)
         merged = [p for p in pulls if p.get("merge_commit_sha") == commit["sha"]]
         for pr in merged[:1]:
             if outside_author(pr["user"], owner):
-                found[pr["number"]] = Contribution(pr["number"], pr["user"]["login"])
+                found[pr["number"]] = Contribution(
+                    pr["number"], pr["user"]["login"], listed(pr.get("title", ""), pr.get("body"))
+                )
     return list(found.values())
 
 
@@ -97,37 +115,49 @@ def first_timers(api: Transport, repo: str, release: Sequence[Contribution]) -> 
     for login in dict.fromkeys(c.login for c in release):
         query = f"repo:{repo}+type:pr+is:merged+author:{login}"
         items = api("GET", f"/search/issues?q={query}&per_page=100", None)["items"]
-        first = min(items, key=lambda i: (i["closed_at"], i["number"]))["number"] if items else None
+        first = min(items, key=_merged_order)["number"] if items else None
         if first in numbers:
-            out.append(Contribution(first, login))
+            out.append(next(c for c in release if c.number == first))
     return out
+
+
+def _merged_order(item: dict[str, Any]) -> tuple[str, int]:
+    return item["closed_at"], item["number"]
+
+
+def _credits(line: str, login: str) -> bool:
+    """``line`` already credits ``login`` (linked or bare, case-insensitive)."""
+    pattern = rf"by (?:\[@{re.escape(login)}\]\(|@{re.escape(login)}(?![\w-]))"
+    return re.search(pattern, line, re.IGNORECASE) is not None
 
 
 def credit_entry(
     entry: str, repo: str, release: Sequence[Contribution], new: Sequence[Contribution]
-) -> tuple[str, list[int]]:
+) -> tuple[str, list[Contribution]]:
     """``entry`` with each outside PR's line credited and the section rebuilt.
 
-    Returns the text and the outside PR numbers no line names.
+    A line names a PR by its ``([#N](url))`` or ``in [#N](url)`` link. Returns the text
+    and the outside PRs no line names.
     """
     lines = entry.split("\n")
-    missing = []
+    missing: list[Contribution] = []
     for c in release:
         ref = re.compile(rf" \(\[#{c.number}\]\((?P<url>[^)\s]+)\)\)")
-        named = [i for i, line in enumerate(lines) if f"[#{c.number}](" in line]
+        own = (f"([#{c.number}](", f"in [#{c.number}](")
+        named = [i for i, line in enumerate(lines) if any(o in line for o in own)]
         if not named:
-            missing.append(c.number)
+            missing.append(c)
+
+        def credit(m: re.Match[str], c: Contribution = c) -> str:
+            return f", by [@{c.login}](https://github.com/{c.login}) in [#{c.number}]({m['url']})"
+
         for i in named:
-            lines[i] = ref.sub(
-                lambda m, c=c: (
-                    f", by [@{c.login}](https://github.com/{c.login}) in [#{c.number}]({m['url']})"
-                ),
-                lines[i],
-            )
+            if not _credits(lines[i], c.login):
+                lines[i] = ref.sub(credit, lines[i])
     text = _drop_section("\n".join(lines))
     if new:
         body = text.rstrip("\n")
-        tail = text[len(body) :] or "\n"
+        tail = text[len(body) :]
         items = "\n".join(
             f"* [@{c.login}](https://github.com/{c.login}) made their first contribution in "
             f"[PR {c.number}](https://github.com/{repo}/pull/{c.number})"
@@ -168,7 +198,15 @@ def apply_to_first_entry(text: str, edit: Callable[[str], str]) -> str:
 
 def _release_pr(api: Transport, repo: str) -> dict[str, Any] | None:
     pulls = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100", None)
-    return next((p for p in pulls if p["head"]["ref"].startswith(RELEASE_BRANCH)), None)
+    return next(
+        (
+            p
+            for p in pulls
+            if p["head"]["ref"].startswith(RELEASE_BRANCH)
+            and (p["head"].get("repo") or {}).get("full_name") == repo
+        ),
+        None,
+    )
 
 
 def _previous_tag(api: Transport, repo: str, tag: str) -> str:
@@ -198,11 +236,11 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
     print(
         f"{base}...{head}: outside PRs {[c.number for c in release]}, first contributions {[c.number for c in new]}"
     )
-    missing: list[int] = []
+    missing: list[Contribution] = []
 
     def edit(entry: str) -> str:
         text, gaps = credit_entry(entry, repo, release, new)
-        missing.extend(n for n in gaps if n not in missing)
+        missing.extend(c for c in gaps if c not in missing)
         return text
 
     if pr is not None:
@@ -232,8 +270,14 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
         if body != rel["body"] and not dry_run:
             api("PATCH", f"/repos/{repo}/releases/{rel['id']}", {"body": body})
         print(f"release {release_tag}: notes {'updated' if body != rel['body'] else 'as is'}")
-    if missing:
-        print(f"::error::outside PR(s) {missing} have no changelog line to credit")
+    unlisted = [c.number for c in missing if not c.listed]
+    if unlisted:
+        print(
+            f"::warning::outside PR(s) {unlisted} have no changelog line (a type the changelog hides?)"
+        )
+    gaps = [c.number for c in missing if c.listed]
+    if gaps:
+        print(f"::error::outside PR(s) {gaps} have no changelog line to credit")
         return 1
     return 0
 
