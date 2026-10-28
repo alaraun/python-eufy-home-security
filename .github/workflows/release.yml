@@ -25,9 +25,37 @@ jobs:
       pull-requests: write   # the release PR
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+
+  # release-please neither credits outside authors nor lists first-time contributors: after
+  # each of its runs this adds both to the open release PR (CHANGELOG.md on its branch and
+  # its body, which the GitHub release is made from) and to a release just created. Its own
+  # job, so a failure shows red without holding the build.
+  credits:
+    needs: release-please
+    if: ${{ !cancelled() && needs.release-please.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # CHANGELOG.md on the release PR's branch, the release notes
+      pull-requests: write   # the release PR's body
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Credit outside contributors
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CREATED: ${{ needs.release-please.outputs.release_created }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          if [ "$CREATED" = true ]; then
+            python3 scripts/release_credits.py --repo "$REPO" --release "$TAG"
+          fi
+          python3 scripts/release_credits.py --repo "$REPO"
 
   build:
     needs: release-please
