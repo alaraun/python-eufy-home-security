@@ -135,9 +135,29 @@ def test_a_second_pass_changes_nothing_and_a_stale_section_is_rebuilt() -> None:
     assert rebuilt.count("### New contributors") == 1
     assert "[PR 12]" in rebuilt
     assert "[PR 11]" not in rebuilt
-    dropped, _ = rc.credit_entry(once, REPO, [C(11, "ann"), C(12, "ann")], [])
-    assert "New contributors" not in dropped
-    assert dropped == rc.credit_entry(ENTRY, REPO, [C(11, "ann"), C(12, "ann")], [])[0]
+
+
+def test_a_section_entry_for_an_author_not_found_is_kept() -> None:
+    once, _ = rc.credit_entry(ENTRY, REPO, [C(11, "ann")], [C(11, "ann")])
+    kept, _ = rc.credit_entry(once, REPO, [C(11, "ann")], [])
+    assert kept == once
+    upper = once.replace("[@ann](https://github.com/ann)", "[@Ann](https://github.com/Ann)")
+    again, _ = rc.credit_entry(upper, REPO, [C(11, "ann")], [C(11, "ann")])
+    assert again.count("made their first contribution") == 1
+    both, _ = rc.credit_entry(once, REPO, [C(12, "bob")], [C(12, "bob")])
+    assert both.endswith(
+        f"### New contributors\n\n"
+        f"* [@bob](https://github.com/bob) made their first contribution in [PR 12]({URL}/pull/12)\n"
+        f"* [@ann](https://github.com/ann) made their first contribution in [PR 11]({URL}/pull/11)\n"
+    )
+
+
+def test_a_section_listing_the_same_entries_stays_as_written() -> None:
+    item = (
+        f"* [@ann](https://github.com/ann) made their first contribution in [PR 12]({URL}/pull/12)"
+    )
+    entry = f"## [1.0.0](x)\n\n{_credited('fix', 12, 'ann')}\n\n### New contributors\n\n{item}"
+    assert rc.credit_entry(entry, REPO, [C(12, "ann")], [C(12, "ann")]) == (entry, [])
 
 
 def test_a_section_followed_by_another_keeps_the_other() -> None:
@@ -237,6 +257,61 @@ def test_contributions_and_first_timers_from_the_range() -> None:
     release = rc.contributions(api, REPO, "owner", "v0.2.0", "rel")
     assert release == [C(11, "ann"), C(12, "ann"), C(14, "bob")]
     assert rc.first_timers(api, REPO, release) == [C(11, "ann")]
+
+
+def _carried_range() -> dict[tuple[str, str], Any]:
+    """#20 (owner) carries cara's #18 and a bot's work; #21 (owner) carries dan's, uncredited;
+    #22 (eve) names herself and the owner as co-authors."""
+    trailers = {
+        "s20": "Co-authored-by: Cara C <7+cara@users.noreply.github.com>\n"
+        "Co-authored-by: Helper <9+helper@users.noreply.github.com>",
+        "s21": "co-authored-by: dan <dan@users.noreply.github.com>\n"
+        "Co-authored-by: Someone <someone@example.com>",
+        "s22": "Co-authored-by: eve <3+eve@users.noreply.github.com>\n"
+        "Co-authored-by: owner <1+owner@users.noreply.github.com>",
+    }
+    body = "BEGIN_COMMIT_OVERRIDE\nfix: a by @Cara in #18\nEND_COMMIT_OVERRIDE"
+    pulls = {
+        "s20": [{**_pull(20, "owner", "s20", title="ci: x"), "body": body}],
+        "s21": [_pull(21, "owner", "s21", title="test: x")],
+        "s22": [_pull(22, "eve", "s22")],
+    }
+    answers: dict[tuple[str, str], Any] = {
+        ("GET", f"/repos/{REPO}/compare/a...b?per_page=250"): {
+            "commits": [{"sha": s, "commit": {"message": f"x\n\n{t}"}} for s, t in trailers.items()]
+        },
+        ("GET", "/users/cara"): {"login": "cara", "type": "User"},
+        ("GET", "/users/helper"): {"login": "helper", "type": "Bot"},
+        ("GET", "/users/dan"): {"login": "dan", "type": "User"},
+    }
+    answers |= {("GET", f"/repos/{REPO}/commits/{s}/pulls"): p for s, p in pulls.items()}
+    return answers
+
+
+def test_a_carried_contribution_is_found_by_its_co_author_trailer() -> None:
+    api = FakeApi(_carried_range())
+    release = rc.contributions(api, REPO, "owner", "a", "b")
+    assert release == [C(18, "cara"), C(21, "dan", listed=False), C(22, "eve")]
+
+
+def test_an_author_without_a_merged_pr_is_new_unless_an_older_entry_credits_them() -> None:
+    api = FakeApi(dict([_search("cara"), _search("dan")]))
+    release = [C(18, "cara"), C(21, "dan"), C(23, "dan")]
+    assert rc.first_timers(api, REPO, release) == [C(18, "cara"), C(21, "dan")]
+    for history in (
+        f"* old fix by @CARA in [#5]({URL}/issues/5)",
+        "* [@cara](https://github.com/cara) made their first contribution in [PR 5](x)",
+    ):
+        assert rc.first_timers(api, REPO, release, history) == [C(21, "dan")]
+    assert rc.first_timers(api, REPO, release, "* [@caraway](x) made their first ...") == [
+        C(18, "cara"),
+        C(21, "dan"),
+    ]
+
+
+def test_older_entries_are_the_text_after_the_first_entry() -> None:
+    assert rc.older_entries("# Changelog\n\n## 2\n\nb\n\n## 1\n\na\n") == "## 1\n\na\n"
+    assert rc.older_entries("# Changelog\n") == ""
 
 
 def test_the_first_contribution_is_the_earliest_merged_not_the_lowest_number() -> None:
@@ -365,6 +440,12 @@ def test_a_release_gets_its_notes_from_the_release_before_it() -> None:
             {"tag_name": "v0.2.0", "created_at": "2026-01-01T00:00:00Z"},
         ],
         ("GET", f"/repos/{REPO}/releases/tags/v0.2.1"): {"id": 5, "body": ENTRY_14},
+        ("GET", f"/repos/{REPO}/contents/CHANGELOG.md?ref=v0.2.1"): {
+            "sha": "blob2",
+            "content": base64.b64encode(
+                f"# Changelog\n\n{ENTRY_14}\n## [0.2.0](x)\n".encode()
+            ).decode(),
+        },
     }
     api = FakeApi(answers)
     assert rc.run(api, REPO, "v0.2.1") == 0
@@ -379,6 +460,39 @@ def test_a_release_gets_its_notes_from_the_release_before_it() -> None:
     answers[("GET", f"/repos/{REPO}/releases/tags/v0.2.1")] = {"id": 5, "body": body["body"]}
     api = FakeApi(answers)
     assert rc.run(api, REPO, "v0.2.1") == 0
+    assert api.sent == []
+
+
+def test_a_release_crediting_a_carried_contributor_by_hand_stays_as_is() -> None:
+    line = f"* fix a, by [@cara](https://github.com/cara) in [#18]({URL}/issues/18) ([s20](x))"
+    item = f"* [@cara](https://github.com/cara) made their first contribution in [PR 18]({URL}/pull/18)"
+    notes = f"## [0.3.0](x)\n\n\n### Bug Fixes\n\n{line}\n\n\n### New contributors\n\n{item}\n"
+    changelog = f"# Changelog\n\n{notes}\n## [0.2.0](x)\n\n* old fix by @dan in #4\n"
+    answers = _carried_range()
+    answers |= {
+        ("GET", f"/repos/{REPO}/releases?per_page=100"): [
+            {"tag_name": "a", "created_at": "2026-01-01T00:00:00Z"},
+            {"tag_name": "b", "created_at": "2026-01-02T00:00:00Z"},
+        ],
+        ("GET", f"/repos/{REPO}/releases/tags/b"): {"id": 6, "body": notes},
+        ("GET", f"/repos/{REPO}/contents/CHANGELOG.md?ref=b"): {
+            "sha": "blob3",
+            "content": base64.b64encode(changelog.encode()).decode(),
+        },
+    }
+    answers |= dict([_search("cara"), _search("dan"), _search("eve", (22, "2026-01-01T00:00:00Z"))])
+    api = FakeApi(answers)
+    assert rc.run(api, REPO, "b") == 1  # eve's #22 has no line
+    [(method, path, body)] = api.sent
+    assert (method, path) == ("PATCH", f"/repos/{REPO}/releases/6")
+    assert body["body"].endswith(
+        f"### New contributors\n\n{item}\n"
+        f"* [@eve](https://github.com/eve) made their first contribution in [PR 22]({URL}/pull/22)\n"
+    )
+    assert line in body["body"]
+    answers[("GET", f"/repos/{REPO}/compare/a...b?per_page=250")]["commits"].pop()
+    api = FakeApi(answers)
+    assert rc.run(api, REPO, "b") == 0
     assert api.sent == []
 
 

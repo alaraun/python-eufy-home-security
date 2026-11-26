@@ -5,16 +5,21 @@
 Without ``--release``: the open release-please PR. Its CHANGELOG.md entry (on the PR's
 branch) and its body get, for every merged PR in the release whose author is not the
 repository owner or a bot, ``, by @login in #N`` on the line naming that PR, and a
-``### New contributors`` section listing each such author whose first merged PR to the
-repository is in the release. No open release PR: nothing to do.
+``### New contributors`` section listing each such author whose first contribution to the
+repository is in the release. A contribution is also carried: an outside author's closed
+PR whose work a merged PR takes over, named by a ``Co-authored-by`` trailer with the
+author's GitHub noreply address on the squash commit and credited by the merged PR's own
+``by @login in #N`` line. An author an older entry already credits is no first-timer. No
+open release PR: nothing to do.
 
 With ``--release TAG``: the same on that GitHub release's notes (the range starts at the
 release before it).
 
 Idempotent: lines already crediting their author stay as they are, the section is
-rebuilt. Exits 1 when an outside PR of a type the changelog always lists (feat, fix, perf,
-revert, docs, deps, or breaking) has no line naming it; other types only warn. Reads the
-token from ``GH_TOKEN`` or ``GITHUB_TOKEN`` (contents and pull-requests write).
+rebuilt; an entry in it for an author not found in the release is kept. Exits 1 when an
+outside PR of a type the changelog always lists (feat, fix, perf, revert, docs, deps, or
+breaking) has no line naming it; other types only warn. Reads the token from
+``GH_TOKEN`` or ``GITHUB_TOKEN`` (contents and pull-requests write).
 """
 
 from __future__ import annotations
@@ -38,6 +43,11 @@ CHANGELOG = "CHANGELOG.md"
 LISTED = frozenset({"feat", "fix", "perf", "revert", "docs", "deps"})
 _TYPE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<bang>!)?:", re.MULTILINE)
 _OVERRIDE = re.compile(r"BEGIN_COMMIT_OVERRIDE(?P<lines>.*?)END_COMMIT_OVERRIDE", re.DOTALL)
+_COAUTHOR = re.compile(
+    r"^co-authored-by:[^<\n]*<(?:\d+\+)?(?P<login>[\w-]+)@users\.noreply\.github\.com>",
+    re.MULTILINE | re.IGNORECASE,
+)
+_ITEM = re.compile(r"^\* \[@(?P<login>[\w-]+)\]\(", re.MULTILINE)
 
 # (method, path, body) -> decoded JSON answer
 Transport = Callable[[str, str, dict[str, Any] | None], Any]
@@ -91,34 +101,73 @@ def outside_author(user: dict[str, Any], owner: str) -> bool:
 def contributions(
     api: Transport, repo: str, owner: str, base: str, head: str
 ) -> list[Contribution]:
-    """Outside authors' PRs merged between ``base`` and ``head``, in commit order."""
+    """Outside authors' PRs merged or carried between ``base`` and ``head``, in commit order.
+
+    A carried PR's number comes from the merged PR's ``by @login in #N``; without one it is
+    the merged PR's own.
+    """
     compare = api("GET", f"/repos/{repo}/compare/{base}...{head}?per_page=250", None)
     commits = compare["commits"]
     if compare.get("total_commits", len(commits)) > len(commits):
         raise SystemExit(f"{base}...{head}: more than {len(commits)} commits, not all read")
-    found: dict[int, Contribution] = {}
+    found: dict[tuple[int, str], Contribution] = {}
+    users: dict[str, dict[str, Any]] = {}
     for commit in commits:
         pulls = api("GET", f"/repos/{repo}/commits/{commit['sha']}/pulls", None)
         merged = [p for p in pulls if p.get("merge_commit_sha") == commit["sha"]]
         for pr in merged[:1]:
+            title, body = pr.get("title", ""), pr.get("body")
             if outside_author(pr["user"], owner):
-                found[pr["number"]] = Contribution(
-                    pr["number"], pr["user"]["login"], listed(pr.get("title", ""), pr.get("body"))
-                )
+                c = Contribution(pr["number"], pr["user"]["login"], listed(title, body))
+                found[c.number, c.login.lower()] = c
+            message = (commit.get("commit") or {}).get("message", "")
+            text = f"{title}\n{body or ''}\n{message}"
+            for login in dict.fromkeys(m["login"] for m in _COAUTHOR.finditer(message)):
+                if any(k[1] == login.lower() for k in found) or not outside_author(
+                    {"login": login}, owner
+                ):
+                    continue
+                if login not in users:
+                    users[login] = api("GET", f"/users/{login}", None)
+                if not outside_author(users[login], owner):
+                    continue
+                credit = re.search(rf"by @{re.escape(login)} in #(\d+)\b", text, re.IGNORECASE)
+                number = int(credit[1]) if credit else pr["number"]
+                found[number, login.lower()] = Contribution(number, login, listed(title, body))
     return list(found.values())
 
 
-def first_timers(api: Transport, repo: str, release: Sequence[Contribution]) -> list[Contribution]:
-    """The release's contributions that are their author's first merged PR to ``repo``."""
+def first_timers(
+    api: Transport, repo: str, release: Sequence[Contribution], history: str = ""
+) -> list[Contribution]:
+    """The release's contributions that are their author's first contribution to ``repo``.
+
+    That is the author's earliest merged PR when it is in the release, else, for an author
+    without a merged PR, the first carried one. ``history`` (the older changelog entries)
+    crediting the author rules them out.
+    """
     numbers = {c.number for c in release}
     out = []
     for login in dict.fromkeys(c.login for c in release):
+        if _credited_in(history, login):
+            continue
         query = f"repo:{repo}+type:pr+is:merged+author:{login}"
         items = api("GET", f"/search/issues?q={query}&per_page=100", None)["items"]
-        first = min(items, key=_merged_order)["number"] if items else None
+        if not items:
+            out.append(next(c for c in release if c.login == login))
+            continue
+        first = min(items, key=_merged_order)["number"]
         if first in numbers:
             out.append(next(c for c in release if c.number == first))
     return out
+
+
+def _credited_in(text: str, login: str) -> bool:
+    """``text`` credits ``login`` on a line or lists them as a new contributor."""
+    item = rf"^\* \[@{re.escape(login)}\]\("
+    return re.search(item, text, re.MULTILINE | re.IGNORECASE) is not None or any(
+        _credits(line, login) for line in text.split("\n")
+    )
 
 
 def _merged_order(item: dict[str, Any]) -> tuple[str, int]:
@@ -136,8 +185,9 @@ def credit_entry(
 ) -> tuple[str, list[Contribution]]:
     """``entry`` with each outside PR's line credited and the section rebuilt.
 
-    A line names a PR by its ``([#N](url))`` or ``in [#N](url)`` link. Returns the text
-    and the outside PRs no line names.
+    A line names a PR by its ``([#N](url))`` or ``in [#N](url)`` link. The section lists
+    ``new``, then the entries it held for other authors; a section already listing exactly
+    those stays as written. Returns the text and the outside PRs no line names.
     """
     lines = entry.split("\n")
     missing: list[Contribution] = []
@@ -154,36 +204,44 @@ def credit_entry(
         for i in named:
             if not _credits(lines[i], c.login):
                 lines[i] = ref.sub(credit, lines[i])
-    text = _drop_section("\n".join(lines))
-    if new:
+    credited = "\n".join(lines)
+    text, held = _drop_section(credited)
+    logins = {c.login.lower() for c in new}
+    items = [
+        f"* [@{c.login}](https://github.com/{c.login}) made their first contribution in "
+        f"[PR {c.number}](https://github.com/{repo}/pull/{c.number})"
+        for c in new
+    ]
+    items += [i for i in held if (m := _ITEM.match(i)) and m["login"].lower() not in logins]
+    if items == held:
+        return credited, missing
+    if items:
         body = text.rstrip("\n")
         tail = text[len(body) :]
-        items = "\n".join(
-            f"* [@{c.login}](https://github.com/{c.login}) made their first contribution in "
-            f"[PR {c.number}](https://github.com/{repo}/pull/{c.number})"
-            for c in new
-        )
-        text = f"{body}\n\n\n{SECTION}\n\n{items}{tail}"
+        section = "\n".join(items)
+        text = f"{body}\n\n\n{SECTION}\n\n{section}{tail}"
     return text, missing
 
 
-def _drop_section(entry: str) -> str:
-    """``entry`` without its New contributors section (heading to the next ``###`` or the end)."""
+def _drop_section(entry: str) -> tuple[str, list[str]]:
+    """``entry`` without its New contributors section (heading to the next ``###`` or the end),
+    and the section's ``* `` lines."""
     start = entry.find(f"\n{SECTION}\n")
     if start < 0:
-        return entry
+        return entry, []
     nxt = entry.find("\n### ", start + len(SECTION) + 2)
+    end = nxt if nxt >= 0 else len(entry)
+    held = [line for line in entry[start:end].split("\n") if line.startswith("* ")]
     if nxt >= 0:
-        return entry[:start] + entry[nxt:]
-    return entry[:start].rstrip("\n") + entry[len(entry.rstrip("\n")) :]
+        return entry[:start] + entry[nxt:], held
+    return entry[:start].rstrip("\n") + entry[len(entry.rstrip("\n")) :], held
 
 
-def apply_to_first_entry(text: str, edit: Callable[[str], str]) -> str:
-    """Apply ``edit`` to the first ``## `` entry of ``text``: up to the next ``## `` or ``---`` line."""
-    lines = text.split("\n")
+def _first_entry(lines: list[str]) -> tuple[int, int] | None:
+    """Line range of the first ``## `` entry: up to the next ``## `` or ``---`` line."""
     start = next((i for i, line in enumerate(lines) if line.startswith("## ")), None)
     if start is None:
-        return text
+        return None
     end = next(
         (
             i
@@ -192,8 +250,25 @@ def apply_to_first_entry(text: str, edit: Callable[[str], str]) -> str:
         ),
         len(lines),
     )
+    return start, end
+
+
+def apply_to_first_entry(text: str, edit: Callable[[str], str]) -> str:
+    """Apply ``edit`` to the first ``## `` entry of ``text``."""
+    lines = text.split("\n")
+    bounds = _first_entry(lines)
+    if bounds is None:
+        return text
+    start, end = bounds
     entry = "\n".join(lines[start:end])
     return "\n".join([*lines[:start], edit(entry), *lines[end:]])
+
+
+def older_entries(changelog: str) -> str:
+    """``changelog`` after its first ``## `` entry."""
+    lines = changelog.split("\n")
+    bounds = _first_entry(lines)
+    return "" if bounds is None else "\n".join(lines[bounds[1] :])
 
 
 def _release_pr(api: Transport, repo: str) -> dict[str, Any] | None:
@@ -232,7 +307,9 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
     else:
         base, head = _previous_tag(api, repo, release_tag), release_tag
     release = contributions(api, repo, owner, base, head)
-    new = first_timers(api, repo, release)
+    f = api("GET", f"/repos/{repo}/contents/{CHANGELOG}?ref={head}", None)
+    old = base64.b64decode(f["content"]).decode()
+    new = first_timers(api, repo, release, older_entries(old))
     print(
         f"{base}...{head}: outside PRs {[c.number for c in release]}, first contributions {[c.number for c in new]}"
     )
@@ -244,8 +321,6 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
         return text
 
     if pr is not None:
-        f = api("GET", f"/repos/{repo}/contents/{CHANGELOG}?ref={head}", None)
-        old = base64.b64decode(f["content"]).decode()
         changelog = apply_to_first_entry(old, edit)
         if changelog != old and not dry_run:
             api(
