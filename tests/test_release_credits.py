@@ -534,6 +534,106 @@ def test_a_co_author_of_an_outside_pr_shares_its_credit_and_the_pr_is_listed_onc
     assert "::warning::the line of #14 credits someone else but not @cy" in capsys.readouterr().out
 
 
+def _flow_api(
+    commits: list[tuple[str, int, str, str, str | None, str]],
+    entry: str,
+    searches: dict[str, list[tuple[int, str]]],
+    users: dict[str, dict[str, str]],
+) -> FakeApi:
+    """A release PR flow; ``commits`` are (sha, PR, author, title, body, squash message)."""
+    changelog = f"# Changelog\n\n{entry}\n## [0.2.0](x)\n"
+    answers: dict[tuple[str, str], Any] = {
+        ("GET", f"/repos/{REPO}/pulls?state=open&per_page=100"): [
+            {
+                "number": 15,
+                "head": {"ref": BRANCH, "repo": {"full_name": REPO}},
+                "body": BODY_TEMPLATE.format(entry=entry),
+            }
+        ],
+        ("GET", f"/repos/{REPO}/releases/latest"): {"tag_name": "v0.2.0"},
+        ("GET", f"/repos/{REPO}/compare/v0.2.0...{BRANCH}?per_page=250"): {
+            "commits": [{"sha": c[0], "commit": {"message": c[5]}} for c in commits]
+        },
+        ("GET", f"/repos/{REPO}/contents/CHANGELOG.md?ref={BRANCH}"): {
+            "sha": "blob1",
+            "content": base64.b64encode(changelog.encode()).decode(),
+        },
+    }
+    for sha, n, author, title, body, _ in commits:
+        answers[("GET", f"/repos/{REPO}/commits/{sha}/pulls")] = [
+            {**_pull(n, author, sha, title=title), "body": body}
+        ]
+    answers |= dict(_search(login, *items) for login, items in searches.items())
+    answers |= {("GET", f"/users/{login}"): user for login, user in users.items()}
+    return FakeApi(answers)
+
+
+@pytest.mark.parametrize("by_line", [False, True])
+def test_a_trailer_writing_a_login_in_another_case_credits_the_account_once(
+    by_line: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ann's own #30 is her first; owner PR #31 carries her as `Ann` in its trailer."""
+    override = "BEGIN_COMMIT_OVERRIDE\nfix: g2 by @ann in #35\nEND_COMMIT_OVERRIDE"
+    g2 = f"* g2 by @ann in [#35]({URL}/issues/35)" if by_line else _line("g2", 31)
+    entry = f"## [0.2.1](x)\n\n\n### Bug Fixes\n\n{_line('g1', 30)}\n{g2}\n"
+    api = _flow_api(
+        [
+            ("s30", 30, "ann", "fix: g1", None, "fix: g1 (#30)"),
+            (
+                "s31",
+                31,
+                "owner",
+                "fix: g2",
+                override if by_line else None,
+                "fix: g2 (#31)\n\nCo-authored-by: A <7+Ann@users.noreply.github.com>",
+            ),
+        ],
+        entry,
+        {"ann": [(30, "2026-01-01T00:00:00Z")], "Ann": [(30, "2026-01-01T00:00:00Z")]},
+        {"Ann": {"login": "ann", "type": "User"}},
+    )
+    assert rc.run(api, REPO, None) == 0
+    out = capsys.readouterr().out
+    carried = 35 if by_line else 31
+    assert f"outside PRs [30, {carried}], first contributions [30]\n" in out
+    assert ("::warning::carried contribution of @ann" in out) is not by_line
+    body = api.sent[1][2]["body"]
+    assert f"* g1, by {_link('ann')} in [#30]({URL}/issues/30)" in body
+    if by_line:
+        assert f"\n{g2}\n" in body
+    else:
+        assert f"* g2, by {_link('ann')} in [#31]({URL}/issues/31)" in body
+    assert body.count("by [@ann]") + body.count("by @ann") == 2
+    assert body.count("made their first contribution") == 1
+    assert f"* {_link('ann')} made their first contribution in [PR 30]({URL}/pull/30)" in body
+
+
+def test_logins_match_in_any_case() -> None:
+    assert not rc.outside_author({"login": "Owner", "type": "User"}, "owner")
+    api = FakeApi(dict([_search("ann", (30, "2026-01-01T00:00:00Z"))]))
+    assert rc.first_timers(api, REPO, [C(30, "ann"), C(31, "Ann")]) == [C(30, "ann")]
+    api = FakeApi(dict([_search("Bea")]))
+    assert rc.first_timers(api, REPO, [C(40, "Bea")]) == [C(40, "Bea")]
+
+
+def test_one_account_named_in_two_spellings_is_one_contribution() -> None:
+    message = (
+        "x\n\nCo-authored-by: A <7+Ann@users.noreply.github.com>\n"
+        "Co-authored-by: A <7+ann@users.noreply.github.com>"
+    )
+    answers: dict[tuple[str, str], Any] = {
+        ("GET", f"/repos/{REPO}/compare/a...b?per_page=250"): {
+            "commits": [{"sha": "s31", "commit": {"message": message}}]
+        },
+        ("GET", f"/repos/{REPO}/commits/s31/pulls"): [
+            {**_pull(31, "owner", "s31"), "body": "fix: g by @ann in #35"}
+        ],
+        ("GET", "/users/Ann"): {"login": "ann", "type": "User"},
+        ("GET", "/users/ann"): {"login": "ann", "type": "User"},
+    }
+    assert rc.contributions(FakeApi(answers), REPO, "owner", "a", "b") == [C(35, "ann")]
+
+
 def test_an_up_to_date_pr_and_a_dry_run_write_nothing() -> None:
     api = _pr_api(ENTRY_14)
     assert rc.run(api, REPO, None, dry_run=True) == 0

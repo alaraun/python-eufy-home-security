@@ -97,7 +97,10 @@ def outside_author(user: dict[str, Any], owner: str) -> bool:
     """A PR author to credit: not the repository owner, not a bot."""
     login = str(user.get("login", ""))
     return (
-        bool(login) and login != owner and user.get("type") != "Bot" and not login.endswith("[bot]")
+        bool(login)
+        and login.lower() != owner.lower()
+        and user.get("type") != "Bot"
+        and not login.endswith("[bot]")
     )
 
 
@@ -129,18 +132,20 @@ def contributions(
             for login in dict.fromkeys(m["login"] for m in _COAUTHOR.finditer(message)):
                 if login.lower() == author or not outside_author({"login": login}, owner):
                     continue
-                if login not in users:
-                    users[login] = api("GET", f"/users/{login}", None)
-                if not outside_author(users[login], owner):
+                key = login.lower()
+                if key not in users:
+                    users[key] = api("GET", f"/users/{login}", None)
+                if not outside_author(users[key], owner):
                     continue
-                credit = re.search(rf"by @{re.escape(login)} in #(\d+)\b", text, re.IGNORECASE)
+                name = str(users[key].get("login") or login)  # the account's own spelling
+                credit = re.search(rf"by @{re.escape(name)} in #(\d+)\b", text, re.IGNORECASE)
                 number = int(credit[1]) if credit else pr["number"]
                 if not credit:
                     print(
-                        f'::warning::carried contribution of @{login} has no "by @{login} in #N"'
+                        f'::warning::carried contribution of @{name} has no "by @{name} in #N"'
                         f" line; credited under #{number}"
                     )
-                found[number, login.lower()] = Contribution(number, login, listed(title, body))
+                found[number, key] = Contribution(number, name, listed(title, body))
     return list(found.values())
 
 
@@ -153,19 +158,20 @@ def first_timers(
     without a merged PR, the first carried one. ``history`` (the older changelog entries)
     crediting the author rules them out.
     """
-    numbers = {c.number for c in release}
     out = []
-    for login in dict.fromkeys(c.login for c in release):
+    for key in dict.fromkeys(c.login.lower() for c in release):
+        mine = [c for c in release if c.login.lower() == key]
+        login = mine[0].login
         if _credited_in(history, login):
             continue
         query = f"repo:{repo}+type:pr+is:merged+author:{login}"
         items = api("GET", f"/search/issues?q={query}&per_page=100", None)["items"]
         if not items:
-            out.append(next(c for c in release if c.login == login))
+            out.append(mine[0])
             continue
         first = min(items, key=_merged_order)["number"]
-        if first in numbers:
-            out.append(next(c for c in release if c.number == first and c.login == login))
+        # their earliest merged PR, when this release holds it
+        out.extend(c for c in mine if c.number == first)
     return out
 
 
