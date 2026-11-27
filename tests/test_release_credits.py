@@ -314,10 +314,48 @@ def _carried_range() -> dict[tuple[str, str], Any]:
     return answers
 
 
-def test_a_carried_contribution_is_found_by_its_co_author_trailer() -> None:
+def test_a_carried_contribution_is_found_by_its_co_author_trailer(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     api = FakeApi(_carried_range())
     release = rc.contributions(api, REPO, "owner", "a", "b")
     assert release == [C(18, "cara"), C(21, "dan", listed=False), C(22, "eve")]
+    warnings = [w for w in capsys.readouterr().out.split("\n") if w.startswith("::warning::")]
+    assert warnings == [
+        '::warning::carried contribution of @dan has no "by @dan in #N" line; credited under #21'
+    ]
+
+
+@pytest.mark.parametrize(
+    ("second", "expected", "warned"),
+    [
+        ("fix: b by @frank in #18", [C(18, "frank")], False),
+        ("fix: b", [C(18, "frank"), C(21, "frank")], True),
+    ],
+)
+def test_a_login_carried_twice_is_found_twice_unless_both_name_one_pr(
+    second: str, expected: list[Any], warned: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trailer = "x\n\nCo-authored-by: frank <6+frank@users.noreply.github.com>"
+    bodies = {20: "fix: a by @frank in #18", 21: second}
+    answers: dict[tuple[str, str], Any] = {
+        ("GET", f"/repos/{REPO}/compare/a...b?per_page=250"): {
+            "commits": [{"sha": f"s{n}", "commit": {"message": trailer}} for n in bodies]
+        },
+        ("GET", "/users/frank"): {"login": "frank", "type": "User"},
+    }
+    answers |= {
+        ("GET", f"/repos/{REPO}/commits/s{n}/pulls"): [
+            {
+                **_pull(n, "owner", f"s{n}"),
+                "body": f"BEGIN_COMMIT_OVERRIDE\n{b}\nEND_COMMIT_OVERRIDE",
+            }
+        ]
+        for n, b in bodies.items()
+    }
+    assert rc.contributions(FakeApi(answers), REPO, "owner", "a", "b") == expected
+    out = capsys.readouterr().out
+    assert ("@frank" in out and "credited under #21" in out) is warned
 
 
 def test_an_author_without_a_merged_pr_is_new_unless_an_older_entry_credits_them() -> None:

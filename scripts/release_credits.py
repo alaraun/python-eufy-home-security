@@ -104,7 +104,7 @@ def contributions(
     """Outside authors' PRs merged or carried between ``base`` and ``head``, in commit order.
 
     A carried PR's number comes from the merged PR's ``by @login in #N``; without one it is
-    the merged PR's own.
+    the merged PR's own, with a ``::warning::``.
     """
     compare = api("GET", f"/repos/{repo}/compare/{base}...{head}?per_page=250", None)
     commits = compare["commits"]
@@ -122,10 +122,9 @@ def contributions(
                 found[c.number, c.login.lower()] = c
             message = (commit.get("commit") or {}).get("message", "")
             text = f"{title}\n{body or ''}\n{message}"
+            author = str(pr["user"].get("login", "")).lower()
             for login in dict.fromkeys(m["login"] for m in _COAUTHOR.finditer(message)):
-                if any(k[1] == login.lower() for k in found) or not outside_author(
-                    {"login": login}, owner
-                ):
+                if login.lower() == author or not outside_author({"login": login}, owner):
                     continue
                 if login not in users:
                     users[login] = api("GET", f"/users/{login}", None)
@@ -133,6 +132,11 @@ def contributions(
                     continue
                 credit = re.search(rf"by @{re.escape(login)} in #(\d+)\b", text, re.IGNORECASE)
                 number = int(credit[1]) if credit else pr["number"]
+                if not credit:
+                    print(
+                        f'::warning::carried contribution of @{login} has no "by @{login} in #N"'
+                        f" line; credited under #{number}"
+                    )
                 found[number, login.lower()] = Contribution(number, login, listed(title, body))
     return list(found.values())
 
