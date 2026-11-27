@@ -96,6 +96,32 @@ def test_every_line_of_a_pr_is_credited_and_a_mention_is_no_line() -> None:
     assert missing == [C(13, "bob")]
 
 
+def _link(login: str) -> str:
+    return f"[@{login}](https://github.com/{login})"
+
+
+def test_the_outside_logins_of_one_pr_share_one_credit() -> None:
+    pair = [C(12, "ann"), C(12, "bob")]
+    text, missing = rc.credit_entry(_line("fix", 12), REPO, pair, [])
+    assert missing == []
+    assert text == (
+        f"* fix, by {_link('ann')} and {_link('bob')} in [#12]({URL}/issues/12) "
+        f"([abc12]({URL}/commit/abc12))"
+    )
+    seen: list[tuple[int, str]] = []
+    assert rc.credit_entry(text, REPO, pair, [], seen) == (text, [])
+    assert seen == []
+    three, _ = rc.credit_entry(_line("fix", 12), REPO, [*pair, C(12, "cy")], [])
+    assert f"by {_link('ann')}, {_link('bob')} and {_link('cy')} in [#12](" in three
+
+
+def test_a_login_a_credited_line_lacks_is_reported() -> None:
+    seen: list[tuple[int, str]] = []
+    line = _credited("fix", 12, "ann")
+    text, _ = rc.credit_entry(line, REPO, [C(12, "ann"), C(12, "bob")], [], seen)
+    assert (text, seen) == (line, [(12, "bob")])
+
+
 def test_an_entry_without_a_final_newline_keeps_none() -> None:
     text, _ = rc.credit_entry(_line("fix", 12), REPO, [C(12, "ann")], [C(12, "ann")])
     assert text.endswith(f"[PR 12]({URL}/pull/12)")
@@ -314,6 +340,12 @@ def test_older_entries_are_the_text_after_the_first_entry() -> None:
     assert rc.older_entries("# Changelog\n") == ""
 
 
+def test_a_first_timer_is_listed_with_their_own_contribution_to_a_shared_pr() -> None:
+    api = FakeApi(dict([_search("ann", (300, "2026-01-01T00:00:00Z")), _search("bob")]))
+    release = [C(300, "bob"), C(300, "ann")]
+    assert rc.first_timers(api, REPO, release) == release
+
+
 def test_the_first_contribution_is_the_earliest_merged_not_the_lowest_number() -> None:
     api = FakeApi(
         dict([_search("ann", (11, "2026-01-03T00:00:00Z"), (12, "2026-01-01T00:00:00Z"))])
@@ -342,8 +374,11 @@ ENTRY_14 = ENTRY.replace(
 )
 
 
+BRANCH = "release-please--branches--main--components--lib"
+
+
 def _pr_api(entry: str) -> FakeApi:
-    branch = "release-please--branches--main--components--lib"
+    branch = BRANCH
     changelog = f"# Changelog\n\n{entry}\n## [0.2.0](x)\n\n* old ([#9]({URL}/issues/9))\n"
     answers = _range("v0.2.0", branch)
     answers |= {
@@ -384,6 +419,32 @@ def test_the_release_pr_gets_changelog_commit_and_body() -> None:
     assert changelog.endswith(f"\n## [0.2.0](x)\n\n* old ([#9]({URL}/issues/9))\n")
     assert pbody["body"].endswith("\n---\nThis PR was generated with Release Please.\n")
     assert (patch, ppath) == ("PATCH", f"/repos/{REPO}/pulls/15")
+
+
+def test_a_co_author_of_an_outside_pr_shares_its_credit_and_the_pr_is_listed_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    api = _pr_api(ENTRY_14)
+    compare = ("GET", f"/repos/{REPO}/compare/v0.2.0...{BRANCH}?per_page=250")
+    for commit in api.answers[compare]["commits"]:
+        if commit["sha"] == "s14":
+            commit["commit"] = {
+                "message": "x\n\nCo-authored-by: cy <8+cy@users.noreply.github.com>"
+            }
+    api.answers |= dict([_search("cy")])
+    api.answers[("GET", "/users/cy")] = {"login": "cy", "type": "User"}
+    assert rc.run(api, REPO, None) == 0
+    assert "outside PRs [11, 12, 14], first contributions [11, 14]" in capsys.readouterr().out
+    body = api.sent[1][2]["body"]
+    assert f"* bob feature, by {_link('bob')} and {_link('cy')} in [#14](" in body
+    bob_only = ENTRY.replace(
+        _line("own feature", 10),
+        f"{_line('own feature', 10)}\n{_credited('bob feature', 14, 'bob')}",
+    )
+    answers = api.answers | _pr_api(bob_only).answers
+    answers[compare] = api.answers[compare]
+    assert rc.run(FakeApi(answers), REPO, None) == 0
+    assert "::warning::the line of #14 credits someone else but not @cy" in capsys.readouterr().out
 
 
 def test_an_up_to_date_pr_and_a_dry_run_write_nothing() -> None:

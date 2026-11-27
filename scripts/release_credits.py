@@ -158,7 +158,7 @@ def first_timers(
             continue
         first = min(items, key=_merged_order)["number"]
         if first in numbers:
-            out.append(next(c for c in release if c.number == first))
+            out.append(next(c for c in release if c.number == first and c.login == login))
     return out
 
 
@@ -174,36 +174,62 @@ def _merged_order(item: dict[str, Any]) -> tuple[str, int]:
     return item["closed_at"], item["number"]
 
 
+# one credited login, linked or bare
+_NAME = r"(?:\[@[\w-]+\]\([^)\s]*\)|@[\w-]+)"
+
+
 def _credits(line: str, login: str) -> bool:
-    """``line`` already credits ``login`` (linked or bare, case-insensitive)."""
-    pattern = rf"by (?:\[@{re.escape(login)}\]\(|@{re.escape(login)}(?![\w-]))"
+    """``line`` already credits ``login`` (linked or bare, alone or in a list, any case)."""
+    name = rf"(?:\[@{re.escape(login)}\]\(|@{re.escape(login)}(?![\w-]))"
+    pattern = rf"by (?:{_NAME}(?:, | and ))*{name}"
     return re.search(pattern, line, re.IGNORECASE) is not None
 
 
+def _names(logins: Sequence[str]) -> str:
+    """``[@a](..)``, ``[@a](..) and [@b](..)``, ``[@a](..), [@b](..) and [@c](..)``."""
+    links = [f"[@{login}](https://github.com/{login})" for login in logins]
+    return links[0] if len(links) == 1 else f"{', '.join(links[:-1])} and {links[-1]}"
+
+
 def credit_entry(
-    entry: str, repo: str, release: Sequence[Contribution], new: Sequence[Contribution]
+    entry: str,
+    repo: str,
+    release: Sequence[Contribution],
+    new: Sequence[Contribution],
+    uncredited: list[tuple[int, str]] | None = None,
 ) -> tuple[str, list[Contribution]]:
     """``entry`` with each outside PR's line credited and the section rebuilt.
 
-    A line names a PR by its ``([#N](url))`` or ``in [#N](url)`` link. The section lists
-    ``new``, then the entries it held for other authors; a section already listing exactly
-    those stays as written. Returns the text and the outside PRs no line names.
+    A line names a PR by its ``([#N](url))`` or ``in [#N](url)`` link; the logins it does
+    not credit yet get one credit together. A login a named line still lacks (the line
+    already credits someone else) is appended to ``uncredited`` as ``(N, login)``. The
+    section lists ``new``, then the entries it held for other authors; a section already
+    listing exactly those stays as written. Returns the text and the outside PRs no line
+    names.
     """
     lines = entry.split("\n")
     missing: list[Contribution] = []
+    by_number: dict[int, list[Contribution]] = {}
     for c in release:
-        ref = re.compile(rf" \(\[#{c.number}\]\((?P<url>[^)\s]+)\)\)")
-        own = (f"([#{c.number}](", f"in [#{c.number}](")
+        by_number.setdefault(c.number, []).append(c)
+    for number, cs in by_number.items():
+        ref = re.compile(rf" \(\[#{number}\]\((?P<url>[^)\s]+)\)\)")
+        own = (f"([#{number}](", f"in [#{number}](")
         named = [i for i, line in enumerate(lines) if any(o in line for o in own)]
         if not named:
-            missing.append(c)
-
-        def credit(m: re.Match[str], c: Contribution = c) -> str:
-            return f", by [@{c.login}](https://github.com/{c.login}) in [#{c.number}]({m['url']})"
-
+            missing.extend(cs)
         for i in named:
-            if not _credits(lines[i], c.login):
-                lines[i] = ref.sub(credit, lines[i])
+            todo = [c.login for c in cs if not _credits(lines[i], c.login)]
+            m = ref.search(lines[i]) if todo else None
+            if m:
+                credit = f", by {_names(todo)} in [#{number}]({m['url']})"
+                lines[i] = lines[i][: m.start()] + credit + lines[i][m.end() :]
+            if uncredited is not None:
+                uncredited.extend(
+                    (number, c.login)
+                    for c in cs
+                    if not _credits(lines[i], c.login) and (number, c.login) not in uncredited
+                )
     credited = "\n".join(lines)
     text, held = _drop_section(credited)
     logins = {c.login.lower() for c in new}
@@ -310,13 +336,13 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
     f = api("GET", f"/repos/{repo}/contents/{CHANGELOG}?ref={head}", None)
     old = base64.b64decode(f["content"]).decode()
     new = first_timers(api, repo, release, older_entries(old))
-    print(
-        f"{base}...{head}: outside PRs {[c.number for c in release]}, first contributions {[c.number for c in new]}"
-    )
+    numbers = list(dict.fromkeys(c.number for c in release))
+    print(f"{base}...{head}: outside PRs {numbers}, first contributions {[c.number for c in new]}")
     missing: list[Contribution] = []
+    uncredited: list[tuple[int, str]] = []
 
     def edit(entry: str) -> str:
-        text, gaps = credit_entry(entry, repo, release, new)
+        text, gaps = credit_entry(entry, repo, release, new, uncredited)
         missing.extend(c for c in gaps if c not in missing)
         return text
 
@@ -345,6 +371,8 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
         if body != rel["body"] and not dry_run:
             api("PATCH", f"/repos/{repo}/releases/{rel['id']}", {"body": body})
         print(f"release {release_tag}: notes {'updated' if body != rel['body'] else 'as is'}")
+    for number, login in uncredited:
+        print(f"::warning::the line of #{number} credits someone else but not @{login}")
     unlisted = [c.number for c in missing if not c.listed]
     if unlisted:
         print(
