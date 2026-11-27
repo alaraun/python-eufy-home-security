@@ -358,6 +358,24 @@ def test_a_login_carried_twice_is_found_twice_unless_both_name_one_pr(
     assert ("@frank" in out and "credited under #21" in out) is warned
 
 
+def test_a_trailer_with_a_non_ascii_login_is_ignored() -> None:
+    """GitHub logins are ASCII; no /users lookup is made for anything else."""
+    answers: dict[tuple[str, str], Any] = {
+        ("GET", f"/repos/{REPO}/compare/a...b?per_page=250"): {
+            "commits": [
+                {
+                    "sha": "s1",
+                    "commit": {
+                        "message": "x\n\nCo-authored-by: D <5+d\u00e4ve@users.noreply.github.com>"
+                    },
+                }
+            ]
+        },
+        ("GET", f"/repos/{REPO}/commits/s1/pulls"): [_pull(1, "owner", "s1")],
+    }
+    assert rc.contributions(FakeApi(answers), REPO, "owner", "a", "b") == []
+
+
 def test_an_author_without_a_merged_pr_is_new_unless_an_older_entry_credits_them() -> None:
     api = FakeApi(dict([_search("cara"), _search("dan")]))
     release = [C(18, "cara"), C(21, "dan"), C(23, "dan")]

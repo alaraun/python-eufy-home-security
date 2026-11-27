@@ -43,11 +43,13 @@ CHANGELOG = "CHANGELOG.md"
 LISTED = frozenset({"feat", "fix", "perf", "revert", "docs", "deps"})
 _TYPE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<bang>!)?:", re.MULTILINE)
 _OVERRIDE = re.compile(r"BEGIN_COMMIT_OVERRIDE(?P<lines>.*?)END_COMMIT_OVERRIDE", re.DOTALL)
+# a GitHub login: ASCII letters, digits and hyphens
+_LOGIN = r"[A-Za-z0-9-]+"
 _COAUTHOR = re.compile(
-    r"^co-authored-by:[^<\n]*<(?:\d+\+)?(?P<login>[\w-]+)@users\.noreply\.github\.com>",
+    rf"^co-authored-by:[^<\n]*<(?:\d+\+)?(?P<login>{_LOGIN})@users\.noreply\.github\.com>",
     re.MULTILINE | re.IGNORECASE,
 )
-_ITEM = re.compile(r"^\* \[@(?P<login>[\w-]+)\]\(", re.MULTILINE)
+_ITEM = re.compile(rf"^\* \[@(?P<login>{_LOGIN})\]\(", re.MULTILINE)
 
 # (method, path, body) -> decoded JSON answer
 Transport = Callable[[str, str, dict[str, Any] | None], Any]
@@ -179,7 +181,7 @@ def _merged_order(item: dict[str, Any]) -> tuple[str, int]:
 
 
 # one credited login, linked or bare
-_NAME = r"(?:\[@[\w-]+\]\([^)\s]*\)|@[\w-]+)"
+_NAME = rf"(?:\[@{_LOGIN}\]\([^)\s]*\)|@{_LOGIN})"
 
 
 def _credits(line: str, login: str) -> bool:
