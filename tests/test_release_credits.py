@@ -531,7 +531,8 @@ def test_a_co_author_of_an_outside_pr_shares_its_credit_and_the_pr_is_listed_onc
     answers = api.answers | _pr_api(bob_only).answers
     answers[compare] = api.answers[compare]
     assert rc.run(FakeApi(answers), REPO, None) == 0
-    assert "::warning::the line of #14 credits someone else but not @cy" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert out.count("::warning::the line of #14 credits someone else but not @cy\n") == 1
 
 
 def _flow_api(
