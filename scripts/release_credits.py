@@ -169,11 +169,13 @@ def first_timers(
 
 
 def _credited_in(text: str, login: str) -> bool:
-    """``text`` credits ``login`` on a line or lists them as a new contributor."""
+    """``text`` lists ``login`` as a new contributor or credits them for a PR.
+
+    A PR credit is ``by @login in #N`` or its linked form, alone or in a list.
+    """
     item = rf"^\* \[@{re.escape(login)}\]\("
-    return re.search(item, text, re.MULTILINE | re.IGNORECASE) is not None or any(
-        _credits(line, login) for line in text.split("\n")
-    )
+    credit = rf"by (?:{_NAME}(?:, | and ))*{_name(login)} in \[?#\d"
+    return any(re.search(p, text, re.MULTILINE | re.IGNORECASE) is not None for p in (item, credit))
 
 
 def _merged_order(item: dict[str, Any]) -> tuple[str, int]:
@@ -184,10 +186,14 @@ def _merged_order(item: dict[str, Any]) -> tuple[str, int]:
 _NAME = rf"(?:\[@{_LOGIN}\]\([^)\s]*\)|@{_LOGIN})"
 
 
+def _name(login: str) -> str:
+    """Pattern of ``login`` credited, linked or bare."""
+    return rf"(?:\[@{re.escape(login)}\]\([^)\s]*\)|@{re.escape(login)}(?![\w-]))"
+
+
 def _credits(line: str, login: str) -> bool:
     """``line`` already credits ``login`` (linked or bare, alone or in a list, any case)."""
-    name = rf"(?:\[@{re.escape(login)}\]\(|@{re.escape(login)}(?![\w-]))"
-    pattern = rf"by (?:{_NAME}(?:, | and ))*{name}"
+    pattern = rf"by (?:{_NAME}(?:, | and ))*{_name(login)}"
     return re.search(pattern, line, re.IGNORECASE) is not None
 
 

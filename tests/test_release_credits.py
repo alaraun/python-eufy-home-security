@@ -391,6 +391,25 @@ def test_an_author_without_a_merged_pr_is_new_unless_an_older_entry_credits_them
     ]
 
 
+@pytest.mark.parametrize(
+    ("history", "credited"),
+    [
+        (f"* fix, by {_link('cara')} in [#5]({URL}/issues/5)", True),
+        (f"* fix, by {_link('ann')} and {_link('cara')} in [#5]({URL}/issues/5)", True),
+        ("* fix by @ann and @Cara in #5", True),
+        ("* fix (reported by @cara)", False),
+        (f"* fix, reported by {_link('cara')} ([#5]({URL}/issues/5))", False),
+        ("* fix by @cara-b in #5", False),
+    ],
+)
+def test_only_a_credit_form_in_an_older_entry_rules_a_first_timer_out(
+    history: str, credited: bool
+) -> None:
+    api = FakeApi(dict([_search("cara")]))
+    new = rc.first_timers(api, REPO, [C(18, "cara")], history)
+    assert new == ([] if credited else [C(18, "cara")])
+
+
 def test_older_entries_are_the_text_after_the_first_entry() -> None:
     assert rc.older_entries("# Changelog\n\n## 2\n\nb\n\n## 1\n\na\n") == "## 1\n\na\n"
     assert rc.older_entries("# Changelog\n") == ""
