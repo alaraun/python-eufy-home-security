@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -139,10 +140,21 @@ def test_an_entry_without_a_final_newline_keeps_none() -> None:
         ("ci: x", "BEGIN_COMMIT_OVERRIDE\ntest: a\nfix(push): b\nEND_COMMIT_OVERRIDE", True),
         ("feat: x", "BEGIN_COMMIT_OVERRIDE\nrefactor: a\nEND_COMMIT_OVERRIDE", False),
         ("Add a thing", None, False),
+        ("Fix: x", None, True),
+        ("ci: x", "BEGIN_COMMIT_OVERRIDE\nFEAT(push): b\nEND_COMMIT_OVERRIDE", True),
+        ("Test: x", None, False),
     ],
 )
 def test_listed_by_override_lines_else_title(title: str, body: str | None, expected: bool) -> None:
     assert rc.listed(title, body) is expected
+
+
+def test_the_listed_types_are_the_release_please_defaults() -> None:
+    """LISTED holds only while the config keeps release-please's default changelog sections."""
+    config = json.loads((ROOT / "release-please-config.json").read_text())
+    for section in (config, *config["packages"].values()):
+        assert "changelog-sections" not in section
+    assert {"feat", "fix", "perf", "revert", "docs", "deps"} == rc.LISTED
 
 
 def test_first_contributors_get_a_section_at_the_end_of_the_entry() -> None:

@@ -39,9 +39,10 @@ API = "https://api.github.com"
 RELEASE_BRANCH = "release-please--branches--"
 SECTION = "### New contributors"
 CHANGELOG = "CHANGELOG.md"
-# conventional-commit types release-please always gives a changelog line
+# conventional-commit types release-please always gives a changelog line (its default
+# changelog sections: release-please-config.json sets none), in any case
 LISTED = frozenset({"feat", "fix", "perf", "revert", "docs", "deps"})
-_TYPE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<bang>!)?:", re.MULTILINE)
+_TYPE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]*\))?(?P<bang>!)?:", re.MULTILINE | re.IGNORECASE)
 _OVERRIDE = re.compile(r"BEGIN_COMMIT_OVERRIDE(?P<lines>.*?)END_COMMIT_OVERRIDE", re.DOTALL)
 # a GitHub login: ASCII letters, digits and hyphens
 _LOGIN = r"[A-Za-z0-9-]+"
@@ -68,7 +69,7 @@ def listed(title: str, body: str | None) -> bool:
     """Whether release-please always lists the PR: by its override lines, else its title."""
     override = _OVERRIDE.search(body or "")
     text = override["lines"].strip() if override else title
-    return any(m["type"] in LISTED or m["bang"] for m in _TYPE.finditer(text))
+    return any(m["type"].lower() in LISTED or m["bang"] for m in _TYPE.finditer(text))
 
 
 def http_transport(token: str) -> Transport:
