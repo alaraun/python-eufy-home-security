@@ -356,7 +356,8 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
     old = base64.b64decode(f["content"]).decode()
     new = first_timers(api, repo, release, older_entries(old))
     numbers = list(dict.fromkeys(c.number for c in release))
-    print(f"{base}...{head}: outside PRs {numbers}, first contributions {[c.number for c in new]}")
+    firsts = list(dict.fromkeys(c.number for c in new))
+    print(f"{base}...{head}: outside PRs {numbers}, first contributions {firsts}")
     missing: list[Contribution] = []
     uncredited: list[tuple[int, str]] = []
 
@@ -392,12 +393,12 @@ def run(api: Transport, repo: str, release_tag: str | None, dry_run: bool = Fals
         print(f"release {release_tag}: notes {'updated' if body != rel['body'] else 'as is'}")
     for number, login in uncredited:
         print(f"::warning::the line of #{number} credits someone else but not @{login}")
-    unlisted = [c.number for c in missing if not c.listed]
+    unlisted = list(dict.fromkeys(c.number for c in missing if not c.listed))
     if unlisted:
         print(
             f"::warning::outside PR(s) {unlisted} have no changelog line (a type the changelog hides?)"
         )
-    gaps = [c.number for c in missing if c.listed]
+    gaps = list(dict.fromkeys(c.number for c in missing if c.listed))
     if gaps:
         print(f"::error::outside PR(s) {gaps} have no changelog line to credit")
         return 1

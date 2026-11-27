@@ -535,6 +535,27 @@ def test_a_co_author_of_an_outside_pr_shares_its_credit_and_the_pr_is_listed_onc
     assert out.count("::warning::the line of #14 credits someone else but not @cy\n") == 1
 
 
+def test_a_pr_shared_by_two_new_logins_is_listed_once(capsys: pytest.CaptureFixture[str]) -> None:
+    api = _pr_api(ENTRY)  # no line names #14
+    compare = ("GET", f"/repos/{REPO}/compare/v0.2.0...{BRANCH}?per_page=250")
+    for commit in api.answers[compare]["commits"]:
+        if commit["sha"] == "s14":
+            commit["commit"] = {
+                "message": "x\n\nCo-authored-by: cy <8+cy@users.noreply.github.com>"
+            }
+    api.answers |= dict([_search("cy"), _search("bob", (14, "2026-01-01T00:00:00Z"))])
+    api.answers[("GET", "/users/cy")] = {"login": "cy", "type": "User"}
+    assert rc.run(api, REPO, None) == 1
+    out = capsys.readouterr().out
+    assert "outside PRs [11, 12, 14], first contributions [11, 14]\n" in out
+    assert "::error::outside PR(s) [14] have no changelog line to credit\n" in out
+    api.answers[("GET", f"/repos/{REPO}/commits/s14/pulls")] = [
+        _pull(14, "bob", "s14", title="test: x")
+    ]
+    assert rc.run(api, REPO, None) == 0
+    assert "::warning::outside PR(s) [14] have no changelog line" in capsys.readouterr().out
+
+
 def _flow_api(
     commits: list[tuple[str, int, str, str, str | None, str]],
     entry: str,
