@@ -656,6 +656,32 @@ def test_one_account_named_in_two_spellings_is_one_contribution() -> None:
     assert rc.contributions(FakeApi(answers), REPO, "owner", "a", "b") == [C(35, "ann")]
 
 
+@pytest.mark.parametrize("spellings", [("ann", "Ann"), ("Ann", "ann")])
+def test_one_account_in_two_spellings_is_looked_up_once(spellings: tuple[str, str]) -> None:
+    message = "x\n\n" + "\n".join(
+        f"Co-authored-by: A <7+{s}@users.noreply.github.com>" for s in spellings
+    )
+    looked_up: list[str] = []
+
+    class CountingApi(FakeApi):
+        def __call__(self, method: str, path: str, body: dict[str, Any] | None) -> Any:
+            if path.startswith("/users/"):
+                looked_up.append(path)
+                return {"login": "ann", "type": "User"}
+            return super().__call__(method, path, body)
+
+    answers: dict[tuple[str, str], Any] = {
+        ("GET", f"/repos/{REPO}/compare/a...b?per_page=250"): {
+            "commits": [{"sha": "s31", "commit": {"message": message}}]
+        },
+        ("GET", f"/repos/{REPO}/commits/s31/pulls"): [
+            {**_pull(31, "owner", "s31"), "body": "fix: g by @ann in #35"}
+        ],
+    }
+    assert rc.contributions(CountingApi(answers), REPO, "owner", "a", "b") == [C(35, "ann")]
+    assert looked_up == [f"/users/{spellings[0]}"]
+
+
 def test_an_up_to_date_pr_and_a_dry_run_write_nothing() -> None:
     api = _pr_api(ENTRY_14)
     assert rc.run(api, REPO, None, dry_run=True) == 0
