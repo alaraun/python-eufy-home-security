@@ -1087,9 +1087,7 @@ class StationSession:
                 self._last_used = time.monotonic()
                 return
             self._prepare_connect()
-            creds = await self._link.connect()
-            self._creds = creds
-            self._account_mismatch_reported = False  # a new connection may report it again
+            await self._link.connect()
             self._last_used = time.monotonic()
             if self._closed:  # closed while the handshake ran
                 self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
@@ -1324,7 +1322,7 @@ class StationSession:
             try:
                 indices = [send()]
                 deadline = time.monotonic() + timeout
-                resent = False
+                resent = not self._resends_commands()
                 while not waiter.future.done():
                     now = time.monotonic()
                     remaining = deadline - now
@@ -1494,7 +1492,8 @@ class StationSession:
                     event=receipt,
                 )
                 if (
-                    not waiter.future.done()
+                    self._resends_commands()
+                    and not waiter.future.done()
                     and not receipt.is_set()
                     and not self._link.acked(indices)
                 ):
@@ -1906,11 +1905,18 @@ class StationSession:
         :class:`CommandRejectedError`, no answer :class:`CommandNotAppliedError` or
         :class:`DeviceTimeoutError`. A receipt is not a read-back. A value, account id or
         ``channel`` the body cannot carry raises ``ValueError`` before anything is sent.
+        Over WebRTC the body carries the public-key field, zero-filled (declared, eufy
+        app), and a recording's playback (1025) raises :class:`UnsupportedError` first.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
+        rtc = self._p2p_link is None
+        if rtc and command == CMD_RECORD_VIEW:
+            raise UnsupportedError("a recording's playback is not sent over the WebRTC link")
         await self.async_connect()
         creds = self._require_creds()
-        body = string_command_body(value, creds.account_id, channel=channel, number=number)
+        body = string_command_body(
+            value, creds.account_id, channel=channel, number=number, key_field=rtc
+        )
 
         def match(inbound: Inbound) -> int | None:
             return inbound.receipt() if inbound.type == command else None
@@ -2934,7 +2940,7 @@ class StationSession:
         if asleep:
             _LOGGER.debug("%s: the on-demand station went quiet (asleep): %s", self._log_name, exc)
         else:
-            _LOGGER.info("%s: P2P session lost: %s", self._log_name, exc)
+            _LOGGER.info("%s: %s session lost: %s", self._log_name, self._link_name(), exc)
         was_announced, self._announced = self._announced, False
         self._link.lost()
         error = StationUnreachableError(str(exc))
@@ -3717,6 +3723,21 @@ class StationSession:
         """Before each link connect: end the old connection's requests and media clock."""
         self._teardown("reconnecting")
         self._media_slot.rx_at = 0.0
+
+    def _link_up(self, identity: CommandIdentity) -> None:
+        """The link is up: its commands name ``identity`` (see :class:`~.link.LinkHost`)."""
+        self._creds = identity
+        self._account_mismatch_reported = False  # a new connection may report it again
+
+    def _link_name(self) -> str:
+        """The link's name in log lines."""
+        return "P2P" if self._p2p_link is not None else "WebRTC"
+
+    def _resends_commands(self) -> bool:
+        """Whether a command with neither a receipt nor a transport ACK after
+        :data:`COMMAND_RESEND_AFTER` is sent again: on P2P only (the WebRTC link's KCP
+        retransmits by itself, so a second send would be a second command)."""
+        return self._p2p_link is not None
 
     def _plain_frame(self, frame: Frame) -> bool:
         """Whether ``frame``'s payload is its plaintext: an RSA session's clear frame, or

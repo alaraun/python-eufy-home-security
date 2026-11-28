@@ -5,21 +5,25 @@ reaches only over WebRTC. It runs one :class:`~.session.RtcSession` (signaling, 
 channel's ICE and KCP, and its reconnects), seals each command the session sends as an
 XZYH frame under the call's media key (:class:`~.command.CommandCipher`) and sends it as
 a COMMAND message on the data channel. The station's COMMAND and NOTIFY messages are
-opened and handed to the session's dispatcher as frames carrying their plaintext, so the
-session's requests, replies, parameters and events work as over P2P.
+handed to the session's dispatcher as frames carrying their plaintext, so the session's
+requests, replies, parameters and events work as over P2P: a COMMAND message (the
+station's acknowledgement of a command) as it came, never decrypted; a NOTIFY message
+opened when its header marks it sealed.
 
-Whether commands are sealed is decided per connection from the station's own frames:
-sealed until the first frame the station sends, then as that frame was (the eufy app
-decides it from a per-model list the library does not copy). Media and the RTCP route
-(commands carried on the media call) are not implemented. Declared (eufy app); not
-verified on hardware. See ``docs/protocol/rtc-signaling.md`` § Station link.
+Whether commands are sealed follows the station's NOTIFY frames: sealed until its first
+one, then as that frame was (the eufy app decides it from a per-model list the library
+does not copy). Once a frame authenticated under the media key, sealing stays on for the
+link, across reconnects, and a clear NOTIFY frame is dropped. A command without a body is
+sent clear. Media and the RTCP route (commands carried on the media call) are not
+implemented. Declared (eufy app); not verified on hardware. See
+``docs/protocol/rtc-signaling.md`` § Station link.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
+import struct
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -33,7 +37,7 @@ from ..exceptions import (
 )
 from ..models import FrameCipher
 from ..p2p.crypto import FRAME_PLAIN
-from ..p2p.messages import decode_command_receipt, decode_json_payload
+from ..p2p.messages import decode_json_payload
 from ..p2p.session import CommandIdentity
 from ..p2p.session.core import Inbound
 from ..p2p.session.keys import SessionKeys
@@ -48,8 +52,8 @@ from .session import RtcSession
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("rtc")
 
-#: The session channel a station's COMMAND message (a reply, a receipt) arrives on: the
-#: request channel, as P2P's DRW channel 0.
+#: The session channel a station's COMMAND message (a command's acknowledgement) arrives
+#: on: the request channel, as P2P's DRW channel 0.
 COMMAND_CHANNEL: Final = 0
 #: The session channel a station's NOTIFY message (station state) arrives on, as P2P's
 #: DRW channel 2.
@@ -59,6 +63,18 @@ NOTIFY_CHANNEL: Final = 2
 RECONNECT_WAIT: Final = 60.0
 #: The connect path :class:`~..p2p.session.stats.SessionStats` counts a link under.
 CONNECT_PATH: Final = "webrtc"
+
+
+def decode_ack(payload: bytes) -> int | None:
+    """The result code of a station's acknowledgement (a COMMAND message's body, read in
+    clear): 0 for an empty body, else the ``int32le`` at ``payload[0:4]`` whatever
+    follows; None for a body of 1 to 3 bytes. Declared (eufy app)."""
+    if not payload:
+        return 0
+    if len(payload) < 4:
+        return None
+    return int(struct.unpack_from("<i", payload, 0)[0])
+
 
 type IdentityProvider = Callable[[], Awaitable[CommandIdentity]]
 """Who the station's commands name: the owner's account id and the user name."""
@@ -72,8 +88,7 @@ class _Connection:
     channel: KcpDataChannel
     cipher: CommandCipher
     sealed: bool | None = None
-    """Whether the station's frames are sealed; None before its first frame."""
-    seq: int = 0
+    """Whether the station's NOTIFY frames are sealed; None before its first one."""
     reader: asyncio.Task[None] | None = field(default=None, repr=False)
 
 
@@ -116,6 +131,8 @@ class RtcLink:
         self._conn: _Connection | None = None
         self._closing: asyncio.Task[None] | None = None
         self._closed = False
+        self._sealed_seen = False
+        """Whether a frame of the station authenticated under a media key (sticky)."""
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -156,14 +173,19 @@ class RtcLink:
         connection. Raises what :meth:`~.session.RtcSession.start` raises,
         :class:`~..exceptions.StationUnreachableError` when the reconnecting session is
         not back in time or the connection ends before it is adopted, and the identity's
-        own errors."""
-        if self._closed:
-            raise StationUnreachableError("the WebRTC link is closed")
+        own errors. After :meth:`close` (also while it waited) it raises
+        :class:`~..exceptions.StationUnreachableError`."""
+        self._raise_if_closed()
         identity = await self._identity()
+        self._raise_if_closed()
         if self._closing is not None:
             await asyncio.wait({self._closing})
+            self._raise_if_closed()
         if not self._running:
             await self._rtc.start()
+            if self._is_closed():  # closed while it started: nothing may stay up
+                await self._rtc.close()
+                self._raise_if_closed()
             self._running = True
         elif not self._rtc.connected:
             try:
@@ -174,18 +196,30 @@ class RtcLink:
                     f"the WebRTC session did not reconnect within {RECONNECT_WAIT:.0f}s: "
                     f"{self._rtc.last_error}"
                 ) from exc
+            self._raise_if_closed()
         self._adopt()
         self._health.connects += 1
         self._health.connects_by_path[CONNECT_PATH] += 1
+        self._session._link_up(identity)
         _LOGGER.info("%s: WebRTC session established", self._log_name)
         return identity
+
+    def _is_closed(self) -> bool:
+        return self._closed
+
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            raise StationUnreachableError("the WebRTC link is closed")
 
     def _adopt(self) -> None:
         channel, answer = self._rtc.data_channel, self._rtc.answer
         if channel is None or answer is None:
             raise StationUnreachableError("the WebRTC connection ended while it was adopted")
         conn = _Connection(
-            self._rtc.link_generation, channel, CommandCipher(answer.sdp_info.content_key)
+            self._rtc.link_generation,
+            channel,
+            CommandCipher(answer.sdp_info.content_key),
+            sealed=True if self._sealed_seen else None,
         )
         conn.reader = asyncio.get_running_loop().create_task(
             self._read(conn), name=f"eufy-rtc-{self._log_name}"
@@ -202,6 +236,11 @@ class RtcLink:
         _LOGGER.debug("%s: closing the WebRTC session: %s", self._log_name, reason)
         self._running = False
         self._closing = asyncio.get_running_loop().create_task(self._rtc.close())
+        self._closing.add_done_callback(self._closing_done)
+
+    def _closing_done(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            _LOGGER.debug("%s: closing the WebRTC session failed: %r", self._log_name, exc)
 
     def lost(self) -> None:
         """Forget the connection that went down; the RTC session reconnects by itself."""
@@ -218,8 +257,7 @@ class RtcLink:
         self._closed = True
         conn = self._forget()
         if conn is not None and conn.reader is not None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({conn.reader})
+            await asyncio.wait({conn.reader})
         if self._closing is not None:
             await asyncio.wait({self._closing})
         self._running = False
@@ -231,8 +269,7 @@ class RtcLink:
             self._up.set()
             return
         self._up.clear()
-        conn = self._conn
-        if conn is not None and conn.generation == self._rtc.link_generation:
+        if self._conn is not None:  # a loss already reported has forgotten its connection
             self._session._on_lost(cause)
 
     # ── commands ─────────────────────────────────────────────────────────────
@@ -246,8 +283,9 @@ class RtcLink:
         flag: int = 0,
         route: CommandRoute = CommandRoute.DATA,
     ) -> int:
-        """Send ``plaintext`` as an XZYH frame on the data channel, sealed unless the
-        station's frames on this connection are clear; returns the KCP token for
+        """Send ``plaintext`` as an XZYH frame on the data channel (subheader
+        ``01 00 <dev_type> 00 <flag> 00``), sealed unless the station's NOTIFY frames on
+        this connection are clear or the body is empty; returns the KCP token for
         :meth:`acked`. Raises :class:`~..exceptions.UnsupportedError` for the RTCP route
         (it rides the media call) and an oversized frame,
         :class:`~..exceptions.StationUnreachableError` without a connection."""
@@ -256,21 +294,20 @@ class RtcLink:
         conn = self._conn
         if conn is None or not self.connected:
             raise StationUnreachableError("no WebRTC session")
-        seq = conn.seq
-        conn.seq = (seq + 1) & 0xFF
-        # The P2P clear frame's subheader; sealing sets the version and encrypted bytes.
-        subheader = bytes([FrameCipher.ECB, seq, dev_type & 0xFF, FRAME_PLAIN, flag & 0xFF, 0])
+        # Byte 1 stays 0 (the counter rides in the sealed wrapper); sealing sets the
+        # version and encrypted bytes. An empty body is never sealed.
+        subheader = bytes([FrameCipher.ECB, 0, dev_type & 0xFF, FRAME_PLAIN, flag & 0xFF, 0])
         frame = encode_frame(frame_type, plaintext, subheader)
-        sealed = conn.sealed is not False
+        sealed = bool(plaintext) and conn.sealed is not False
         data = conn.cipher.encrypt(frame) if sealed else frame
         if _WIRE.isEnabledFor(logging.DEBUG):
             obj = decode_json_payload(plaintext)
             _WIRE.debug(
-                "%s: tx %s RTC frame 0x%04x seq %d: %s",
+                "%s: tx %s RTC frame 0x%04x dev_type %d: %s",
                 self._log_name,
                 "sealed" if sealed else "clear",
                 frame_type,
-                seq,
+                dev_type,
                 HexDump(plaintext) if obj is None else Payload(obj),
             )
         try:
@@ -290,8 +327,12 @@ class RtcLink:
             while True:
                 self._on_message(conn, await conn.channel.recv_message())
         except CommunicationError as exc:
-            if self._conn is conn:
-                self._session._on_lost(exc)
+            lost: CommunicationError = exc
+        except Exception as exc:
+            _LOGGER.exception("%s: the WebRTC reader failed", self._log_name)
+            lost = CommunicationError(f"the WebRTC reader failed: {exc!r}")
+        if self._conn is conn:
+            self._session._on_lost(lost)
 
     def _on_message(self, conn: _Connection, message: LinkMessage) -> None:
         if message.msg_type == DataMsgType.COMMAND:
@@ -307,7 +348,10 @@ class RtcLink:
                 )
             return
         try:
-            frame = self._open(conn, message.payload, reply=channel == COMMAND_CHANNEL)
+            if channel == COMMAND_CHANNEL:
+                frame = _clear(decode_frame(message.payload))
+            else:
+                frame = self._open_notify(conn, message.payload)
         except ProtocolError as exc:
             self._health.dropped_undecodable += 1
             if self._throttle.should_log(("undecodable", channel)):
@@ -315,41 +359,38 @@ class RtcLink:
             return
         self._session._dispatch(Inbound(channel, frame, self._session))
 
-    def _open(self, conn: _Connection, data: bytes, *, reply: bool) -> Frame:
-        """The station's frame with its plaintext: a sealed one opened (GCM-tagged, the
-        tag authenticated it), a clear one as it came (ECB-tagged, encryption type 0:
-        nothing authenticates it). The first frame of a connection decides whether its
-        commands are sealed."""
+    def _open_notify(self, conn: _Connection, data: bytes) -> Frame:
+        """A NOTIFY frame with its plaintext: a sealed one opened (GCM-tagged, the tag
+        authenticated it), a clear one as it came (nothing authenticates it). The first
+        one decides whether commands are sealed; once one authenticated, sealing stays
+        on and a clear frame raises :class:`~..exceptions.ProtocolError`."""
         raw = decode_frame(data)
-        sealed = is_sealed(data)
+        if is_sealed(data):
+            plain = conn.cipher.decrypt_notification(raw.payload)
+            if conn.sealed is not True:
+                self._decided(conn, sealed=True)
+            self._sealed_seen = True
+            return Frame(raw.type, bytes([FrameCipher.GCM, *raw.subheader[1:]]), plain)
+        if conn.sealed:
+            raise ProtocolError("a clear frame on a sealed WebRTC connection")
         if conn.sealed is None:
-            conn.sealed = sealed
-            _LOGGER.debug(
-                "%s: the station's frames are %s; commands follow",
-                self._log_name,
-                "sealed" if sealed else "clear",
-            )
-        sub = raw.subheader
-        if not sealed:
-            return Frame(
-                raw.type,
-                bytes([FrameCipher.ECB, sub[1], sub[2], FRAME_PLAIN, *sub[4:]]),
-                raw.payload,
-            )
-        plain = (
-            conn.cipher.decrypt_reply(raw.payload)
-            if reply
-            else conn.cipher.decrypt_notification(raw.payload)
+            self._decided(conn, sealed=False)
+        return _clear(raw)
+
+    def _decided(self, conn: _Connection, *, sealed: bool) -> None:
+        conn.sealed = sealed
+        _LOGGER.debug(
+            "%s: the station's frames are %s; commands follow",
+            self._log_name,
+            "sealed" if sealed else "clear",
         )
-        return Frame(raw.type, bytes([FrameCipher.GCM, *sub[1:]]), plain)
 
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
-        """A command receipt on the request channel: an ``int32le`` code and zeros (the
-        P2P receipt's layout, read from the opened frame); never a result slot."""
+        """A command's acknowledgement on the request channel (:func:`decode_ack`); never
+        a result slot. Frames on any other channel are no receipts."""
         if channel != COMMAND_CHANNEL:
             return None
-        tagged = Frame(frame.type, bytes([FrameCipher.GCM, *frame.subheader[1:]]), frame.payload)
-        code = decode_command_receipt(tagged)
+        code = decode_ack(frame.payload)
         return None if code is None else (code, None)
 
     def decode_json(self, frame: Frame) -> dict[str, Any] | None:
@@ -358,3 +399,11 @@ class RtcLink:
         if obj is None:
             self._health.dropped_undecodable += 1
         return obj
+
+
+def _clear(raw: Frame) -> Frame:
+    """``raw`` tagged as a clear frame (ECB, encryption type 0): its payload as it came."""
+    sub = raw.subheader
+    return Frame(
+        raw.type, bytes([FrameCipher.ECB, sub[1], sub[2], FRAME_PLAIN, *sub[4:]]), raw.payload
+    )

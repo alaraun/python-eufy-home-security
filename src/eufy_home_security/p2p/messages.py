@@ -671,9 +671,13 @@ _STRING_FIELD_LEN = 128
 _STRING_NUMBER_MAX = 0xFFFF
 
 
-def string_command_body(value: str, account_id: str, *, channel: int, number: int = 0) -> bytes:
+def string_command_body(
+    value: str, account_id: str, *, channel: int, number: int = 0, key_field: bool = False
+) -> bytes:
     """The body of a string command: ``u16 number | 00 00 | u8 channel | char[128] value |
-    char[128] account_id``, each string NUL-terminated within its field.
+    char[128] account_id``, each string NUL-terminated within its field; with
+    ``key_field`` (the WebRTC form) followed by the ``char[128]`` public-key field,
+    zero-filled (declared, eufy app).
 
     Raises ``ValueError`` for a channel outside 0..255, a number outside 0..65535, or a
     value or account id that is not ASCII or does not fit its field (127 bytes).
@@ -694,6 +698,8 @@ def string_command_body(value: str, account_id: str, *, channel: int, number: in
                 f"{_STRING_FIELD_LEN - 1} without NUL"
             )
         fields.append(raw.ljust(_STRING_FIELD_LEN, b"\x00"))
+    if key_field:
+        fields.append(bytes(_STRING_FIELD_LEN))
     return struct.pack("<HH", number, 0) + bytes([channel]) + b"".join(fields)
 
 

@@ -273,16 +273,18 @@ slices and audio are not part of the library yet.
 
 ## Command encryption
 
-`rtc/command.py` **[app]**. Commands and the station's replies and notifications are
+`rtc/command.py` **[app]**. Commands and the station's notifications are
 AES-128-GCM with the AAD `eufy security` under the call's media key, the station's
 `crypto_key`. Where that key comes from is **[open]**: a HomeBase 3's CALL 200 carries no
 `crypto_key`, only its `sdp_info`, so the first 16 bytes of that answer's content key
 are the inferred key (`media_key`). A command is the XZYH frame with header
 byte 0x0a set to 10, byte 0x0d to 1 and the length to the new body, the body replaced
 by `tag[16] | iv[12] | u32 counter | ciphertext`; the counter counts the call's commands
-and is not authenticated. A reply carries the same wrapper after its frame header, a
-notification `tag | iv | ciphertext`. A station keeps its previous key usable across a
-key change, so the client tries the current key, then the previous one.
+and is not authenticated. A command without a body is not sealed: its 16-byte header
+goes alone, in clear. A notification carries `tag | iv | ciphertext` after its frame
+header; the station's acknowledgement of a command is not encrypted. A station keeps its
+previous key usable across a key change, so the client tries the current key, then the
+previous one.
 
 ## Command channel
 
@@ -351,21 +353,36 @@ supervisor) is the same as over P2P; only the link differs:
   session is reconnecting by itself, waits for that (at most 60 s, a library bound). The
   command identity (the station owner's account id and the user name the commands
   carry) comes from the cloud, as for P2P; no P2P keys are loaded.
-- **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), sealed
-  as [Command encryption](#command-encryption) says. Whether a command is sealed is
-  decided per connection from the station's own frames: sealed until the station's first
-  frame, then as that frame was (a clear frame: clear commands). A clear command's
-  subheader names the plain cipher. The other route, commands carried in RTCP APP packets
-  on the media call ([Command channel](#command-channel)), raises `UnsupportedError`: the
-  media call is not implemented.
-- **inbound**: a COMMAND message (a reply, a receipt) reaches the session on its request
-  channel, a NOTIFY message (station state, events, parameter dumps) on its state
-  channel, each opened: a sealed frame is authenticated (`SecurityEvent.authenticated`),
-  a clear one is not. A frame that does not decode or open is counted
-  (`SessionStats.dropped_undecodable`) and dropped; any other message type is ignored.
+- **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
+  subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
+  [Command encryption](#command-encryption) says; a command without a body goes clear.
+  Whether a command is sealed follows the station's NOTIFY frames: sealed until the
+  first one, then as that frame was (a clear frame: clear commands). Once a frame has
+  authenticated under the media key, sealing stays on for the link, across reconnects. A
+  string command (1132, 1215-1217, 1414) carries a 128-byte public-key field after its P2P
+  body, zero-filled; a recording's playback (1025) raises `UnsupportedError`. The other
+  route, commands carried in RTCP APP packets on the media call
+  ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
+  implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
+  with neither a receipt nor an ACK does not apply.
+- **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
+  app writes it on both links: a 1350 command to the station itself names the session's
+  `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every
+  WebRTC-only model, all addressed as stations); the parameter query, a JSON-text frame
+  other than 1204 and 1271, a string command and an empty-body query carry 255
+  (`STATION_HEADER_CHANNEL`); a command to a device names the device's channel.
+- **inbound**: a COMMAND message is the station's acknowledgement of a command and
+  reaches the session on its request channel as it came, never decrypted: an empty body
+  is code 0, any other body's first `int32le` is the code. A NOTIFY message (station
+  state, events, parameter dumps, command results) reaches the session on its state
+  channel, opened when header byte 0x0a is 10: a sealed frame is authenticated
+  (`SecurityEvent.authenticated`), a clear one is not, and a clear one on a link that has
+  seen an authenticated frame is dropped. Only the request channel carries receipts. A
+  frame that does not decode or open is counted (`SessionStats.dropped_undecodable`) and
+  dropped; any other message type is ignored.
 - **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
-  of its message; that is transport delivery, never success: only the station's reply
-  settles a command, as over P2P.
+  of its message; that is transport delivery, never success: only the station's
+  acknowledgement or result settles a command, as over P2P.
 - **loss**: a lost data channel fails the session's waiting requests at once
   (`StationUnreachableError`) and marks the station disconnected; the `RtcSession`
   reconnects on its own schedule, and the session's next connect adopts the new
@@ -383,13 +400,12 @@ hardware.
 
 - media from a device the station serves over WebRTC (ICE, SDES-SRTP, the in-frame
   encryption) and a successful live open;
-- the station link against hardware: a command reply and a notification over the data
-  channel, and which stations send their frames clear;
+- the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
+  and body, a notification over the data channel, which stations send their frames
+  clear;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
-- a command reply on the data channel;
 - the source of the command media key (the answer's `sdp_info` content key is inferred);
 - this client and session against hardware (only a probe client has run the sequence);
-- a station transport that uses the session, and commands over the data channel;
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
   runs did).

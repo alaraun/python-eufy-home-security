@@ -244,7 +244,8 @@ class LinkHost(FrameDecoder, Protocol):
     """The session members a link calls: the handshake reply waits in the session's
     request core, inbound frames go to its dispatcher, a lost link to :meth:`_on_lost`,
     a failed handshake tears the session down, a second connect attempt on the same call
-    is prepared like the first (:meth:`_prepare_connect`)."""
+    is prepared like the first (:meth:`_prepare_connect`), and a link that is up reports
+    who its commands name (:meth:`_link_up`) before any later step of its connect."""
 
     on_demand: bool
     _log_name: str
@@ -279,6 +280,8 @@ class LinkHost(FrameDecoder, Protocol):
     def _link_tuning(self) -> LinkTuning: ...
 
     def _prepare_connect(self) -> None: ...
+
+    def _link_up(self, identity: CommandIdentity) -> None: ...
 
 
 class P2PLink:
@@ -626,6 +629,7 @@ class P2PLink:
             self._keys.session_key = session_key
         self._health.connects += 1
         self._health.connects_by_path[str(path)] += 1
+        self._session._link_up(creds)
         _LOGGER.debug(
             "%s: %s session key %s%s",
             self._log_name,

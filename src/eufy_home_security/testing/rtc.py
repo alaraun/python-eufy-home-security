@@ -52,6 +52,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..exceptions import CommunicationError, ProtocolError
 from ..p2p.crypto import GCM_AAD
+from ..p2p.messages import STRING_CMDS
 from ..p2p.xzyh import HEADER_LEN, decode_frame, encode_frame
 from ..rtc import codec
 from ..rtc.codec import (
@@ -64,7 +65,7 @@ from ..rtc.codec import (
     MessageBody,
     MessageType,
 )
-from ..rtc.command import decrypt_command_reply, encrypt_command, is_sealed, media_key
+from ..rtc.command import decrypt_command_reply, is_sealed, media_key
 from ..rtc.config import RtcConfig
 from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
 from ..rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
@@ -100,6 +101,8 @@ TURN: Final = {
 DEVICE_CANDIDATE: Final = "a=candidate:1 1 UDP 2130706431 127.0.0.1 9 typ host"
 #: How often the fake station sends an unacknowledged candidate again.
 CANDIDATE_RESEND: Final = 0.2
+#: The public-key field a string command carries over WebRTC after its P2P body.
+STRING_KEY_FIELD_LEN: Final = 128
 
 
 @functools.cache
@@ -613,22 +616,33 @@ class _RtcBrain(FakeStation):
 class FakeRtcStation(FakeRtcServer):
     """A :class:`FakeRtcServer` whose station answers commands on the data channel.
 
-    Every COMMAND message the client sends is an XZYH frame; sealed (or, with ``sealed``
-    False, clear) it is opened and handed to :attr:`station` (a
-    :class:`~.station.FakeStation`, its fields the scripts: ``params``, ``rows``,
-    ``guard_mode``, ``reply_to_settings``, ...). Its answers go back sealed under the
-    call's media key: on its channel 0 as COMMAND messages (``tag | iv | counter |
-    ciphertext``), else as NOTIFY messages (``tag | iv | ciphertext``). A frame in the
-    other form than ``sealed`` says, or another message type, is recorded in
-    :attr:`~FakeRtcServer.refused`. ``dump_on_connect`` sends the parameter dump unasked
-    once a data channel is up.
+    It takes a command only in the eufy app's form: a COMMAND message holding an XZYH
+    frame whose subheader byte 1 (header byte 0x0b) is 0, its body sealed under the
+    call's media key (``tag | iv | counter | ciphertext``; with ``sealed`` False, clear)
+    and an empty body always clear (the 16-byte header alone); a string command carries
+    the zero-filled public-key field after its P2P body. The opened command goes to
+    :attr:`station` (a :class:`~.station.FakeStation`, its fields the scripts:
+    ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``, ...). Anything else is
+    recorded in :attr:`~FakeRtcServer.refused` and not acted on.
+
+    Its answers on its channel 0 go back as COMMAND messages in clear (the
+    acknowledgement: header byte 0x0a :attr:`ack_version`, an ``int32le`` code first;
+    with ``empty_acks`` a code-0 one has no body), every other frame as a NOTIFY
+    message sealed with header byte 0x0a 10 (``tag | iv | ciphertext``; with ``sealed``
+    False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
+    channel is up.
     """
 
     sealed: bool = True
     dump_on_connect: bool = False
+    ack_version: int = 10
+    """Header byte 0x0a of an acknowledgement (its body is clear either way)."""
+    empty_acks: bool = False
     station: FakeStation = field(default_factory=_RtcBrain)
     commands: list[tuple[int, int, bytes]] = field(default_factory=list)
     """Every command taken: (frame type, subheader dev_type, plaintext)."""
+    command_headers: list[bytes] = field(default_factory=list)
+    """The 16-byte XZYH header of every command taken, as it came."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -636,7 +650,6 @@ class FakeRtcStation(FakeRtcServer):
             raise TypeError("FakeRtcStation.station must be built by the fake")
         self.station.rtc = self
         self.station.serial = self.serial
-        self._replies = 0
 
     @property
     def key(self) -> bytes:
@@ -665,16 +678,33 @@ class FakeRtcStation(FakeRtcServer):
         if message.msg_type != DataMsgType.COMMAND:
             self.refused.append(f"data-channel message type {message.msg_type}")
             return
+        data = message.payload
         try:
-            frame = decode_frame(message.payload)
-            sealed = is_sealed(message.payload)
-            if sealed != self.sealed:
+            frame = decode_frame(data)
+            sealed = is_sealed(data)
+            if frame.subheader[1] != 0:
+                self.refused.append(f"command header byte 0x0b {frame.subheader[1]}, not 0")
+                return
+            if len(data) == HEADER_LEN:
+                plain = b""
+            elif sealed != self.sealed:
                 self.refused.append(f"a {'sealed' if sealed else 'clear'} command")
                 return
-            plain = decrypt_command_reply(self.key, frame.payload) if sealed else frame.payload
+            else:
+                plain = decrypt_command_reply(self.key, frame.payload) if sealed else frame.payload
+            if sealed and not plain:
+                self.refused.append("a sealed empty body")
+                return
         except ProtocolError as exc:
             self.refused.append(f"command not opened: {exc}")
             return
+        if frame.type in STRING_CMDS:
+            key = plain[-STRING_KEY_FIELD_LEN:]
+            if len(plain) <= STRING_KEY_FIELD_LEN or any(key):
+                self.refused.append(f"string command {frame.type} without the key field")
+                return
+            plain = plain[:-STRING_KEY_FIELD_LEN]
+        self.command_headers.append(data[:HEADER_LEN])
         self.commands.append((frame.type, frame.subheader[2], plain))
         self.station._on_session_frame(frame.type, frame.subheader, plain)
 
@@ -682,18 +712,19 @@ class FakeRtcStation(FakeRtcServer):
         self, ftype: int, payload: bytes, subheader: bytes, channel: int
     ) -> None:
         """Send one station frame on the newest data channel: channel 0 as a COMMAND
-        message (a reply), any other as a NOTIFY message."""
+        message (an acknowledgement, clear), any other as a NOTIFY message."""
         if not self.device_channels:
             return
-        frame = encode_frame(ftype, payload, subheader)
-        reply = channel == 0
-        if self.sealed:
-            if reply:
-                frame = encrypt_command(self.key, frame, self._replies)
-                self._replies += 1
-            else:
+        ack = channel == 0
+        if ack:
+            if self.empty_acks and len(payload) >= 4 and not any(payload):
+                payload = b""
+            frame = encode_frame(ftype, payload, bytes([self.ack_version, *subheader[1:]]))
+        else:
+            frame = encode_frame(ftype, payload, subheader)
+            if self.sealed:
                 frame = _seal_notification(self.key, frame)
-        msg_type = DataMsgType.COMMAND if reply else DataMsgType.NOTIFY
+        msg_type = DataMsgType.COMMAND if ack else DataMsgType.NOTIFY
         with contextlib.suppress(CommunicationError):
             self.device_channels[-1].send_nowait(frame, msg_type=msg_type)
 

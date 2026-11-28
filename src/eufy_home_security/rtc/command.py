@@ -1,11 +1,10 @@
 """Command and notification encryption on an RTC call.
 
 Commands the client sends the station (in an RTCP APP packet or over the data
-channel) and the notifications and replies the station sends back are AES-128-GCM
-with the AAD ``b"eufy security"`` under the call's media key, the station's
-``crypto_key``. A command is an XZYH frame whose body is replaced by
-``tag | iv | counter | ciphertext``; a reply carries the same wrapper after its frame
-header, a notification ``tag | iv | ciphertext``.
+channel) and the notifications the station sends back are AES-128-GCM with the AAD
+``b"eufy security"`` under the call's media key, the station's ``crypto_key``. A
+command is an XZYH frame whose body is replaced by ``tag | iv | counter | ciphertext``,
+a notification carries ``tag | iv | ciphertext`` after its frame header.
 
 Declared (eufy app); not verified on hardware. Where the key comes from is inferred,
 not established: a HomeBase 3's CALL 200 carries no ``crypto_key``, only its

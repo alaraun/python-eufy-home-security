@@ -21,7 +21,12 @@ import pytest
 import eufy_home_security.p2p.session as session_module
 from eufy_home_security._logging import redact_serial
 from eufy_home_security.events import ConnectionChanged, DisconnectCause, Event, GuardModeChanged
-from eufy_home_security.exceptions import CloudError, StationUnreachableError, UnsupportedError
+from eufy_home_security.exceptions import (
+    CloudError,
+    StationUnreachableError,
+    StorageError,
+    UnsupportedError,
+)
 from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p.pppp import MsgType, encode_packet
 from eufy_home_security.p2p.session import (
@@ -79,6 +84,7 @@ class FakeLink:
     async def connect(self) -> CommandIdentity:
         self.up = True
         self.generation += 1
+        self._session._link_up(IDENTITY)
         return IDENTITY
 
     async def close(self) -> None:
@@ -397,6 +403,43 @@ def _p2p_session(station: FakeStation) -> StationSession:
     return StationSession(
         SYNTHETIC.station_sn, provider, host="127.0.0.1", port=station.discovery_port
     )
+
+
+class _FailingLatch:
+    """A stale-key latch whose save fails (a storage error) on every accepted handshake."""
+
+    def retry_blocked_for(self) -> float:
+        return 0.0
+
+    async def async_refreshed(self) -> None:
+        return None
+
+    async def async_accepted(self) -> None:
+        raise StorageError("disk full")
+
+
+async def test_a_failed_latch_save_leaves_the_commands_their_identity(
+    station: FakeStation,
+) -> None:
+    async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        provider,
+        host="127.0.0.1",
+        port=station.discovery_port,
+        key_refresh=_FailingLatch(),
+    )
+    try:
+        with pytest.raises(StorageError):
+            await session.async_connect()
+        assert session.connected
+        assert session._require_creds().account_id == SYNTHETIC.account_id
+        dump = await session.async_get_params()
+    finally:
+        await session.async_close()
+    assert 255 in dump.devices
 
 
 async def _wait_until(predicate: Any) -> None:
