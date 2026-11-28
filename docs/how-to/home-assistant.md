@@ -3726,13 +3726,16 @@ async def async_get_config_entry_diagnostics(hass, entry):
 - A non-empty `unclassified_sections` in the summary means the library is newer than the
   integration; it lists names only and is safe to show.
 - Add `eufy.skipped_devices` (`SkippedDevice(device_sn_redacted, reason)`: `bad_serial`,
-  `bad_did`, `webrtc_only`, `no_did`, `orphan`). A `bad_serial`, `bad_did`,
-  `webrtc_only` or `orphan` deserves a non-fixable repair issue; `bad_did` is a station
-  whose P2P id local P2P does not accept (the eufy app does not connect to it either),
-  and its paired devices are listed as `orphan`; `webrtc_only` is a station the eufy app
-  reaches only over its WebRTC path, whatever is paired to it (its thing description says
-  so: the HomeBase Professional S1 T9000, the NVR T8N00, the T7000 and the T8040), which
-  the library does not speak, and every device paired to it;
+  `bad_did`, `webrtc_only`, `rtc_unavailable`, `no_did`, `orphan`). A `bad_serial`,
+  `bad_did`, `webrtc_only` or `orphan` deserves a non-fixable repair issue; `bad_did` is a
+  station whose P2P id local P2P does not accept (the eufy app does not connect to it
+  either), and its paired devices are listed as `orphan`; `webrtc_only` is a station the
+  eufy app reaches only over its WebRTC path, whatever is paired to it (its thing
+  description says so: the HomeBase Professional S1 T9000, the NVR T8N00, the T7000 and
+  the T8040), whose device-list entry lacks the signaling inputs the library's WebRTC link
+  needs, and every device paired to it; `rtc_unavailable` is such a station the library
+  would serve over its WebRTC link with the opt-in (§ Manifest), and every device
+  paired to it;
   `no_did` is a device the library does not serve (a robot vacuum on the same account).
 - Add per station `dataclasses.asdict(station.stats())` (`SessionStats`): it carries no
   identifiers and needs no redaction. For "live view shows no picture", look at
@@ -3847,3 +3850,18 @@ ends. A device-list refresh that reaches `async_update_devices()` after the stop
 behind it during an unload) starts nothing; the next `async_start()` serves updates again.
 A cancel of the unload (an `asyncio.timeout` around the stop) raises at once while the
 clients still stop; a client stop that fails after it is logged as a warning.
+
+A station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040) is built
+only when the integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra
+installed (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls
+`aioice`). It is then a `Station` like any other: its session runs over the WebRTC data
+channel instead of P2P (commands, settings, parameters, history, events; it reconnects on
+its own), its `SessionStats.connects_by_path` counts `webrtc`, and live view, recordings
+and the P2P-only commands raise `UnsupportedError` before anything is sent, as does a
+feature its model's data grades unknown (the T9000's guard mode, say). The link is
+declared from the eufy app and not verified on hardware: offer it as an experimental
+option, off by default. Without the opt-in or the extra the station is in
+`skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed). With the
+opt-in, `async_station_choices` lists it after the LAN probe but never punches it
+through the P2P rendezvous servers (it has no P2P path). Its loggers are under
+`eufy_home_security.rtc`.

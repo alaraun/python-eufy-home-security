@@ -3,7 +3,9 @@
 The eufy app reaches some stations only over WebRTC: by its routing data the
 T8N00, T9000, T7000 and T8040 stations, and on some firmware it streams cameras behind
 other stations the same way (a T8215, T8223 or T8224 behind a HomeBase 3, for example). The
-library does not serve these stations yet. `eufy-security diagnose rtc` checks, on your
+library serves a station reached only over WebRTC on request (`--rtc`, the `rtc` extra;
+not verified on hardware, no media), and media over WebRTC not at all yet. `eufy-security
+diagnose rtc` checks, on your
 own station, how far the library's WebRTC client gets and what the station answers, so
 that support can be built on facts rather than guesses. It changes nothing.
 

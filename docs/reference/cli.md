@@ -24,6 +24,7 @@ lock-out. A tiny wrapper that sets `os.environ` and `execv`s the CLI is safer.
 | `--local-port N` | pin the selected station's local UDP port so a firewall can admit its replies by destination port (the station's source port changes every session). One port per station: use a different one for each |
 | `--country CC[,CC…]` | login country, ISO 3166 code; further comma-separated codes add extra countries (default: the host's IP country; see [cloud.md](../protocol/cloud.md#login-country)); anything but two-letter codes is a usage error |
 | `--region eu\|us` | log the login country in on this cloud region (default: its home region; every region while no country is known; see [the guide](../how-to/home-assistant.md#cloud-regions)) |
+| `--rtc` | serve a station the eufy app reaches only over WebRTC over the library's WebRTC link: commands, settings, parameters, history and events, no media (needs the `rtc` extra; declared, not verified on hardware). Without it such a station is skipped |
 | `--redact-serials` | mask serials in human output, e.g. before sharing it (full by default; log lines are always redacted) |
 | `-v` / `-vv` | INFO / DEBUG on stderr |
 | `--wire` | hexdumps of every datagram and cloud request (noisy; contains encrypted traffic) |

@@ -6,11 +6,15 @@ HomeBase 3 or T8025 in a firmware window (`station.app_uses_webrtc(device_sn)` e
 the app's rule). `eufy_home_security.rtc` holds that path up to a running data channel:
 the signaling wire format and its cryptography, the messages the client sends, the
 private call's `sdp_info`, command encryption, the RTCP APP command channel, the data
-channel's framing over KCP, RTP depacketizing, and the asyncio signaling client and
-session that bring a station's data channel up ([Client](#client), [Session](#session)).
-**No station uses them yet**, so these modules are internal and carry no public API;
-devices the app reaches only over WebRTC stay skipped (`webrtc_only`). ICE needs the
-optional `rtc` extra (`aioice` 0.15); everything else runs without it.
+channel's framing over KCP, RTP depacketizing, the asyncio signaling client and
+session that bring a station's data channel up ([Client](#client), [Session](#session)),
+and the station link that runs a station session's commands over that data channel
+([Station link](#station-link)). These modules carry no public API of their own. A
+station the eufy app reaches only over WebRTC is served over the station link only when
+the consumer opts in (`EufySecurity(..., rtc=True)`, CLI `--rtc`) and the optional `rtc`
+extra (`aioice` 0.15) is installed; otherwise it stays skipped (`rtc_unavailable`, or
+`webrtc_only` when its device-list entry lacks the signaling inputs). ICE needs the
+extra; everything else runs without it.
 
 Tags as in [README.md](README.md#verification-markers): **[verified]** for what ran
 against eufy's signaling server and a HomeBase 3 (T8030, fw 3.8.7.4), **[app]** for what
@@ -236,7 +240,11 @@ reconnects after a working connection go on until `close`, with no overall bound
 connect still running included. One leftover is aioice's: with a TURN server in the
 call, a cancel or close while candidates are gathered leaves aioice's TURN allocation
 running until its request times out, or its socket open when the server answers after
-it. No command is sent over the channel yet.
+it. Commands go over the channel through the [station link](#station-link).
+
+`on_connection` reports each connection of the session: None once a data channel is up
+(the first and every reconnect), and the cause when one is lost, before the reconnect
+wait; `close` reports nothing. `link_generation` counts the connections made.
 
 `on_step` reports each connect step as it begins (`ConnectStep`: discover, login, call,
 answer, ice, data_channel), with the data call from the answer on, so a caller can tell
@@ -332,10 +340,51 @@ KCP has sent a segment 20 times without an acknowledgement (the peer went away) 
 channel ends with `CommunicationError`. The eufy app can also run this channel over
 QUIC, chosen per call as [Session](#session) says **[app]**; only KCP is implemented.
 
+## Station link
+
+`rtc/link.py` `RtcLink` is the station session's link (`StationLink`, the role the P2P
+link plays for PPPP) for a station the eufy app reaches only over WebRTC **[app]**. The
+station session above it (requests, replies, parameters, history, events, the
+supervisor) is the same as over P2P; only the link differs:
+
+- **connect**: starts the `RtcSession` and waits for its data channel; while the
+  session is reconnecting by itself, waits for that (at most 60 s, a library bound). The
+  command identity (the station owner's account id and the user name the commands
+  carry) comes from the cloud, as for P2P; no P2P keys are loaded.
+- **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), sealed
+  as [Command encryption](#command-encryption) says. Whether a command is sealed is
+  decided per connection from the station's own frames: sealed until the station's first
+  frame, then as that frame was (a clear frame: clear commands). A clear command's
+  subheader names the plain cipher. The other route, commands carried in RTCP APP packets
+  on the media call ([Command channel](#command-channel)), raises `UnsupportedError`: the
+  media call is not implemented.
+- **inbound**: a COMMAND message (a reply, a receipt) reaches the session on its request
+  channel, a NOTIFY message (station state, events, parameter dumps) on its state
+  channel, each opened: a sealed frame is authenticated (`SecurityEvent.authenticated`),
+  a clear one is not. A frame that does not decode or open is counted
+  (`SessionStats.dropped_undecodable`) and dropped; any other message type is ignored.
+- **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
+  of its message; that is transport delivery, never success: only the station's reply
+  settles a command, as over P2P.
+- **loss**: a lost data channel fails the session's waiting requests at once
+  (`StationUnreachableError`) and marks the station disconnected; the `RtcSession`
+  reconnects on its own schedule, and the session's next connect adopts the new
+  connection and reads the parameters again.
+- **not applicable**: the P2P-only operations (the 1224 guard-mode scalar, live view,
+  recording download and playback, the snapshot trigger) raise `UnsupportedError` before
+  anything is sent; the session's P2P fields (host, DID, connect path) read None.
+  `SessionStats.connects_by_path` counts its connects under `webrtc`.
+
+The station's parameter dump is asked after link-up, as over P2P; the session waits for
+no unasked frame. The station link is declared from the eufy app and not verified on
+hardware.
+
 ## Open
 
 - media from a device the station serves over WebRTC (ICE, SDES-SRTP, the in-frame
   encryption) and a successful live open;
+- the station link against hardware: a command reply and a notification over the data
+  channel, and which stations send their frames clear;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
 - a command reply on the data channel;
