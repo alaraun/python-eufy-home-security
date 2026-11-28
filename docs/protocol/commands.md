@@ -13,7 +13,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 ```json
 {"account_id": "<owner user id>",
  "cmd": 1224,
- "mChannel": 0,
+ "mChannel": 255,
  "mValue3": 0,
  "payload": {"mode_type": 1, "user_name": "home-assistant"},
  "transaction": "1700000000000"}
@@ -23,7 +23,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 |---|---|
 | `account_id` | **the station owner's** user id, verbatim ([cloud.md](cloud.md)). Any other id is silently dropped. |
 | `cmd` | the CommandType |
-| `mChannel` | sub-device channel, 255 = station. The verified arm frame uses 0. |
+| `mChannel` | sub-device channel, 255 = station. A command to the station itself names 255 here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)); a HomeBase 3 answers its station-level commands the same with 0. |
 | `mValue3` | scalar slot. No verified payload-object command reads it. The media commands set it to the command id. |
 | `payload` | an object for nearly every command. **A list for `1308`.** |
 | `transaction` | optional string, usually epoch milliseconds, echoed in replies |
@@ -129,7 +129,7 @@ that serves reads, and do not resend into a stall — each resend queues again.
 ## Arming (1224) **[verified]**
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1224, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1224, "mChannel": 255, "mValue3": 0,
  "payload": {"mode_type": <mode>, "user_name": "<free text>"}}
 ```
 
@@ -464,7 +464,7 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
 ## Event database (1306) **[verified]**
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1306, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1306, "mChannel": 255, "mValue3": 0,
  "payload": {"cmd": 10000, "table": "history_record_info", "transaction": "<ms>",
    "payload": {"count": 100, "device_info": [{"device_sn": "T8160XXXXXXXXXXX"}],
      "start_date": "20260101", "end_date": "20260107", "start_time": "20260101000000",
@@ -535,7 +535,7 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
 ## Image fetch (1308) **[verified]**
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1308, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1308, "mChannel": 255, "mValue3": 0,
  "payload": [{"file": "/zx/hdd_data0/Camera00/<...>/snapshort.jpg"}], "transaction": "<any>"}
 ```
 
@@ -569,7 +569,7 @@ The app's HDD screen, reproduced by the library (read-only), with the handler's
 parameters:
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1307, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1307, "mChannel": 255, "mValue3": 0,
  "payload": {"cmd": 11001, "version": 0, "mChannel": 255}}
 ```
 
@@ -660,7 +660,7 @@ not been seen.
 A HomeBase 2 from firmware 3.3.7.7 is asked `APP_CMD_GET_HUB_STORAGE_INFO` (55000):
 
 ```json
-{"account_id": "<owner user id>", "cmd": 55000, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 55000, "mChannel": 255, "mValue3": 0,
  "payload": {"account_id": "<owner user id>", "type": 1, "value": 0}}
 ```
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -106,6 +106,14 @@ class RequestCore(Protocol):
     async def async_connect(self) -> None: ...
 
     def _require_creds(self) -> P2PCredentials: ...
+
+    def _station_msg(
+        self,
+        command: int,
+        payload: Mapping[str, Any] | Sequence[Any],
+        *,
+        transaction: str | None = None,
+    ) -> bytes: ...
 
     def _send_secure(
         self,

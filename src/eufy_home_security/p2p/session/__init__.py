@@ -211,9 +211,9 @@ STILL_FETCH_TIMEOUT = 12.0
 """A still (1308) download's wait."""
 COMMAND_RESEND_AFTER = 1.5
 #: The subheader channel (byte 2) of a station-level command: a 1350 command to the
-#: station, a JSON-text frame other than 1204/1271, a string command, the parameter query
-#: and an empty-body query. 255, as the eufy app sends them (see
-#: docs/protocol/p2p-transport.md § Subheader).
+#: station (also its body's ``mChannel``), a JSON-text frame other than 1204/1271, a string
+#: command, the parameter query and an empty-body query. 255, as the eufy app sends them
+#: (see docs/protocol/p2p-transport.md § Subheader).
 STATION_HEADER_CHANNEL: Final = STATION_CHANNEL
 RSA_RESULT_WINDOW = 35.0
 """How long (seconds) after a send on an RSA session a channel-0 frame of the sent type
@@ -1223,7 +1223,7 @@ class StationSession:
                 return self._p2p._send_request(CMD_SET_ARMING, frame, self._require_transport())
 
         else:
-            body = device_msg(creds.account_id, CMD_SET_ARMING, arm_payload(mode, creds.user_name))
+            body = self._station_msg(CMD_SET_ARMING, arm_payload(mode, creds.user_name))
 
             def send_once() -> int:
                 return self._send_secure(body)
@@ -1963,11 +1963,8 @@ class StationSession:
         timeout = _or(timeout, STORAGE_TIMEOUT)
         await self.async_connect()
         creds = self._require_creds()
-        body = device_msg(
-            creds.account_id,
-            command,
-            dict(payload(creds.account_id)),
-            transaction=str(int(time.time() * 1000)),
+        body = self._station_msg(
+            command, dict(payload(creds.account_id)), transaction=str(int(time.time() * 1000))
         )
 
         def match(inbound: Inbound) -> StorageInfo | None:
@@ -2046,7 +2043,6 @@ class StationSession:
         """List the station's own event records (dates are ``YYYYMMDD``)."""
         timeout = _or(timeout, HISTORY_QUERY_TIMEOUT)
         await self.async_connect()
-        creds = self._require_creds()
         payload = database_query_payload(
             device_sns,
             start_date,
@@ -2055,7 +2051,7 @@ class StationSession:
             table=table,
             transaction=str(int(time.time() * 1000)),
         )
-        body = device_msg(creds.account_id, CMD_DATABASE, payload)
+        body = self._station_msg(CMD_DATABASE, payload)
 
         def match(inbound: Inbound) -> list[dict[str, Any]] | None:
             if inbound.type != FrameType.DB_SYNC or (obj := inbound.json()) is None:
@@ -2081,7 +2077,7 @@ class StationSession:
         """
         timeout = _or(timeout, HISTORY_QUERY_TIMEOUT)
         await self.async_connect()
-        creds = self._require_creds()
+        self._require_creds()
 
         def match(inbound: Inbound) -> EventSummary | None:
             if inbound.type != FrameType.DB_SYNC or (obj := inbound.json()) is None:
@@ -2109,7 +2105,7 @@ class StationSession:
         def send() -> None:
             transaction = str(int(time.time() * 1000))
             payload = event_count_payload(transaction)
-            self._send_secure(device_msg(creds.account_id, CMD_DATABASE, payload))
+            self._send_secure(self._station_msg(CMD_DATABASE, payload))
 
         async with self._op("event count"):
             summary = await self._request_resending(
@@ -2273,10 +2269,7 @@ class StationSession:
         """
         timeout = _or(timeout, STILL_FETCH_TIMEOUT)
         await self.async_connect()
-        creds = self._require_creds()
-        body = device_msg(
-            creds.account_id, CMD_DATABASE_IMAGE, image_request_payload(path), transaction=path
-        )
+        body = self._station_msg(CMD_DATABASE_IMAGE, image_request_payload(path), transaction=path)
 
         def match(inbound: Inbound) -> bytes | None:
             if inbound.type != FrameType.MEDIA_DOWNLOAD or (obj := inbound.json()) is None:
@@ -3590,6 +3583,24 @@ class StationSession:
             conn_init_min_len=CONN_INIT_MIN_LEN,
             conn_init_max_len=CONN_INIT_MAX_LEN,
             rsa_result_window=RSA_RESULT_WINDOW,
+        )
+
+    def _station_msg(
+        self,
+        command: int,
+        payload: Mapping[str, Any] | Sequence[Any],
+        *,
+        transaction: str | None = None,
+    ) -> bytes:
+        """A 1350 command body to the station itself (:func:`~..messages.device_msg`): its
+        ``mChannel`` is :data:`STATION_HEADER_CHANNEL`, the subheader channel
+        :meth:`_send_secure` sends it with, as the app's body names its header channel."""
+        return device_msg(
+            self._require_creds().account_id,
+            command,
+            payload,
+            channel=STATION_HEADER_CHANNEL,
+            transaction=transaction,
         )
 
     def _send_secure(

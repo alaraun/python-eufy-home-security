@@ -1230,7 +1230,8 @@ async def test_setting_without_reply_is_delivered_not_applied(station: FakeStati
 async def test_a_command_names_its_device_channel_in_the_subheader(
     station: FakeStation, channel: int, header: int
 ) -> None:
-    """Byte 2 of a 1350 command carries the device's channel, 255 for the station."""
+    """Byte 2 of a 1350 command carries the device's channel, 255 for the station; the
+    body's ``mChannel`` names the same channel."""
     station.reply_to_settings = True
     session = make_session(station, Provider(station))
     try:
@@ -1240,6 +1241,7 @@ async def test_a_command_names_its_device_channel_in_the_subheader(
     finally:
         await session.async_close()
     assert station.received_header_channels == [header]
+    assert [o["mChannel"] for o in station.received] == [channel]
 
 
 @pytest.mark.parametrize(("channel", "header"), [(1, 1), (STATION_CHANNEL, 0xFF)])
@@ -1307,6 +1309,30 @@ async def test_a_station_level_request_names_the_station_header_channel(
     headers = station.received_frame_headers
     assert frame_type in {ftype for ftype, _ in headers}
     assert {header for _, header in headers} == {0xFF}
+
+
+@pytest.mark.parametrize(
+    "request_name",
+    [n for n, (_, ftype) in _STATION_REQUESTS.items() if ftype == FrameType.CMD_TRANSFER],
+)
+async def test_a_station_level_command_names_the_station_in_its_body(
+    station: FakeStation, short_settle: None, request_name: str
+) -> None:
+    """A 1350 command to the station itself names the subheader's 255 in ``mChannel`` too."""
+    call, _ = _STATION_REQUESTS[request_name]
+    station.images["/zx/crop.jpg"] = b"\xff\xd8jpeg-bytes\xff\xd9"
+    station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": 1}}
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        station.received.clear()
+        station.received_header_channels.clear()
+        await call(session)
+    finally:
+        await session.async_close()
+    assert station.received
+    assert [o["mChannel"] for o in station.received] == station.received_header_channels
+    assert {o["mChannel"] for o in station.received} == {0xFF}
 
 
 async def test_a_recording_open_names_no_camera_in_the_subheader(station: FakeStation) -> None:
