@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Final, NamedTuple
 
 from ..cloud.models import CloudDevice
-from ..models import ValueSource
+from ..devices.types import addressed_as_station
+from ..models import STATION_CHANNEL, ValueSource
 
 _NOT_PAIRED: Final = "the device is not paired to this station"
 
@@ -16,6 +17,22 @@ def own_channel(device: CloudDevice) -> int | None:
     if not device.is_standalone:
         return None
     return 0 if device.channel is None else device.channel
+
+
+#: The channel the eufy app names for a device whose cloud entry carries no
+#: ``device_channel``.
+MISSING_CHANNEL: Final = -1
+
+
+def command_channel(device: CloudDevice) -> int:
+    """The channel a command to the station ``device`` itself names (subheader byte 2,
+    and a 1350 body's ``mChannel``), as the eufy app picks it: 255 for a model it
+    addresses as a station (:func:`~..devices.types.addressed_as_station`), else the
+    device's own ``device_channel``, :data:`MISSING_CHANNEL` when the cloud gives none.
+    """
+    if addressed_as_station(device.device_sn):
+        return STATION_CHANNEL
+    return MISSING_CHANNEL if device.channel is None else device.channel
 
 
 class ParamReport(NamedTuple):

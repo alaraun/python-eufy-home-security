@@ -15,6 +15,7 @@ from eufy_home_security.devices.types import (
     ON_DEMAND_EVIDENCE,
     SERIAL_PRODUCT_CODES,
     DeviceKind,
+    addressed_as_station,
     connects_on_demand,
     model_for_serial,
     product_name,
@@ -62,6 +63,21 @@ def test_model_for_serial_unknown(serial: str) -> None:
 )
 def test_serial_prefix(serial: str, prefix: str | None) -> None:
     assert serial_prefix(serial) == prefix
+
+
+@pytest.mark.parametrize(
+    ("serial", "station"),
+    [
+        ("T8030P0000000000", True),  # HomeBase 3
+        ("T8N00P0000000000", True),  # NVR
+        (" t8010p0000000000", True),  # read by its prefix
+        ("T8024P0000000000", False),  # filed under HomeBase, not on the app's list
+        ("T8170P0000000000", False),  # a standalone camera
+        ("T80", False),
+    ],
+)
+def test_the_app_addresses_the_models_it_lists_as_stations(serial: str, station: bool) -> None:
+    assert addressed_as_station(serial) is station
 
 
 def test_model_for_serial_fixture(station_sn: str) -> None:

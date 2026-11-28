@@ -270,7 +270,7 @@ class HistoryQueries:
         well.
         """
         await self._core.async_connect()
-        self._core._require_creds()
+        creds = self._core._require_creds()
         sent: set[str] = set()
 
         def send() -> None:
@@ -292,7 +292,9 @@ class HistoryQueries:
                 payload = history_query_payload(
                     *dates, count=page_size, start_id=start_id, transaction=transaction
                 )
-            self._core._send_secure(self._core._station_msg(CMD_DATABASE, payload))
+            self._core._send_secure(
+                self._core._station_msg(creds.account_id, CMD_DATABASE, payload)
+            )
 
         def match(inbound: Inbound) -> tuple[list[HistoryRecord], int | None] | None:
             if inbound.type != FrameType.DB_SYNC or (obj := inbound.json()) is None:

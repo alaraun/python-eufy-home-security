@@ -211,7 +211,7 @@ from ..recordings import DetectionRecording, DetectionRecordingState, Recordings
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
 from .activity import StationActivity
 from .alarms import AlarmWaits, StationAlarms
-from .base import _NOT_PAIRED, ParamReport, own_channel
+from .base import _NOT_PAIRED, ParamReport, command_channel, own_channel
 from .configuration import ConfigRules, StationConfiguration
 from .garage import StationGarage
 from .history import StationHistory
@@ -1910,11 +1910,15 @@ class Station:
         Only this station's own entry counts (a hub's paired devices report through the hub,
         :meth:`update_sub_devices` takes their records); an entry of another serial changes
         nothing.
+
+        The record also sets the session's
+        :attr:`~..p2p.session.StationSession.command_channel` (:func:`~.base.command_channel`).
         """
         if device.device_sn != self.serial:
             return 0
         old, self.device = self.device, device
         self.session.expect_channels = self.channels
+        self.session.command_channel = command_channel(device)
         if device.main_sw_version != old.main_sw_version:
             # A paired device's per-mode settings follow config_support's firmware gate.
             self._settings_memo.clear()

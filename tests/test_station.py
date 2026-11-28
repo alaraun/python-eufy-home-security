@@ -130,6 +130,7 @@ from eufy_home_security.station import (
     station_block_aliases,
     station_channels,
 )
+from eufy_home_security.station.base import MISSING_CHANNEL, command_channel
 from eufy_home_security.storage import MemoryStore, SessionCache
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import (
@@ -2857,6 +2858,51 @@ async def test_a_standalone_station_is_its_own_device_on_its_channel() -> None:
     finally:
         await station.session.async_close()
         fake.stop()
+
+
+def _own_station(prefix: str, *, parent: str | None, channel: int | None) -> CloudDevice:
+    """A device of ``prefix`` that is its own station: ``parent`` "own" names itself."""
+    serial = prefix + SYNTHETIC.station_sn[5:]
+    return CloudDevice(
+        device_sn=serial,
+        station_sn=serial if parent == "own" else parent,
+        p2p_did=SYNTHETIC.did,
+        device_type=0,
+        channel=channel,
+        name="station",
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefix", "parent", "channel", "expected"),
+    [
+        ("T8030", None, 0, STATION_CHANNEL),  # a HomeBase 3
+        ("T8N00", "own", 0, STATION_CHANNEL),  # on the app's list, also naming itself
+        ("T8170", "own", 0, 0),  # a standalone camera
+        ("T817L", "own", 3, 3),  # its own channel, whatever it is
+        ("T8170", "own", None, MISSING_CHANNEL),  # the cloud gives no channel
+        ("T8024", None, 0, 0),  # a hub kind the app does not list
+    ],
+)
+def test_a_command_to_the_station_names_255_only_for_a_listed_model(
+    prefix: str, parent: str | None, channel: int | None, expected: int
+) -> None:
+    assert command_channel(_own_station(prefix, parent=parent, channel=channel)) == expected
+
+
+def test_a_cloud_record_sets_the_sessions_command_channel() -> None:
+    async def creds(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        raise AssertionError("nothing connects")
+
+    device = _own_station("T8170", parent="own", channel=2)
+    session = StationSession(device.device_sn, creds)
+    station = Station(device, session)
+    assert session.command_channel == STATION_CHANNEL  # the session's default
+    station.apply_cloud_device(device)
+    assert session.command_channel == 2
+    other = _own_station("T8171", parent="own", channel=5)
+    station.apply_cloud_device(other)  # another serial's record changes nothing
+    assert session.command_channel == 2
 
 
 @pytest.fixture

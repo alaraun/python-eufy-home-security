@@ -23,7 +23,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 |---|---|
 | `account_id` | **the station owner's** user id, verbatim ([cloud.md](cloud.md)). Any other id is silently dropped. |
 | `cmd` | the CommandType |
-| `mChannel` | sub-device channel, 255 = station. A command to the station itself names 255 here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)); a HomeBase 3 answers its station-level commands the same with 0. |
+| `mChannel` | sub-device channel, 255 = station. A command to the station itself names the same channel here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)): 255 for a HomeBase-class station (the examples below), a standalone device's own channel (normally 0). A HomeBase 3 answers its station-level commands the same with 0. |
 | `mValue3` | scalar slot. No verified payload-object command reads it. The media commands set it to the command id. |
 | `payload` | an object for nearly every command. **A list for `1308`.** |
 | `transaction` | optional string, usually epoch milliseconds, echoed in replies |
@@ -59,8 +59,8 @@ Serialize compactly (no spaces). This is the app's command shape
 Every GCM frame the station takes from channel 0 — a `0x0546` command or the `0x044F`
 parameter query — is answered on channel 0 with one frame **of the request's own
 type**, 132 bytes, GCM-tagged (subheader `08 00 <dev_type> 00 01 00`, byte 2 the
-request's own subheader channel: `08 00 FF 00 01 00` for the query and a station-level
-command). It is **not ciphertext**: an `int32le` code
+request's own subheader channel: `08 00 FF 00 01 00` for the query and a command to a
+HomeBase itself). It is **not ciphertext**: an `int32le` code
 followed by 128 zero bytes. A T8170 standalone camera (fw 3.3.5.4) answers the query
 with the same code in **36 bytes** (32 zero bytes, subheader `08 02 FF 08 01 00`); the
 library takes both lengths (`RECEIPT_LENS`).

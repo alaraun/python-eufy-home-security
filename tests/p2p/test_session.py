@@ -169,9 +169,9 @@ def short_settle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
 
 
-def make_session(station: FakeStation, provider: Provider) -> StationSession:
+def make_session(station: FakeStation, provider: Provider, **kwargs: Any) -> StationSession:
     return StationSession(
-        SYNTHETIC.station_sn, provider, host="127.0.0.1", port=station.discovery_port
+        SYNTHETIC.station_sn, provider, host="127.0.0.1", port=station.discovery_port, **kwargs
     )
 
 
@@ -1244,14 +1244,21 @@ async def test_a_command_names_its_device_channel_in_the_subheader(
     assert [o["mChannel"] for o in station.received] == [channel]
 
 
-@pytest.mark.parametrize(("channel", "header"), [(1, 1), (STATION_CHANNEL, 0xFF)])
+@pytest.mark.parametrize(
+    ("channel", "command_channel", "header"),
+    [(1, STATION_CHANNEL, 1), (STATION_CHANNEL, STATION_CHANNEL, 0xFF), (STATION_CHANNEL, 0, 0)],
+)
 async def test_a_resent_command_names_the_same_subheader_channel(
-    station: FakeStation, monkeypatch: pytest.MonkeyPatch, channel: int, header: int
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    channel: int,
+    command_channel: int,
+    header: int,
 ) -> None:
     """A command sent again for want of a receipt or ACK keeps its subheader channel."""
     monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.05)
     station.unanswered_commands = {1277}
-    session = make_session(station, Provider(station))
+    session = make_session(station, Provider(station), command_channel=command_channel)
     try:
         await session.async_connect()
         monkeypatch.setattr(session._link, "acked", lambda _indices, _channel=0: False)
@@ -1333,6 +1340,96 @@ async def test_a_station_level_command_names_the_station_in_its_body(
     assert station.received
     assert [o["mChannel"] for o in station.received] == station.received_header_channels
     assert {o["mChannel"] for o in station.received} == {0xFF}
+
+
+_STATION_COMMANDS = [
+    n for n, (_, ftype) in _STATION_REQUESTS.items() if ftype == FrameType.CMD_TRANSFER
+]
+
+
+async def _send_station_command(session: StationSession) -> object:
+    return await session.async_send_command(1277, payload={"night_sion": 1}, timeout=0.5)
+
+
+@pytest.mark.parametrize(("command_channel", "header"), [(0, 0), (3, 3), (-1, 0xFF)])
+@pytest.mark.parametrize("request_name", [*_STATION_COMMANDS, "command"])
+async def test_a_standalone_session_names_its_own_channel_in_station_commands(
+    station: FakeStation, short_settle: None, request_name: str, command_channel: int, header: int
+) -> None:
+    """A 1350 command to a standalone device itself names the device's channel in byte 2
+    and ``mChannel``; a device without a channel (-1) has 255 in byte 2 and -1 in the body."""
+    call = (
+        _send_station_command if request_name == "command" else _STATION_REQUESTS[request_name][0]
+    )
+    station.images["/zx/crop.jpg"] = b"\xff\xd8jpeg-bytes\xff\xd9"
+    station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": 1}}
+    session = make_session(station, Provider(station), command_channel=command_channel)
+    try:
+        await session.async_connect()
+        station.received.clear()
+        station.received_header_channels.clear()
+        await call(session)
+    finally:
+        await session.async_close()
+    assert station.received
+    assert {o["mChannel"] for o in station.received} == {command_channel}
+    assert set(station.received_header_channels) == {header}
+
+
+async def test_a_standalone_session_still_names_255_where_the_app_always_does(
+    station: FakeStation, short_settle: None
+) -> None:
+    """The parameter query, an empty-body query, a string command and a JSON-text frame
+    carry 255 in byte 2 on a standalone session too."""
+    station.sd_info = (0, 8000, 2000)
+    session = make_session(station, Provider(station), command_channel=0)
+    try:
+        await session.async_connect()
+        station.received_frame_headers.clear()
+        await session.async_get_params()
+        await session.async_get_sd_info()
+        await session.async_send_string_command(1215, "JST-9|1.1307", channel=0)
+        await session.async_send_json_frame(1256, lambda account: b'{"a":1}', timeout=0.5)
+    finally:
+        await session.async_close()
+    assert set(station.received_frame_headers) == {
+        (FrameType.PARAM_NOTIFY, 0xFF),
+        (CMD_SD_INFO, 0xFF),
+        (1215, 0xFF),
+        (1256, 0xFF),
+    }
+
+
+async def test_a_command_to_a_paired_device_keeps_its_channel_on_any_session(
+    station: FakeStation,
+) -> None:
+    """Only the station's own 255 is replaced by the session's command channel."""
+    station.reply_to_settings = True
+    session = make_session(station, Provider(station), command_channel=0)
+    try:
+        await session.async_send_command(1277, channel=2, payload={"night_sion": 1})
+    finally:
+        await session.async_close()
+    assert station.received_header_channels == [2]
+    assert [o["mChannel"] for o in station.received] == [2]
+
+
+@pytest.mark.parametrize("channel", [-2, 256, True, "0"])
+def test_a_command_channel_outside_minus_one_to_255_is_refused(channel: object) -> None:
+    kwargs: dict[str, Any] = {"command_channel": channel}
+    with pytest.raises(ValueError, match="command_channel"):
+        StationSession(SYNTHETIC.station_sn, Provider(FakeStation()), **kwargs)
+    session = StationSession(SYNTHETIC.station_sn, Provider(FakeStation()))
+    with pytest.raises(ValueError, match="command_channel"):
+        session.command_channel = channel  # type: ignore[assignment]
+    assert session.command_channel == STATION_CHANNEL
+
+
+@pytest.mark.parametrize("channel", [-1, 0, 255])
+def test_a_command_channel_from_minus_one_to_255_is_taken(channel: int) -> None:
+    session = StationSession(SYNTHETIC.station_sn, Provider(FakeStation()), command_channel=channel)
+    assert session.command_channel == channel
+    assert session._short_lived_session().command_channel == channel
 
 
 async def test_a_recording_open_names_no_camera_in_the_subheader(station: FakeStation) -> None:

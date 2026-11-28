@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import Final
 
 from ._model_names_data import MODEL_NAMES
-from .app_models import APP_MODELS, APP_VERSION
+from .app_models import APP_MODELS, APP_STATIONS, APP_VERSION
 from .support import Evidence, Support
 
 SERIAL_PREFIX_LEN: Final = 5
@@ -306,6 +306,15 @@ def serial_prefix(serial: str) -> str | None:
     ``None`` for a serial shorter than a prefix."""
     prefix = serial.strip().upper()[:SERIAL_PREFIX_LEN]
     return prefix if len(prefix) == SERIAL_PREFIX_LEN else None
+
+
+def addressed_as_station(serial: str) -> bool:
+    """Whether the eufy app addresses the device ``serial`` as a station (a HomeBase, an
+    NVR): its prefix is in :data:`~.app_models.APP_STATIONS`, generated from the app.
+    A command to such a station itself names channel 255; to any other device that is
+    its own station (a standalone camera), the device's own channel.
+    """
+    return serial_prefix(serial) in APP_STATIONS
 
 
 def model_for_serial(serial: str) -> DeviceModel | None:

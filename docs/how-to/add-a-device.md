@@ -51,7 +51,11 @@ Every product the eufy app names is already in the model list, *declared*:
 parent in a category tree: `T8162` → `BatteryCamera` → `Camera`), its model constants
 (one constant per serial prefix, e.g. `CAMERA2C = "T8113"`), its device-type map and the
 `TYPE_*` ints that map refers to, and writes `devices/app_models.py`: one row per prefix
-any of them names, with the product's categories (`DeviceModel.categories`).
+any of them names, with the product's categories (`DeviceModel.categories`). A fifth
+input, the app's station check (the source of the function that tells a station by its
+serial prefix), gives `APP_STATIONS`: the prefixes whose station gets channel 255 in a
+command to the station itself (`devices.types.addressed_as_station`); any other device
+that is its own station gets its own channel.
 
 The kind is the product's category in the app, which decides whether the app shows a
 camera card and opens a live view. The nearest category that names a kind wins:
@@ -71,14 +75,15 @@ with each app release, from that build's source files:
 ```
 uv run python scripts/gen_app_models.py --device-config <device configuration JSON> \
     --constants <model constants file> --type-map <device-type map file> \
-    --device-types <device-type ints file> --app-version <X.Y.Z>
+    --device-types <device-type ints file> --station-check <station check source> \
+    --app-version <X.Y.Z>
 uv run python scripts/gen_device_matrix.py
 ```
 
 `--app-version` is required: it names the app build in the module and every row's
-evidence. The generator writes nothing (exit 1) when the inputs give no models, or
-fewer than 90 % of the rows the committed module holds; pass `--allow-shrink` when a
-smaller list is expected.
+evidence. The generator writes nothing (exit 1) when the inputs give no models or no
+station prefix, or fewer than 90 % of the rows the committed module holds; pass
+`--allow-shrink` when a smaller list is expected.
 
 A hand-written entry in `types.py` wins over the generated one. Write one when a model
 has more than the app's tables give: a curated name, an observed `device_type`, or

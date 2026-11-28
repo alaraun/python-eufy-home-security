@@ -109,6 +109,7 @@ class RequestCore(Protocol):
 
     def _station_msg(
         self,
+        account_id: str,
         command: int,
         payload: Mapping[str, Any] | Sequence[Any],
         *,
@@ -120,7 +121,7 @@ class RequestCore(Protocol):
         plaintext: bytes,
         *,
         frame_type: int = FrameType.CMD_TRANSFER,
-        dev_type: int = ...,
+        dev_type: int | None = None,
         flag: int = 0,
     ) -> int: ...
 
