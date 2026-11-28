@@ -104,6 +104,7 @@ from eufy_home_security.p2p.session import (
 from eufy_home_security.p2p.session.core import Inbound, _receipt_error
 from eufy_home_security.p2p.session.media_stream import MediaStream
 from eufy_home_security.p2p.session.param_state import ParamOrigin
+from eufy_home_security.p2p.storage_info import CMD_SD_INFO
 from eufy_home_security.p2p.transport import PPPPTransport
 from eufy_home_security.p2p.xzyh import Frame, FrameCipher, FrameType
 from eufy_home_security.recordings import RecordingRef, decode_ref, encode_ref
@@ -1138,7 +1139,7 @@ async def test_a_string_command_carries_its_number_and_logs_no_coordinates(
     assert station.string_numbers == [1]
     assert station.string_dev_types == [0xFF]
     assert "tx string cmd 1414 ch0 number 1" in caplog.text
-    assert "tx JSON frame 1404 ch0" in caplog.text
+    assert "tx JSON frame 1404 ch255" in caplog.text
     for secret in ("59.437", "24.7536", station.account_id):
         assert secret not in caplog.text
 
@@ -1168,7 +1169,7 @@ async def test_a_string_body_is_hexdumped_masked_in_the_wire_log(
         assert secret.encode().hex() not in caplog.text
 
 
-@pytest.mark.parametrize(("header", "sent"), [(None, 0), (3, 3), (0xFF, 0xFF)])
+@pytest.mark.parametrize(("header", "sent"), [(None, 0xFF), (3, 3), (0, 0)])
 async def test_a_json_frame_names_the_header_channel_it_is_given(
     station: FakeStation, header: int | None, sent: int
 ) -> None:
@@ -1225,11 +1226,11 @@ async def test_setting_without_reply_is_delivered_not_applied(station: FakeStati
     assert [o["cmd"] for o in station.received] == [1277, 1277]  # never resent
 
 
-@pytest.mark.parametrize(("channel", "header"), [(0, 0), (1, 1), (STATION_CHANNEL, 0)])
+@pytest.mark.parametrize(("channel", "header"), [(0, 0), (1, 1), (STATION_CHANNEL, 0xFF)])
 async def test_a_command_names_its_device_channel_in_the_subheader(
     station: FakeStation, channel: int, header: int
 ) -> None:
-    """Byte 2 of a 1350 command carries the device's channel; a station-wide one keeps 0."""
+    """Byte 2 of a 1350 command carries the device's channel, 255 for the station."""
     station.reply_to_settings = True
     session = make_session(station, Provider(station))
     try:
@@ -1239,6 +1240,86 @@ async def test_a_command_names_its_device_channel_in_the_subheader(
     finally:
         await session.async_close()
     assert station.received_header_channels == [header]
+
+
+@pytest.mark.parametrize(("channel", "header"), [(1, 1), (STATION_CHANNEL, 0xFF)])
+async def test_a_resent_command_names_the_same_subheader_channel(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, channel: int, header: int
+) -> None:
+    """A command sent again for want of a receipt or ACK keeps its subheader channel."""
+    monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.05)
+    station.unanswered_commands = {1277}
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        monkeypatch.setattr(session._link, "acked", lambda _indices, _channel=0: False)
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_send_command(
+                1277, channel=channel, payload={"night_sion": 1, "channel": channel}, timeout=0.3
+            )
+    finally:
+        await session.async_close()
+    assert station.received_header_channels == [header, header]
+
+
+async def _list_history(session: StationSession) -> object:
+    return await session.async_list_history("20260916")
+
+
+async def _set_guard_mode(session: StationSession) -> object:
+    return await session.async_set_guard_mode(GuardMode.HOME)
+
+
+_STATION_REQUESTS: dict[str, tuple[Callable[[StationSession], Any], int]] = {
+    "parameter query": (lambda s: s.async_get_params(), FrameType.PARAM_NOTIFY),
+    "guard mode": (_set_guard_mode, FrameType.CMD_TRANSFER),
+    "storage": (lambda s: s.async_get_storage(), FrameType.CMD_TRANSFER),
+    "medium info": (lambda s: s.async_get_sd_info(), CMD_SD_INFO),
+    "events": (
+        lambda s: s.async_query_events([SYNTHETIC.camera_sn], "20260101", "20260102"),
+        FrameType.CMD_TRANSFER,
+    ),
+    "event summary": (
+        lambda s: s.async_event_summary(SYNTHETIC.camera_sn),
+        FrameType.CMD_TRANSFER,
+    ),
+    "still": (lambda s: s.async_fetch_still("/zx/crop.jpg"), FrameType.CMD_TRANSFER),
+    "history": (_list_history, FrameType.CMD_TRANSFER),
+}
+
+
+@pytest.mark.parametrize("request_name", list(_STATION_REQUESTS))
+async def test_a_station_level_request_names_the_station_header_channel(
+    station: FakeStation, short_settle: None, request_name: str
+) -> None:
+    """Every frame of a request to the station itself carries 255 in subheader byte 2."""
+    call, frame_type = _STATION_REQUESTS[request_name]
+    station.sd_info = (0, 8000, 2000)
+    station.images["/zx/crop.jpg"] = b"\xff\xd8jpeg-bytes\xff\xd9"
+    station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": 1}}
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        station.received_frame_headers.clear()
+        await call(session)
+    finally:
+        await session.async_close()
+    headers = station.received_frame_headers
+    assert frame_type in {ftype for ftype, _ in headers}
+    assert {header for _, header in headers} == {0xFF}
+
+
+async def test_a_recording_open_names_no_camera_in_the_subheader(station: FakeStation) -> None:
+    """A 1350 recording open keeps 0 in subheader byte 2; the camera is in its JSON."""
+    session = make_session(station, Provider(station))
+    try:
+        stream = await session.async_open_recording("/zx/clip.zxvideo", 1, idle_timeout=1.0)
+        assert [frame async for frame in stream]
+    finally:
+        await session.async_close()
+    opened = next(i for i, o in enumerate(station.received) if o["cmd"] == 1025)
+    assert station.received[opened]["mChannel"] == 1
+    assert station.received_header_channels[opened] == 0
 
 
 async def test_a_late_not_handled_receipt_is_awaited_and_raised(
@@ -4754,7 +4835,7 @@ async def test_session_run_recipe_unsupported(
     orig_send_receipt = station.send_receipt
 
     def drop_or_change_receipt(
-        ftype: int, code: int, *, dev_type: int = 0, delay: float = 0.0
+        ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
     ) -> None:
         if ftype == FrameType.DOORBELL_PAYLOAD and code == 0:
             code = -108

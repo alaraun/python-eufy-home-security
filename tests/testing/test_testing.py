@@ -459,6 +459,38 @@ async def test_a_paired_cameras_command_under_subheader_0_gets_only_receipt_108(
     assert fake.zoom_writes == []
 
 
+@pytest.mark.parametrize("header", [0xFF, 0])
+async def test_a_receipt_echoes_the_requests_subheader_channel(
+    fake: FakeStation, header: int
+) -> None:
+    """Byte 2 of a command receipt repeats the request's subheader channel, as a HomeBase 3's."""
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
+    )
+    try:
+        await session.async_connect()
+        waiter = session._add_waiter(
+            lambda inbound: (
+                inbound.frame.subheader[2]
+                if inbound.type == FrameType.CMD_TRANSFER and inbound.receipt() is not None
+                else None
+            )
+        )
+        query = device_msg(SYNTHETIC.account_id, 1307, {"cmd": 11001}, channel=255)
+        session._send_secure(query, dev_type=header)
+        async with asyncio.timeout(2):
+            echoed = await waiter.future
+        session._remove_waiter(waiter)
+    finally:
+        await session.async_close()
+    assert fake.received_header_channels == [header]
+    assert echoed == header
+
+
 def test_fake_stations_must_be_started_on_one_port() -> None:
     with pytest.raises(ValueError, match="start every FakeStation"):
         build_eufy_security(

@@ -189,6 +189,7 @@ from ..p2p.params import (
     standalone_aliases,
 )
 from ..p2p.session import (
+    STATION_HEADER_CHANNEL,
     CommandOutcome,
     RecipeReply,
     StationSession,
@@ -1637,7 +1638,9 @@ class Station:
                 outcome = CommandOutcome.APPLIED
             case WritePath.JSON_FRAME:
                 header = (
-                    ctx.channel if wire.cmd in JSON_TEXT_CALLER_CHANNEL_CMDS else STATION_CHANNEL
+                    ctx.channel
+                    if wire.cmd in JSON_TEXT_CALLER_CHANNEL_CMDS
+                    else STATION_HEADER_CHANNEL
                 )
                 written = await self.session.async_send_json_frame(
                     wire.cmd,

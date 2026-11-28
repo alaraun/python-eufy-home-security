@@ -72,6 +72,11 @@ def sent(fake: FakeStation, frame: int) -> list[bytes]:
     return [body for ftype, body in fake.config_frames_received if ftype == frame]
 
 
+def headers(fake: FakeStation, frame: int) -> list[int]:
+    """The subheader channel (byte 2) of every ``frame`` the fake received."""
+    return [header for ftype, header in fake.received_frame_headers if ftype == frame]
+
+
 # ── custom modes ─────────────────────────────────────────────────────────────
 
 
@@ -91,6 +96,7 @@ async def test_create_writes_the_whole_list_and_shows_the_mode_at_once(
             '],"operate_type":100}'
         ).encode()
     ]
+    assert headers(fake, 1256) == [0xFF]  # the station's own header channel
     # The dump does not carry 1256 and the cloud copy still holds the old list: the
     # library shows its own write until the cloud's copy changes after it.
     config = station.config
@@ -318,6 +324,7 @@ async def test_set_schedule_writes_the_whole_table_and_shows_it_at_once(
             '{"end_h":23,"end_m":0,"mode_id":3,"start_h":22,"start_m":0,"week":2}]}'
         ).encode()
     ]
+    assert headers(fake, 1254) == [0xFF]
     assert written is not None
     assert written.slots == new.slots
     assert default is None  # the fake's dump carries no 1257
@@ -713,6 +720,7 @@ async def test_a_pro_alarm_write_edits_the_stored_table_and_the_dump_confirms_it
     camera = CAMERA.device_sn
     table = await pro_alarm.async_set_mode_actions("away", {camera: {"camera_siren": True}})
     assert fake.mode_tables_received == [_body(0, 11, ([0], 30))]
+    assert headers(fake, 1255) == [0xFF]
     assert fake.params[255][61301] == fake.stored_config[61301] != AWAY_TABLE
     assert (dict(table.actions), dict(table.alarm_delays)) == ({0: 11}, {0: 30})
     config = pro_alarm.config

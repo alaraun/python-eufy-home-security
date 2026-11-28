@@ -49,7 +49,7 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 from ipaddress import IPv4Network
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from ..._logging import LogThrottle, Payload, Secret, redact, redact_serial, wire_logger
 from ...cloud.const import CIPHER_ID_P2P, KEY_REFRESH_SLOW_RETRY
@@ -210,6 +210,11 @@ PARAM_QUERY_TIMEOUT = 8.0
 STILL_FETCH_TIMEOUT = 12.0
 """A still (1308) download's wait."""
 COMMAND_RESEND_AFTER = 1.5
+#: The subheader channel (byte 2) of a station-level command: a 1350 command to the
+#: station, a JSON-text frame other than 1204/1271, a string command, the parameter query
+#: and an empty-body query. 255, as the eufy app sends them (see
+#: docs/protocol/p2p-transport.md § Subheader).
+STATION_HEADER_CHANNEL: Final = STATION_CHANNEL
 RSA_RESULT_WINDOW = 35.0
 """How long (seconds) after a send on an RSA session a channel-0 frame of the sent type
 is read as its result: the longest the eufy app waits for one (declared)."""
@@ -1139,7 +1144,9 @@ class StationSession:
 
         def send() -> None:
             self._send_secure(
-                PARAM_QUERY_ALL, frame_type=FrameType.PARAM_NOTIFY, dev_type=STATION_CHANNEL
+                PARAM_QUERY_ALL,
+                frame_type=FrameType.PARAM_NOTIFY,
+                dev_type=STATION_HEADER_CHANNEL,
             )
 
         async with self._op("parameter read"):
@@ -1356,9 +1363,8 @@ class StationSession:
     ) -> CommandOutcome:
         """Send a GCM ``DeviceMsgBean`` command and report how far it got.
 
-        The frame's subheader names ``channel`` (0 for the station, 255), as the app's
-        does for a device: a HomeBase passes the command on to a paired Wi-Fi camera
-        only then.
+        The frame's subheader names ``channel`` (255 for the station), as the app's does:
+        a HomeBase passes the command on to a paired Wi-Fi camera only then.
 
         ``APPLIED`` needs a 0x0547 reply naming ``command`` with a zero code; a
         non-zero code raises :class:`CommandRejectedError`. ``DELIVERED`` means the
@@ -1400,7 +1406,6 @@ class StationSession:
             head=head,
         )
         receipt = asyncio.Event()
-        header = _command_header_channel(channel)
 
         def match(inbound: Inbound) -> bool | None:
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
@@ -1434,7 +1439,7 @@ class StationSession:
                 if confirm is not None:
                     confirmed = confirm()
                     confirmed.add_done_callback(settle)
-                indices = [self._send_secure(body, dev_type=header)]
+                indices = [self._send_secure(body, dev_type=channel)]
                 started = time.monotonic()
                 clock, label = _StallClock(), f"cmd {command}"
                 await self._wait_until(
@@ -1456,7 +1461,7 @@ class StationSession:
                         self._param(command, channel).label,
                         COMMAND_RESEND_AFTER,
                     )
-                    indices.append(self._send_secure(body, dev_type=header))
+                    indices.append(self._send_secure(body, dev_type=channel))
                 await self._wait_until(waiter.future, started + timeout, label, clock=clock)
                 if not waiter.future.done() and not receipt.is_set() and self._link.acked(indices):
                     _LOGGER.debug(
@@ -1523,7 +1528,7 @@ class StationSession:
         command: int,
         body: Callable[[str], bytes],
         *,
-        header_channel: int = 0,
+        header_channel: int = STATION_HEADER_CHANNEL,
         timeout: float | None = None,
     ) -> bool:
         """Send ``body(owner account id)`` (a JSON document) as a frame whose type is
@@ -1877,7 +1882,9 @@ class StationSession:
                     int,
                     await self._request(
                         lambda: indices.append(
-                            self._send_secure(body, frame_type=command, dev_type=STATION_CHANNEL)
+                            self._send_secure(
+                                body, frame_type=command, dev_type=STATION_HEADER_CHANNEL
+                            )
                         ),
                         match,
                         timeout=timeout,
@@ -3590,11 +3597,13 @@ class StationSession:
         plaintext: bytes,
         *,
         frame_type: int = FrameType.CMD_TRANSFER,
-        dev_type: int = 0,
+        dev_type: int = STATION_HEADER_CHANNEL,
         flag: int = 0,
     ) -> int:
         """Send ``plaintext`` under the session's cipher (:meth:`StationLink.send_command`):
-        GCM after an ECIES handshake, AES-128-ECB under the session key after an RSA one."""
+        GCM after an ECIES handshake, AES-128-ECB under the session key after an RSA one.
+        ``dev_type`` is the subheader channel, :data:`STATION_HEADER_CHANNEL` unless the
+        frame addresses a device."""
         return self._link.send_command(
             plaintext, frame_type=frame_type, dev_type=dev_type, flag=flag
         )
@@ -3629,17 +3638,6 @@ def _session_budget(value: object) -> int:
             f"{STATION_SESSION_LIMIT}, not {value!r}"
         )
     return value
-
-
-def _command_header_channel(channel: int) -> int:
-    """The subheader channel (byte 2) of a 1350 command to ``channel``: the device's
-    channel, 0 for the station (255).
-
-    A HomeBase passes a command on to a paired Wi-Fi camera (a T8170) only when the
-    header names its channel; with 0 it answers receipt -108 (see
-    docs/protocol/p2p-transport.md).
-    """
-    return 0 if channel == STATION_CHANNEL else channel
 
 
 def _scalar_result(inbound: Inbound, command: int) -> int | None:

@@ -58,8 +58,9 @@ Serialize compactly (no spaces). This is the app's command shape
 
 Every GCM frame the station takes from channel 0 — a `0x0546` command or the `0x044F`
 parameter query — is answered on channel 0 with one frame **of the request's own
-type**, 132 bytes, GCM-tagged (subheader `08 00 00 00 01 00` for a command,
-`08 00 FF 00 01 00` for the query). It is **not ciphertext**: an `int32le` code
+type**, 132 bytes, GCM-tagged (subheader `08 00 <dev_type> 00 01 00`, byte 2 the
+request's own subheader channel: `08 00 FF 00 01 00` for the query and a station-level
+command). It is **not ciphertext**: an `int32le` code
 followed by 128 zero bytes. A T8170 standalone camera (fw 3.3.5.4) answers the query
 with the same code in **36 bytes** (32 zero bytes, subheader `08 02 FF 08 01 00`); the
 library takes both lengths (`RECEIPT_LENS`).
@@ -320,7 +321,7 @@ form has frame type = the command id and goes under the session's cipher rules
 | ECB value | `ECB_VALUE_CMDS` (1249–1252) | the device's | `u32 value, char[128] owner id` |
 | channel + value | `CHANNEL_VALUE_CMDS` (1013 1202 1205 1206) | the device's | `u32 channel, u32 value` (8 bytes, no owner id) |
 | string + int | `STRING_CMDS` (1025 1132 1215 1216 1217 1414) | 255 | `u16 number, 00 00, u8 channel, char[128] text, char[128] owner id` (261 bytes) |
-| JSON text | `JSON_TEXT_CMDS` (1060 1204 1254–1256 1258–1262 1264 1271 1404) | 255; the device's for 1204 and 1271 (the library sends the mode table, mode list and schedule with 0, [below](#mode-actions-delays-and-schedule-app-writes-verified)) | the JSON document (compact) |
+| JSON text | `JSON_TEXT_CMDS` (1060 1204 1254–1256 1258–1262 1264 1271 1404) | 255; the device's for 1204 and 1271. The library sends the same; the mode table, mode list and schedule writes ([below](#mode-actions-delays-and-schedule-app-writes-verified)) are verified with header channel 0 and **[declared]** (eufy app) with 255 | the JSON document (compact) |
 | 1350 transfer | 1350 with a `subCmd` | as [above](#devicemsgbean) | the command object above |
 | 1700 wrapper | 1700 with a `subCmd` | as [below](#the-1700-wrapper-a-standalone-devices-commands-verified) | `{commandType, data}` |
 
