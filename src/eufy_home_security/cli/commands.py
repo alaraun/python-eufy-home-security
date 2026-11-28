@@ -145,6 +145,7 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
             region=ctx.args.region,
             station_hosts=hosts,
             local_ports=ports,
+            rtc=ctx.args.rtc,
         )
     except ValueError as err:
         raise UsageError(str(err)) from err

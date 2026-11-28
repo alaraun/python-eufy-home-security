@@ -323,6 +323,9 @@ _FULL_ENTRY = {
     "wifi_mac": "00:00:5E:00:53:01",
     "bt_mac": "00:00:5E:00:53:02",
     "p2p_conn": "EBGCEBGC",
+    "p2p_license": "ABCDEF",
+    "signaling_servers": ["https://192.0.2.1", "sig.example.com"],
+    "webrtc_sdk_version": "1.2.3",
     "mqtt_info": {"host": "mqtt.example"},
     "cover_path": "https://cdn.example/cover.jpg",
 }
@@ -331,6 +334,8 @@ _FULL_ENTRY = {
 def test_device_cache_entry_keeps_exactly_what_the_model_reads() -> None:
     slim = device_cache_entry(_FULL_ENTRY, keep_params=True)
     assert set(slim) == {*CACHED_DEVICE_FIELDS, "member", "params"}
+    assert (slim["p2p_license"], slim["webrtc_sdk_version"]) == ("ABCDEF", "1.2.3")
+    assert slim["signaling_servers"] == ["https://192.0.2.1", "sig.example.com"]
     assert set(slim["member"]) == set(CACHED_MEMBER_FIELDS)
     assert slim["params"] == [{"param_type": 1101, "param_value": "87", "update_time": 1600000000}]
     text = json.dumps(slim)

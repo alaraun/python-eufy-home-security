@@ -11,6 +11,7 @@ import pytest
 
 from eufy_home_security.events import ConnectionChanged, Event, ParamChanged, SecurityEvent
 from eufy_home_security.exceptions import (
+    CommandUnsupportedError,
     CommunicationError,
     StationUnreachableError,
     UnsupportedError,
@@ -209,6 +210,22 @@ async def test_a_lost_data_channel_reconnects_on_the_rtc_schedule(
 
 
 @pytest.mark.usefixtures("fast_reconnect")
+async def test_a_connect_while_the_rtc_session_reconnects_waits_for_it(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    session = make()
+    await session.async_connect()
+    await fake.break_link()
+    await _wait_until(lambda: not session.connected)
+    assert _link(session)._rtc.data_channel is None  # reconnecting, nothing to adopt
+
+    await session.async_connect()
+
+    assert session.connected
+    assert _link(session).link_generation == 2
+
+
+@pytest.mark.usefixtures("fast_reconnect")
 async def test_a_command_waiting_when_the_link_is_lost_fails(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
@@ -222,6 +239,32 @@ async def test_a_command_waiting_when_the_link_is_lost_fails(
 
     with pytest.raises(StationUnreachableError):
         async with asyncio.timeout(5):
+            await task
+
+
+async def test_a_command_receipt_settles_the_command(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.unhandled_commands = {1234}
+    session = make()
+
+    with pytest.raises(CommandUnsupportedError):
+        await session.async_send_command(1234, channel=0, timeout=3.0)
+
+
+async def test_a_hang_up_fails_a_waiting_command_before_the_reconnect_wait(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.unanswered_commands = {1234}
+    session = make()
+    await session.async_get_params()
+    task = asyncio.create_task(session.async_send_command(1234, channel=0, timeout=10.0))
+    await _wait_until(lambda: any(t == FrameType.CMD_TRANSFER for t, _, _ in fake.commands))
+
+    fake.hang_up()
+
+    with pytest.raises(StationUnreachableError):
+        async with asyncio.timeout(rtc_session_mod.LOSS_DELAY / 2):
             await task
 
 

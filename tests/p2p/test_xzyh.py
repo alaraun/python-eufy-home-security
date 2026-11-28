@@ -292,7 +292,10 @@ def test_decode_frame_reads_one_whole_frame() -> None:
         pytest.param(b"ABCD" + bytes(12), id="magic"),
         pytest.param(encode_frame(1, b"abc", bytes(6))[:-1], id="truncated"),
         pytest.param(encode_frame(1, b"abc", bytes(6)) + b"x", id="trailing"),
-        pytest.param(MAGIC + struct.pack("<HI", 1, MAX_FRAME_LEN + 1) + bytes(6), id="oversize"),
+        pytest.param(
+            MAGIC + struct.pack("<HI", 1, MAX_FRAME_LEN + 1) + bytes(6 + MAX_FRAME_LEN + 1),
+            id="oversize",
+        ),
     ],
 )
 def test_decode_frame_refuses_anything_but_one_frame(data: bytes) -> None:

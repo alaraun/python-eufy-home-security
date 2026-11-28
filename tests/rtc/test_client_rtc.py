@@ -1,0 +1,210 @@
+"""EufySecurity with a station the eufy app reaches only over WebRTC: built over the
+WebRTC link only when opted in, end to end against the loopback fake station."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import pytest
+
+from eufy_home_security import client as client_mod
+from eufy_home_security.client import EufySecurity
+from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.events import ConnectionChanged, Event, SecurityEvent
+from eufy_home_security.exceptions import UnsupportedError
+from eufy_home_security.models import GuardMode
+from eufy_home_security.network import LanPath
+from eufy_home_security.p2p.session import CommandOutcome
+from eufy_home_security.rtc import session as rtc_session_mod
+from eufy_home_security.rtc.link import RtcLink
+from eufy_home_security.testing import SYNTHETIC, FakeCloud, build_eufy_security, warm_store
+from eufy_home_security.testing.cloud import camera_device, station_device
+from eufy_home_security.testing.rtc import LICENSE, FakeRtcStation
+
+RTC_STATION_SN = "T9000P4000000001"  # a product the eufy app reaches only over WebRTC
+RTC_CAMERA_SN = "T8160P4000000002"
+
+
+def _cloud() -> FakeCloud:
+    station = station_device(RTC_STATION_SN, name="Pro") | {
+        "p2p_license": LICENSE,
+        "signaling_servers": ["127.0.0.1", "sig.example.com"],
+        "webrtc_sdk_version": "1.0",
+    }
+    camera = camera_device(RTC_CAMERA_SN, station_sn=RTC_STATION_SN)
+    return FakeCloud(devices=[station, camera], owner_ids={RTC_STATION_SN: SYNTHETIC.account_id})
+
+
+@pytest.fixture
+async def fake() -> AsyncIterator[FakeRtcStation]:
+    server = FakeRtcStation(serial=RTC_STATION_SN)
+    server.station.params[255][1224] = "1"
+    await server.start()
+    yield server
+    await server.close()
+    assert server.refused == []
+
+
+@pytest.fixture
+def client(fake: FakeRtcStation) -> Callable[..., EufySecurity]:
+    def build(cloud: FakeCloud | None = None, **kwargs: Any) -> EufySecurity:
+        cloud = cloud or _cloud()
+        return build_eufy_security(
+            email=SYNTHETIC.email,
+            store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+            cloud=cloud,
+            _rtc_options={
+                "ice_factory": fake.ice_factory,
+                "signaling_port": fake.port,
+                "tcp_ports": (fake.tcp_port,),
+            },
+            **kwargs,
+        )
+
+    return build
+
+
+async def _wait_until(check: Callable[[], object], timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not check():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    ("rtc", "extra", "reason"),
+    [
+        pytest.param(False, True, "rtc_unavailable", id="not-opted-in"),
+        pytest.param(True, False, "rtc_unavailable", id="no-extra"),
+    ],
+)
+async def test_without_the_opt_in_and_the_extra_the_station_is_skipped(
+    client: Callable[..., EufySecurity],
+    monkeypatch: pytest.MonkeyPatch,
+    rtc: bool,
+    extra: bool,
+    reason: str,
+) -> None:
+    monkeypatch.setattr(client_mod, "_rtc_extra_installed", lambda: extra)
+    eufy = client(rtc=rtc)
+    try:
+        await eufy.async_login()
+        stations = await eufy.async_discover()
+    finally:
+        await eufy.async_close()
+    assert stations == []
+    assert [s.reason for s in eufy.skipped_devices] == [reason, reason]
+
+
+async def test_a_station_without_its_webrtc_inputs_stays_webrtc_only(
+    client: Callable[..., EufySecurity],
+) -> None:
+    cloud = _cloud()
+    del cloud.devices[0]["p2p_license"]
+    eufy = client(cloud, rtc=True)
+    try:
+        await eufy.async_login()
+        stations = await eufy.async_discover()
+    finally:
+        await eufy.async_close()
+    assert stations == []
+    assert [s.reason for s in eufy.skipped_devices] == ["webrtc_only", "webrtc_only"]
+
+
+async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
+    fake: FakeRtcStation,
+    client: Callable[..., EufySecurity],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rtc_session_mod, "LOSS_DELAY", 0.05)
+    monkeypatch.setattr(rtc_session_mod, "REINIT_DELAY", 0.05)
+    fake.station.reply_to_settings = True
+    fake.station.rows = [
+        {
+            "record_id": 2026091400034,
+            "device_sn": RTC_CAMERA_SN,
+            "station_sn": RTC_STATION_SN,
+            "start_time": "2026-09-14 15:14:43",  # hygiene: ok
+            "storage_type": 5,
+            "thumb_path": "/zx/rec.jpg",
+        }
+    ]
+    eufy = client(rtc=True)
+    events: list[Event] = []
+    eufy.subscribe(events.append)
+    try:
+        await eufy.async_login()
+        stations = await eufy.async_discover()
+        errors = await eufy.async_start(push=False)
+        station = eufy.stations[RTC_STATION_SN]
+        session = station.session
+        link = session._link
+
+        # The parameter dump the session read on link-up.
+        first_mode = session.guard_mode
+        # A setting write the station applies, read back from its next dump.
+        outcome = await session.async_send_command(
+            1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}
+        )
+        dump = await session.async_get_params()
+        # This model's guard mode is graded unknown: refused before anything is sent.
+        sent = len(fake.commands)
+        with pytest.raises(UnsupportedError):
+            await station.async_set_guard_mode(GuardMode.HOME)
+        refused_unsent = len(fake.commands) == sent
+        # History rows.
+        history = await station.async_list_history("20260914", "20260915")
+        # A station notification.
+        fake.station.push_camera_event(3102)
+        await _wait_until(lambda: any(isinstance(e, SecurityEvent) for e in events))
+        # A lost link: the RTC session reconnects, the station comes back.
+        await fake.break_link()
+        await _wait_until(lambda: not session.connected)
+        await _wait_until(lambda: session.announced, timeout=10.0)
+        # Media needs the media call: refused before anything is sent.
+        with pytest.raises(UnsupportedError):
+            await session.async_open_live(0)
+    finally:
+        await eufy.async_close()
+
+    assert errors == {}
+    assert [s.serial for s in stations] == [RTC_STATION_SN]
+    assert [d.device_sn for d in stations[0].sub_devices] == [RTC_CAMERA_SN]
+    assert isinstance(link, RtcLink)
+    assert (session.host, session.did) == (None, None)  # no P2P rendezvous
+    assert first_mode == 1
+    assert outcome is CommandOutcome.APPLIED
+    assert dump.devices[0][1011] == "1"
+    assert refused_unsent
+    assert [r.record_id for r in history] == [2026091400034]
+    pushed = next(e for e in events if isinstance(e, SecurityEvent))
+    assert pushed.authenticated
+    states = [e.connected for e in events if isinstance(e, ConnectionChanged)]
+    assert states[:3] == [True, False, True]
+    assert fake.station.param_queries >= 2
+
+
+async def test_station_choices_never_punch_a_webrtc_station(
+    client: Callable[..., EufySecurity], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eufy = client(rtc=True)
+    punched: list[str] = []
+
+    async def no_lan(paths: list[LanPath], *_: object, **__: object) -> list[LanPath]:
+        return paths  # nobody answered
+
+    async def record(devices: list[CloudDevice]) -> dict[str, bool | None]:
+        punched.extend(d.device_sn for d in devices)
+        return {}
+
+    monkeypatch.setattr(eufy, "_probe", no_lan)
+    monkeypatch.setattr(eufy, "_probe_rendezvous", record)
+    try:
+        await eufy.async_login()
+        choices = await eufy.async_station_choices(timeout=0.1)
+    finally:
+        await eufy.async_close()
+    assert [c.device.device_sn for c in choices] == [RTC_STATION_SN]
+    assert punched == []  # it has no P2P rendezvous
+    assert choices[0].rendezvous is None

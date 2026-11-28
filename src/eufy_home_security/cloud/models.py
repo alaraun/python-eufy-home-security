@@ -711,10 +711,10 @@ def _key_or_none(value: object) -> str | None:
 
 
 # What of a ``get_devs_list`` entry is worth persisting: exactly what CloudDevice reads
-# (:meth:`CloudDevice.from_api` and its properties) and the product code in ``raw``. The
-# rest of an entry — the member's e-mail, phone and avatar, MAC addresses, MQTT and WebRTC
-# details, firmware build times, cover images … — is personal or never read, and is
-# four-fifths of the bytes.
+# (:meth:`CloudDevice.from_api` and its properties), the product code and a WebRTC
+# station's signaling inputs in ``raw``. The rest of an entry — the member's e-mail, phone
+# and avatar, MAC addresses, MQTT details, firmware build times, cover images … — is
+# personal or never read, and is four-fifths of the bytes.
 CACHED_DEVICE_FIELDS: Final = (
     "device_sn",
     "device_type",
@@ -730,6 +730,9 @@ CACHED_DEVICE_FIELDS: Final = (
     "time_zone",  # a station's time zone setting
     "bind_time",  # the MQTT device set's key
     "category",  # which app family (and MQTT selection) the device belongs to
+    "p2p_license",  # with the next two: a WebRTC station's signaling inputs
+    "signaling_servers",
+    "webrtc_sdk_version",
     REGION_KEY,
     SOURCE_KEY,
 )

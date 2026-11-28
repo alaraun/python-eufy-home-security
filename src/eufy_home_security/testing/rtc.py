@@ -203,6 +203,8 @@ class PipeIce:
 class FakeRtcServer(asyncio.DatagramProtocol):
     """eufy's signaling server and a station behind it, on loopback."""
 
+    serial: str = SYNTHETIC.station_sn
+    """The station's serial, named in every packet header."""
     call_reply: str = "answer"
     kind_replies: dict[int, str] = field(default_factory=dict)
     """A ``call_reply`` script per CALL kind; a kind not in it takes ``call_reply``."""
@@ -373,7 +375,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         fields.setdefault("packet_id", int(time.time()))
         return Header(
             message_type=message_type,
-            serial=SYNTHETIC.station_sn,
+            serial=self.serial,
             counter=self._counter,
             route=1,
             sender=Endpoint.DEVICE,
@@ -633,6 +635,7 @@ class FakeRtcStation(FakeRtcServer):
         if not isinstance(self.station, _RtcBrain):
             raise TypeError("FakeRtcStation.station must be built by the fake")
         self.station.rtc = self
+        self.station.serial = self.serial
         self._replies = 0
 
     @property
