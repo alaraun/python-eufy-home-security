@@ -3858,7 +3858,8 @@ installed (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls
 channel instead of P2P (commands, settings, parameters, history, events; it reconnects on
 its own), its `SessionStats.connects_by_path` counts `webrtc`, and live view, recordings
 and the P2P-only commands raise `UnsupportedError` before anything is sent, as does a
-feature its model's data grades unknown (the T9000's guard mode, say). The link is
+feature its model's data grades unknown. Its guard mode is declared (eufy app): the arm
+goes as the 1350 payload with 1224 over the data channel. The link is
 declared from the eufy app and not verified on hardware: offer it as an experimental
 option, off by default. Without the opt-in or the extra the station is in
 `skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed). With the

@@ -117,7 +117,7 @@ prompt. Every command is in [the CLI reference](https://github.com/alaraun/pytho
 
 Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040)? With
 the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its commands, settings,
-parameters, history and events over the library's WebRTC link: declared from the eufy
+guard mode, parameters, history and events over the library's WebRTC link: declared from the eufy
 app, not verified on hardware, no media yet. The read-only `eufy-security diagnose rtc`
 helps build its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).

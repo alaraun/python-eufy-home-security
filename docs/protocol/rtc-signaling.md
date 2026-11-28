@@ -365,6 +365,10 @@ supervisor) is the same as over P2P; only the link differs:
   ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
   implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
   with neither a receipt nor an ACK does not apply.
+- **guard mode** (T9000, T8N00, T7000, T8040): declared (eufy app), not verified on
+  hardware. The arm goes as the 1350 payload with sub-command 1224 (`mode_type`) on the
+  data channel, route 0, sealed as the connection's commands are; the result and the mode
+  come back as over P2P. The binary 1224 scalar stays refused on this link.
 - **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
   app writes it on both links: a 1350 command to the station itself names the session's
   `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every

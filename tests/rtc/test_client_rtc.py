@@ -4,6 +4,7 @@ WebRTC link only when opted in, end to end against the loopback fake station."""
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -12,11 +13,14 @@ import pytest
 from eufy_home_security import client as client_mod
 from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices.station_config_support import StationFeature
+from eufy_home_security.devices.support import Support
 from eufy_home_security.events import ConnectionChanged, Event, SecurityEvent
 from eufy_home_security.exceptions import UnsupportedError
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p.session import CommandOutcome
+from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.link import RtcLink
 from eufy_home_security.testing import SYNTHETIC, FakeCloud, build_eufy_security, warm_store
@@ -120,6 +124,7 @@ async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
     monkeypatch.setattr(rtc_session_mod, "LOSS_DELAY", 0.05)
     monkeypatch.setattr(rtc_session_mod, "REINIT_DELAY", 0.05)
     fake.station.reply_to_settings = True
+    fake.station.guard_mode = int(GuardMode.HOME)  # as its dump reports
     fake.station.rows = [
         {
             "record_id": 2026091400034,
@@ -148,11 +153,11 @@ async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
             1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}
         )
         dump = await session.async_get_params()
-        # This model's guard mode is graded unknown: refused before anything is sent.
+        # Guard mode (declared): the 1350 payload form with sub 1224, read back.
         sent = len(fake.commands)
-        with pytest.raises(UnsupportedError):
-            await station.async_set_guard_mode(GuardMode.HOME)
-        refused_unsent = len(fake.commands) == sent
+        armed = await station.async_set_guard_mode(GuardMode.AWAY)
+        arm_frames = [(t, p) for t, _, p in fake.commands[sent:]]
+        read_back = (await session.async_get_params()).guard_mode
         # History rows.
         history = await station.async_list_history("20260914", "20260915")
         # A station notification.
@@ -176,7 +181,12 @@ async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
     assert first_mode == 1
     assert outcome is CommandOutcome.APPLIED
     assert dump.devices[0][1011] == "1"
-    assert refused_unsent
+    assert station.config_support(StationFeature.GUARD_MODE).support is Support.DECLARED
+    assert armed == GuardMode.AWAY
+    assert read_back == GuardMode.AWAY
+    assert [t for t, _ in arm_frames] == [FrameType.CMD_TRANSFER]  # no scalar 1224 frame
+    arm = json.loads(arm_frames[0][1].rstrip(b"\0"))
+    assert (arm["cmd"], arm["payload"]["mode_type"]) == (1224, int(GuardMode.AWAY))
     assert [r.record_id for r in history] == [2026091400034]
     pushed = next(e for e in events if isinstance(e, SecurityEvent))
     assert pushed.authenticated

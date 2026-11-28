@@ -12,8 +12,8 @@ REMOTE_CONFIG_TEMPLATE: Final = 1117
 FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T7000": {
         "guard_mode": (
-            "unknown",
-            "the eufy app sends arming_selected_mode to a T7000 over WebRTC, which this library does not implement",
+            "declared",
+            "the T7000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",
@@ -564,8 +564,8 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     },
     "T8040": {
         "guard_mode": (
-            "unknown",
-            "the eufy app sends arming_selected_mode to a T8040 over WebRTC, which this library does not implement",
+            "declared",
+            "the T8040 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",
@@ -610,8 +610,8 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     },
     "T8N00": {
         "guard_mode": (
-            "unknown",
-            "the eufy app sends arming_selected_mode to a T8N00 over WebRTC, which this library does not implement",
+            "declared",
+            "the T8N00 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",
@@ -656,8 +656,8 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     },
     "T9000": {
         "guard_mode": (
-            "unknown",
-            "the eufy app sends arming_selected_mode to a T9000 over WebRTC, which this library does not implement",
+            "declared",
+            "the T9000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",

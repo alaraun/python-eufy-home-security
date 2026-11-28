@@ -2154,8 +2154,8 @@ class Station:
 
     def _require_guard_mode(self) -> None:
         """``UnsupportedError`` (nothing sent) where the station's model is a station
-        model on record whose guard mode :meth:`config_support` grades ``UNKNOWN`` (the
-        eufy app reaches it over WebRTC, or no data for the model). A station whose
+        model on record whose guard mode :meth:`config_support` grades ``UNKNOWN`` (no
+        data for the model, a request the handler builds otherwise). A station whose
         model is not on record (no product code, a standalone camera) is not refused."""
         code = self._product_code(self.serial)
         if code is None or code.upper() not in station_config_models():
