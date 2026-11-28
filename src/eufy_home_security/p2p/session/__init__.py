@@ -172,7 +172,7 @@ from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
 from .core import _RECORDING_COMMANDS, Inbound, Matcher, _receipt_error, _rejection
 from .history import HistoryQueries
-from .link import LinkTuning, P2PLink, StationLink
+from .link import LinkHost, LinkTuning, P2PLink, StationLink
 from .media_slot import MediaSlot, MediaWaits
 from .media_stream import MediaStream
 from .param_state import ParamOrigin, ParamState
@@ -340,19 +340,26 @@ _UNAUTHENTICATED_STATE: Mapping[str, str] = MappingProxyType(
 
 
 @dataclass(frozen=True, slots=True)
-class P2PCredentials:
-    """What a session needs from the cloud, all of it the station OWNER's.
+class CommandIdentity:
+    """Who the session's commands name, whatever the link: ``account_id`` is the station
+    owner's user id (``member.admin_user_id``; a shared member's own id is silently
+    ignored by the station), ``user_name`` the account's name (``user_name`` fields)."""
 
-    ``account_id`` is the owner's user id (``member.admin_user_id``) — a shared
-    member's own id is silently ignored by the station. ``ecc_private_key`` is the
+    account_id: str
+    user_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class P2PCredentials(CommandIdentity):
+    """What a P2P session needs from the cloud, all of it the station OWNER's.
+
+    ``account_id`` and ``user_name`` as :class:`CommandIdentity`. ``ecc_private_key`` is the
     owner's private key of cipher ``cipher_id``, the cipher the station names in its
     CONN_INIT (40 on a HomeBase 3, 98 on a T8170); empty when the cipher has none.
     ``rsa_private_key`` is the same cipher's RSA key (the cloud's ``private_key``),
     which a station answering with the RSA CONN_INIT needs; None when not held.
     """
 
-    account_id: str
-    user_name: str
     ecc_private_key: str
     cipher_id: int = CIPHER_ID_P2P
     rsa_private_key: str | None = None
@@ -513,6 +520,7 @@ class StationSession:
         local_networks: Sequence[IPv4Network] | None = None,
         e2e_keys: E2EKeyProvider | None = None,
         command_channel: int = STATION_CHANNEL,
+        link_factory: Callable[[LinkHost], StationLink] | None = None,
     ) -> None:
         # command_channel: see the command_channel property.
         # max_sessions: see the max_sessions property.
@@ -533,6 +541,8 @@ class StationSession:
         # ConnectionChanged carries only their cause.
         # e2e_keys: the cloud cipher keys of end-to-end encrypted recordings (none: such
         # a recording fails naming its cipher).
+        # link_factory: builds the link to the station from the session (None: P2P, from
+        # the P2P arguments above; another link leaves them unused).
         self.serial = serial.strip()
         self._command_channel = _checked_command_channel(command_channel)
         self._e2e_keys = e2e_keys
@@ -548,7 +558,7 @@ class StationSession:
         """When an operation on this session last ended (an on-demand link closes after it)."""
         self._cloud_problems_reported = cloud_problems_reported
 
-        self._creds: P2PCredentials | None = None
+        self._creds: CommandIdentity | None = None
 
         self._closed = False
         self._waiters: list[_Waiter] = []
@@ -612,28 +622,32 @@ class StationSession:
         self._supervisor: asyncio.Task[None] | None = None
         self._throttle = LogThrottle()
         self._log_name = redact_serial(self.serial)
-        self._p2p = P2PLink(
-            self,
-            self.serial,
-            credentials,
-            host=host,
-            port=port,
-            local_port=local_port,
-            did=did,
-            wake_provider=wake_provider,
-            key_refresh=key_refresh or MemoryKeyRefreshLatch(),
-            extra_hosts=extra_hosts,
-            connect_path=connect_path,
-            lan_reply_blocked=lan_reply_blocked,
-            local_networks=local_networks,
-            health=self._health,
-            throttle=self._throttle,
-            log_name=self._log_name,
-        )
-        self._link: StationLink = self._p2p
-        """The link to the station; :attr:`_p2p` is the same object, for what only a
-        P2P link has."""
-        self._keys = self._p2p._keys
+        self._p2p_link: P2PLink | None = None
+        """The P2P link, None for another link (see :meth:`_require_p2p`)."""
+        self._listed_did = Did.parse(did) if isinstance(did, str) else did
+        """The station's P2P id as given (a still's key when no link learned one)."""
+        if link_factory is not None:
+            self._link: StationLink = link_factory(self)
+        else:
+            self._p2p_link = self._link = P2PLink(
+                self,
+                self.serial,
+                credentials,
+                host=host,
+                port=port,
+                local_port=local_port,
+                did=did,
+                wake_provider=wake_provider,
+                key_refresh=key_refresh or MemoryKeyRefreshLatch(),
+                extra_hosts=extra_hosts,
+                connect_path=connect_path,
+                lan_reply_blocked=lan_reply_blocked,
+                local_networks=local_networks,
+                health=self._health,
+                throttle=self._throttle,
+                log_name=self._log_name,
+            )
+        self._keys = self._link.keys
         """The link's session keys (one object): station-state frames are read under them."""
         self._history = HistoryQueries(self)
         self._param_state = ParamState(
@@ -736,24 +750,27 @@ class StationSession:
 
     @property
     def host(self) -> str | None:
-        """The station's LAN address (learned from discovery when not given)."""
-        return self._p2p._host
+        """The station's LAN address (learned from discovery when not given); None on
+        another link than P2P."""
+        return None if self._p2p_link is None else self._p2p_link._host
 
     @property
     def search_host(self) -> str | None:
-        """The address discovery is sent to, as configured; None broadcasts."""
-        return self._p2p._search_host
+        """The address discovery is sent to, as configured; None broadcasts (and on
+        another link than P2P)."""
+        return None if self._p2p_link is None else self._p2p_link._search_host
 
     @property
     def extra_hosts(self) -> tuple[str, ...]:
-        """Addresses discovery also searches by unicast."""
-        return self._p2p._extra_hosts
+        """Addresses discovery also searches by unicast (none on another link than P2P)."""
+        return () if self._p2p_link is None else self._p2p_link._extra_hosts
 
     @property
     def connect_path(self) -> ConnectPath | None:
         """How the current or last link was set up (before this session's first link:
-        the ``connect_path`` it was built with); None when unknown."""
-        return self._p2p._connect_path
+        the ``connect_path`` it was built with); None when unknown, and on another link
+        than P2P."""
+        return None if self._p2p_link is None else self._p2p_link._connect_path
 
     @property
     def lan_reply_blocked(self) -> bool:
@@ -762,17 +779,21 @@ class StationSession:
         unanswered for the on-link grace (:attr:`~..transport.PPPPTransport.lan_reply_blocked`):
         the station is on this host's network, but a firewall drops its LAN replies, so
         each connect needs its rendezvous servers. Each link sets it; before the first,
-        the ``lan_reply_blocked`` the session was built with."""
-        return self._p2p._lan_reply_blocked
+        the ``lan_reply_blocked`` the session was built with. False on another link than
+        P2P."""
+        return self._p2p_link is not None and self._p2p_link._lan_reply_blocked
 
     @property
     def local_port(self) -> int:
-        """The pinned local UDP port; 0 binds an ephemeral one per session."""
-        return self._p2p._local_port
+        """The pinned local UDP port; 0 binds an ephemeral one per session (and on
+        another link than P2P)."""
+        return 0 if self._p2p_link is None else self._p2p_link._local_port
 
     @property
     def did(self) -> Did | None:
-        return self._p2p._did
+        """The P2P id the current or last P2P link learned; None before one, and on
+        another link than P2P."""
+        return None if self._p2p_link is None else self._p2p_link._did
 
     @property
     def guard_mode(self) -> GuardMode | int | None:
@@ -964,17 +985,15 @@ class StationSession:
     def stats(self) -> SessionStats:
         """A snapshot of this session's health counters (see :class:`SessionStats`)."""
         now = time.monotonic()
-        live_drops = (
-            self._p2p._transport.wrong_port_drops if self._p2p._transport is not None else 0
-        )
+        link = self._link.stats()
         media = self._media_counters
         return SessionStats(
             connected=self.announced,
             connects=self._health.connects,
             reconnects=max(self._health.connects - 1, 0),
-            connect_path=None if self._p2p._connect_path is None else str(self._p2p._connect_path),
+            connect_path=link.connect_path,
             connects_by_path=dict(self._health.connects_by_path),
-            lan_reply_blocked=self._p2p._lan_reply_blocked,
+            lan_reply_blocked=link.lan_reply_blocked,
             handshake_failures=self._health.handshake_failures,
             key_refreshes=self._health.key_refreshes,
             last_error=self._last_error_name,
@@ -987,7 +1006,7 @@ class StationSession:
             ecb_state_refused=self.ecb_state_refused,
             dropped_undecodable=self._health.dropped_undecodable,
             receipts_by_code=dict(self._health.receipts_by_code),
-            wrong_port_drops=self._health.retired_wrong_port_drops + live_drops,
+            wrong_port_drops=self._health.retired_wrong_port_drops + link.wrong_port_drops,
             account_mismatch_seen=self._health.account_mismatch_seen,
             media_opens=media.opens,
             media_failures_by_type=dict(media.failures),
@@ -1018,8 +1037,8 @@ class StationSession:
             recording_downloads=self._health.recording_downloads,
             recording_plays=self._health.recording_plays,
             media_slot_channel=self.media_slot_channel,
-            conn_init_version=self._p2p._conn_init_version,
-            cipher_id=self._p2p._cipher_id,
+            conn_init_version=link.conn_init_version,
+            cipher_id=link.cipher_id,
             static_key_session=self.static_key_session,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
@@ -1067,8 +1086,10 @@ class StationSession:
                 # that just connected for it.
                 self._last_used = time.monotonic()
                 return
+            self._prepare_connect()
             creds = await self._link.connect()
             self._creds = creds
+            self._account_mismatch_reported = False  # a new connection may report it again
             self._last_used = time.monotonic()
             if self._closed:  # closed while the handshake ran
                 self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
@@ -1125,6 +1146,7 @@ class StationSession:
         for extra in list(self._budget.extra_live):
             extra._budget.end_extra_live()
         self._budget.notify_capacity()
+        await self._link.close()
 
     # ── requests ─────────────────────────────────────────────────────────────
 
@@ -1225,6 +1247,8 @@ class StationSession:
         timeout = _or(timeout, COMMAND_TIMEOUT)
         if mode is GuardMode.OFF:
             raise UnsupportedError("guard mode OFF (6) is report-only; disarm with DISARMED (63)")
+        if scalar:
+            self._require_p2p("the scalar arming command (1224)")
         await self.async_connect()
         creds = self._require_creds()
         if scalar:
@@ -1249,9 +1273,9 @@ class StationSession:
         slots: set[int] = set()  # an RSA session's result slots of the arm's sends
 
         def send() -> int:
-            first = self._p2p._result_slot
+            first = self._result_slot()
             index = send_once()
-            slots.update(range(first + 1, self._p2p._result_slot + 1))
+            slots.update(range(first + 1, self._result_slot() + 1))
             return index
 
         applied = False
@@ -1804,6 +1828,7 @@ class StationSession:
         :class:`ValueError` before anything is sent, like any out-of-domain argument.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
+        self._require_p2p("a scalar (ECB) command")
         await self.async_connect()
         creds = self._require_creds()
         key, encryption = self._keys.scalar_cipher()
@@ -2346,7 +2371,7 @@ class StationSession:
     def _decode_still(self, still: Still) -> Still:
         """``still`` (V1 or V2) decoded with the station's DID, or unchanged when it
         cannot be."""
-        did = self._p2p._did or self._p2p._expected_did
+        did = self.did or self._listed_did
         if did is None:
             _LOGGER.debug("%s: %s still not decoded: no DID known", self._log_name, still.format)
             return still
@@ -2481,6 +2506,7 @@ class StationSession:
         Raises what the recording's open raises (see :meth:`async_open_recording`),
         and :class:`DeviceTimeoutError` when the recording ends before a keyframe.
         """
+        self._require_p2p("a recording's frame")  # media rides the P2P link only
         return await self._budget.trigger_frame(
             path,
             channel,
@@ -2491,20 +2517,21 @@ class StationSession:
 
     def _short_lived_session(self) -> StationSession:
         """A second, unsupervised session to this station for one media request."""
+        p2p = self._require_p2p("a second session")
         short = StationSession(
             self.serial,
-            self._p2p._credentials,
-            host=self._p2p._host or self._p2p._search_host,
-            port=self._p2p._port,
+            p2p._credentials,
+            host=p2p._host or p2p._search_host,
+            port=p2p._port,
             local_port=0,
-            did=self._p2p._did or self._p2p._expected_did,
-            wake_provider=self._p2p._wake_provider,
-            key_refresh=self._p2p._key_refresh,
+            did=p2p._did or p2p._expected_did,
+            wake_provider=p2p._wake_provider,
+            key_refresh=p2p._key_refresh,
             cloud_problems_reported=self._cloud_problems_reported,
-            extra_hosts=self._p2p._extra_hosts,
-            connect_path=self._p2p._connect_path,
-            lan_reply_blocked=self._p2p._lan_reply_blocked,
-            local_networks=self._p2p._local_networks,
+            extra_hosts=p2p._extra_hosts,
+            connect_path=p2p._connect_path,
+            lan_reply_blocked=p2p._lan_reply_blocked,
+            local_networks=p2p._local_networks,
             e2e_keys=self._e2e_keys,
             command_channel=self._command_channel,
         )
@@ -2642,6 +2669,7 @@ class StationSession:
         (:func:`~..media.media_key_type_for`; :meth:`~...station.Station.async_open_live`
         picks it so). The station protects the stream for the key it is offered.
         """
+        self._require_p2p("live video")  # media rides the P2P link only
         return await self._media_slot.open_live(
             channel,
             first_frame_timeout=_or(first_frame_timeout, MEDIA_LIVE_FIRST_FRAME_TIMEOUT),
@@ -2685,6 +2713,7 @@ class StationSession:
         standalone device raises :class:`UnsupportedError` before anything is sent.
         ``e2e_key`` is as for :meth:`async_open_recording`.
         """
+        self._require_p2p("a recording download")  # media rides the P2P link only
         return await self._budget.download_recording(
             path,
             channel,
@@ -2721,6 +2750,7 @@ class StationSession:
         :meth:`async_download_recording` raises; ``e2e_key`` is as for
         :meth:`async_open_recording`.
         """
+        self._require_p2p("a recording's playback")  # media rides the P2P link only
         return await self._budget.play_recording(
             path,
             channel,
@@ -2784,6 +2814,7 @@ class StationSession:
         Without it, a recording found end-to-end encrypted holds its records while the
         key is fetched (see ``docs/protocol/media.md``).
         """
+        self._require_p2p("a recording")  # media rides the P2P link only
         return await self._media_slot.open_recording(
             path,
             channel,
@@ -2817,7 +2848,7 @@ class StationSession:
         just after the next open (it follows the last frame by about 0.5 s, the drain gap),
         before that stream's first keyframe.
         """
-        if self._keys.plain_rsa_frame(frame):
+        if self._plain_frame(frame):
             value = decode_record_play_ctrl(frame, clear=True)
         else:
             value = decode_record_play_ctrl(
@@ -2883,7 +2914,8 @@ class StationSession:
         (every op and media open/close), not the keepalives that outlast the sleep."""
         return (
             self.on_demand
-            and self._p2p._transport is not None
+            and self._p2p_link is not None
+            and self._p2p_link._transport is not None
             and self._media_slot.stream is None
             and not self._waiters
             and time.monotonic() - self._last_used >= ON_DEMAND_ASLEEP_AFTER
@@ -3353,7 +3385,7 @@ class StationSession:
         (:meth:`~.keys.SessionKeys.ecb_key`), a GCM body under the session key. None when
         it has no key or does not decode (counted)."""
         payload = frame.payload
-        if self._keys.plain_rsa_frame(frame):
+        if self._plain_frame(frame):
             return payload
         if frame.cipher == FrameCipher.ECB:
             key = self._keys.ecb_key(frame)
@@ -3370,7 +3402,7 @@ class StationSession:
             return None
 
     def _decode_alarm_mode(self, frame: Frame) -> int | None:
-        if self._keys.plain_rsa_frame(frame):
+        if self._plain_frame(frame):
             mode = decode_alarm_mode_notify(frame, clear=True)
         else:
             mode = decode_alarm_mode_notify(
@@ -3381,8 +3413,7 @@ class StationSession:
         return mode
 
     def _decode_json(self, frame: Frame) -> dict[str, Any] | None:
-        plain_rsa = self._keys.plain_rsa_frame(frame)
-        obj = self._link.decode_json(frame, plain_rsa=plain_rsa)
+        obj = self._link.decode_json(frame)
         if obj is not None and frame.type in _STATE_FRAME_TYPES:
             self._take_state(frame)
         return obj
@@ -3661,17 +3692,53 @@ class StationSession:
         return self._link.decode_receipt(channel, frame)
 
     def _require_transport(self) -> PPPPTransport:
-        """The open PPPP transport, else :class:`StationUnreachableError`."""
-        return self._p2p._require_transport()
+        """The open PPPP transport, else :class:`StationUnreachableError`
+        (:class:`UnsupportedError` on another link than P2P)."""
+        return self._require_p2p("a raw P2P frame")._require_transport()
+
+    @property
+    def _p2p(self) -> P2PLink:
+        """The P2P link; :class:`UnsupportedError` on another link (:meth:`_require_p2p`)."""
+        return self._require_p2p("a P2P-only operation")
+
+    def _require_p2p(self, what: str) -> P2PLink:
+        """The P2P link, else :class:`UnsupportedError` naming ``what``: the session's link
+        is another one (WebRTC), where only the link-neutral requests run."""
+        if self._p2p_link is None:
+            raise UnsupportedError(f"{what} is not sent over this station's WebRTC link")
+        return self._p2p_link
+
+    def _result_slot(self) -> int:
+        """The P2P link's latest RSA result slot (:meth:`~.link.P2PLink._send_request`);
+        0 on another link, which has none."""
+        return 0 if self._p2p_link is None else self._p2p_link._result_slot
+
+    def _prepare_connect(self) -> None:
+        """Before each link connect: end the old connection's requests and media clock."""
+        self._teardown("reconnecting")
+        self._media_slot.rx_at = 0.0
+
+    def _plain_frame(self, frame: Frame) -> bool:
+        """Whether ``frame``'s payload is its plaintext: an RSA session's clear frame, or
+        any frame of a link that opens frames itself (:attr:`StationLink.plain_frames`)."""
+        return self._link.plain_frames or self._keys.plain_rsa_frame(frame)
 
     def _raise_if_closed(self) -> None:
         if self._closed:
             raise StationUnreachableError("session closed")
 
-    def _require_creds(self) -> P2PCredentials:
+    def _require_creds(self) -> CommandIdentity:
         if self._creds is None:
             raise CommunicationError("session credentials not loaded")
         return self._creds
+
+    def _require_p2p_creds(self) -> P2PCredentials:
+        """The P2P link's credentials (:meth:`_require_creds`); :class:`UnsupportedError`
+        on another link, whose identity carries no keys."""
+        creds = self._require_creds()
+        if not isinstance(creds, P2PCredentials):
+            raise UnsupportedError("this station's WebRTC link holds no P2P keys")
+        return creds
 
 
 def _session_budget(value: object) -> int:

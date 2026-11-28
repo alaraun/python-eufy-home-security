@@ -6835,7 +6835,7 @@ async def test_native_local_events_wrong_account_cipher_cannot_decrypt_media() -
         await session.async_connect()
         # A valid handshake took place with the real owner cipher. A wrong key
         # for just the *media decoder* must not decode the wrapped AES key.
-        assert session._creds is not None
+        assert isinstance(session._creds, P2PCredentials)
         session._creds = replace(session._creds, ecc_private_key=FakeStation().ecc_private_key_hex)
         stream = await session.async_open_recording(
             LOCAL_RECORDING_PATH, 5, first_frame_timeout=0.4
@@ -6892,7 +6892,7 @@ async def test_native_recording_rejects_unparsable_cipher_before_wire_send() -> 
     )
     try:
         await session.async_connect()
-        assert session._creds is not None
+        assert isinstance(session._creds, P2PCredentials)
         session._creds = replace(session._creds, ecc_private_key="not hex")
         with pytest.raises(CipherUnusableError):
             await session.async_open_recording(LOCAL_RECORDING_PATH, 5)

@@ -311,7 +311,7 @@ class MediaSlot:
         native_recording_path: str | None = None,
     ) -> MediaStream:
         await self._session.async_connect()
-        creds = self._session._require_creds()
+        creds = self._session._require_p2p_creds()
         # A recording may be end-to-end encrypted; the app plays that only from recordings.
         e2e_keys: dict[int, rsa.RSAPrivateKey] | None = (
             dict(self._session._e2e_cipher_keys) if command in _RECORDING_COMMANDS else None
@@ -633,7 +633,7 @@ class SlotOwner(StreamOwner, Protocol):
 
     async def async_connect(self) -> None: ...
 
-    def _require_creds(self) -> P2PCredentials: ...
+    def _require_p2p_creds(self) -> P2PCredentials: ...
 
     def _require_transport(self) -> PPPPTransport: ...
 

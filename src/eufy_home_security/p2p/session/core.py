@@ -24,7 +24,7 @@ from ..messages import (
 from ..xzyh import Frame, FrameType
 
 if TYPE_CHECKING:
-    from . import P2PCredentials
+    from . import CommandIdentity
 
 _RECORDING_COMMANDS = frozenset({CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW})
 
@@ -105,7 +105,7 @@ class RequestCore(Protocol):
 
     async def async_connect(self) -> None: ...
 
-    def _require_creds(self) -> P2PCredentials: ...
+    def _require_creds(self) -> CommandIdentity: ...
 
     def _station_msg(
         self,
