@@ -468,3 +468,37 @@ async def test_unread_messages_are_capped(caplog: pytest.LogCaptureFixture) -> N
         if r.name == "eufy_home_security.rtc.data_channel" and "unread" in r.getMessage()
     ]
     assert len(drops) == 1
+
+
+async def test_send_nowait_tokens_are_acknowledged_in_order() -> None:
+    a2b: asyncio.Queue[bytes] = asyncio.Queue()
+    b2a: asyncio.Queue[bytes] = asyncio.Queue()
+    left = KcpDataChannel(_Pipe(a2b, b2a), conv=1)
+    right = KcpDataChannel(_Pipe(b2a, a2b), conv=1)
+    try:
+        small = left.send_nowait(b"one", msg_type=DataMsgType.COMMAND)
+        big = left.send_nowait(bytes(3000), msg_type=DataMsgType.COMMAND)  # three segments
+        assert (small, big) == (0, 3)
+        assert not left.delivered(small)
+        first = await asyncio.wait_for(right.recv_message(), 2)
+        second = await asyncio.wait_for(right.recv_message(), 2)
+        assert (first.payload, len(second.payload)) == (b"one", 3000)
+        async with asyncio.timeout(2):
+            while not left.delivered(big):
+                await asyncio.sleep(0.01)
+        assert left.delivered(small)
+        assert not left.delivered(big + 1)  # nothing sent yet under that number
+    finally:
+        await left.close()
+        await right.close()
+
+
+async def test_send_nowait_refuses_like_send_message() -> None:
+    a2b: asyncio.Queue[bytes] = asyncio.Queue()
+    b2a: asyncio.Queue[bytes] = asyncio.Queue()
+    channel = KcpDataChannel(_Pipe(a2b, b2a), conv=1)
+    with pytest.raises(UnsupportedError):
+        channel.send_nowait(bytes(MAX_FRAME_LEN))
+    await channel.close()
+    with pytest.raises(CommunicationError):
+        channel.send_nowait(b"late")

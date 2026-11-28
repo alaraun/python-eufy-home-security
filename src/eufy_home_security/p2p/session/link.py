@@ -247,6 +247,8 @@ class LinkHost(FrameDecoder, Protocol):
     is prepared like the first (:meth:`_prepare_connect`)."""
 
     on_demand: bool
+    _log_name: str
+    _health: HealthCounters
 
     @property
     def static_key_session(self) -> bool: ...

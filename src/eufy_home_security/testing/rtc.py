@@ -19,6 +19,10 @@ the client's first candidate; behind it the station runs a KCP data channel that
 every message (:attr:`FakeRtcServer.device_channels`) and records it
 (:attr:`FakeRtcServer.device_received`).
 
+:class:`FakeRtcStation` is that server with a station behind its data channel: a
+:class:`~.station.FakeStation` answers the commands it receives (parameter dumps,
+settings, arming, history) over the data channel, sealed under the call's media key.
+
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy``, ``hangup``, ``silent``) and
 ``kind_replies`` (the same per CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
 ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
@@ -37,13 +41,18 @@ import base64
 import contextlib
 import functools
 import json
+import os
+import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any, Final
 
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..exceptions import CommunicationError, ProtocolError
+from ..p2p.crypto import GCM_AAD
+from ..p2p.xzyh import HEADER_LEN, decode_frame, encode_frame
 from ..rtc import codec
 from ..rtc.codec import (
     BodyType,
@@ -55,11 +64,13 @@ from ..rtc.codec import (
     MessageBody,
     MessageType,
 )
+from ..rtc.command import decrypt_command_reply, encrypt_command, is_sealed, media_key
 from ..rtc.config import RtcConfig
 from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
-from ..rtc.data_channel import KcpDataChannel, LinkMessage
+from ..rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
 from ..rtc.media import TurnServer
 from ..rtc.sdp import SdpInfo
+from .station import FakeStation
 from .synthetic import SYNTHETIC
 
 #: The synthetic P2P license of the fake station.
@@ -571,6 +582,131 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self.send(header, CallBody(call.channel, call.uuid, CONTACT, attach).encode(), addr)
 
 
+class _RtcBrain(FakeStation):
+    """A :class:`FakeStation` whose frames go out on a :class:`FakeRtcStation`'s data
+    channel, their bodies in clear for the RTC sealing."""
+
+    rtc: FakeRtcStation
+
+    def _seal(self, plain: bytes) -> bytes:
+        return plain
+
+    def send_frame(
+        self,
+        ftype: int,
+        payload: bytes,
+        *,
+        cipher: int,
+        channel: int = 0,
+        subheader: bytes | None = None,
+        sealed: bool | None = None,
+    ) -> None:
+        del sealed  # the RTC layer seals every frame alike
+        self.rtc.send_station_frame(
+            ftype, payload, subheader or bytes([cipher, 0, 0xFF, cipher, 0, 0]), channel
+        )
+
+
+@dataclass(eq=False)
+class FakeRtcStation(FakeRtcServer):
+    """A :class:`FakeRtcServer` whose station answers commands on the data channel.
+
+    Every COMMAND message the client sends is an XZYH frame; sealed (or, with ``sealed``
+    False, clear) it is opened and handed to :attr:`station` (a
+    :class:`~.station.FakeStation`, its fields the scripts: ``params``, ``rows``,
+    ``guard_mode``, ``reply_to_settings``, ...). Its answers go back sealed under the
+    call's media key: on its channel 0 as COMMAND messages (``tag | iv | counter |
+    ciphertext``), else as NOTIFY messages (``tag | iv | ciphertext``). A frame in the
+    other form than ``sealed`` says, or another message type, is recorded in
+    :attr:`~FakeRtcServer.refused`. ``dump_on_connect`` sends the parameter dump unasked
+    once a data channel is up.
+    """
+
+    sealed: bool = True
+    dump_on_connect: bool = False
+    station: FakeStation = field(default_factory=_RtcBrain)
+    commands: list[tuple[int, int, bytes]] = field(default_factory=list)
+    """Every command taken: (frame type, subheader dev_type, plaintext)."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.station, _RtcBrain):
+            raise TypeError("FakeRtcStation.station must be built by the fake")
+        self.station.rtc = self
+        self._replies = 0
+
+    @property
+    def key(self) -> bytes:
+        """The media key every frame is sealed under (the answer's content key)."""
+        return media_key(self.device_info.content_key)
+
+    def _attach(self, device: PipeIce) -> None:
+        channel = KcpDataChannel(
+            device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
+        )
+        self.device_channels.append(channel)
+        self._spawn(self._serve(channel))
+
+    async def _serve(self, channel: KcpDataChannel) -> None:
+        with contextlib.suppress(CommunicationError):
+            for msg_type, payload in self.unasked:
+                await channel.send_message(payload, msg_type=msg_type)
+            if self.dump_on_connect:
+                self.station.send_param_dump()
+            while True:
+                message = await channel.recv_message()
+                self.device_received.append(message)
+                self._on_client_message(message)
+
+    def _on_client_message(self, message: LinkMessage) -> None:
+        if message.msg_type != DataMsgType.COMMAND:
+            self.refused.append(f"data-channel message type {message.msg_type}")
+            return
+        try:
+            frame = decode_frame(message.payload)
+            sealed = is_sealed(message.payload)
+            if sealed != self.sealed:
+                self.refused.append(f"a {'sealed' if sealed else 'clear'} command")
+                return
+            plain = decrypt_command_reply(self.key, frame.payload) if sealed else frame.payload
+        except ProtocolError as exc:
+            self.refused.append(f"command not opened: {exc}")
+            return
+        self.commands.append((frame.type, frame.subheader[2], plain))
+        self.station._on_session_frame(frame.type, frame.subheader, plain)
+
+    def send_station_frame(
+        self, ftype: int, payload: bytes, subheader: bytes, channel: int
+    ) -> None:
+        """Send one station frame on the newest data channel: channel 0 as a COMMAND
+        message (a reply), any other as a NOTIFY message."""
+        if not self.device_channels:
+            return
+        frame = encode_frame(ftype, payload, subheader)
+        reply = channel == 0
+        if self.sealed:
+            if reply:
+                frame = encrypt_command(self.key, frame, self._replies)
+                self._replies += 1
+            else:
+                frame = _seal_notification(self.key, frame)
+        msg_type = DataMsgType.COMMAND if reply else DataMsgType.NOTIFY
+        with contextlib.suppress(CommunicationError):
+            self.device_channels[-1].send_nowait(frame, msg_type=msg_type)
+
+
+def _seal_notification(key: bytes, frame: bytes) -> bytes:
+    """An XZYH ``frame`` with its body sealed as a station notification:
+    ``tag | iv | ciphertext`` (version byte 10, encrypted flag set)."""
+    nonce = os.urandom(12)
+    sealed = AESGCM(key).encrypt(nonce, frame[HEADER_LEN:], GCM_AAD)
+    header = bytearray(frame[:HEADER_LEN])
+    header[0x0A] = 10
+    header[0x0D] = 1
+    struct.pack_into("<I", header, 0x06, len(sealed) + 12)
+    return bytes(header) + sealed[-16:] + nonce + sealed[:-16]
+
+
 def _call_kind(payload: dict[str, Any] | None) -> int:
     """The CALL kind a CALL attachment names; -1 when it names none."""
     payload = payload or {}
@@ -585,6 +721,7 @@ __all__ = [
     "LICENSE",
     "TURN",
     "FakeRtcServer",
+    "FakeRtcStation",
     "PipeIce",
     "Received",
     "rtc_config",
