@@ -1414,6 +1414,29 @@ async def test_a_command_to_a_paired_device_keeps_its_channel_on_any_session(
     assert [o["mChannel"] for o in station.received] == [2]
 
 
+@pytest.mark.parametrize(
+    ("channel", "command_channel", "header"),
+    [
+        (STATION_CHANNEL, 0, 0),
+        (STATION_CHANNEL, 3, 3),
+        (STATION_CHANNEL, -1, 0xFF),
+        (STATION_CHANNEL, STATION_CHANNEL, 0xFF),
+        (2, 0, 2),
+    ],
+)
+async def test_a_1700_recipe_to_the_station_itself_names_the_command_channel(
+    station: FakeStation, channel: int, command_channel: int, header: int
+) -> None:
+    """A 1700 recipe to the station itself (255) carries the session's command channel in
+    subheader byte 2, as a 1350 command does; one to a paired device keeps its channel."""
+    session = make_session(station, Provider(station), command_channel=command_channel)
+    try:
+        await session.async_run_recipe(goto_preset(1), channel=channel)
+    finally:
+        await session.async_close()
+    assert [subheader[2] for subheader in station.doorbell_subheaders] == [header]
+
+
 @pytest.mark.parametrize("channel", [-2, 256, True, "0"])
 def test_a_command_channel_outside_minus_one_to_255_is_refused(channel: object) -> None:
     kwargs: dict[str, Any] = {"command_channel": channel}

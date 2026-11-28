@@ -644,7 +644,7 @@ class SlotOwner(StreamOwner, Protocol):
         plaintext: bytes,
         *,
         frame_type: int = FrameType.CMD_TRANSFER,
-        dev_type: int = 0,
+        dev_type: int | None = None,
         flag: int = 0,
     ) -> int: ...
 

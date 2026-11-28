@@ -145,6 +145,42 @@ def lock_1940() -> FakeLock:
     return FakeLock(serial=LOCK_1940, channel=1, user_id=SYNTHETIC.account_id)
 
 
+@pytest.mark.parametrize("own", [True, False], ids=["its-own-station", "paired"])
+async def test_a_lock_command_goes_to_the_station_itself_only_for_a_lock_that_is_one(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, own: bool
+) -> None:
+    """A lock that is its own station is sent its command as the station itself (255,
+    which the session names by its command channel); a paired lock on its channel."""
+    lock = FakeLock(serial=LOCK_1940, channel=1, user_id=SYNTHETIC.account_id)
+    device = (
+        _lock(LOCK_1940, station_sn=LOCK_1940, p2p_did=SYNTHETIC.did) if own else _lock(LOCK_1940)
+    )
+    station = Station(
+        device if own else STATION,
+        _session(fake),
+        sub_devices=[] if own else [device],
+        lock_cloud=_Cloud(lock),
+    )
+    channels: list[int] = []
+
+    async def send(command: int, *, channel: int, **_: object) -> object:
+        channels.append(channel)
+        raise CommandRejectedError(command, -1, "stub")
+
+    monkeypatch.setattr(station.session, "async_connect", _no_connect)
+    monkeypatch.setattr(station.session, "async_send_command", send)
+    try:
+        with pytest.raises(CommandRejectedError, match="stub"):
+            await station.async_lock(LOCK_1940)
+    finally:
+        await station.async_close()
+    assert channels == [255 if own else 1]
+
+
+async def _no_connect() -> None:
+    return None
+
+
 async def test_a_lock_is_confirmed_by_its_status_report(
     fake: FakeStation, lock_1940: FakeLock
 ) -> None:

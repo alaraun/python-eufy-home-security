@@ -23,7 +23,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 |---|---|
 | `account_id` | **the station owner's** user id, verbatim ([cloud.md](cloud.md)). Any other id is silently dropped. |
 | `cmd` | the CommandType |
-| `mChannel` | sub-device channel, 255 = station. A command to the station itself names the same channel here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)): 255 for a HomeBase-class station (the examples below), a standalone device's own channel (normally 0). A HomeBase 3 answers its station-level commands the same with 0. |
+| `mChannel` | sub-device channel, 255 = station. A command to the station itself names the same channel here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)): 255 for a HomeBase-class station (the examples below), a standalone device's own channel (normally 0; −1 when the cloud gives none), its setting writes included. A HomeBase 3 answers its station-level commands the same with 0. |
 | `mValue3` | scalar slot. No verified payload-object command reads it. The media commands set it to the command id. |
 | `payload` | an object for nearly every command. **A list for `1308`.** |
 | `transaction` | optional string, usually epoch milliseconds, echoed in replies |
@@ -1196,14 +1196,16 @@ an empty "read": the station may take it as a write.
 ## The 1700 wrapper: a standalone device's commands **[verified]**
 
 A standalone device takes many commands inside XZYH type `0x06A4` (1700
-`DOOR_BELL_PAYLOAD`, app enum `DOORBELL_SET_PAYLOAD`), GCM, on channel 0: `{"commandType": <sub-command>, "data":
-{…}}`. It answers with a receipt of type `0x06A4` and, for a query, a 1351 notify whose
-`cmd` is the sub-command. Which command a device takes this way comes from the app's
-handler for its model ([thing-models.md](../reference/thing-models.md)). Where the app
-reaches the device over WebRTC ([media.md](media.md#webrtc-or-p2p-declared-eufy-app)) it
-sends these commands over WebRTC too, and the library sends none of the live, pan/tilt,
-preset or zoom ones there (`Station.live_support` and `Station.ptz_support` grade them
-`UNKNOWN`). Verified on a T8170 (firmware 3.3.5.4, reached over P2P):
+`DOOR_BELL_PAYLOAD`, app enum `DOORBELL_SET_PAYLOAD`), GCM, on the device's own channel
+(normally 0, [p2p-transport.md](p2p-transport.md#subheader)): `{"commandType":
+<sub-command>, "data": {…}}`. It answers with a receipt of type `0x06A4` and, for a query,
+a 1351 notify whose `cmd` is the sub-command. Which command a device takes this way comes
+from the app's handler for its model ([thing-models.md](../reference/thing-models.md)).
+Where the app reaches the device over WebRTC
+([media.md](media.md#webrtc-or-p2p-declared-eufy-app)) it sends these commands over WebRTC
+too, and the library sends none of the live, pan/tilt, preset or zoom ones there
+(`Station.live_support` and `Station.ptz_support` grade them `UNKNOWN`). Verified on a
+T8170 (firmware 3.3.5.4, reached over P2P):
 
 | sub-command | body `data` | answer |
 |---|---|---|

@@ -55,6 +55,7 @@ async def test_a_door_command_while_the_doors_hold_still_is_dropped(
         name="Garage",
         p2p_did=SYNTHETIC.did,
         station_sn=GARAGE_SN,
+        channel=0,
     )
     station = Station(device, _session(garage_fake))
     try:

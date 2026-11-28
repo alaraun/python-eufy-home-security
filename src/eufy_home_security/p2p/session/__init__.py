@@ -1721,7 +1721,8 @@ class StationSession:
         """Send a handler recipe (:mod:`~...devices.recipes`) and wait for its answer.
 
         The recipe's frame (:meth:`Recipe.plaintext`, of type ``recipe.cmd``) goes to
-        ``channel``'s subheader. A receipt with code -108 raises
+        ``channel``'s subheader; the station itself (255) is named by
+        :attr:`command_channel`, as in :meth:`async_send_command`. A receipt with code -108 raises
         :class:`CommandUnsupportedError`, -104 :class:`AccountRejectedError`, any other
         non-zero code :class:`CommandRejectedError`. A notify-answered recipe returns the
         payload of the 1351 notify naming its :attr:`~Recipe.answer_cmd` (``APPLIED``)
@@ -1746,6 +1747,8 @@ class StationSession:
             return await self._run_recipe(recipe, channel=channel, timeout=timeout)
 
     async def _run_recipe(self, recipe: Recipe, *, channel: int, timeout: float) -> RecipeReply:
+        if channel == STATION_CHANNEL:
+            channel = self._command_channel
         await self.async_connect()
         plaintext = recipe.plaintext()
         command = recipe.sub_cmd if recipe.sub_cmd is not None else recipe.cmd

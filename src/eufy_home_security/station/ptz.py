@@ -118,6 +118,8 @@ class PtzOwner(Protocol):
 
     def channel_for(self, device_sn: str) -> int: ...
 
+    def _command_target(self, device_sn: str, channel: int) -> int: ...
+
     def _is_paired(self, device_sn: str) -> bool: ...
 
     def _product_code(self, serial: str) -> str | None: ...
@@ -354,10 +356,12 @@ class StationPtz:
         self.refuse_while_capturing(device_sn)
         await self._station.session.async_run_recipe(
             set_default_preset(preset, confirm=confirm),
-            channel=channel,
+            channel=self._target(device_sn, channel),
             timeout=self._station._ptz_waits().default_preset_result,
         )
-        await self._station.session.async_run_recipe(goto_preset(preset), channel=channel)
+        await self._station.session.async_run_recipe(
+            goto_preset(preset), channel=self._target(device_sn, channel)
+        )
         slots = await self._station.async_refresh_presets(device_sn)
         if not any(s.index == preset and s.is_default for s in slots):
             raise CommandNotAppliedError(
@@ -386,7 +390,7 @@ class StationPtz:
                 device_sn=device_sn,
             )
         self.refuse_while_capturing(device_sn)
-        await self._station._ptz_recipe(set_picture_zoom(zoom), channel)
+        await self._station._ptz_recipe(set_picture_zoom(zoom), self._target(device_sn, channel))
 
     def is_capturing(self, device_sn: str) -> bool:
         """See :meth:`Station.is_capturing`."""
@@ -397,7 +401,7 @@ class StationPtz:
         channel = self._preset_channel(device_sn)
         form = self._ptz_form(device_sn, "query_preset_positions")
         reply = await self._station._ptz_recipe(
-            query_preset_positions(value=form is PtzForm.STANDARD), channel
+            query_preset_positions(value=form is PtzForm.STANDARD), self._target(device_sn, channel)
         )
         slots = parse_preset_positions(reply.payload or {})
         self._store_presets(device_sn, slots)
@@ -409,7 +413,8 @@ class StationPtz:
         form = self._ptz_form(device_sn, "ptz_action_control")
         self.refuse_while_capturing(device_sn)
         await self._station._ptz_recipe(
-            pan_tilt(direction, zoom_ivalue=form is PtzForm.STANDARD), channel
+            pan_tilt(direction, zoom_ivalue=form is PtzForm.STANDARD),
+            self._target(device_sn, channel),
         )
         await _settle(settle)
 
@@ -417,7 +422,7 @@ class StationPtz:
         """See :meth:`Station.async_goto_preset`."""
         channel = self.stored_slot(device_sn, preset)
         self.refuse_while_capturing(device_sn)
-        await self._station._ptz_recipe(goto_preset(preset), channel)
+        await self._station._ptz_recipe(goto_preset(preset), self._target(device_sn, channel))
         await _settle(settle)
 
     async def async_store_preset(
@@ -427,7 +432,9 @@ class StationPtz:
         channel = self._require_ptz_action(device_sn, PtzAction.STORE)
         self._check_slot(device_sn, preset)
         self.refuse_while_capturing(device_sn)
-        await self._station._ptz_recipe(store_preset(preset, confirm=confirm), channel)
+        await self._station._ptz_recipe(
+            store_preset(preset, confirm=confirm), self._target(device_sn, channel)
+        )
         slots = await self._station.async_refresh_presets(device_sn)
         if not any(s.index == preset and s.enabled for s in slots):
             raise self._not_stored(device_sn, preset, slots)
@@ -506,7 +513,7 @@ class StationPtz:
         """See :meth:`Station.async_delete_preset`."""
         channel = self._require_ptz_action(device_sn, PtzAction.DELETE)
         self._check_slot(device_sn, preset)
-        await self._station._ptz_recipe(delete_preset(preset), channel)
+        await self._station._ptz_recipe(delete_preset(preset), self._target(device_sn, channel))
         slots = await self._station.async_refresh_presets(device_sn)
         if any(s.index == preset and s.enabled for s in slots):
             raise CommandNotAppliedError(
@@ -520,7 +527,9 @@ class StationPtz:
         """See :meth:`Station.async_preset_picture`."""
         channel = self._require_ptz_action(device_sn, PtzAction.SLOT_PICTURE)
         self._check_slot(device_sn, preset)
-        reply = await self._station._ptz_recipe(preset_picture(preset), channel)
+        reply = await self._station._ptz_recipe(
+            preset_picture(preset), self._target(device_sn, channel)
+        )
         data = decode_preset_picture(reply.payload or {})
         return data or None
 
@@ -546,6 +555,11 @@ class StationPtz:
         """``device_sn``'s channel, after checking it has pan/tilt control here."""
         return self._require_ptz(device_sn, Capability.PTZ_CONTROL)
 
+    def _target(self, device_sn: str, channel: int) -> int:
+        """The channel a recipe to ``device_sn`` on ``channel`` is sent to
+        (:meth:`~.Station._command_target`)."""
+        return self._station._command_target(device_sn, channel)
+
     async def async_preset_image(
         self, device_sn: str, preset: int, *, settle: float, wait: bool = False
     ) -> CameraImage:
@@ -554,7 +568,9 @@ class StationPtz:
         self._station._refuse_live(device_sn)
 
         async def capture() -> CameraImage:
-            await self._station.session.async_run_recipe(goto_preset(preset), channel=channel)
+            await self._station.session.async_run_recipe(
+                goto_preset(preset), channel=self._target(device_sn, channel)
+            )
             data = await self._settled_keyframe(channel, settle, wait=wait)
             await self.refresh_presets_while_awake(device_sn)
             return CameraImage.keyframe(

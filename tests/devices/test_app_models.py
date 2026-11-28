@@ -10,7 +10,7 @@ from types import ModuleType
 
 import pytest
 
-from eufy_home_security.devices.app_models import APP_MODELS, APP_STATIONS
+from eufy_home_security.devices.app_models import APP_MODELS, APP_STATIONS, APP_VERSION
 from eufy_home_security.devices.types import MODELS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -327,3 +327,33 @@ def test_a_drop_within_the_margin_is_written(gen: ModuleType, tmp_path: Path) ->
     # the same rows again are within the margin
     assert gen.main([*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]) == 0
     assert 'APP_VERSION: Final = "9.9.9"' in out.read_text(encoding="utf-8")
+
+
+#: The app's five input files for the generator, kept privately (git-ignored); the
+#: test below skips without them.
+APP_INPUTS = ROOT / ".work" / "cache" / "app_models"
+_APP_INPUT_FILES = {
+    "--device-config": "device_configuration.json",
+    "--constants": "constants.java",
+    "--type-map": "type_map.java",
+    "--device-types": "device_types.java",
+    "--station-check": "station_check.java",
+}
+
+
+@pytest.mark.skipif(
+    not all((APP_INPUTS / name).is_file() for name in _APP_INPUT_FILES.values()),
+    reason="needs the private app-model inputs",
+)
+def test_the_committed_model_list_is_what_the_app_inputs_give(
+    gen: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed = gen.DEFAULT_OUT.read_text(encoding="utf-8")
+    out = tmp_path / "app_models.py"
+    out.write_text(committed, encoding="utf-8")
+    inputs = [
+        arg for opt, name in _APP_INPUT_FILES.items() for arg in (opt, str(APP_INPUTS / name))
+    ]
+    args = [*inputs, "--out", str(out), "--app-version", APP_VERSION, "--check"]
+    assert gen.main(args) == 0, capsys.readouterr()
+    assert out.read_text(encoding="utf-8") == committed
