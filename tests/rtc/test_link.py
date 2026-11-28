@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import struct
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -16,10 +17,11 @@ from eufy_home_security.exceptions import (
     CommandUnsupportedError,
     CommunicationError,
     DeviceTimeoutError,
+    EufySecurityError,
     StationUnreachableError,
     UnsupportedError,
 )
-from eufy_home_security.models import FrameCipher
+from eufy_home_security.models import FrameCipher, GuardMode
 from eufy_home_security.p2p.messages import string_command_body
 from eufy_home_security.p2p.session import CommandIdentity, CommandOutcome, StationSession
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
@@ -594,6 +596,63 @@ async def test_an_unacknowledged_command_is_sent_once(
         await session.async_send_command(1234, channel=0, timeout=1.0)
 
     assert [m.msg_type for m in fake.device_received] == [DataMsgType.COMMAND]
+
+
+async def test_a_close_while_the_rtc_session_starts_leaves_nothing_up(
+    fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make()
+    link = _link(session)
+    gate = asyncio.Event()
+    start = link._rtc.start
+
+    async def held_start() -> None:
+        await gate.wait()
+        await start()
+
+    monkeypatch.setattr(link._rtc, "start", held_start)
+    task = asyncio.create_task(session.async_connect())
+    await asyncio.sleep(0.05)
+    await session.async_close()
+    gate.set()
+
+    with pytest.raises(StationUnreachableError):
+        async with asyncio.timeout(5):
+            await task
+    assert not link._rtc.connected
+
+
+async def test_an_unanswered_arm_is_sent_once(
+    fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "COMMAND_RESEND_AFTER", 0.2)
+    fake.station.unanswered_commands = {1224}
+    session = make()
+    await session.async_get_params()
+
+    with pytest.raises(EufySecurityError):
+        async with asyncio.timeout(10):
+            await session.async_set_guard_mode(GuardMode.AWAY, timeout=1.0)
+
+    arms = [p for t, _, p in fake.commands if t == FrameType.CMD_TRANSFER]
+    assert [json.loads(p.rstrip(b"\0"))["cmd"] for p in arms] == [1224]
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_lost_link_is_reported_once_as_webrtc(
+    fake: FakeRtcStation, make: Callable[..., StationSession], caplog: pytest.LogCaptureFixture
+) -> None:
+    session = make()
+    await session.async_get_params()
+    caplog.set_level(logging.INFO, logger="eufy_home_security")
+
+    await fake.break_link()
+    await _wait_until(lambda: not session.connected)
+    await asyncio.sleep(0.3)
+
+    lost = [r.getMessage() for r in caplog.records if "session lost" in r.getMessage()]
+    assert len(lost) == 1
+    assert "WebRTC session lost" in lost[0]
 
 
 @pytest.mark.parametrize(
