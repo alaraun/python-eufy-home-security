@@ -205,10 +205,12 @@ that serves reads, and do not resend into a stall — each resend queues again.
   ([GET commands](#get-commands-not-served-verified)).
 - **Per model [app].** The library sends this request to every station model graded
   *declared* or *verified* for `GUARD_MODE` (verified on a T8030 and a standalone T8170)
-  and to stations whose model is not a station on record. The eufy app arms a T8N00 and
-  a T9000 over WebRTC: the library refuses the write there before sending, as on every
-  station model graded *unknown*
-  ([devices.md § Station configuration](../reference/devices.md#station-configuration)).
+  and to stations whose model is not a station on record. The eufy app arms a T7000,
+  T8040, T8N00 and T9000 over WebRTC: the library sends them the same 1350 payload over
+  its WebRTC station link ([rtc-signaling.md § Station
+  link](rtc-signaling.md#station-link)). It refuses the write before sending on every
+  station model graded *unknown*, the T8021 and T8028 ([devices.md § Station
+  configuration](../reference/devices.md#station-configuration)).
 - **`0x0473` (1139).** The eufy app sends an empty `0x0473` about every 20 s and the
   station answers each with a GCM body of 8 zero bytes **[verified]** — a keepalive,
   not a status read. The library sends it only to a standalone device while it streams

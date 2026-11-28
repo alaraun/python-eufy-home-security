@@ -3226,9 +3226,10 @@ station.config  # the same, built from the current state, no I/O
   like a built-in one; one the station does not have is refused (`UnsupportedError`,
   nothing sent) while its mode list is known, and sent as asked while it is not. A
   station model whose `config_support(StationFeature.GUARD_MODE)` is `UNKNOWN` (the
-  T8N00 and T9000, which the eufy app reaches over WebRTC, and the models without data)
-  is refused before sending (`UnsupportedError`, `device_sn` the station): hide the mode
-  control there. A station whose model is not a station on record is written as before.
+  T8021, whose thing description has no guard-mode selection, and the T8028, whose
+  handler builds no 1224 request) is refused before sending (`UnsupportedError`,
+  `device_sn` the station): hide the mode control there. A station whose model is not a
+  station on record is written as before.
 - **Names.** `ModeInfo.name` is the display name. For a code alone, `GuardMode.label` (or
   `guard_mode_label(code)`, which also names an unknown code) gives the sentence-case
   label: Away, Home, Schedule, Custom 1-3, Off, Geofencing, Disarmed.

@@ -2142,9 +2142,9 @@ class Station:
         (:meth:`~..p2p.session.StationSession.async_set_guard_mode`).
 
         Raises ``UnsupportedError`` before anything is sent for a station model on
-        record whose guard mode is *unknown* (:meth:`config_support`: T8N00, T9000 and
-        the models without data), and for a custom mode the station does not have while
-        its mode list is known (:meth:`target_mode_name`).
+        record whose guard mode is *unknown* (:meth:`config_support`: the T8021 and
+        T8028), and for a custom mode the station does not have while its mode list is
+        known (:meth:`target_mode_name`).
         """
         guard = GuardMode.parse(mode)
         self._require_guard_mode()
