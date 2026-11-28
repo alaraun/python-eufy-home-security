@@ -116,7 +116,6 @@ from eufy_home_security.p2p.media import (
 from eufy_home_security.p2p.messages import HISTORY_RECORD_COUNTER, STANDALONE_RECEIPT_LEN
 from eufy_home_security.p2p.params import ParamDump
 from eufy_home_security.p2p.session import (
-    PARAM_SETTLE,
     CommandOutcome,
     P2PCredentials,
     RecipeReply,
@@ -842,23 +841,51 @@ def _snapshots(events: list[Event]) -> list[StationState]:
     return [e.state for e in events if isinstance(e, StationStateChanged)]
 
 
+SHORT_PARAM_SETTLE = 0.3
+
+
+@pytest.fixture
+def short_param_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pushed dump's settle window at a loopback length (the fake sends at once)."""
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", SHORT_PARAM_SETTLE)
+
+
 # Station block first, then the sub-device block after the settle window would have
-# closed on the first frame alone: still one snapshot, after the second frame.
-@pytest.mark.parametrize("sub_blocks_after", [None, PARAM_SETTLE + 0.3])
+# closed on the first frame alone (two completed dumps per push): still one snapshot,
+# after the second frame.
+@pytest.mark.parametrize(
+    ("sub_blocks_after", "dumps_per_push"),
+    [
+        pytest.param(None, 1, id="together"),
+        pytest.param(SHORT_PARAM_SETTLE + 0.1, 2, id="sub-blocks-late"),
+    ],
+)
+@pytest.mark.usefixtures("short_param_settle")
 async def test_a_pushed_dump_emits_one_snapshot_only_when_it_changes(
-    station: Station, fake: FakeStation, sub_blocks_after: float | None
+    station: Station, fake: FakeStation, sub_blocks_after: float | None, dumps_per_push: int
 ) -> None:
     await station.async_update()
     events: list[Event] = []
     station.subscribe(events.append)
+    completed: list[None] = []
+    station.session.add_dump_listener(lambda: completed.append(None))
+
+    async def settled(dumps: int) -> None:
+        async with asyncio.timeout(5.0):
+            while len(completed) < dumps:
+                await asyncio.sleep(0.02)
+
     fake.sub_blocks_after = sub_blocks_after
     fake.params[0][1101] = "55"
     fake.send_param_dump()
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(SHORT_PARAM_SETTLE / 3)
     assert _snapshots(events) == []  # the dump is still settling
-    await asyncio.sleep(PARAM_SETTLE + 1.6)
+    await settled(dumps_per_push)
+    assert len(completed) == dumps_per_push
+    assert len(_snapshots(events)) == 1
+    before = len(completed)
     fake.send_param_dump()  # identical: nothing to report
-    await asyncio.sleep(PARAM_SETTLE + 1.6)
+    await settled(before + dumps_per_push)
     snapshots = _snapshots(events)
     assert len(snapshots) == 1
     assert snapshots[0].devices[0].battery == 55
