@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         SettingRole,
         SettingShown,
     )
+    from .devices.quick_response import QuickResponse
     from .devices.recipes import (
         MAX_PRESET_SLOTS,
         MAX_ZOOM,
@@ -155,6 +156,7 @@ if TYPE_CHECKING:
         PresetSlotsFullError,
         ProtocolError,
         PtzActionUnsupportedError,
+        QuickResponseUnsupportedError,
         RateLimitedError,
         RateLimitOrigin,
         RecordingCursorError,
@@ -312,6 +314,7 @@ _EXPORTS: dict[str, str] = {
         ("MAX_PRESET_SLOTS", "MAX_ZOOM", "MIN_ZOOM", "PanTilt", "PresetPosition", "PtzAction"),
         "devices.recipes",
     ),
+    "QuickResponse": "devices.quick_response",
     **dict.fromkeys(("Lens", "LensReport", "LensSource", "LensView"), "devices.live_view"),
     **dict.fromkeys(
         (
@@ -416,6 +419,7 @@ _EXPORTS: dict[str, str] = {
             "PresetSlotsFullError",
             "ProtocolError",
             "PtzActionUnsupportedError",
+            "QuickResponseUnsupportedError",
             "RateLimitOrigin",
             "RateLimitedError",
             "RecordingCursorError",
@@ -671,6 +675,8 @@ __all__ = [
     "PushImage",
     "PushMessageType",
     "PushPictureSource",
+    "QuickResponse",
+    "QuickResponseUnsupportedError",
     "RateLimitOrigin",
     "RateLimitedError",
     "Reach",

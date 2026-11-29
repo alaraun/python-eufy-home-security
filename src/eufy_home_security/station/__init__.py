@@ -73,6 +73,7 @@ from ..devices.model_settings import (
     settings_of,
     sort_settings,
 )
+from ..devices.quick_response import LIST_ACTION, QuickResponse
 from ..devices.recipes import (
     MIN_ZOOM,
     ConnectType,
@@ -218,6 +219,7 @@ from .history import StationHistory
 from .lock_control import LockCloud, StationLockControl
 from .locks import StationLocks
 from .ptz import PtzWaits, StationPtz
+from .quick_response import StationQuickResponse
 
 if TYPE_CHECKING:
     from ..storage import SessionCache
@@ -1101,6 +1103,7 @@ class Station:
         self._bus = EventBus()
         self._activity = StationActivity(self, self._bus.emit)
         self._ptz = StationPtz(self)
+        self._quick_response = StationQuickResponse(self)
         self._throttle = LogThrottle()
         self._emitted_state: StationState | None = None
         self._configuration = StationConfiguration(self)
@@ -2931,6 +2934,68 @@ class Station:
         ``UnsupportedError`` (a capability) before sending.
         """
         return self._ptz.ptz_action_support(device_sn, action)
+
+    def quick_response_support(self, device_sn: str) -> Evidence:
+        """How well playing a doorbell quick response on ``device_sn``
+        (:meth:`async_play_quick_response`) is supported through this station.
+
+        ``UNKNOWN`` with the reason for a device not paired here, when the device's thing
+        description does not declare the play action, the eufy app offers it only under
+        conditions the device does not meet (most station-paired doorbells name the station
+        kinds and the lowest station firmware; a missing firmware is below every bound), its
+        handler sends it in a form the library does not implement, or the eufy app reaches
+        the device over WebRTC (:meth:`app_uses_webrtc`). Otherwise ``DECLARED``
+        (generated from the eufy app's thing descriptions and handlers,
+        :mod:`..devices.quick_response`): the play is not verified on hardware. Where this
+        is ``UNKNOWN``, the quick-response methods raise
+        :class:`~..exceptions.QuickResponseUnsupportedError` before sending.
+        """
+        return self._quick_response.support(device_sn)
+
+    def quick_response_list_support(self, device_sn: str) -> Evidence:
+        """How well reading ``device_sn``'s quick responses (:meth:`async_quick_responses`)
+        is supported: as :meth:`quick_response_support`, and ``UNKNOWN`` also for a device
+        that holds no list (its thing description declares no list action) or whose list
+        action's own conditions fail. A device without a list still plays a response by
+        its id."""
+        return self._quick_response.support(device_sn, LIST_ACTION)
+
+    def quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...] | None:
+        """``device_sn``'s quick responses as last read by :meth:`async_quick_responses`;
+        None before the first read. Sync, no I/O."""
+        return self._quick_response.cached(device_sn)
+
+    async def async_quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...]:
+        """Read the quick responses ``device_sn`` holds, in its order, and keep them for
+        :meth:`quick_responses`.
+
+        A 1350 query answered by a 1351 notify carrying the list (**[declared: eufy
+        app]**). A list the eufy app would show as empty (an entry without a usable id,
+        name or path) is read as no responses, with a throttled warning. Raises
+        :class:`~..exceptions.QuickResponseUnsupportedError` before sending (see
+        :meth:`quick_response_list_support`), :class:`~..exceptions.CommandRejectedError`
+        (:class:`~..exceptions.CommandUnsupportedError`,
+        :class:`~..exceptions.AccountRejectedError`) for a refusing command receipt, and
+        :class:`~..exceptions.DeviceTimeoutError` when no list arrives in time.
+        """
+        return await self._quick_response.async_list(device_sn)
+
+    async def async_play_quick_response(self, device_sn: str, voice_id: int) -> None:
+        """Play quick response ``voice_id`` on the doorbell ``device_sn``.
+
+        The ECB scalar 1706 carrying ``voice_id`` on the device's channel (**[declared:
+        eufy app]**). Returns when the station's result code is 0: the station took the
+        command; nothing reports that the doorbell played it. Any 32-bit int is sent; take
+        ids from :meth:`async_quick_responses`, as the eufy app does. Raises ``ValueError``
+        for another ``voice_id``, :class:`~..exceptions.QuickResponseUnsupportedError`
+        before sending (see :meth:`quick_response_support`),
+        :class:`~..exceptions.CommandRejectedError` with the station's result code
+        (:class:`~..exceptions.CommandUnsupportedError` for -103,
+        :class:`~..exceptions.AccountRejectedError` for -104), and
+        :class:`~..exceptions.CommandNotAppliedError` or
+        :class:`~..exceptions.DeviceTimeoutError` when no result comes back.
+        """
+        await self._quick_response.async_play(device_sn, voice_id)
 
     def config_support(self, feature: StationFeature) -> Evidence:
         """How well the station configuration ``feature`` is supported on this station:

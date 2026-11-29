@@ -44,6 +44,11 @@ from eufy_home_security.testing import SYNTHETIC
         ],
         ["snapshot", "--channel", "1", "--recording", "/zx/clip.zxvideo", "--out", "x.hevc"],
         ["monitor", "--no-push", "--json"],
+        ["quick-response", "--device", SYNTHETIC.camera_sn],
+        ["quick-response", "list", "--device", SYNTHETIC.camera_sn, "--json"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "3"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "-2147483648"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "2147483647"],
     ],
 )
 def test_every_subcommand_parses(argv: list[str]) -> None:
@@ -115,6 +120,12 @@ def test_the_password_is_never_an_option(command: str, capsys: pytest.CaptureFix
         ["live", "--channel", "0", "--seconds", "0", "--out", "front"],
         ["discover", "--timeout", "0"],
         ["image", "/zx/thumb.jpg"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn],
+        ["quick-response", "list", "--device", SYNTHETIC.camera_sn, "--voice", "3"],
+        ["quick-response", "play", "--voice", "3"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "x"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "4294967296"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "-2147483649"],
         ["registry"],  # no such command
         ["--registry-override", "x.json", "status"],  # no such option
         ["status", "--registry-override", "x.json"],

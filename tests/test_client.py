@@ -4432,3 +4432,32 @@ async def test_the_login_country_decides_a_country_gated_setting_variant(
         members = ("player_model_config", "player_model_config__v1")
         assert [home.setting_in_use(k, SYNTHETIC.camera_sn) for k in members] == expected
         await eufy.async_close()
+
+
+async def test_quick_response_queries_answer_a_device_no_station_serves() -> None:
+    """A device no built station serves reads UNKNOWN with that reason and no cached list,
+    as a station answers one not paired to it; list and play raise ``UnsupportedError``.
+    A served device gets its station's answer."""
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http)
+        home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
+        unserved = "T8214P2000054321"
+        answers = [
+            (eufy.quick_response_support(sn), eufy.quick_response_list_support(sn))
+            for sn in (unserved, SYNTHETIC.camera_sn)
+        ]
+        cached = eufy.quick_responses(unserved)
+        with pytest.raises(UnsupportedError, match="served by no station"):
+            await eufy.async_quick_responses(unserved)
+        with pytest.raises(UnsupportedError, match="served by no station"):
+            await eufy.async_play_quick_response(unserved, 1)
+        await eufy.async_close()
+    assert [(e.support, e.source) for e in answers[0]] == [
+        (Support.UNKNOWN, "served by no station this client runs")
+    ] * 2
+    assert answers[1] == (
+        home.quick_response_support(SYNTHETIC.camera_sn),
+        home.quick_response_list_support(SYNTHETIC.camera_sn),
+    )
+    assert "thing description declares no" in answers[1][0].source
+    assert cached is None

@@ -347,6 +347,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     snapshot.add_argument("--out", required=True, type=Path, help="file to write (.hevc or .h264)")
 
+    quick = command(
+        "quick-response", "list a doorbell's quick responses, or play one on the doorbell"
+    )
+    quick.add_argument("action", nargs="?", choices=("list", "play"), default="list")
+    quick.add_argument("--device", metavar="SN", required=True, help="the doorbell's serial")
+    quick.add_argument(
+        "--voice", metavar="ID", type=int, help="for play: the response's id from the list"
+    )
+    quick.add_argument("--json", action="store_true", help="for list: machine-readable output")
+
     diagnose = command(
         "diagnose",
         "read-only report for testers: `rtc` probes the station's WebRTC link (needs the rtc extra)",
@@ -399,6 +409,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("invites accept needs an ID")
         if args.action == "list" and (args.invite or args.code):
             parser.error("invites list takes no ID or --code")
+    if args.command == "quick-response":
+        from ..devices.quick_response import VOICE_IDS  # noqa: PLC0415 - the range's one definition
+
+        if args.action == "play" and args.voice is None:
+            parser.error("quick-response play needs --voice ID")
+        if args.action == "list" and args.voice is not None:
+            parser.error("quick-response list takes no --voice")
+        if args.voice is not None and args.voice not in VOICE_IDS:
+            parser.error("quick-response --voice must be a 32-bit integer")
     if args.command == "monitor" and args.no_push and args.no_p2p:
         parser.error("--no-push and --no-p2p together leave nothing to monitor")
     if not 0 <= args.local_port <= MAX_PORT:

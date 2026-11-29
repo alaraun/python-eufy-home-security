@@ -625,6 +625,21 @@ class PtzActionUnsupportedError(UnsupportedError):
         super().__init__(message, device_sn=device_sn)
 
 
+class QuickResponseUnsupportedError(UnsupportedError):
+    """The library sends no quick response (list or play) to this device.
+
+    ``reason`` says why: the device is not paired to the station, its thing description
+    does not declare the action or the eufy app offers it only under conditions the device
+    does not meet (a station kind and firmware), its handler sends no such request, or the
+    eufy app reaches the device over WebRTC. Raised before
+    anything is sent; ``Station.quick_response_support`` answers the same up front.
+    """
+
+    def __init__(self, message: str, *, reason: str, device_sn: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message, device_sn=device_sn)
+
+
 class VideoEncryptedPictureError(UnsupportedError):
     """A picture is protected by the account's Video Encryption (a ``v8_eufysecurity`` still).
 
