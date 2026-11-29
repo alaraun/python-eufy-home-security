@@ -1195,6 +1195,24 @@ class DeviceAlarmChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceAlarmOperationChanged:
+    """A library-managed sustained device alarm became active or ended.
+
+    Emitted by :class:`~.station.Station` on transitions of
+    :meth:`~.station.Station.device_alarm_operation_active`: after the first
+    successful receipt attributed to activation and when the operation finishes,
+    including its interruption attempt.
+
+    The state is already set when a subscriber receives the event. It describes
+    the library operation, not physical ringing. Single-pulse tests emit nothing.
+    """
+
+    station_sn: str
+    device_sn: str
+    active: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ParamChanged:
     """One station/sub-device parameter changed.
 
@@ -1912,6 +1930,7 @@ type Event = (
     | AlarmChanged
     | AlarmDelayChanged
     | DeviceAlarmChanged
+    | DeviceAlarmOperationChanged
     | ParamChanged
     | ConnectionChanged
     | CloudProblem

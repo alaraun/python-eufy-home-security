@@ -1684,7 +1684,8 @@ class Station:
         :class:`~..events.StationStateChanged`, :class:`~..events.StationConfigChanged`,
         :class:`~..events.CameraBusyChanged`,
         :class:`~..events.PresetsChanged`, :class:`~..events.ZoomChanged`,
-        :class:`~..events.DeviceAlarmChanged`, :class:`~..events.LockStateChanged`,
+        :class:`~..events.DeviceAlarmChanged`,
+        :class:`~..events.DeviceAlarmOperationChanged`, :class:`~..events.LockStateChanged`,
         :class:`~..events.GarageDoorChanged`,
         :class:`~..events.DetectedEventsCounted` and :class:`~..events.RecordedEventsCounted`);
         returns the unsubscribe callable."""
@@ -1712,6 +1713,7 @@ class Station:
             removed=tuple(sorted(old.keys() - new.keys())),
             moved=tuple(sorted(sn for sn in new.keys() & old.keys() if new[sn] != old[sn])),
         )
+        self._alarms.devices_changed((*event.removed, *event.moved))
         self._refresh_doors()
         if not (event.added or event.removed or event.moved):
             return None
@@ -1731,6 +1733,7 @@ class Station:
             self._garage.on_param(event)
         # Preserve activity baselines on idle closes; reset PTZ on any disconnect.
         if isinstance(event, ConnectionChanged) and not event.connected:
+            self._alarms.connection_lost()
             if event.cause is not DisconnectCause.IDLE:
                 self._activity.reopen()
             for device_sn in list(self._ptz.zooms):
@@ -1756,10 +1759,17 @@ class Station:
         await self.session.async_start()
 
     async def async_close(self) -> None:
-        """Close the session; forget the device-siren states and cancel their expiry and
-        the held garage doors' and locks' expiry."""
+        """Stop managed siren operations, close the session and clear the device-siren
+        states and expiry timers, including those of the held garage doors and locks.
+
+        Managed sirens attempt interruption before the session closes, while the
+        connection is still available. Outstanding command receipts may delay closure.
+        """
         try:
-            await self.session.async_close()
+            try:
+                await self._alarms.close()
+            finally:
+                await self.session.async_close()
         finally:
             await self._activity.close()
             self._garage.close()
@@ -3971,14 +3981,18 @@ class Station:
         return AlarmWaits(siren_expiry_margin=SIREN_EXPIRY_MARGIN_S)
 
     def device_alarms(self, device_sn: str) -> tuple[DeviceAlarm, ...]:
-        """The alarm choices the eufy app's alarm button offers for ``device_sn`` (a
-        device paired here, or this station): its own siren, light or both, by its model
-        and how it is reached (:mod:`~..devices.device_alarm`; declared: eufy app, not
-        verified on hardware). Empty when the app offers the device none, or when
-        ``device_sn`` is neither this station nor paired to it.
+        """The alarm choices offered for ``device_sn`` (a device paired here, or this
+        station): its own siren, light or both, by its model and how it is reached
+        (:mod:`~..devices.device_alarm`). The app's choices are declared, not verified
+        on hardware. Empty when no alarm is offered or the device is not served here.
 
         A HomeBase's own serial offers sound, light and sound and light as the app does,
-        each sending the station siren request of :meth:`async_trigger_alarm`."""
+        each sending the station siren request of :meth:`async_trigger_alarm`.
+
+        A T8970 dedicated siren paired to a compatible HomeBase offers a sound-only
+        alarm through repeated native sound tests. Hardware verified on HomeBase 2;
+        the other eligible station families remain unverified.
+        """
         return self._alarms.device_alarms(device_sn)
 
     def device_alarm_default(self, device_sn: str) -> DeviceAlarm | None:
@@ -4004,6 +4018,52 @@ class Station:
         end frame lost, or sent while the session was down)."""
         return self._alarms.device_alarm_on(device_sn)
 
+    def device_alarm_operation_active(
+        self,
+        device_sn: str,
+    ) -> bool | None:
+        """Whether a library-managed sustained alarm is active.
+
+        True from the first successful receipt attributed to an activation until the
+        operation finishes, including its interruption attempt. False when no such
+        operation is active; None for devices without this managed capability.
+
+        Each transition emits :class:`~..events.DeviceAlarmOperationChanged`. This
+        describes the library operation, not the hardware reports of
+        :meth:`device_alarm_on`. A single-pulse sound test does not change this state.
+        """
+        return self._alarms.device_alarm_operation_active(device_sn)
+
+    def supports_siren_test(self, device_sn: str) -> bool:
+        """Whether the native sound-test operation is offered for a paired device.
+
+        Available for T8970 dedicated sirens paired with HomeBase 2, HomeBase 3,
+        HomeBase Mini or HomeBase Professional S1. The command recipe is hardware
+        verified on HomeBase 2 only.
+        """
+        return self._alarms.supports_siren_test(device_sn)
+
+    async def async_test_siren(
+        self,
+        device_sn: str,
+        *,
+        timeout: float | None = None,
+    ) -> CommandOutcome:
+        """Play one native dedicated siren sound test. **Alarm-affecting.**
+
+        Submits the sound-test command once, without starting a sustained alarm
+        operation or repeating the command. Returns ``DELIVERED`` on a successful
+        receipt attributed to the command, with the receipt limitations of
+        :meth:`~..p2p.session.StationSession.async_send_command`.
+
+        Raises ``UnsupportedError`` for an unsupported device and ``DeviceBusyError``
+        while a sustained alarm operation is active or activation is superseded by OFF.
+        """
+        return await self._alarms.test_siren(
+            device_sn,
+            timeout=timeout,
+        )
+
     async def async_trigger_device_alarm(
         self,
         device_sn: str,
@@ -4028,6 +4088,13 @@ class Station:
         :class:`DeviceAlarm` too), :class:`CommandRejectedError` for a non-zero result,
         :class:`CommandNotAppliedError` when the station acknowledged it but no
         confirmation came, and :class:`DeviceTimeoutError` without even an ACK.
+
+        Dedicated sirens (:meth:`supports_siren_test`) use library-managed repetition
+        of the native sound-test command, verified on HomeBase 2, for up to 30 s.
+        The first successful receipt attributed to an activation returns ``DELIVERED``.
+        This does not confirm physical ringing, and the 30 s limit bounds activation
+        scheduling, not physical silence. Acoustic gaps and delayed execution are
+        possible. Duplicate starts do not extend the operation.
         """
         return await self._alarms.trigger_device_alarm(device_sn, alarm, timeout=timeout)
 
@@ -4041,7 +4108,12 @@ class Station:
         """Stop ``device_sn``'s own alarm with the stop request of ``alarm`` (default the
         app's preselected choice); confirmed by the frame of the command sent showing it
         off. **Alarm-affecting.** Refuses, returns and raises as
-        :meth:`async_trigger_device_alarm`."""
+        :meth:`async_trigger_device_alarm`.
+
+        Dedicated sirens end the managed operation using the native stop command,
+        verified on HomeBase 2. Returns ``DELIVERED`` on a successful receipt
+        attributed to the stop, without confirmation of physical interruption.
+        """
         return await self._alarms.stop_device_alarm(device_sn, alarm, timeout=timeout)
 
     @property
