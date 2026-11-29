@@ -2941,10 +2941,10 @@ class Station:
 
         ``UNKNOWN`` with the reason for a device not paired here, when the device's thing
         description does not declare the play action, the eufy app offers it only under
-        conditions the device does not meet (most station-paired doorbells name the station
-        kinds and the lowest station firmware; a missing firmware is below every bound), its
-        handler sends it in a form the library does not implement, or the eufy app reaches
-        the device over WebRTC (:meth:`app_uses_webrtc`). Otherwise ``DECLARED``
+        conditions the device does not meet (for some doorbells the station kinds and each
+        one's lowest firmware; a missing firmware is below every bound), its handler sends
+        no play request, or the eufy app reaches the device over WebRTC
+        (:meth:`app_uses_webrtc`). Otherwise ``DECLARED``
         (generated from the eufy app's thing descriptions and handlers,
         :mod:`..devices.quick_response`): the play is not verified on hardware. Where this
         is ``UNKNOWN``, the quick-response methods raise
@@ -2969,9 +2969,10 @@ class Station:
         """Read the quick responses ``device_sn`` holds, in its order, and keep them for
         :meth:`quick_responses`.
 
-        A 1350 query answered by a 1351 notify carrying the list (**[declared: eufy
-        app]**). A list the eufy app would show as empty (an entry without a usable id,
-        name or path) is read as no responses, with a throttled warning. Raises
+        A 1350 query answered by a 1351 notify carrying the list (**[declared: eufy app]**);
+        a list notify naming another device's channel is skipped. A list the eufy app would
+        show as empty (an entry without a usable id, name or path) is read as no responses,
+        with a throttled warning. Raises
         :class:`~..exceptions.QuickResponseUnsupportedError` before sending (see
         :meth:`quick_response_list_support`), :class:`~..exceptions.CommandRejectedError`
         (:class:`~..exceptions.CommandUnsupportedError`,
