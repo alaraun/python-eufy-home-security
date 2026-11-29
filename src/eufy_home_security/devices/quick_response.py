@@ -18,8 +18,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, cast
 
+from ..exceptions import ProtocolError
 from ..p2p.messages import ECB_VALUE_FIELDS
 from ..p2p.xzyh import FrameType
 from ._quick_response_data import QUICK_RESPONSE
@@ -34,6 +35,8 @@ PLAY_COMMAND: Final = 1706
 """The ECB scalar command that plays a response: ``[u32 channel][u32 voice id][account]``."""
 LIST_SUB_COMMAND: Final = 6237
 """The command the 1350 list query carries, and the ``cmd`` of its 1351 notify."""
+VOICE_IDS: Final = range(-(2**31), 2**31)
+"""The ids a quick response can carry: the 32-bit integers."""
 
 
 class PlayForm(StrEnum):
@@ -141,6 +144,7 @@ def list_recipe() -> Recipe:
 
 
 _HANDLER_INT: Final = re.compile(r"-?[0-9]+")
+_APP_INT: Final = re.compile(r"[+-]?[0-9]+")
 
 
 def _handler_int(value: object) -> int | None:
@@ -176,3 +180,66 @@ def handler_entry(entry: object, *, id_text: bool) -> dict[str, Any]:
     if "voice_path" in entry:
         out["voice_link"] = entry["voice_path"]
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class QuickResponse:
+    """One quick response the device holds: the id :func:`play_request` sends, its name
+    and its file on the device, each None when the device names none."""
+
+    voice_id: int
+    name: str | None = None
+    path: str | None = None
+
+
+def _app_id(value: object) -> int:
+    """A response id as the app reads the handler's: a 32-bit integer (an integral number,
+    or a text of ASCII digits with an optional sign); ProtocolError otherwise."""
+    integral = isinstance(value, float) and math.isfinite(value) and value.is_integer()
+    if integral or (isinstance(value, str) and _APP_INT.fullmatch(value)):
+        value = int(cast("float | str", value))
+    if isinstance(value, bool) or not isinstance(value, int) or value not in VOICE_IDS:
+        raise ProtocolError(f"quick response id {value!r} is not a 32-bit integer")
+    return value
+
+
+def _app_text(value: object, field: str) -> str | None:
+    """A response's name or path as the app reads it: text as is, a number or flag as its
+    JSON text, null as None; ProtocolError for an object or list."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
+    raise ProtocolError(f"quick response {field} {value!r} is not text")
+
+
+def parse_quick_responses(
+    payload: Mapping[str, Any], *, id_text: bool
+) -> tuple[QuickResponse, ...]:
+    """The responses of a list notify's ``payload`` (its ``voice_list``), in list order.
+
+    Each entry goes through the product's handler (:func:`handler_entry`), then is read as
+    the app reads it. No ``voice_list``, null or an empty one is no responses. Raises
+    :class:`~..exceptions.ProtocolError` when ``voice_list`` is no list or an entry has no
+    32-bit integer id or a name or path that is not text, a number or null: the app then
+    shows no list at all (**[declared: eufy app]**; an entry without an id is refused as
+    well, where the app would read it as id 0).
+    """
+    raw = payload.get("voice_list")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ProtocolError(f"voice_list is not a list: {type(raw).__name__}")
+    out: list[QuickResponse] = []
+    for entry in raw:
+        shaped = handler_entry(entry, id_text=id_text)
+        out.append(
+            QuickResponse(
+                voice_id=_app_id(shaped.get("voice_id")),
+                name=_app_text(shaped.get("desc"), "name"),
+                path=_app_text(shaped.get("voice_link"), "path"),
+            )
+        )
+    return tuple(out)

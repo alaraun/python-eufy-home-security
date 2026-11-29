@@ -38,6 +38,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..cloud.const import CIPHER_ID_P2P
 from ..devices.capabilities import Capability, profile_for_serial
+from ..devices.quick_response import LIST_SUB_COMMAND, PLAY_COMMAND
 from ..devices.recipes import MAX_PRESET_SLOTS, ConnectType, connect_type
 from ..devices.support import Support
 from ..devices.types import model_for_serial
@@ -112,6 +113,7 @@ from ..p2p.station_config_codecs import (
 from ..p2p.storage_info import CMD_SD_INFO
 from ..p2p.xzyh import Frame, FrameCipher, FrameType, StreamDecoder, encode_frame
 from .locks import LOCK_COMMANDS, FakeLock
+from .quick_response import FakeQuickResponses
 from .station_config import mode_list_params, schedule_params
 from .synthetic import SYNTHETIC
 
@@ -486,6 +488,11 @@ def _gcm_broadcast(key: bytes, plaintext: bytes) -> bytes:
     return sealed[-16:] + nonce + sealed[:-16]
 
 
+_LEGACY_PLAY = 1004
+"""The ``commandType`` of a quick response in the 1700 wrapper, a form the eufy app's
+current path does not send (refused like every other)."""
+
+
 @dataclass
 class FakeStation:
     """One fake HomeBase; ``await start()`` binds it on loopback, ``stop()`` silences it."""
@@ -744,6 +751,12 @@ class FakeStation:
     locks: dict[int, FakeLock] = field(default_factory=dict)
     """Smart locks by channel: each answers the 1350 lock commands sent to its channel
     (:class:`~.locks.FakeLock`)."""
+    quick_responses: dict[int, FakeQuickResponses] = field(default_factory=dict)
+    """Doorbells with quick responses by channel: each answers the list query and the play
+    sent to its channel in the eufy app's forms (:class:`~.quick_response.FakeQuickResponses`)."""
+    quick_response_refused: list[str] = field(default_factory=list)
+    """Why each quick-response request in a form the eufy app does not send was refused
+    (nothing answered); a test that sends only the app's forms leaves it empty."""
     live_ends_unpinged_after: float | None = None
     """End a live stream when no 1139 ping arrived for this many seconds (a T8170: about
     10 s); None streams until stopped."""
@@ -1105,6 +1118,15 @@ class FakeStation:
                 return
             self.doorbell_payloads.append(obj)
             self.doorbell_subheaders.append(bytes(subheader))
+            data = obj.get("data")
+            kind = obj.get("commandType")
+            if kind in (LIST_SUB_COMMAND, PLAY_COMMAND) or (
+                kind == _LEGACY_PLAY and isinstance(data, dict) and "voiceID" in data
+            ):
+                self.quick_response_refused.append(
+                    f"a quick response sent in the 1700 wrapper: {obj!r}"
+                )
+                return
             code = self.doorbell_receipt_code()
             self.send_receipt(FrameType.DOORBELL_PAYLOAD, code)
             if code == RECEIPT_TAKEN:
@@ -1133,6 +1155,9 @@ class FakeStation:
                 return  # not a JSON command: the real station ignores it too
             self.received.append(obj)
             self.received_header_channels.append(subheader[2])
+            if obj.get("cmd") in (LIST_SUB_COMMAND, PLAY_COMMAND):
+                self._on_quick_response_list(obj, subheader)
+                return
             target = obj.get("mChannel")
             if obj.get("cmd") in self.unhandled_commands or (
                 target in self.relayed_channels and subheader[2] != target
@@ -1617,6 +1642,63 @@ class FakeStation:
             self.params.setdefault(channel, {})[ftype] = value
         self.send_receipt(ftype, code)
 
+    def _on_quick_response_list(self, obj: dict[str, Any], subheader: bytes) -> None:
+        """A 1350 quick-response request: the list query in the eufy app's form gets a
+        receipt and the doorbell's list in a 1351 notify; any other form is refused."""
+        target = obj.get("mChannel")
+        doorbell = self.quick_responses.get(target) if isinstance(target, int) else None
+        if doorbell is None:
+            self.quick_response_refused.append(
+                f"cmd {obj.get('cmd')} to channel {target!r}, which has no quick responses"
+            )
+            return
+        problem = None
+        if obj.get("cmd") != LIST_SUB_COMMAND:
+            problem = "a quick-response play sent as a 1350 command"
+        elif obj.get("account_id") != self.account_id:
+            problem = "a list query of another account"
+        elif subheader[2] != doorbell.channel & 0xFF:
+            problem = f"a list query to channel {target} under header channel {subheader[2]}"
+        elif obj.get("payload") != {}:
+            problem = f"a list query with data {obj.get('payload')!r}"
+        if problem is not None:
+            self.quick_response_refused.append(problem)
+            return
+        doorbell.queries += 1
+        for ftype, code in doorbell.prelude_receipts:
+            self.send_receipt(ftype, code)
+        self.send_receipt(FrameType.CMD_TRANSFER, doorbell.list_receipt_code)
+        if doorbell.list_receipt_code != RECEIPT_TAKEN or not doorbell.answer_list:
+            return
+        header = doorbell.channel & 0xFF
+        for extra in doorbell.prelude:
+            self.send_json(FrameType.NOTIFY_PAYLOAD, extra, device_channel=header)
+        answer: dict[str, Any] = {"cmd": LIST_SUB_COMMAND}
+        named = doorbell.answer_channel
+        if named is not None:
+            answer["mChannel"] = doorbell.channel if named == "own" else named
+        answer["payload"] = {"voice_list": doorbell.voice_list}
+        self.send_json(FrameType.NOTIFY_PAYLOAD, answer, device_channel=header)
+
+    def _on_quick_response_play(
+        self, channel: int, body: bytes, value: int, code: int
+    ) -> int | None:
+        """An ECB 1706 play: the result code to answer with (the doorbell's, after the
+        account check), or None when refused: a channel without quick responses, or a
+        body naming another channel than the header."""
+        doorbell = self.quick_responses.get(channel)
+        named = struct.unpack_from("<I", body, 0)[0]
+        if doorbell is None:
+            self.quick_response_refused.append(f"a play to channel {channel}, which has none")
+            return None
+        if named != channel:
+            self.quick_response_refused.append(
+                f"a play naming channel {named} under header channel {channel}"
+            )
+            return None
+        doorbell.plays.append(value)
+        return doorbell.play_code if code == 0 else code
+
     def _on_ecb(self, ftype: int, subheader: bytes, body: bytes) -> None:
         if ftype in (CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW):
             # Native 10017-station media: five zero bytes then two 128-byte strings.
@@ -1654,7 +1736,12 @@ class FakeStation:
             else RESULT_INVALID_ACCOUNT
         )
         code = self.refused_scalars.get(ftype, code)
-        if self.ecb_apply_late and code == 0:
+        if ftype == PLAY_COMMAND:
+            answer = self._on_quick_response_play(channel, body, value, code)
+            if answer is None:
+                return
+            code = answer
+        elif self.ecb_apply_late and code == 0:
             self._late_writes.append((channel, ftype, value))
             return  # taken, never answered: the session reports it as not acted on
         if code == 0 and ftype == 1224:

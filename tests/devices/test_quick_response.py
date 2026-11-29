@@ -12,12 +12,15 @@ from eufy_home_security.devices.quick_response import (
     LIST_ACTION,
     ListForm,
     PlayForm,
+    QuickResponse,
     handler_entry,
     list_recipe,
+    parse_quick_responses,
     play_request,
     quick_response_actions,
 )
 from eufy_home_security.devices.recipes import ResultFrom
+from eufy_home_security.exceptions import ProtocolError
 
 
 def test_a_station_gated_doorbell_lists_its_station_groups() -> None:
@@ -117,3 +120,63 @@ def test_the_list_query_is_answered_by_its_own_notify() -> None:
 def test_the_handler_entry(entry: Any, as_int: dict[str, Any], as_text: dict[str, Any]) -> None:
     assert handler_entry(entry, id_text=False) == as_int
     assert handler_entry(entry, id_text=True) == as_text
+
+
+@pytest.mark.parametrize("payload", [{}, {"voice_list": None}, {"voice_list": []}])
+def test_no_list_is_no_responses(payload: dict[str, Any]) -> None:
+    assert parse_quick_responses(payload, id_text=False) == ()
+
+
+def test_the_responses_in_list_order() -> None:
+    payload = {
+        "voice_list": [
+            {"voice_id": 101, "voice_name": "Own", "voice_path": "/v/101.aac", "extra": 1},
+            {"voice_id": "2", "voice_name": 7, "voice_path": None},
+            {"voice_id": 3.0, "voice_name": True},
+        ]
+    }
+    assert parse_quick_responses(payload, id_text=False) == (
+        QuickResponse(101, "Own", "/v/101.aac"),
+        QuickResponse(2, "7", None),
+        QuickResponse(3, "true", None),
+    )
+
+
+@pytest.mark.parametrize(
+    ("voice_id", "parsed"),
+    [("3", 3), ("+3", 3), ("-2147483648", -(2**31)), (7.0, 7)],
+)
+def test_an_id_passed_on_as_reported_is_read_as_a_32_bit_integer(
+    voice_id: object, parsed: int
+) -> None:
+    payload = {"voice_list": [{"voice_id": voice_id}]}
+    assert parse_quick_responses(payload, id_text=True) == (QuickResponse(parsed),)
+
+
+@pytest.mark.parametrize(
+    ("entry", "id_text"),
+    [
+        ({"voice_id": "x"}, False),  # the handler reads no integer: no id
+        ({"voice_id": "x"}, True),
+        ({"voice_id": " 7"}, True),  # a text the handler passes on with spaces
+        ({"voice_id": 3.5}, True),
+        ({"voice_id": True}, True),
+        ({"voice_id": 2**31}, False),
+        ({"voice_id": "-2147483649"}, True),
+        ({"voice_name": "no id"}, True),
+        ({"voice_name": "no id"}, False),
+        ({"voice_id": 1, "voice_name": {"a": 1}}, False),
+        ({"voice_id": 1, "voice_path": [1]}, False),
+        (5, False),
+    ],
+)
+def test_one_malformed_entry_is_a_malformed_list(entry: object, id_text: bool) -> None:
+    payload = {"voice_list": [{"voice_id": 1}, entry]}
+    with pytest.raises(ProtocolError):
+        parse_quick_responses(payload, id_text=id_text)
+
+
+@pytest.mark.parametrize("voice_list", ["1,2", {"voice_id": 1}, 3])
+def test_a_list_that_is_no_list_is_malformed(voice_list: object) -> None:
+    with pytest.raises(ProtocolError, match="voice_list is not a list"):
+        parse_quick_responses({"voice_list": voice_list}, id_text=False)
