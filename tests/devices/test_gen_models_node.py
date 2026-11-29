@@ -325,7 +325,8 @@ def test_the_default_worker_refuses_node_of_another_major(
 
 
 @pytest.mark.parametrize(
-    "script", ["gen_ptz", "gen_live_open", "gen_station_config", "gen_device_alarm"]
+    "script",
+    ["gen_ptz", "gen_quick_response", "gen_live_open", "gen_station_config", "gen_device_alarm"],
 )
 def test_a_generator_refuses_node_of_another_major_before_it_starts(
     tmp_path: Path, script: str
