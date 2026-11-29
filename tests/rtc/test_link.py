@@ -14,6 +14,8 @@ import pytest
 import eufy_home_security.p2p.session as session_mod
 from eufy_home_security.events import ConnectionChanged, Event, ParamChanged, SecurityEvent
 from eufy_home_security.exceptions import (
+    AccountRejectedError,
+    CommandNotAppliedError,
     CommandUnsupportedError,
     CommunicationError,
     DeviceTimeoutError,
@@ -713,16 +715,17 @@ async def test_the_fake_refuses_a_1350_whose_body_names_another_channel(
     fake.refused.clear()
 
 
+@pytest.mark.parametrize("header", [0, 255])
 async def test_the_fake_refuses_a_1350_body_without_a_channel(
-    fake: FakeRtcStation, make: Callable[..., StationSession]
+    fake: FakeRtcStation, make: Callable[..., StationSession], header: int
 ) -> None:
     session = make()
     await session.async_connect()
 
-    _link(session).send_command(b'{"cmd": 1234}')
+    _link(session).send_command(b'{"cmd": 1234}', dev_type=header)
     await _wait_until(lambda: fake.refused)
 
-    assert fake.refused == ["1350 body channel -1, header channel 0"]
+    assert fake.refused == [f"1350 body channel missing, header channel {header}"]
     fake.refused.clear()
 
 
@@ -852,6 +855,222 @@ async def test_the_fake_refuses_a_station_command_off_its_channel(
 
     assert fake.refused == [f"station command {ftype} with header channel {header}"]
     fake.refused.clear()
+
+
+# Scalar settings: each family's plaintext body inside the seal, as the eufy app sends it.
+ACCOUNT_FIELD = SYNTHETIC.account_id.encode("ascii").ljust(128, b"\x00")
+
+
+@pytest.mark.parametrize(
+    ("command", "channel", "header", "body"),
+    [
+        pytest.param(1235, 3, 255, struct.pack("<I", 7) + ACCOUNT_FIELD, id="station"),
+        pytest.param(1011, 3, 3, struct.pack("<II", 3, 7) + ACCOUNT_FIELD, id="channel-value"),
+        pytest.param(1249, 3, 3, struct.pack("<I", 7) + ACCOUNT_FIELD, id="value"),
+        pytest.param(1013, 3, 3, struct.pack("<II", 3, 7), id="channel-value-no-account"),
+    ],
+)
+async def test_a_scalar_command_goes_as_its_plaintext_body_sealed(  # noqa: PLR0917
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    command: int,
+    channel: int,
+    header: int,
+    body: bytes,
+) -> None:
+    """The family's header channel and body, no ECB inside the media key's seal."""
+    session = make()
+    await session.async_get_params()
+
+    async with asyncio.timeout(5):
+        await session.async_send_ecb_scalar(command, 7, channel=channel, timeout=3.0)
+
+    assert [c for c in fake.commands if c[0] == command] == [(command, header, body)]
+    sent = fake.device_received[-1].payload
+    assert is_sealed(sent)
+    assert body not in sent  # opened only under the media key
+    assert fake.station.ecb_received == [(command, header, 7)]
+    assert fake.station.params[header][command] == "7"
+
+
+async def test_an_empty_scalar_acknowledgement_is_success(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.empty_acks = True
+    session = make()
+    await session.async_get_params()
+
+    async with asyncio.timeout(5):
+        await session.async_send_ecb_scalar(1235, 4, timeout=3.0)
+
+    assert fake.station.ecb_received == [(1235, 255, 4)]
+
+
+async def test_a_scalar_acknowledgement_code_is_its_result(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.refused_scalars = {1011: -104}
+    session = make()
+    await session.async_get_params()
+
+    with pytest.raises(AccountRejectedError):
+        async with asyncio.timeout(5):
+            await session.async_send_ecb_scalar(1011, 1, channel=0, timeout=3.0)
+
+
+@pytest.mark.parametrize(
+    ("delivered", "error"),
+    [
+        pytest.param(True, CommandNotAppliedError, id="delivered"),
+        pytest.param(False, DeviceTimeoutError, id="not-delivered"),
+    ],
+)
+async def test_an_unanswered_scalar_fails_by_its_delivery(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    delivered: bool,
+    error: type[EufySecurityError],
+) -> None:
+    """A scalar KCP delivered but never acknowledged was not applied; one never
+    delivered timed out."""
+    fake.station.ecb_apply_late = True  # taken, never acknowledged
+    session = make()
+    await session.async_get_params()
+    if not delivered:
+        monkeypatch.setattr(_link(session), "acked", lambda *_: False)
+
+    with pytest.raises(error):
+        async with asyncio.timeout(5):
+            await session.async_send_ecb_scalar(1235, 4, timeout=1.0)
+
+    assert fake.station.ecb_received == [(1235, 255, 4)]  # sent once
+
+
+async def test_another_commands_acknowledgement_is_no_scalar_result(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """An acknowledgement of another frame type ahead of the scalar's own settles nothing."""
+
+    def other_ack(_command: int, _channel: int) -> None:
+        fake.send_station_frame(1236, struct.pack("<i", -104), bytes([1, 0, 0xFF, 0, 0, 0]), 0)
+
+    fake.station.scalar_prelude = other_ack
+    session = make()
+    await session.async_get_params()
+
+    async with asyncio.timeout(5):
+        await session.async_send_ecb_scalar(1011, 1, channel=0, timeout=3.0)
+
+    assert fake.station.ecb_received == [(1011, 0, 1)]
+
+
+async def test_the_scalar_arm_goes_as_its_plaintext_body_and_its_acknowledgement_settles_it(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.empty_acks = True
+    fake.station.mode_reports = False
+    fake.station.guard_mode = int(GuardMode.AWAY)
+    session = make()
+    await session.async_get_params()
+    queries = fake.station.param_queries
+
+    async with asyncio.timeout(5):
+        mode = await session.async_set_guard_mode(GuardMode.HOME, scalar=True, timeout=3.0)
+
+    assert mode == GuardMode.HOME
+    assert [c for c in fake.commands if c[0] == 1224] == [
+        (1224, 255, struct.pack("<I", int(GuardMode.HOME)) + ACCOUNT_FIELD)
+    ]
+    assert fake.station.guard_mode == int(GuardMode.HOME)
+    assert fake.station.param_queries == queries  # the acknowledgement, not a read-back
+
+
+@pytest.mark.parametrize(
+    ("ftype", "header", "body", "refusal"),
+    [
+        pytest.param(
+            1235,
+            255,
+            bytes(144),
+            "scalar 1235: a 144-byte body, not 132",
+            id="ecb-padded",
+        ),
+        pytest.param(
+            1235,
+            0,
+            struct.pack("<I", 1) + ACCOUNT_FIELD,
+            "station command 1235 with header channel 0",
+            id="station-off-255",
+        ),
+        pytest.param(
+            1011,
+            3,
+            struct.pack("<II", 2, 1) + ACCOUNT_FIELD,
+            "scalar 1011 body channel 2, header channel 3",
+            id="channel-mismatch",
+        ),
+        pytest.param(
+            1013,
+            3,
+            struct.pack("<II", 3, 1) + ACCOUNT_FIELD,
+            "scalar 1013: a 136-byte body, not 8",
+            id="no-account-family-with-account",
+        ),
+        pytest.param(
+            1249,
+            3,
+            struct.pack("<I", 1) + b"\xff" * 128,
+            "scalar 1249: the account field is not a clear text",
+            id="account-not-clear",
+        ),
+        pytest.param(
+            1249,
+            3,
+            struct.pack("<I", 1) + bytes(128),
+            "scalar 1249: the account field is not a clear text",
+            id="account-empty",
+        ),
+        pytest.param(
+            1249,
+            3,
+            struct.pack("<I", 1) + b"ab\x00\x01" + bytes(124),
+            "scalar 1249: the account field is not a clear text",
+            id="account-tail",
+        ),
+    ],
+)
+async def test_the_fake_refuses_a_scalar_off_the_apps_form(  # noqa: PLR0917
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    ftype: int,
+    header: int,
+    body: bytes,
+    refusal: str,
+) -> None:
+    session = make()
+    await session.async_connect()
+
+    _link(session).send_command(body, frame_type=ftype, dev_type=header)
+    await _wait_until(lambda: fake.refused)
+
+    assert fake.refused == [refusal]
+    assert fake.station.ecb_received == []
+    fake.refused.clear()
+
+
+async def test_the_fake_takes_a_1350_body_naming_minus_one_with_header_255(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """The eufy app's form for a station whose command channel is -1: body -1, header 255."""
+    fake.command_channel = -1
+    session = make()
+    await session.async_connect()
+
+    _link(session).send_command(b'{"cmd": 1176, "mChannel": -1}', dev_type=255)
+    await _wait_until(lambda: fake.commands)
+
+    assert fake.commands[0][:2] == (FrameType.CMD_TRANSFER, 255)
 
 
 async def _identity() -> CommandIdentity:

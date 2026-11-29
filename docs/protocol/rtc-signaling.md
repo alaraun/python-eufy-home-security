@@ -365,10 +365,22 @@ supervisor) is the same as over P2P; only the link differs:
   ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
   implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
   with neither a receipt nor an ACK does not apply.
+- **scalar settings** (the four scalar forms of [commands.md § Frame
+  forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each
+  goes with frame type = the command id and its P2P body in clear inside the link's seal
+  (no ECB, no static key on this link): a station scalar (`ECB_STATION_CMDS`, the 1224
+  guard-mode scalar among them) header channel 255, body `u32 value, char[128] owner id`
+  (132 bytes); a channel + value command (`ECB_CHANNEL_VALUE_CMDS`) the caller's channel,
+  `u32 channel, u32 value, char[128] owner id` (136 bytes); a value command (1249-1252)
+  the caller's channel, `u32 value, char[128] owner id`; a channel + value command
+  without an owner id (1013, 1202, 1205, 1206) the caller's channel, `u32 channel, u32
+  value` (8 bytes). The station's acknowledgement of the command is its result (an empty
+  body 0, else its first `int32le`), as the eufy app reads it.
 - **guard mode** (T9000, T8N00, T7000, T8040): declared (eufy app), not verified on
   hardware. The arm goes as the 1350 payload with sub-command 1224 (`mode_type`) on the
   data channel, route 0, sealed as the connection's commands are; the result and the mode
-  come back as over P2P. The binary 1224 scalar stays refused on this link.
+  come back as over P2P. The 1224 station scalar (`scalar=True`) goes as **scalar
+  settings** above says.
 - **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
   app writes it on both links: a 1350 command to the station itself names the session's
   `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every
@@ -398,9 +410,9 @@ supervisor) is the same as over P2P; only the link differs:
   (`StationUnreachableError`) and marks the station disconnected; the `RtcSession`
   reconnects on its own schedule, and the session's next connect adopts the new
   connection and reads the parameters again.
-- **not applicable**: the P2P-only operations (the 1224 guard-mode scalar, live view,
-  recording download and playback, the snapshot trigger) raise `UnsupportedError` before
-  anything is sent; the session's P2P fields (host, DID, connect path) read None.
+- **not applicable**: the P2P-only operations (live view, recording download and
+  playback with its 1025 string command, the snapshot trigger) raise `UnsupportedError`
+  before anything is sent; the session's P2P fields (host, DID, connect path) read None.
   `SessionStats.connects_by_path` counts its connects under `webrtc`.
 
 The station's parameter dump is asked after link-up, as over P2P; the session waits for

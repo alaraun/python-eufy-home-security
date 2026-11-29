@@ -720,29 +720,22 @@ def decode_string_command_body(body: bytes) -> tuple[int, str, str]:
     return channel, value.decode("ascii"), account.decode("ascii")
 
 
-def encode_ecb_scalar_frame(
-    static_key: bytes,
-    cmd: int,
-    value: int,
-    account_id: str,
-    *,
-    channel: int = 255,
-    seq: int = 0,
-    encryption: int = crypto.FRAME_STATIC_ECB,
-) -> bytes:
-    """Build a legacy ECB scalar command frame (frame type == the command id).
+def ecb_scalar_body(
+    cmd: int, value: int, account_id: str, *, channel: int = STATION_CHANNEL
+) -> tuple[int, bytes]:
+    """The header channel and the plaintext body of the scalar command ``cmd``.
 
-    Layout: cleartext ``"XZYH" | type=cmd | len | 01 seq channel <encryption> 00 00``
-    then an AES-128-ECB body of ``[u32 channel]?[u32 value][char[128] account_id\\0]``
-    under ``static_key`` (``encryption`` 1), or under an RSA session's key
-    (``encryption`` 2); with ``encryption`` 0 the body goes in clear, unpadded. The
-    channel byte routes to the sub-device (255 = station); the account id in the body is
-    what the station authorises against. A :data:`CHANNEL_VALUE_CMDS` body is
-    ``[u32 channel][u32 value]`` with no account field. A command outside the scalar
-    handlers raises :class:`UnsupportedError` (the app never sends it this way).
+    Per family: :data:`ECB_STATION_CMDS` header 255, body ``[u32 value][char[128]
+    account_id\\0]`` (132 bytes); :data:`ECB_CHANNEL_VALUE_CMDS` header ``channel``, body
+    ``[u32 channel][u32 value][char[128] account_id\\0]`` (136 bytes);
+    :data:`ECB_VALUE_CMDS` header ``channel``, body ``[u32 value][char[128]
+    account_id\\0]``; :data:`CHANNEL_VALUE_CMDS` header ``channel``, body ``[u32
+    channel][u32 value]`` (8 bytes, no account). The channel routes to the sub-device
+    (255 = station); the account id is what the station authorises against.
 
-    Raises :class:`ValueError` for a channel outside 0..50/255 or an account id
-    that is not ASCII or does not fit the 128-byte NUL-terminated field.
+    Raises :class:`UnsupportedError` for a command outside these families (the app never
+    sends it this way), :class:`ValueError` for a channel outside 0..50/255 or an account
+    id that is not ASCII or does not fit the 128-byte NUL-terminated field.
     """
     if not (0 <= channel <= 50 or channel == STATION_CHANNEL):
         raise ValueError(f"ECB scalar channel must be 0..50 or 255, got {channel}")
@@ -769,6 +762,28 @@ def encode_ecb_scalar_frame(
     body = prefix + struct.pack("<I", value & 0xFFFFFFFF)
     if cmd not in CHANNEL_VALUE_CMDS:
         body += acct + b"\x00" * (_ECB_ACCOUNT_LEN - len(acct))
+    return channel, body
+
+
+def encode_ecb_scalar_frame(
+    static_key: bytes,
+    cmd: int,
+    value: int,
+    account_id: str,
+    *,
+    channel: int = 255,
+    seq: int = 0,
+    encryption: int = crypto.FRAME_STATIC_ECB,
+) -> bytes:
+    """Build a legacy ECB scalar command frame (frame type == the command id).
+
+    Layout: cleartext ``"XZYH" | type=cmd | len | 01 seq channel <encryption> 00 00``
+    then the :func:`ecb_scalar_body` body under AES-128-ECB with ``static_key``
+    (``encryption`` 1), or under an RSA session's key (``encryption`` 2); with
+    ``encryption`` 0 the body goes in clear, unpadded. The channel byte is the family's
+    header channel (:func:`ecb_scalar_body`). Raises what :func:`ecb_scalar_body` raises.
+    """
+    channel, body = ecb_scalar_body(cmd, value, account_id, channel=channel)
     body_wire = body if encryption == crypto.FRAME_PLAIN else crypto.ecb_encrypt(static_key, body)
     subheader = bytes([FrameCipher.ECB, seq & 0xFF, channel, encryption & 0xFF, 0x00, 0x00])
     return encode_frame(cmd, body_wire, subheader)

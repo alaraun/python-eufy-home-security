@@ -199,6 +199,48 @@ async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
     assert fake.station.param_queries >= 2
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "device_sn", "command", "channel", "wire"),
+    [
+        pytest.param("alarm_volume_value", 3, RTC_STATION_SN, 1235, 255, 3, id="station-1235"),
+        pytest.param("time_format_set", 1, RTC_STATION_SN, 1253, 255, 1, id="station-1253"),
+        pytest.param("motion_detection_status", False, RTC_CAMERA_SN, 1011, 0, 0, id="camera-1011"),
+        pytest.param("speaker_volume", 2, RTC_CAMERA_SN, 1230, 0, 100, id="camera-1230"),
+    ],
+)
+async def test_a_scalar_setting_is_written_over_webrtc_and_reads_back(  # noqa: PLR0917
+    fake: FakeRtcStation,
+    client: Callable[..., EufySecurity],
+    key: str,
+    value: object,
+    device_sn: str,
+    command: int,
+    channel: int,
+    wire: int,
+) -> None:
+    """A setting whose write path is a scalar command (the station's own or a paired
+    camera's) is writable and written over the WebRTC link; the station's next dump
+    reads it back."""
+    eufy = client(rtc=True)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        await eufy.async_start(push=False)
+        station = eufy.stations[RTC_STATION_SN]
+        writable = station.setting(key, device_sn=device_sn).writable
+        async with asyncio.timeout(10):
+            outcome = await station.async_set_setting(key, value, device_sn=device_sn)
+            dump = await station.session.async_get_params()
+    finally:
+        await eufy.async_close()
+
+    assert writable
+    assert outcome is CommandOutcome.APPLIED
+    assert [(t, h) for t, h, _ in fake.commands if t == command] == [(command, channel)]
+    assert fake.station.ecb_received == [(command, channel, wire)]
+    assert dump.devices[channel][command] == str(wire)
+
+
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])
 async def test_every_webrtc_only_station_names_channel_255(
     client: Callable[..., EufySecurity], prefix: str

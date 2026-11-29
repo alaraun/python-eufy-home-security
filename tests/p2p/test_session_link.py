@@ -267,10 +267,6 @@ async def test_a_session_without_a_p2p_link_answers_not_applicable() -> None:
 @pytest.mark.parametrize(
     "call",
     [
-        pytest.param(
-            lambda s: s.async_set_guard_mode(GuardMode.HOME, scalar=True), id="scalar-arm"
-        ),
-        pytest.param(lambda s: s.async_send_ecb_scalar(1011, 1, channel=0), id="ecb-scalar"),
         pytest.param(lambda s: s.async_open_live(0), id="live"),
         pytest.param(lambda s: s.async_open_recording("/x.zxvideo", 0), id="recording"),
         pytest.param(

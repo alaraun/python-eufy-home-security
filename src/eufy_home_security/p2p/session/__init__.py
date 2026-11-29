@@ -141,6 +141,7 @@ from ..messages import (
     decode_image_content,
     decode_json_payload,
     device_msg,
+    ecb_scalar_body,
     encode_ecb_scalar_frame,
     event_count_payload,
     image_request_payload,
@@ -1215,7 +1216,9 @@ class StationSession:
         The request is the 1350 payload object ``{mode_type, user_name}``, or with
         ``scalar`` the station scalar 1224 (frame type 1224, channel 255,
         ``[u32 mode][char[128] account]``): the form the eufy app sends a station whose
-        handler builds a bare 1224 (see docs/protocol/commands.md § Guard mode).
+        handler builds a bare 1224 (see docs/protocol/commands.md § Guard mode). Over
+        WebRTC the scalar's body goes in clear inside the link's seal, and the station's
+        acknowledgement of it is its result (declared, eufy app).
 
         The station's answer is read as the eufy app reads it (declared, eufy app):
 
@@ -1246,11 +1249,16 @@ class StationSession:
         timeout = _or(timeout, COMMAND_TIMEOUT)
         if mode is GuardMode.OFF:
             raise UnsupportedError("guard mode OFF (6) is report-only; disarm with DISARMED (63)")
-        if scalar:
-            self._require_p2p("the scalar arming command (1224)")
         await self.async_connect()
         creds = self._require_creds()
-        if scalar:
+        if scalar and self._p2p_link is None:
+            # Another link seals the plaintext body itself: no ECB inside it.
+            header, plain = ecb_scalar_body(CMD_SET_ARMING, int(mode), creds.account_id)
+
+            def send_once() -> int:
+                return self._send_secure(plain, frame_type=CMD_SET_ARMING, dev_type=header)
+
+        elif scalar:
             key, encryption = self._keys.scalar_cipher()
 
             def send_once() -> int:
@@ -1388,8 +1396,20 @@ class StationSession:
         naming 1224 to the payload form. Its channel-0 receipt or result names no
         command and is attributed in the arm's matcher."""
         if scalar:
-            return _scalar_result(inbound, CMD_SET_ARMING)
+            return self._scalar_code(inbound, CMD_SET_ARMING)
         return self._command_code(inbound, CMD_SET_ARMING)
+
+    def _scalar_code(self, inbound: Inbound, command: int) -> int | None:
+        """The result code of the scalar ``command`` in ``inbound``, else None: on P2P
+        :func:`_scalar_result`; on another link the acknowledgement of a frame of type
+        ``command`` on the request channel (:meth:`StationLink.decode_receipt`, an empty
+        body 0), as the eufy app reads it."""
+        if self._p2p_link is not None:
+            return _scalar_result(inbound, command)
+        if inbound.type != command:
+            return None
+        receipt = self._decode_receipt(inbound.channel, inbound.frame)
+        return None if receipt is None else receipt[0]
 
     async def async_send_command(
         self,
@@ -1820,6 +1840,10 @@ class StationSession:
     ) -> None:
         """Send a legacy scalar setting (frame type = command id, AES-ECB body).
 
+        Over WebRTC the same body goes in clear inside the link's seal
+        (:func:`~..messages.ecb_scalar_body`, no ECB) and the station's acknowledgement
+        of it is its result (declared, eufy app).
+
         Raises :class:`CommandRejectedError` with the station's result code
         (:class:`CommandUnsupportedError` for -103, a command it takes in no scalar
         form; :class:`AccountRejectedError` for -104), or
@@ -1828,51 +1852,68 @@ class StationSession:
         :class:`ValueError` before anything is sent, like any out-of-domain argument.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
-        self._require_p2p("a scalar (ECB) command")
         await self.async_connect()
         creds = self._require_creds()
-        key, encryption = self._keys.scalar_cipher()
+        p2p = self._p2p_link
+        key, encryption = (b"", 0) if p2p is None else self._keys.scalar_cipher()
 
         def match(inbound: Inbound) -> tuple[int, int | None] | None:
-            code = _scalar_result(inbound, command)
+            code = self._scalar_code(inbound, command)
             return None if code is None else (code, inbound.frame.cipher)
 
         async with self._op("ECB command"):
-            seq = self._keys.ecb_seq
-            self._keys.ecb_seq = (seq + 1) & 0xFF
-            frame = encode_ecb_scalar_frame(
-                key,
-                command,
-                value,
-                creds.account_id,
-                channel=channel,
-                seq=seq,
-                encryption=encryption,
-            )
-            transport = self._require_transport()
             indices: list[int] = []
-            _LOGGER.debug(
-                "%s: tx ECB scalar cmd %d value %d ch%d seq %d (account %s) / %s",
-                self._log_name,
-                command,
-                value,
-                channel,
-                seq,
-                Secret(creds.account_id),
-                self._param(command, channel).describe(value),
-            )
+            if p2p is None:
+                header, plain = ecb_scalar_body(command, value, creds.account_id, channel=channel)
+                _LOGGER.debug(
+                    "%s: tx scalar cmd %d value %d ch%d (account %s) / %s",
+                    self._log_name,
+                    command,
+                    value,
+                    channel,
+                    Secret(creds.account_id),
+                    self._param(command, channel).describe(value),
+                )
+
+                def send() -> None:
+                    indices.append(self._send_secure(plain, frame_type=command, dev_type=header))
+
+            else:
+                seq = self._keys.ecb_seq
+                self._keys.ecb_seq = (seq + 1) & 0xFF
+                frame = encode_ecb_scalar_frame(
+                    key,
+                    command,
+                    value,
+                    creds.account_id,
+                    channel=channel,
+                    seq=seq,
+                    encryption=encryption,
+                )
+                transport = self._require_transport()
+                _LOGGER.debug(
+                    "%s: tx ECB scalar cmd %d value %d ch%d seq %d (account %s) / %s",
+                    self._log_name,
+                    command,
+                    value,
+                    channel,
+                    seq,
+                    Secret(creds.account_id),
+                    self._param(command, channel).describe(value),
+                )
+
+                def send() -> None:
+                    indices.append(p2p._send_request(command, frame, transport))
+
             try:
                 result = await self._request(
-                    lambda: indices.append(self._p2p._send_request(command, frame, transport)),
-                    match,
-                    timeout=timeout,
-                    label=f"ECB cmd {command}",
+                    send, match, timeout=timeout, label=f"scalar cmd {command}"
                 )
             except DeviceTimeoutError:
                 raise self._unanswered_error(command, 0, indices) from None
         code, cipher = cast(tuple[int, int | None], result)
         _LOGGER.debug(
-            "%s: ECB cmd %d (%s) result %d %s",
+            "%s: scalar cmd %d (%s) result %d %s",
             self._log_name,
             command,
             self._param(command, channel).label,

@@ -54,13 +54,17 @@ from ..exceptions import CommunicationError, ProtocolError
 from ..models import STATION_CHANNEL
 from ..p2p.crypto import GCM_AAD
 from ..p2p.messages import (
+    CHANNEL_VALUE_CMDS,
     CMD_DATABASE,
     CMD_DATABASE_IMAGE,
     CMD_SET_ARMING,
+    ECB_CHANNEL_VALUE_CMDS,
+    ECB_STATION_CMDS,
     JSON_TEXT_CALLER_CHANNEL_CMDS,
     JSON_TEXT_CMDS,
     STRING_CMDS,
     decode_json_payload,
+    is_ecb_scalar,
 )
 from ..p2p.session import STATION_HEADER_CHANNEL
 from ..p2p.storage_info import CMD_HUB_STORAGE, CMD_STORAGE
@@ -631,11 +635,14 @@ class FakeRtcStation(FakeRtcServer):
     whose subheader byte 1 (header byte 0x0b) is 0, its body sealed under the call's media key
     (``tag | iv | counter | ciphertext``; with ``sealed`` False, clear) and an empty body always
     clear (the 16-byte header alone); a string command carries the zero-filled public-key field
-    after its P2P body; a station-level command names the header channel the eufy app writes
+    after its P2P body; a scalar command (the ECB families) carries its plaintext body in the
+    family's length and header channel (:func:`_scalar_problem`), no ECB inside the seal; a
+    station-level command names the header channel the eufy app writes
     (:meth:`_station_header`) and a 1350 body's ``mChannel`` equals its header channel. The
     opened command goes to :attr:`station` (a :class:`~.station.FakeStation`, its fields the
-    scripts: ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``, ...). Anything else is
-    recorded in :attr:`~FakeRtcServer.refused` and not acted on.
+    scripts: ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``,
+    ``refused_scalars``, ...). Anything else is recorded in
+    :attr:`~FakeRtcServer.refused` and not acted on.
 
     Its answers on its channel 0 go back as COMMAND messages in clear (the
     acknowledgement: header byte 0x0a :attr:`ack_version`, an ``int32le`` code first;
@@ -714,13 +721,20 @@ class FakeRtcStation(FakeRtcServer):
         except ProtocolError as exc:
             self.refused.append(f"command not opened: {exc}")
             return
-        if self._station_header(frame.type, plain) not in (None, frame.subheader[2]):
+        if (want := self._station_header(frame.type, plain)) is not None and (
+            want & 0xFF != frame.subheader[2]
+        ):
             self.refused.append(
                 f"station command {frame.type} with header channel {frame.subheader[2]}"
             )
             return
-        if (body := _body_channel(frame.type, plain)) not in (None, frame.subheader[2]):
+        body = _body_channel(frame.type, plain)
+        if body is not None and (not isinstance(body, int) or body & 0xFF != frame.subheader[2]):
             self.refused.append(f"1350 body channel {body}, header channel {frame.subheader[2]}")
+            return
+        scalar = is_ecb_scalar(frame.type)
+        if scalar and (problem := _scalar_problem(frame.type, frame.subheader[2], plain)):
+            self.refused.append(problem)
             return
         if frame.type in STRING_CMDS:
             key = plain[-STRING_KEY_FIELD_LEN:]
@@ -730,15 +744,19 @@ class FakeRtcStation(FakeRtcServer):
             plain = plain[:-STRING_KEY_FIELD_LEN]
         self.command_headers.append(data[:HEADER_LEN])
         self.commands.append((frame.type, frame.subheader[2], plain))
-        self.station._on_session_frame(frame.type, frame.subheader, plain)
+        if scalar:
+            self.station._on_ecb(frame.type, frame.subheader, plain)
+        else:
+            self.station._on_session_frame(frame.type, frame.subheader, plain)
 
     def _station_header(self, ftype: int, plain: bytes) -> int | None:
         """The header channel the eufy app writes on a station-level command, None on a
         command to a device: :data:`~..p2p.session.STATION_HEADER_CHANNEL` on an empty-body
-        query, a string command and a JSON-text frame other than the caller-channel ones;
-        :attr:`command_channel` on a 1350 to the station (its body names that channel, or
-        a station sub-command)."""
-        if not plain or ftype in STRING_CMDS:
+        query, a string command, a station scalar and a JSON-text frame other than the
+        caller-channel ones; :attr:`command_channel` on a 1350 to the station (its body names
+        that channel, or a station sub-command). Compared by its low byte: a body naming -1
+        goes with header 255."""
+        if not plain or ftype in STRING_CMDS or ftype in ECB_STATION_CMDS:
             return STATION_HEADER_CHANNEL
         if ftype == FrameType.CMD_TRANSFER:
             obj = decode_json_payload(plain) or {}
@@ -775,13 +793,32 @@ _STATION_1350_CMDS: Final = frozenset(
 )
 
 
-def _body_channel(ftype: int, plain: bytes) -> int | None:
+def _body_channel(ftype: int, plain: bytes) -> int | str | None:
     """The ``mChannel`` of a 1350 body, which the eufy app writes equal to the header
-    channel (-1 when the body names none); None for any other frame."""
+    channel by its low byte (a body naming -1 goes with header 255), ``"missing"`` when
+    the body names none; None for any other frame."""
     if ftype != FrameType.CMD_TRANSFER:
         return None
     channel = (decode_json_payload(plain) or {}).get("mChannel")
-    return channel if isinstance(channel, int) else -1
+    return channel if isinstance(channel, int) else "missing"
+
+
+def _scalar_problem(ftype: int, header: int, plain: bytes) -> str | None:
+    """Why a scalar command's plaintext is not the eufy app's form over WebRTC, None when
+    it is: ``[u32 channel]`` (channel-value families, equal to the header channel), ``[u32
+    value]``, then the account id NUL-terminated in 128 bytes (all but
+    :data:`~..p2p.messages.CHANNEL_VALUE_CMDS`), in clear: no ECB inside the seal."""
+    channel_first = ftype in ECB_CHANNEL_VALUE_CMDS or ftype in CHANNEL_VALUE_CMDS
+    want = (8 if channel_first else 4) + (0 if ftype in CHANNEL_VALUE_CMDS else 128)
+    if len(plain) != want:
+        return f"scalar {ftype}: a {len(plain)}-byte body, not {want}"
+    if channel_first and (channel := struct.unpack_from("<I", plain)[0]) != header:
+        return f"scalar {ftype} body channel {channel}, header channel {header}"
+    if ftype not in CHANNEL_VALUE_CMDS:
+        account, _, tail = plain[-128:].partition(b"\x00")
+        if not account or not account.isascii() or any(tail):
+            return f"scalar {ftype}: the account field is not a clear text"
+    return None
 
 
 def _seal_notification(key: bytes, frame: bytes) -> bytes:

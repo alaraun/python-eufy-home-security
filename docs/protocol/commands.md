@@ -314,7 +314,9 @@ exception: they go through the 1255 table write
 The eufy app's send handler picks a frame's form by its command id alone; a command in
 none of these sets is not sent (the handler returns −103) **[declared]** (eufy app). Every
 form has frame type = the command id and goes under the session's cipher rules
-([session-crypto.md](session-crypto.md)). `p2p.messages` holds the sets.
+([session-crypto.md](session-crypto.md)); over the WebRTC link the four scalar forms go as
+their body in clear inside the link's seal, without ECB ([rtc-signaling.md § Station
+link](rtc-signaling.md#station-link)). `p2p.messages` holds the sets.
 
 | form | commands | header channel | body |
 |---|---|---|---|
