@@ -388,7 +388,10 @@ class MediaSlot:
                             body, frame_type=frame_type, dev_type=channel, flag=flag
                         )
                     else:
-                        stream._open_index = self._session._send_secure(body, frame_type=frame_type)
+                        # A 1350 recording open names no camera in the subheader (0).
+                        stream._open_index = self._session._send_secure(
+                            body, frame_type=frame_type, dev_type=0
+                        )
                 except BaseException:
                     self.set_stream(None)
                     raise
@@ -641,7 +644,7 @@ class SlotOwner(StreamOwner, Protocol):
         plaintext: bytes,
         *,
         frame_type: int = FrameType.CMD_TRANSFER,
-        dev_type: int = 0,
+        dev_type: int | None = None,
         flag: int = 0,
     ) -> int: ...
 

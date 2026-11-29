@@ -84,7 +84,12 @@ from eufy_home_security.identity import StationClaims
 from eufy_home_security.images import JPEG_CONTENT_TYPE, PushImage
 from eufy_home_security.inclusion import Reach
 from eufy_home_security.install import InstallState
-from eufy_home_security.models import PARAM_DETECTED_EVENTS, PARAM_LAN_IP, GuardMode
+from eufy_home_security.models import (
+    PARAM_DETECTED_EVENTS,
+    PARAM_LAN_IP,
+    STATION_CHANNEL,
+    GuardMode,
+)
 from eufy_home_security.network import HostSource, PathWarning
 from eufy_home_security.p2p import discovery as discovery_module
 from eufy_home_security.p2p import netif
@@ -2555,6 +2560,45 @@ async def test_a_station_is_reached_on_demand_by_the_app_list_or_the_battery_dev
         assert station.connects_on_demand is on_demand
         assert station.has_battery() is battery
         await eufy.async_close()
+
+
+@pytest.mark.parametrize(
+    ("sn", "extra", "channel"),
+    [
+        ("T8030P0000000000", {"parent_sn": None}, STATION_CHANNEL),  # a HomeBase 3
+        ("T8170P0000000000", {}, 0),  # a standalone camera: its own channel
+        ("T8410P0000000000", {"device_channel": 2}, 2),
+    ],
+)
+async def test_discover_gives_each_session_the_channel_its_station_commands_name(
+    sn: str, extra: dict[str, Any], channel: int
+) -> None:
+    cloud = FakeCloud(devices=[standalone_device(sn, **extra)])
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        (station,) = await eufy.async_discover()
+        await eufy.async_close()
+    assert station.session.command_channel == channel
+
+
+@pytest.mark.parametrize("raw", ["300", "-2"])
+async def test_a_cloud_channel_out_of_range_stops_no_station_from_being_discovered(
+    raw: str,
+) -> None:
+    """A record whose ``device_channel`` the subheader cannot carry is discovered with no
+    channel (-1); the account's other stations are discovered as before."""
+    odd, good = "T8170P0000000000", "T8410P0000000000"
+    devices = [
+        standalone_device(odd, device_channel=raw),
+        standalone_device(good, device_channel=2),
+    ]
+    cloud = FakeCloud(devices=devices)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        stations = await eufy.async_discover()
+        await eufy.async_close()
+    channels = {s.serial: s.session.command_channel for s in stations}
+    assert channels == {odd: -1, good: 2}
 
 
 async def test_a_standalone_doorbells_pushed_press_reaches_the_consumer() -> None:

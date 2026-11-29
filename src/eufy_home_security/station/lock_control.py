@@ -404,7 +404,7 @@ class StationLockControl:
         deadline = None if timeout is None else loop.time() + timeout
         await _within(deadline, timeout, serial, self._station.session.async_connect())
         sent = await _within(deadline, timeout, serial, self._build(device, form, action))
-        channel = self._station.channel_for(serial)
+        channel = self._station._command_target(serial, self._station.channel_for(serial))
         pending = _Pending(
             serial, form, action, sent, answer=loop.create_future(), state=loop.create_future()
         )

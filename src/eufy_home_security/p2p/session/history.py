@@ -12,14 +12,12 @@ from typing import cast
 
 from ...events import HistoryRecord
 from ...exceptions import DeviceTimeoutError, RecordingRefError, RecordNotFoundError
-from ...models import STATION_CHANNEL
 from ...recordings import RecordingRef, encode_ref, issue_ref, row_started
 from .._json import json_int
 from ..messages import (
     CMD_DATABASE,
     DB_QUERY_HISTORY,
     DB_QUERY_LOCAL_EVENTS,
-    device_msg,
     flatten_history_rows,
     history_cursor_time,
     history_query_payload,
@@ -295,7 +293,7 @@ class HistoryQueries:
                     *dates, count=page_size, start_id=start_id, transaction=transaction
                 )
             self._core._send_secure(
-                device_msg(creds.account_id, CMD_DATABASE, payload, channel=STATION_CHANNEL)
+                self._core._station_msg(creds.account_id, CMD_DATABASE, payload)
             )
 
         def match(inbound: Inbound) -> tuple[list[HistoryRecord], int | None] | None:

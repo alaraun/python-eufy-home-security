@@ -4,7 +4,8 @@
 Per serial prefix: the app's constant naming it (None where none does), its device
 kind, the cloud ``device_type`` from the app's device-type map (None where it gives
 none) and the app's product categories, nearest first (empty where the app files
-it under none)."""
+it under none). :data:`APP_STATIONS`: the serial prefixes the app addresses as a
+station."""
 
 from __future__ import annotations
 
@@ -238,4 +239,19 @@ APP_MODELS: Final[tuple[tuple[str, str | None, str, int | None, tuple[str, ...]]
     ("T9149", None, "other", None, ("Scale",)),
     ("T9150", None, "other", None, ("Scale",)),
 )
+#: A command to a station of these prefixes itself names channel 255.
+APP_STATIONS: Final[frozenset[str]] = frozenset({
+    "T7000",
+    "T8001",
+    "T8002",
+    "T8010",
+    "T8020",
+    "T8021",
+    "T8023",
+    "T8025",
+    "T8030",
+    "T8040",
+    "T8N00",
+    "T9000",
+})
 # fmt: on

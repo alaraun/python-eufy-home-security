@@ -13,7 +13,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 ```json
 {"account_id": "<owner user id>",
  "cmd": 1224,
- "mChannel": 0,
+ "mChannel": 255,
  "mValue3": 0,
  "payload": {"mode_type": 1, "user_name": "home-assistant"},
  "transaction": "1700000000000"}
@@ -23,7 +23,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 |---|---|
 | `account_id` | **the station owner's** user id, verbatim ([cloud.md](cloud.md)). Any other id is silently dropped. |
 | `cmd` | the CommandType |
-| `mChannel` | sub-device channel, 255 = station. The verified arm frame uses 0. |
+| `mChannel` | sub-device channel, 255 = station. A command to the station itself names the same channel here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)): 255 for a HomeBase-class station (the examples below), a standalone device's own channel (normally 0; −1 when the cloud gives none), its setting writes included. A HomeBase 3 answers its station-level commands the same with 0. |
 | `mValue3` | scalar slot. No verified payload-object command reads it. The media commands set it to the command id. |
 | `payload` | an object for nearly every command. **A list for `1308`.** |
 | `transaction` | optional string, usually epoch milliseconds, echoed in replies |
@@ -58,8 +58,9 @@ Serialize compactly (no spaces). This is the app's command shape
 
 Every GCM frame the station takes from channel 0 — a `0x0546` command or the `0x044F`
 parameter query — is answered on channel 0 with one frame **of the request's own
-type**, 132 bytes, GCM-tagged (subheader `08 00 00 00 01 00` for a command,
-`08 00 FF 00 01 00` for the query). It is **not ciphertext**: an `int32le` code
+type**, 132 bytes, GCM-tagged (subheader `08 00 <dev_type> 00 01 00`, byte 2 the
+request's own subheader channel: `08 00 FF 00 01 00` for the query and a command to a
+HomeBase itself). It is **not ciphertext**: an `int32le` code
 followed by 128 zero bytes. A T8170 standalone camera (fw 3.3.5.4) answers the query
 with the same code in **36 bytes** (32 zero bytes, subheader `08 02 FF 08 01 00`); the
 library takes both lengths (`RECEIPT_LENS`).
@@ -128,7 +129,7 @@ that serves reads, and do not resend into a stall — each resend queues again.
 ## Arming (1224) **[verified]**
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1224, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1224, "mChannel": 255, "mValue3": 0,
  "payload": {"mode_type": <mode>, "user_name": "<free text>"}}
 ```
 
@@ -320,7 +321,7 @@ form has frame type = the command id and goes under the session's cipher rules
 | ECB value | `ECB_VALUE_CMDS` (1249–1252) | the device's | `u32 value, char[128] owner id` |
 | channel + value | `CHANNEL_VALUE_CMDS` (1013 1202 1205 1206) | the device's | `u32 channel, u32 value` (8 bytes, no owner id) |
 | string + int | `STRING_CMDS` (1025 1132 1215 1216 1217 1414) | 255 | `u16 number, 00 00, u8 channel, char[128] text, char[128] owner id` (261 bytes) |
-| JSON text | `JSON_TEXT_CMDS` (1060 1204 1254–1256 1258–1262 1264 1271 1404) | 255; the device's for 1204 and 1271 (the library sends the mode table, mode list and schedule with 0, [below](#mode-actions-delays-and-schedule-app-writes-verified)) | the JSON document (compact) |
+| JSON text | `JSON_TEXT_CMDS` (1060 1204 1254–1256 1258–1262 1264 1271 1404) | 255; the device's for 1204 and 1271. The library sends the same; the mode table, mode list and schedule writes ([below](#mode-actions-delays-and-schedule-app-writes-verified)) are verified with header channel 0 and **[declared]** (eufy app) with 255 | the JSON document (compact) |
 | 1350 transfer | 1350 with a `subCmd` | as [above](#devicemsgbean) | the command object above |
 | 1700 wrapper | 1700 with a `subCmd` | as [below](#the-1700-wrapper-a-standalone-devices-commands-verified) | `{commandType, data}` |
 
@@ -463,7 +464,7 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
 ## Event database (1306) **[verified]**
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1306, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1306, "mChannel": 255, "mValue3": 0,
  "payload": {"cmd": 10000, "table": "history_record_info", "transaction": "<ms>",
    "payload": {"count": 100, "device_info": [{"device_sn": "T8160XXXXXXXXXXX"}],
      "start_date": "20260101", "end_date": "20260107", "start_time": "20260101000000",
@@ -534,7 +535,7 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
 ## Image fetch (1308) **[verified]**
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1308, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1308, "mChannel": 255, "mValue3": 0,
  "payload": [{"file": "/zx/hdd_data0/Camera00/<...>/snapshort.jpg"}], "transaction": "<any>"}
 ```
 
@@ -568,7 +569,7 @@ The app's HDD screen, reproduced by the library (read-only), with the handler's
 parameters:
 
 ```json
-{"account_id": "<owner user id>", "cmd": 1307, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 1307, "mChannel": 255, "mValue3": 0,
  "payload": {"cmd": 11001, "version": 0, "mChannel": 255}}
 ```
 
@@ -659,7 +660,7 @@ not been seen.
 A HomeBase 2 from firmware 3.3.7.7 is asked `APP_CMD_GET_HUB_STORAGE_INFO` (55000):
 
 ```json
-{"account_id": "<owner user id>", "cmd": 55000, "mChannel": 0, "mValue3": 0,
+{"account_id": "<owner user id>", "cmd": 55000, "mChannel": 255, "mValue3": 0,
  "payload": {"account_id": "<owner user id>", "type": 1, "value": 0}}
 ```
 
@@ -1195,14 +1196,16 @@ an empty "read": the station may take it as a write.
 ## The 1700 wrapper: a standalone device's commands **[verified]**
 
 A standalone device takes many commands inside XZYH type `0x06A4` (1700
-`DOOR_BELL_PAYLOAD`, app enum `DOORBELL_SET_PAYLOAD`), GCM, on channel 0: `{"commandType": <sub-command>, "data":
-{…}}`. It answers with a receipt of type `0x06A4` and, for a query, a 1351 notify whose
-`cmd` is the sub-command. Which command a device takes this way comes from the app's
-handler for its model ([thing-models.md](../reference/thing-models.md)). Where the app
-reaches the device over WebRTC ([media.md](media.md#webrtc-or-p2p-declared-eufy-app)) it
-sends these commands over WebRTC too, and the library sends none of the live, pan/tilt,
-preset or zoom ones there (`Station.live_support` and `Station.ptz_support` grade them
-`UNKNOWN`). Verified on a T8170 (firmware 3.3.5.4, reached over P2P):
+`DOOR_BELL_PAYLOAD`, app enum `DOORBELL_SET_PAYLOAD`), GCM, on the device's own channel
+(normally 0, [p2p-transport.md](p2p-transport.md#subheader)): `{"commandType":
+<sub-command>, "data": {…}}`. It answers with a receipt of type `0x06A4` and, for a query,
+a 1351 notify whose `cmd` is the sub-command. Which command a device takes this way comes
+from the app's handler for its model ([thing-models.md](../reference/thing-models.md)).
+Where the app reaches the device over WebRTC
+([media.md](media.md#webrtc-or-p2p-declared-eufy-app)) it sends these commands over WebRTC
+too, and the library sends none of the live, pan/tilt, preset or zoom ones there
+(`Station.live_support` and `Station.ptz_support` grade them `UNKNOWN`). Verified on a
+T8170 (firmware 3.3.5.4, reached over P2P):
 
 | sub-command | body `data` | answer |
 |---|---|---|

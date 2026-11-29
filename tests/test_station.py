@@ -22,9 +22,10 @@ import pytest
 import eufy_home_security.devices.ptz as devices_ptz
 import eufy_home_security.p2p.session as session_mod
 import eufy_home_security.station as station_mod
+import eufy_home_security.station.base as station_base
 import eufy_home_security.station.ptz as station_ptz
 from eufy_home_security import MediumState
-from eufy_home_security._logging import redact_serial
+from eufy_home_security._logging import LogThrottle, redact_serial
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices import model_settings
 from eufy_home_security.devices._live_open_data import LIVE_OPEN
@@ -130,6 +131,7 @@ from eufy_home_security.station import (
     station_block_aliases,
     station_channels,
 )
+from eufy_home_security.station.base import MISSING_CHANNEL, command_channel
 from eufy_home_security.storage import MemoryStore, SessionCache
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import (
@@ -2859,6 +2861,163 @@ async def test_a_standalone_station_is_its_own_device_on_its_channel() -> None:
         fake.stop()
 
 
+def _own_station(prefix: str, *, parent: str | None, channel: int | None) -> CloudDevice:
+    """A device of ``prefix`` that is its own station: ``parent`` "own" names itself."""
+    serial = prefix + SYNTHETIC.station_sn[5:]
+    return CloudDevice(
+        device_sn=serial,
+        station_sn=serial if parent == "own" else parent,
+        p2p_did=SYNTHETIC.did,
+        device_type=0,
+        channel=channel,
+        name="station",
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefix", "parent", "channel", "expected"),
+    [
+        ("T8030", None, 0, STATION_CHANNEL),  # a HomeBase 3
+        ("T8N00", "own", 0, STATION_CHANNEL),  # on the app's list, also naming itself
+        ("T8170", "own", 0, 0),  # a standalone camera
+        ("T817L", "own", 3, 3),  # its own channel, whatever it is
+        ("T817L", "own", STATION_CHANNEL, STATION_CHANNEL),  # the highest one taken
+        ("T8170", "own", None, MISSING_CHANNEL),  # the cloud gives no channel
+        ("T8024", None, 0, 0),  # a hub kind the app does not list
+    ],
+)
+def test_a_command_to_the_station_names_255_only_for_a_listed_model(
+    prefix: str, parent: str | None, channel: int | None, expected: int
+) -> None:
+    assert command_channel(_own_station(prefix, parent=parent, channel=channel)) == expected
+
+
+async def _no_creds(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+    raise AssertionError("nothing connects")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "parent", "expected"), [("T8170", "own", 2), ("T8030", None, STATION_CHANNEL)]
+)
+def test_a_station_gives_its_session_the_command_channel_of_its_record(
+    prefix: str, parent: str | None, expected: int
+) -> None:
+    """Built without a cloud update, the station already sets its session's channel."""
+    device = _own_station(prefix, parent=parent, channel=2)
+    session = StationSession(device.device_sn, _no_creds, command_channel=-1)
+    Station(device, session)
+    assert session.command_channel == expected
+
+
+def test_a_cloud_record_sets_the_sessions_command_channel() -> None:
+    device = _own_station("T8170", parent="own", channel=2)
+    session = StationSession(device.device_sn, _no_creds)
+    station = Station(device, session)
+    assert session.command_channel == 2
+    station.apply_cloud_device(dataclasses.replace(device, channel=4))
+    assert session.command_channel == 4
+    other = _own_station("T8171", parent="own", channel=5)
+    station.apply_cloud_device(other)  # another serial's record changes nothing
+    assert session.command_channel == 4
+
+
+@pytest.mark.parametrize(("raw", "warned"), [("300", 1), ("-2", 1), ("256", 1), ("-1", 0)])
+def test_a_cloud_channel_the_subheader_cannot_carry_names_no_channel(
+    raw: str, warned: int, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A standalone device's ``device_channel`` outside -1 to 255 is taken as none (-1),
+    never raised, on the station's build and on each cloud update; warned once per
+    value. -1 is the app's own value for none: taken silently."""
+    monkeypatch.setattr(station_base, "_THROTTLE", LogThrottle())
+    serial = "T8170" + SYNTHETIC.station_sn[5:]
+    record = {"device_sn": serial, "parent_sn": serial, "device_type": 48}
+    good = CloudDevice.from_api({**record, "device_channel": 3})
+    bad = CloudDevice.from_api({**record, "device_channel": raw})
+    other = CloudDevice.from_api({**record, "device_channel": "999"})
+    session = StationSession(serial, _no_creds)
+    with caplog.at_level("WARNING", logger="eufy_home_security.station"):
+        station = Station(bad, session)
+        assert session.command_channel == MISSING_CHANNEL
+        station.apply_cloud_device(good)
+        assert session.command_channel == 3
+        station.apply_cloud_device(bad)
+        station.apply_cloud_device(bad)
+        assert session.command_channel == MISSING_CHANNEL
+        station.apply_cloud_device(other)  # another value is warned on its own
+    assert session.command_channel == MISSING_CHANNEL
+    lines = [r.getMessage() for r in caplog.records if "outside -1 to 255" in r.getMessage()]
+    warned_on = [line.split("device_channel ")[1].split(",")[0] for line in lines]
+    assert warned_on == [raw] * warned + ["999"]
+
+
+_OWN_WRITES: dict[str, tuple[tuple[str, object], tuple[str, object]]] = {
+    # model: its own 1350 write, its own 1700 write
+    "T8N00": (("auto_ota_upgrade_switch", True), ("device_temperature_format_set", 1)),
+    "T8170": (("alexa_snapshot_sub_device_switch", True), ("ai_tracking_status", True)),
+}
+
+
+@pytest.mark.parametrize(
+    ("prefix", "channel", "header", "body"),
+    [
+        ("T8N00", 0, 0xFF, STATION_CHANNEL),  # on the app's list, naming itself as parent
+        ("T8170", 3, 3, 3),  # a standalone camera: its own channel
+        ("T8170", None, 0xFF, MISSING_CHANNEL),  # the cloud gives no channel
+    ],
+)
+async def test_a_standalone_stations_own_writes_name_its_command_channel(
+    fake: FakeStation, prefix: str, channel: int | None, header: int, body: int
+) -> None:
+    """A setting write to a station that is its own parent goes out as its station-level
+    queries do: the 1350 write names the command channel in byte 2 and ``mChannel``, the
+    1700 write in byte 2."""
+    station = await _standalone(fake, prefix + "P2000054321", channel=channel, update=False)
+    (gcm_key, gcm_value), (recipe_key, recipe_value) = _OWN_WRITES[prefix]
+    fake.reply_to_settings = True
+    try:
+        await station.async_set_setting(gcm_key, gcm_value)
+        await station.async_set_setting(recipe_key, recipe_value)
+    finally:
+        await station.async_close()
+    assert (fake.received[-1]["mChannel"], fake.received_header_channels[-1]) == (body, header)
+    assert fake.doorbell_subheaders[-1][2] == header
+
+
+_OWN_PTZ_CALLS: dict[str, Callable[[Station, str], Coroutine[Any, Any, object]]] = {
+    "pan/tilt": lambda st, sn: st.async_pan_tilt(sn, PanTilt.LEFT, settle=0),
+    "go-to": lambda st, sn: st.async_goto_preset(sn, 1, settle=0),
+    "preset query": lambda st, sn: st.async_refresh_presets(sn),
+    "zoom": lambda st, sn: st.async_set_zoom(sn, 2.0),
+    "store": lambda st, sn: st.async_store_preset(sn, 1),
+    "delete": lambda st, sn: st.async_delete_preset(sn, 1),
+    "default": lambda st, sn: st.async_set_default_preset(sn, 1),
+    "picture": lambda st, sn: st.async_preset_picture(sn, 1),
+    "preset image": lambda st, sn: st.async_preset_image(sn, 1, settle=0),
+    "live at a preset": lambda st, sn: st.async_open_live(sn, preset=1),
+}
+
+
+@pytest.mark.parametrize("call", list(_OWN_PTZ_CALLS))
+async def test_a_standalone_cameras_pan_tilt_recipes_go_to_the_station_itself(
+    standalone_station: Station, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """Each pan/tilt, preset and zoom recipe to a standalone camera is sent to the station
+    itself (255), which the session names by its command channel."""
+    channels: list[int] = []
+    run = standalone_station.session.async_run_recipe
+
+    async def spy(recipe: Recipe, *, channel: int = 0, **kwargs: Any) -> Any:
+        channels.append(channel)
+        return await run(recipe, channel=channel, **kwargs)
+
+    monkeypatch.setattr(standalone_station.session, "async_run_recipe", spy)
+    result = await _OWN_PTZ_CALLS[call](standalone_station, standalone_station.serial)
+    if isinstance(result, MediaStream):
+        await result.aclose()
+    assert channels
+    assert set(channels) == {STATION_CHANNEL}
+
+
 @pytest.fixture
 async def on_demand_pair() -> AsyncIterator[tuple[Station, FakeStation]]:
     sn = "T8170P0000000000"
@@ -3164,10 +3323,11 @@ async def _standalone(
     raw: dict[str, Any] | None = None,
     firmware: str | None = None,
     update: bool = True,
+    channel: int | None = 0,
 ) -> Station:
     """A standalone camera ``serial`` that is its own station, on ``fake`` (``raw``: its
     cloud entry's raw fields; ``firmware``: its listed main firmware; ``update``: its
-    parameters read once, so it has a state)."""
+    parameters read once, so it has a state; ``channel``: its cloud ``device_channel``)."""
     fake.serial = serial
     fake.static_key = static_key(serial, fake.did)
 
@@ -3181,6 +3341,7 @@ async def _standalone(
         name="PTZ",
         p2p_did=SYNTHETIC.did,
         station_sn=serial,
+        channel=channel,
         raw=raw or {},
         main_sw_version=firmware,
     )

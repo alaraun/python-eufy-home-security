@@ -575,6 +575,9 @@ class FakeStation:
     received: list[dict[str, Any]] = field(default_factory=list)
     received_header_channels: list[int] = field(default_factory=list)
     """The subheader channel (byte 2) of each command in :attr:`received`, in step."""
+    received_frame_headers: list[tuple[int, int]] = field(default_factory=list)
+    """Every client frame under the session's cipher as ``(frame type, subheader channel)``,
+    in arrival order."""
     ecb_received: list[tuple[int, int, int]] = field(default_factory=list)
     ecb_encryptions: list[int] = field(default_factory=list)
     """The encryption type (subheader byte 3) of each scalar in :attr:`ecb_received`."""
@@ -794,6 +797,7 @@ class FakeStation:
         """The most sessions that streamed live at the same time."""
         self.media_frames_sent = 0
         self.param_queries = 0
+        self._request_channel = 0
         self.opened_while_streaming: list[bool] = []
         """Per media open: whether an earlier stream was still sending to that session."""
         self.live_opens: list[int] = []
@@ -1063,6 +1067,8 @@ class FakeStation:
 
     def _on_session_frame(self, ftype: int, subheader: bytes, plain: bytes) -> None:  # noqa: C901
         """A client frame under the session's cipher (GCM, or an RSA session's ECB)."""
+        self.received_frame_headers.append((ftype, subheader[2]))
+        self._request_channel = subheader[2]
         if ftype == FrameType.PARAM_NOTIFY and plain[: len(PARAM_QUERY_ALL)] == PARAM_QUERY_ALL:
             self.param_queries += 1
             for channel, command, value in self._late_writes:
@@ -1072,7 +1078,7 @@ class FakeStation:
                 return  # a deaf session: the link and handshake still work
             # As the real station: a receipt (code 0) on the request channel first,
             # then the dump on channel 2.
-            self.send_receipt(FrameType.PARAM_NOTIFY, RECEIPT_TAKEN, dev_type=0xFF)
+            self.send_receipt(FrameType.PARAM_NOTIFY, RECEIPT_TAKEN)
             self.send_param_dump(cipher=self.params_cipher)
         elif ftype == CMD_SET_ALL_ACTION:
             obj = decode_json_payload(plain)
@@ -1989,10 +1995,15 @@ class FakeStation:
             cipher=FrameCipher.ECB,
         )
 
-    def send_receipt(self, ftype: int, code: int, *, dev_type: int = 0, delay: float = 0.0) -> None:
+    def send_receipt(
+        self, ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
+    ) -> None:
         """A command receipt on channel 0: the request's frame type, ``int32le code`` + zeros,
         GCM-tagged clear (an RSA session: :meth:`_result_body` under
-        :attr:`answer_encryption`, clear by default)."""
+        :attr:`answer_encryption`, clear by default). Subheader byte 2 is ``dev_type``,
+        else the last request's subheader channel, as a HomeBase 3 echoes it."""
+        if dev_type is None:
+            dev_type = self._request_channel
         body = struct.pack("<i", code) + bytes(self.receipt_len - 4)
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:

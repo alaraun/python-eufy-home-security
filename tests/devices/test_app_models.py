@@ -10,7 +10,7 @@ from types import ModuleType
 
 import pytest
 
-from eufy_home_security.devices.app_models import APP_MODELS
+from eufy_home_security.devices.app_models import APP_MODELS, APP_STATIONS, APP_VERSION
 from eufy_home_security.devices.types import MODELS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,6 +55,13 @@ _DEVICE_CONFIG = json.dumps(
         "TONVIF": {"parent": "Camera"},
     }
 )
+
+
+_STATION_CHECK = """
+    public static final boolean isHub(@NotNull String str) {
+        return startsWithAny(str, "T9001", "<this>", Models.CAMERA9X, NOT_A_SERIAL, "T9");
+    }
+"""
 
 
 @pytest.fixture
@@ -220,6 +227,10 @@ def test_the_device_type_map_is_read_whatever_its_variable_name(gen: ModuleType)
     assert gen.device_types(renamed, _TYPE_INTS) == {"T9101": 7, "T9102": 7, "T9001": 10009}
 
 
+def test_the_station_check_names_its_prefix_literals_and_constants(gen: ModuleType) -> None:
+    assert gen.station_prefixes(_STATION_CHECK, _CONSTANTS) == {"T9001", "T9101"}
+
+
 def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> None:
     rows = [
         ("T9001", "STATION_9", "station", 10009, ()),
@@ -227,20 +238,24 @@ def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> 
         ("T9201", "DOORBELL_9", "doorbell", 5, ("VideoDoorbell", "Camera")),
     ]
     namespace: dict[str, object] = {}
-    exec(compile(gen.render(rows, "9.9.9"), "app_models", "exec"), namespace)  # noqa: S102
+    text = gen.render(rows, "9.9.9", frozenset({"T9001", "T9002"}))
+    exec(compile(text, "app_models", "exec"), namespace)  # noqa: S102
     assert (namespace["APP_VERSION"], namespace["APP_MODELS"]) == ("9.9.9", tuple(rows))
+    assert namespace["APP_STATIONS"] == frozenset({"T9001", "T9002"})
 
 
 def test_the_committed_module_is_in_the_catalogue() -> None:
     assert len(APP_MODELS) > 150
     assert {prefix for prefix, *_ in APP_MODELS} <= set(MODELS)
     assert len({prefix for prefix, *_ in APP_MODELS}) == len(APP_MODELS)
+    assert APP_STATIONS
+    assert set(APP_STATIONS) <= set(MODELS)
 
 
 def test_check_without_the_app_tables_exits_2(gen: ModuleType, tmp_path: Path) -> None:
     missing = str(tmp_path / "none.java")
     args = ["--device-config", missing, "--constants", missing]
-    args += ["--type-map", missing, "--device-types", missing]
+    args += ["--type-map", missing, "--device-types", missing, "--station-check", missing]
     assert gen.main([*args, "--app-version", "9.9.9", "--check"]) == 2
 
 
@@ -249,12 +264,14 @@ def _inputs(
     constants: str = _CONSTANTS,
     config: str = _DEVICE_CONFIG,
     type_map: str = _TYPE_MAP,
+    station_check: str = _STATION_CHECK,
 ) -> list[str]:
     files = {
         "device-config": config,
         "constants": constants,
         "type-map": type_map,
         "device-types": _TYPE_INTS,
+        "station-check": station_check,
     }
     args: list[str] = []
     for flag, text in files.items():
@@ -279,10 +296,23 @@ def test_no_rows_are_refused_and_nothing_is_written(gen: ModuleType, tmp_path: P
     assert not out.exists()
 
 
+def test_no_station_prefix_is_refused_and_nothing_is_written(
+    gen: ModuleType, tmp_path: Path
+) -> None:
+    out = tmp_path / "out.py"
+    args = [*_inputs(tmp_path, station_check='startsWithAny(str, "<this>")'), "--out", str(out)]
+    assert gen.main([*args, "--app-version", "9.9.9"]) == 1
+    assert not out.exists()
+    assert gen.main([*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]) == 0
+    assert 'APP_STATIONS: Final[frozenset[str]] = frozenset({\n    "T9001",\n    "T9101",\n})' in (
+        out.read_text(encoding="utf-8")
+    )
+
+
 def test_a_shrinking_catalogue_needs_allow_shrink(gen: ModuleType, tmp_path: Path) -> None:
     out = tmp_path / "out.py"
     rows = [(f"T9{n:03d}", f"CAMERA_{n}", "camera", None, ()) for n in range(20)]
-    before = gen.render(rows, "9.9.8")
+    before = gen.render(rows, "9.9.8", frozenset({"T9000"}))
     out.write_text(before, encoding="utf-8")
     args = [*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]
     assert gen.main(args) == 1  # 8 rows against 20
@@ -297,3 +327,33 @@ def test_a_drop_within_the_margin_is_written(gen: ModuleType, tmp_path: Path) ->
     # the same rows again are within the margin
     assert gen.main([*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]) == 0
     assert 'APP_VERSION: Final = "9.9.9"' in out.read_text(encoding="utf-8")
+
+
+#: The app's five input files for the generator, kept privately (git-ignored); the
+#: test below skips without them.
+APP_INPUTS = ROOT / ".work" / "cache" / "app_models"
+_APP_INPUT_FILES = {
+    "--device-config": "device_configuration.json",
+    "--constants": "constants.java",
+    "--type-map": "type_map.java",
+    "--device-types": "device_types.java",
+    "--station-check": "station_check.java",
+}
+
+
+@pytest.mark.skipif(
+    not all((APP_INPUTS / name).is_file() for name in _APP_INPUT_FILES.values()),
+    reason="needs the private app-model inputs",
+)
+def test_the_committed_model_list_is_what_the_app_inputs_give(
+    gen: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed = gen.DEFAULT_OUT.read_text(encoding="utf-8")
+    out = tmp_path / "app_models.py"
+    out.write_text(committed, encoding="utf-8")
+    inputs = [
+        arg for opt, name in _APP_INPUT_FILES.items() for arg in (opt, str(APP_INPUTS / name))
+    ]
+    args = [*inputs, "--out", str(out), "--app-version", APP_VERSION, "--check"]
+    assert gen.main(args) == 0, capsys.readouterr()
+    assert out.read_text(encoding="utf-8") == committed

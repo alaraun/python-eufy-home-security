@@ -189,6 +189,7 @@ from ..p2p.params import (
     standalone_aliases,
 )
 from ..p2p.session import (
+    STATION_HEADER_CHANNEL,
     CommandOutcome,
     RecipeReply,
     StationSession,
@@ -210,7 +211,7 @@ from ..recordings import DetectionRecording, DetectionRecordingState, Recordings
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
 from .activity import StationActivity
 from .alarms import AlarmWaits, StationAlarms
-from .base import _NOT_PAIRED, ParamReport, own_channel
+from .base import _NOT_PAIRED, ParamReport, command_channel, own_channel
 from .configuration import ConfigRules, StationConfiguration
 from .garage import StationGarage
 from .history import StationHistory
@@ -1084,9 +1085,13 @@ class Station:
         ``lock_cloud`` gives lock commands the account's user id, its display name (the
         sender they name) and the locks' public keys (the cloud client); None sends no lock
         command that needs them, and names the session's user as the sender.
+
+        The session's :attr:`~..p2p.session.StationSession.command_channel` follows
+        ``device`` (:func:`~.base.command_channel`), as on each :meth:`apply_cloud_device`.
         """
         self.device = device
         self.session = session
+        session.command_channel = command_channel(device)
         self.sub_devices: tuple[CloudDevice, ...] = tuple(sub_devices)
         self._cache = cache
         self._listed_settings = listed_settings
@@ -1610,8 +1615,11 @@ class Station:
     async def _async_send_write(
         self, setting: Setting, wire: WireCommand, ctx: WriteContext
     ) -> CommandOutcome:
-        """Send a rendered write on its path, then merge the values it sets."""
+        """Send a rendered write on its path, then merge the values it sets. A 1350 or
+        1700 write to the station itself goes to :meth:`_command_target`; the values are
+        filed under ``ctx.channel``."""
         params = dict(wire.params) if wire.params is not None else {}
+        target = self._command_target(ctx.device_sn, ctx.channel)
         match wire.path:
             case WritePath.ECB:
                 await self.session.async_send_ecb_scalar(
@@ -1625,10 +1633,10 @@ class Station:
                     sub_cmd=wire.cmd,
                     params=params,
                 )
-                outcome = (await self.session.async_run_recipe(recipe, channel=ctx.channel)).outcome
+                outcome = (await self.session.async_run_recipe(recipe, channel=target)).outcome
             case WritePath.SUB_1350:
                 outcome = await self.session.async_send_command(
-                    wire.cmd, channel=ctx.channel, payload=params
+                    wire.cmd, channel=target, payload=params
                 )
             case WritePath.STRING:
                 await self.session.async_send_string_command(
@@ -1637,7 +1645,9 @@ class Station:
                 outcome = CommandOutcome.APPLIED
             case WritePath.JSON_FRAME:
                 header = (
-                    ctx.channel if wire.cmd in JSON_TEXT_CALLER_CHANNEL_CMDS else STATION_CHANNEL
+                    ctx.channel
+                    if wire.cmd in JSON_TEXT_CALLER_CHANNEL_CMDS
+                    else STATION_HEADER_CHANNEL
                 )
                 written = await self.session.async_send_json_frame(
                     wire.cmd,
@@ -1659,6 +1669,13 @@ class Station:
                 f"the cloud reports no channel for {redact_serial(device_sn)}", device_sn=device_sn
             )
         return channel
+
+    def _command_target(self, device_sn: str, channel: int) -> int:
+        """The channel a 1350 command or recipe to ``device_sn`` (addressed on ``channel``)
+        is sent to: 255 for this station itself, which the session names by its
+        :attr:`~..p2p.session.StationSession.command_channel` like its station-level
+        queries; ``channel`` for a paired device."""
+        return STATION_CHANNEL if device_sn == self.serial else channel
 
     # ── lifecycle and events ─────────────────────────────────────────────────
 
@@ -1907,11 +1924,15 @@ class Station:
         Only this station's own entry counts (a hub's paired devices report through the hub,
         :meth:`update_sub_devices` takes their records); an entry of another serial changes
         nothing.
+
+        The record also sets the session's
+        :attr:`~..p2p.session.StationSession.command_channel` (:func:`~.base.command_channel`).
         """
         if device.device_sn != self.serial:
             return 0
         old, self.device = self.device, device
         self.session.expect_channels = self.channels
+        self.session.command_channel = command_channel(device)
         if device.main_sw_version != old.main_sw_version:
             # A paired device's per-mode settings follow config_support's firmware gate.
             self._settings_memo.clear()
@@ -2638,7 +2659,9 @@ class Station:
             slot_channel = self._ptz.stored_slot(device_sn, preset)
             self._ptz.refuse_while_capturing(device_sn)
             self._refuse_live(device_sn)
-            await self._ptz_recipe(goto_preset(preset), slot_channel)
+            await self._ptz_recipe(
+                goto_preset(preset), self._command_target(device_sn, slot_channel)
+            )
         return await self._session_live(ch, wait=wait, lens_view=lens_view, **kwargs)
 
     async def _session_live(

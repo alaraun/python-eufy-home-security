@@ -56,6 +56,13 @@ LOCK = CloudDevice(
     device_sn=LOCK_SN, device_type=52, name="Front", station_sn=SYNTHETIC.station_sn, channel=1
 )
 CLOSED_BOTH = "10"  # door 1 closed (2), door 2 closed (8)
+PAIRED_GARAGE = CloudDevice(
+    device_sn="T8453P2000000002",
+    device_type=133,
+    name="Garage",
+    station_sn=SYNTHETIC.station_sn,
+    channel=2,
+)
 
 
 @pytest.fixture
@@ -401,6 +408,14 @@ async def test_a_lock_that_is_its_own_station_dates_its_cloud_copy(fake: FakeSta
 
 @pytest.fixture
 async def garage(fake: FakeStation) -> AsyncIterator[Station]:
+    """The standalone unit of :func:`_own_garage`, updated."""
+    station = _own_garage(fake)
+    await station.async_update()
+    yield station
+    await station.async_close()
+
+
+def _own_garage(fake: FakeStation) -> Station:
     """A standalone T8453 with both doors bound and closed, door commands moving them."""
     fake.serial = GARAGE_SN
     fake.static_key = static_key(GARAGE_SN, fake.did)
@@ -414,10 +429,13 @@ async def garage(fake: FakeStation) -> AsyncIterator[Station]:
         p2p_did=SYNTHETIC.did,
         station_sn=GARAGE_SN,
     )
-    station = Station(device, _session(fake, GARAGE_SN))
-    await station.async_update()
-    yield station
-    await station.async_close()
+    return Station(device, _session(fake, GARAGE_SN))
+
+
+def _paired_garage(fake: FakeStation) -> Station:
+    """A HomeBase with a garage camera on channel 2, both doors bound and closed."""
+    fake.params[2] = {7500: CLOSED_BOTH, 7501: "3", 7502: "15"}
+    return Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[PAIRED_GARAGE])
 
 
 def _door(door: int, state: GarageDoorState, *, motor: bool = True) -> GarageDoor:
@@ -454,6 +472,25 @@ async def test_open_sends_the_apps_body_and_waits_for_the_door(
     assert garage.garage_doors()[1].state is GarageDoorState.OPEN
     assert await garage.async_close_garage_door(GARAGE_SN, 2) is GarageDoorState.CLOSED
     assert fake.doorbell_payloads[-1]["data"]["type"] == 2
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["its-own-station", "paired"])
+async def test_a_door_command_goes_to_the_station_itself_only_for_a_unit_that_is_one(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, own: bool
+) -> None:
+    """A unit that is its own station gets its door command as its station-level queries
+    do: the cloud gives it no channel here, so byte 2 holds 255 (-1). A garage camera
+    paired to a hub gets it on its own channel."""
+    station = _own_garage(fake) if own else _paired_garage(fake)
+    serial = GARAGE_SN if own else PAIRED_GARAGE.device_sn
+    monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: -1)
+    try:
+        await station.async_update()
+        with pytest.raises(CommandRejectedError):
+            await station.async_open_garage_door(serial, 2)
+    finally:
+        await station.async_close()
+    assert [subheader[2] for subheader in fake.doorbell_subheaders] == [0xFF if own else 2]
 
 
 async def test_a_door_in_the_asked_state_sends_nothing(garage: Station, fake: FakeStation) -> None:
@@ -1006,15 +1043,7 @@ async def test_a_pushed_dump_block_moves_the_door_before_the_dump_completes(
 async def test_a_garage_camera_behind_a_station_takes_the_notify_on_its_channel(
     fake: FakeStation,
 ) -> None:
-    device = CloudDevice(
-        device_sn="T8453P2000000002",
-        device_type=133,
-        name="Garage",
-        station_sn=SYNTHETIC.station_sn,
-        channel=2,
-    )
-    fake.params[2] = {7500: CLOSED_BOTH, 7501: "3", 7502: "15"}
-    station = Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[device])
+    station = _paired_garage(fake)
     try:
         await station.async_update()
         assert station.state is not None
@@ -1027,8 +1056,8 @@ async def test_a_garage_camera_behind_a_station_takes_the_notify_on_its_channel(
         held = station.session.params.get((2, 7500))
         assert station.state is not None
         own_after = station.state.setting_params.get(7500)
-        station.update_sub_devices([device])
-        states = [d.state for d in station.garage_doors(device.device_sn)]
+        station.update_sub_devices([PAIRED_GARAGE])
+        states = [d.state for d in station.garage_doors(PAIRED_GARAGE.device_sn)]
     finally:
         await station.async_close()
     assert _doors(events) == [(2, GarageDoorState.OPEN, GarageDoorSource.NOTIFY)]

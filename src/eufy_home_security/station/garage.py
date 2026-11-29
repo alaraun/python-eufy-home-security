@@ -342,7 +342,10 @@ class StationGarage:
                 sub_cmd=params.sub_cmd,
                 params=command_body(door, action, session.user_name),
             )
-            await session.async_run_recipe(recipe, channel=self._station.channel_for(device_sn))
+            channel = self._station.channel_for(device_sn)
+            await session.async_run_recipe(
+                recipe, channel=self._station._command_target(device_sn, channel)
+            )
             _LOGGER.debug(
                 "%s: door %d %s taken; waiting for its state",
                 redact_serial(device_sn),
