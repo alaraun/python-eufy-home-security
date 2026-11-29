@@ -112,7 +112,7 @@ from .p2p.session.link import LinkHost, StationLink
 from .p2p.transport import ConnectPath, PPPPTransport, Wake
 from .rtc.config import RtcConfig, missing_inputs
 from .station import RemoteStation, Station, station_block_aliases, station_channels
-from .station.locks import ListedLocks, LockStates
+from .station.locks import ListedLocks, LockStates, is_graded_lock
 from .storage import SessionCache, Store
 
 if TYPE_CHECKING:
@@ -163,10 +163,11 @@ class SkippedDevice:
     station that the library would build over WebRTC with the ``rtc`` extra installed and
     ``EufySecurity(..., rtc=True)``; or a device paired to one), ``"no_did"`` (its own parent but
     without a P2P id, so not a station: a non-security product, say) or ``"orphan"``
-    (paired to a station that is not on the list, or was itself skipped). A device that
-    is no station and that the MQTT selection serves (:func:`~.mqtt.selection.is_mqtt_device`,
-    a Wi-Fi lock, say) is never skipped for these three reasons: see
-    :attr:`EufySecurity.unserved_devices`.
+    (paired to a station that is not on the list, or was itself skipped). A lock that is
+    no station and that the client serves over MQTT (graded
+    :attr:`~.devices.capabilities.Capability.LOCK` and selected by
+    :func:`~.mqtt.selection.is_mqtt_device`: a Wi-Fi lock, say) is never skipped for the
+    last four reasons: see :attr:`EufySecurity.unserved_devices`.
     """
 
     device_sn_redacted: str
@@ -178,16 +179,23 @@ class SkippedDevice:
 class UnservedDevice:
     """A listed device no built station of this client serves, and what serves it.
 
-    ``served_by`` is ``"other_account"`` (its station, or itself, is one another account in
-    the process serves: :attr:`EufySecurity.stations_served_elsewhere`; that account's
-    client builds it), ``"mqtt"`` (else, when the MQTT selection serves it,
-    :func:`~.mqtt.selection.is_mqtt_device`: this client keeps a lock's state from the
-    device list, pushes and, through :meth:`EufySecurity.use_mqtt`, its MQTT status
-    reports, and :meth:`EufySecurity.lock_control` says whether it takes commands),
-    ``"remote"`` (else, its station, or itself, is included as remote:
-    :attr:`EufySecurity.remote_stations`) or ``"none"`` (nothing: a device in
-    :attr:`EufySecurity.skipped_devices`, or a station left out by the inclusion and its
-    devices).
+    ``served_by`` is, the first that applies: ``"other_account"`` (its station, or itself,
+    is one another account in the process serves:
+    :attr:`EufySecurity.stations_served_elsewhere`; that account's client builds it),
+    ``"none"`` (its station, or itself, is a station left out by the inclusion),
+    ``"mqtt"`` (a lock the client serves over MQTT: graded
+    :attr:`~.devices.capabilities.Capability.LOCK`, selected by
+    :func:`~.mqtt.selection.is_mqtt_device` and not in
+    :attr:`EufySecurity.skipped_devices`; this client keeps its state from the device list,
+    pushes and, through :meth:`EufySecurity.use_mqtt`, its MQTT status reports, and
+    :meth:`EufySecurity.lock_control` says whether it takes commands), ``"remote"`` (its
+    station, or itself, is included as remote: :attr:`EufySecurity.remote_stations`) or
+    ``"none"`` (nothing: a device in :attr:`EufySecurity.skipped_devices`, among them an
+    MQTT device that is no lock).
+
+    Claims cover stations only: a station-less lock two accounts of the process both list
+    reads ``"mqtt"`` on both clients; a consumer builds it once (from the owner account's
+    client, say).
     """
 
     device: CloudDevice
@@ -485,8 +493,10 @@ class EufySecurity:
         self.stations_served_elsewhere: tuple[CloudDevice, ...] = ()
         # Devices of the last device list that nothing is built for (see SkippedDevice).
         self.skipped_devices: tuple[SkippedDevice, ...] = ()
-        # The serials of the last discovery's list that the MQTT selection serves.
-        self._mqtt_serials: frozenset[str] = frozenset()
+        # The serials of the last discovery's list the client serves over MQTT (see
+        # UnservedDevice); _closed: async_close ran and no discovery since.
+        self._mqtt_served: frozenset[str] = frozenset()
+        self._closed = False
         # Every device the last discovery's list named, by serial: stations built, served
         # elsewhere, remote, paired devices and skipped devices alike.
         self.listed_devices: Mapping[str, CloudDevice] = MappingProxyType({})
@@ -749,10 +759,12 @@ class EufySecurity:
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
         self.listed_devices = MappingProxyType({d.device_sn: d for d in devices})
-        self._mqtt_serials = await _mqtt_selected(devices)
-        candidates, children, self.skipped_devices = _group(
-            devices, self._rtc_skip, self._mqtt_serials
+        self._closed = False
+        mqtt_locks = await _mqtt_locks(devices)
+        candidates, children, self.skipped_devices, skipped = _group(
+            devices, self._rtc_skip, mqtt_locks
         )
+        self._mqtt_served = mqtt_locks - skipped
         included = [d for d in candidates if self._reach(d.device_sn) is not None]
         if self._claims is None:
             served: frozenset[str] = frozenset(d.device_sn for d in included)
@@ -1268,8 +1280,8 @@ class EufySecurity:
         """
         await self._ensure_cache_loaded()
         devices = await self.cloud.async_get_devices()
-        candidates, children, self.skipped_devices = _group(
-            devices, self._rtc_skip, await _mqtt_selected(devices)
+        candidates, children, self.skipped_devices, _ = _group(
+            devices, self._rtc_skip, await _mqtt_locks(devices)
         )
         paths = [
             lan_path_for(
@@ -1481,7 +1493,9 @@ class EufySecurity:
     def unserved_devices(self) -> tuple[UnservedDevice, ...]:
         """The devices of the last discovery's list no built station of this client serves,
         in list order, each with what serves it (:class:`UnservedDevice`); ``()`` before
-        the first discovery."""
+        the first discovery and after :meth:`async_close`."""
+        if self._closed:
+            return ()
         elsewhere = {d.device_sn for d in self.stations_served_elsewhere}
         remote = frozenset(self.remote_stations)
 
@@ -1489,7 +1503,9 @@ class EufySecurity:
             station_sn = device.station_sn or device.device_sn
             if station_sn in elsewhere:
                 return "other_account"
-            if device.device_sn in self._mqtt_serials:
+            if station_sn in self._not_served:  # left out by the inclusion
+                return "none"
+            if device.device_sn in self._mqtt_served:
                 return "mqtt"
             if station_sn in remote:
                 return "remote"
@@ -1532,11 +1548,13 @@ class EufySecurity:
         ``UnsupportedError`` for a device not listed.
         """
         states = self._lock_states(device_sn)
-        if states is None:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
-            )
-        return states.reading(device_sn)
+        if states is not None:
+            return states.reading(device_sn)
+        if device_sn in self.listed_devices:  # a built station's own serial, say
+            return None
+        raise UnsupportedError(
+            f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
+        )
 
     def lock_control(self, device_sn: str) -> LockControl:
         """Whether this client can lock and unlock ``device_sn``, over which path (its
@@ -1665,6 +1683,7 @@ class EufySecurity:
         running, and the cache is saved regardless.
         """
         try:
+            self._closed = True
             self.use_mqtt(None)
             self._listed_locks.close()
             if self._cloud_state_task is not None:
@@ -2280,8 +2299,11 @@ def _group(
     devices: list[CloudDevice],
     rtc_skip: Callable[[CloudDevice], SkipReason | None],
     mqtt: Collection[str],
-) -> tuple[list[CloudDevice], dict[str, list[CloudDevice]], tuple[SkippedDevice, ...]]:
-    """The stations in a device list, the devices paired to each, and the skipped rest.
+) -> tuple[
+    list[CloudDevice], dict[str, list[CloudDevice]], tuple[SkippedDevice, ...], frozenset[str]
+]:
+    """The stations in a device list, the devices paired to each, the skipped rest and the
+    skipped serials.
 
     A device whose serial cannot name it in an id (see
     :func:`~.identity.is_device_serial`) or a station whose P2P id does not parse
@@ -2291,15 +2313,16 @@ def _group(
     it is left out with a warning under that reason, and the devices paired to it
     quietly, under the same one. Any other station left out takes its devices with it
     (they are orphans). A device that is its own parent but has no P2P id is no station
-    and is left out quietly. A device of ``mqtt`` (the serials the MQTT selection serves)
-    that is no station and paired to no station of the list is served over MQTT: neither
-    a child nor skipped.
+    and is left out quietly. A device of ``mqtt`` (the locks the client serves over MQTT)
+    that is no station and paired to no station of the list is neither a child nor skipped.
     """
     skipped: list[SkippedDevice] = []
+    skipped_serials: set[str] = set()
 
     def skip(device: CloudDevice, reason: SkipReason) -> None:
         label = redact_serial(device.device_sn) if device.device_sn else "empty"
         skipped.append(SkippedDevice(label, reason))
+        skipped_serials.add(device.device_sn)
         if not _SKIP_THROTTLE.should_log((reason, device.device_sn)):
             return
         if reason in ("webrtc_only", "rtc_unavailable") and not device.is_station:
@@ -2355,7 +2378,7 @@ def _group(
             skip(device, webrtc_skipped[device.station_sn])
         else:
             skip(device, "orphan")
-    return stations, children, tuple(skipped)
+    return stations, children, tuple(skipped), frozenset(skipped_serials)
 
 
 def _rtc_extra_installed() -> bool:
@@ -2363,11 +2386,15 @@ def _rtc_extra_installed() -> bool:
     return importlib.util.find_spec("aioice") is not None
 
 
-async def _mqtt_selected(devices: list[CloudDevice]) -> frozenset[str]:
-    """The serials of ``devices`` the MQTT selection serves
-    (:func:`~.mqtt.selection.mqtt_devices`, which reads bundled model data: off the loop)."""
-    selected = await asyncio.to_thread(mqtt_devices, devices)
-    return frozenset(d.device_sn for d in selected)
+async def _mqtt_locks(devices: list[CloudDevice]) -> frozenset[str]:
+    """The serials of ``devices`` the client can serve over MQTT: the locks
+    (:func:`~.station.locks.is_graded_lock`) the MQTT selection takes
+    (:func:`~.mqtt.selection.mqtt_devices`). Both read bundled model data: off the loop."""
+
+    def select() -> frozenset[str]:
+        return frozenset(d.device_sn for d in mqtt_devices(devices) if is_graded_lock(d.device_sn))
+
+    return await asyncio.to_thread(select)
 
 
 def _ignore(_value: object) -> None:
