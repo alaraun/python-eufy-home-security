@@ -51,9 +51,19 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..exceptions import CommunicationError, ProtocolError
+from ..models import STATION_CHANNEL
 from ..p2p.crypto import GCM_AAD
-from ..p2p.messages import STRING_CMDS
-from ..p2p.xzyh import HEADER_LEN, decode_frame, encode_frame
+from ..p2p.messages import (
+    CMD_DATABASE,
+    CMD_DATABASE_IMAGE,
+    CMD_SET_ARMING,
+    JSON_TEXT_CALLER_CHANNEL_CMDS,
+    JSON_TEXT_CMDS,
+    STRING_CMDS,
+    decode_json_payload,
+)
+from ..p2p.session import STATION_HEADER_CHANNEL
+from ..p2p.xzyh import HEADER_LEN, FrameType, decode_frame, encode_frame
 from ..rtc import codec
 from ..rtc.codec import (
     BodyType,
@@ -643,6 +653,10 @@ class FakeRtcStation(FakeRtcServer):
     """Every command taken: (frame type, subheader dev_type, plaintext)."""
     command_headers: list[bytes] = field(default_factory=list)
     """The 16-byte XZYH header of every command taken, as it came."""
+    command_channel: int = STATION_CHANNEL
+    """The channel the client's session names for this station itself
+    (:attr:`~..p2p.session.StationSession.command_channel`): 255 on every WebRTC-only
+    model, all addressed as stations."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -698,6 +712,11 @@ class FakeRtcStation(FakeRtcServer):
         except ProtocolError as exc:
             self.refused.append(f"command not opened: {exc}")
             return
+        if self._station_header(frame.type, plain) not in (None, frame.subheader[2]):
+            self.refused.append(
+                f"station command {frame.type} with header channel {frame.subheader[2]}"
+            )
+            return
         if frame.type in STRING_CMDS:
             key = plain[-STRING_KEY_FIELD_LEN:]
             if len(plain) <= STRING_KEY_FIELD_LEN or any(key):
@@ -707,6 +726,22 @@ class FakeRtcStation(FakeRtcServer):
         self.command_headers.append(data[:HEADER_LEN])
         self.commands.append((frame.type, frame.subheader[2], plain))
         self.station._on_session_frame(frame.type, frame.subheader, plain)
+
+    def _station_header(self, ftype: int, plain: bytes) -> int | None:
+        """The header channel the eufy app writes on a station-level command, None on a
+        command to a device: :data:`~..p2p.session.STATION_HEADER_CHANNEL` on an empty-body
+        query, a string command and a JSON-text frame other than the caller-channel ones;
+        :attr:`command_channel` on a 1350 to the station (its body names that channel, or
+        a station sub-command)."""
+        if not plain or ftype in STRING_CMDS:
+            return STATION_HEADER_CHANNEL
+        if ftype == FrameType.CMD_TRANSFER:
+            obj = decode_json_payload(plain) or {}
+            station = obj.get("mChannel") == self.command_channel
+            return self.command_channel if station or obj.get("cmd") in _STATION_1350_CMDS else None
+        if ftype in JSON_TEXT_CMDS - JSON_TEXT_CALLER_CHANNEL_CMDS:
+            return STATION_HEADER_CHANNEL
+        return None
 
     def send_station_frame(
         self, ftype: int, payload: bytes, subheader: bytes, channel: int
@@ -727,6 +762,10 @@ class FakeRtcStation(FakeRtcServer):
         msg_type = DataMsgType.COMMAND if ack else DataMsgType.NOTIFY
         with contextlib.suppress(CommunicationError):
             self.device_channels[-1].send_nowait(frame, msg_type=msg_type)
+
+
+#: 1350 sub-commands addressed to the station whatever channel their body names.
+_STATION_1350_CMDS: Final = frozenset({CMD_SET_ARMING, CMD_DATABASE, CMD_DATABASE_IMAGE})
 
 
 def _seal_notification(key: bytes, frame: bytes) -> bytes:

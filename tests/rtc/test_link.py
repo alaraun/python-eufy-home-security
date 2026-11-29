@@ -439,6 +439,7 @@ async def test_an_empty_body_goes_clear_to_a_sealed_station(
     assert info.emmc is not None
     assert [len(m.payload) for m in fake.device_received] == [16]  # the header alone
     assert not is_sealed(fake.device_received[0].payload)
+    assert fake.command_headers[0][0x0C] == 255  # the station's header channel
 
 
 async def test_a_string_command_carries_the_zeroed_key_field(
@@ -593,6 +594,68 @@ async def test_an_unacknowledged_command_is_sent_once(
         await session.async_send_command(1234, channel=0, timeout=1.0)
 
     assert [m.msg_type for m in fake.device_received] == [DataMsgType.COMMAND]
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (b"", 0),
+        (b"\x01\x00\x00", None),
+        (struct.pack("<i", -108), -108),
+        (struct.pack("<i", -108) + bytes(128), -108),
+        (struct.pack("<i", 7) + b"tail", 7),
+    ],
+)
+def test_an_acknowledgement_code_is_its_first_int32(body: bytes, code: int | None) -> None:
+    assert link_mod.decode_ack(body) == code
+
+
+async def test_a_station_command_names_the_sessions_command_channel(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A station whose command channel is not 255 is named by that channel, header and body."""
+    fake.command_channel = 3
+    fake.station.reply_to_settings = True
+    session = make(command_channel=3)
+    await session.async_get_params()
+
+    async with asyncio.timeout(5):
+        outcome = await session.async_send_command(
+            1176, channel=255, value3=1, payload={"value": 1}, timeout=3.0
+        )
+
+    assert outcome is CommandOutcome.APPLIED
+    assert fake.command_headers[-1][0x0C] == 3
+    assert json.loads(fake.commands[-1][2].rstrip(b"\0"))["mChannel"] == 3
+
+
+@pytest.mark.parametrize(
+    ("ftype", "body", "header"),
+    [
+        pytest.param(1144, b"", 0, id="empty-body"),
+        pytest.param(1215, bytes(16), 0, id="string"),
+        pytest.param(1255, b'{"a": 1}', 3, id="json-text"),
+        pytest.param(1350, b'{"cmd": 1176, "mChannel": 3}', 5, id="station-1350"),
+    ],
+)
+async def test_the_fake_refuses_a_station_command_off_its_channel(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    ftype: int,
+    body: bytes,
+    header: int,
+) -> None:
+    """255 on an empty-body query, a string command and a JSON-text frame; the session's
+    command channel (here 3) on a 1350 to the station."""
+    fake.command_channel = 3
+    session = make(command_channel=3)
+    await session.async_connect()
+
+    _link(session).send_command(body, frame_type=ftype, dev_type=header)
+    await _wait_until(lambda: fake.refused)
+
+    assert fake.refused == [f"station command {ftype} with header channel {header}"]
+    fake.refused.clear()
 
 
 async def _identity() -> CommandIdentity:

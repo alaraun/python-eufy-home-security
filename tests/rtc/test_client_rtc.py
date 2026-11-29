@@ -157,6 +157,7 @@ async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
         sent = len(fake.commands)
         armed = await station.async_set_guard_mode(GuardMode.AWAY)
         arm_frames = [(t, p) for t, _, p in fake.commands[sent:]]
+        arm_headers = [h for _, h, _ in fake.commands[sent:]]
         read_back = (await session.async_get_params()).guard_mode
         # History rows.
         history = await station.async_list_history("20260914", "20260915")
@@ -187,12 +188,38 @@ async def test_an_opted_in_station_runs_over_webrtc_end_to_end(
     assert [t for t, _ in arm_frames] == [FrameType.CMD_TRANSFER]  # no scalar 1224 frame
     arm = json.loads(arm_frames[0][1].rstrip(b"\0"))
     assert (arm["cmd"], arm["payload"]["mode_type"]) == (1224, int(GuardMode.AWAY))
+    # The station's command channel, in the header and the body, as over P2P.
+    assert session.command_channel == 255
+    assert (arm_headers, arm["mChannel"]) == ([255], 255)
     assert [r.record_id for r in history] == [2026091400034]
     pushed = next(e for e in events if isinstance(e, SecurityEvent))
     assert pushed.authenticated
     states = [e.connected for e in events if isinstance(e, ConnectionChanged)]
     assert states[:3] == [True, False, True]
     assert fake.station.param_queries >= 2
+
+
+@pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])
+async def test_every_webrtc_only_station_names_channel_255(
+    client: Callable[..., EufySecurity], prefix: str
+) -> None:
+    """Each WebRTC-only model is addressed as a station: its session's command channel
+    is 255, the channel the fake station takes its station commands on."""
+    serial = prefix + RTC_STATION_SN[len(prefix) :]
+    station = station_device(serial, name="Pro") | {
+        "p2p_license": LICENSE,
+        "signaling_servers": ["127.0.0.1"],
+        "webrtc_sdk_version": "1.0",
+    }
+    eufy = client(FakeCloud(devices=[station], owner_ids={serial: SYNTHETIC.account_id}), rtc=True)
+    try:
+        await eufy.async_login()
+        stations = await eufy.async_discover()
+    finally:
+        await eufy.async_close()
+    assert [s.serial for s in stations] == [serial]
+    assert isinstance(stations[0].session._link, RtcLink)
+    assert stations[0].session.command_channel == 255
 
 
 async def test_station_choices_never_punch_a_webrtc_station(
