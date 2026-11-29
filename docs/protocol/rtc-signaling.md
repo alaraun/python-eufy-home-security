@@ -375,15 +375,22 @@ supervisor) is the same as over P2P; only the link differs:
   WebRTC-only model, all addressed as stations); the parameter query, a JSON-text frame
   other than 1204 and 1271, a string command and an empty-body query carry 255
   (`STATION_HEADER_CHANNEL`); a command to a device names the device's channel.
-- **inbound**: a COMMAND message is the station's acknowledgement of a command and
-  reaches the session on its request channel as it came, never decrypted: an empty body
-  is code 0, any other body's first `int32le` is the code. A NOTIFY message (station
-  state, events, parameter dumps, command results) reaches the session on its state
-  channel, opened when header byte 0x0a is 10: a sealed frame is authenticated
-  (`SecurityEvent.authenticated`), a clear one is not, and a clear one on a link that has
-  seen an authenticated frame is dropped. Only the request channel carries receipts. A
-  frame that does not decode or open is counted (`SessionStats.dropped_undecodable`) and
-  dropped; any other message type is ignored.
+- **inbound**: a COMMAND message is the station's acknowledgement of a command and reaches
+  the session on its request channel as it came, never decrypted: an empty body is code 0,
+  any other body's first `int32le` is the code; a body of 1 to 3 bytes is no
+  acknowledgement and is dropped. On the request channel a frame only settles a command's
+  receipt (or answers a query whose reply is the acknowledgement's body, such as the
+  SD-card query 1144): it is never read as JSON, a guard-mode report or station state. A
+  NOTIFY message (station state, events, parameter dumps, command results) reaches the
+  session on its state channel, opened when header byte 0x0a is 10: a sealed frame is
+  authenticated (`SecurityEvent.authenticated`), a clear one is not, and a clear one on a
+  link that has seen an authenticated frame is dropped. Only the request channel carries
+  receipts. Before the link's first authenticated frame nothing tells a forged clear
+  NOTIFY from a station that sends clear: one that arrives first turns the connection's
+  commands clear and is taken unauthenticated, until a sealed frame authenticates (the
+  eufy app decides it from a per-model list the library does not copy). A frame that does
+  not decode or open is counted (`SessionStats.dropped_undecodable`) and dropped; any
+  other message type is ignored.
 - **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
   of its message; that is transport delivery, never success: only the station's
   acknowledgement or result settles a command, as over P2P.

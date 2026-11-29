@@ -7,8 +7,8 @@ XZYH frame under the call's media key (:class:`~.command.CommandCipher`) and sen
 a COMMAND message on the data channel. The station's COMMAND and NOTIFY messages are
 handed to the session's dispatcher as frames carrying their plaintext, so the session's
 requests, replies, parameters and events work as over P2P: a COMMAND message (the
-station's acknowledgement of a command) as it came, never decrypted; a NOTIFY message
-opened when its header marks it sealed.
+station's acknowledgement of a command, never read as JSON or state) as it came, never
+decrypted; a NOTIFY message opened when its header marks it sealed.
 
 Whether commands are sealed follows the station's NOTIFY frames: sealed until its first
 one, then as that frame was (the eufy app decides it from a per-model list the library
@@ -349,7 +349,7 @@ class RtcLink:
             return
         try:
             if channel == COMMAND_CHANNEL:
-                frame = _clear(decode_frame(message.payload))
+                frame = _ack(decode_frame(message.payload))
             else:
                 frame = self._open_notify(conn, message.payload)
         except ProtocolError as exc:
@@ -399,6 +399,15 @@ class RtcLink:
         if obj is None:
             self._health.dropped_undecodable += 1
         return obj
+
+
+def _ack(raw: Frame) -> Frame:
+    """A COMMAND frame as an acknowledgement (:func:`_clear`); a body that is not one
+    (1 to 3 bytes, :func:`decode_ack`) raises :class:`~..exceptions.ProtocolError`. The
+    request channel carries nothing else on this link."""
+    if decode_ack(raw.payload) is None:
+        raise ProtocolError(f"a {len(raw.payload)}-byte COMMAND frame is no acknowledgement")
+    return _clear(raw)
 
 
 def _clear(raw: Frame) -> Frame:

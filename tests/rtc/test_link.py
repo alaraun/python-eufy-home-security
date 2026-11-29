@@ -343,7 +343,7 @@ async def test_a_delivered_command_is_acknowledged_by_its_token(
     await session.async_connect()
     link = _link(session)
 
-    token = link.send_command(b'{"cmd": 1234}')
+    token = link.send_command(b'{"cmd": 1234, "mChannel": 0}')
     await _wait_until(lambda: link.acked([token]))
 
     assert not link.acked([token + 1])  # a send that never happened
@@ -653,6 +653,143 @@ async def test_a_lost_link_is_reported_once_as_webrtc(
     lost = [r.getMessage() for r in caplog.records if "session lost" in r.getMessage()]
     assert len(lost) == 1
     assert "WebRTC session lost" in lost[0]
+
+
+async def test_every_station_1350_body_names_the_station_channel(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.reply_to_settings = True
+    fake.station.guard_mode = int(GuardMode.HOME)  # as its dump reports
+    fake.station.storage_reply_cipher = FrameCipher.GCM  # the link seals it
+    fake.station.images["/zx/still.jpg"] = b"\xff\xd8still"
+    session = make()
+    await session.async_get_params()
+
+    async with asyncio.timeout(20):
+        await session.async_set_guard_mode(GuardMode.AWAY)
+        await session.async_get_storage(timeout=3.0)
+        await session.async_query_events([SYNTHETIC.camera_sn], "20260914", "20260915")
+        await session.async_event_summary(SYNTHETIC.camera_sn, timeout=3.0)
+        await session.async_fetch_still("/zx/still.jpg")
+        await session.async_list_history("20260914", "20260915")
+
+    sent = [(h, json.loads(p.rstrip(b"\0"))) for t, h, p in fake.commands if t == 1350]
+    # The body's channel equals the header's, as the eufy app writes them (the fixture
+    # asserts the fake refused nothing).
+    assert {o["cmd"] for _, o in sent} == {1224, 1306, 1307, 1308}
+    assert {(h, o["mChannel"]) for h, o in sent} == {(255, 255)}
+    by_cmd = {o["cmd"]: o for _, o in sent}
+    assert by_cmd[1308]["transaction"] == "/zx/still.jpg"
+    assert by_cmd[1307]["transaction"].isdigit()  # the send time in ms
+
+
+async def test_a_station_setting_write_names_the_station_channel_in_its_header(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.reply_to_settings = True
+    session = make()
+    await session.async_get_params()
+
+    async with asyncio.timeout(5):
+        outcome = await session.async_send_command(
+            1176, channel=255, value3=1, payload={"value": 1}, timeout=3.0
+        )
+
+    assert outcome is CommandOutcome.APPLIED
+    assert fake.command_headers[-1][0x0C] == 255
+    assert json.loads(fake.commands[-1][2].rstrip(b"\0"))["mChannel"] == 255
+
+
+async def test_the_fake_refuses_a_1350_whose_body_names_another_channel(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    session = make()
+    await session.async_connect()
+
+    _link(session).send_command(b'{"cmd": 1234, "mChannel": 0}', dev_type=255)
+    await _wait_until(lambda: fake.refused)
+
+    assert fake.refused == ["1350 body channel 0, header channel 255"]
+    fake.refused.clear()
+
+
+async def test_the_fake_refuses_a_1350_body_without_a_channel(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    session = make()
+    await session.async_connect()
+
+    _link(session).send_command(b'{"cmd": 1234}')
+    await _wait_until(lambda: fake.refused)
+
+    assert fake.refused == ["1350 body channel -1, header channel 0"]
+    fake.refused.clear()
+
+
+@pytest.mark.parametrize("read", ["async_get_storage", "async_get_hub_storage"])
+async def test_the_fake_refuses_a_storage_query_off_the_station_header(
+    fake: FakeRtcStation, make: Callable[..., StationSession], read: str
+) -> None:
+    session = make()
+    await session.async_get_params()
+    session.command_channel = 0  # body and header 0: not the station's channel
+
+    with pytest.raises(EufySecurityError):
+        async with asyncio.timeout(5):
+            await getattr(session, read)(timeout=0.5)
+
+    assert fake.refused == ["station command 1350 with header channel 0"]
+    fake.refused.clear()
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        encode_frame(
+            FrameType.ALARM_MODE_NOTIFY,
+            struct.pack("<II", int(GuardMode.AWAY), 0),
+            bytes([1, 0, 0xFF, 0, 0, 0]),
+        ),
+        encode_frame(
+            FrameType.NOTIFY_PAYLOAD, b'{"cmd": 1224, "code": 0}', bytes([1, 0, 0xFF, 0, 0, 0])
+        ),
+    ],
+    ids=["mode-report", "json-result"],
+)
+async def test_a_forged_command_frame_settles_no_arm(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    forged: bytes,
+) -> None:
+    monkeypatch.setattr(session_mod, "COMMAND_RECEIPT_TIMEOUT", 1.0)
+    fake.station.unanswered_commands = {1224}
+    session = make()
+    await session.async_get_params()
+    task = asyncio.create_task(session.async_set_guard_mode(GuardMode.AWAY, timeout=1.0))
+    await _wait_until(lambda: any(t == FrameType.CMD_TRANSFER for t, _, _ in fake.commands))
+
+    fake.device_channels[-1].send_nowait(forged, msg_type=DataMsgType.COMMAND)
+
+    with pytest.raises(EufySecurityError):
+        async with asyncio.timeout(10):
+            await task
+
+
+async def test_a_command_frame_that_is_no_acknowledgement_is_dropped(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    session = make()
+    await session.async_get_params()
+    seen: list[object] = []
+    session.add_notify_listener(lambda obj, _cipher: seen.append(obj))
+    before = session.stats().dropped_undecodable
+    frame = encode_frame(FrameType.NOTIFY_PAYLOAD, b"{}", bytes([1, 0, 0xFF, 0, 0, 0]))
+
+    fake.device_channels[-1].send_nowait(frame, msg_type=DataMsgType.COMMAND)
+    await _wait_until(lambda: session.stats().dropped_undecodable > before)
+
+    assert seen == []
 
 
 @pytest.mark.parametrize(

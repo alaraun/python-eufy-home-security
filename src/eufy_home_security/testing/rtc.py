@@ -63,6 +63,7 @@ from ..p2p.messages import (
     decode_json_payload,
 )
 from ..p2p.session import STATION_HEADER_CHANNEL
+from ..p2p.storage_info import CMD_HUB_STORAGE, CMD_STORAGE
 from ..p2p.xzyh import HEADER_LEN, FrameType, decode_frame, encode_frame
 from ..rtc import codec
 from ..rtc.codec import (
@@ -626,13 +627,14 @@ class _RtcBrain(FakeStation):
 class FakeRtcStation(FakeRtcServer):
     """A :class:`FakeRtcServer` whose station answers commands on the data channel.
 
-    It takes a command only in the eufy app's form: a COMMAND message holding an XZYH
-    frame whose subheader byte 1 (header byte 0x0b) is 0, its body sealed under the
-    call's media key (``tag | iv | counter | ciphertext``; with ``sealed`` False, clear)
-    and an empty body always clear (the 16-byte header alone); a string command carries
-    the zero-filled public-key field after its P2P body. The opened command goes to
-    :attr:`station` (a :class:`~.station.FakeStation`, its fields the scripts:
-    ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``, ...). Anything else is
+    It takes a command only in the eufy app's form: a COMMAND message holding an XZYH frame
+    whose subheader byte 1 (header byte 0x0b) is 0, its body sealed under the call's media key
+    (``tag | iv | counter | ciphertext``; with ``sealed`` False, clear) and an empty body always
+    clear (the 16-byte header alone); a string command carries the zero-filled public-key field
+    after its P2P body; a station-level command names the header channel the eufy app writes
+    (:meth:`_station_header`) and a 1350 body's ``mChannel`` equals its header channel. The
+    opened command goes to :attr:`station` (a :class:`~.station.FakeStation`, its fields the
+    scripts: ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``, ...). Anything else is
     recorded in :attr:`~FakeRtcServer.refused` and not acted on.
 
     Its answers on its channel 0 go back as COMMAND messages in clear (the
@@ -717,6 +719,9 @@ class FakeRtcStation(FakeRtcServer):
                 f"station command {frame.type} with header channel {frame.subheader[2]}"
             )
             return
+        if (body := _body_channel(frame.type, plain)) not in (None, frame.subheader[2]):
+            self.refused.append(f"1350 body channel {body}, header channel {frame.subheader[2]}")
+            return
         if frame.type in STRING_CMDS:
             key = plain[-STRING_KEY_FIELD_LEN:]
             if len(plain) <= STRING_KEY_FIELD_LEN or any(key):
@@ -765,7 +770,18 @@ class FakeRtcStation(FakeRtcServer):
 
 
 #: 1350 sub-commands addressed to the station whatever channel their body names.
-_STATION_1350_CMDS: Final = frozenset({CMD_SET_ARMING, CMD_DATABASE, CMD_DATABASE_IMAGE})
+_STATION_1350_CMDS: Final = frozenset(
+    {CMD_SET_ARMING, CMD_DATABASE, CMD_DATABASE_IMAGE, CMD_STORAGE, CMD_HUB_STORAGE}
+)
+
+
+def _body_channel(ftype: int, plain: bytes) -> int | None:
+    """The ``mChannel`` of a 1350 body, which the eufy app writes equal to the header
+    channel (-1 when the body names none); None for any other frame."""
+    if ftype != FrameType.CMD_TRANSFER:
+        return None
+    channel = (decode_json_payload(plain) or {}).get("mChannel")
+    return channel if isinstance(channel, int) else -1
 
 
 def _seal_notification(key: bytes, frame: bytes) -> bytes:

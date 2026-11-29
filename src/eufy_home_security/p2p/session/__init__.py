@@ -1227,7 +1227,8 @@ class StationSession:
           :class:`AccountRejectedError`, any other :class:`CommandRejectedError`; on a GCM
           session a non-zero receipt too;
         - a GCM receipt 0 only says the station took the command off its queue: it stops
-          the resend, and the arm waits on for its result, a report or the read-back;
+          the resend, and the arm waits on for its result, a report or the read-back. On
+          the WebRTC link the station's acknowledgement 0 reads the same way;
         - a guard-mode report (0x047F) that comes first answers it, under any encryption
           (:meth:`_take_state`); another mode than asked raises
           :class:`CommandRejectedError`. While :attr:`GuardMode.SCHEDULE` is asked for,
