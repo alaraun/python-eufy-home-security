@@ -34,7 +34,10 @@ client of their own) and either connector selects it:
 decides whether a lock on the MQTT command route is writable (`lock_control()`,
 [locks.md](locks.md#commands)): a T8506 with 7th serial character `8` takes its commands
 over MQTT, but neither connector selects it, so the account runs no connection for it and
-it is not writable.
+it is not writable. It also decides which device no station serves is served over MQTT: a
+device the rule selects that is no station and paired to no listed station (a Wi-Fi lock
+without a P2P id) is never in `EufySecurity.skipped_devices`, and
+`EufySecurity.unserved_devices` names it with `served_by` `mqtt`.
 
 With no MQTT device on the account the app asks for no certificate and opens no
 connection; the library does the same.

@@ -84,6 +84,7 @@ from eufy_home_security.identity import StationClaims
 from eufy_home_security.images import JPEG_CONTENT_TYPE, PushImage
 from eufy_home_security.inclusion import Reach
 from eufy_home_security.install import InstallState
+from eufy_home_security.lock_commands.control import LockPath
 from eufy_home_security.models import (
     PARAM_DETECTED_EVENTS,
     PARAM_LAN_IP,
@@ -549,6 +550,151 @@ async def test_discover_skips_and_lists_devices_it_cannot_build(
     assert LONG_DID not in caplog.text
     assert "skipping device empty:" in skipped[0].getMessage()
     assert all(ODD_CAMERA_SN not in r.getMessage() for r in skipped)  # redacted
+
+
+WIFI_LOCK_SN = "T85L0P2000000001"
+LOST_LOCK_SN = "T85L0P2000000002"
+SHARED_LOCK_SN = "T85L0P2000000003"
+REMOTE_LOCK_SN = "T85L0P2000000004"
+
+
+def wifi_lock(serial: str, *, station_sn: str | None = None, **entry: Any) -> dict[str, Any]:
+    """A Wi-Fi lock's device-list entry (the MQTT lock connector's device type) without a
+    P2P id: its own parent, or paired to ``station_sn``."""
+    return {
+        "device_sn": serial,
+        "device_type": 201,
+        "device_new_pn": "T85L0",
+        "parent_sn": station_sn or serial,
+        "device_name": "Door",
+        **entry,
+    }
+
+
+def served_by(eufy: EufySecurity) -> dict[str, str]:
+    return {u.device.device_sn: u.served_by for u in eufy.unserved_devices}
+
+
+async def test_a_device_only_mqtt_serves_is_not_skipped_and_is_listed_as_served_over_mqtt(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A lock without a P2P id, alone or paired to a station not on the list, is served over
+    MQTT, not skipped; a product without a P2P id that MQTT does not serve stays ``no_did``,
+    and a lock of the MQTT lock connector's type in a family MQTT does not serve stays an
+    orphan."""
+    monkeypatch.setattr(client_module, "_SKIP_THROTTLE", LogThrottle())
+    lost_light = wifi_lock("T85L0P2000000009", station_sn="T8030P9999999999", category="eufy_life")
+    devices = [
+        station_device(),
+        camera_device(),
+        wifi_lock(WIFI_LOCK_SN),
+        wifi_lock(LOST_LOCK_SN, station_sn="T8030P9999999999"),
+        {"device_sn": VACUUM_SN, "device_type": 0, "device_name": "Vacuum"},
+        lost_light,
+    ]
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=devices))
+        with caplog.at_level("INFO", logger=client_module.__name__):
+            await eufy.async_discover(refresh=True)
+        try:
+            control = eufy.lock_control(WIFI_LOCK_SN)
+            unserved = served_by(eufy)
+        finally:
+            await eufy.async_close()
+
+    assert [(s.device_sn_redacted, s.reason) for s in eufy.skipped_devices] == [
+        (redact_serial(VACUUM_SN), "no_did"),
+        (redact_serial("T85L0P2000000009"), "orphan"),
+    ]
+    assert unserved == {  # the built station and its camera are not listed
+        WIFI_LOCK_SN: "mqtt",
+        LOST_LOCK_SN: "mqtt",
+        VACUUM_SN: "none",
+        "T85L0P2000000009": "none",
+    }
+    assert control.path is LockPath.MQTT
+    assert not any(redact_serial(WIFI_LOCK_SN) in r.getMessage() for r in caplog.records)
+
+
+async def test_unserved_devices_name_what_serves_each_device_no_station_here_serves() -> None:
+    """Another account's station and its devices first, then MQTT, then a remote station;
+    a station left out by the inclusion serves nothing. The record's redacted form carries
+    the path and no serial."""
+    claims = StationClaims()
+    claims.claim(
+        MEMBER_EMAIL, [CloudDevice(device_sn=OTHER_STATION_SN, device_type=18, name="Garage")]
+    )
+    devices = [
+        station_device(),
+        camera_device(),
+        wifi_lock(REMOTE_LOCK_SN, station_sn=SYNTHETIC.station_sn),
+        garage_device(),
+        camera_device("T8160P2000099991", station_sn=OTHER_STATION_SN, name="Drive"),
+        wifi_lock(SHARED_LOCK_SN, station_sn=OTHER_STATION_SN),
+        station_device("T8030P2000099992", name="Shed"),
+        wifi_lock(WIFI_LOCK_SN),
+    ]
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            FakeCloud(devices=devices),
+            claims=claims,
+            stations={SYNTHETIC.station_sn: Reach.REMOTE, OTHER_STATION_SN: Reach.LOCAL},
+        )
+        try:
+            assert await eufy.async_discover(refresh=True) == []
+        finally:
+            await eufy.async_close()
+
+    assert served_by(eufy) == {
+        SYNTHETIC.station_sn: "remote",
+        SYNTHETIC.camera_sn: "remote",
+        REMOTE_LOCK_SN: "mqtt",
+        OTHER_STATION_SN: "other_account",
+        "T8160P2000099991": "other_account",
+        SHARED_LOCK_SN: "other_account",
+        "T8030P2000099992": "none",
+        WIFI_LOCK_SN: "mqtt",
+    }
+    redacted = next(u for u in eufy.unserved_devices if u.device.device_sn == WIFI_LOCK_SN)
+    assert redacted.as_redacted_dict() == {
+        **redacted.device.as_redacted_dict(),
+        "served_by": "mqtt",
+    }
+    assert WIFI_LOCK_SN not in json.dumps(redacted.as_redacted_dict())
+
+
+async def test_unserved_devices_leave_out_every_device_of_a_built_station() -> None:
+    lock = wifi_lock(SHARED_LOCK_SN, station_sn=SYNTHETIC.station_sn)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station_device(), camera_device(), lock]))
+        try:
+            assert eufy.unserved_devices == ()  # before a discovery
+            await eufy.async_discover(refresh=True)
+            assert set(eufy.stations) == {SYNTHETIC.station_sn}
+            assert eufy.unserved_devices == ()
+        finally:
+            await eufy.async_close()
+
+
+async def test_the_station_choices_skip_no_device_only_mqtt_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_discover(*, timeout: float, port: int, target: str) -> list[DiscoveredStation]:
+        return [
+            DiscoveredStation(ip=SYNTHETIC.station_ip, port=40000, did=Did.parse(SYNTHETIC.did))
+        ]
+
+    monkeypatch.setattr(discovery_module, "discover_stations", fake_discover)
+    vacuum = {"device_sn": VACUUM_SN, "device_type": 0, "device_name": "Vacuum"}
+    devices = [station_device(), camera_device(), wifi_lock(WIFI_LOCK_SN), vacuum]
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=devices))
+        choices = await eufy.async_station_choices()
+    assert [c.serial for c in choices] == [SYNTHETIC.station_sn]
+    assert [(s.device_sn_redacted, s.reason) for s in eufy.skipped_devices] == [
+        (redact_serial(VACUUM_SN), "no_did")
+    ]
 
 
 @pytest.mark.parametrize("email", ["", "   ", "admin"])

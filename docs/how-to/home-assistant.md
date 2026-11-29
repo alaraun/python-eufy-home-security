@@ -304,6 +304,8 @@ the integration is the device list:
   cleanup that must also see devices eufy stopped listing waits for `"fetched"`.
   `eufy.listed_devices` maps every serial of that list to its `CloudDevice`: built
   stations, stations served elsewhere, remote stations, paired and skipped devices.
+  `eufy.unserved_devices` names the ones no built station serves, with what serves each
+  ([Locks](#locks)).
 - A refresh adds new stations and updates the stations already built: each station's
   own record (`station.device`, firmware included) and its paired devices. When a
   station's devices change it emits `DevicesChanged(station_sn, added,
@@ -1878,11 +1880,23 @@ device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
 replaces a dated reading. Keep `state` (and `raw`) as attributes when the entity maps
 passage and privacy mode to unlocked and locked.
-A lock that no station of this client serves (a Wi-Fi lock without a P2P id is skipped,
-`SkippedDevice`) has no `station.lock_state`; the client keeps its reading
-(`eufy.lock_state`) from the device list's copy, pushes about it and, served through
-`use_mqtt`, its MQTT status reports, with `LockStateChanged.station_sn` None. A lock that
-is its own station takes its MQTT status reports into its station's reading.
+A lock that no station of this client serves has no `station.lock_state`; the client
+keeps its reading (`eufy.lock_state`) from the device list's copy, pushes about it and,
+served through `use_mqtt`, its MQTT status reports, with `LockStateChanged.station_sn`
+None. A lock that is its own station takes its MQTT status reports into its station's
+reading.
+
+`eufy.unserved_devices` lists the devices of the last discovery's list that no built
+station of this client serves, in list order, as `UnservedDevice(device, served_by)`
+(`device` the `CloudDevice`); `()` before the first discovery. `served_by` says what serves
+each one, the first that applies:
+
+| `served_by` | the device | entities from this entry |
+|---|---|---|
+| `other_account` | its station (or itself) is one another account of the process serves (`eufy.stations_served_elsewhere`) | none: that account's entry builds them |
+| `mqtt` | the MQTT selection serves it ([protocol/mqtt.md](../protocol/mqtt.md#which-devices)): a Wi-Fi lock without a P2P id, or one paired to a station that is not on the list, never in `skipped_devices` | a `lock` entity for a device graded `Capability.LOCK`, on its own device (no station to link to), state from `eufy.lock_state` and `LockStateChanged` (`station_sn` None), lock and unlock per `eufy.lock_control` |
+| `remote` | its station (or itself) is included as remote (`eufy.remote_stations`) | as for the remote station's devices: cloud pushes only |
+| `none` | nothing: a device in `skipped_devices`, or a station left out by the inclusion and its devices | none |
 
 ### Garage doors
 
@@ -3738,6 +3752,11 @@ async def async_get_config_entry_diagnostics(hass, entry):
   would serve over its WebRTC link with the opt-in (§ Manifest), and every device
   paired to it;
   `no_did` is a device the library does not serve (a robot vacuum on the same account).
+  A device that is no station and that the MQTT selection serves (a Wi-Fi lock without a
+  P2P id) is never skipped as `no_did`, `orphan` or `webrtc_only`.
+- Add `[d.as_redacted_dict() for d in eufy.unserved_devices]`: each device no built
+  station serves, as `CloudDevice.as_redacted_dict()` plus `served_by` (`mqtt` for a
+  lock the client serves over MQTT), without identifiers.
 - Add per station `dataclasses.asdict(station.stats())` (`SessionStats`): it carries no
   identifiers and needs no redaction. For "live view shows no picture", look at
   `media_video_codecs`, `media_codec_overrides`, `media_first_records`,

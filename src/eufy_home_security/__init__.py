@@ -16,7 +16,7 @@ if TYPE_CHECKING:
         set_secret_logging,
         set_wire_logging,
     )
-    from .client import EufySecurity, ModelStatus, SkippedDevice
+    from .client import EufySecurity, ModelStatus, SkippedDevice, UnservedDevice
     from .cloud.arming import (
         ArmingActivation,
         ArmingGroup,
@@ -249,7 +249,7 @@ _EXPORTS: dict[str, str] = {
         ),
         "_logging",
     ),
-    **dict.fromkeys(("EufySecurity", "ModelStatus", "SkippedDevice"), "client"),
+    **dict.fromkeys(("EufySecurity", "ModelStatus", "SkippedDevice", "UnservedDevice"), "client"),
     **dict.fromkeys(("DetectionDelivery", "DetectionDeliveryReport"), "detection_delivery"),
     **dict.fromkeys(
         (
@@ -723,6 +723,7 @@ __all__ = [
     "Store",
     "StreamBroadcast",
     "SubDeviceState",
+    "UnservedDevice",
     "UnsupportedError",
     "ValueSource",
     "VideoCodec",
