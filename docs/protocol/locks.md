@@ -13,8 +13,11 @@ codec output until a lock owner has tested the path.
 
 All P2P forms travel to the lock's **station** (for a Wi-Fi lock without a HomeBase, the
 lock is its own station) as the payload of a P2P command inside the station's command
-wrapper, on the lock's channel ([commands.md](commands.md)). A command is applied only when
-the lock's state follows: the app confirms by the new state, never by the transport answer.
+wrapper, on the lock's channel ([commands.md](commands.md)). The app sends no `transaction`
+with any lock form, neither on the wrapper nor inside the lock's payload; the library sends
+the request's `transaction` as the wrapper's last member, outside the lock's payload, until
+the app's form is checked on a lock. A command is applied only when the lock's state
+follows: the app confirms by the new state, never by the transport answer.
 
 ## Routes
 

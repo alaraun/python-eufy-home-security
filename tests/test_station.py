@@ -138,6 +138,7 @@ from eufy_home_security.testing.station import (
     MEDIA_KEYFRAME,
     MEDIA_RECORDING_PFRAME,
     FakeStation,
+    request_params,
     synthetic_hub_storage,
     v1_still,
 )
@@ -303,7 +304,7 @@ async def test_a_write_takes_the_view_mode_the_device_reports(
     await paired_t8170.async_set_setting("record_resolution", 1, device_sn=_T8170_SN)
     last = fake.received[-1]
     assert (last["cmd"], last["mChannel"]) == (2731, 1)
-    assert last["payload"] == {"quality": 3, "mode": 12, "primary_view": 0}
+    assert request_params(last) == {"quality": 3, "mode": 12, "primary_view": 0}
 
 
 async def test_a_snooze_write_is_the_json_text_frame_on_the_device_s_channel(
@@ -365,7 +366,7 @@ async def test_a_write_reads_a_view_mode_the_session_lacks(
 ) -> None:
     fake.params[1][6243] = "0"  # reported only after the session's last dump
     await paired_t8170.async_set_setting("record_resolution", 2, device_sn=_T8170_SN)
-    assert fake.received[-1]["payload"] == {"quality": 2, "mode": 0, "primary_view": 0}
+    assert request_params(fake.received[-1]) == {"quality": 2, "mode": 0, "primary_view": 0}
 
 
 async def test_a_write_whose_view_mode_is_not_reported_sends_nothing(
@@ -406,7 +407,7 @@ async def test_a_paired_device_write_goes_out_on_its_codecs_path(
     outcome = await child.async_set_setting(*write, device_sn=SYNTHETIC.camera_sn)
     assert outcome is CommandOutcome.APPLIED
     assert fake.ecb_received[-1:] == ([ecb] if ecb else [])
-    commands = [(r["cmd"], r["payload"]) for r in fake.received if r["cmd"] != 1224]
+    commands = [(r["cmd"], request_params(r)) for r in fake.received if r["cmd"] != 1224]
     assert commands == ([gcm] if gcm else [])
     if gcm:
         assert fake.received[-1]["mChannel"] == 1
@@ -437,10 +438,10 @@ async def test_a_shared_bit_write_keeps_the_other_bits(child: Station, fake: Fak
     fake.params[STATION_CHANNEL][1283] = "208"
     await child.async_set_setting("notification_ignore_switch", True)
     last = fake.received[-1]
-    assert (last["cmd"], last["payload"]) == (1283, {"arm_push_mode": 464})
+    assert (last["cmd"], request_params(last)) == (1283, {"arm_push_mode": 464})
     fake.params[STATION_CHANNEL][1283] = "464"
     await child.async_set_setting("notification_ignore_switch", False)
-    assert fake.received[-1]["payload"] == {"arm_push_mode": 208}
+    assert request_params(fake.received[-1]) == {"arm_push_mode": 208}
 
 
 async def test_a_shared_bit_write_without_the_current_mask_sends_nothing(
@@ -466,7 +467,7 @@ async def test_a_flag_write_moves_one_member(child: Station, fake: FakeStation) 
     assert setting.decode_flags(state.devices[1].params[1298])[0] == frozenset({"1", "2", "3"})
     mask = await child.async_set_flag("detection_type_set", "3", False, **camera)
     assert mask == 196615
-    assert fake.received[-1]["payload"] == {"ai_detect_type": 196615, "channel": 1}
+    assert request_params(fake.received[-1]) == {"ai_detect_type": 196615, "channel": 1}
     with pytest.raises(ValueError, match="unknown flag"):
         await child.async_set_flag("detection_type_set", "9", True, **camera)
     with pytest.raises(UnsupportedError, match="not a writable flags"):
@@ -478,7 +479,7 @@ async def test_the_hubs_own_setting_goes_out_on_255(child: Station, fake: FakeSt
         outcome = await child.async_set_setting("prompt_volume_value", 20, **target)
         assert outcome is CommandOutcome.APPLIED
         last = fake.received[-1]
-        assert (last["cmd"], last["mChannel"], last["payload"]) == (1292, 255, {"value": 20})
+        assert (last["cmd"], last["mChannel"], request_params(last)) == (1292, 255, {"value": 20})
     assert _cached(child, STATION_CHANNEL, 1292) == "20"
 
 
@@ -3511,7 +3512,7 @@ async def test_a_standalone_cameras_writes_go_to_its_own_channel(
     fake.reply_to_settings = True  # a result for the 1350 write, not the 6 s receipt wait
     await standalone_station.async_set_setting("nightvision_type", 2, channel=STATION_CHANNEL)
     assert fake.received[-1]["cmd"] == 1277
-    assert fake.received[-1]["payload"] == {"channel": 0, "night_sion": 2}
+    assert request_params(fake.received[-1]) == {"channel": 0, "night_sion": 2}
     await standalone_station.async_set_setting("timezone_set", "Europe/Helsinki")
     helsinki = "EET-2EEST,M3.5.0/3,M10.5.0/4|1.1386"
     assert fake.string_commands_received[-1] == (1215, 0, helsinki)
@@ -5315,7 +5316,7 @@ async def test_set_zoom_sends_6203_and_the_echo_sets_the_zoom(
 
     assert fake.zoom_writes == [2.5]
     body = next(o for o in reversed(fake.received) if o.get("cmd") == 6203)
-    assert body["payload"] == set_picture_zoom(2.5).params
+    assert request_params(body) == set_picture_zoom(2.5).params
     assert body["mChannel"] == 0  # a standalone camera is channel 0
     await _until(lambda: standalone_station.zoom("T8170P2000054321") == 2.5)
     zooms = [e for e in events if isinstance(e, ZoomChanged)]
@@ -6688,7 +6689,7 @@ async def test_a_homebase_2_from_3_3_7_7_reads_the_hub_storage_query(fake: FakeS
         await station.async_close()
     assert _sent_storage_queries(fake) == [55000]
     sent = next(obj for obj in fake.received if obj.get("cmd") == 55000)
-    assert sent["payload"] == {"account_id": SYNTHETIC.account_id, "type": 1, "value": 0}
+    assert request_params(sent) == {"account_id": SYNTHETIC.account_id, "type": 1, "value": 0}
     assert info.emmc is not None
     assert info.emmc.size_mib == 16000
     assert info.disk is not None
@@ -6767,7 +6768,7 @@ async def test_a_t8170_quality_write_reads_back_through_its_per_view_report(
     fake.params[0] = {2730: _per_view_quality(3), 6243: "0"}
     fake.reply_to_settings = True
     await station.async_set_setting("live_streaming_resolution", 2)  # Full HD
-    assert fake.received[-1]["payload"] == {
+    assert request_params(fake.received[-1]) == {
         "quality": 2,
         "mode": 0,
         "primary_view": 0,

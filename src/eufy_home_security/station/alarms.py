@@ -278,7 +278,6 @@ class StationAlarms:
             channel=channel,
             on=start,
             timeout=timeout,
-            transaction_in_payload=alarm_test,
             receipt_result=alarm_test,
             # At the receipt, so a request the station took sets the state even when
             # the call is cancelled before it returns.

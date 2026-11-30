@@ -698,8 +698,9 @@ async def test_every_station_1350_body_names_the_station_channel(
     assert {o["cmd"] for _, o in sent} == {1224, 1306, 1307, 1308}
     assert {(h, o["mChannel"]) for h, o in sent} == {(255, 255)}
     by_cmd = {o["cmd"]: o for _, o in sent}
-    assert by_cmd[1308]["transaction"] == "/zx/still.jpg"
-    assert by_cmd[1307]["transaction"].isdigit()  # the send time in ms
+    assert "transaction" not in by_cmd[1308]  # a list payload carries none
+    assert "transaction" not in by_cmd[1307]
+    assert by_cmd[1307]["payload"]["transaction"].isdigit()  # the send time in ms
 
 
 async def test_a_station_setting_write_names_the_station_channel_in_its_header(

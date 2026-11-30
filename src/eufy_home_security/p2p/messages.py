@@ -3,8 +3,9 @@
 The command channel carries a ``DeviceMsgBean`` — a compact JSON object the app
 serializes for every command::
 
-    {"account_id", "cmd", "mChannel", "mValue3", "payload"[, "transaction"]}
+    {"account_id", "cmd", "mChannel", "mValue3", "payload"}
 
+with the request's ``transaction`` inside an object ``payload`` (:func:`device_msg`).
 ``account_id`` must be the station **owner's** cloud user id; the station drops,
 in silence, a command bearing any other id. Two wire schemes coexist: modern
 payload-object commands ride a GCM ``CMD_TRANSFER`` (0x0546) frame, while legacy
@@ -250,24 +251,28 @@ def device_msg(
     channel: int = 0,
     value3: int = 0,
     transaction: str | None = None,
-    transaction_in_payload: bool = False,
     media: bool = False,
     head: Mapping[str, Any] | None = None,
+    transaction_on_bean: bool = False,
 ) -> bytes:
     """Serialize a ``DeviceMsgBean`` command to compact JSON bytes.
 
     ``payload`` is an object for nearly every command, but a list for the image
-    download (cmd 1308 takes ``[{"file": path}]``). ``media`` adds the fields the
-    app sends on media commands only: ``mValueStrSub`` (the account id) and
-    ``mValue5``. ``head`` holds fields written before ``account_id`` (a lock command's
-    wrapped ``key``). ``transaction`` is the bean's last member, or with
-    ``transaction_in_payload`` the payload object's last member and absent from the
-    bean (``ValueError`` for a list payload).
+    download (cmd 1308 takes ``[{"file": path}]``) and a string for a lock's sealed
+    request. ``media`` adds the fields the app sends on media commands only:
+    ``mValueStrSub`` (the account id) and ``mValue5``. ``head`` holds fields written
+    before ``account_id`` (a lock command's wrapped ``key``).
+
+    ``transaction`` goes where the app's request client puts it (docs/protocol/commands.md):
+    an object payload's last member (a ``transaction`` already there keeps its place and
+    takes the value), nowhere with any other payload (the image fetch's list), and the
+    bean's last member for a media command, whose request fields ride on the bean itself.
+    ``transaction_on_bean`` keeps it as the bean's last member whatever the payload: the
+    library's lock commands, for which the app sends none (docs/protocol/locks.md).
     """
-    if transaction_in_payload and transaction is not None:
-        if not isinstance(payload, Mapping):
-            raise ValueError("a transaction inside the payload needs an object payload")
-        payload = {**payload, "transaction": transaction}
+    if transaction is not None and not (media or transaction_on_bean):
+        if isinstance(payload, Mapping):
+            payload = {**payload, "transaction": transaction}
         transaction = None
     obj: dict[str, Any] = {
         **(head or {}),

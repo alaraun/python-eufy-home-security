@@ -1662,7 +1662,7 @@ class FakeStation:
             problem = "a list query of another account"
         elif subheader[2] != doorbell.channel & 0xFF:
             problem = f"a list query to channel {target} under header channel {subheader[2]}"
-        elif obj.get("payload") != {}:
+        elif request_params(obj) != {} or not str(obj["payload"].get("transaction", "")).isdigit():
             problem = f"a list query with data {obj.get('payload')!r}"
         if problem is not None:
             self.quick_response_refused.append(problem)
@@ -2266,6 +2266,15 @@ class _Peer:
 
 _CURRENT_PEER: ContextVar[_Peer | None] = ContextVar("fake_station_peer", default=None)
 """The session whose traffic is being handled; tasks and timers started meanwhile keep it."""
+
+
+def request_params(obj: Mapping[str, Any]) -> Any:
+    """A received 1350 body's ``payload`` without the request's ``transaction``: the
+    request's parameters (a list or other payload as it came)."""
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        return {k: v for k, v in payload.items() if k != "transaction"}
+    return payload
 
 
 def _stored_report(current: str | None, payload: Mapping[str, Any], plain: str) -> str:
