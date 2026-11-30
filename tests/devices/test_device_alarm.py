@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
 
 from eufy_home_security.devices import device_alarm
-from eufy_home_security.devices.device_alarm import DeviceAlarm, DeviceAlarms, device_alarms
+from eufy_home_security.devices.device_alarm import (
+    AlarmRequest,
+    DeviceAlarm,
+    DeviceAlarms,
+    device_alarms,
+)
 from eufy_home_security.devices.recipes import ConnectType
 
 
@@ -59,3 +66,45 @@ def test_an_alarm_with_any_siren_start_is_not_the_station_tone() -> None:
     """One choice starts with SET_TONE_FILE, another with SET_DEVS_TONE_FILE."""
     raw = {"default": 0, "choices": {0: ((1201, {}), (1201, {})), 1: ((1202, {}), (1202, {}))}}
     assert device_alarm._alarms(raw).station_tone is False
+
+
+def _requests(alarms: DeviceAlarms) -> tuple[set[tuple[int, str]], set[tuple[int, str]]]:
+    def pairs(requests: Mapping[DeviceAlarm, AlarmRequest]) -> set[tuple[int, str]]:
+        return {(r.command, repr(dict(r.params))) for r in requests.values()}
+
+    return pairs(alarms.start), pairs(alarms.stop)
+
+
+@pytest.mark.parametrize("connect", list(ConnectType))
+@pytest.mark.parametrize(
+    ("code", "stop"),
+    [
+        ("T8970", 1871),  # siren: alarm test, manual stop
+        ("T8920", 1871),  # water and freeze sensor
+        ("T90R0", 61017),  # its handler stops with the device's siren stop
+    ],
+)
+def test_a_siren_accessory_starts_its_alarm_test_wherever_it_is_reached(
+    code: str, stop: int, connect: ConnectType
+) -> None:
+    """The handler's 1350 sub-commands with empty params, under every connect type; the
+    state then comes from the device-siren frames on its channel."""
+    alarms = _alarms(code, connect)
+    assert _requests(alarms) == ({(1826, "{}")}, {(stop, "{}")})
+    assert alarms.station_tone is False
+    assert alarms.default is DeviceAlarm.SOUND
+
+
+@pytest.mark.parametrize("connect", list(ConnectType))
+def test_a_handler_that_sends_its_stop_for_a_start_offers_no_alarm(connect: ConnectType) -> None:
+    """A flood sensor whose alarm button sends the manual stop (1872) either way."""
+    assert device_alarms("T90F0", connect) is None
+
+
+@pytest.mark.parametrize("bad", [(None, {}), ("1826", {}), (True, {}), (1826, [])])
+def test_a_request_takes_any_command_and_refuses_a_malformed_one(
+    bad: tuple[object, object],
+) -> None:
+    assert device_alarm._request((1826, {})) == AlarmRequest(1826, {})
+    with pytest.raises(ValueError, match="not a device alarm request"):
+        device_alarm._request(bad)

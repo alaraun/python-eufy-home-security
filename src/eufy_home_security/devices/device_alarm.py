@@ -6,11 +6,12 @@ description declares ``set_alarm_type`` (or a ``__v`` form of it); per connect t
 table holds each alarm choice the app offers there (the identifier's enum, the
 HomeBase-alarm choice aside) with the command and payload the handler sends to start it
 and to stop it, and the choice the app preselects. The handler picks the command per
-request: SET_DEVS_TONE_FILE (1202) goes on the device's channel and is confirmed by a
-device-siren frame (``0x04B2``) on that channel; SET_TONE_FILE (1201) is confirmed by an
-alarm-tone frame. Start and stop may use different commands. Requests with any other
-command are not recorded. **[declared: eufy app]**; see docs/protocol/commands.md,
-*Device siren*. Pure lookups: no I/O.
+request: SET_TONE_FILE (1201) is the station's alarm tone, confirmed by an alarm-tone
+frame; any other command (SET_DEVS_TONE_FILE (1202) on a camera, a siren accessory's
+alarm test (1826) and stop (1871)) goes on the device's channel and is confirmed by a
+device-siren frame (``0x04B2``) on that channel. Start and stop may use different
+commands. **[declared: eufy app]**; see docs/protocol/commands.md, *Device siren*. Pure
+lookups: no I/O.
 """
 
 from __future__ import annotations
@@ -26,10 +27,10 @@ from ._device_alarm_data import DEVICE_ALARMS
 from .recipes import ConnectType
 
 __all__ = [
-    "ALARM_COMMANDS",
     "ALARM_IDENTIFIER",
     "CHANNEL_SLOT",
     "HOMEBASE_CHOICE",
+    "TONE_COMMANDS",
     "USER_NAME_SLOT",
     "AlarmRequest",
     "DeviceAlarm",
@@ -40,8 +41,9 @@ __all__ = [
 
 ALARM_IDENTIFIER: Final = "set_alarm_type"
 """The thing-description property behind the app's alarm button."""
-ALARM_COMMANDS: Final = frozenset({CMD_SET_TONE_FILE, CMD_SET_DEVS_TONE_FILE})
-"""SET_TONE_FILE and SET_DEVS_TONE_FILE: the commands a device alarm is sent with."""
+TONE_COMMANDS: Final = frozenset({CMD_SET_TONE_FILE, CMD_SET_DEVS_TONE_FILE})
+"""SET_TONE_FILE and SET_DEVS_TONE_FILE: the commands a handler may also name without the
+1350 wrapper; they are sent in a 1350 frame either way."""
 CHANNEL_SLOT: Final = "$channel"
 """A payload value the device's channel fills."""
 USER_NAME_SLOT: Final = "$user_name"
@@ -100,9 +102,9 @@ class DeviceAlarms:
 
 def _request(raw: Any) -> AlarmRequest:
     command, params = raw
-    if command not in ALARM_COMMANDS or not isinstance(params, dict):
+    if type(command) is not int or not isinstance(params, dict):
         raise ValueError(f"not a device alarm request: {raw!r}")
-    return AlarmRequest(int(command), MappingProxyType(dict(params)))
+    return AlarmRequest(command, MappingProxyType(dict(params)))
 
 
 def _alarms(raw: Mapping[str, Any]) -> DeviceAlarms:
@@ -126,8 +128,8 @@ _TABLE: Final[Mapping[str, Mapping[ConnectType, DeviceAlarms]]] = MappingProxyTy
 
 def device_alarms(product_code: str | None, connect: ConnectType) -> DeviceAlarms | None:
     """The alarm choices of ``product_code`` under ``connect``; None when the app offers
-    the device no alarm of its own there (no such property, or no handler request the
-    station confirms)."""
+    the device no alarm of its own there (no such property, or no choice whose handler
+    builds a start and a different stop)."""
     if product_code is None:
         return None
     return _TABLE.get(product_code.upper(), {}).get(connect)

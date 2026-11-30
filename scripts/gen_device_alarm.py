@@ -9,11 +9,12 @@ conditions are evaluated as the app does on synthetic serials of the product's a
 station's prefix, and a condition that needs any other device input does not pass), and records for
 each choice of its enum except the HomeBase alarm (:data:`HOMEBASE_CHOICE`) the request
 the handler builds to start (``open`` true) and to stop it (``open`` false): the command
-(``subCmd`` of a 1350 wrapper, else ``cmd``) and ``params`` with the channel and the
-nickname as slots. A choice is recorded only when both requests use a command of
-:data:`ALARM_COMMANDS` with the same fields; a connect type without one is left out. The
-default is the enum's default choice when recorded, else the first. Runs on a maintainer
-host only; nothing at runtime executes vendor code.
+(``subCmd`` of a 1350 wrapper, or a bare command of :data:`TONE_COMMANDS`) and ``params``
+with the channel and the nickname as slots. Any other request form fails the run. A
+choice is recorded only when the handler builds both requests, with the same fields, and
+the start is not the stop; a connect type without one is left out. The default is the
+enum's default choice when recorded, else the first. Runs on a maintainer host only;
+nothing at runtime executes vendor code.
 
     gen_device_alarm.py [--cache DIR] [--out FILE] [--check]
 """
@@ -41,10 +42,10 @@ from eufy_home_security.devices.conditions import (
     variant_rest,
 )
 from eufy_home_security.devices.device_alarm import (
-    ALARM_COMMANDS,
     ALARM_IDENTIFIER,
     CHANNEL_SLOT,
     HOMEBASE_CHOICE,
+    TONE_COMMANDS,
     USER_NAME_SLOT,
 )
 from eufy_home_security.devices.recipes import PARENT_CONNECT_TYPES, ConnectType
@@ -109,20 +110,35 @@ def _choices(prop: Mapping[str, Any]) -> tuple[list[int], int | None]:
     return [v for v in values if v != HOMEBASE_CHOICE], default
 
 
+def _form(recipe: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    """The command and params the client sends for a handler request: a 1350 wrapper's
+    ``subCmd``, or a bare command of :data:`TONE_COMMANDS`, each with a ``params``
+    object; GeneratorError for any other form."""
+    command = recipe.get("subCmd") if recipe.get("cmd") == WRAPPER else recipe.get("cmd")
+    params = recipe.get("params")
+    bare = "subCmd" not in recipe and command in TONE_COMMANDS
+    if (
+        not set(recipe) <= {"cmd", "subCmd", "params"}
+        or type(command) is not int
+        or (recipe.get("cmd") != WRAPPER and not bare)
+        or not isinstance(params, dict)
+    ):
+        raise codec.GeneratorError(f"not a known alarm request form: {dict(recipe)!r}")
+    return command, params
+
+
 def request(
     recipe: Mapping[str, Any] | None,
     alt: Mapping[str, Any] | None,
     channels: tuple[int, int],
 ) -> list[Any] | None:
-    """``[command, params]`` of a handler recipe with the channel and nickname slotted,
-    or None when it is no alarm command the station confirms. ``alt`` is the same
-    request on the context's second channel; ``channels`` are the two channels."""
+    """``[command, params]`` of a handler recipe with the channel and nickname slotted
+    (:func:`_form`), or None when the handler builds none. ``alt`` is the same request
+    on the context's second channel; ``channels`` are the two channels."""
     if not recipe or not alt:
         return None
-    command = recipe.get("subCmd") if recipe.get("cmd") == WRAPPER else recipe.get("cmd")
-    params, other = recipe.get("params"), alt.get("params")
-    if command not in ALARM_COMMANDS or not isinstance(params, dict) or not isinstance(other, dict):
-        return None
+    command, params = _form(recipe)
+    other = _form(alt)[1]
     slotted: dict[str, Any] = {}
     for key, value in params.items():
         if value == NICKNAME:
@@ -135,8 +151,9 @@ def request(
 
 
 def start_stop(start: list[Any] | None, stop: list[Any] | None) -> list[list[Any]] | None:
-    """``[start, stop]`` when both are alarm requests with the same fields, else None."""
-    if start is None or stop is None or set(start[1]) != set(stop[1]):
+    """``[start, stop]`` when both are requests with the same fields and the start is not
+    the stop (a handler that sends its stop either way starts nothing), else None."""
+    if start is None or stop is None or set(start[1]) != set(stop[1]) or start == stop:
         return None
     return [start, stop]
 
@@ -187,14 +204,17 @@ def generate(cache: Path) -> dict[str, dict[str, dict[str, Any]]]:
             values, default = _choices(prop)
             recorded: dict[int, list[Any]] = {}
             for choice in values:
-                pair = [
-                    request(
-                        _slot(got.get((kind, choice, start, False)), ctx),
-                        _slot(got.get((kind, choice, start, True)), ctx),
-                        (ctx.channel, codec.alt_channel(ctx).channel),
-                    )
-                    for start in (True, False)
-                ]
+                try:
+                    pair = [
+                        request(
+                            _slot(got.get((kind, choice, start, False)), ctx),
+                            _slot(got.get((kind, choice, start, True)), ctx),
+                            (ctx.channel, codec.alt_channel(ctx).channel),
+                        )
+                        for start in (True, False)
+                    ]
+                except codec.GeneratorError as err:
+                    raise codec.GeneratorError(f"{code} {kind.value}: {err}") from err
                 both = start_stop(*pair)
                 if both is not None:
                     recorded[choice] = both

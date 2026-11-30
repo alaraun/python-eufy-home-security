@@ -4078,15 +4078,18 @@ class Station:
         timeout: float | None = None,
     ) -> CommandOutcome:
         """Sound ``device_sn``'s own alarm (``alarm``, default the app's preselected
-        choice) for the 30 s the app uses, as the eufy app's alarm button does; declared:
-        eufy app, not verified on hardware. **Alarm-affecting.**
+        choice) as the eufy app's alarm button does: for the 30 s the app uses on a
+        camera, and as a siren accessory's alarm test (1826), which sends no duration;
+        declared: eufy app (1826 and 1871 reported on a HomeBase 2 with a T8970 siren).
+        **Alarm-affecting.**
 
         Sends the start request the device's handler builds for its model and connect
-        type: SET_DEVS_TONE_FILE (1202) on the device's channel, or SET_TONE_FILE (1201);
-        the stop request may use the other command. Returns ``APPLIED`` once the station
-        answered the command, or once the frame of the command sent shows the alarm on:
-        for 1202 the device-siren frame (``0x04B2``) on the device's channel, for 1201
-        the alarm-tone frame on any channel (a transport ACK alone is never success).
+        type: SET_DEVS_TONE_FILE (1202) or a siren accessory's 1826 on the device's
+        channel, or SET_TONE_FILE (1201); the stop request may use another command (an
+        accessory's 1871). Returns ``APPLIED`` once the station answered the command, or
+        once the frame of the command sent shows the alarm on: for 1201 the alarm-tone
+        frame on any channel, for any other command the device-siren frame (``0x04B2``)
+        on the device's channel (a transport ACK alone is never success).
         A HomeBase's own serial is its station siren, refused like
         :meth:`async_trigger_alarm`. Raises ``UnsupportedError`` before sending when
         ``device_sn`` is neither this station nor paired to it, when the app offers the

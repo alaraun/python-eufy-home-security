@@ -993,6 +993,7 @@ confirmed by the command it was sent with:
 |---|---|---|
 | 1202 (`SET_DEVS_TONE_FILE`) | `DeviceMsgBean` cmd 1202, `mChannel` = the device's channel, payload `{"channel": <ch>, "type": <t>, "time_out": 30, "user_name": <name>}`; stop: `time_out` 0 (and the handler's stop `type`) | a `0x0547` reply naming 1202 with code 0, or a device-siren frame (`0x04B2`) on that channel after the send reading on for a start, off for a stop ([alarm over P2P](events.md#alarm-over-p2p)) |
 | 1201 (`SET_TONE_FILE`) | cmd 1201 with the handler's payload, `mChannel` = the device's channel (0 for a HomeBase's own siren) | a `0x0547` reply naming 1201 with code 0, or an alarm-tone frame on any channel after the send showing the alarm on or ended, as [sound the alarm](#station-actions-verified-t8030-declared-app) |
+| a siren accessory's 1826 (`SIREN_SENSOR_ALARM_TEST`); stop 1871 (`SIREN_SENSOR_MANUAL_STOP_ALARM`) or 61017 (`DEV_SIREN_STOP_ALARM`) | the command as a 1350 write, `mChannel` and the frame's channel byte = the device's channel, payload `{}` | as 1202: a `0x0547` reply naming the command with code 0, or a device-siren frame on that channel after the send |
 
 A HomeBase's own serial offers sound only, light only and sound and light, as the app
 does, even where all three send the same station siren request; it is the station siren
@@ -1000,8 +1001,23 @@ of [sound the alarm](#station-actions-verified-t8030-declared-app), refused wher
 
 `type` is the handler's per-choice alarm type (10 sound, 22 light, 23 sound and light on
 most models; 4 on some). A handler 1350 wrapper is sent as its sub-command, as every
-1350 write. A model whose handler sends any other command for it (a siren accessory's)
-is not listed. Not verified on hardware.
+1350 write, whatever the command; a handler may name only 1201 and 1202 without the
+wrapper, and the generator fails on any other request form. A choice whose start
+request equals its stop request (a flood sensor whose handler sends its manual stop,
+1872, either way) starts nothing and is not listed.
+
+Siren accessories start with 1826 and stop as their handlers do, behind every station
+kind: the T8970 siren and the T8920 water and freeze sensor with 1871; the T90R0 indoor
+siren, the T90G0 glass-break sensor and the T90S0 smoke sensor with 61017. A contributor
+reported that on a HomeBase 2 (T8010) with a T8970, 1826 sounds one short alarm test and
+1871 stops a sounding siren, both on the siren's channel, with a payload that carried a
+`transaction` member the library does not send ([reported by
+users](../reference/hardware-verification.md#reported-by-users), not verified). Whether
+that station answers with a `0x0547` reply or a device-siren frame is not known, and a
+receipt alone is not success; a log of a trigger and a stop with wire dumps ([debug
+logging](../how-to/debug-logging.md#wire-dumps)) would settle it. The app sends each
+request once; the library does not repeat 1826. Other stations and the other
+accessories: not verified on hardware.
 
 ## Station configuration params **[app]**
 

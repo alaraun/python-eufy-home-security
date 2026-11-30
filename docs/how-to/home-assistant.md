@@ -1694,7 +1694,7 @@ card) is a call on the station it is paired to, for every device the app offers 
 |---|---|---|
 | `device_alarms(device_sn)` | the offered choices (`DeviceAlarm.SOUND`, `LIGHT`, `SOUND_AND_LIGHT`), empty when none | — |
 | `device_alarm_default(device_sn)` | the choice the app preselects, None when none | — |
-| `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one) for 30 s (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
+| `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one): 30 s on a camera, a siren accessory's alarm test (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
 | `async_stop_device_alarm(device_sn, alarm=None)` | stops it (**alarm-affecting**) | as the trigger |
 | `device_alarm_on(device_sn)` | whether it is on (`True`/`False`), None before any report, where `device_alarms` is empty and for a paired device without a channel | — |
 
@@ -1718,11 +1718,12 @@ siren and when off. A device counts as off before its first report, so the `[0, 
 frames an arm or disarm sends emit nothing. The state comes from the frames the eufy app
 reads (declared: eufy app, not verified on hardware):
 
-- a device whose alarm request is 1202 (most cameras behind a HomeBase): the
-  device-siren frame on its channel, as the app counts it down: on from an alarm type
-  with time left, off from an off type with none, other frames ignored; an on state
-  reads off by itself (`event_type` None) a little after its time left runs out
-  without an end frame, also across a dropped session. A parameter dump does not count;
+- a device whose alarm request is 1202 (most cameras behind a HomeBase) or a siren
+  accessory's 1826: the device-siren frame on its channel, as the app counts it down: on
+  from an alarm type with time left, off from an off type with none, other frames
+  ignored; an on state reads off by itself (`event_type` None) a little after its time
+  left runs out without an end frame, also across a dropped session. A parameter dump
+  does not count;
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of
@@ -1734,6 +1735,16 @@ same request and are reported by the same frame.
 A HomeBase's own serial is its station siren: the app offers sound, light and sound
 and light there, and all send the request of `async_trigger_alarm` (refused where that
 is). Do not create a second siren entity for it; the existing station siren covers it.
+
+Siren accessories come through the same calls, for every station the app's data names:
+they offer an alarm whose start is the accessory's alarm test (1826) and whose stop is
+the one its handler sends, the manual stop (1871) for the T8970 siren and the T8920
+water and freeze sensor, the device siren stop (61017) for the T90R0, T90G0 and T90S0.
+The start carries no duration: on a HomeBase 2 a T8970 sounds one short alarm test
+(reported by a contributor, not verified), not 30 s, and the library sends it once, as
+the app does. A station that only acknowledges the request (a receipt, no
+reply, no siren frame) makes the call raise `CommandNotAppliedError` though the siren
+may have sounded; treat it as "not confirmed", not as a failure to retry in a loop.
 
 A camera's on/off switch is the setting `camera_on_off` (bool, `True` = on) on every
 model whose handler writes it; write it with `async_set_setting("camera_on_off", on,
