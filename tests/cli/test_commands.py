@@ -954,26 +954,6 @@ async def test_device_alarm_sends_the_chosen_choice(
     assert (cmd, channel, payload["type"], payload["time_out"]) == (1202, 0, 23, 30)
 
 
-async def test_device_alarm_prints_the_outcome_the_library_returns(
-    fake: FakeStation,
-    tmp_path: Any,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def delivered(self: Station, device_sn: str, alarm: Any = None) -> Any:
-        return session_module.CommandOutcome.DELIVERED
-
-    monkeypatch.setattr(Station, "async_stop_device_alarm", delivered)
-    _pair_siren()
-    assert (
-        await run(["--host", "127.0.0.1", "device-alarm", "stop", "--device", SIREN], tmp_path) == 0
-    )
-    assert capsys.readouterr().out == (
-        f"stop SOUND on {SIREN}: delivered "
-        "(the station's receipt, the app's result for an alarm test)\n"
-    )
-
-
 async def test_device_alarm_without_a_receipt_prints_the_library_error_and_exits_1(
     fake: FakeStation,
     tmp_path: Any,

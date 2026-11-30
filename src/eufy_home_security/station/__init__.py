@@ -1774,6 +1774,7 @@ class Station:
                 timer.cancel()
             self._alarms.siren_expiry.clear()
             self._alarms.sirens.clear()
+            self._alarms.alarm_tests.clear()
 
     @property
     def connected(self) -> bool:

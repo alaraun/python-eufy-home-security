@@ -21,6 +21,7 @@ from eufy_home_security.exceptions import (
     AccountRejectedError,
     CommandNotAppliedError,
     CommandRejectedError,
+    DeviceTimeoutError,
     UnsupportedError,
 )
 from eufy_home_security.p2p import session as session_module
@@ -476,19 +477,57 @@ async def _answer_unreceipted(fake: FakeStation, answer: Callable[[], None]) -> 
     answer()
 
 
+@pytest.mark.parametrize("start", [True, False])
 async def test_a_reply_before_the_receipt_applies_the_accessory_alarm(
-    siren: Station, fake: FakeStation
+    siren: Station, fake: FakeStation, start: bool
 ) -> None:
-    fake.unanswered_commands = {1826}
+    """A 0x0547 reply before the receipt: ``APPLIED``, and the test's state as the
+    receipt would set it (a start on with its expiry, a stop off)."""
+    if not start:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    events = _changes(siren)
+    command = 1826 if start else 1871
+    fake.unanswered_commands = {command}
     reply = asyncio.create_task(
         _answer_unreceipted(
-            fake, lambda: fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1826, "code": 0})
+            fake, lambda: fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": command, "code": 0})
+        )
+    )
+    alarm = siren.async_trigger_device_alarm if start else siren.async_stop_device_alarm
+    async with asyncio.timeout(3):
+        outcome = await alarm(CAMERA.device_sn, timeout=2)
+        await reply
+    assert outcome is CommandOutcome.APPLIED
+    assert siren.device_alarm_on(CAMERA.device_sn) is start
+    assert (CHANNEL in siren._alarms.alarm_tests) is start
+    if start:
+        due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+        assert station_module.ALARM_TEST_EXPIRY_S - 1 < due <= station_module.ALARM_TEST_EXPIRY_S
+    else:
+        assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [(CAMERA.device_sn, start, None, None)]
+    assert _alarm_tests(events) == [True]
+
+
+async def test_a_camera_sirens_reply_sets_no_alarm_test_state(
+    station: Station, fake: FakeStation
+) -> None:
+    """A camera's 1202 answered by its 0x0547 reply: ``APPLIED``, the state left to the
+    siren frames."""
+    events = _changes(station)
+    fake.unanswered_commands = {1202}
+    reply = asyncio.create_task(
+        _answer_unreceipted(
+            fake, lambda: fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1202, "code": 0})
         )
     )
     async with asyncio.timeout(3):
-        outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+        outcome = await station.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
         await reply
     assert outcome is CommandOutcome.APPLIED
+    assert station.device_alarm_on(CAMERA.device_sn) is None
+    assert not station._alarms.siren_expiry
+    assert _alarm_changes(events) == []
 
 
 async def test_the_siren_frame_before_the_receipt_applies_the_accessory_alarm(
@@ -618,6 +657,64 @@ async def test_a_second_alarm_test_start_restarts_its_expiry(siren: Station) -> 
     assert not siren._alarms.siren_expiry[CHANNEL].cancelled()
     assert siren.device_alarm_on(CAMERA.device_sn) is True
     assert _alarm_changes(events) == [(CAMERA.device_sn, True, None, None)]
+
+
+@pytest.mark.parametrize("ended_by", ["off frame", "stop"])
+async def test_an_alarm_test_started_again_after_it_ended_reads_on(
+    siren: Station, fake: FakeStation, ended_by: str
+) -> None:
+    """A test that ended (the station's off frame, or its stop) and is started again
+    reads on again, with its expiry and a second on change."""
+    events = _changes(siren)
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    if ended_by == "stop":
+        assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    else:
+        await _frames(siren, fake, (SIREN, 0, 0, CHANNEL))
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+    assert station_module.ALARM_TEST_EXPIRY_S - 1 < due <= station_module.ALARM_TEST_EXPIRY_S
+    assert [on for _, on, _, _ in _alarm_changes(events)] == [True, False, True]
+    assert _alarm_tests(events)[-1] is True
+
+
+async def test_an_accessory_alarm_without_even_an_ack_times_out(
+    siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither receipt nor transport ACK: ``DeviceTimeoutError`` for start and stop (not
+    the acknowledged-without-receipt error), the state unchanged."""
+    fake.unanswered_commands = {1826, 1871}
+    await siren.session.async_connect()
+    monkeypatch.setattr(siren.session._link, "acked", lambda _indices, _channel=0: False)
+    async with asyncio.timeout(3):
+        with pytest.raises(DeviceTimeoutError):
+            await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.3)
+        with pytest.raises(DeviceTimeoutError):
+            await siren.async_stop_device_alarm(CAMERA.device_sn, timeout=0.3)
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+    assert not siren._alarms.siren_expiry
+
+
+async def test_a_failing_receipt_hook_still_delivers(
+    siren: Station, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The state hook the receipt calls raises: logged as a warning, and the receipt
+    still ends the wait as ``DELIVERED``."""
+
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(siren._alarms, "on_alarm_test", boom)
+    with caplog.at_level(logging.WARNING, logger=session_module.__name__):
+        async with asyncio.timeout(1):
+            outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn)
+    assert outcome is CommandOutcome.DELIVERED
+    (record,) = [r for r in caplog.records if "receipt hook failed" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.name == session_module.__name__
+    assert record.exc_info is not None
 
 
 async def test_a_stop_without_a_running_test_sets_no_state(siren: Station) -> None:
@@ -958,6 +1055,18 @@ async def test_closing_the_station_cancels_the_expiry(fake: FakeStation) -> None
     assert timer.cancelled()
     assert not station._alarms.siren_expiry
     assert station.device_alarm_on(CAMERA.device_sn) is None
+
+
+async def test_closing_the_station_forgets_a_running_alarm_test(
+    siren: Station, fake: FakeStation
+) -> None:
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    timer = siren._alarms.siren_expiry[CHANNEL]
+    await siren.async_close()
+    assert timer.cancelled()
+    assert not siren._alarms.siren_expiry
+    assert not siren._alarms.alarm_tests
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
 
 
 @pytest.mark.parametrize("left", [30, 30000])

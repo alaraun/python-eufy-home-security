@@ -341,10 +341,12 @@ it follows the command the model's handler sends for it
   send the same request), so the event carries no source.
 - `alarm_test` is True for a change that comes from an accessory's alarm test this
   library sent rather than from a frame: its start's receipt (on: the short test is
-  running, not a siren sounding for an alarm), its stop's receipt and its expiry (off).
-  The receipt sets the state even when the call is cancelled after the station took the
-  request. An off frame `(0, 0)` that ends the test, and every frame-driven change, carry
-  False; an on frame during the test takes the state over without an event.
+  running, not a siren sounding for an alarm), its stop's receipt and its expiry (off);
+  a `0x0547` reply that answers the start or stop before its receipt counts as that
+  receipt. The receipt sets the state even when the call is cancelled after the station
+  took the request. An off frame `(0, 0)` that ends the test, and every frame-driven
+  change, carry False; an on frame during the test takes the state over without an
+  event.
 
 ### Alarm lifecycle
 

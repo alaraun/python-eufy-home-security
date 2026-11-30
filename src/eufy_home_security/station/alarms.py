@@ -286,4 +286,7 @@ class StationAlarms:
         )
         if alarm_test and outcome is CommandOutcome.DELIVERED:
             return outcome
+        if alarm_test and outcome is CommandOutcome.APPLIED:
+            # A 0x0547 reply or the siren frame came before the receipt: no receipt hook ran.
+            self.on_alarm_test(channel, start=start)
         return self._station._answered(request.command, outcome)

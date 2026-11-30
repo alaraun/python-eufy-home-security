@@ -1465,8 +1465,8 @@ class StationSession:
         came first), and an ACK without a receipt raises
         :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. ``on_receipt``
         is called as that receipt ends the wait, before the caller resumes, so it also
-        runs when the call is cancelled after the station took the request; it must not
-        raise.
+        runs when the call is cancelled after the station took the request; an error it
+        raises is logged and the receipt still ends the wait.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
@@ -1492,7 +1492,12 @@ class StationSession:
                 if not receipt_result:
                     return None
                 if on_receipt is not None:
-                    on_receipt()
+                    try:
+                        on_receipt()
+                    except Exception:
+                        _LOGGER.warning(
+                            "%s: cmd %d receipt hook failed", self._log_name, command, exc_info=True
+                        )
                 return _RECEIPT_RESULT
             code = self._command_code(inbound, command)
             if code is None:
@@ -1742,7 +1747,7 @@ class StationSession:
         Alarm-affecting. Returns ``APPLIED`` as soon as a result arrives or an alarm frame
         received after the send shows the alarm in the asked state: for SET_TONE_FILE
         (1201) the alarm-tone frame on any channel (the alarm on, or ended), for any other
-        command (SET_DEVS_TONE_FILE (1202), a siren accessory's 1826 or 1871) the
+        command (SET_DEVS_TONE_FILE (1202), an accessory's 1826, 1871 or 61017) the
         device-siren frame on ``channel`` (:attr:`~..alarm.AlarmFrame.alarm_state`; a
         frame that changes no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing). A
         frame arriving after the command's own wait still counts within ``timeout``
