@@ -88,6 +88,10 @@ class Request:
     wire: int
 
 
+#: Features whose request the library sends over the station's WebRTC link (the 1350
+#: payload form on the data channel) where the eufy app routes the model over WebRTC.
+RTC_LINK_FEATURES: frozenset[StationFeature] = frozenset({StationFeature.GUARD_MODE})
+
 #: Per feature, the handler calls behind it; the feature is declared when the thing
 #: description declares every one and the handler builds each as ``wire``.
 REQUESTS: Mapping[StationFeature, tuple[Request, ...]] = {
@@ -375,14 +379,17 @@ def _grade(
     missing = [r.identifier for r in requests if not declared(r)]
     if missing:
         return ("unknown", f"the {code} thing description declares no {', '.join(missing)}")
+    over_webrtc = False
     for request in requests:
         recipe = built[feature.value, request.identifier]
         if recipe.get("webRtc"):
-            return (
-                "unknown",
-                f"the eufy app sends {request.identifier} to a {code} over WebRTC, "
-                "which this library does not implement",
-            )
+            if feature not in RTC_LINK_FEATURES:
+                return (
+                    "unknown",
+                    f"the eufy app sends {request.identifier} to a {code} over WebRTC, "
+                    "which this library does not implement",
+                )
+            over_webrtc = True
         wire = wire_of(recipe)
         if wire != request.wire:
             return (
@@ -394,7 +401,8 @@ def _grade(
         return ("unknown", f"the eufy app sets {gate} false for a {code}")
     names = ", ".join(dict.fromkeys(r.identifier for r in requests))
     wires = ", ".join(str(w) for w in dict.fromkeys(r.wire for r in requests))
-    return ("declared", f"the {code} handler builds {names} as {wires} ({app})")
+    route = ", sent over the WebRTC data channel" if over_webrtc else ""
+    return ("declared", f"the {code} handler builds {names} as {wires} ({app}){route}")
 
 
 def generate(data: Path, cache: Path, remote_config: Path) -> dict[str, Any]:

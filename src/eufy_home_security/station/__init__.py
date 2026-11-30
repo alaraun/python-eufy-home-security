@@ -2142,9 +2142,9 @@ class Station:
         (:meth:`~..p2p.session.StationSession.async_set_guard_mode`).
 
         Raises ``UnsupportedError`` before anything is sent for a station model on
-        record whose guard mode is *unknown* (:meth:`config_support`: T8N00, T9000 and
-        the models without data), and for a custom mode the station does not have while
-        its mode list is known (:meth:`target_mode_name`).
+        record whose guard mode is *unknown* (:meth:`config_support`: the T8021 and
+        T8028), and for a custom mode the station does not have while its mode list is
+        known (:meth:`target_mode_name`).
         """
         guard = GuardMode.parse(mode)
         self._require_guard_mode()
@@ -2154,8 +2154,8 @@ class Station:
 
     def _require_guard_mode(self) -> None:
         """``UnsupportedError`` (nothing sent) where the station's model is a station
-        model on record whose guard mode :meth:`config_support` grades ``UNKNOWN`` (the
-        eufy app reaches it over WebRTC, or no data for the model). A station whose
+        model on record whose guard mode :meth:`config_support` grades ``UNKNOWN`` (no
+        data for the model, a request the handler builds otherwise). A station whose
         model is not on record (no product code, a standalone camera) is not refused."""
         code = self._product_code(self.serial)
         if code is None or code.upper() not in station_config_models():

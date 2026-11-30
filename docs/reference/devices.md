@@ -470,7 +470,7 @@ Which station configuration features each station model offers (`Station.config_
 
 | feature | alarm | T7000 | T8001 | T8002 | T8010 | T8020 | T8021 | T8023 | T8024 | T8025 | T8026 | T8028 | T8030 | T8040 | T8N00 | T9000 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| guard_mode | yes | unknown | declared | declared | declared | declared | unknown | declared | declared | declared | declared | unknown | verified | unknown | unknown | unknown |
+| guard_mode | yes | declared | declared | declared | declared | declared | unknown | declared | declared | declared | declared | unknown | verified | declared | declared | declared |
 | custom_modes | no | unknown | declared | declared | declared | declared | unknown | declared | declared | declared | declared | unknown | verified | unknown | unknown | unknown |
 | schedule | yes | unknown | declared | declared | declared | declared | unknown | declared | declared | declared | declared | unknown | verified | unknown | unknown | unknown |
 | mode_tables | yes | unknown | declared | declared | declared | declared | unknown | declared | declared | declared | declared | unknown | verified | unknown | unknown | unknown |
@@ -488,7 +488,7 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | unknown | - | the eufy app sends arming_selected_mode to a T7000 over WebRTC, which this library does not implement |
+| guard_mode | declared | - | the T7000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T7000 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T7000 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T7000 over WebRTC, which this library does not implement |
@@ -718,7 +718,7 @@ Mode tables: action_params (away 1239, home 1225, custom_1 1148, custom_2 1149, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | unknown | - | the eufy app sends arming_selected_mode to a T8040 over WebRTC, which this library does not implement |
+| guard_mode | declared | - | the T8040 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T8040 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T8040 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T8040 over WebRTC, which this library does not implement |
@@ -736,7 +736,7 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | unknown | - | the eufy app sends arming_selected_mode to a T8N00 over WebRTC, which this library does not implement |
+| guard_mode | declared | - | the T8N00 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T8N00 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T8N00 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T8N00 over WebRTC, which this library does not implement |
@@ -754,7 +754,7 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | unknown | - | the eufy app sends arming_selected_mode to a T9000 over WebRTC, which this library does not implement |
+| guard_mode | declared | - | the T9000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T9000 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T9000 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T9000 over WebRTC, which this library does not implement |

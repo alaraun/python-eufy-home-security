@@ -90,6 +90,13 @@ def _add_global_options(parser: argparse.ArgumentParser, *, suppress: bool) -> N
         "(default: ephemeral)",
     )
     group.add_argument(
+        "--rtc",
+        action="store_true",
+        default=default(False),
+        help="reach a station the eufy app reaches only over WebRTC over the library's "
+        "WebRTC link (needs the 'rtc' extra; not verified on hardware)",
+    )
+    group.add_argument(
         "--redact-serials",
         action="store_true",
         default=default(False),

@@ -456,6 +456,22 @@ async def test_country_is_split_on_commas_and_region_passed_through(
     assert seen["region"] == "us"
 
 
+@pytest.mark.parametrize(("options", "rtc"), [([], False), (["--rtc"], True)])
+async def test_rtc_opts_the_account_into_the_webrtc_link(
+    options: list[str], rtc: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: dict[str, Any] = {}
+    real = client_module.EufySecurity.__init__
+
+    def record(self: Any, *args: Any, **kwargs: Any) -> None:
+        built.update(kwargs)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(client_module.EufySecurity, "__init__", record)
+    await _open_account(tmp_path, options)
+    assert built["rtc"] is rtc
+
+
 async def test_a_bad_country_is_a_usage_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

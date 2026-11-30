@@ -6,11 +6,15 @@ HomeBase 3 or T8025 in a firmware window (`station.app_uses_webrtc(device_sn)` e
 the app's rule). `eufy_home_security.rtc` holds that path up to a running data channel:
 the signaling wire format and its cryptography, the messages the client sends, the
 private call's `sdp_info`, command encryption, the RTCP APP command channel, the data
-channel's framing over KCP, RTP depacketizing, and the asyncio signaling client and
-session that bring a station's data channel up ([Client](#client), [Session](#session)).
-**No station uses them yet**, so these modules are internal and carry no public API;
-devices the app reaches only over WebRTC stay skipped (`webrtc_only`). ICE needs the
-optional `rtc` extra (`aioice` 0.15); everything else runs without it.
+channel's framing over KCP, RTP depacketizing, the asyncio signaling client and
+session that bring a station's data channel up ([Client](#client), [Session](#session)),
+and the station link that runs a station session's commands over that data channel
+([Station link](#station-link)). These modules carry no public API of their own. A
+station the eufy app reaches only over WebRTC is served over the station link only when
+the consumer opts in (`EufySecurity(..., rtc=True)`, CLI `--rtc`) and the optional `rtc`
+extra (`aioice` 0.15) is installed; otherwise it stays skipped (`rtc_unavailable`, or
+`webrtc_only` when its device-list entry lacks the signaling inputs). ICE needs the
+extra; everything else runs without it.
 
 Tags as in [README.md](README.md#verification-markers): **[verified]** for what ran
 against eufy's signaling server and a HomeBase 3 (T8030, fw 3.8.7.4), **[app]** for what
@@ -236,7 +240,11 @@ reconnects after a working connection go on until `close`, with no overall bound
 connect still running included. One leftover is aioice's: with a TURN server in the
 call, a cancel or close while candidates are gathered leaves aioice's TURN allocation
 running until its request times out, or its socket open when the server answers after
-it. No command is sent over the channel yet.
+it. Commands go over the channel through the [station link](#station-link).
+
+`on_connection` reports each connection of the session: None once a data channel is up
+(the first and every reconnect), and the cause when one is lost, before the reconnect
+wait; `close` reports nothing. `link_generation` counts the connections made.
 
 `on_step` reports each connect step as it begins (`ConnectStep`: discover, login, call,
 answer, ice, data_channel), with the data call from the answer on, so a caller can tell
@@ -265,16 +273,18 @@ slices and audio are not part of the library yet.
 
 ## Command encryption
 
-`rtc/command.py` **[app]**. Commands and the station's replies and notifications are
+`rtc/command.py` **[app]**. Commands and the station's notifications are
 AES-128-GCM with the AAD `eufy security` under the call's media key, the station's
 `crypto_key`. Where that key comes from is **[open]**: a HomeBase 3's CALL 200 carries no
 `crypto_key`, only its `sdp_info`, so the first 16 bytes of that answer's content key
 are the inferred key (`media_key`). A command is the XZYH frame with header
 byte 0x0a set to 10, byte 0x0d to 1 and the length to the new body, the body replaced
 by `tag[16] | iv[12] | u32 counter | ciphertext`; the counter counts the call's commands
-and is not authenticated. A reply carries the same wrapper after its frame header, a
-notification `tag | iv | ciphertext`. A station keeps its previous key usable across a
-key change, so the client tries the current key, then the previous one.
+and is not authenticated. A command without a body is not sealed: its 16-byte header
+goes alone, in clear. A notification carries `tag | iv | ciphertext` after its frame
+header; the station's acknowledgement of a command is not encrypted. A station keeps its
+previous key usable across a key change, so the client tries the current key, then the
+previous one.
 
 ## Command channel
 
@@ -332,15 +342,93 @@ KCP has sent a segment 20 times without an acknowledgement (the peer went away) 
 channel ends with `CommunicationError`. The eufy app can also run this channel over
 QUIC, chosen per call as [Session](#session) says **[app]**; only KCP is implemented.
 
+## Station link
+
+`rtc/link.py` `RtcLink` is the station session's link (`StationLink`, the role the P2P
+link plays for PPPP) for a station the eufy app reaches only over WebRTC **[app]**. The
+station session above it (requests, replies, parameters, history, events, the
+supervisor) is the same as over P2P; only the link differs:
+
+- **connect**: starts the `RtcSession` and waits for its data channel; while the
+  session is reconnecting by itself, waits for that (at most 60 s, a library bound). The
+  command identity (the station owner's account id and the user name the commands
+  carry) comes from the cloud, as for P2P; no P2P keys are loaded.
+- **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
+  subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
+  [Command encryption](#command-encryption) says; a command without a body goes clear.
+  Whether a command is sealed follows the station's NOTIFY frames: sealed until the
+  first one, then as that frame was (a clear frame: clear commands). Once a frame has
+  authenticated under the media key, sealing stays on for the link, across reconnects. A
+  string command (1132, 1215-1217, 1414) carries a 128-byte public-key field after its P2P
+  body, zero-filled; a recording's playback (1025) raises `UnsupportedError`. The other
+  route, commands carried in RTCP APP packets on the media call
+  ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
+  implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
+  with neither a receipt nor an ACK does not apply.
+- **scalar settings** (the four scalar forms of [commands.md § Frame
+  forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each
+  goes with frame type = the command id and its P2P body in clear inside the link's seal
+  (no ECB, no static key on this link): a station scalar (`ECB_STATION_CMDS`, the 1224
+  guard-mode scalar among them) header channel 255, body `u32 value, char[128] owner id`
+  (132 bytes); a channel + value command (`ECB_CHANNEL_VALUE_CMDS`) the caller's channel,
+  `u32 channel, u32 value, char[128] owner id` (136 bytes); a value command (1249-1252)
+  the caller's channel, `u32 value, char[128] owner id`; a channel + value command
+  without an owner id (1013, 1202, 1205, 1206) the caller's channel, `u32 channel, u32
+  value` (8 bytes). The station's acknowledgement of the command is its result (an empty
+  body 0, else its first `int32le`), as the eufy app reads it.
+- **guard mode** (T9000, T8N00, T7000, T8040): declared (eufy app), not verified on
+  hardware. The arm goes as the 1350 payload with sub-command 1224 (`mode_type`) on the
+  data channel, route 0, sealed as the connection's commands are; the result and the mode
+  come back as over P2P. The 1224 station scalar (`scalar=True`) goes as **scalar
+  settings** above says.
+- **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
+  app writes it on both links: a 1350 command to the station itself names the session's
+  `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every
+  WebRTC-only model, all addressed as stations); the parameter query, a JSON-text frame
+  other than 1204 and 1271, a string command and an empty-body query carry 255
+  (`STATION_HEADER_CHANNEL`); a command to a device names the device's channel.
+- **inbound**: a COMMAND message is the station's acknowledgement of a command and reaches
+  the session on its request channel as it came, never decrypted: an empty body is code 0,
+  any other body's first `int32le` is the code; a body of 1 to 3 bytes is no
+  acknowledgement and is dropped. On the request channel a frame only settles a command's
+  receipt (or answers a query whose reply is the acknowledgement's body, such as the
+  SD-card query 1144): it is never read as JSON, a guard-mode report or station state. A
+  NOTIFY message (station state, events, parameter dumps, command results) reaches the
+  session on its state channel, opened when header byte 0x0a is 10: a sealed frame is
+  authenticated (`SecurityEvent.authenticated`), a clear one is not, and a clear one on a
+  link that has seen an authenticated frame is dropped. Only the request channel carries
+  receipts. Before the link's first authenticated frame nothing tells a forged clear
+  NOTIFY from a station that sends clear: one that arrives first turns the connection's
+  commands clear and is taken unauthenticated, until a sealed frame authenticates (the
+  eufy app decides it from a per-model list the library does not copy). A frame that does
+  not decode or open is counted (`SessionStats.dropped_undecodable`) and dropped; any
+  other message type is ignored.
+- **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
+  of its message; that is transport delivery, never success: only the station's
+  acknowledgement or result settles a command, as over P2P.
+- **loss**: a lost data channel fails the session's waiting requests at once
+  (`StationUnreachableError`) and marks the station disconnected; the `RtcSession`
+  reconnects on its own schedule, and the session's next connect adopts the new
+  connection and reads the parameters again.
+- **not applicable**: the P2P-only operations (live view, recording download and
+  playback with its 1025 string command, the snapshot trigger) raise `UnsupportedError`
+  before anything is sent; the session's P2P fields (host, DID, connect path) read None.
+  `SessionStats.connects_by_path` counts its connects under `webrtc`.
+
+The station's parameter dump is asked after link-up, as over P2P; the session waits for
+no unasked frame. The station link is declared from the eufy app and not verified on
+hardware.
+
 ## Open
 
 - media from a device the station serves over WebRTC (ICE, SDES-SRTP, the in-frame
   encryption) and a successful live open;
+- the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
+  and body, a notification over the data channel, which stations send their frames
+  clear;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
-- a command reply on the data channel;
 - the source of the command media key (the answer's `sdp_info` content key is inferred);
 - this client and session against hardware (only a probe client has run the sequence);
-- a station transport that uses the session, and commands over the data channel;
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
   runs did).

@@ -24,7 +24,7 @@ from ..messages import (
 from ..xzyh import Frame, FrameType
 
 if TYPE_CHECKING:
-    from . import P2PCredentials
+    from . import CommandIdentity
 
 _RECORDING_COMMANDS = frozenset({CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW})
 
@@ -87,9 +87,11 @@ class Inbound:
         return self._result_slot
 
     def alarm_mode(self) -> int | None:
-        """The guard mode of a 0x047F report, decoded at most once."""
+        """The guard mode of a 0x047F report, decoded at most once; None for a command
+        receipt."""
         if not self._mode_done:
-            self._mode = self._session._decode_alarm_mode(self.frame)
+            receipt = self.receipt() is not None
+            self._mode = None if receipt else self._session._decode_alarm_mode(self.frame)
             self._mode_done = True
         return self._mode
 
@@ -105,7 +107,7 @@ class RequestCore(Protocol):
 
     async def async_connect(self) -> None: ...
 
-    def _require_creds(self) -> P2PCredentials: ...
+    def _require_creds(self) -> CommandIdentity: ...
 
     def _station_msg(
         self,

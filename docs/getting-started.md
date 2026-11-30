@@ -33,8 +33,13 @@ uv add eufy-home-security                            # or: pip install eufy-home
 uv add "eufy-home-security[mqtt]"                    # with the MQTT transport (Wi-Fi locks)
 ```
 
-A station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040) is not
-served yet; [how-to/diagnose-rtc.md](how-to/diagnose-rtc.md) shows how to help test it.
+A station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040) is served
+only on request: install the `rtc` extra (`uv add "eufy-home-security[rtc]"`) and pass
+`EufySecurity(..., rtc=True)` (CLI `--rtc`). Its commands, settings, guard mode, parameters,
+history and events then run over the library's WebRTC link (no media yet); that link is declared
+from the eufy app and not verified on hardware. Otherwise the station is skipped
+(`eufy.skipped_devices`, reason `rtc_unavailable`);
+[how-to/diagnose-rtc.md](how-to/diagnose-rtc.md) shows how to help test it.
 
 ## Log in and read a station
 
