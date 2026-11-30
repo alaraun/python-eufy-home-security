@@ -596,6 +596,21 @@ class MqttAccountRequiredError(UnsupportedError):
     :meth:`~.client.EufySecurity.use_mqtt`. Raised before anything is sent."""
 
 
+class ServedByOtherAccountError(UnsupportedError):
+    """Another account of the process serves the device (see
+    :class:`~.identity.StationClaims`), so this client sends it nothing; raised before
+    anything is sent.
+
+    ``account`` names the account that serves it (as the claims name it:
+    :class:`~.client.EufySecurity` uses its normalised e-mail); None while no account holds
+    it, until this client's next discovery claims it. The message never names the account.
+    """
+
+    def __init__(self, message: str, *, account: str | None, device_sn: str | None = None) -> None:
+        super().__init__(message, device_sn=device_sn)
+        self.account = account
+
+
 class ModeInUseError(UnsupportedError):
     """A guard mode cannot be changed or removed while it is in use.
 

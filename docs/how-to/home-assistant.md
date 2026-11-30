@@ -529,7 +529,8 @@ the flow before the user enables one.
 - Store the answer as `entry.options["stations"] = {serial: "local" | "remote"}` and pass
   it back as `EufySecurity(stations={sn: Reach(value) for sn, value in …})`. A station
   missing from it is left out: the library builds nothing for it, does not claim it
-  from other accounts, and drops its push events.
+  from other accounts, and drops its push events; a lock paired to it keeps no state and
+  takes no command on this entry (`served_by` `none`).
 - Then the network step, for the local stations only.
 
 **Options flow:** the same step, run again with a fresh `async_station_choices()`.
@@ -1805,18 +1806,22 @@ station's session is writable only while this client runs that station. A lock o
 MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
 [protocol/mqtt.md](../protocol/mqtt.md#which-devices)); `writable` does not follow the
 account's connection, so it holds while the account starts or after a failed start, and
-a command then raises `CommunicationError`. Give the `lock` entity lock and unlock where
+a command then raises `CommunicationError`. A lock paired to a station the inclusion
+leaves out is writable on neither path. Give the `lock` entity lock and unlock where
 `writable`, and make it read-only otherwise.
 
 `await eufy.async_lock(device_sn)` / `async_unlock(device_sn)` send the command over that
 path and return the `LockState` once the lock reports the asked state, never on an
 acknowledgement ([protocol/locks.md](../protocol/locks.md#commands)). Before sending they
 raise `GuestAccessError` (the account is a guest of the lock), `UnsupportedError` (no
-route the library sends, no member record for the lock in the cloud's device list, or no
-cloud user id before the first login), `MqttAccountRequiredError` (an MQTT lock: call
+route the library sends, no member record for the lock in the cloud's device list, no
+cloud user id before the first login, or a lock paired to a station the inclusion leaves
+out), `MqttAccountRequiredError` (an MQTT lock: call
 `eufy.use_mqtt(account)` with the account's `EufyMqttAccount`), `CommunicationError`
-(the account runs no connection for the lock now: not started, starting or stopped) or
-`DeviceBusyError` (a command for that lock still waits). After sending they raise
+(the account runs no connection for the lock now: not started, starting or stopped),
+`ServedByOtherAccountError` (another account of this Home Assistant serves the lock,
+`served_by` `other_account` below; `err.account` names it, None while no account holds
+it) or `DeviceBusyError` (a command for that lock still waits). After sending they raise
 `CommandRejectedError` (`err.code`; -151 is a refused sequence number),
 `LockNotMovedError` (`err.state`: jammed or stopped between positions) or
 `DeviceTimeoutError`. Every one of them imports from
@@ -1884,23 +1889,24 @@ another state than the lock's last status or parameter report, dated no later th
 shown, but the two may have come in either order: until the reading takes its next report
 (another push of the same kind leaves the order unknown too), a lock or unlock command is
 sent even when the reading already is the asked state, and such a push does not confirm a
-command waiting for its state. So on a lock whose clock runs behind and that sends no report
-of its own after a command, the command can end unconfirmed (`DeviceTimeoutError`) though
-the lock moved, as the push that would confirm it is dated before the lock's last report.
-The lock's own status report is always taken; a parameter value is taken when it differs
-from the lock's last value (the last status report's code included), and also when it
-repeats but dates from after the push the state came from. So the next dump after a push
+command waiting for its state. So on a lock whose clock runs behind and that sends no
+report of its own after a command, the command can end unconfirmed (`DeviceTimeoutError`)
+though the lock moved, as the push that would confirm it is dated before the lock's last
+report. The lock's own status report is always taken; a parameter value is taken when it
+differs from the lock's last value (the last status report's code included), and also when
+it repeats but dates from after the push the state came from. So the next dump after a push
 replaces it, and `jammed`, which only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
 replaces a dated reading. Keep `state` (and `raw`) as attributes when the entity maps
-passage and privacy mode to unlocked and locked.
-A lock that no station of this client serves has no `station.lock_state`; the client
-keeps its reading (`eufy.lock_state`) from the device list's copy, pushes about it and,
-served through `use_mqtt`, its MQTT status reports, with `LockStateChanged.station_sn`
-None. A lock that is its own station takes its MQTT status reports into its station's
-reading.
+passage and privacy mode to unlocked and locked. A lock that no station of this client
+serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_state`) from
+the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
+reports, with `LockStateChanged.station_sn` None (none for a lock another account serves:
+`served_by` `other_account` below, nor for a lock paired to a station the inclusion leaves
+out). A lock that is its own station takes its MQTT status
+reports into its station's reading.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`
@@ -1911,16 +1917,40 @@ it included), then `mqtt`, then `remote`, else `none`:
 
 | `served_by` | the device | entities from this entry |
 |---|---|---|
-| `other_account` | its station (or itself) is one another account of the process serves (`eufy.stations_served_elsewhere`) | none: that account's entry builds them |
-| `mqtt` | a lock (graded `Capability.LOCK`) the MQTT selection serves ([protocol/mqtt.md](../protocol/mqtt.md#which-devices)) that is not in `skipped_devices`: a Wi-Fi lock without a P2P id, or one paired to a station that is not on the list, that the library does not build (WebRTC only without the WebRTC link, a P2P id that does not parse) or that is included as remote, or a lock that is itself a station included as remote | a `lock` entity on its own device (no station of this entry to link to), state from `eufy.lock_state` and `LockStateChanged` (`station_sn` None), lock and unlock per `eufy.lock_control`; a command needs `eufy.use_mqtt(account)` with a running `EufyMqttAccount` (the `mqtt` extra), else it raises `MqttAccountRequiredError` |
+| `other_account` | another account of the process serves it: it is a lock the `mqtt` row would take, paired to no station this entry's account holds, whose claim another account holds, with the station it is paired to or by itself (below); or any other device whose station (or itself) is in `eufy.stations_served_elsewhere` | none: that account's entry builds them. This client keeps no lock state for such a lock (`eufy.lock_state` None, no `LockStateChanged`), drops its pushes and refuses its commands with `ServedByOtherAccountError` |
+| `mqtt` | a lock (graded `Capability.LOCK`) the MQTT selection serves ([protocol/mqtt.md](../protocol/mqtt.md#which-devices)) that is not in `skipped_devices`: a Wi-Fi lock without a P2P id, or one paired to a station that is not on the list, that another account holds without listing the lock (below), that the library does not build (WebRTC only without the WebRTC link, a P2P id that does not parse) or that is included as remote, or a lock that is itself a station included as remote | a `lock` entity on its own device (no station of this entry to link to), state from `eufy.lock_state` and `LockStateChanged` (`station_sn` None), lock and unlock per `eufy.lock_control`; a command needs `eufy.use_mqtt(account)` with a running `EufyMqttAccount` (the `mqtt` extra), else it raises `MqttAccountRequiredError` |
 | `remote` | its station (or itself) is included as remote (`eufy.remote_stations`) and it is no lock the `mqtt` row takes | as for the remote station's devices: cloud pushes only |
-| `none` | nothing: a device in `skipped_devices` (an MQTT device that is no lock, a chime, among them), or a station left out by the inclusion and its devices | none |
+| `none` | nothing: a device in `skipped_devices` (an MQTT device that is no lock, a chime, among them), or a station left out by the inclusion and its devices | none. This client keeps no lock state for a lock paired to a station left out (`eufy.lock_state` None), and `eufy.lock_control` says it is not writable, so its commands raise `UnsupportedError` |
 
-Station claims cover stations only: a lock that is no station and that two accounts of
-one Home Assistant both list reads `mqtt` on both clients. Build its entity once across
-the entries, from the entry whose `CloudDevice.account_is_owner` is true for it (or the
-first entry that lists it, when no owner account is set up), and start that account's
-`EufyMqttAccount` for it.
+A lock paired to no station of the list (a Wi-Fi lock) that several accounts of one Home
+Assistant list is claimed like a station (`StationClaims`, [§ A station that several
+accounts can see](#a-station-that-several-accounts-can-see)): it reads `mqtt` on exactly
+one entry's client and `other_account` on the others. A lock paired to a station goes with
+that station when the account that holds the station's claim lists the lock too: that
+entry serves it, whichever entry discovered first, and the lock's owner account does not
+take it over. There the lock is one of the station's devices when the station is built,
+and an `mqtt` row on its own device when the station is included as remote; an entry that
+lists the lock but not the station, or does not build it (such as a station reached only
+over WebRTC without the WebRTC link), reads `other_account`. When the station's account
+does not list the lock (its HomeBase is shared to it without the lock), or nobody holds
+the station's claim (or the lock has no station), the lock is claimed by itself: the owner
+account's client (`CloudDevice.account_is_owner`) serves it, else the first to discover
+it. That includes an entry that lists the station too while another entry holds the
+station's claim: it reads `mqtt` for the lock and `other_account` for the station and its
+other devices. Build the `lock` entity on the entry where `served_by` is `mqtt`, and start
+that account's `EufyMqttAccount` for it; nothing on the others. A client that loses a
+lock it holds by itself (to the owner's account, or to the station's account once its
+list names the lock) reads `other_account` at once, and `on_change` asks for its reload.
+A client that holds the lock with its station (built or remote) and loses the station to
+the station's owner account keeps the station until its reload, as for any station
+([§ A station that several accounts can see](#a-station-that-several-accounts-can-see)),
+and with it the lock: until then another entry may serve the lock too. When the serving
+entry unloads or its device list no longer names the lock (or the station moves to an
+account that does not list the lock), the waiting entries are asked to reload and the next
+discovery hands the lock over. A lock or unlock command over MQTT still waiting on the
+client that loses the lock takes no more of the lock's reports and ends in
+`DeviceTimeoutError`, though the lock may have moved; the reload that follows shows the
+lock's state on the entry that serves it.
 
 ### Garage doors
 
@@ -3586,6 +3616,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `DoorStateUnknownError` (an `UnsupportedError`) | a garage door's state is unknown, so open and close were refused; nothing was sent. `raise HomeAssistantError` and offer the operate action (`operate=True`) separately |
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
+| `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it. Not a reauth and not a kick-out: no login was attempted and none helps by itself. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |
 | any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, or for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
@@ -3704,16 +3735,22 @@ be per host; a login hold-off stays with its own account.
   `on_change(account)`. Reload that entry. The account is the normalised e-mail, which
   is why the entry's `unique_id` must be exactly that. An account keeps its sessions
   until it is reloaded.
+- a lock paired to no station of the list (a Wi-Fi lock served over MQTT) is claimed by
+  the same rule; it is also released when the serving account's device list no longer
+  names it ([§ Locks](#locks), `served_by` `other_account`). A lock paired to a station
+  goes with that station's claim instead when the station's account lists the lock too;
+  else an account that lists the station and waits for it claims the lock by itself too.
 
-Create devices and entities only for `eufy.stations` and their `sub_devices`, never for
-`stations_served_elsewhere`.
+Create devices and entities only for `eufy.stations` and their `sub_devices`, and for the
+locks of `eufy.unserved_devices` whose `served_by` is `mqtt`; never for
+`stations_served_elsewhere` nor for a device whose `served_by` is `other_account`.
 
 ### Device and entity ids
 
 Since Home Assistant Core 2026.8, a device belongs to exactly one config entry and its
 identifiers are unique only within that entry. Entity unique ids stay unique across
 the whole integration. The claim above makes sure only one entry registers a
-station's serials, so the ids below never collide between accounts:
+station's serials (or a lock's), so the ids below never collide between accounts:
 
 | registry item | value |
 |---|---|

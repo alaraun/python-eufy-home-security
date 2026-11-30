@@ -43,8 +43,23 @@ does not parse) is never in `EufySecurity.skipped_devices`.
 built station of the client serves with `served_by` `mqtt`: those, a lock paired to a
 station included as remote and a lock that is itself a station included as remote (MQTT is
 checked before remote), unless its station is one another account serves or the inclusion
-left out. A selected device that is no lock (a chime) is skipped like any other device
-without a station.
+left out. A lock paired to a station the inclusion leaves out reads `none`: the client
+keeps no state for it and refuses its commands with `UnsupportedError`. A selected device
+that is no lock (a chime) is skipped like any other device without a station.
+
+Several accounts in one process (one `StationClaims` shared by their clients) serve each
+such lock from one account only. A lock paired to a station goes with that station's claim
+when the account holding it lists the lock too: that account serves it, whichever
+discovered first. Any other lock (its station's account does not list it, nobody holds the
+station, or it has none) is claimed by itself, like a station, also by an account that
+lists the station and waits for it (it serves the lock while the station's account serves
+the station): the owner account's client serves it, else the first to discover it. The
+others read `served_by` `other_account`, keep no state for it, drop its status reports and
+pushes, and refuse its commands with `ServedByOtherAccountError`
+([locks.md](locks.md#commands)); a command already waiting on a client that loses the lock
+ends in `DeviceTimeoutError`. A claim is given up when the serving client closes or its
+device list no longer names the lock, and a claim held with a station when the station
+moves to an account that does not list the lock; the waiting accounts are told to rebuild.
 
 With no MQTT device on the account the app asks for no certificate and opens no
 connection; the library does the same.
