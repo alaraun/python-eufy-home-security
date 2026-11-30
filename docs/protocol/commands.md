@@ -15,8 +15,7 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
  "cmd": 1224,
  "mChannel": 255,
  "mValue3": 0,
- "payload": {"mode_type": 1, "user_name": "home-assistant"},
- "transaction": "1700000000000"}
+ "payload": {"mode_type": 1, "user_name": "home-assistant"}}
 ```
 
 | field | meaning |
@@ -26,11 +25,29 @@ Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes
 | `mChannel` | sub-device channel, 255 = station. A command to the station itself names the same channel here and in subheader byte 2, as the app does ([p2p-transport.md](p2p-transport.md#subheader)): 255 for a HomeBase-class station (the examples below), a standalone device's own channel (normally 0; −1 when the cloud gives none), its setting writes included. A HomeBase 3 answers its station-level commands the same with 0. |
 | `mValue3` | scalar slot. No verified payload-object command reads it. The media commands set it to the command id. |
 | `payload` | an object for nearly every command. **A list for `1308`.** |
-| `transaction` | optional string, usually epoch milliseconds, echoed in replies |
 | `mValueStrSub`, `mValue5` | sent by the app on media commands only ([media.md](media.md)) |
 
 Serialize compactly (no spaces). This is the app's command shape
 **[app]**, byte-for-byte what the app sends for arming **[verified]**.
+
+### The request's `transaction` **[declared: app; verified on a HomeBase 3]**
+
+A request the app sends through its request client (every handler request, the storage
+query, the event database, the image fetch) carries an id, epoch milliseconds as a
+string, which the client puts into the request's parameters. Where it lands follows from
+the payload's shape:
+
+| payload | `transaction` | example |
+|---|---|---|
+| an object (the request's parameters) | the payload's last member (one already among the parameters keeps its place and takes the id); none on the bean | `{"account_id": <owner>, "cmd": 1307, "mChannel": 255, "mValue3": 0, "payload": {"cmd": 11001, "version": 0, "mChannel": 255, "transaction": "<ms>"}}` |
+| a list (`1308`) | none anywhere | [image fetch](#image-fetch-1308-verified) |
+| a media command, whose request is the bean itself | the bean's last member | [media.md](media.md) |
+| a lock command (1940, 1961 with a plain or a sealed payload, 1930) | none in the app's form; the library sends it as the bean's last member until the app's form is checked on a lock **[library; not tested on a lock]** | [locks.md](locks.md) |
+
+The arm (1224) above comes from the app's mode switch, which carries no `transaction`.
+The station echoes an event-database request's id in its reply. A HomeBase 3 answered
+the storage query (id in the payload) and the image fetch (no id) as it answered them
+with the id at the bean's top level.
 
 ## What counts as success
 
@@ -549,7 +566,7 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
 
 ```json
 {"account_id": "<owner user id>", "cmd": 1308, "mChannel": 255, "mValue3": 0,
- "payload": [{"file": "/zx/hdd_data0/Camera00/<...>/snapshort.jpg"}], "transaction": "<any>"}
+ "payload": [{"file": "/zx/hdd_data0/Camera00/<...>/snapshort.jpg"}]}
 ```
 
 Reply: `0x051C`, ECB-tagged, `{"file": "<path>", "content": "<base64>"}`. The base64
@@ -1024,8 +1041,7 @@ Accessories start with 1826 and stop as their handlers do, behind every station 
 the T8970 siren and the T8920 water and freeze sensor with 1871; the T90R0 indoor siren,
 the T90G0 glass-break sensor and the T90S0 smoke sensor with 61017. The class is read from
 the data: a device whose start requests use neither 1201 nor 1202
-(`DeviceAlarms.alarm_test`). Every other 1350 command keeps `transaction` at the bean's
-top level.
+(`DeviceAlarms.alarm_test`).
 
 **The accessory alarm is the app's alarm test**, a short sound of the accessory alone
 (about 5-6 s; the station ends it by itself and reports a device-siren frame `(0, 0)` on
@@ -1263,6 +1279,9 @@ A standalone device takes many commands inside XZYH type `0x06A4` (1700
 <sub-command>, "data": {…}}`. It answers with a receipt of type `0x06A4` and, for a query,
 a 1351 notify whose `cmd` is the sub-command. Which command a device takes this way comes
 from the app's handler for its model ([thing-models.md](../reference/thing-models.md)).
+The app's request client puts the request's `transaction` (epoch milliseconds as a
+string) into `data` as its last member; the library sends the wrapper without one
+**[declared: app; the library's form verified on a T8170]**.
 Where the app reaches the device over WebRTC
 ([media.md](media.md#webrtc-or-p2p-declared-eufy-app)) it sends these commands over WebRTC
 too, and the library sends none of the live, pan/tilt, preset or zoom ones there
