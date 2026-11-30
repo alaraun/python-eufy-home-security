@@ -311,14 +311,14 @@ does not infer the triggering device.
 ### Device alarm state
 
 `Station.device_alarm_on(device_sn)` and `DeviceAlarmChanged(station_sn, device_sn, on,
-alarm, event_type, at)` give a device's own alarm (the eufy app's alarm button), for
+alarm, event_type, alarm_test, at)` give a device's own alarm (the eufy app's alarm button), for
 every device whose `device_alarms` is not empty **[declared: app]**. Which frame reports
 it follows the command the model's handler sends for it
 ([commands.md § Device siren](commands.md#device-siren-declared-app)):
 
 | alarm request | state from | channel |
 |---|---|---|
-| 1202 `SET_DEVS_TONE_FILE`, or an accessory's 1826 | the siren frames (`0x04B2`), counted down; for an accessory's alarm test also the library's own start and stop receipts (on until the off frame `(0, 0)`, the stop's receipt or `ALARM_TEST_EXPIRY_S`) | the device's |
+| 1202 `SET_DEVS_TONE_FILE`, or an accessory's 1826 | the siren frames (`0x04B2`), counted down; for an accessory's alarm test also the library's own start and stop receipts (on until the off frame `(0, 0)`, the stop's receipt or `ALARM_TEST_EXPIRY_S`; a stop's receipt never ends an on state a siren frame set) | the device's |
 | 1201 `SET_TONE_FILE` | the station's alarm (`AlarmChanged`, `Station.alarming`) | any: the tone's start and end may name different channels |
 
 - None before the first report, for a paired device without a channel and after
@@ -339,6 +339,12 @@ it follows the command the model's handler sends for it
   … per model), None for any other type (25: a detection's siren) and when off.
 - The frames do not say which client sounded a manual alarm (the library and the app
   send the same request), so the event carries no source.
+- `alarm_test` is True for a change that comes from an accessory's alarm test this
+  library sent rather than from a frame: its start's receipt (on: the short test is
+  running, not a siren sounding for an alarm), its stop's receipt and its expiry (off).
+  The receipt sets the state even when the call is cancelled after the station took the
+  request. An off frame `(0, 0)` that ends the test, and every frame-driven change, carry
+  False; an on frame during the test takes the state over without an event.
 
 ### Alarm lifecycle
 

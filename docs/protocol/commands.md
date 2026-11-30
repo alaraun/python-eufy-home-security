@@ -1035,8 +1035,10 @@ every command's does (`CommandRejectedError`, -108 `CommandUnsupportedError`), a
 without a receipt raises `CommandNotAppliedError`. A `0x0547` reply or a device-siren frame
 in the asked state that arrives before the receipt returns `APPLIED`. `device_alarm_on`
 reads the test on from the start's receipt until the station's off frame on that channel,
-the stop's receipt, or `ALARM_TEST_EXPIRY_S` (15 s); a siren frame reading on keeps its own
-countdown.
+the stop's receipt, or `ALARM_TEST_EXPIRY_S` (15 s), also when the call is cancelled after
+the receipt; `DeviceAlarmChanged` marks these changes `alarm_test`. A state a siren frame
+set (an automation's or a mode's alarm on the accessory) stays with the frames: a test
+start keeps its countdown, and the stop's receipt leaves it on.
 
 A contributor reported on a HomeBase 2 (T8010) with a T8970 that 1826 sounds one short
 alarm test and 1871 stops a sounding test, both on the siren's channel, each answered with

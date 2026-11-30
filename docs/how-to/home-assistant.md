@@ -1715,13 +1715,13 @@ trigger, `turn_off` → stop, offer the choices as tones, and take `is_on` from
 `device_alarm_on(sn)`, refreshed on `DeviceAlarmChanged` and read again on (re)connect
 and on `StationStateChanged` (a device list change can move a device's channel).
 
-`DeviceAlarmChanged(station_sn, device_sn, on, alarm, event_type, at)` is emitted once per
-transition, whoever sounded or stopped the alarm (this library, the eufy app, a
-detection, a timeout, a disarm); the state is set before it is emitted. `alarm` names the
-choice whose request sends the reported type (a manual alarm), None for a detection's
-siren and when off. A device counts as off before its first report, so the `[0, 0]`
-frames an arm or disarm sends emit nothing. The state comes from the frames the eufy app
-reads (declared: eufy app, not verified on hardware):
+`DeviceAlarmChanged(station_sn, device_sn, on, alarm, event_type, alarm_test, at)` is
+emitted once per transition, whoever sounded or stopped the alarm (this library, the
+eufy app, a detection, a timeout, a disarm); the state is set before it is emitted.
+`alarm` names the choice whose request sends the reported type (a manual alarm), None
+for a detection's siren and when off. A device counts as off before its first report, so
+the `[0, 0]` frames an arm or disarm sends emit nothing. The state comes from the frames
+the eufy app reads (declared: eufy app, not verified on hardware):
 
 - a device whose alarm request is 1202 (most cameras behind a HomeBase) or an
   accessory's 1826: the device-siren frame on its channel, as the app counts it down: on
@@ -1729,15 +1729,20 @@ reads (declared: eufy app, not verified on hardware):
   ignored; an on state reads off by itself (`event_type` None) a little after its time
   left runs out without an end frame, also across a dropped session. A parameter dump
   does not count. An accessory's alarm test also reads on from the receipt of this
-  library's start (`alarm` and `event_type` None) until the station's off frame on its
-  channel (the test ended), the stop's receipt, or 15 s (`ALARM_TEST_EXPIRY_S`);
+  library's start (`alarm` and `event_type` None, `alarm_test` True) until the station's
+  off frame on its channel (the test ended), the stop's receipt, or 15 s
+  (`ALARM_TEST_EXPIRY_S`). The stop's receipt ends only that test: an on state a siren
+  frame set (an automation's or a mode's alarm sounding the accessory) stays on;
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of
   the station changes with it.
 
 No `source` is given: a manual alarm from this library and from the eufy app send the
-same request and are reported by the same frame.
+same request and are reported by the same frame. `alarm_test` is True only for a change
+that comes from an accessory's alarm test this library sent (its receipts or its
+expiry): show such an on state as "alarm test running" (an attribute, an icon), not as
+"siren sounding".
 
 A HomeBase's own serial is its station siren: it offers sound only where the app's
 choices all send the request of `async_trigger_alarm` (refused where that is); choices
