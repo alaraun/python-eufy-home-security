@@ -449,6 +449,15 @@ class LockStates:
         self._hold_expiry.clear()
 
 
+def is_graded_lock(device_sn: str) -> bool:
+    """Whether the model of ``device_sn`` is graded
+    :attr:`~..devices.capabilities.Capability.LOCK` (its file has a ``lock`` block). Reads the
+    model's file on its first call: off the event loop, or after the client loaded the
+    account's models."""
+    profile = profile_for_serial(device_sn)
+    return profile is not None and profile.support(Capability.LOCK) is not Support.UNKNOWN
+
+
 class StationLocks(LockStates):
     """The lock state of every device on a station graded
     :attr:`~..devices.capabilities.Capability.LOCK` (:class:`LockStates`): the lock-state
@@ -468,8 +477,7 @@ class StationLocks(LockStates):
         return self._station.serial
 
     def param_of(self, device: CloudDevice) -> int | None:
-        profile = profile_for_serial(device.device_sn)
-        if profile is None or profile.support(Capability.LOCK) is Support.UNKNOWN:
+        if not is_graded_lock(device.device_sn):
             return None
         read = lock_state_read(self._station._product_code(device.device_sn))
         if read is None:
@@ -505,8 +513,7 @@ class ListedLocks(LockStates):
         return self._devices()
 
     def param_of(self, device: CloudDevice) -> int | None:
-        profile = profile_for_serial(device.device_sn)
-        if profile is None or profile.support(Capability.LOCK) is Support.UNKNOWN:
+        if not is_graded_lock(device.device_sn):
             return None
         read = lock_state_read(product_code_of(device.raw.get("device_new_pn"), device.device_sn))
         return None if read is None else read.param_for(standalone=True)
