@@ -357,6 +357,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     quick.add_argument("--json", action="store_true", help="for list: machine-readable output")
 
+    alarm = command(
+        "device-alarm", "list a device's own alarm choices (siren, light), or start or stop one"
+    )
+    alarm.epilog = (
+        "trigger and stop sound or silence the device. To record what the station answers, "
+        f"add the global -vv --wire: {PROG} -vv --wire device-alarm trigger --device SN "
+        "2> alarm.log (without --secrets the log carries no secret or identifier)."
+    )
+    alarm.add_argument(
+        "action",
+        nargs="?",
+        choices=("list", "trigger", "stop"),
+        default="list",
+        help="list the choices (default), or start or stop one",
+    )
+    alarm.add_argument("--device", metavar="SN", required=True, help="the device's serial")
+    alarm.add_argument(
+        "--choice",
+        metavar="N",
+        type=int,
+        help="for trigger and stop: the choice's number from the list (default: the one the "
+        "eufy app preselects)",
+    )
+    alarm.add_argument("--json", action="store_true", help="machine-readable output")
+
     diagnose = command(
         "diagnose",
         "read-only report for testers: `rtc` probes the station's WebRTC link (needs the rtc extra)",
@@ -418,6 +443,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("quick-response list takes no --voice")
         if args.voice is not None and args.voice not in VOICE_IDS:
             parser.error("quick-response --voice must be a 32-bit integer")
+    if args.command == "device-alarm":
+        from ..devices.device_alarm import DeviceAlarm  # noqa: PLC0415 - the one definition
+
+        if args.action == "list" and args.choice is not None:
+            parser.error("device-alarm list takes no --choice")
+        if args.choice is not None and args.choice not in {a.value for a in DeviceAlarm}:
+            named = ", ".join(f"{a.value} ({a.name})" for a in DeviceAlarm)
+            parser.error(f"device-alarm --choice must be one of {named}")
     if args.command == "monitor" and args.no_push and args.no_p2p:
         parser.error("--no-push and --no-p2p together leave nothing to monitor")
     if not 0 <= args.local_port <= MAX_PORT:

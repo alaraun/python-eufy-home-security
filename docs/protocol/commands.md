@@ -1019,10 +1019,11 @@ reported that on a HomeBase 2 (T8010) with a T8970, 1826 sounds one short alarm 
 `transaction` member the library does not send ([reported by
 users](../reference/hardware-verification.md#reported-by-users), not verified). Whether
 that station answers with a `0x0547` reply or a device-siren frame is not known, and a
-receipt alone is not success; a log of a trigger and a stop with wire dumps ([debug
-logging](../how-to/debug-logging.md#wire-dumps)) would settle it. The app sends each
-request once; the library does not repeat 1826. Other stations and the other
-accessories: not verified on hardware.
+receipt alone is not success; a log of a trigger and a stop with wire dumps would settle
+it (the CLI's `eufy-security -vv --wire device-alarm trigger --device SN`, then `stop`;
+[debug logging](../how-to/debug-logging.md#wire-dumps), [CLI](../reference/cli.md)). The
+app sends each request once; the library does not repeat 1826. Other stations and the
+other accessories: not verified on hardware.
 
 ## Station configuration params **[app]**
 
