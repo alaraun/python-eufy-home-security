@@ -782,6 +782,27 @@ async def cmd_snapshot(ctx: Context) -> int:
     return await _with_station(ctx, action)
 
 
+async def cmd_quick_response(ctx: Context) -> int:
+    device: str = ctx.args.device
+    serial = await _pinned_station_serial(ctx)
+    async with await open_account(ctx, station_sn=serial) as eufy:
+        await eufy.async_login()
+        stations = await eufy.async_discover()
+        if not any(d.device_sn == device for station in stations for d in station.devices):
+            await eufy.async_discover(refresh=True)
+        shown = render.fmt_serial(device, ctx.show_serials)
+        if ctx.args.action == "play":
+            await eufy.async_play_quick_response(device, ctx.args.voice)
+            print(f"The station took quick response {ctx.args.voice} for {shown}")
+            return 0
+        responses = await eufy.async_quick_responses(device)
+        if ctx.args.json:
+            print(json.dumps(render.quick_responses_json(responses), indent=2))
+        else:
+            print(render.render_quick_responses(responses, shown))
+        return 0
+
+
 async def cmd_monitor(ctx: Context) -> int:
     host_serial = await _pinned_station_serial(ctx)
     async with await open_account(ctx, station_sn=host_serial) as eufy:
@@ -951,6 +972,7 @@ COMMANDS: dict[str, Callable[[Context], Coroutine[Any, Any, int]]] = {
     "live": cmd_live,
     "recording": cmd_recording,
     "snapshot": cmd_snapshot,
+    "quick-response": cmd_quick_response,
     "monitor": cmd_monitor,
     "diagnose": cmd_diagnose,
 }

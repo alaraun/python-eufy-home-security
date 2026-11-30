@@ -1774,12 +1774,15 @@ class StationSession:
         ``DELIVERED`` on its receipt, since nothing else confirms it.
 
         A 1350 recipe (:attr:`RecipeCommand.SET_PAYLOAD`) is a ``DeviceMsgBean`` of its
-        sub-command and goes through :meth:`async_send_command`; a standalone T8170
-        receipts it and sends no result, so it returns ``DELIVERED`` after ``timeout``
-        (confirm by read-back).
+        sub-command. One answered by a notify returns that notify's payload as above (a
+        non-zero command receipt raises as above). Any other goes through
+        :meth:`async_send_command`; a standalone T8170 receipts it and sends no result, so
+        it returns ``DELIVERED`` after ``timeout`` (confirm by read-back).
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         if recipe.cmd == RecipeCommand.SET_PAYLOAD and recipe.sub_cmd is not None:
+            if recipe.result_from is not ResultFrom.CALLBACK:
+                return await self._run_notify_command(recipe, channel=channel, timeout=timeout)
             outcome = await self.async_send_command(
                 recipe.sub_cmd,
                 channel=channel,
@@ -1789,6 +1792,69 @@ class StationSession:
             return RecipeReply(outcome)
         async with self._recipe_lock:
             return await self._run_recipe(recipe, channel=channel, timeout=timeout)
+
+    async def _run_notify_command(
+        self, recipe: Recipe, *, channel: int, timeout: float
+    ) -> RecipeReply:
+        """Send the 1350 command of a notify-answered ``recipe`` to ``channel`` (the station
+        itself, 255: :attr:`command_channel`) and take the first 1351 notify naming its
+        :attr:`~Recipe.answer_cmd`; :class:`DeviceTimeoutError` without one. A notify whose
+        integer ``mChannel`` names another channel (neither the target nor its low byte,
+        the header's) answers another device's query and is skipped; one naming none is
+        taken."""
+        await self.async_connect()
+        creds = self._require_creds()
+        command = cast(int, recipe.sub_cmd)
+        target = self._command_channel if channel == STATION_CHANNEL else channel
+        named_target = (target, target & 0xFF)
+        body = device_msg(
+            creds.account_id,
+            command,
+            dict(recipe.params) if recipe.params else {},
+            channel=target,
+            transaction=str(int(time.time() * 1000)),
+        )
+
+        def match(inbound: Inbound) -> RecipeReply | None:
+            if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
+                if code != RECEIPT_TAKEN:
+                    raise _receipt_error(command, code)
+                return None
+            if inbound.type != FrameType.NOTIFY_PAYLOAD or (obj := inbound.json()) is None:
+                return None
+            if json_int(obj.get("cmd")) != recipe.answer_cmd:
+                return None
+            named = obj.get("mChannel")
+            if type(named) is int and named not in named_target:
+                _LOGGER.debug(
+                    "%s: recipe %s: skipped a notify for channel %d (asked %d)",
+                    self._log_name,
+                    recipe.identifier,
+                    named,
+                    target,
+                )
+                return None
+            payload = obj.get("payload")
+            return RecipeReply(
+                CommandOutcome.APPLIED, payload if isinstance(payload, Mapping) else {}
+            )
+
+        _LOGGER.debug(
+            "%s: recipe %s: cmd %d sub %d ch%d",
+            self._log_name,
+            recipe.identifier,
+            recipe.cmd,
+            command,
+            channel,
+        )
+        async with self._op(f"recipe {recipe.identifier}"):
+            reply = await self._request(
+                lambda: self._send_secure(body, dev_type=target),
+                match,
+                timeout=timeout,
+                label=f"recipe {recipe.identifier}",
+            )
+        return cast(RecipeReply, reply)
 
     async def _run_recipe(self, recipe: Recipe, *, channel: int, timeout: float) -> RecipeReply:
         if channel == STATION_CHANNEL:

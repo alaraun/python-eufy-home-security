@@ -25,7 +25,7 @@ from eufy_home_security.cli.config import UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
 from eufy_home_security.devices import model_settings
-from eufy_home_security.exceptions import LoginChallengeError
+from eufy_home_security.exceptions import LoginChallengeError, UnsupportedError
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p import pppp
@@ -33,7 +33,7 @@ from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.pppp import DISCOVERY_PORT
 from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.station import Station
-from eufy_home_security.testing import SYNTHETIC
+from eufy_home_security.testing import SYNTHETIC, FakeQuickResponses
 from eufy_home_security.testing.cloud import range_property, thing_description
 from eufy_home_security.testing.station import MEDIA_AUDIO, MEDIA_KEYFRAME, FakeStation
 
@@ -57,6 +57,7 @@ class StubCloud:
         self.scanned_codes: list[list[str]] = []
         self.session_replaced = StubCloud.replaced
         self.device_list_source = "fetched"
+        self.login_country: str | None = None
         StubCloud.emails.append(args[2])
 
     async def async_login(self, **kwargs: Any) -> None:
@@ -805,6 +806,49 @@ async def test_media_commands_write_playable_files(
     ]
     assert await run(argv, tmp_path) == 0
     assert still.read_bytes() == MEDIA_KEYFRAME
+
+
+DOORBELL = "T8214P2000054321"
+
+
+async def test_quick_response_lists_and_plays_a_doorbells_responses(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=DOORBELL,
+            device_type=5,
+            name="Door",
+            station_sn=SYNTHETIC.station_sn,
+            channel=1,
+        )
+    ]
+    fake.quick_responses[1] = FakeQuickResponses(
+        channel=1, voice_list=[{"voice_id": 3, "voice_name": "Hi", "voice_path": "/v/3.aac"}]
+    )
+    host = ["--host", "127.0.0.1"]
+    assert await run([*host, "quick-response", "--device", DOORBELL], tmp_path) == 0
+    out = capsys.readouterr().out
+    assert f"Quick responses on {DOORBELL}" in out
+    assert "     3  Hi" in out
+    argv = [*host, "--redact-serials", "quick-response", "list", "--device", DOORBELL, "--json"]
+    assert await run(argv, tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {"voice_id": 3, "name": "Hi", "path": "/v/3.aac"}
+    ]
+    argv = [*host, "quick-response", "play", "--device", DOORBELL, "--voice", "3"]
+    assert await run(argv, tmp_path) == 0
+    assert f"The station took quick response 3 for {DOORBELL}" in capsys.readouterr().out
+    assert fake.quick_responses[1].plays == [3]
+    assert not fake.quick_response_refused
+
+
+async def test_quick_response_for_a_device_no_station_serves_is_refused(
+    fake: FakeStation, tmp_path: Any
+) -> None:
+    with pytest.raises(UnsupportedError, match="served by no station"):
+        await run(["--host", "127.0.0.1", "quick-response", "--device", DOORBELL], tmp_path)
+    assert StubCloud.device_refreshes[-1] is True  # looked again before giving up
 
 
 async def test_storage_prints_the_apps_figures(

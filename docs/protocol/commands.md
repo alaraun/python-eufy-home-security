@@ -1316,6 +1316,54 @@ report of that door or of a new state, at most 300 s (`GARAGE_CONFIRM_TIMEOUT`) 
 take (then its last report again, as the app's wait ends), and meanwhile the next open or
 close of that door is sent whatever the last report says.
 
+## Quick responses (1350 / 6237, ECB 1706) **[declared: app]**
+
+A doorbell's quick responses are short recorded messages the doorbell plays to a
+visitor. The eufy app reads the list the device holds and plays one by its id; the
+library sends both as the device's handler does. Neither is verified on hardware.
+
+**Which devices.** The app offers the play action (`play_quickresponse_p2p`) where the
+device's thing description declares it and the action's `available_conditions` pass (any
+`__v` variant counts); for some doorbells they name the station kinds and each one's
+lowest firmware (a T8210 behind a HomeBase 3 from 3.8.2.8, behind a HomeBase 2 from
+3.4.1.8, …), so such a doorbell on its own, or behind an older station, gets none.
+The library sends it only where the handler builds the 1706 form below and the app
+reaches the device over P2P ([media.md § WebRTC or P2P](media.md)); a device the app
+reaches over WebRTC is refused. The list action (`get_quickresponse_list_p2p`) follows the
+same rule and is absent on some doorbells, which then play a response by id only. The
+per-product table is generated (`devices/_quick_response_data.py`,
+[regenerate-models.md](../how-to/regenerate-models.md)); `Station.quick_response_support`
+and `quick_response_list_support` answer it with the reason.
+
+**List.** A 1350 command of `cmd` 6237 with an empty `payload`, on the device's channel
+in the header and `mChannel`. A doorbell on its own is the station itself and takes the
+station's command channel, as every 1350 command to it: its own `device_channel` (-1
+when the cloud gives none, 255 in the header). A HomeBase-class station's own command
+channel is 255; a doorbell behind it is named by its device channel. The station
+receipts it (a non-zero receipt code raises as for any 1350 command) and answers with a
+1351 notify of `cmd` 6237:
+
+```json
+{"cmd": 6237, "payload": {"voice_list": [{"voice_id": 3, "voice_name": "...", "voice_path": "..."}]}}
+```
+
+A notify of `cmd` 6237 whose integer `mChannel` names another channel (neither the one
+asked nor its low byte) answers another doorbell's query and is skipped; one without an
+integer `mChannel` is taken (the device's form is not measured). No `voice_list`, `null`
+or `[]` is no responses. Most handlers read `voice_id` as an
+integer (a number, or a text of digits); one passes it on as reported. The app then reads
+each entry as a 32-bit integer id with a text name and path, and shows no list at all
+when one entry fails that; the library does the same (no responses and one warning) and
+also refuses an entry without an id. Only `voice_id`, `voice_name` and `voice_path` are
+read.
+
+**Play.** The ECB scalar 1706 (channel + value form, [above](#frame-forms)): `[u32
+channel][u32 voice id][char[128] account id]`, header channel the device's channel (a
+standalone device: its own). The voice id is any 32-bit integer; the app sends only ids
+from the list. The station's result code is the only confirmation: 0 = taken (the
+library returns), -103 / -104 / another code raise. Nothing reports that the doorbell
+played the response.
+
 ## Result codes
 
 | where | code | meaning |

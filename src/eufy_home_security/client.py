@@ -39,6 +39,8 @@ from .devices.model_settings import (
     reached_on_demand,
     settings_of,
 )
+from .devices.quick_response import QuickResponse
+from .devices.support import Evidence, Support
 from .devices.td import parse_thing_description, td_version
 from .devices.webrtc import app_webrtc_only, route_device
 from .diagnostics import AccountReport, async_account_report
@@ -127,6 +129,8 @@ _LOGGER = logging.getLogger(__name__)
 
 _UNSERVED_LOCK: Final = "no station session of this client serves the lock"
 """Why a listed lock whose route is its station's session takes no command here."""
+_UNSERVED: Final = "served by no station this client runs"
+"""Why a device no station of this client serves gets no quick-response call."""
 
 RENDEZVOUS_PROBE_TIMEOUT = 5.0
 """Seconds a setup probe waits for one station's punch through its rendezvous servers
@@ -1598,6 +1602,55 @@ class EufySecurity:
         if action is LockAction.LOCK:
             return await station.async_lock(device_sn, timeout=timeout)
         return await station.async_unlock(device_sn, timeout=timeout)
+
+    def _station_serving(self, device_sn: str) -> Station | None:
+        """The built station ``device_sn`` is one of the devices of, None when none is."""
+        return next(
+            (s for s in self.stations.values() if any(d.device_sn == device_sn for d in s.devices)),
+            None,
+        )
+
+    def _serving_station(self, device_sn: str) -> Station:
+        """:meth:`_station_serving`; ``UnsupportedError`` when no built station serves it."""
+        station = self._station_serving(device_sn)
+        if station is None:
+            raise UnsupportedError(
+                f"{redact_serial(device_sn)} is {_UNSERVED}", device_sn=device_sn
+            )
+        return station
+
+    def quick_response_support(self, device_sn: str) -> Evidence:
+        """:meth:`~.station.Station.quick_response_support` of the station serving
+        ``device_sn``; ``UNKNOWN`` with that reason when no built station serves it, as a
+        station answers for a device not paired to it."""
+        station = self._station_serving(device_sn)
+        if station is None:
+            return Evidence(Support.UNKNOWN, _UNSERVED)
+        return station.quick_response_support(device_sn)
+
+    def quick_response_list_support(self, device_sn: str) -> Evidence:
+        """:meth:`~.station.Station.quick_response_list_support` of the station serving
+        ``device_sn``; ``UNKNOWN`` as :meth:`quick_response_support`."""
+        station = self._station_serving(device_sn)
+        if station is None:
+            return Evidence(Support.UNKNOWN, _UNSERVED)
+        return station.quick_response_list_support(device_sn)
+
+    def quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...] | None:
+        """:meth:`~.station.Station.quick_responses` of the station serving ``device_sn``;
+        None when no built station serves it."""
+        station = self._station_serving(device_sn)
+        return None if station is None else station.quick_responses(device_sn)
+
+    async def async_quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...]:
+        """:meth:`~.station.Station.async_quick_responses` on the station serving
+        ``device_sn``; ``UnsupportedError`` when no built station serves it."""
+        return await self._serving_station(device_sn).async_quick_responses(device_sn)
+
+    async def async_play_quick_response(self, device_sn: str, voice_id: int) -> None:
+        """:meth:`~.station.Station.async_play_quick_response` on the station serving
+        ``device_sn``; ``UnsupportedError`` as :meth:`async_quick_responses`."""
+        await self._serving_station(device_sn).async_play_quick_response(device_sn, voice_id)
 
     def subscribe(self, callback: EventCallback) -> Unsubscribe:
         """Receive events from every station and from cloud push."""

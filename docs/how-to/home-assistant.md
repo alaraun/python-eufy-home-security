@@ -3148,6 +3148,58 @@ How the camera behaves during a view (T8170, see the
   reaches both, with no error and no size change; one leaving does not end the other's
   view.
 
+### Doorbell quick responses
+
+A doorbell's quick responses are the short recorded messages the eufy app's live view
+offers to play to a visitor ("We will be right there", the owner's own recordings). The
+library reads the list the doorbell holds and plays one by its id
+([commands.md § Quick responses](../protocol/commands.md#quick-responses-1350--6237-ecb-1706-declared-app)).
+Both are **declared** from the eufy app and not verified on hardware.
+
+```python
+evidence = station.quick_response_support(device_sn)  # play: Evidence
+listing = station.quick_response_list_support(device_sn)  # list: Evidence
+responses = await station.async_quick_responses(device_sn)  # tuple[QuickResponse, ...]
+station.quick_responses(device_sn)  # last list read, no I/O; None before
+await station.async_play_quick_response(device_sn, responses[0].voice_id)
+```
+
+`EufySecurity` has the same five calls by device serial
+(`client.quick_response_support(device_sn)`, …) on the station serving the device. For a
+device no station the client runs serves, the two support calls answer `UNKNOWN` with
+that reason and `quick_responses` None, as a station answers for a device not paired to
+it; the list and the play raise `UnsupportedError`. A `QuickResponse` carries `voice_id`
+(int), `name` and `path` (str or None).
+
+Which devices: create the controls where `quick_response_support` is not `UNKNOWN`. It is
+`DECLARED` where the device's thing description offers the play under this station and the
+library sends it as the device's handler does; `UNKNOWN` with the reason (`source`) for a
+device not paired here, a model without the action (cameras, older wired doorbells), a
+doorbell whose conditions name other stations or a newer station firmware than this one (a
+T8210 on its own gets none; behind a HomeBase 3 only from 3.8.2.8), a doorbell whose
+handler sends no play (the eufy app sends nothing either), or a device the eufy app reaches
+over WebRTC. A station firmware update can change the answer: re-read it after
+`DevicesChanged`.
+`quick_response_list_support` is `UNKNOWN` also for a doorbell that holds no list (it
+plays by id only): offer no list there.
+
+| entity | created when | options / value | action | refreshed by | available |
+|---|---|---|---|---|---|
+| `select` "Quick response" (or a button per response) | `quick_response_support` and `quick_response_list_support` not `UNKNOWN` | `name` of each `QuickResponse` (the id as fallback), from `quick_responses()`; no current value (playing is an action) | `async_play_quick_response(device_sn, voice_id)` | `async_quick_responses` at setup and on demand (a "reload" button or when the options open); whether the query wakes a battery doorbell is not measured | the station's session is up |
+| service `play_quick_response(voice_id)` | `quick_response_support` not `UNKNOWN` | — | `async_play_quick_response` with any 32-bit id | — | as above |
+
+| error | when | HA |
+|---|---|---|
+| `QuickResponseUnsupportedError` (`reason`; an `UnsupportedError`) | the library sends nothing to this device (as the support grade says); nothing sent | `ServiceValidationError` with the reason |
+| `UnsupportedError`, otherwise | a device no station of this client serves (`EufySecurity` calls only); nothing sent | `ServiceValidationError` |
+| `ValueError` | a `voice_id` that is no 32-bit int; nothing sent | `ServiceValidationError` |
+| `CommandUnsupportedError` / `AccountRejectedError` / `CommandRejectedError` | the station refused the play (result code -103 / -104 / other) or the list query (receipt code) | `HomeAssistantError` naming the code |
+| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play, or no list within the command timeout | `HomeAssistantError`; retry later |
+
+A play returns when the station's result code is 0: the station took it. Nothing reports
+that the doorbell played it, so show no "played" state. A list the eufy app would show as
+empty (an entry without a usable id) reads as no responses, with one warning in the log.
+
 ### Arming groups
 
 The eufy app's Group Control arms or disarms several stations at once: a group is a

@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from ..client import ModelStatus
     from ..cloud.models import CloudDevice, CloudInvite
     from ..devices.model_settings import Setting, Value
+    from ..devices.quick_response import QuickResponse
     from ..p2p.discovery import DiscoveredStation
     from ..p2p.storage_info import StorageInfo, StorageMedium
     from ..station import StationState, SubDeviceState
@@ -608,6 +609,23 @@ def storage_json(storage: StorageInfo, *, show_serials: bool) -> dict[str, Any]:
         data[key] = _medium_json(getattr(storage, key), show_serials=show_serials)
     data["formatting"] = storage.formatting
     return data
+
+
+# ── quick responses ──────────────────────────────────────────────────────────
+
+
+def render_quick_responses(responses: Sequence[QuickResponse], device: str) -> str:
+    """A doorbell's quick responses, one per line: id and name."""
+    if not responses:
+        return f"{device} holds no quick responses"
+    lines = [f"Quick responses on {device} (play one with --voice ID):"]
+    lines += [f"  {r.voice_id:>6}  {r.name or '-'}" for r in responses]
+    return "\n".join(lines)
+
+
+def quick_responses_json(responses: Sequence[QuickResponse]) -> list[dict[str, Any]]:
+    """The responses as JSON-ready objects: ``voice_id``, ``name``, ``path``."""
+    return [{"voice_id": r.voice_id, "name": r.name, "path": r.path} for r in responses]
 
 
 # ── settings ─────────────────────────────────────────────────────────────────

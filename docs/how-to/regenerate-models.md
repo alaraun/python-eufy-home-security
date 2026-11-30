@@ -150,6 +150,17 @@ uv run python scripts/gen_ptz.py                 # rewrite the table
 uv run python scripts/gen_ptz.py --check         # compare, write nothing
 ```
 
+The quick-response table (`devices/_quick_response_data.py`: per product whose thing
+description declares the doorbell quick-response play or list action, the library form
+that reproduces the handler's request, the action's available conditions and how the
+handler reads a response's id, read by `devices.quick_response`) is generated the same
+way; a request form, condition type or id reading it has no rule for stops it:
+
+```
+uv run python scripts/gen_quick_response.py           # rewrite the table
+uv run python scripts/gen_quick_response.py --check   # compare, write nothing
+```
+
 The device-alarm table (`devices/_device_alarm_data.py`: per product whose thing
 description declares `set_alarm_type`, per connect type, the alarm choices the app offers
 and the request its handler sends to start and stop each, read by

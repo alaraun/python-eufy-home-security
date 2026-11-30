@@ -302,6 +302,22 @@ def test_encode_ecb_scalar_frame_body_layout_follows_the_handler() -> None:
     assert station[12] == 255
 
 
+def test_the_quick_response_play_frame_is_the_apps_channel_value_form() -> None:
+    """1706 as the app's channel + value handler writes it, built here from the layout:
+    ``XZYH`` header, subheader ``[ECB tag, seq, channel, 1, 0, 0]``, then AES-128-ECB under
+    the static key of ``[u32 channel][u32 voice id][128-byte NUL-padded account]`` padded
+    with zeros to 144 bytes."""
+    account = SYNTHETIC.account_id.encode()
+    plain = struct.pack("<II", 3, 0x01020304) + account + bytes(128 - len(account)) + bytes(8)
+    encryptor = Cipher(algorithms.AES(SYNTHETIC.static_key), modes.ECB()).encryptor()  # noqa: S305
+    body = encryptor.update(plain) + encryptor.finalize()
+    expected = b"XZYH" + bytes([0xAA, 0x06]) + struct.pack("<I", 144) + bytes([1, 9, 3, 1, 0, 0])
+    frame = messages.encode_ecb_scalar_frame(
+        SYNTHETIC.static_key, 1706, 0x01020304, SYNTHETIC.account_id, channel=3, seq=9
+    )
+    assert frame == expected + body
+
+
 def test_the_native_frame_forms_by_command() -> None:
     """The eufy app's send handler picks a frame form by the command id. An edit is deliberate:
     the private routing input checks these sets against the app at every regeneration."""
