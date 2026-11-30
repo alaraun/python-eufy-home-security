@@ -787,8 +787,8 @@ async def cmd_quick_response(ctx: Context) -> int:
     serial = await _pinned_station_serial(ctx)
     async with await open_account(ctx, station_sn=serial) as eufy:
         await eufy.async_login()
-        stations = await eufy.async_discover()
-        if not any(d.device_sn == device for station in stations for d in station.devices):
+        await eufy.async_discover()
+        if eufy.station_for(device) is None:
             await eufy.async_discover(refresh=True)
         shown = render.fmt_serial(device, ctx.show_serials)
         if ctx.args.action == "play":

@@ -544,6 +544,10 @@ the DHCP reservation and fixed address recommended in the network section.
 - Build entities from `eufy.stations` (full) and `eufy.remote_stations` (devices,
   event entities, and a read-only guard-mode sensor that stays unknown until the first
   push).
+- To act on a device by serial, take its station from `eufy.station_for(device_sn)`: the
+  station whose serial it is (a HomeBase, a standalone camera) or that has it paired; None
+  for a device no station of `eufy.stations` is or serves (a remote station's, or before
+  discovery).
 - Never demote a local station on its own: an unreachable one keeps its supervisor
   reconnecting and gets a repair issue (see the network section).
 - A remote station that answers a later probe (the options flow, or a periodic
@@ -3177,11 +3181,11 @@ await station.async_play_quick_response(device_sn, responses[0].voice_id)
 ```
 
 `EufySecurity` has the same five calls by device serial
-(`client.quick_response_support(device_sn)`, …) on the station serving the device. For a
-device no station the client runs serves, the two support calls answer `UNKNOWN` with
-that reason and `quick_responses` None, as a station answers for a device not paired to
-it; the list and the play raise `UnsupportedError`. A `QuickResponse` carries `voice_id`
-(int), `name` and `path` (str or None).
+(`client.quick_response_support(device_sn)`, …) on the station `station_for(device_sn)`
+names. For a device no station the client runs is or serves, the two support calls answer
+`UNKNOWN` with that reason and `quick_responses` None, as a station answers for a device
+not paired to it; the list and the play raise `UnsupportedError`. A `QuickResponse`
+carries `voice_id` (int), `name` and `path` (str or None).
 
 Which devices: create the controls where `quick_response_support` is not `UNKNOWN`. It is
 `DECLARED` where the device's thing description offers the play under this station and the

@@ -25,7 +25,11 @@ from eufy_home_security.cli.config import UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
 from eufy_home_security.devices import model_settings
-from eufy_home_security.exceptions import LoginChallengeError, UnsupportedError
+from eufy_home_security.exceptions import (
+    LoginChallengeError,
+    QuickResponseUnsupportedError,
+    UnsupportedError,
+)
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p import pppp
@@ -841,6 +845,19 @@ async def test_quick_response_lists_and_plays_a_doorbells_responses(
     assert f"The station took quick response 3 for {DOORBELL}" in capsys.readouterr().out
     assert fake.quick_responses[1].plays == [3]
     assert not fake.quick_response_refused
+
+
+async def test_quick_response_for_a_homebase_gives_its_stations_answer_without_a_refetch(
+    fake: FakeStation, tmp_path: Any
+) -> None:
+    """A HomeBase's own serial is served by its station: no second device-list fetch, and
+    the station's own refusal (its thing description declares no quick response)."""
+    with pytest.raises(QuickResponseUnsupportedError, match="declares no"):
+        await run(
+            ["--host", "127.0.0.1", "quick-response", "--device", SYNTHETIC.station_sn], tmp_path
+        )
+    assert StubCloud.device_refreshes
+    assert not any(StubCloud.device_refreshes)
 
 
 async def test_quick_response_for_a_device_no_station_serves_is_refused(
