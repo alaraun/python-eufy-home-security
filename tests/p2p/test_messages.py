@@ -76,10 +76,10 @@ def test_device_msg_can_carry_the_transaction_inside_the_payload() -> None:
     """The app's body for an accessory's alarm test: the handler's params, then
     ``transaction`` as the payload's last member, and no ``transaction`` on the bean."""
     raw = messages.device_msg(
-        "acct", 1826, {}, channel=36, transaction="1700000000000", transaction_in_payload=True
+        "acct", 1826, {}, channel=3, transaction="1700000000000", transaction_in_payload=True
     )
     assert raw == (
-        b'{"account_id":"acct","cmd":1826,"mChannel":36,"mValue3":0,'
+        b'{"account_id":"acct","cmd":1826,"mChannel":3,"mValue3":0,'
         b'"payload":{"transaction":"1700000000000"}}'
     )
     raw = messages.device_msg(
