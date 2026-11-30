@@ -93,6 +93,16 @@ def test_a_siren_accessory_starts_its_alarm_test_wherever_it_is_reached(
     assert _requests(alarms) == ({(1826, "{}")}, {(stop, "{}")})
     assert alarms.station_tone is False
     assert alarms.default is DeviceAlarm.SOUND
+    assert alarms.choices == (DeviceAlarm.SOUND,)  # light and both send the same
+
+
+@pytest.mark.parametrize("code", ["T8025", "T8030", "T8040"])
+def test_a_homebase_offers_one_choice_where_all_send_its_siren_request(code: str) -> None:
+    assert _alarms(code, ConnectType.SINGLE).choices == (DeviceAlarm.SOUND,)
+
+
+def test_choices_that_differ_on_the_wire_stay() -> None:
+    assert _alarms("T8160").choices == (DeviceAlarm.SOUND, DeviceAlarm.SOUND_AND_LIGHT)
 
 
 @pytest.mark.parametrize("connect", list(ConnectType))

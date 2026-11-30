@@ -12,9 +12,10 @@ the handler builds to start (``open`` true) and to stop it (``open`` false): the
 (``subCmd`` of a 1350 wrapper, or a bare command of :data:`TONE_COMMANDS`) and ``params``
 with the channel and the nickname as slots. Any other request form fails the run. A
 choice is recorded only when the handler builds both requests, with the same fields, and
-the start is not the stop; a connect type without one is left out. The default is the
-enum's default choice when recorded, else the first. Runs on a maintainer host only;
-nothing at runtime executes vendor code.
+the start is not the stop; choices that send the same requests are one choice (the
+default when it is among them, else the first); a connect type without one is left out.
+The default is the enum's default choice when recorded, else the first. Runs on a
+maintainer host only; nothing at runtime executes vendor code.
 
     gen_device_alarm.py [--cache DIR] [--out FILE] [--check]
 """
@@ -158,6 +159,17 @@ def start_stop(start: list[Any] | None, stop: list[Any] | None) -> list[list[Any
     return [start, stop]
 
 
+def distinct(recorded: Mapping[int, list[Any]], default: int | None) -> dict[int, list[Any]]:
+    """One choice per distinct ``[start, stop]``: choices that send the same requests are
+    one choice on the wire, kept as the default when it is among them, else the first."""
+    kept: dict[str, int] = {}
+    for choice in sorted(recorded):
+        key = json.dumps(recorded[choice], sort_keys=True)
+        if key not in kept or choice == default:
+            kept[key] = choice
+    return {c: recorded[c] for c in sorted(kept.values())}
+
+
 def generate(cache: Path) -> dict[str, dict[str, dict[str, Any]]]:
     tm = gen_models
     products: dict[str, dict[str, dict[str, Any]]] = {}
@@ -219,6 +231,7 @@ def generate(cache: Path) -> dict[str, dict[str, dict[str, Any]]]:
                 if both is not None:
                     recorded[choice] = both
             if recorded:
+                recorded = distinct(recorded, default)
                 first = default if default in recorded else min(recorded)
                 kinds[kind.value] = {"default": first, "choices": recorded}
         if kinds:

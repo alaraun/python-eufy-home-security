@@ -1732,9 +1732,10 @@ reads (declared: eufy app, not verified on hardware):
 No `source` is given: a manual alarm from this library and from the eufy app send the
 same request and are reported by the same frame.
 
-A HomeBase's own serial is its station siren: the app offers sound, light and sound
-and light there, and all send the request of `async_trigger_alarm` (refused where that
-is). Do not create a second siren entity for it; the existing station siren covers it.
+A HomeBase's own serial is its station siren: it offers sound only where the app's
+choices all send the request of `async_trigger_alarm` (refused where that is); choices
+that send the same requests are offered once (the app lists each; the library offers
+one). Do not create a second siren entity for it; the existing station siren covers it.
 
 Siren accessories come through the same calls, for every station the app's data names:
 they offer an alarm whose start is the accessory's alarm test (1826) and whose stop is

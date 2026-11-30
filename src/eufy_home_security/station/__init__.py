@@ -4043,8 +4043,9 @@ class Station:
         verified on hardware). Empty when the app offers the device none, or when
         ``device_sn`` is neither this station nor paired to it.
 
-        A HomeBase's own serial offers sound, light and sound and light as the app does,
-        each sending the station siren request of :meth:`async_trigger_alarm`."""
+        Choices that send the same start and stop requests are one choice (the app's
+        default where it is among them): a HomeBase's own serial whose choices all send
+        the station siren request of :meth:`async_trigger_alarm` offers sound only."""
         return self._alarms.device_alarms(device_sn)
 
     def device_alarm_default(self, device_sn: str) -> DeviceAlarm | None:

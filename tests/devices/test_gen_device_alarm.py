@@ -152,3 +152,16 @@ def test_a_choice_whose_start_is_its_stop_starts_nothing() -> None:
     stop = [1872, {}]
     assert gen.start_stop(stop, [1872, {}]) is None
     assert gen.start_stop([1826, {}], stop) == [[1826, {}], stop]
+
+
+SOUND = [[1826, {}], [1871, {}]]
+LIGHT = [[1202, {"type": 22}], [1202, {"type": 0}]]
+
+
+def test_choices_that_send_the_same_requests_are_one_choice() -> None:
+    """The default stands for the choices it equals; else the first of them."""
+    assert gen.distinct({0: SOUND, 1: SOUND, 2: LIGHT}, 1) == {1: SOUND, 2: LIGHT}
+    assert gen.distinct({0: SOUND, 1: SOUND, 2: SOUND}, 0) == {0: SOUND}
+    assert gen.distinct({0: LIGHT, 1: SOUND, 2: SOUND}, 0) == {0: LIGHT, 1: SOUND}
+    assert gen.distinct({1: SOUND, 2: SOUND}, None) == {1: SOUND}
+    assert gen.distinct({0: SOUND, 1: LIGHT}, 1) == {0: SOUND, 1: LIGHT}

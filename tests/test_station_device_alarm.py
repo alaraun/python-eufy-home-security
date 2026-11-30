@@ -376,11 +376,7 @@ async def test_a_siren_accessory_sends_its_alarm_test_and_its_manual_stop(
     (header and ``mChannel``) with the handler's empty params; the station's reply
     naming the command is the result."""
     fake.reply_to_settings = True
-    assert siren.device_alarms(CAMERA.device_sn) == (
-        DeviceAlarm.SOUND,
-        DeviceAlarm.LIGHT,
-        DeviceAlarm.SOUND_AND_LIGHT,
-    )
+    assert siren.device_alarms(CAMERA.device_sn) == (DeviceAlarm.SOUND,)
     assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.APPLIED
     assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.APPLIED
     assert _sent(fake, 1826) == [_accessory_alarm(1826)]
