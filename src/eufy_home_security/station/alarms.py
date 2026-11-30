@@ -29,9 +29,10 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True, slots=True)
 class AlarmWaits:
     """The waits a :class:`StationAlarms` reads, as ``station`` holds them when asked
-    (``SIREN_EXPIRY_MARGIN_S``)."""
+    (``SIREN_EXPIRY_MARGIN_S``, ``ALARM_TEST_EXPIRY_S``)."""
 
     siren_expiry_margin: float
+    alarm_test_expiry: float
 
 
 class AlarmsOwner(Protocol):
@@ -125,16 +126,30 @@ class StationAlarms:
         on = frame.alarm_state
         if on is None:
             return
-        timer = self.siren_expiry.pop(frame.channel, None)
+        expiry = frame.seconds_left + self._station._alarm_waits().siren_expiry_margin
+        self._expire_after(frame.channel, expiry if on else None)
+        self._set_siren(frame.channel, on, frame.values[0])
+
+    def on_alarm_test(self, channel: int, *, start: bool) -> None:
+        """Take the station's receipt of an accessory's alarm test (the app's result for
+        it) as its state on ``channel``: a start reads on until the station's off frame on
+        that channel, the stop's receipt, or :data:`~.ALARM_TEST_EXPIRY_S`; a siren frame
+        already reading on keeps its own expiry."""
+        if start and self.sirens.get(channel) is True:
+            return
+        expiry = self._station._alarm_waits().alarm_test_expiry
+        self._expire_after(channel, expiry if start else None)
+        self._set_siren(channel, start, None)
+
+    def _expire_after(self, channel: int, seconds: float | None) -> None:
+        """Replace ``channel``'s pending off with one due in ``seconds`` (None: none)."""
+        timer = self.siren_expiry.pop(channel, None)
         if timer is not None:
             timer.cancel()
-        if on:
-            self.siren_expiry[frame.channel] = asyncio.get_running_loop().call_later(
-                frame.seconds_left + self._station._alarm_waits().siren_expiry_margin,
-                self._expire_siren,
-                frame.channel,
+        if seconds is not None:
+            self.siren_expiry[channel] = asyncio.get_running_loop().call_later(
+                seconds, self._expire_siren, channel
             )
-        self._set_siren(frame.channel, on, frame.values[0])
 
     def _expire_siren(self, channel: int) -> None:
         # A loop callback: an error is logged, the state is set before the emit.
@@ -238,11 +253,17 @@ class StationAlarms:
         if device_sn == self._station.serial and own_channel(self._station.device) is None:
             self._station._require_action(StationFeature.SOUND_ALARM)
         channel = self._alarm_channel(device_sn)
+        alarm_test = alarms.alarm_test
         outcome = await self._station.session.async_send_alarm(
             request.command,
             render_alarm(request.params, channel=channel),
             channel=channel,
             on=start,
             timeout=timeout,
+            transaction_in_payload=alarm_test,
+            receipt_result=alarm_test,
         )
+        if alarm_test and outcome is CommandOutcome.DELIVERED:
+            self.on_alarm_test(channel, start=start)
+            return outcome
         return self._station._answered(request.command, outcome)

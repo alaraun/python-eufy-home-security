@@ -250,6 +250,7 @@ def device_msg(
     channel: int = 0,
     value3: int = 0,
     transaction: str | None = None,
+    transaction_in_payload: bool = False,
     media: bool = False,
     head: Mapping[str, Any] | None = None,
 ) -> bytes:
@@ -259,8 +260,15 @@ def device_msg(
     download (cmd 1308 takes ``[{"file": path}]``). ``media`` adds the fields the
     app sends on media commands only: ``mValueStrSub`` (the account id) and
     ``mValue5``. ``head`` holds fields written before ``account_id`` (a lock command's
-    wrapped ``key``).
+    wrapped ``key``). ``transaction`` is the bean's last member, or with
+    ``transaction_in_payload`` the payload object's last member and absent from the
+    bean (``ValueError`` for a list payload).
     """
+    if transaction_in_payload and transaction is not None:
+        if not isinstance(payload, Mapping):
+            raise ValueError("a transaction inside the payload needs an object payload")
+        payload = {**payload, "transaction": transaction}
+        transaction = None
     obj: dict[str, Any] = {
         **(head or {}),
         "account_id": account_id,

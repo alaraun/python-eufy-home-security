@@ -1420,6 +1420,8 @@ class StationSession:
         timeout: float | None = None,
         confirm: Callable[[], asyncio.Future[Any]] | None = None,
         head: Mapping[str, Any] | None = None,
+        transaction_in_payload: bool = False,
+        receipt_result: bool = False,
     ) -> CommandOutcome:
         """Send a GCM ``DeviceMsgBean`` command and report how far it got.
 
@@ -1453,6 +1455,14 @@ class StationSession:
         as the result once done (``APPLIED``), ending the wait like a 0x0547 reply.
         ``head`` holds fields the bean carries before ``account_id``
         (:func:`~..messages.device_msg`).
+
+        ``transaction_in_payload`` puts the request's ``transaction`` inside ``payload``
+        instead of at the bean's top level, the body the app sends for an accessory's
+        alarm test (:func:`~..messages.device_msg`). ``receipt_result`` takes receipt
+        code 0 as the request's result, the app's result for that request: it returns
+        ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547 reply or ``confirm``
+        came first), and an ACK without a receipt raises
+        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
@@ -1465,16 +1475,17 @@ class StationSession:
             channel=target,
             value3=value3,
             transaction=str(int(time.time() * 1000)),
+            transaction_in_payload=transaction_in_payload,
             head=head,
         )
         receipt = asyncio.Event()
 
-        def match(inbound: Inbound) -> bool | None:
+        def match(inbound: Inbound) -> object | None:
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
                 receipt.set()
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
-                return None
+                return _RECEIPT_RESULT if receipt_result else None
             code = self._command_code(inbound, command)
             if code is None:
                 return None
@@ -1546,7 +1557,19 @@ class StationSession:
                 self._remove_waiter(waiter)
         _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
         if waiter.future.done() and not waiter.future.cancelled():
-            return CommandOutcome.APPLIED
+            if waiter.future.result() is not _RECEIPT_RESULT:
+                return CommandOutcome.APPLIED
+            _LOGGER.debug(
+                "%s: cmd %d (%s) receipt 0, the app's result for this request: DELIVERED",
+                self._log_name,
+                command,
+                self._param(command, channel).label,
+            )
+            return CommandOutcome.DELIVERED
+        if receipt_result and self._link.acked(indices):
+            raise CommandNotAppliedError(
+                command, f"command {command} acknowledged without the station's receipt"
+            )
         if receipt.is_set() or self._link.acked(indices):
             _LOGGER.debug(
                 "%s: cmd %d (%s) acknowledged without a result (receipt %s): DELIVERED",
@@ -1700,6 +1723,8 @@ class StationSession:
         channel: int,
         on: bool,
         timeout: float | None = None,
+        transaction_in_payload: bool = False,
+        receipt_result: bool = False,
     ) -> CommandOutcome:
         """Start (``on``) or stop an alarm: ``command`` with ``payload`` on ``channel``; a
         payload value equal to :data:`~..devices.device_alarm.USER_NAME_SLOT` is the
@@ -1714,6 +1739,11 @@ class StationSession:
         frame arriving after the command's own wait still counts within ``timeout``
         (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
         :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
+
+        ``transaction_in_payload`` and ``receipt_result`` are passed on to
+        :meth:`async_send_command`; with ``receipt_result`` its ``DELIVERED`` (receipt
+        code 0, the app's result for this request) returns at once, without waiting for
+        the frame.
         """
         await self.async_connect()
         creds = self._require_creds()
@@ -1734,9 +1764,15 @@ class StationSession:
 
         try:
             outcome = await self.async_send_command(
-                command, channel=channel, payload=body, timeout=timeout, confirm=watch
+                command,
+                channel=channel,
+                payload=body,
+                timeout=timeout,
+                confirm=watch,
+                transaction_in_payload=transaction_in_payload,
+                receipt_result=receipt_result,
             )
-            if outcome is CommandOutcome.APPLIED:
+            if outcome is CommandOutcome.APPLIED or receipt_result:
                 return outcome
             left = started + _or(timeout, TONE_CONFIRM_TIMEOUT) - time.monotonic()
             try:
@@ -3955,6 +3991,10 @@ def _raise_for_code(command: int, code: int) -> None:
     """Raise the :func:`_rejection` of a non-zero result code."""
     if code != 0:
         raise _rejection(command, code, ECB_RESULT_CODES.get(code, ""))
+
+
+_RECEIPT_RESULT: Final = object()
+"""A ``receipt_result`` command's waiter result: receipt code 0 ended the wait."""
 
 
 def _raise_waiter_error(waiter: _Waiter) -> None:

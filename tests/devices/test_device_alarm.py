@@ -62,6 +62,18 @@ def test_a_request_without_a_type_names_no_choice() -> None:
     assert alarms.choice_for(None) is None
 
 
+@pytest.mark.parametrize("code", ["T8160", "T8150", "T8030", "T8170"])
+def test_an_alarm_started_with_a_tone_command_is_no_alarm_test(code: str) -> None:
+    connect = ConnectType.SINGLE if code == "T8170" else ConnectType.HB3
+    assert _alarms(code, connect).alarm_test is False
+
+
+def test_an_alarm_with_any_tone_start_is_no_alarm_test() -> None:
+    """One choice starts with the accessory's alarm test, another with SET_DEVS_TONE_FILE."""
+    raw = {"default": 0, "choices": {0: ((1826, {}), (1871, {})), 1: ((1202, {}), (1202, {}))}}
+    assert device_alarm._alarms(raw).alarm_test is False
+
+
 def test_an_alarm_with_any_siren_start_is_not_the_station_tone() -> None:
     """One choice starts with SET_TONE_FILE, another with SET_DEVS_TONE_FILE."""
     raw = {"default": 0, "choices": {0: ((1201, {}), (1201, {})), 1: ((1202, {}), (1202, {}))}}
@@ -87,11 +99,12 @@ def _requests(alarms: DeviceAlarms) -> tuple[set[tuple[int, str]], set[tuple[int
 def test_a_siren_accessory_starts_its_alarm_test_wherever_it_is_reached(
     code: str, stop: int, connect: ConnectType
 ) -> None:
-    """The handler's 1350 sub-commands with empty params, under every connect type; the
-    state then comes from the device-siren frames on its channel."""
+    """The handler's 1350 sub-commands with empty params, under every connect type: the
+    app's alarm test of an accessory."""
     alarms = _alarms(code, connect)
     assert _requests(alarms) == ({(1826, "{}")}, {(stop, "{}")})
     assert alarms.station_tone is False
+    assert alarms.alarm_test is True
     assert alarms.default is DeviceAlarm.SOUND
     assert alarms.choices == (DeviceAlarm.SOUND,)  # light and both send the same
 
