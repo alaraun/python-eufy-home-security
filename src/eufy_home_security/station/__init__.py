@@ -4076,7 +4076,9 @@ class Station:
         end frame lost, or sent while the session was down). An accessory's alarm test
         (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`) reads on from the
         receipt of :meth:`async_trigger_device_alarm` until the station's off frame on its
-        channel (the test ended), the stop's receipt, or :data:`ALARM_TEST_EXPIRY_S`."""
+        channel (the test ended), the stop's receipt, or :data:`ALARM_TEST_EXPIRY_S`
+        (``alarm_test`` in the event); an on state a siren frame set stays with the
+        frames, through a test's start and its stop's receipt."""
         return self._alarms.device_alarm_on(device_sn)
 
     async def async_trigger_device_alarm(

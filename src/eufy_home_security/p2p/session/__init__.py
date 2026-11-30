@@ -1422,6 +1422,7 @@ class StationSession:
         head: Mapping[str, Any] | None = None,
         transaction_in_payload: bool = False,
         receipt_result: bool = False,
+        on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
         """Send a GCM ``DeviceMsgBean`` command and report how far it got.
 
@@ -1462,7 +1463,10 @@ class StationSession:
         code 0 as the request's result, the app's result for that request: it returns
         ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547 reply or ``confirm``
         came first), and an ACK without a receipt raises
-        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``.
+        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. ``on_receipt``
+        is called as that receipt ends the wait, before the caller resumes, so it also
+        runs when the call is cancelled after the station took the request; it must not
+        raise.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
@@ -1485,7 +1489,11 @@ class StationSession:
                 receipt.set()
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
-                return _RECEIPT_RESULT if receipt_result else None
+                if not receipt_result:
+                    return None
+                if on_receipt is not None:
+                    on_receipt()
+                return _RECEIPT_RESULT
             code = self._command_code(inbound, command)
             if code is None:
                 return None
@@ -1725,6 +1733,7 @@ class StationSession:
         timeout: float | None = None,
         transaction_in_payload: bool = False,
         receipt_result: bool = False,
+        on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
         """Start (``on``) or stop an alarm: ``command`` with ``payload`` on ``channel``; a
         payload value equal to :data:`~..devices.device_alarm.USER_NAME_SLOT` is the
@@ -1740,8 +1749,8 @@ class StationSession:
         (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
         :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
 
-        ``transaction_in_payload`` and ``receipt_result`` are passed on to
-        :meth:`async_send_command`; with ``receipt_result`` its ``DELIVERED`` (receipt
+        ``transaction_in_payload``, ``receipt_result`` and ``on_receipt`` are passed on
+        to :meth:`async_send_command`; with ``receipt_result`` its ``DELIVERED`` (receipt
         code 0, the app's result for this request) returns at once, without waiting for
         the frame.
         """
@@ -1771,6 +1780,7 @@ class StationSession:
                 confirm=watch,
                 transaction_in_payload=transaction_in_payload,
                 receipt_result=receipt_result,
+                on_receipt=on_receipt,
             )
             if outcome is CommandOutcome.APPLIED or receipt_result:
                 return outcome

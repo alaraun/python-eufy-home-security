@@ -1182,7 +1182,10 @@ class DeviceAlarmChanged:
     alarm from the library or the app), None for any other alarm (a detection's
     siren) and when off. ``event_type`` is the frame's or the station alarm's event
     type (see :class:`AlarmChanged`), None for a siren whose time left ran out without
-    an end frame. ``at`` is when the library saw the change (UTC, the host clock); it is
+    an end frame. ``alarm_test`` is True when the change comes from an accessory's alarm
+    test this library sent (its start's or stop's receipt, or the test's expiry), not
+    from a siren frame: on means the short test is running, not that the siren sounds
+    for an alarm. ``at`` is when the library saw the change (UTC, the host clock); it is
     not part of equality.
     """
 
@@ -1191,6 +1194,7 @@ class DeviceAlarmChanged:
     on: bool
     alarm: DeviceAlarm | None = None
     event_type: int | None = None
+    alarm_test: bool = False
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
 
 

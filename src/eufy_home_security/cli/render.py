@@ -1205,6 +1205,8 @@ def _presets_line(event: PresetsChanged, show: bool) -> str:
 def _device_alarm_line(event: DeviceAlarmChanged, show: bool) -> str:
     state = "alarm on" if event.on else "alarm off"
     kind = "" if event.alarm is None else f" ({event.alarm.name.lower()})"
+    if event.alarm_test:
+        kind = " (alarm test)"
     return _on_serial(event.device_sn, show, f"{state}{kind}")
 
 

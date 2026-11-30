@@ -411,6 +411,7 @@ async def test_a_siren_accessory_sends_its_alarm_test_and_its_manual_stop(
         (CAMERA.device_sn, True, None, None),
         (CAMERA.device_sn, False, None, None),
     ]
+    assert _alarm_tests(events) == [True, True]
     assert not siren._alarms.siren_expiry
     assert not siren.session._siren_waiters
 
@@ -542,16 +543,23 @@ async def test_the_stations_off_frame_ends_the_alarm_test(
         (CAMERA.device_sn, True, None, None),
         (CAMERA.device_sn, False, None, 0),
     ]
+    assert _alarm_tests(events) == [True, False]
 
 
 async def test_an_alarm_test_without_its_off_frame_reads_off_after_its_expiry(
     siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(station_module, "ALARM_TEST_EXPIRY_S", 0.05)
+    events = _changes(siren)
     assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
     assert siren.device_alarm_on(CAMERA.device_sn) is True
     await _until(lambda: siren.device_alarm_on(CAMERA.device_sn) is False)
     assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [
+        (CAMERA.device_sn, True, None, None),
+        (CAMERA.device_sn, False, None, None),
+    ]
+    assert _alarm_tests(events) == [True, True]
 
 
 async def test_an_alarm_test_start_keeps_a_siren_frames_own_expiry(
@@ -565,6 +573,83 @@ async def test_an_alarm_test_start_keeps_a_siren_frames_own_expiry(
     assert siren._alarms.siren_expiry[CHANNEL] is timer
     await asyncio.sleep(0.1)
     assert siren.device_alarm_on(CAMERA.device_sn) is True
+
+
+@pytest.mark.parametrize("event_type", [53, 58])
+@pytest.mark.parametrize("started", [False, True])
+async def test_an_alarm_test_stop_leaves_a_siren_frames_on_state(
+    siren: Station, fake: FakeStation, event_type: int, started: bool
+) -> None:
+    """A siren the station sounds for its own reason (an automation's 53, a mode's 58)
+    stays on through the stop's receipt, with its frame's expiry pending; a test start
+    in between does not take it over."""
+    await _frames(siren, fake, (SIREN, event_type, 60, CHANNEL))
+    timer = siren._alarms.siren_expiry[CHANNEL]
+    events = _changes(siren)
+    if started:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert siren._alarms.siren_expiry[CHANNEL] is timer
+    assert not timer.cancelled()
+    assert _alarm_changes(events) == []
+
+
+async def test_a_siren_frame_during_the_alarm_test_takes_its_state_over(
+    siren: Station, fake: FakeStation
+) -> None:
+    """An on frame after the test's start: the state and its expiry are the frame's, and
+    the stop's receipt leaves them."""
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    await _frames(siren, fake, (SIREN, 53, 60, CHANNEL))
+    due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+    assert due > station_module.ALARM_TEST_EXPIRY_S
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert CHANNEL in siren._alarms.siren_expiry
+
+
+async def test_a_second_alarm_test_start_restarts_its_expiry(siren: Station) -> None:
+    events = _changes(siren)
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    first = siren._alarms.siren_expiry[CHANNEL]
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert first.cancelled()
+    assert not siren._alarms.siren_expiry[CHANNEL].cancelled()
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert _alarm_changes(events) == [(CAMERA.device_sn, True, None, None)]
+
+
+async def test_a_stop_without_a_running_test_sets_no_state(siren: Station) -> None:
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+
+
+@pytest.mark.parametrize("start", [True, False])
+async def test_a_call_cancelled_after_the_receipt_keeps_the_state_the_station_took(
+    siren: Station, start: bool
+) -> None:
+    """The caller is cancelled right after the station's receipt 0 arrived, before the
+    call returns: the state still follows the request the station took."""
+    if not start:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    session = siren.session
+    dispatch = session._dispatch
+    call: asyncio.Task[CommandOutcome] | None = None
+
+    def cancel_after_receipt(inbound: Any) -> None:
+        dispatch(inbound)
+        if inbound.receipt() == 0 and call is not None:
+            call.cancel()
+
+    session._dispatch = cancel_after_receipt  # type: ignore[method-assign]
+    alarm = siren.async_trigger_device_alarm if start else siren.async_stop_device_alarm
+    call = asyncio.create_task(alarm(CAMERA.device_sn))
+    async with asyncio.timeout(3):
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    assert siren.device_alarm_on(CAMERA.device_sn) is start
+    assert (CHANNEL in siren._alarms.siren_expiry) is start
 
 
 def test_the_alarm_test_expiry_outlasts_the_reported_test() -> None:
@@ -594,6 +679,11 @@ def _alarm_changes(events: list[Event]) -> list[tuple[str, bool, DeviceAlarm | N
         for e in events
         if isinstance(e, DeviceAlarmChanged)
     ]
+
+
+def _alarm_tests(events: list[Event]) -> list[bool]:
+    """Each DeviceAlarmChanged's ``alarm_test`` marker."""
+    return [e.alarm_test for e in events if isinstance(e, DeviceAlarmChanged)]
 
 
 async def _frames(station: Station, fake: FakeStation, *frames: tuple[int, int, int, int]) -> None:
@@ -817,6 +907,7 @@ async def test_a_siren_without_its_end_frame_reads_off_when_its_time_runs_out(
         (camera, True, DeviceAlarm.SOUND, 10),
         (camera, False, None, None),
     ]
+    assert _alarm_tests(events) == [False, False]
 
 
 @pytest.mark.usefixtures("short_expiry")

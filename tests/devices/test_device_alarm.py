@@ -74,6 +74,10 @@ def test_an_alarm_with_any_tone_start_is_no_alarm_test() -> None:
     assert device_alarm._alarms(raw).alarm_test is False
 
 
+def test_an_alarm_without_start_requests_is_no_alarm_test() -> None:
+    assert DeviceAlarms(default=DeviceAlarm.SOUND, start={}, stop={}).alarm_test is False
+
+
 def test_an_alarm_with_any_siren_start_is_not_the_station_tone() -> None:
     """One choice starts with SET_TONE_FILE, another with SET_DEVS_TONE_FILE."""
     raw = {"default": 0, "choices": {0: ((1201, {}), (1201, {})), 1: ((1202, {}), (1202, {}))}}

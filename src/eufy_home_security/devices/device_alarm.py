@@ -95,11 +95,13 @@ class DeviceAlarms:
 
     @property
     def alarm_test(self) -> bool:
-        """Whether no start request is a tone command (:data:`TONE_COMMANDS`): the alarm
-        is the app's short alarm test of an accessory (a siren, a sensor), started and
-        stopped with the accessory's own commands. Its requests carry the ``transaction``
-        inside ``payload``, and the station's receipt is the app's result for them."""
-        return not any(r.command in TONE_COMMANDS for r in self.start.values())
+        """Whether there are start requests and none is a tone command
+        (:data:`TONE_COMMANDS`): the alarm is the app's short alarm test of an accessory
+        (a siren, a sensor), started and stopped with the accessory's own commands. Its
+        requests carry the ``transaction`` inside ``payload``, and the station's receipt
+        is the app's result for them."""
+        starts = self.start.values()
+        return bool(starts) and not any(r.command in TONE_COMMANDS for r in starts)
 
     def choice_for(self, event_type: int | None) -> DeviceAlarm | None:
         """The one choice whose start request sends ``event_type`` as its ``type``; None
