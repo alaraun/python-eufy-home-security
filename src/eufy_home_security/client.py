@@ -77,6 +77,7 @@ from .exceptions import (
     MqttAccountRequiredError,
     NoCachedSessionError,
     ProtocolError,
+    ServedByOtherAccountError,
     SessionReplacedError,
     UnsupportedError,
     VideoEncryptedPictureError,
@@ -131,6 +132,11 @@ _UNSERVED_LOCK: Final = "no station session of this client serves the lock"
 """Why a listed lock whose route is its station's session takes no command here."""
 _UNSERVED: Final = "served by no station this client runs"
 """Why a device no station of this client serves gets no quick-response call."""
+_OTHER_ACCOUNT_LOCK: Final = "another eufy account of this process serves the lock"
+"""Why a lock another account's client serves (see :class:`StationClaims`) takes no
+command here."""
+_LEFT_OUT_LOCK: Final = "its station is left out by the inclusion"
+"""Why a lock paired to a station the inclusion leaves out takes no command here."""
 
 RENDEZVOUS_PROBE_TIMEOUT = 5.0
 """Seconds a setup probe waits for one station's punch through its rendezvous servers
@@ -183,10 +189,15 @@ class SkippedDevice:
 class UnservedDevice:
     """A listed device no built station of this client serves, and what serves it.
 
-    ``served_by`` is, the first that applies: ``"other_account"`` (its station, or itself,
-    is one another account in the process serves:
-    :attr:`EufySecurity.stations_served_elsewhere`; that account's client builds it),
-    ``"none"`` (its station, or itself, is a station left out by the inclusion),
+    ``served_by`` is, the first that applies: ``"other_account"`` (another account in the process
+    serves it, see :class:`~.identity.StationClaims`: it is a lock that would read ``"mqtt"``,
+    paired to no station this client holds, whose claim another account holds, with the station it
+    is paired to or by itself; or any other device whose station, or itself, is in
+    :attr:`EufySecurity.stations_served_elsewhere`; that account's client serves it, this one keeps
+    no lock state for it and refuses its commands with
+    :class:`~.exceptions.ServedByOtherAccountError`),
+    ``"none"`` (its station, or itself, is a station left out by the inclusion; this client keeps no
+    lock state for such a lock and refuses its commands, see :meth:`EufySecurity.lock_control`),
     ``"mqtt"`` (a lock the client serves over MQTT: graded
     :attr:`~.devices.capabilities.Capability.LOCK`, selected by
     :func:`~.mqtt.selection.is_mqtt_device` and not in
@@ -197,9 +208,19 @@ class UnservedDevice:
     ``"none"`` (nothing: a device in :attr:`EufySecurity.skipped_devices`, among them an
     MQTT device that is no lock).
 
-    Claims cover stations only: a station-less lock two accounts of the process both list
-    reads ``"mqtt"`` on both clients; a consumer builds it once (from the owner account's
-    client, say).
+    An MQTT lock that is no station, paired to no station this client holds, that several accounts
+    of the process list (one ``claims`` shared by their clients) is served by one client only
+    (:meth:`~.identity.StationClaims.claim`): when another account holds the claim of the station it
+    is paired to and lists the lock too (that account serves the lock with the station, which this
+    client does not list, skips or waits for), that account's, whichever discovered first; else
+    (that account does not list the lock, nobody holds the station, or it has none) the owner
+    account's, then the first to discover it, which reads ``"mqtt"``. Another client reads
+    ``"other_account"`` from the moment it loses a lock it holds by itself, even before its rebuild;
+    a client that holds the lock with its station (built or remote) and loses the station keeps the
+    station until its rebuild, as for any station, and serves the lock with it until then. When the
+    serving client closes or its list no longer names the lock (or the station's account loses the
+    station to one that does not list the lock), the others are told to rebuild (``on_change``) and
+    the next to discover it serves it.
     """
 
     device: CloudDevice
@@ -500,6 +521,12 @@ class EufySecurity:
         # The serials of the last discovery's list the client serves over MQTT (see
         # UnservedDevice); _closed: async_close ran and no discovery since.
         self._mqtt_served: frozenset[str] = frozenset()
+        # The locks of the last discovery's list claimed through ``claims`` by themselves
+        # (StationClaims.claim): paired to none of its stations or to one another account
+        # holds; empty without claims.
+        self._claimed_locks: frozenset[str] = frozenset()
+        # The stations of the last discovery's list the inclusion leaves out.
+        self._left_out: frozenset[str] = frozenset()
         self._closed = False
         # Every device the last discovery's list named, by serial: stations built, served
         # elsewhere, remote, paired devices and skipped devices alike.
@@ -507,7 +534,7 @@ class EufySecurity:
         self._mqtt_locks: MqttLocks | None = None
         self._mqtt_unlisten: Callable[[], None] | None = None
         # The lock state of listed locks no built station serves.
-        self._listed_locks = ListedLocks(self._bus, self._unserved_devices)
+        self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
         # Built stations the last discovery's list did not name (reported once each).
         self._unlisted: frozenset[str] = frozenset()
         self._discovered = False
@@ -769,11 +796,32 @@ class EufySecurity:
             devices, self._rtc_skip, mqtt_locks
         )
         self._mqtt_served = mqtt_locks - skipped
+        # A station's claim decides for the devices paired to it. The MQTT locks that are
+        # no station are claimed too: with an included station they are paired to that
+        # this account wins (so another account that lists the lock alone leaves it to this
+        # one), else by themselves (paired to none of the list's stations, or to one another
+        # account holds: served without it); a lock paired to a station the inclusion
+        # leaves out is claimed by nobody here.
+        stations = {d.device_sn for d in candidates}
         included = [d for d in candidates if self._reach(d.device_sn) is not None]
+        left_out = stations - {d.device_sn for d in included}
+        self._left_out = frozenset(left_out)
+        locks = [
+            d
+            for d in devices
+            if d.device_sn in self._mqtt_served
+            and d.device_sn not in stations
+            and (d.station_sn or d.device_sn) not in left_out
+        ]
         if self._claims is None:
+            self._claimed_locks = frozenset()
             served: frozenset[str] = frozenset(d.device_sn for d in included)
         else:
-            served = self._claims.claim(self.cache.account, included)
+            served = self._claims.claim(self.cache.account, included, locks)
+            held_stations = served & stations
+            self._claimed_locks = frozenset(
+                d.device_sn for d in locks if (d.station_sn or d.device_sn) not in held_stations
+            )
         self.stations_served_elsewhere = tuple(d for d in included if d.device_sn not in served)
         self._not_served = frozenset(d.device_sn for d in candidates if d.device_sn not in served)
         on_demand_stations = await asyncio.to_thread(_load_settings, devices)
@@ -1459,7 +1507,9 @@ class EufySecurity:
         this account); None stops. Their status reports from the broker go into each
         lock's one merged reading (its station's, or the client's for a lock no station of
         this client serves: :class:`~.events.LockStateChanged` with ``station_sn`` None),
-        which a command reads and waits on. Each command reads the
+        which a command reads and waits on; a lock another account of the process serves,
+        or one paired to a station the inclusion leaves out, has no reading here, and its
+        reports are dropped. Each command reads the
         account's user id and display name when it is sent, so this may come before the
         login. A cloud error of the account's certificate fetch (which never logs in) is
         reported as :class:`~.events.CloudProblem` (``station_sn`` None).
@@ -1491,6 +1541,43 @@ class EufySecurity:
         """The listed devices no built station serves (:meth:`station_for` finds none)."""
         return [d for d in self.listed_devices.values() if self.station_for(d.device_sn) is None]
 
+    def _listed_lock_devices(self) -> list[CloudDevice]:
+        """The listed devices whose lock state the client keeps: those no built station
+        serves, less those another account serves and those of a station the inclusion
+        leaves out."""
+        return [
+            d
+            for d in self._unserved_devices()
+            if not self._served_elsewhere(d) and not self._is_left_out(d)
+        ]
+
+    def _is_left_out(self, device: CloudDevice) -> bool:
+        """Whether ``device``'s station (or itself) is one the inclusion leaves out."""
+        return (device.station_sn or device.device_sn) in self._left_out
+
+    def _served_elsewhere(self, device: CloudDevice) -> bool:
+        """Whether another account of the process serves ``device``: for a lock this client
+        claims by itself, whether this client does not hold its claim now (another account
+        holds it, with its station or by itself, or none does until this client's next
+        discovery); for any other device, whether its station (or itself) is in
+        :attr:`stations_served_elsewhere`. False after :meth:`async_close`."""
+        if self._closed:
+            return False
+        if self._claims is not None and device.device_sn in self._claimed_locks:
+            return self._claims.holder(device.device_sn) != self.cache.account
+        station_sn = device.station_sn or device.device_sn
+        return any(d.device_sn == station_sn for d in self.stations_served_elsewhere)
+
+    def _serving_account(self, device: CloudDevice) -> str | None:
+        """The account that serves ``device`` when :meth:`_served_elsewhere`: the holder of
+        its own claim for a lock this client claims by itself (None: none holds it now),
+        else its station's."""
+        if self._claims is None:
+            return None
+        if device.device_sn in self._claimed_locks:
+            return self._claims.holder(device.device_sn)
+        return self._claims.holder(device.station_sn or device.device_sn)
+
     @property
     def unserved_devices(self) -> tuple[UnservedDevice, ...]:
         """The devices of the last discovery's list no built station of this client serves,
@@ -1498,13 +1585,14 @@ class EufySecurity:
         the first discovery and after :meth:`async_close`."""
         if self._closed:
             return ()
-        elsewhere = {d.device_sn for d in self.stations_served_elsewhere}
         remote = frozenset(self.remote_stations)
 
         def served_by(device: CloudDevice) -> ServedBy:
             station_sn = device.station_sn or device.device_sn
-            if station_sn in elsewhere:
+            if self._served_elsewhere(device):
                 return "other_account"
+            if device.device_sn in self._claimed_locks:  # a lock this client holds by itself
+                return "mqtt"
             if station_sn in self._not_served:  # left out by the inclusion
                 return "none"
             if device.device_sn in self._mqtt_served:
@@ -1537,7 +1625,11 @@ class EufySecurity:
         from .mqtt.locks import mqtt_lock_control  # noqa: PLC0415 - no aiomqtt needed
 
         control = mqtt_lock_control(listed)
-        if control.path is LockPath.STATION:
+        if self._served_elsewhere(listed):
+            control = LockControl(form=control.form, path=None, reason=_OTHER_ACCOUNT_LOCK)
+        elif self._is_left_out(listed):
+            control = LockControl(form=control.form, path=None, reason=_LEFT_OUT_LOCK)
+        elif control.path is LockPath.STATION:
             control = LockControl(form=control.form, path=None, reason=_UNSERVED_LOCK)
         return None, listed, control
 
@@ -1563,8 +1655,10 @@ class EufySecurity:
         """Whether this client can lock and unlock ``device_sn``, over which path (its
         station's session or the MQTT broker), or why not; decided from the lock's command
         route as the eufy app picks it. A lock on the MQTT path also needs
-        :meth:`use_mqtt`; a lock on the station path whose station this client does not run
-        is not writable. Sync; raises ``UnsupportedError`` for a device not listed."""
+        :meth:`use_mqtt`; a lock on the station path whose station this client does not run,
+        a lock another account of the process serves (``served_by`` ``"other_account"``,
+        :class:`UnservedDevice`) and a lock paired to a station the inclusion leaves out are
+        not writable. Sync; raises ``UnsupportedError`` for a device not listed."""
         return self._lock_of(device_sn)[2]
 
     async def async_lock(self, device_sn: str, *, timeout: float | None = None) -> LockState:
@@ -1574,8 +1668,12 @@ class EufySecurity:
         eufy app's 15 s to take the command before the 20 s answer wait. ``timeout`` caps
         the whole call; each wait keeps its own default within it. An MQTT lock without
         :meth:`use_mqtt` raises :class:`~.exceptions.MqttAccountRequiredError`; a lock on
-        the station path whose station this client does not run raises
-        ``UnsupportedError``."""
+        the station path whose station this client does not run, and a lock paired to a
+        station the inclusion leaves out, raise ``UnsupportedError``; a lock another
+        account of the process serves raises
+        :class:`~.exceptions.ServedByOtherAccountError`. An MQTT command still waiting when
+        another account takes the lock over takes no more of the lock's reports and ends in
+        :class:`~.exceptions.DeviceTimeoutError`, though the lock may have moved."""
         return await self._lock_command(device_sn, LockAction.LOCK, timeout)
 
     async def async_unlock(self, device_sn: str, *, timeout: float | None = None) -> LockState:
@@ -1586,6 +1684,12 @@ class EufySecurity:
         self, device_sn: str, action: LockAction, timeout: float | None
     ) -> LockState:
         station, device, control = self._lock_of(device_sn)
+        if station is None and self._served_elsewhere(device):
+            raise ServedByOtherAccountError(
+                f"{redact_serial(device_sn)}: {_OTHER_ACCOUNT_LOCK}",
+                account=self._serving_account(device),
+                device_sn=device_sn,
+            )
         if control.path is LockPath.MQTT:
             if self._mqtt_locks is None:
                 raise MqttAccountRequiredError(
@@ -1917,9 +2021,14 @@ class EufySecurity:
         self._bus.emit(event)
 
     def _on_push(self, event: SecurityEvent) -> None:
-        if event.station_sn in self._not_served:
-            # Left out, or served by another account (which gets its own push).
-            _LOGGER.debug("dropping a push for a station this account does not serve")
+        device = self.listed_devices.get(event.device_sn) if event.device_sn else None
+        claimed = device is not None and device.device_sn in self._claimed_locks
+        if (event.station_sn in self._not_served and not claimed) or (
+            device is not None and self._served_elsewhere(device)
+        ):
+            # Left out, or served by another account (which gets its own push); a lock
+            # claimed by itself is decided by its own claim, not its station's.
+            _LOGGER.debug("dropping a push for a device this account does not serve")
             return
         self._deliver(event)
 

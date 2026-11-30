@@ -186,10 +186,15 @@ acknowledgement alone never counts. In order:
    one whose account runs no client for it now (not started yet, starting, stopped, or a
    start that failed) raises `CommunicationError`, sending nothing: `lock_control()` does
    not follow the account's connection. A command still waiting for the same lock raises
-   `DeviceBusyError`. A lock whose reading already is the asked state returns it at once
-   and sends nothing (the app's lock card offers lock only for a lock it shows open,
-   unlock otherwise), unless that reading is a push that may be older than the lock's last
-   report (another state, dated no later, on another clock): then the command is sent.
+   `DeviceBusyError`. A lock another account of the process serves (it holds the lock's
+   claim, with its station or by itself, [mqtt.md](mqtt.md#which-devices)) raises
+   `ServedByOtherAccountError` (an `UnsupportedError`) before any other check. A lock
+   paired to a station the client's inclusion leaves out is writable on neither path and
+   raises `UnsupportedError` (`its station is left out by the inclusion`). A lock
+   whose reading already is the asked state returns it at once and sends nothing (the
+   app's lock card offers lock only for a lock it shows open, unlock otherwise), unless
+   that reading is a push that may be older than the lock's last report (another state,
+   dated no later, on another clock): then the command is sent.
    The reading is the lock's one merged reading of every source (its station's reports,
    pushes, its status reports over the station or MQTT; the newest report wins,
    [events.md](events.md#lock-pushes-declared-app)) on both paths, never the MQTT reports

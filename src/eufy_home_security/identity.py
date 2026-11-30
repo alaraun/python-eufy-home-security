@@ -1,4 +1,4 @@
-"""Stable identifiers, and which account serves a station when several can.
+"""Stable identifiers, and which account serves a station or lock when several can.
 
 A consumer that keeps a registry (Home Assistant's device and entity registries)
 needs two guarantees, and both are decided here rather than in each consumer:
@@ -13,14 +13,16 @@ needs two guarantees, and both are decided here rather than in each consumer:
   sessions to one base (which limits them, media first), deliver each event twice,
   and register every id twice. :class:`StationClaims` gives each station to exactly
   one account in the process: the owner's account when it is present, otherwise the
-  first to claim it.
+  first to claim it. An MQTT lock is given out the same way, so only one account sends
+  it commands: with its station, to the account that holds the station and lists the
+  lock, else by itself.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -56,71 +58,135 @@ class _Claim:
     holder: str
     owner: bool
     waiting: dict[str, None] = field(default_factory=dict)  # insertion-ordered set
+    # A lock's claim held with the claim of the station it is paired to (None: by itself).
+    station: str | None = None
 
 
 class StationClaims:
-    """Which account serves each station, shared by every account in one process.
+    """Which account serves each station, and each MQTT lock, shared by every account in one
+    process.
 
     Accounts are named by any stable string — :class:`~.client.EufySecurity` uses its
     normalised e-mail. ``on_change(account)`` is called when an account should
-    rebuild its stations: it lost a station to the owner's account, or a station it
-    was waiting for was released. The account keeps its sessions until it rebuilds;
-    in Home Assistant, reload that account's config entry.
+    rebuild: it lost a station or lock to another account, or one it was waiting for
+    was released. The account keeps its sessions until it rebuilds; in Home Assistant,
+    reload that account's config entry.
     """
 
     def __init__(self, on_change: Callable[[str], None] | None = None) -> None:
         self._on_change = on_change
         self._claims: dict[str, _Claim] = {}
+        # Per account, the locks its last claim named (held or waited for).
+        self._locks: dict[str, frozenset[str]] = {}
 
     def holder(self, serial: str) -> str | None:
         """The account serving ``serial``, if any."""
         claim = self._claims.get(serial)
         return claim.holder if claim else None
 
-    def claim(self, account: str, stations: Iterable[CloudDevice]) -> frozenset[str]:
-        """Claim ``stations`` (as ``account`` sees them); returns the serials it serves.
+    def claim(
+        self,
+        account: str,
+        stations: Iterable[CloudDevice],
+        locks: Iterable[CloudDevice] = (),
+    ) -> frozenset[str]:
+        """Claim ``stations`` and ``locks`` (as ``account`` sees them); returns the serials
+        it serves.
 
-        A free station, or one this account already serves, is won. A station
-        another account serves is won only by its owner's account from a shared
-        member's; otherwise this account waits for it.
+        A free station, or one this account already serves, is won. A station another
+        account serves is won only by its owner's account from a shared member's;
+        otherwise this account waits for it.
+
+        ``locks`` are the MQTT locks the account lists that are no station, all of them on
+        every call. A lock paired to a station of ``stations`` that the account wins is
+        held with that station: it is taken from an account holding it by itself, even its
+        owner's, and given up when the station moves to another account that does not
+        list it. Any other lock (its station another account holds, nobody holds, or none
+        of ``stations``) is claimed by itself, by the rule for stations, but never taken
+        from an account holding it with its station. A lock the previous call named and
+        this one does not is given up as :meth:`release` gives up a station (its waiting
+        accounts rebuild).
         """
-        won: set[str] = set()
-        preempted: dict[str, None] = {}
-        for device in stations:
-            serial, owner = device.device_sn, device.account_is_owner
-            claim = self._claims.get(serial)
-            if claim is None:
-                self._claims[serial] = _Claim(account, owner)
-            elif claim.holder == account:
-                claim.owner = owner
-            elif owner and not claim.owner:
-                _LOGGER.info(
-                    "%s moves to its owner's account; the shared account stops serving it",
-                    redact_serial(serial),
-                )
-                preempted[claim.holder] = None
-                claim.waiting.pop(account, None)
-                claim.waiting[claim.holder] = None
-                claim.holder, claim.owner = account, True
-            else:
-                _LOGGER.info("%s is served by another account", redact_serial(serial))
-                claim.waiting[account] = None
-                continue
-            won.add(serial)
-        for other in preempted:
+        stations, locks = list(stations), list(locks)
+        listed = frozenset(device.device_sn for device in locks)
+        changed: dict[str, None] = {}
+        # First: a lock that became a station is given up as a lock, then claimed as one.
+        self._give_up(account, self._locks.get(account, frozenset()) - listed, changed)
+        won = {d.device_sn for d in stations if self._take(account, d, None, changed)}
+        served = set(won)
+        for device in locks:
+            station = device.station_sn
+            if self._take(account, device, station if station in won else None, changed):
+                served.add(device.device_sn)
+        self._locks[account] = listed
+        self._drop_orphans(changed)
+        for other in changed:
             self._notify(other)
-        return frozenset(won)
+        return frozenset(served)
+
+    def _take(
+        self, account: str, device: CloudDevice, station: str | None, changed: dict[str, None]
+    ) -> bool:
+        """Claim ``device`` for ``account``, a lock with ``station`` (None: by itself);
+        whether the account holds it. An account that loses it goes into ``changed``."""
+        serial, owner = device.device_sn, device.account_is_owner
+        claim = self._claims.get(serial)
+        if claim is None:
+            self._claims[serial] = _Claim(account, owner, station=station)
+            return True
+        if claim.holder == account:
+            claim.owner, claim.station = owner, station
+            return True
+        if station is not None and claim.station in (None, station):
+            # Held by itself, or with this station by the account that just lost it.
+            _LOGGER.info(
+                "%s follows its station's account; the other account stops serving it",
+                redact_serial(serial),
+            )
+        elif owner and not claim.owner and claim.station is None:
+            _LOGGER.info(
+                "%s moves to its owner's account; the shared account stops serving it",
+                redact_serial(serial),
+            )
+        else:
+            _LOGGER.info("%s is served by another account", redact_serial(serial))
+            claim.waiting[account] = None
+            return False
+        changed[claim.holder] = None
+        claim.waiting.pop(account, None)
+        claim.waiting[claim.holder] = None
+        claim.holder, claim.owner, claim.station = account, owner, station
+        return True
+
+    def _drop_orphans(self, changed: dict[str, None]) -> None:
+        """Delete the lock claims held with a station their holder no longer holds; their
+        waiting accounts go into ``changed``."""
+        for serial, claim in list(self._claims.items()):
+            if claim.station is not None and self.holder(claim.station) != claim.holder:
+                del self._claims[serial]
+                changed.update(claim.waiting)
 
     def release(self, account: str) -> None:
-        """Give up every station ``account`` serves; the accounts waiting for them rebuild."""
-        rebuild: dict[str, None] = {}
+        """Give up every station and lock ``account`` serves; the accounts waiting for them
+        rebuild."""
+        self._locks.pop(account, None)
+        changed: dict[str, None] = {}
+        self._give_up(account, None, changed)
+        for other in changed:
+            self._notify(other)
+
+    def _give_up(
+        self, account: str, serials: Collection[str] | None, changed: dict[str, None]
+    ) -> None:
+        """Give up ``serials`` (None: every one) for ``account``: a claim it holds is
+        deleted and its waiting accounts go into ``changed``, a wait of its own is dropped."""
         for serial, claim in list(self._claims.items()):
+            if serials is not None and serial not in serials:
+                continue
             claim.waiting.pop(account, None)
             if claim.holder == account:
-                rebuild.update(claim.waiting)
+                changed.update(claim.waiting)
                 del self._claims[serial]
-        for other in rebuild:
-            self._notify(other)
 
     def _notify(self, account: str) -> None:
         if self._on_change is None:
