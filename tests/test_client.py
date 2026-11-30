@@ -73,6 +73,7 @@ from eufy_home_security.exceptions import (
     KeyRejectedError,
     NoCachedSessionError,
     ProtocolError,
+    QuickResponseUnsupportedError,
     RateLimitedError,
     RefreshCooldownError,
     SessionReplacedError,
@@ -84,7 +85,7 @@ from eufy_home_security.identity import StationClaims
 from eufy_home_security.images import JPEG_CONTENT_TYPE, PushImage
 from eufy_home_security.inclusion import Reach
 from eufy_home_security.install import InstallState
-from eufy_home_security.lock_commands.control import LockPath
+from eufy_home_security.lock_commands.control import LockControl, LockPath
 from eufy_home_security.models import (
     PARAM_DETECTED_EVENTS,
     PARAM_LAN_IP,
@@ -683,7 +684,8 @@ async def test_unserved_devices_name_what_serves_each_device_no_station_here_ser
 
 async def test_unserved_devices_leave_out_every_device_of_a_built_station() -> None:
     """A built station serves itself and its devices; a closed client lists nothing until
-    its next discovery. A built station's own serial still reads as no lock."""
+    its next discovery. A HomeBase's own serial still reads as no lock: no state, a
+    control without a path, and a lock command refused with that control's reason."""
     lock = wifi_lock(SHARED_LOCK_SN, station_sn=SYNTHETIC.station_sn)
     devices = [station_device(), camera_device(), lock, wifi_lock(WIFI_LOCK_SN)]
     async with aiohttp.ClientSession() as http:
@@ -694,6 +696,12 @@ async def test_unserved_devices_leave_out_every_device_of_a_built_station() -> N
             assert set(eufy.stations) == {SYNTHETIC.station_sn}
             assert served_by(eufy) == {WIFI_LOCK_SN: "mqtt"}
             assert eufy.lock_state(SYNTHETIC.station_sn) is None
+            assert eufy.lock_control(SYNTHETIC.station_sn) == LockControl(
+                form=None, path=None, reason="no lock command route for this model"
+            )
+            refusal = f"{redact_serial(SYNTHETIC.station_sn)}: no lock command route"
+            with pytest.raises(UnsupportedError, match=re.escape(refusal)):
+                await eufy.async_lock(SYNTHETIC.station_sn)
             with pytest.raises(UnsupportedError, match="is not in the device list"):
                 eufy.lock_state("T85L0P2000000099")
             await eufy.async_close()
@@ -4434,18 +4442,41 @@ async def test_the_login_country_decides_a_country_gated_setting_variant(
         await eufy.async_close()
 
 
+async def test_station_for_names_the_station_that_is_or_serves_a_device() -> None:
+    """A HomeBase's own serial and its paired camera give the HomeBase, a standalone camera
+    gives itself, a serial no built station is or serves gives None, as does any serial
+    before discovery."""
+    solo = "T8170P0000000000"
+    unknown = "T8214P2000054321"
+    serials = (SYNTHETIC.station_sn, SYNTHETIC.camera_sn, solo, unknown)
+    cloud = FakeCloud(
+        devices=[station_device(), camera_device(), standalone_device(solo, p2p_did=OTHER_DID)]
+    )
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        before = [eufy.station_for(sn) for sn in serials]
+        await eufy.async_discover()
+        home, single = eufy.stations[SYNTHETIC.station_sn], eufy.stations[solo]
+        found = [eufy.station_for(sn) for sn in serials]
+        await eufy.async_close()
+    assert before == [None] * 4
+    assert found == [home, home, single, None]
+
+
 async def test_quick_response_queries_answer_a_device_no_station_serves() -> None:
     """A device no built station serves reads UNKNOWN with that reason and no cached list,
     as a station answers one not paired to it; list and play raise ``UnsupportedError``.
-    A served device gets its station's answer."""
+    A served device, and a HomeBase's own serial, get their station's answer."""
     async with aiohttp.ClientSession() as http:
         eufy = account(http)
         home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
         unserved = "T8214P2000054321"
         answers = [
             (eufy.quick_response_support(sn), eufy.quick_response_list_support(sn))
-            for sn in (unserved, SYNTHETIC.camera_sn)
+            for sn in (unserved, SYNTHETIC.camera_sn, SYNTHETIC.station_sn)
         ]
+        with pytest.raises(QuickResponseUnsupportedError, match="declares no"):
+            await eufy.async_quick_responses(SYNTHETIC.station_sn)
         cached = eufy.quick_responses(unserved)
         with pytest.raises(UnsupportedError, match="served by no station"):
             await eufy.async_quick_responses(unserved)
@@ -4460,4 +4491,9 @@ async def test_quick_response_queries_answer_a_device_no_station_serves() -> Non
         home.quick_response_list_support(SYNTHETIC.camera_sn),
     )
     assert "thing description declares no" in answers[1][0].source
+    assert answers[2] == (
+        home.quick_response_support(SYNTHETIC.station_sn),
+        home.quick_response_list_support(SYNTHETIC.station_sn),
+    )
+    assert "thing description declares no" in answers[2][0].source
     assert cached is None

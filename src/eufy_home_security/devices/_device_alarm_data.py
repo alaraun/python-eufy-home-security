@@ -298,15 +298,7 @@ DEVICE_ALARMS: Final[dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]]] = 
                     0: (
                         (1201, {"time_out": 30, "user_name": "$user_name"}),
                         (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
-                    1: (
-                        (1201, {"time_out": 30, "user_name": "$user_name"}),
-                        (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
-                    2: (
-                        (1201, {"time_out": 30, "user_name": "$user_name"}),
-                        (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
+                    )
                 },
             },
         ),
@@ -335,15 +327,7 @@ DEVICE_ALARMS: Final[dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]]] = 
                     0: (
                         (1201, {"time_out": 30, "user_name": "$user_name"}),
                         (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
-                    1: (
-                        (1201, {"time_out": 30, "user_name": "$user_name"}),
-                        (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
-                    2: (
-                        (1201, {"time_out": 30, "user_name": "$user_name"}),
-                        (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
+                    )
                 },
             },
         ),
@@ -372,15 +356,7 @@ DEVICE_ALARMS: Final[dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]]] = 
                     0: (
                         (1201, {"time_out": 30, "user_name": "$user_name"}),
                         (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
-                    1: (
-                        (1201, {"time_out": 30, "user_name": "$user_name"}),
-                        (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
-                    2: (
-                        (1201, {"time_out": 30, "user_name": "$user_name"}),
-                        (1201, {"time_out": 0, "user_name": "$user_name"}),
-                    ),
+                    )
                 },
             },
         ),
@@ -5842,78 +5818,9 @@ DEVICE_ALARMS: Final[dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]]] = 
                 "M8023",
                 "M8024",
                 "M8025",
-                "T9000",
-            ),
-            {
-                "default": 0,
-                "choices": {
-                    0: (
-                        (
-                            1202,
-                            {
-                                "channel": "$channel",
-                                "type": 10,
-                                "time_out": 30,
-                                "user_name": "$user_name",
-                            },
-                        ),
-                        (
-                            1202,
-                            {
-                                "channel": "$channel",
-                                "type": 10,
-                                "time_out": 0,
-                                "user_name": "$user_name",
-                            },
-                        ),
-                    ),
-                    2: (
-                        (
-                            1202,
-                            {
-                                "channel": "$channel",
-                                "type": 23,
-                                "time_out": 30,
-                                "user_name": "$user_name",
-                            },
-                        ),
-                        (
-                            1202,
-                            {
-                                "channel": "$channel",
-                                "type": 23,
-                                "time_out": 0,
-                                "user_name": "$user_name",
-                            },
-                        ),
-                    ),
-                    1: (
-                        (
-                            1202,
-                            {
-                                "channel": "$channel",
-                                "type": 22,
-                                "time_out": 30,
-                                "user_name": "$user_name",
-                            },
-                        ),
-                        (
-                            1202,
-                            {
-                                "channel": "$channel",
-                                "type": 22,
-                                "time_out": 0,
-                                "user_name": "$user_name",
-                            },
-                        ),
-                    ),
-                },
-            },
-        ),
-        (
-            (
                 "NVR",
                 "T7000",
+                "T9000",
             ),
             {
                 "default": 0,
@@ -8301,6 +8208,48 @@ DEVICE_ALARMS: Final[dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]]] = 
             },
         ),
     ],
+    "T8920": [
+        (
+            (
+                "SINGLE",
+                "HB1",
+                "HB2",
+                "HB3",
+                "HB4",
+                "M8020",
+                "M8021",
+                "M8022",
+                "M8023",
+                "M8024",
+                "M8025",
+                "NVR",
+                "T7000",
+                "T9000",
+            ),
+            {"default": 0, "choices": {0: ((1826, {}), (1871, {}))}},
+        ),
+    ],
+    "T8970": [
+        (
+            (
+                "SINGLE",
+                "HB1",
+                "HB2",
+                "HB3",
+                "HB4",
+                "M8020",
+                "M8021",
+                "M8022",
+                "M8023",
+                "M8024",
+                "M8025",
+                "NVR",
+                "T7000",
+                "T9000",
+            ),
+            {"default": 0, "choices": {0: ((1826, {}), (1871, {}))}},
+        ),
+    ],
     "T8B00": [
         (
             (
@@ -9248,6 +9197,69 @@ DEVICE_ALARMS: Final[dict[str, list[tuple[tuple[str, ...], dict[str, Any]]]]] = 
                     )
                 },
             },
+        ),
+    ],
+    "T90G0": [
+        (
+            (
+                "SINGLE",
+                "HB1",
+                "HB2",
+                "HB3",
+                "HB4",
+                "M8020",
+                "M8021",
+                "M8022",
+                "M8023",
+                "M8024",
+                "M8025",
+                "NVR",
+                "T7000",
+                "T9000",
+            ),
+            {"default": 0, "choices": {0: ((1826, {}), (61017, {}))}},
+        ),
+    ],
+    "T90R0": [
+        (
+            (
+                "SINGLE",
+                "HB1",
+                "HB2",
+                "HB3",
+                "HB4",
+                "M8020",
+                "M8021",
+                "M8022",
+                "M8023",
+                "M8024",
+                "M8025",
+                "NVR",
+                "T7000",
+                "T9000",
+            ),
+            {"default": 0, "choices": {0: ((1826, {}), (61017, {}))}},
+        ),
+    ],
+    "T90S0": [
+        (
+            (
+                "SINGLE",
+                "HB1",
+                "HB2",
+                "HB3",
+                "HB4",
+                "M8020",
+                "M8021",
+                "M8022",
+                "M8023",
+                "M8024",
+                "M8025",
+                "NVR",
+                "T7000",
+                "T9000",
+            ),
+            {"default": 0, "choices": {0: ((1826, {}), (61017, {}))}},
         ),
     ],
 }

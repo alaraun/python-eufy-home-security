@@ -51,6 +51,7 @@ from ..p2p._json import parse_json
 if TYPE_CHECKING:
     from ..client import ModelStatus
     from ..cloud.models import CloudDevice, CloudInvite
+    from ..devices.device_alarm import DeviceAlarm
     from ..devices.model_settings import Setting, Value
     from ..devices.quick_response import QuickResponse
     from ..p2p.discovery import DiscoveredStation
@@ -626,6 +627,33 @@ def render_quick_responses(responses: Sequence[QuickResponse], device: str) -> s
 def quick_responses_json(responses: Sequence[QuickResponse]) -> list[dict[str, Any]]:
     """The responses as JSON-ready objects: ``voice_id``, ``name``, ``path``."""
     return [{"voice_id": r.voice_id, "name": r.name, "path": r.path} for r in responses]
+
+
+# ── device alarms ────────────────────────────────────────────────────────────
+
+
+def render_device_alarms(
+    choices: Sequence[DeviceAlarm], default: DeviceAlarm | None, device: str, station: str
+) -> str:
+    """A device's own alarm choices, one per line: number and name, the default marked."""
+    if not choices:
+        return f"{device}: the eufy app offers this device no alarm"
+    lines = [f"Alarm choices of {device} on station {station} (trigger one with --choice N):"]
+    lines += [f"  {c.value}  {c.name}{' (default)' if c is default else ''}" for c in choices]
+    return "\n".join(lines)
+
+
+def device_alarms_json(
+    choices: Sequence[DeviceAlarm], default: DeviceAlarm | None, device: str, station: str
+) -> dict[str, Any]:
+    """The choices as JSON-ready data: ``device_sn``, ``station_sn``, ``default`` (a name or
+    None) and ``choices`` (``choice`` number and ``name`` each)."""
+    return {
+        "device_sn": device,
+        "station_sn": station,
+        "default": None if default is None else default.name,
+        "choices": [{"choice": c.value, "name": c.name} for c in choices],
+    }
 
 
 # ── settings ─────────────────────────────────────────────────────────────────

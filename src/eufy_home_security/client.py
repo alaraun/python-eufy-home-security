@@ -1488,10 +1488,8 @@ class EufySecurity:
         return self.listed_devices.get(device_sn)
 
     def _unserved_devices(self) -> list[CloudDevice]:
-        """The listed devices no built station serves (a built station serves itself)."""
-        served = {d.device_sn for station in self.stations.values() for d in station.devices}
-        served.update(self.stations)
-        return [d for d in self.listed_devices.values() if d.device_sn not in served]
+        """The listed devices no built station serves (:meth:`station_for` finds none)."""
+        return [d for d in self.listed_devices.values() if self.station_for(d.device_sn) is None]
 
     @property
     def unserved_devices(self) -> tuple[UnservedDevice, ...]:
@@ -1526,10 +1524,11 @@ class EufySecurity:
         return self._listed_locks if self._listed_locks.serves(device_sn) else None
 
     def _lock_of(self, device_sn: str) -> tuple[Station | None, CloudDevice, LockControl]:
-        for station in self.stations.values():
-            if any(d.device_sn == device_sn for d in station.devices):
-                device = station.sub_device(device_sn)
-                return station, device, station.lock_control(device_sn)
+        station = self.station_for(device_sn)
+        # A hub's own serial is no device of its station (Station.devices): its list entry decides.
+        if station is not None and (station.is_standalone or device_sn != station.serial):
+            device = station.sub_device(device_sn)
+            return station, device, station.lock_control(device_sn)
         listed = self.listed_devices.get(device_sn)
         if listed is None:
             raise UnsupportedError(
@@ -1603,16 +1602,23 @@ class EufySecurity:
             return await station.async_lock(device_sn, timeout=timeout)
         return await station.async_unlock(device_sn, timeout=timeout)
 
-    def _station_serving(self, device_sn: str) -> Station | None:
-        """The built station ``device_sn`` is one of the devices of, None when none is."""
+    def station_for(self, device_sn: str) -> Station | None:
+        """The built station whose serial is ``device_sn`` (a HomeBase, a standalone
+        device) or that has ``device_sn`` paired; None when no station of :attr:`stations`
+        is or serves it (before :meth:`async_discover`, or a device of a remote station).
+        Sync; reads the stations the last discovery built."""
         return next(
-            (s for s in self.stations.values() if any(d.device_sn == device_sn for d in s.devices)),
+            (
+                s
+                for s in self.stations.values()
+                if s.serial == device_sn or any(d.device_sn == device_sn for d in s.sub_devices)
+            ),
             None,
         )
 
     def _serving_station(self, device_sn: str) -> Station:
-        """:meth:`_station_serving`; ``UnsupportedError`` when no built station serves it."""
-        station = self._station_serving(device_sn)
+        """:meth:`station_for`; ``UnsupportedError`` when no built station serves it."""
+        station = self.station_for(device_sn)
         if station is None:
             raise UnsupportedError(
                 f"{redact_serial(device_sn)} is {_UNSERVED}", device_sn=device_sn
@@ -1623,7 +1629,7 @@ class EufySecurity:
         """:meth:`~.station.Station.quick_response_support` of the station serving
         ``device_sn``; ``UNKNOWN`` with that reason when no built station serves it, as a
         station answers for a device not paired to it."""
-        station = self._station_serving(device_sn)
+        station = self.station_for(device_sn)
         if station is None:
             return Evidence(Support.UNKNOWN, _UNSERVED)
         return station.quick_response_support(device_sn)
@@ -1631,7 +1637,7 @@ class EufySecurity:
     def quick_response_list_support(self, device_sn: str) -> Evidence:
         """:meth:`~.station.Station.quick_response_list_support` of the station serving
         ``device_sn``; ``UNKNOWN`` as :meth:`quick_response_support`."""
-        station = self._station_serving(device_sn)
+        station = self.station_for(device_sn)
         if station is None:
             return Evidence(Support.UNKNOWN, _UNSERVED)
         return station.quick_response_list_support(device_sn)
@@ -1639,7 +1645,7 @@ class EufySecurity:
     def quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...] | None:
         """:meth:`~.station.Station.quick_responses` of the station serving ``device_sn``;
         None when no built station serves it."""
-        station = self._station_serving(device_sn)
+        station = self.station_for(device_sn)
         return None if station is None else station.quick_responses(device_sn)
 
     async def async_quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...]:

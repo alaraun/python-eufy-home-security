@@ -126,7 +126,6 @@ from ..messages import (
     CMD_DOWNLOAD_VIDEO,
     CMD_RECORD_VIEW,
     CMD_SET_ARMING,
-    CMD_SET_DEVS_TONE_FILE,
     CMD_SET_TONE_FILE,
     DB_EVENT_COUNT,
     ECB_RESULT_CODES,
@@ -581,8 +580,8 @@ class StationSession:
         self._tone_waiters: list[tuple[bool, asyncio.Future[AlarmChanged]]] = []
         """SET_TONE_FILE writes waiting for an alarm-tone frame: (siren on?, result)."""
         self._siren_waiters: list[tuple[int, bool, asyncio.Future[None]]] = []
-        """SET_DEVS_TONE_FILE writes waiting for a device-siren frame: (channel, on?,
-        result)."""
+        """Device-alarm writes other than SET_TONE_FILE waiting for a device-siren frame:
+        (channel, on?, result)."""
         self._arming_to: GuardMode | None = None
         """The mode an arm in flight asks for (see :meth:`_note_mode_report`)."""
         self.channel_scopes: dict[int, Scope] = {}
@@ -1702,22 +1701,20 @@ class StationSession:
         on: bool,
         timeout: float | None = None,
     ) -> CommandOutcome:
-        """Start (``on``) or stop an alarm: SET_TONE_FILE (1201) or SET_DEVS_TONE_FILE
-        (1202) with ``payload`` on ``channel``; a payload value equal to
-        :data:`~..devices.device_alarm.USER_NAME_SLOT` is the session's user name.
+        """Start (``on``) or stop an alarm: ``command`` with ``payload`` on ``channel``; a
+        payload value equal to :data:`~..devices.device_alarm.USER_NAME_SLOT` is the
+        session's user name.
 
         Alarm-affecting. Returns ``APPLIED`` as soon as a result arrives or an alarm frame
-        received after the send shows the alarm in the asked state: for 1201 the
-        alarm-tone frame on any channel (the alarm on, or ended), for 1202 the device-siren
-        frame on ``channel`` (:attr:`~..alarm.AlarmFrame.alarm_state`; a frame that changes
-        no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing). A frame arriving after the
-        command's own wait still counts within ``timeout`` (:data:`TONE_CONFIRM_TIMEOUT`)
-        of the call. Otherwise returns and raises as :meth:`async_send_command`
-        (``DELIVERED``: acknowledged, never confirmed). ``ValueError`` for another
-        command; nothing is sent.
+        received after the send shows the alarm in the asked state: for SET_TONE_FILE
+        (1201) the alarm-tone frame on any channel (the alarm on, or ended), for any other
+        command (SET_DEVS_TONE_FILE (1202), a siren accessory's 1826 or 1871) the
+        device-siren frame on ``channel`` (:attr:`~..alarm.AlarmFrame.alarm_state`; a
+        frame that changes no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing). A
+        frame arriving after the command's own wait still counts within ``timeout``
+        (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
+        :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
         """
-        if command not in (CMD_SET_TONE_FILE, CMD_SET_DEVS_TONE_FILE):
-            raise ValueError(f"command {command} is no alarm command")
         await self.async_connect()
         creds = self._require_creds()
         body = {k: creds.user_name if v == USER_NAME_SLOT else v for k, v in payload.items()}

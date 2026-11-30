@@ -1166,6 +1166,30 @@ async def test_the_client_routes_a_station_lock_to_its_station(
     assert [a for _, a, _ in lock_1940.received] == [LockAction.LOCK, LockAction.UNLOCK]
 
 
+async def test_the_client_routes_a_standalone_lock_to_its_own_station(
+    fake: FakeStation, lock_1940: FakeLock
+) -> None:
+    """A lock that is its own station (its serial is the station's) takes the station path."""
+    own = _lock(LOCK_1940, channel=lock_1940.channel, station_sn=LOCK_1940, p2p_did=SYNTHETIC.did)
+    fake.locks[lock_1940.channel] = lock_1940
+    fake.params.setdefault(lock_1940.channel, {})[1912] = str(lock_1940.state_code)
+    station = Station(own, _session(fake), lock_cloud=_Cloud(lock_1940))
+    await station.async_update()
+    assert station.is_standalone
+    cloud = FakeCloud()
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=warm_store(email=SYNTHETIC.email, cloud=cloud), cloud=cloud
+    )
+    eufy.stations[LOCK_1940] = station
+    try:
+        assert eufy.lock_control(LOCK_1940).path is LockPath.STATION
+        assert await eufy.async_lock(LOCK_1940) is LockState.LOCKED
+    finally:
+        await station.async_close()
+        await eufy.async_close()
+    assert [a for _, a, _ in lock_1940.received] == [LockAction.LOCK]
+
+
 def _client() -> EufySecurity:
     cloud = FakeCloud()
     return build_eufy_security(

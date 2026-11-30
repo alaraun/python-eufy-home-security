@@ -544,6 +544,10 @@ the DHCP reservation and fixed address recommended in the network section.
 - Build entities from `eufy.stations` (full) and `eufy.remote_stations` (devices,
   event entities, and a read-only guard-mode sensor that stays unknown until the first
   push).
+- To act on a device by serial, take its station from `eufy.station_for(device_sn)`: the
+  station whose serial it is (a HomeBase, a standalone camera) or that has it paired; None
+  for a device no station of `eufy.stations` is or serves (a remote station's, or before
+  discovery).
 - Never demote a local station on its own: an unreachable one keeps its supervisor
   reconnecting and gets a repair issue (see the network section).
 - A remote station that answers a later probe (the options flow, or a periodic
@@ -1694,7 +1698,7 @@ card) is a call on the station it is paired to, for every device the app offers 
 |---|---|---|
 | `device_alarms(device_sn)` | the offered choices (`DeviceAlarm.SOUND`, `LIGHT`, `SOUND_AND_LIGHT`), empty when none | — |
 | `device_alarm_default(device_sn)` | the choice the app preselects, None when none | — |
-| `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one) for 30 s (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
+| `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one): 30 s on a camera, a siren accessory's alarm test (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
 | `async_stop_device_alarm(device_sn, alarm=None)` | stops it (**alarm-affecting**) | as the trigger |
 | `device_alarm_on(device_sn)` | whether it is on (`True`/`False`), None before any report, where `device_alarms` is empty and for a paired device without a channel | — |
 
@@ -1718,11 +1722,12 @@ siren and when off. A device counts as off before its first report, so the `[0, 
 frames an arm or disarm sends emit nothing. The state comes from the frames the eufy app
 reads (declared: eufy app, not verified on hardware):
 
-- a device whose alarm request is 1202 (most cameras behind a HomeBase): the
-  device-siren frame on its channel, as the app counts it down: on from an alarm type
-  with time left, off from an off type with none, other frames ignored; an on state
-  reads off by itself (`event_type` None) a little after its time left runs out
-  without an end frame, also across a dropped session. A parameter dump does not count;
+- a device whose alarm request is 1202 (most cameras behind a HomeBase) or a siren
+  accessory's 1826: the device-siren frame on its channel, as the app counts it down: on
+  from an alarm type with time left, off from an off type with none, other frames
+  ignored; an on state reads off by itself (`event_type` None) a little after its time
+  left runs out without an end frame, also across a dropped session. A parameter dump
+  does not count;
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of
@@ -1731,9 +1736,20 @@ reads (declared: eufy app, not verified on hardware):
 No `source` is given: a manual alarm from this library and from the eufy app send the
 same request and are reported by the same frame.
 
-A HomeBase's own serial is its station siren: the app offers sound, light and sound
-and light there, and all send the request of `async_trigger_alarm` (refused where that
-is). Do not create a second siren entity for it; the existing station siren covers it.
+A HomeBase's own serial is its station siren: it offers sound only where the app's
+choices all send the request of `async_trigger_alarm` (refused where that is); choices
+that send the same requests are offered once (the app lists each; the library offers
+one). Do not create a second siren entity for it; the existing station siren covers it.
+
+Siren accessories come through the same calls, for every station the app's data names:
+they offer an alarm whose start is the accessory's alarm test (1826) and whose stop is
+the one its handler sends, the manual stop (1871) for the T8970 siren and the T8920
+water and freeze sensor, the device siren stop (61017) for the T90R0, T90G0 and T90S0.
+The start carries no duration: on a HomeBase 2 a T8970 sounds one short alarm test
+(reported by a contributor, not verified), not 30 s, and the library sends it once, as
+the app does. A station that only acknowledges the request (a receipt, no
+reply, no siren frame) makes the call raise `CommandNotAppliedError` though the siren
+may have sounded; treat it as "not confirmed", not as a failure to retry in a loop.
 
 A camera's on/off switch is the setting `camera_on_off` (bool, `True` = on) on every
 model whose handler writes it; write it with `async_set_setting("camera_on_off", on,
@@ -3165,11 +3181,11 @@ await station.async_play_quick_response(device_sn, responses[0].voice_id)
 ```
 
 `EufySecurity` has the same five calls by device serial
-(`client.quick_response_support(device_sn)`, …) on the station serving the device. For a
-device no station the client runs serves, the two support calls answer `UNKNOWN` with
-that reason and `quick_responses` None, as a station answers for a device not paired to
-it; the list and the play raise `UnsupportedError`. A `QuickResponse` carries `voice_id`
-(int), `name` and `path` (str or None).
+(`client.quick_response_support(device_sn)`, …) on the station `station_for(device_sn)`
+names. For a device no station the client runs is or serves, the two support calls answer
+`UNKNOWN` with that reason and `quick_responses` None, as a station answers for a device
+not paired to it; the list and the play raise `UnsupportedError`. A `QuickResponse`
+carries `voice_id` (int), `name` and `path` (str or None).
 
 Which devices: create the controls where `quick_response_support` is not `UNKNOWN`. It is
 `DECLARED` where the device's thing description offers the play under this station and the
