@@ -1723,12 +1723,14 @@ siren and when off. A device counts as off before its first report, so the `[0, 
 frames an arm or disarm sends emit nothing. The state comes from the frames the eufy app
 reads (declared: eufy app, not verified on hardware):
 
-- a device whose alarm request is 1202 (most cameras behind a HomeBase) or a siren
+- a device whose alarm request is 1202 (most cameras behind a HomeBase) or an
   accessory's 1826: the device-siren frame on its channel, as the app counts it down: on
   from an alarm type with time left, off from an off type with none, other frames
   ignored; an on state reads off by itself (`event_type` None) a little after its time
   left runs out without an end frame, also across a dropped session. A parameter dump
-  does not count;
+  does not count. An accessory's alarm test also reads on from the receipt of this
+  library's start (`alarm` and `event_type` None) until the station's off frame on its
+  channel (the test ended), the stop's receipt, or 15 s (`ALARM_TEST_EXPIRY_S`);
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of
@@ -1742,15 +1744,25 @@ choices all send the request of `async_trigger_alarm` (refused where that is); c
 that send the same requests are offered once (the app lists each; the library offers
 one). Do not create a second siren entity for it; the existing station siren covers it.
 
-Siren accessories come through the same calls, for every station the app's data names:
-they offer an alarm whose start is the accessory's alarm test (1826) and whose stop is
-the one its handler sends, the manual stop (1871) for the T8970 siren and the T8920
-water and freeze sensor, the device siren stop (61017) for the T90R0, T90G0 and T90S0.
-The start carries no duration: on a HomeBase 2 a T8970 sounds one short alarm test
-(reported by a contributor, not verified), not 30 s, and the library sends it once, as
-the app does. A station that only acknowledges the request (a receipt, no
-reply, no siren frame) makes the call raise `CommandNotAppliedError` though the siren
-may have sounded; treat it as "not confirmed", not as a failure to retry in a loop.
+Accessories come through the same calls, for every station the app's data names
+(`DeviceAlarms.alarm_test`): they offer an alarm whose start is the accessory's alarm test
+(1826) and whose stop is the one its handler sends, the manual stop (1871) for the T8970
+siren and the T8920 water and freeze sensor, the device siren stop (61017) for the T90R0,
+T90G0 and T90S0. **The siren entity of an accessory is a short test, not an alarm:**
+`turn_on` sounds the app's alarm test of that accessory alone (about 5-6 s on a HomeBase
+2 with a T8970, reported by a contributor, not verified by us), once, with no duration;
+the station ends it by itself. `turn_off` sends the accessory's stop, which ends only that
+test. Both calls return `DELIVERED` on the station's receipt, the app's result for these
+requests: treat it as success. A receipt with a non-zero code raises
+`CommandRejectedError`; an ACK without a receipt raises `CommandNotAppliedError` (not
+confirmed: do not retry in a loop). Show the entity's state from `device_alarm_on`, which
+covers the test as above.
+
+An alarm the station runs (the HomeBase's alarm, a camera's alarm, a mode's or an
+automation's alarm), even one that sounds the accessory, is not ended by the accessory's
+stop. Offer the station's stop for it: `async_stop_alarm()` (the station siren entity's
+`turn_off`), the camera's own `async_stop_device_alarm(camera_sn)` for a camera's alarm,
+or a mode change ([commands.md § Device siren](../protocol/commands.md#device-siren-declared-app)).
 
 A camera's on/off switch is the setting `camera_on_off` (bool, `True` = on) on every
 model whose handler writes it; write it with `async_set_setting("camera_on_off", on,

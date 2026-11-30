@@ -318,7 +318,7 @@ it follows the command the model's handler sends for it
 
 | alarm request | state from | channel |
 |---|---|---|
-| 1202 `SET_DEVS_TONE_FILE`, or a siren accessory's 1826 | the siren frames (`0x04B2`), counted down | the device's |
+| 1202 `SET_DEVS_TONE_FILE`, or an accessory's 1826 | the siren frames (`0x04B2`), counted down; for an accessory's alarm test also the library's own start and stop receipts (on until the off frame `(0, 0)`, the stop's receipt or `ALARM_TEST_EXPIRY_S`) | the device's |
 | 1201 `SET_TONE_FILE` | the station's alarm (`AlarmChanged`, `Station.alarming`) | any: the tone's start and end may name different channels |
 
 - None before the first report, for a paired device without a channel and after
