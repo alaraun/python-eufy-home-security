@@ -19,6 +19,7 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
 from eufy_home_security.testing import SYNTHETIC, FakeQuickResponses, FakeStation
+from eufy_home_security.testing.station import request_params
 
 VOICES = [{"voice_id": 1, "voice_name": "Hello", "voice_path": "/v/1.aac"}]
 
@@ -51,7 +52,7 @@ async def test_the_notify_answers_the_query_with_its_payload(
     reply = await session.async_run_recipe(list_recipe(), channel=1)
     assert (reply.outcome, reply.payload) == (CommandOutcome.APPLIED, {"voice_list": VOICES})
     sent = fake.received[-1]
-    assert (sent["cmd"], sent["mChannel"], sent["payload"]) == (6237, 1, {})
+    assert (sent["cmd"], sent["mChannel"], request_params(sent)) == (6237, 1, {})
     assert fake.received_header_channels[-1] == 1
     assert fake.quick_responses[1].queries == 1
 

@@ -127,6 +127,7 @@ from eufy_home_security.testing.station import (
     frame_parts,
     media_keyframe,
     media_keyframe_parts,
+    request_params,
     synthetic_hub_storage,
     v1_still,
     v2_still,
@@ -2288,7 +2289,8 @@ async def test_storage_is_read_kept_and_announced_on_change(station: FakeStation
         before = session.storage
         info = await session.async_get_storage()
         request = next(obj for obj in station.received if obj["cmd"] == 1307)
-        assert request["payload"] == {"cmd": 11001, "version": 0, "mChannel": 255}
+        assert request_params(request) == {"cmd": 11001, "version": 0, "mChannel": 255}
+        assert request["payload"]["transaction"].isdigit()
         disk = info.disk
         assert disk is not None
         assert disk.used_mib == 14500

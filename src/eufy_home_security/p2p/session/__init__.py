@@ -1420,7 +1420,7 @@ class StationSession:
         timeout: float | None = None,
         confirm: Callable[[], asyncio.Future[Any]] | None = None,
         head: Mapping[str, Any] | None = None,
-        transaction_in_payload: bool = False,
+        transaction_on_bean: bool = False,
         receipt_result: bool = False,
         on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
@@ -1455,21 +1455,19 @@ class StationSession:
         ``confirm``, for a command whose effect the station reports in another frame, is
         called under the command lock just before the send; the future it returns counts
         as the result once done (``APPLIED``), ending the wait like a 0x0547 reply.
-        ``head`` holds fields the bean carries before ``account_id``
+        ``head`` holds fields the bean carries before ``account_id`` and
+        ``transaction_on_bean`` keeps the request's ``transaction`` on the bean
         (:func:`~..messages.device_msg`).
 
-        ``transaction_in_payload`` puts the request's ``transaction`` inside ``payload``
-        instead of at the bean's top level, the body the app sends for an accessory's
-        alarm test (:func:`~..messages.device_msg`). ``receipt_result`` takes receipt
-        code 0 as the request's result, the app's result for that request: it returns
-        ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547 reply or ``confirm``
-        came first), and an ACK without a receipt raises
-        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. Such a request
-        takes only a receipt that names its own channel (:meth:`_receipt_names`), so a
-        still fetch's receipt arriving meanwhile is left to the fetch. ``on_receipt``
-        is called as that receipt ends the wait, before the caller resumes, so it also
-        runs when the call is cancelled after the station took the request; an error it
-        raises is logged and the receipt still ends the wait.
+        ``receipt_result`` takes receipt code 0 as the request's result, the app's result for an
+        accessory's alarm test: it returns ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547
+        reply or ``confirm`` came first), and an ACK without a receipt raises
+        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. Such a request takes
+        only a receipt that names its own channel (:meth:`_receipt_names`), so a still fetch's
+        receipt arriving meanwhile is left to the fetch. ``on_receipt`` is called as that receipt
+        ends the wait, before the caller resumes, so it also runs when the call is cancelled after
+        the station took the request; an error it raises is logged and the receipt still ends the
+        wait.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
@@ -1482,8 +1480,8 @@ class StationSession:
             channel=target,
             value3=value3,
             transaction=str(int(time.time() * 1000)),
-            transaction_in_payload=transaction_in_payload,
             head=head,
+            transaction_on_bean=transaction_on_bean,
         )
         receipt = asyncio.Event()
 
@@ -1748,7 +1746,6 @@ class StationSession:
         channel: int,
         on: bool,
         timeout: float | None = None,
-        transaction_in_payload: bool = False,
         receipt_result: bool = False,
         on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
@@ -1766,10 +1763,9 @@ class StationSession:
         (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
         :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
 
-        ``transaction_in_payload``, ``receipt_result`` and ``on_receipt`` are passed on
-        to :meth:`async_send_command`; with ``receipt_result`` its ``DELIVERED`` (receipt
-        code 0, the app's result for this request) returns at once, without waiting for
-        the frame.
+        ``receipt_result`` and ``on_receipt`` are passed on to :meth:`async_send_command`; with
+        ``receipt_result`` its ``DELIVERED`` (receipt code 0, the app's result for this request)
+        returns at once, without waiting for the frame.
         """
         await self.async_connect()
         creds = self._require_creds()
@@ -1795,7 +1791,6 @@ class StationSession:
                 payload=body,
                 timeout=timeout,
                 confirm=watch,
-                transaction_in_payload=transaction_in_payload,
                 receipt_result=receipt_result,
                 on_receipt=on_receipt,
             )
@@ -2498,9 +2493,7 @@ class StationSession:
         timeout = _or(timeout, STILL_FETCH_TIMEOUT)
         await self.async_connect()
         creds = self._require_creds()
-        body = self._station_msg(
-            creds.account_id, CMD_DATABASE_IMAGE, image_request_payload(path), transaction=path
-        )
+        body = self._station_msg(creds.account_id, CMD_DATABASE_IMAGE, image_request_payload(path))
 
         def match(inbound: Inbound) -> bytes | None:
             if inbound.type != FrameType.MEDIA_DOWNLOAD or (obj := inbound.json()) is None:

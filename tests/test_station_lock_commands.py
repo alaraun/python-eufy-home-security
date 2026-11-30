@@ -6,9 +6,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import gc
+import json
 import time
 from collections.abc import AsyncIterator, Callable
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 
@@ -1070,6 +1072,63 @@ async def test_the_anker_forms_are_confirmed_by_the_state_parameter(
         await station.async_close()
     assert [(c, a) for c, a, _ in lock.received] == [(int(form.value[4:8]), LockAction.LOCK)]
     assert cloud.asked == [(serial, k) for k in keys]
+
+
+def _bean_with_transaction(
+    sent: lock_control_module._Sent, channel: int, transaction: str
+) -> bytes:
+    """A lock command's body: the built request on the bean, ``transaction`` its last member."""
+    bean = {
+        **(sent.head or {}),
+        "account_id": SYNTHETIC.account_id,
+        "cmd": sent.command,
+        "mChannel": channel,
+        "mValue3": 0,
+        "payload": sent.payload,
+        "transaction": transaction,
+    }
+    return json.dumps(bean, separators=(",", ":")).encode()
+
+
+@pytest.mark.parametrize(
+    "serial",
+    [LOCK_1940, "T8520P2000000001", "T8530P2000000001", "T8501P2000000001"],
+    ids=["1940", "1961", "1961-plain", "1930"],
+)
+async def test_a_lock_body_keeps_the_transaction_on_the_bean(
+    fake: FakeStation, serial: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every P2P lock form is sent with the request's ``transaction`` as the bean's last
+    member and none inside its payload, byte for byte."""
+    built: list[lock_control_module._Sent] = []
+    plaintexts: list[bytes] = []
+    build = lock_control_module.StationLockControl._build
+    send_secure = StationSession._send_secure
+
+    async def recording_build(
+        self: lock_control_module.StationLockControl, *args: Any
+    ) -> lock_control_module._Sent:
+        built.append(await build(self, *args))
+        return built[-1]
+
+    def recording_send(self: StationSession, plaintext: bytes, **kw: Any) -> int:
+        plaintexts.append(plaintext)
+        return send_secure(self, plaintext, **kw)
+
+    monkeypatch.setattr(lock_control_module.StationLockControl, "_build", recording_build)
+    monkeypatch.setattr(StationSession, "_send_secure", recording_send)
+    lock = FakeLock(serial=serial, channel=1, user_id=SYNTHETIC.account_id)
+    station = await _hub(fake, _lock(serial), lock)
+    try:
+        assert await station.async_lock(serial) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    (sent,) = built
+    (body,) = [p for p in plaintexts if b'"cmd":%d,' % sent.command in p]
+    transaction = json.loads(body).get("transaction")
+    assert isinstance(transaction, str)
+    assert abs(int(transaction) - time.time() * 1000) < 60_000
+    assert body == _bean_with_transaction(sent, 1, transaction)
 
 
 async def test_the_1930_ecdh_form_when_the_lock_reports_it(fake: FakeStation) -> None:

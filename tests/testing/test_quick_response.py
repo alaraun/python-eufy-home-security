@@ -66,7 +66,16 @@ def _assert_refused(fake: FakeStation, match: str) -> None:
 async def test_a_list_query_with_data_is_refused(
     fake: FakeStation, session: StationSession
 ) -> None:
-    await _command(fake, session, 6237, {"value": 0}, header=1)
+    await _command(fake, session, 6237, {"value": 0, "transaction": "1"}, header=1)
+    _assert_refused(fake, "with data")
+
+
+@pytest.mark.parametrize("payload", [{}, {"transaction": "t1"}], ids=["none", "not-digits"])
+async def test_a_list_query_without_the_apps_transaction_is_refused(
+    fake: FakeStation, session: StationSession, payload: dict[str, str]
+) -> None:
+    """The app's list query carries its time-stamp ``transaction`` in the payload."""
+    await _command(fake, session, 6237, payload, header=1)
     _assert_refused(fake, "with data")
 
 

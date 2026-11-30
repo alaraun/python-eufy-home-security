@@ -34,7 +34,7 @@ from eufy_home_security.p2p.session import (
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.station import FakeStation
+from eufy_home_security.testing.station import FakeStation, request_params
 
 HB3 = CloudDevice(
     device_sn=SYNTHETIC.station_sn,
@@ -84,11 +84,14 @@ async def station(fake: FakeStation) -> AsyncIterator[Station]:
 
 
 def _sent(fake: FakeStation, cmd: int) -> list[dict[str, Any]]:
-    return [
-        {k: v for k, v in obj.items() if k != "transaction"}
-        for obj in fake.received
-        if obj.get("cmd") == cmd
-    ]
+    """Every ``cmd`` body the fake received, the request's ``transaction`` checked inside
+    the payload and dropped."""
+    bodies = [obj for obj in fake.received if obj.get("cmd") == cmd]
+    for obj in bodies:
+        assert list(obj) == ["account_id", "cmd", "mChannel", "mValue3", "payload"]
+        assert list(obj["payload"])[-1] == "transaction"
+        assert obj["payload"]["transaction"].isdigit()
+    return [{**obj, "payload": request_params(obj)} for obj in bodies]
 
 
 def _siren(seconds: int, kind: int = 10) -> dict[str, Any]:
@@ -437,15 +440,16 @@ async def test_a_sensor_whose_stop_is_its_own_command_takes_the_same_form(
     assert _accessory_bodies(fake, 61017) == [_accessory_alarm(61017)]
 
 
-async def test_a_camera_siren_keeps_the_transaction_on_the_bean(
+async def test_a_camera_siren_carries_the_transaction_in_its_payload(
     station: Station, fake: FakeStation
 ) -> None:
-    """Every request outside an accessory's alarm test keeps its body: ``transaction`` at
-    the bean's top level, the payload without one."""
+    """A camera's siren takes the same body as an accessory's alarm test: the handler's
+    params, then ``transaction`` as the payload's last member, none on the bean."""
     await station.async_trigger_device_alarm(CAMERA.device_sn)
     (obj,) = [o for o in fake.received if o.get("cmd") == 1202]
-    assert list(obj) == ["account_id", "cmd", "mChannel", "mValue3", "payload", "transaction"]
-    assert "transaction" not in obj["payload"]
+    assert list(obj) == ["account_id", "cmd", "mChannel", "mValue3", "payload"]
+    assert list(obj["payload"])[-1] == "transaction"
+    assert obj["payload"]["transaction"].isdigit()
 
 
 @pytest.mark.usefixtures("short_receipt_wait")

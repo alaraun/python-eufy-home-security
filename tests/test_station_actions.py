@@ -30,7 +30,7 @@ from eufy_home_security.p2p.messages import ECB_STATION_CMDS
 from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.station import FakeStation
+from eufy_home_security.testing.station import FakeStation, request_params
 
 HB3 = CloudDevice(
     device_sn=SYNTHETIC.station_sn,
@@ -77,12 +77,13 @@ async def station(fake: FakeStation) -> AsyncIterator[Station]:
 
 
 def _sent(fake: FakeStation, cmd: int) -> list[dict[str, Any]]:
-    """Every ``cmd`` command the fake received, without its time-stamp transaction."""
-    return [
-        {k: v for k, v in obj.items() if k != "transaction"}
-        for obj in fake.received
-        if obj.get("cmd") == cmd
-    ]
+    """Every ``cmd`` command the fake received, its time-stamp transaction checked inside
+    the payload and dropped."""
+    bodies = [obj for obj in fake.received if obj.get("cmd") == cmd]
+    for obj in bodies:
+        assert "transaction" not in obj
+        assert obj["payload"]["transaction"].isdigit()
+    return [{**obj, "payload": request_params(obj)} for obj in bodies]
 
 
 def test_every_restart_request_is_an_ecb_station_scalar() -> None:
