@@ -138,6 +138,23 @@ async def test_a_setting_write_is_applied_and_reads_back(
     assert dump.devices[0][1011] == "1"
 
 
+async def test_a_receipt_result_takes_the_acknowledgement_whatever_channel_it_names(
+    fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over WebRTC a ``receipt_result`` request (an accessory's alarm test) takes the
+    station's acknowledgement on the request channel even when its byte 2 names another
+    channel: only a P2P GCM session binds it to the request's channel."""
+    monkeypatch.setattr(session_mod, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+    fake.station.receipt_channel = 0xFF
+    session = make()
+    async with asyncio.timeout(5):
+        outcome = await session.async_send_command(
+            1826, channel=3, timeout=0.5, receipt_result=True
+        )
+    assert outcome is CommandOutcome.DELIVERED
+    assert [h for t, h, _ in fake.commands if t == FrameType.CMD_TRANSFER] == [3]
+
+
 async def test_history_rows_come_back_over_the_data_channel(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:

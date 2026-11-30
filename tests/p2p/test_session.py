@@ -93,6 +93,7 @@ from eufy_home_security.p2p.messages import (
 )
 from eufy_home_security.p2p.session import (
     PARAM_SETTLE,
+    STATION_HEADER_CHANNEL,
     CommandOutcome,
     CredentialProvider,
     EventSummary,
@@ -5657,6 +5658,48 @@ async def test_an_rsa_conn_init_runs_the_session_under_its_aes_key(
     assert stats.receipts_by_code == {"0": 2}  # the query's and the command's, in clear
     assert (stats.dropped_undecodable, stats.ecb_state_refused) == (0, 0)
     assert (stats.conn_init_version, stats.cipher_id) == (1, station.cipher_id)
+
+
+async def test_an_rsa_sessions_receipt_result_is_bound_by_its_slot_not_its_channel(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On an RSA session a ``receipt_result`` request takes the result of its own send
+    whatever channel the frame's byte 2 names (a GCM session would skip it)."""
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+    station.receipt_channel = STATION_HEADER_CHANNEL
+    session = make_rsa_session(station)
+    try:
+        async with asyncio.timeout(3):
+            outcome = await session.async_send_command(
+                1826, channel=3, timeout=0.5, receipt_result=True
+            )
+        assert session.rsa_session
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED
+
+
+@pytest.mark.parametrize("command_channel", [0, -1])
+async def test_a_receipt_result_to_the_station_takes_the_receipt_naming_its_header_channel(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, command_channel: int
+) -> None:
+    """On a GCM session a ``receipt_result`` request to the station itself goes out on
+    the session's command channel (-1 as 255) and takes the receipt naming that channel;
+    with the receipts naming another channel it has none."""
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    session = make_session(station, Provider(station), command_channel=command_channel)
+    try:
+        async with asyncio.timeout(3):
+            outcome = await session.async_send_command(1826, timeout=0.3, receipt_result=True)
+            station.receipt_channel = 3
+            with pytest.raises(CommandNotAppliedError, match="without the station's receipt"):
+                await session.async_send_command(1826, timeout=0.3, receipt_result=True)
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED
+    assert [ch for t, ch in station.received_frame_headers if t == FrameType.CMD_TRANSFER] == [
+        command_channel & 0xFF
+    ] * 2
 
 
 @pytest.mark.parametrize("tag", [FrameCipher.ECB, FrameCipher.GCM, 0x05])

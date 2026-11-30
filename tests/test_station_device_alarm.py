@@ -25,7 +25,12 @@ from eufy_home_security.exceptions import (
     UnsupportedError,
 )
 from eufy_home_security.p2p import session as session_module
-from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
+from eufy_home_security.p2p.session import (
+    STATION_HEADER_CHANNEL,
+    CommandOutcome,
+    P2PCredentials,
+    StationSession,
+)
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
@@ -467,6 +472,79 @@ async def test_a_refused_accessory_alarm_raises_the_stations_code(
         await siren.async_trigger_device_alarm(CAMERA.device_sn)
     assert (err.value.command, err.value.code) == (1826, -1)
     assert siren.device_alarm_on(CAMERA.device_sn) is None
+
+
+@pytest.mark.usefixtures("short_receipt_wait")
+async def test_a_receipt_for_another_channel_does_not_end_an_accessory_alarm(
+    siren: Station, fake: FakeStation
+) -> None:
+    """The only receipt names the station's channel (a still fetch's, say), not the
+    siren's: the acknowledged test raises as one without its receipt, the state unset."""
+    fake.receipt_channel = STATION_HEADER_CHANNEL
+    async with asyncio.timeout(3):
+        with pytest.raises(CommandNotAppliedError, match="1826 acknowledged without the"):
+            await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+    assert not siren._alarms.alarm_tests
+
+
+@pytest.mark.parametrize(("stray", "own"), [(0, 0), (0, -1), (-1, 0)])
+async def test_only_the_receipt_naming_the_accessorys_channel_decides(
+    siren: Station, fake: FakeStation, stray: int, own: int
+) -> None:
+    """A receipt for the station's channel arriving first is left alone, whatever its
+    code; the one naming the siren's channel decides: 0 ``DELIVERED`` with the state
+    on, else rejected with its code."""
+    fake.unanswered_commands = {1826}
+
+    def receipts() -> None:
+        fake.send_receipt(FrameType.CMD_TRANSFER, stray, dev_type=STATION_HEADER_CHANNEL)
+        fake.send_receipt(FrameType.CMD_TRANSFER, own, dev_type=CHANNEL)
+
+    answer = asyncio.create_task(_answer_unreceipted(fake, receipts))
+    async with asyncio.timeout(3):
+        if own:
+            with pytest.raises(CommandRejectedError) as err:
+                await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+            assert (err.value.command, err.value.code) == (1826, own)
+        else:
+            outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+            assert outcome is CommandOutcome.DELIVERED
+        await answer
+    assert siren.device_alarm_on(CAMERA.device_sn) is (True if own == 0 else None)
+
+
+@pytest.mark.usefixtures("short_receipt_wait")
+async def test_a_receipt_for_another_channel_does_not_cut_the_wait_for_the_own_one(
+    siren: Station, fake: FakeStation
+) -> None:
+    """A receipt for the station's channel at once and the siren's own receipt only after
+    the request's timeout: the request still waits for its own and is ``DELIVERED``."""
+    fake.unanswered_commands = {1826}
+
+    def receipts() -> None:
+        fake.send_receipt(FrameType.CMD_TRANSFER, 0, dev_type=STATION_HEADER_CHANNEL)
+        fake.send_receipt(FrameType.CMD_TRANSFER, 0, dev_type=CHANNEL, delay=0.3)
+
+    answer = asyncio.create_task(_answer_unreceipted(fake, receipts))
+    async with asyncio.timeout(3):
+        outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.1)
+        await answer
+    assert outcome is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+
+
+async def test_another_commands_receipt_counts_whatever_channel_it_names(
+    station: Station, fake: FakeStation
+) -> None:
+    """A camera's siren (1202) refused by a receipt naming another channel still raises
+    its code: only an accessory's alarm test binds its receipt to its channel."""
+    fake.receipt_channel = STATION_HEADER_CHANNEL
+    fake.refused_commands[1202] = -1
+    async with asyncio.timeout(3):
+        with pytest.raises(CommandRejectedError) as err:
+            await station.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
+    assert (err.value.command, err.value.code) == (1202, -1)
 
 
 async def _answer_unreceipted(fake: FakeStation, answer: Callable[[], None]) -> None:

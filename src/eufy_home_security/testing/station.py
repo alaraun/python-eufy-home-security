@@ -645,6 +645,9 @@ class FakeStation:
     one key whatever the id; the cloud fake serves that key under any id."""
     receipt_len: int = RECEIPT_LEN
     """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``)."""
+    receipt_channel: int | None = None
+    """Subheader byte 2 of the receipts :meth:`send_receipt` sends without its own
+    ``dev_type``; None: the last request's subheader channel, as a HomeBase echoes it."""
     conn_init_version: int = CONN_INIT_ECC_VERSION
     """The CONN_INIT reply's version (subheader byte 0). 8: the ECIES handshake and a GCM
     session. Any other (1, as a T8410): the RSA handshake, then every frame either way is
@@ -2088,9 +2091,12 @@ class FakeStation:
         """A command receipt on channel 0: the request's frame type, ``int32le code`` + zeros,
         GCM-tagged clear (an RSA session: :meth:`_result_body` under
         :attr:`answer_encryption`, clear by default). Subheader byte 2 is ``dev_type``,
-        else the last request's subheader channel, as a HomeBase 3 echoes it."""
+        else :attr:`receipt_channel`, else the last request's subheader channel, as a
+        HomeBase 3 echoes it."""
         if dev_type is None:
-            dev_type = self._request_channel
+            dev_type = (
+                self._request_channel if self.receipt_channel is None else self.receipt_channel
+            )
         body = struct.pack("<i", code) + bytes(self.receipt_len - 4)
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:

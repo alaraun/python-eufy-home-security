@@ -81,8 +81,11 @@ rest. A result code (ECB scalar, JSON `code` / `mIntRet`, a media reply) maps th
 −108 and the wake codes aside: one mapping on every command path, which tells −104 apart
 from other refusals as the eufy app does.
 
-The receipt carries no command id or transaction, so it can be attributed only
-while a single command is in flight.
+The receipt carries no command id or transaction, so it can be attributed only while a
+single command is in flight. Its subheader byte 2 repeats the request's own subheader
+channel (a HomeBase 2 likewise on its receipts to a siren accessory's 1826 and 1871,
+from a contributor's wire log; [reported by
+users](../reference/hardware-verification.md#reported-by-users)).
 
 **The station works through channel-0 GCM frames one at a time, per session.** A
 rejected command holds the queue until its −108 receipt, **12–17 s** after it was
@@ -104,10 +107,14 @@ that serves reads, and do not resend into a stall — each resend queues again.
   `dropped_undecodable`; each is logged at DEBUG with its frame type, channel,
   encryption type, payload length, code and whether its tail is zero.
 - `async_send_command` takes a `0x0546` receipt that arrives while it is in flight as
-  its own. Code −108 or −103 raises `CommandUnsupportedError` (a `CommandRejectedError`
-  with that `code` and an `UnsupportedError`), −104 `AccountRejectedError`; any other
-  non-zero code raises `CommandRejectedError`. Code 0 only means taken: the outcome is
-  still `APPLIED` on a `0x0547` result, else `DELIVERED`.
+  its own. An accessory's alarm test, whose result the receipt is
+  ([below](#device-siren-declared-app)), takes on a GCM session only a receipt whose
+  byte 2 names its own channel and leaves any other to the request it belongs to; on an
+  RSA session results are bound by send slot, and over WebRTC it takes any. Code −108 or
+  −103 raises `CommandUnsupportedError` (a `CommandRejectedError` with that `code` and
+  an `UnsupportedError`), −104 `AccountRejectedError`; any other non-zero code raises
+  `CommandRejectedError`. Code 0 only means taken: the outcome is still `APPLIED` on a
+  `0x0547` result, else `DELIVERED`.
 - The command is resent once, after 1.5 s, only when neither a receipt nor a DRW ACK
   came back. A command that was acknowledged but has no receipt when its timeout
   runs out keeps the session's request lock until the receipt arrives, at most 20 s
@@ -121,10 +128,12 @@ that serves reads, and do not resend into a stall — each resend queues again.
   timeout. The station may still work through the frames in order, but it answers a
   still in well under a second.
 - **Limit.** Requests on one session are serialised, but a media open (sent under the
-  lock), a still fetch and a history query (both wait outside it) and a live-stream
-  stop (sent on close) can have their receipts arrive while a later command is in
-  flight. Such a receipt (code 0) can be taken as that command's, which at most skips
-  its resend.
+  lock), a still fetch and a history query (both wait outside it) and a live-stream stop
+  (sent on close) can have their receipts arrive while a later command is in flight.
+  Such a receipt (code 0) can be taken as that command's, which at most skips its
+  resend. An accessory's alarm test on a GCM session skips a receipt naming another
+  channel (a still fetch's names the station's); a late receipt of an earlier request to
+  the same accessory can still be taken as its own.
 
 ## Arming (1224) **[verified]**
 
@@ -1028,8 +1037,10 @@ the camera's own stop (`async_stop_device_alarm` on the camera: 1202 with `time_
 its channel), or by a mode change; never by an accessory's stop.
 
 **Result.** The app completes these requests on the station's receipt: receipt code 0 is
-the app's result for this request. The library returns it as `DELIVERED` (the station took
-the test; its sound is not confirmed by a frame) at once, a departure from "an ACK is
+the app's result for this request; on a GCM session only a receipt that names the
+accessory's channel in its subheader byte 2 counts ([command
+receipt](#command-receipt-verified)). The library returns it as `DELIVERED` (the station
+took the test; its sound is not confirmed by a frame) at once, a departure from "an ACK is
 never success" made for these requests only; a receipt with a non-zero code raises as
 every command's does (`CommandRejectedError`, -108 `CommandUnsupportedError`), and an ACK
 without a receipt raises `CommandNotAppliedError`. A `0x0547` reply or a device-siren

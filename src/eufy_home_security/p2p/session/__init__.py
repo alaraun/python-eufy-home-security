@@ -1449,7 +1449,8 @@ class StationSession:
         taken as its receipt: commands are serialised, but a media open, still fetch,
         history query or live-stream stop sent just before (none of them holds the lock
         until its receipt) can still have its receipt arrive now. Those are taken
-        (code 0), so the effect is at most a skipped resend.
+        (code 0), so the effect is at most a skipped resend; a ``receipt_result``
+        request leaves those naming another channel.
 
         ``confirm``, for a command whose effect the station reports in another frame, is
         called under the command lock just before the send; the future it returns counts
@@ -1463,7 +1464,9 @@ class StationSession:
         code 0 as the request's result, the app's result for that request: it returns
         ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547 reply or ``confirm``
         came first), and an ACK without a receipt raises
-        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. ``on_receipt``
+        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. Such a request
+        takes only a receipt that names its own channel (:meth:`_receipt_names`), so a
+        still fetch's receipt arriving meanwhile is left to the fetch. ``on_receipt``
         is called as that receipt ends the wait, before the caller resumes, so it also
         runs when the call is cancelled after the station took the request; an error it
         raises is logged and the receipt still ends the wait.
@@ -1486,6 +1489,15 @@ class StationSession:
 
         def match(inbound: Inbound) -> object | None:
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
+                if receipt_result and not self._receipt_names(inbound, target):
+                    _LOGGER.debug(
+                        "%s: cmd %d: a receipt for channel %d, not this request's (channel %d)",
+                        self._log_name,
+                        command,
+                        inbound.frame.subheader[2],
+                        target & 0xFF,
+                    )
+                    return None
                 receipt.set()
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
@@ -3852,6 +3864,15 @@ class StationSession:
     def _decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         """See :meth:`StationLink.decode_receipt`."""
         return self._link.decode_receipt(channel, frame)
+
+    def _receipt_names(self, inbound: Inbound, channel: int) -> bool:
+        """Whether a command receipt can answer a request sent with subheader channel
+        ``channel``: on a P2P GCM session its subheader byte 2 repeats the request's
+        channel. An RSA session binds its results by send slot instead, and a WebRTC
+        link's acknowledgements are taken as they come: there any receipt can."""
+        if self._p2p_link is None or self.rsa_session:
+            return True
+        return inbound.frame.subheader[2] == channel & 0xFF
 
     def _require_transport(self) -> PPPPTransport:
         """The open PPPP transport, else :class:`StationUnreachableError`
