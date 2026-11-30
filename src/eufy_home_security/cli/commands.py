@@ -814,6 +814,7 @@ async def cmd_device_alarm(ctx: Context) -> int:
     is :meth:`~..client.EufySecurity.station_for` the device, the device list refetched
     once on a miss."""
     from ..devices.device_alarm import DeviceAlarm  # noqa: PLC0415 (keeps the CLI light)
+    from ..p2p.session import CommandOutcome  # noqa: PLC0415 (keeps the CLI light)
     from .app import describe_error  # noqa: PLC0415 (app imports this module)
 
     device: str = ctx.args.device
@@ -866,7 +867,10 @@ async def cmd_device_alarm(ctx: Context) -> int:
             }
             print(json.dumps(result, indent=2))
         else:
-            print(f"{ctx.args.action} {name} on {shown}: {outcome.value}")
+            note = ""
+            if outcome is CommandOutcome.DELIVERED:
+                note = " (the station's receipt, the app's result for an alarm test)"
+            print(f"{ctx.args.action} {name} on {shown}: {outcome.value}{note}")
         return 0
 
 

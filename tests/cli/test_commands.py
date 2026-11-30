@@ -919,12 +919,14 @@ async def test_device_alarm_triggers_and_stops_a_siren_accessory(
     fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The T8970's alarm test (1826) and stop (1871) on its channel, each reported with
-    the library's outcome."""
+    the library's outcome: the station's receipt, the app's result for an alarm test."""
     _pair_siren()
-    fake.reply_to_settings = True
     host = ["--host", "127.0.0.1"]
     assert await run([*host, "device-alarm", "trigger", "--device", SIREN], tmp_path) == 0
-    assert capsys.readouterr().out == f"trigger SOUND on {SIREN}: applied\n"
+    assert capsys.readouterr().out == (
+        f"trigger SOUND on {SIREN}: delivered "
+        "(the station's receipt, the app's result for an alarm test)\n"
+    )
     argv = [*host, "--redact-serials", "device-alarm", "stop", "--device", SIREN, "--choice", "0"]
     assert await run([*argv, "--json"], tmp_path) == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -933,9 +935,12 @@ async def test_device_alarm_triggers_and_stops_a_siren_accessory(
         "action": "stop",
         "choice": 0,
         "name": "SOUND",
-        "outcome": "applied",
+        "outcome": "delivered",
     }
-    assert _alarm_requests(fake) == [(1826, SIREN_CHANNEL, {}), (1871, SIREN_CHANNEL, {})]
+    assert [(cmd, ch, list(payload)) for cmd, ch, payload in _alarm_requests(fake)] == [
+        (1826, SIREN_CHANNEL, ["transaction"]),
+        (1871, SIREN_CHANNEL, ["transaction"]),
+    ]
 
 
 async def test_device_alarm_sends_the_chosen_choice(
@@ -949,43 +954,29 @@ async def test_device_alarm_sends_the_chosen_choice(
     assert (cmd, channel, payload["type"], payload["time_out"]) == (1202, 0, 23, 30)
 
 
-async def test_device_alarm_prints_the_outcome_the_library_returns(
+async def test_device_alarm_without_a_receipt_prints_the_library_error_and_exits_1(
     fake: FakeStation,
     tmp_path: Any,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def delivered(self: Station, device_sn: str, alarm: Any = None) -> Any:
-        return session_module.CommandOutcome.DELIVERED
-
-    monkeypatch.setattr(Station, "async_stop_device_alarm", delivered)
-    _pair_siren()
-    assert (
-        await run(["--host", "127.0.0.1", "device-alarm", "stop", "--device", SIREN], tmp_path) == 0
-    )
-    assert capsys.readouterr().out == f"stop SOUND on {SIREN}: delivered\n"
-
-
-async def test_device_alarm_with_only_a_receipt_prints_the_library_error_and_exits_1(
-    fake: FakeStation,
-    tmp_path: Any,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No reply and no siren frame: the library's CommandNotAppliedError, described as
-    every CLI error is, and the wire-dump command line that shows what the station sent."""
+    """No receipt, reply or siren frame: the library's CommandNotAppliedError, described
+    as every CLI error is, and the wire-dump command line that shows what the station
+    sent."""
     monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
     monkeypatch.setattr(session_module, "TONE_CONFIRM_TIMEOUT", 0.3)
+    fake.unanswered_commands = {1826}
     _pair_siren()
     argv = ["--host", "127.0.0.1", "device-alarm", "trigger", "--device", SIREN]
     assert await run(argv, tmp_path) == EXIT_ERROR
     captured = capsys.readouterr()
     assert captured.out == ""
     err = " ".join(captured.err.split())
-    assert "command 1826 acknowledged, never answered" in err
+    assert "command 1826 acknowledged without the station's receipt" in err
     assert "silently drops commands whose account id is not the station owner's" in err
     assert "eufy-security -vv --wire device-alarm trigger --device SN" in err
-    assert _alarm_requests(fake) == [(1826, SIREN_CHANNEL, {})]
+    assert [(cmd, ch) for cmd, ch, _ in _alarm_requests(fake)] == [(1826, SIREN_CHANNEL)]
 
 
 async def test_device_alarm_refuses_a_device_without_an_alarm(

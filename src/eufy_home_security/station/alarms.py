@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Protocol
 
 from .._logging import redact_serial
@@ -29,9 +30,10 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True, slots=True)
 class AlarmWaits:
     """The waits a :class:`StationAlarms` reads, as ``station`` holds them when asked
-    (``SIREN_EXPIRY_MARGIN_S``)."""
+    (``SIREN_EXPIRY_MARGIN_S``, ``ALARM_TEST_EXPIRY_S``)."""
 
     siren_expiry_margin: float
+    alarm_test_expiry: float
 
 
 class AlarmsOwner(Protocol):
@@ -77,6 +79,9 @@ class StationAlarms:
         """The device-siren state per channel (:meth:`Station.device_alarm_on`)."""
         self.siren_expiry: dict[int, asyncio.TimerHandle] = {}
         """The pending off of each channel whose siren is on (:data:`~.SIREN_EXPIRY_MARGIN_S`)."""
+        self.alarm_tests: set[int] = set()
+        """The channels whose on state is an accessory's alarm test this library started
+        (its receipt), not a siren frame's."""
 
     def device_alarms(self, device_sn: str) -> tuple[DeviceAlarm, ...]:
         """See :meth:`Station.device_alarms`."""
@@ -125,32 +130,57 @@ class StationAlarms:
         on = frame.alarm_state
         if on is None:
             return
-        timer = self.siren_expiry.pop(frame.channel, None)
+        expiry = frame.seconds_left + self._station._alarm_waits().siren_expiry_margin
+        self._expire_after(frame.channel, expiry if on else None)
+        self._set_siren(frame.channel, on, frame.values[0])
+
+    def on_alarm_test(self, channel: int, *, start: bool) -> None:
+        """Take the station's receipt of an accessory's alarm test (the app's result for
+        it) as its state on ``channel``: a start reads on until the station's off frame on
+        that channel, the stop's receipt, or :data:`~.ALARM_TEST_EXPIRY_S`. An on state a
+        siren frame set stays with the frames: a start keeps its expiry, a stop leaves it
+        on (the stop ends only the test)."""
+        if start:
+            if self.sirens.get(channel) is True and channel not in self.alarm_tests:
+                return
+            self._expire_after(channel, self._station._alarm_waits().alarm_test_expiry)
+            self._set_siren(channel, True, None, alarm_test=True)
+        elif channel in self.alarm_tests:
+            self._expire_after(channel, None)
+            self._set_siren(channel, False, None, alarm_test=True)
+
+    def _expire_after(self, channel: int, seconds: float | None) -> None:
+        """Replace ``channel``'s pending off with one due in ``seconds`` (None: none)."""
+        timer = self.siren_expiry.pop(channel, None)
         if timer is not None:
             timer.cancel()
-        if on:
-            self.siren_expiry[frame.channel] = asyncio.get_running_loop().call_later(
-                frame.seconds_left + self._station._alarm_waits().siren_expiry_margin,
-                self._expire_siren,
-                frame.channel,
+        if seconds is not None:
+            self.siren_expiry[channel] = asyncio.get_running_loop().call_later(
+                seconds, self._expire_siren, channel
             )
-        self._set_siren(frame.channel, on, frame.values[0])
 
     def _expire_siren(self, channel: int) -> None:
         # A loop callback: an error is logged, the state is set before the emit.
         try:
             self.siren_expiry.pop(channel, None)
-            self._set_siren(channel, False, None)
+            self._set_siren(channel, False, None, alarm_test=channel in self.alarm_tests)
         except Exception:
             _LOGGER.exception(
                 "%s: siren expiry on channel %d failed", self._station._log_name, channel
             )
 
-    def _set_siren(self, channel: int, on: bool, event_type: int | None) -> None:
+    def _set_siren(
+        self, channel: int, on: bool, event_type: int | None, *, alarm_test: bool = False
+    ) -> None:
         """Store ``channel``'s siren state; announce a change for the devices it reports
-        (an unseen channel counts as off)."""
+        (an unseen channel counts as off); ``alarm_test`` marks the state as an alarm
+        test's (:attr:`alarm_tests`)."""
         was = self.sirens.get(channel, False)
         self.sirens[channel] = on
+        if on and alarm_test:
+            self.alarm_tests.add(channel)
+        else:
+            self.alarm_tests.discard(channel)
         if was == on:
             return
 
@@ -162,7 +192,7 @@ class StationAlarms:
             except UnsupportedError:
                 return False
 
-        self.emit_device_alarms(reported, on, event_type, datetime.now(UTC))
+        self.emit_device_alarms(reported, on, event_type, datetime.now(UTC), alarm_test=alarm_test)
 
     def emit_device_alarms(
         self,
@@ -170,6 +200,8 @@ class StationAlarms:
         on: bool,
         event_type: int | None,
         at: datetime,
+        *,
+        alarm_test: bool = False,
     ) -> None:
         """Emit :class:`~..events.DeviceAlarmChanged` for every device here with an alarm
         whose state ``reports(alarms, device_sn)`` says changed."""
@@ -184,6 +216,7 @@ class StationAlarms:
                     on=on,
                     alarm=alarms.choice_for(event_type) if on else None,
                     event_type=event_type,
+                    alarm_test=alarm_test,
                     at=at,
                 )
             )
@@ -238,11 +271,22 @@ class StationAlarms:
         if device_sn == self._station.serial and own_channel(self._station.device) is None:
             self._station._require_action(StationFeature.SOUND_ALARM)
         channel = self._alarm_channel(device_sn)
+        alarm_test = alarms.alarm_test
         outcome = await self._station.session.async_send_alarm(
             request.command,
             render_alarm(request.params, channel=channel),
             channel=channel,
             on=start,
             timeout=timeout,
+            transaction_in_payload=alarm_test,
+            receipt_result=alarm_test,
+            # At the receipt, so a request the station took sets the state even when
+            # the call is cancelled before it returns.
+            on_receipt=partial(self.on_alarm_test, channel, start=start) if alarm_test else None,
         )
+        if alarm_test and outcome is CommandOutcome.DELIVERED:
+            return outcome
+        if alarm_test and outcome is CommandOutcome.APPLIED:
+            # A 0x0547 reply or the siren frame came before the receipt: no receipt hook ran.
+            self.on_alarm_test(channel, start=start)
         return self._station._answered(request.command, outcome)

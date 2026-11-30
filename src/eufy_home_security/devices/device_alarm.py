@@ -8,10 +8,12 @@ HomeBase-alarm choice aside) with the command and payload the handler sends to s
 and to stop it, and the choice the app preselects. The handler picks the command per
 request: SET_TONE_FILE (1201) is the station's alarm tone, confirmed by an alarm-tone
 frame; any other command (SET_DEVS_TONE_FILE (1202) on a camera, a siren accessory's
-alarm test (1826) and stop (1871)) goes on the device's channel and is confirmed by a
-device-siren frame (``0x04B2``) on that channel. Start and stop may use different
-commands. **[declared: eufy app]**; see docs/protocol/commands.md, *Device siren*. Pure
-lookups: no I/O.
+alarm test (1826) and stop (1871 or 61017)) goes on the device's channel and is
+confirmed by a device-siren frame (``0x04B2``) on that channel. A device whose start
+requests use neither tone command (:attr:`DeviceAlarms.alarm_test`) runs the app's short
+alarm test of an accessory, sent with the app's body for it and completed on the
+station's receipt. Start and stop may use different commands. **[declared: eufy app]**;
+see docs/protocol/commands.md, *Device siren*. Pure lookups: no I/O.
 """
 
 from __future__ import annotations
@@ -90,6 +92,16 @@ class DeviceAlarms:
         alarm tone, reported by its alarm-tone frames on whichever channel; otherwise
         the device-siren frame on the device's channel reports it."""
         return all(r.command == CMD_SET_TONE_FILE for r in self.start.values())
+
+    @property
+    def alarm_test(self) -> bool:
+        """Whether there are start requests and none is a tone command
+        (:data:`TONE_COMMANDS`): the alarm is the app's short alarm test of an accessory
+        (a siren, a sensor), started and stopped with the accessory's own commands. Its
+        requests carry the ``transaction`` inside ``payload``, and the station's receipt
+        is the app's result for them."""
+        starts = self.start.values()
+        return bool(starts) and not any(r.command in TONE_COMMANDS for r in starts)
 
     def choice_for(self, event_type: int | None) -> DeviceAlarm | None:
         """The one choice whose start request sends ``event_type`` as its ``type``; None

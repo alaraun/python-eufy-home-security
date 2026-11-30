@@ -1420,6 +1420,9 @@ class StationSession:
         timeout: float | None = None,
         confirm: Callable[[], asyncio.Future[Any]] | None = None,
         head: Mapping[str, Any] | None = None,
+        transaction_in_payload: bool = False,
+        receipt_result: bool = False,
+        on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
         """Send a GCM ``DeviceMsgBean`` command and report how far it got.
 
@@ -1446,13 +1449,27 @@ class StationSession:
         taken as its receipt: commands are serialised, but a media open, still fetch,
         history query or live-stream stop sent just before (none of them holds the lock
         until its receipt) can still have its receipt arrive now. Those are taken
-        (code 0), so the effect is at most a skipped resend.
+        (code 0), so the effect is at most a skipped resend; a ``receipt_result``
+        request leaves those naming another channel.
 
         ``confirm``, for a command whose effect the station reports in another frame, is
         called under the command lock just before the send; the future it returns counts
         as the result once done (``APPLIED``), ending the wait like a 0x0547 reply.
         ``head`` holds fields the bean carries before ``account_id``
         (:func:`~..messages.device_msg`).
+
+        ``transaction_in_payload`` puts the request's ``transaction`` inside ``payload``
+        instead of at the bean's top level, the body the app sends for an accessory's
+        alarm test (:func:`~..messages.device_msg`). ``receipt_result`` takes receipt
+        code 0 as the request's result, the app's result for that request: it returns
+        ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547 reply or ``confirm``
+        came first), and an ACK without a receipt raises
+        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. Such a request
+        takes only a receipt that names its own channel (:meth:`_receipt_names`), so a
+        still fetch's receipt arriving meanwhile is left to the fetch. ``on_receipt``
+        is called as that receipt ends the wait, before the caller resumes, so it also
+        runs when the call is cancelled after the station took the request; an error it
+        raises is logged and the receipt still ends the wait.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
@@ -1465,16 +1482,35 @@ class StationSession:
             channel=target,
             value3=value3,
             transaction=str(int(time.time() * 1000)),
+            transaction_in_payload=transaction_in_payload,
             head=head,
         )
         receipt = asyncio.Event()
 
-        def match(inbound: Inbound) -> bool | None:
+        def match(inbound: Inbound) -> object | None:
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
+                if receipt_result and not self._receipt_names(inbound, target):
+                    _LOGGER.debug(
+                        "%s: cmd %d: a receipt for channel %d, not this request's (channel %d)",
+                        self._log_name,
+                        command,
+                        inbound.frame.subheader[2],
+                        target & 0xFF,
+                    )
+                    return None
                 receipt.set()
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
-                return None
+                if not receipt_result:
+                    return None
+                if on_receipt is not None:
+                    try:
+                        on_receipt()
+                    except Exception:
+                        _LOGGER.warning(
+                            "%s: cmd %d receipt hook failed", self._log_name, command, exc_info=True
+                        )
+                return _RECEIPT_RESULT
             code = self._command_code(inbound, command)
             if code is None:
                 return None
@@ -1546,7 +1582,19 @@ class StationSession:
                 self._remove_waiter(waiter)
         _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
         if waiter.future.done() and not waiter.future.cancelled():
-            return CommandOutcome.APPLIED
+            if waiter.future.result() is not _RECEIPT_RESULT:
+                return CommandOutcome.APPLIED
+            _LOGGER.debug(
+                "%s: cmd %d (%s) receipt 0, the app's result for this request: DELIVERED",
+                self._log_name,
+                command,
+                self._param(command, channel).label,
+            )
+            return CommandOutcome.DELIVERED
+        if receipt_result and self._link.acked(indices):
+            raise CommandNotAppliedError(
+                command, f"command {command} acknowledged without the station's receipt"
+            )
         if receipt.is_set() or self._link.acked(indices):
             _LOGGER.debug(
                 "%s: cmd %d (%s) acknowledged without a result (receipt %s): DELIVERED",
@@ -1700,6 +1748,9 @@ class StationSession:
         channel: int,
         on: bool,
         timeout: float | None = None,
+        transaction_in_payload: bool = False,
+        receipt_result: bool = False,
+        on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
         """Start (``on``) or stop an alarm: ``command`` with ``payload`` on ``channel``; a
         payload value equal to :data:`~..devices.device_alarm.USER_NAME_SLOT` is the
@@ -1708,12 +1759,17 @@ class StationSession:
         Alarm-affecting. Returns ``APPLIED`` as soon as a result arrives or an alarm frame
         received after the send shows the alarm in the asked state: for SET_TONE_FILE
         (1201) the alarm-tone frame on any channel (the alarm on, or ended), for any other
-        command (SET_DEVS_TONE_FILE (1202), a siren accessory's 1826 or 1871) the
+        command (SET_DEVS_TONE_FILE (1202), an accessory's 1826, 1871 or 61017) the
         device-siren frame on ``channel`` (:attr:`~..alarm.AlarmFrame.alarm_state`; a
         frame that changes no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing). A
         frame arriving after the command's own wait still counts within ``timeout``
         (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
         :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
+
+        ``transaction_in_payload``, ``receipt_result`` and ``on_receipt`` are passed on
+        to :meth:`async_send_command`; with ``receipt_result`` its ``DELIVERED`` (receipt
+        code 0, the app's result for this request) returns at once, without waiting for
+        the frame.
         """
         await self.async_connect()
         creds = self._require_creds()
@@ -1734,9 +1790,16 @@ class StationSession:
 
         try:
             outcome = await self.async_send_command(
-                command, channel=channel, payload=body, timeout=timeout, confirm=watch
+                command,
+                channel=channel,
+                payload=body,
+                timeout=timeout,
+                confirm=watch,
+                transaction_in_payload=transaction_in_payload,
+                receipt_result=receipt_result,
+                on_receipt=on_receipt,
             )
-            if outcome is CommandOutcome.APPLIED:
+            if outcome is CommandOutcome.APPLIED or receipt_result:
                 return outcome
             left = started + _or(timeout, TONE_CONFIRM_TIMEOUT) - time.monotonic()
             try:
@@ -3802,6 +3865,15 @@ class StationSession:
         """See :meth:`StationLink.decode_receipt`."""
         return self._link.decode_receipt(channel, frame)
 
+    def _receipt_names(self, inbound: Inbound, channel: int) -> bool:
+        """Whether a command receipt can answer a request sent with subheader channel
+        ``channel``: on a P2P GCM session its subheader byte 2 repeats the request's
+        channel. An RSA session binds its results by send slot instead, and a WebRTC
+        link's acknowledgements are taken as they come: there any receipt can."""
+        if self._p2p_link is None or self.rsa_session:
+            return True
+        return inbound.frame.subheader[2] == channel & 0xFF
+
     def _require_transport(self) -> PPPPTransport:
         """The open PPPP transport, else :class:`StationUnreachableError`
         (:class:`UnsupportedError` on another link than P2P)."""
@@ -3955,6 +4027,10 @@ def _raise_for_code(command: int, code: int) -> None:
     """Raise the :func:`_rejection` of a non-zero result code."""
     if code != 0:
         raise _rejection(command, code, ECB_RESULT_CODES.get(code, ""))
+
+
+_RECEIPT_RESULT: Final = object()
+"""A ``receipt_result`` command's waiter result: receipt code 0 ended the wait."""
 
 
 def _raise_waiter_error(waiter: _Waiter) -> None:

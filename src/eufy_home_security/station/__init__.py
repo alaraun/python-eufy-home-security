@@ -242,6 +242,9 @@ RECORDINGS_DAYS = 2
 SIREN_EXPIRY_MARGIN_S: Final = 2.0
 """Seconds past a device siren's reported time left before :meth:`Station.device_alarm_on`
 reads it off without an end frame."""
+ALARM_TEST_EXPIRY_S: Final = 15.0
+"""Seconds after an accessory's alarm test start before :meth:`Station.device_alarm_on`
+reads it off without the station's off frame (the test is reported to end within 10 s)."""
 RECORDING_QUIET = 30.0
 """Seconds past a history row's end time before :meth:`Station.recording_settled` calls its
 clip finished (clips of 6 to 37 s seen; a detection's row exists while it records)."""
@@ -1771,6 +1774,7 @@ class Station:
                 timer.cancel()
             self._alarms.siren_expiry.clear()
             self._alarms.sirens.clear()
+            self._alarms.alarm_tests.clear()
 
     @property
     def connected(self) -> bool:
@@ -4034,7 +4038,9 @@ class Station:
     def _alarm_waits(self) -> AlarmWaits:
         """The alarm waits as ``station`` holds them now, where tests and consumers patch
         them (:class:`~.alarms.StationAlarms` asks each time it sets an expiry)."""
-        return AlarmWaits(siren_expiry_margin=SIREN_EXPIRY_MARGIN_S)
+        return AlarmWaits(
+            siren_expiry_margin=SIREN_EXPIRY_MARGIN_S, alarm_test_expiry=ALARM_TEST_EXPIRY_S
+        )
 
     def device_alarms(self, device_sn: str) -> tuple[DeviceAlarm, ...]:
         """The alarm choices the eufy app's alarm button offers for ``device_sn`` (a
@@ -4068,7 +4074,12 @@ class Station:
         off for an off type (0, 1, 15/16/17) with none; other frames and parameter dumps
         change nothing. An on state reads off when its time left plus
         :data:`SIREN_EXPIRY_MARGIN_S` passes without another frame on that channel (an
-        end frame lost, or sent while the session was down)."""
+        end frame lost, or sent while the session was down). An accessory's alarm test
+        (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`) reads on from the
+        receipt of :meth:`async_trigger_device_alarm` until the station's off frame on its
+        channel (the test ended), the stop's receipt, or :data:`ALARM_TEST_EXPIRY_S`
+        (``alarm_test`` in the event); an on state a siren frame set stays with the
+        frames, through a test's start and its stop's receipt."""
         return self._alarms.device_alarm_on(device_sn)
 
     async def async_trigger_device_alarm(
@@ -4080,24 +4091,36 @@ class Station:
     ) -> CommandOutcome:
         """Sound ``device_sn``'s own alarm (``alarm``, default the app's preselected
         choice) as the eufy app's alarm button does: for the 30 s the app uses on a
-        camera, and as a siren accessory's alarm test (1826), which sends no duration;
-        declared: eufy app (1826 and 1871 reported on a HomeBase 2 with a T8970 siren).
-        **Alarm-affecting.**
+        camera, and on an accessory (a siren, a sensor) as the app's short alarm test
+        (1826, about 5-6 s, no duration sent; reported on a HomeBase 2 with a T8970
+        siren, declared: eufy app elsewhere). **Alarm-affecting.**
 
         Sends the start request the device's handler builds for its model and connect
-        type: SET_DEVS_TONE_FILE (1202) or a siren accessory's 1826 on the device's
-        channel, or SET_TONE_FILE (1201); the stop request may use another command (an
-        accessory's 1871). Returns ``APPLIED`` once the station answered the command, or
-        once the frame of the command sent shows the alarm on: for 1201 the alarm-tone
-        frame on any channel, for any other command the device-siren frame (``0x04B2``)
-        on the device's channel (a transport ACK alone is never success).
+        type: SET_DEVS_TONE_FILE (1202) or an accessory's 1826 on the device's channel,
+        or SET_TONE_FILE (1201); the stop request may use another command (an
+        accessory's 1871 or 61017). Returns ``APPLIED`` once the station answered the
+        command, or once the frame of the command sent shows the alarm on: for 1201 the
+        alarm-tone frame on any channel, for any other command the device-siren frame
+        (``0x04B2``) on the device's channel (a transport ACK alone is never success).
+
+        An accessory's alarm test (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`)
+        is sent with the app's body (``transaction`` inside ``payload``) and completes as
+        the app's does, on the station's receipt: the app's result for this request is
+        receipt code 0, returned as ``DELIVERED`` (sent and taken by the station, the
+        test's sound not confirmed); a 0x0547 reply or the siren frame arriving first
+        still returns ``APPLIED``, and :meth:`device_alarm_on` reads it on until the
+        test ends. Its stop ends only that test; a station-run alarm (the HomeBase's
+        alarm, a camera's alarm, a mode's alarm) ends with :meth:`async_stop_alarm`, the
+        camera's own :meth:`async_stop_device_alarm` or a mode change.
+
         A HomeBase's own serial is its station siren, refused like
         :meth:`async_trigger_alarm`. Raises ``UnsupportedError`` before sending when
         ``device_sn`` is neither this station nor paired to it, when the app offers the
         device no alarm or not ``alarm`` (:meth:`device_alarms`; an int that is no
-        :class:`DeviceAlarm` too), :class:`CommandRejectedError` for a non-zero result,
-        :class:`CommandNotAppliedError` when the station acknowledged it but no
-        confirmation came, and :class:`DeviceTimeoutError` without even an ACK.
+        :class:`DeviceAlarm` too), :class:`CommandRejectedError` for a non-zero result
+        or receipt, :class:`CommandNotAppliedError` when the station acknowledged it but
+        no confirmation came (for an alarm test: no receipt), and
+        :class:`DeviceTimeoutError` without even an ACK.
         """
         return await self._alarms.trigger_device_alarm(device_sn, alarm, timeout=timeout)
 
@@ -4110,7 +4133,8 @@ class Station:
     ) -> CommandOutcome:
         """Stop ``device_sn``'s own alarm with the stop request of ``alarm`` (default the
         app's preselected choice); confirmed by the frame of the command sent showing it
-        off. **Alarm-affecting.** Refuses, returns and raises as
+        off, or for an accessory's alarm test by the station's receipt (``DELIVERED``),
+        which ends only that test. **Alarm-affecting.** Refuses, returns and raises as
         :meth:`async_trigger_device_alarm`."""
         return await self._alarms.stop_device_alarm(device_sn, alarm, timeout=timeout)
 

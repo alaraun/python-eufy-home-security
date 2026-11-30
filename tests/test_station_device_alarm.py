@@ -21,9 +21,16 @@ from eufy_home_security.exceptions import (
     AccountRejectedError,
     CommandNotAppliedError,
     CommandRejectedError,
+    DeviceTimeoutError,
     UnsupportedError,
 )
-from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
+from eufy_home_security.p2p import session as session_module
+from eufy_home_security.p2p.session import (
+    STATION_HEADER_CHANNEL,
+    CommandOutcome,
+    P2PCredentials,
+    StationSession,
+)
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
@@ -351,6 +358,16 @@ async def test_the_stations_own_alarm_is_refused_where_its_siren_is(
 # ── siren accessories: the alarm test (1826) and its stop ─────────────────────
 
 
+def _accessory_bodies(fake: FakeStation, cmd: int) -> list[dict[str, Any]]:
+    """The raw bodies of ``cmd`` the station received, ``transaction`` checked and dropped
+    from the payload."""
+    bodies = [obj for obj in fake.received if obj.get("cmd") == cmd]
+    for obj in bodies:
+        assert list(obj) == ["account_id", "cmd", "mChannel", "mValue3", "payload"]
+        assert obj["payload"].pop("transaction").isdigit()
+    return bodies
+
+
 def _accessory_alarm(cmd: int) -> dict[str, Any]:
     return {
         "account_id": SYNTHETIC.account_id,
@@ -359,6 +376,12 @@ def _accessory_alarm(cmd: int) -> dict[str, Any]:
         "mValue3": 0,
         "payload": {},
     }
+
+
+@pytest.fixture
+def short_receipt_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An acknowledged request waits 0.5 s for its receipt."""
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
 
 
 @pytest.fixture
@@ -372,80 +395,440 @@ async def siren(fake: FakeStation) -> AsyncIterator[Station]:
 async def test_a_siren_accessory_sends_its_alarm_test_and_its_manual_stop(
     siren: Station, fake: FakeStation
 ) -> None:
-    """1826 to start, 1871 to stop, each in a 1350 frame on the siren's channel
-    (header and ``mChannel``) with the handler's empty params; the station's reply
-    naming the command is the result."""
-    fake.reply_to_settings = True
+    """1826 to start, 1871 to stop, each in a 1350 frame on the siren's channel (header
+    and ``mChannel``) with the app's body: the handler's empty params plus
+    ``transaction`` as the payload, none on the bean. The station's receipt is the app's
+    result: ``DELIVERED`` at once, the state on from the start's receipt to the stop's."""
+    events = _changes(siren)
     assert siren.device_alarms(CAMERA.device_sn) == (DeviceAlarm.SOUND,)
-    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.APPLIED
-    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.APPLIED
-    assert _sent(fake, 1826) == [_accessory_alarm(1826)]
-    assert _sent(fake, 1871) == [_accessory_alarm(1871)]
+    async with asyncio.timeout(1):  # the receipt ends the wait
+        outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn)
+    assert outcome is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    async with asyncio.timeout(1):
+        outcome = await siren.async_stop_device_alarm(CAMERA.device_sn)
+    assert outcome is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    assert _accessory_bodies(fake, 1826) == [_accessory_alarm(1826)]
+    assert _accessory_bodies(fake, 1871) == [_accessory_alarm(1871)]
     assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
     assert fake.received_header_channels == [CHANNEL, CHANNEL]
+    assert _alarm_changes(events) == [
+        (CAMERA.device_sn, True, None, None),
+        (CAMERA.device_sn, False, None, None),
+    ]
+    assert _alarm_tests(events) == [True, True]
+    assert not siren._alarms.siren_expiry
     assert not siren.session._siren_waiters
 
 
-async def test_a_siren_accessory_alarm_with_only_its_receipt_is_not_success(
+async def test_a_sensor_whose_stop_is_its_own_command_takes_the_same_form(
+    fake: FakeStation,
+) -> None:
+    """A T90G0 (alarm test 1826, stop 61017): the class is read from the data, not the
+    model."""
+    st = _station(fake, [_camera("T90G0")])
+    try:
+        assert await st.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+        assert await st.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    finally:
+        await st.async_close()
+    assert _accessory_bodies(fake, 1826) == [_accessory_alarm(1826)]
+    assert _accessory_bodies(fake, 61017) == [_accessory_alarm(61017)]
+
+
+async def test_a_camera_siren_keeps_the_transaction_on_the_bean(
+    station: Station, fake: FakeStation
+) -> None:
+    """Every request outside an accessory's alarm test keeps its body: ``transaction`` at
+    the bean's top level, the payload without one."""
+    await station.async_trigger_device_alarm(CAMERA.device_sn)
+    (obj,) = [o for o in fake.received if o.get("cmd") == 1202]
+    assert list(obj) == ["account_id", "cmd", "mChannel", "mValue3", "payload", "transaction"]
+    assert "transaction" not in obj["payload"]
+
+
+@pytest.mark.usefixtures("short_receipt_wait")
+async def test_an_accessory_alarm_without_its_receipt_is_not_success(
     siren: Station, fake: FakeStation
 ) -> None:
+    """Only the transport ACK, no receipt: ``CommandNotAppliedError`` for start and stop,
+    and the state unchanged."""
+    fake.unanswered_commands = {1826, 1871}
     async with asyncio.timeout(3):
-        with pytest.raises(CommandNotAppliedError, match="1826"):
+        with pytest.raises(CommandNotAppliedError, match="1826 acknowledged without the"):
             await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
         with pytest.raises(CommandNotAppliedError, match="1871"):
             await siren.async_stop_device_alarm(CAMERA.device_sn, timeout=0.5)
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
     assert not siren.session._siren_waiters
-
-
-async def _answer_with_siren_frames(fake: FakeStation, *frames: tuple[int, int]) -> None:
-    """Send each ``(event_type, seconds)`` device-siren frame on :data:`CHANNEL` once the
-    next accessory alarm request arrived."""
-    for values in frames:
-        sent = len(fake.received)
-        while len(fake.received) == sent:
-            await asyncio.sleep(0.01)
-        fake.send_alarm_frame(SIREN, *values, channel=CHANNEL, cipher=fake.state_cipher)
-
-
-async def test_the_siren_frame_on_its_channel_confirms_the_accessory_alarm(
-    siren: Station, fake: FakeStation
-) -> None:
-    """Without a reply, the device-siren frame on the siren's channel showing the asked
-    state confirms the request, and sets the device's alarm state."""
-    answer = asyncio.create_task(_answer_with_siren_frames(fake, (10, 30), (0, 0)))
-    async with asyncio.timeout(3):
-        outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
-        assert outcome is CommandOutcome.APPLIED
-        assert siren.device_alarm_on(CAMERA.device_sn) is True
-        outcome = await siren.async_stop_device_alarm(CAMERA.device_sn, timeout=2)
-        assert outcome is CommandOutcome.APPLIED
-        await answer
-    assert siren.device_alarm_on(CAMERA.device_sn) is False
-
-
-async def test_an_alarm_tone_frame_does_not_confirm_the_accessory_alarm(
-    siren: Station, fake: FakeStation
-) -> None:
-    async def tone() -> None:
-        while not fake.received:
-            await asyncio.sleep(0.01)
-        fake.send_alarm_frame(TONE, 3, 30, channel=CHANNEL, cipher=fake.state_cipher)
-
-    answer = asyncio.create_task(tone())
-    async with asyncio.timeout(3):
-        with pytest.raises(CommandNotAppliedError):
-            await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
-        await answer
 
 
 async def test_a_refused_accessory_alarm_raises_the_stations_code(
     siren: Station, fake: FakeStation
 ) -> None:
-    fake.reply_to_settings = True
-    fake.reply_codes[1826] = -1
+    fake.refused_commands[1826] = -1
     with pytest.raises(CommandRejectedError) as err:
         await siren.async_trigger_device_alarm(CAMERA.device_sn)
     assert (err.value.command, err.value.code) == (1826, -1)
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+
+
+@pytest.mark.usefixtures("short_receipt_wait")
+async def test_a_receipt_for_another_channel_does_not_end_an_accessory_alarm(
+    siren: Station, fake: FakeStation
+) -> None:
+    """The only receipt names the station's channel (a still fetch's, say), not the
+    siren's: the acknowledged test raises as one without its receipt, the state unset."""
+    fake.receipt_channel = STATION_HEADER_CHANNEL
+    async with asyncio.timeout(3):
+        with pytest.raises(CommandNotAppliedError, match="1826 acknowledged without the"):
+            await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+    assert not siren._alarms.alarm_tests
+
+
+@pytest.mark.parametrize(("stray", "own"), [(0, 0), (0, -1), (-1, 0)])
+async def test_only_the_receipt_naming_the_accessorys_channel_decides(
+    siren: Station, fake: FakeStation, stray: int, own: int
+) -> None:
+    """A receipt for the station's channel arriving first is left alone, whatever its
+    code; the one naming the siren's channel decides: 0 ``DELIVERED`` with the state
+    on, else rejected with its code."""
+    fake.unanswered_commands = {1826}
+
+    def receipts() -> None:
+        fake.send_receipt(FrameType.CMD_TRANSFER, stray, dev_type=STATION_HEADER_CHANNEL)
+        fake.send_receipt(FrameType.CMD_TRANSFER, own, dev_type=CHANNEL)
+
+    answer = asyncio.create_task(_answer_unreceipted(fake, receipts))
+    async with asyncio.timeout(3):
+        if own:
+            with pytest.raises(CommandRejectedError) as err:
+                await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+            assert (err.value.command, err.value.code) == (1826, own)
+        else:
+            outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+            assert outcome is CommandOutcome.DELIVERED
+        await answer
+    assert siren.device_alarm_on(CAMERA.device_sn) is (True if own == 0 else None)
+
+
+@pytest.mark.usefixtures("short_receipt_wait")
+async def test_a_receipt_for_another_channel_does_not_cut_the_wait_for_the_own_one(
+    siren: Station, fake: FakeStation
+) -> None:
+    """A receipt for the station's channel at once and the siren's own receipt only after
+    the request's timeout: the request still waits for its own and is ``DELIVERED``."""
+    fake.unanswered_commands = {1826}
+
+    def receipts() -> None:
+        fake.send_receipt(FrameType.CMD_TRANSFER, 0, dev_type=STATION_HEADER_CHANNEL)
+        fake.send_receipt(FrameType.CMD_TRANSFER, 0, dev_type=CHANNEL, delay=0.3)
+
+    answer = asyncio.create_task(_answer_unreceipted(fake, receipts))
+    async with asyncio.timeout(3):
+        outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.1)
+        await answer
+    assert outcome is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+
+
+async def test_another_commands_receipt_counts_whatever_channel_it_names(
+    station: Station, fake: FakeStation
+) -> None:
+    """A camera's siren (1202) refused by a receipt naming another channel still raises
+    its code: only an accessory's alarm test binds its receipt to its channel."""
+    fake.receipt_channel = STATION_HEADER_CHANNEL
+    fake.refused_commands[1202] = -1
+    async with asyncio.timeout(3):
+        with pytest.raises(CommandRejectedError) as err:
+            await station.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
+    assert (err.value.command, err.value.code) == (1202, -1)
+
+
+async def _answer_unreceipted(fake: FakeStation, answer: Callable[[], None]) -> None:
+    """Call ``answer`` once the next request arrived (sent without a receipt)."""
+    sent = len(fake.received)
+    while len(fake.received) == sent:
+        await asyncio.sleep(0.01)
+    answer()
+
+
+@pytest.mark.parametrize("start", [True, False])
+async def test_a_reply_before_the_receipt_applies_the_accessory_alarm(
+    siren: Station, fake: FakeStation, start: bool
+) -> None:
+    """A 0x0547 reply before the receipt: ``APPLIED``, and the test's state as the
+    receipt would set it (a start on with its expiry, a stop off)."""
+    if not start:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    events = _changes(siren)
+    command = 1826 if start else 1871
+    fake.unanswered_commands = {command}
+    reply = asyncio.create_task(
+        _answer_unreceipted(
+            fake, lambda: fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": command, "code": 0})
+        )
+    )
+    alarm = siren.async_trigger_device_alarm if start else siren.async_stop_device_alarm
+    async with asyncio.timeout(3):
+        outcome = await alarm(CAMERA.device_sn, timeout=2)
+        await reply
+    assert outcome is CommandOutcome.APPLIED
+    assert siren.device_alarm_on(CAMERA.device_sn) is start
+    assert (CHANNEL in siren._alarms.alarm_tests) is start
+    if start:
+        due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+        assert station_module.ALARM_TEST_EXPIRY_S - 1 < due <= station_module.ALARM_TEST_EXPIRY_S
+    else:
+        assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [(CAMERA.device_sn, start, None, None)]
+    assert _alarm_tests(events) == [True]
+
+
+async def test_a_camera_sirens_reply_sets_no_alarm_test_state(
+    station: Station, fake: FakeStation
+) -> None:
+    """A camera's 1202 answered by its 0x0547 reply: ``APPLIED``, the state left to the
+    siren frames."""
+    events = _changes(station)
+    fake.unanswered_commands = {1202}
+    reply = asyncio.create_task(
+        _answer_unreceipted(
+            fake, lambda: fake.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1202, "code": 0})
+        )
+    )
+    async with asyncio.timeout(3):
+        outcome = await station.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+        await reply
+    assert outcome is CommandOutcome.APPLIED
+    assert station.device_alarm_on(CAMERA.device_sn) is None
+    assert not station._alarms.siren_expiry
+    assert _alarm_changes(events) == []
+
+
+async def test_the_siren_frame_before_the_receipt_applies_the_accessory_alarm(
+    siren: Station, fake: FakeStation
+) -> None:
+    """The device-siren frame on the siren's channel showing it on: ``APPLIED``, the
+    state and its expiry the frame's."""
+    fake.unanswered_commands = {1826}
+    frame = asyncio.create_task(
+        _answer_unreceipted(
+            fake,
+            lambda: fake.send_alarm_frame(SIREN, 10, 30, channel=CHANNEL, cipher=fake.state_cipher),
+        )
+    )
+    async with asyncio.timeout(3):
+        outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=2)
+        await frame
+    assert outcome is CommandOutcome.APPLIED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+
+
+@pytest.mark.usefixtures("short_receipt_wait")
+async def test_an_alarm_tone_frame_does_not_confirm_the_accessory_alarm(
+    siren: Station, fake: FakeStation
+) -> None:
+    fake.unanswered_commands = {1826}
+    tone = asyncio.create_task(
+        _answer_unreceipted(
+            fake,
+            lambda: fake.send_alarm_frame(TONE, 3, 30, channel=CHANNEL, cipher=fake.state_cipher),
+        )
+    )
+    async with asyncio.timeout(3):
+        with pytest.raises(CommandNotAppliedError):
+            await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
+        await tone
+
+
+async def test_the_stations_off_frame_ends_the_alarm_test(
+    siren: Station, fake: FakeStation
+) -> None:
+    """The off frame ``(0, 0)`` on the siren's channel after the start: the test ended,
+    announced as the device's alarm off, its expiry cancelled."""
+    events = _changes(siren)
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+    assert station_module.ALARM_TEST_EXPIRY_S - 1 < due <= station_module.ALARM_TEST_EXPIRY_S
+    await _frames(siren, fake, (SIREN, 0, 0, CHANNEL))
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [
+        (CAMERA.device_sn, True, None, None),
+        (CAMERA.device_sn, False, None, 0),
+    ]
+    assert _alarm_tests(events) == [True, False]
+
+
+async def test_an_alarm_test_without_its_off_frame_reads_off_after_its_expiry(
+    siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(station_module, "ALARM_TEST_EXPIRY_S", 0.05)
+    events = _changes(siren)
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    await _until(lambda: siren.device_alarm_on(CAMERA.device_sn) is False)
+    assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [
+        (CAMERA.device_sn, True, None, None),
+        (CAMERA.device_sn, False, None, None),
+    ]
+    assert _alarm_tests(events) == [True, True]
+
+
+async def test_an_alarm_test_start_keeps_a_siren_frames_own_expiry(
+    siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A siren already reported on keeps the expiry of its frame's time left."""
+    monkeypatch.setattr(station_module, "ALARM_TEST_EXPIRY_S", 0.05)
+    await _frames(siren, fake, (SIREN, 10, 30, CHANNEL))
+    timer = siren._alarms.siren_expiry[CHANNEL]
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren._alarms.siren_expiry[CHANNEL] is timer
+    await asyncio.sleep(0.1)
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+
+
+@pytest.mark.parametrize("event_type", [53, 58])
+@pytest.mark.parametrize("started", [False, True])
+async def test_an_alarm_test_stop_leaves_a_siren_frames_on_state(
+    siren: Station, fake: FakeStation, event_type: int, started: bool
+) -> None:
+    """A siren the station sounds for its own reason (an automation's 53, a mode's 58)
+    stays on through the stop's receipt, with its frame's expiry pending; a test start
+    in between does not take it over."""
+    await _frames(siren, fake, (SIREN, event_type, 60, CHANNEL))
+    timer = siren._alarms.siren_expiry[CHANNEL]
+    events = _changes(siren)
+    if started:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert siren._alarms.siren_expiry[CHANNEL] is timer
+    assert not timer.cancelled()
+    assert _alarm_changes(events) == []
+
+
+async def test_a_siren_frame_during_the_alarm_test_takes_its_state_over(
+    siren: Station, fake: FakeStation
+) -> None:
+    """An on frame after the test's start: the state and its expiry are the frame's, and
+    the stop's receipt leaves them."""
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    await _frames(siren, fake, (SIREN, 53, 60, CHANNEL))
+    due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+    assert due > station_module.ALARM_TEST_EXPIRY_S
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert CHANNEL in siren._alarms.siren_expiry
+
+
+async def test_a_second_alarm_test_start_restarts_its_expiry(siren: Station) -> None:
+    events = _changes(siren)
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    first = siren._alarms.siren_expiry[CHANNEL]
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert first.cancelled()
+    assert not siren._alarms.siren_expiry[CHANNEL].cancelled()
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert _alarm_changes(events) == [(CAMERA.device_sn, True, None, None)]
+
+
+@pytest.mark.parametrize("ended_by", ["off frame", "stop"])
+async def test_an_alarm_test_started_again_after_it_ended_reads_on(
+    siren: Station, fake: FakeStation, ended_by: str
+) -> None:
+    """A test that ended (the station's off frame, or its stop) and is started again
+    reads on again, with its expiry and a second on change."""
+    events = _changes(siren)
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    if ended_by == "stop":
+        assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    else:
+        await _frames(siren, fake, (SIREN, 0, 0, CHANNEL))
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+    assert station_module.ALARM_TEST_EXPIRY_S - 1 < due <= station_module.ALARM_TEST_EXPIRY_S
+    assert [on for _, on, _, _ in _alarm_changes(events)] == [True, False, True]
+    assert _alarm_tests(events)[-1] is True
+
+
+async def test_an_accessory_alarm_without_even_an_ack_times_out(
+    siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither receipt nor transport ACK: ``DeviceTimeoutError`` for start and stop (not
+    the acknowledged-without-receipt error), the state unchanged."""
+    fake.unanswered_commands = {1826, 1871}
+    await siren.session.async_connect()
+    monkeypatch.setattr(siren.session._link, "acked", lambda _indices, _channel=0: False)
+    async with asyncio.timeout(3):
+        with pytest.raises(DeviceTimeoutError):
+            await siren.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.3)
+        with pytest.raises(DeviceTimeoutError):
+            await siren.async_stop_device_alarm(CAMERA.device_sn, timeout=0.3)
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+    assert not siren._alarms.siren_expiry
+
+
+async def test_a_failing_receipt_hook_still_delivers(
+    siren: Station, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The state hook the receipt calls raises: logged as a warning, and the receipt
+    still ends the wait as ``DELIVERED``."""
+
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(siren._alarms, "on_alarm_test", boom)
+    with caplog.at_level(logging.WARNING, logger=session_module.__name__):
+        async with asyncio.timeout(1):
+            outcome = await siren.async_trigger_device_alarm(CAMERA.device_sn)
+    assert outcome is CommandOutcome.DELIVERED
+    (record,) = [r for r in caplog.records if "receipt hook failed" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.name == session_module.__name__
+    assert record.exc_info is not None
+
+
+async def test_a_stop_without_a_running_test_sets_no_state(siren: Station) -> None:
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+
+
+@pytest.mark.parametrize("start", [True, False])
+async def test_a_call_cancelled_after_the_receipt_keeps_the_state_the_station_took(
+    siren: Station, start: bool
+) -> None:
+    """The caller is cancelled right after the station's receipt 0 arrived, before the
+    call returns: the state still follows the request the station took."""
+    if not start:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    session = siren.session
+    dispatch = session._dispatch
+    call: asyncio.Task[CommandOutcome] | None = None
+
+    def cancel_after_receipt(inbound: Any) -> None:
+        dispatch(inbound)
+        if inbound.receipt() == 0 and call is not None:
+            call.cancel()
+
+    session._dispatch = cancel_after_receipt  # type: ignore[method-assign]
+    alarm = siren.async_trigger_device_alarm if start else siren.async_stop_device_alarm
+    call = asyncio.create_task(alarm(CAMERA.device_sn))
+    async with asyncio.timeout(3):
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    assert siren.device_alarm_on(CAMERA.device_sn) is start
+    assert (CHANNEL in siren._alarms.siren_expiry) is start
+
+
+def test_the_alarm_test_expiry_outlasts_the_reported_test() -> None:
+    assert station_module.ALARM_TEST_EXPIRY_S > 10
 
 
 # ── state: Station.device_alarm_on and DeviceAlarmChanged ─────────────────────
@@ -471,6 +854,11 @@ def _alarm_changes(events: list[Event]) -> list[tuple[str, bool, DeviceAlarm | N
         for e in events
         if isinstance(e, DeviceAlarmChanged)
     ]
+
+
+def _alarm_tests(events: list[Event]) -> list[bool]:
+    """Each DeviceAlarmChanged's ``alarm_test`` marker."""
+    return [e.alarm_test for e in events if isinstance(e, DeviceAlarmChanged)]
 
 
 async def _frames(station: Station, fake: FakeStation, *frames: tuple[int, int, int, int]) -> None:
@@ -694,6 +1082,7 @@ async def test_a_siren_without_its_end_frame_reads_off_when_its_time_runs_out(
         (camera, True, DeviceAlarm.SOUND, 10),
         (camera, False, None, None),
     ]
+    assert _alarm_tests(events) == [False, False]
 
 
 @pytest.mark.usefixtures("short_expiry")
@@ -744,6 +1133,18 @@ async def test_closing_the_station_cancels_the_expiry(fake: FakeStation) -> None
     assert timer.cancelled()
     assert not station._alarms.siren_expiry
     assert station.device_alarm_on(CAMERA.device_sn) is None
+
+
+async def test_closing_the_station_forgets_a_running_alarm_test(
+    siren: Station, fake: FakeStation
+) -> None:
+    assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    timer = siren._alarms.siren_expiry[CHANNEL]
+    await siren.async_close()
+    assert timer.cancelled()
+    assert not siren._alarms.siren_expiry
+    assert not siren._alarms.alarm_tests
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
 
 
 @pytest.mark.parametrize("left", [30, 30000])

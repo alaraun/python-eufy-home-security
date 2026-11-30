@@ -72,6 +72,32 @@ def test_device_msg_keeps_a_list_payload_and_optional_transaction() -> None:
     assert doc["transaction"] == "t"
 
 
+def test_device_msg_can_carry_the_transaction_inside_the_payload() -> None:
+    """The app's body for an accessory's alarm test: the handler's params, then
+    ``transaction`` as the payload's last member, and no ``transaction`` on the bean."""
+    raw = messages.device_msg(
+        "acct", 1826, {}, channel=3, transaction="1700000000000", transaction_in_payload=True
+    )
+    assert raw == (
+        b'{"account_id":"acct","cmd":1826,"mChannel":3,"mValue3":0,'
+        b'"payload":{"transaction":"1700000000000"}}'
+    )
+    raw = messages.device_msg(
+        "acct", 1871, {"a": 1}, channel=3, transaction="7", transaction_in_payload=True
+    )
+    assert raw == (
+        b'{"account_id":"acct","cmd":1871,"mChannel":3,"mValue3":0,'
+        b'"payload":{"a":1,"transaction":"7"}}'
+    )
+
+
+def test_a_transaction_inside_a_list_payload_is_refused() -> None:
+    with pytest.raises(ValueError, match="object payload"):
+        messages.device_msg(
+            "acct", 1308, [{"file": "/x"}], transaction="t", transaction_in_payload=True
+        )
+
+
 def test_arm_payload() -> None:
     assert messages.arm_payload(GuardMode.AWAY, "someone") == {
         "mode_type": 0,

@@ -81,8 +81,11 @@ rest. A result code (ECB scalar, JSON `code` / `mIntRet`, a media reply) maps th
 −108 and the wake codes aside: one mapping on every command path, which tells −104 apart
 from other refusals as the eufy app does.
 
-The receipt carries no command id or transaction, so it can be attributed only
-while a single command is in flight.
+The receipt carries no command id or transaction, so it can be attributed only while a
+single command is in flight. Its subheader byte 2 repeats the request's own subheader
+channel (a HomeBase 2 likewise on its receipts to a siren accessory's 1826 and 1871,
+from a contributor's wire log; [reported by
+users](../reference/hardware-verification.md#reported-by-users)).
 
 **The station works through channel-0 GCM frames one at a time, per session.** A
 rejected command holds the queue until its −108 receipt, **12–17 s** after it was
@@ -104,10 +107,14 @@ that serves reads, and do not resend into a stall — each resend queues again.
   `dropped_undecodable`; each is logged at DEBUG with its frame type, channel,
   encryption type, payload length, code and whether its tail is zero.
 - `async_send_command` takes a `0x0546` receipt that arrives while it is in flight as
-  its own. Code −108 or −103 raises `CommandUnsupportedError` (a `CommandRejectedError`
-  with that `code` and an `UnsupportedError`), −104 `AccountRejectedError`; any other
-  non-zero code raises `CommandRejectedError`. Code 0 only means taken: the outcome is
-  still `APPLIED` on a `0x0547` result, else `DELIVERED`.
+  its own. An accessory's alarm test, whose result the receipt is
+  ([below](#device-siren-declared-app)), takes on a GCM session only a receipt whose
+  byte 2 names its own channel and leaves any other to the request it belongs to; on an
+  RSA session results are bound by send slot, and over WebRTC it takes any. Code −108 or
+  −103 raises `CommandUnsupportedError` (a `CommandRejectedError` with that `code` and
+  an `UnsupportedError`), −104 `AccountRejectedError`; any other non-zero code raises
+  `CommandRejectedError`. Code 0 only means taken: the outcome is still `APPLIED` on a
+  `0x0547` result, else `DELIVERED`.
 - The command is resent once, after 1.5 s, only when neither a receipt nor a DRW ACK
   came back. A command that was acknowledged but has no receipt when its timeout
   runs out keeps the session's request lock until the receipt arrives, at most 20 s
@@ -121,10 +128,12 @@ that serves reads, and do not resend into a stall — each resend queues again.
   timeout. The station may still work through the frames in order, but it answers a
   still in well under a second.
 - **Limit.** Requests on one session are serialised, but a media open (sent under the
-  lock), a still fetch and a history query (both wait outside it) and a live-stream
-  stop (sent on close) can have their receipts arrive while a later command is in
-  flight. Such a receipt (code 0) can be taken as that command's, which at most skips
-  its resend.
+  lock), a still fetch and a history query (both wait outside it) and a live-stream stop
+  (sent on close) can have their receipts arrive while a later command is in flight.
+  Such a receipt (code 0) can be taken as that command's, which at most skips its
+  resend. An accessory's alarm test on a GCM session skips a receipt naming another
+  channel (a still fetch's names the station's); a late receipt of an earlier request to
+  the same accessory can still be taken as its own.
 
 ## Arming (1224) **[verified]**
 
@@ -995,7 +1004,7 @@ confirmed by the command it was sent with:
 |---|---|---|
 | 1202 (`SET_DEVS_TONE_FILE`) | `DeviceMsgBean` cmd 1202, `mChannel` = the device's channel, payload `{"channel": <ch>, "type": <t>, "time_out": 30, "user_name": <name>}`; stop: `time_out` 0 (and the handler's stop `type`) | a `0x0547` reply naming 1202 with code 0, or a device-siren frame (`0x04B2`) on that channel after the send reading on for a start, off for a stop ([alarm over P2P](events.md#alarm-over-p2p)) |
 | 1201 (`SET_TONE_FILE`) | cmd 1201 with the handler's payload, `mChannel` = the device's channel (0 for a HomeBase's own siren) | a `0x0547` reply naming 1201 with code 0, or an alarm-tone frame on any channel after the send showing the alarm on or ended, as [sound the alarm](#station-actions-verified-t8030-declared-app) |
-| a siren accessory's 1826 (`SIREN_SENSOR_ALARM_TEST`); stop 1871 (`SIREN_SENSOR_MANUAL_STOP_ALARM`) or 61017 (`DEV_SIREN_STOP_ALARM`) | the command as a 1350 write, `mChannel` and the frame's channel byte = the device's channel, payload `{}` | as 1202: a `0x0547` reply naming the command with code 0, or a device-siren frame on that channel after the send |
+| an accessory's 1826 (`SIREN_SENSOR_ALARM_TEST`); stop 1871 (`SIREN_SENSOR_MANUAL_STOP_ALARM`) or 61017 (`DEV_SIREN_STOP_ALARM`) | the command as a 1350 write, `mChannel` and the frame's channel byte = the device's channel, payload = the handler's params (`{}`) plus `transaction`, and no top-level `transaction`: `{"account_id": <owner>, "cmd": 1826, "mChannel": <ch>, "mValue3": 0, "payload": {"transaction": "<ms>"}}` | the app's result for this request: receipt code 0 (`DELIVERED`); a `0x0547` reply naming the command with code 0, or a device-siren frame on that channel in the asked state, arriving before the receipt: `APPLIED` |
 
 A HomeBase's own serial offers sound only where the app's three choices all send the
 same station siren request (the T8025, T8030 and T8040); it is the station siren of
@@ -1011,19 +1020,46 @@ wrapper, and the generator fails on any other request form. A choice whose start
 request equals its stop request (a flood sensor whose handler sends its manual stop,
 1872, either way) starts nothing and is not listed.
 
-Siren accessories start with 1826 and stop as their handlers do, behind every station
-kind: the T8970 siren and the T8920 water and freeze sensor with 1871; the T90R0 indoor
-siren, the T90G0 glass-break sensor and the T90S0 smoke sensor with 61017. A contributor
-reported that on a HomeBase 2 (T8010) with a T8970, 1826 sounds one short alarm test and
-1871 stops a sounding siren, both on the siren's channel, with a payload that carried a
-`transaction` member the library does not send ([reported by
-users](../reference/hardware-verification.md#reported-by-users), not verified). Whether
-that station answers with a `0x0547` reply or a device-siren frame is not known, and a
-receipt alone is not success; a log of a trigger and a stop with wire dumps would settle
-it (the CLI's `eufy-security -vv --wire device-alarm trigger --device SN`, then `stop`;
-[debug logging](../how-to/debug-logging.md#wire-dumps), [CLI](../reference/cli.md)). The
-app sends each request once; the library does not repeat 1826. Other stations and the
-other accessories: not verified on hardware.
+Accessories start with 1826 and stop as their handlers do, behind every station kind:
+the T8970 siren and the T8920 water and freeze sensor with 1871; the T90R0 indoor siren,
+the T90G0 glass-break sensor and the T90S0 smoke sensor with 61017. The class is read from
+the data: a device whose start requests use neither 1201 nor 1202
+(`DeviceAlarms.alarm_test`). Every other 1350 command keeps `transaction` at the bean's
+top level.
+
+**The accessory alarm is the app's alarm test**, a short sound of the accessory alone
+(about 5-6 s; the station ends it by itself and reports a device-siren frame `(0, 0)` on
+the accessory's channel, the test ended). No duration is sent, and the app and the library
+send it once. Its stop (1871 or 61017, on the accessory's channel) ends only that test. An
+alarm the station runs (the HomeBase's alarm, a camera's alarm, a mode's or an
+automation's alarm) is ended by `Station.async_stop_alarm` (1201 with `time_out` 0), by
+the camera's own stop (`async_stop_device_alarm` on the camera: 1202 with `time_out` 0 on
+its channel), or by a mode change; never by an accessory's stop.
+
+**Result.** The app completes these requests on the station's receipt: receipt code 0 is
+the app's result for this request; on a GCM session only a receipt that names the
+accessory's channel in its subheader byte 2 counts ([command
+receipt](#command-receipt-verified)). The library returns it as `DELIVERED` (the station
+took the test; its sound is not confirmed by a frame) at once, a departure from "an ACK is
+never success" made for these requests only; a receipt with a non-zero code raises as
+every command's does (`CommandRejectedError`, -108 `CommandUnsupportedError`), and an ACK
+without a receipt raises `CommandNotAppliedError`. A `0x0547` reply or a device-siren
+frame in the asked state that arrives before the receipt returns `APPLIED`; such a
+`0x0547` sets the test's state as the receipt would. `device_alarm_on` reads the test on
+from the start's receipt until the station's off frame on that channel, the stop's
+receipt, or `ALARM_TEST_EXPIRY_S` (15 s), also when the call is cancelled after the
+receipt; `DeviceAlarmChanged` marks these changes `alarm_test`. A state a siren frame set
+(an automation's or a mode's alarm on the accessory) stays with the frames: a test start
+keeps its countdown, and the stop's receipt leaves it on.
+
+A contributor reported on a HomeBase 2 (T8010) with a T8970 that 1826 sounds one short
+alarm test and 1871 stops a sounding test, both on the siren's channel, each answered with
+receipt 0 and no `0x0547`, and the off frame `(0, 0)` on the siren's channel after the test
+([reported by users](../reference/hardware-verification.md#reported-by-users), not
+verified by us). Other stations and the other accessories: not verified on hardware. A log
+of a trigger and a stop with wire dumps shows what a station sends (the CLI's
+`eufy-security -vv --wire device-alarm trigger --device SN`, then `stop`;
+[debug logging](../how-to/debug-logging.md#wire-dumps), [CLI](../reference/cli.md)).
 
 ## Station configuration params **[app]**
 
