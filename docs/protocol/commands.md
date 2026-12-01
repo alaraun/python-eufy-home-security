@@ -1028,6 +1028,12 @@ confirmed by the command it was sent with:
 | 1201 (`SET_TONE_FILE`) | cmd 1201 with the handler's payload, `mChannel` = the device's channel (0 for a HomeBase's own siren) | a `0x0547` reply naming 1201 with code 0, or an alarm-tone frame on any channel after the send showing the alarm on or ended, as [sound the alarm](#station-actions-verified-t8030-declared-app) |
 | an accessory's 1826 (`SIREN_SENSOR_ALARM_TEST`); stop 1871 (`SIREN_SENSOR_MANUAL_STOP_ALARM`) or 61017 (`DEV_SIREN_STOP_ALARM`) | the command as a 1350 write, `mChannel` and the frame's channel byte = the device's channel, payload = the handler's params (`{}`) plus `transaction`, and no top-level `transaction`: `{"account_id": <owner>, "cmd": 1826, "mChannel": <ch>, "mValue3": 0, "payload": {"transaction": "<ms>"}}` | the app's result for this request: receipt code 0 (`DELIVERED`); a `0x0547` reply naming the command with code 0, or a device-siren frame on that channel in the asked state, arriving before the receipt: `APPLIED` |
 
+A device-siren frame confirms a 1202 request as the device's state reads it ([device
+alarm state](events.md#device-alarm-state), `AlarmFrame.state`): on a camera's channel by
+its time left too, so `[10, 0]` and `[16, 5]` confirm nothing; on the channel of a model
+the app files under its Sensor category (the T870G sensor) by its type alone, so
+`[10, 0]` confirms a start and `[16, 5]` a stop, as either sets the state.
+
 A HomeBase's own serial offers sound only where the app's three choices all send the
 same station siren request (the T8025, T8030 and T8040); it is the station siren of
 [sound the alarm](#station-actions-verified-t8030-declared-app), refused where that is.
@@ -1070,8 +1076,9 @@ frame in the asked state that arrives before the receipt returns `APPLIED`; such
 from the start's receipt until the station's off frame on that channel, the stop's
 receipt, or `ALARM_TEST_EXPIRY_S` (15 s), also when the call is cancelled after the
 receipt; `DeviceAlarmChanged` marks these changes `alarm_test`. A state a siren frame set
-(an automation's or a mode's alarm on the accessory, reported with no time left and read
-by its type: [events.md § Device alarm state](events.md#device-alarm-state)) stays with
+(an automation's alarm on the accessory, reported with no time left and read by its
+type, [events.md § Device alarm state](events.md#device-alarm-state); a mode's alarm,
+type 58 in the app, is read the same way) stays with
 the frames: a test start keeps its countdown, and the stop's receipt leaves it on until
 the station's off frame on that channel.
 
