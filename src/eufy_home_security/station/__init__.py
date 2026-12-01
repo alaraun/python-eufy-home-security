@@ -470,7 +470,7 @@ class SubDeviceState:
     """Raw solar input (param 1309); 0 with no light or no panel. Its scale is model
     specific: some models' thing descriptions band it 0-20/20-40/40-85/85-100."""
     siren_actions: Mapping[GuardMode, int] = field(default_factory=dict)
-    """The raw per-mode siren action (params 1509-1513, app ``getSirenAction``), by mode;
+    """The raw per-mode siren action (params 1509-1513, a bitmask of sirens), by mode;
     only the modes the block reports."""
     low_battery: bool | None = None
     """A sensor's or siren's low-battery flag (param 1601, handler ``sensor_is_low_power``)."""

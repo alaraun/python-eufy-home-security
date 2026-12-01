@@ -1351,8 +1351,11 @@ A closed session (`async_close`) never reconnects on its own — build a new
       `DetectedEventsCounted` (1192) and `RecordedEventsCounted` (1193); see
       [camera activity counters](../protocol/events.md#camera-activity-counters-observed-not-individual-detections)
       for their timing and limitations.
-    - `siren_actions` (params 1509-1513): the raw per-mode siren action by `GuardMode`,
-      no named bits; attributes at most.
+    - `siren_actions` (params 1509-1513): per `GuardMode`, a bitmask of the paired
+      sirens the device's trigger sounds in that mode (bit = the siren's channel − 32 on a
+      HomeBase 2, − 16 elsewhere; [commands.md § Mode
+      actions](../protocol/commands.md#mode-actions-delays-and-schedule-app-writes-verified));
+      attributes at most.
   - Sensor or siren: `low_battery` (param 1601) is the device's own low-battery flag, a
     battery binary sensor beside `battery` (or alone, where `has_battery` is False). It
     does not follow `has_battery`. `pir_sensitivity_raw` (1609) is raw; the
