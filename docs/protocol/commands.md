@@ -897,8 +897,13 @@ by a receipt (code 0) and no `0x0547`.
   The app reads a count-down back from the dump as "the channels whose delay for this
   mode is non-zero, at that value", so a delay is **one value per mode**, switched on
   per device.
-- `siren_sensor_action` **[app]**: per device, 1 when its trigger sounds a paired eufy
-  siren accessory, else 0. All 0 on a station without one.
+- `siren_sensor_action` **[app]**: per trigger device, a bitmask of the paired siren
+  accessories its trigger sounds in this mode: bit = the siren's channel − 32 on a
+  HomeBase 2, − 16 on other stations (a siren on channel 36 of a HomeBase 2 is bit 4,
+  value 16); 0 when it sounds none, and all 0 on a station without a siren. The station
+  stores each device's mask per mode in that device's params 1509 Away, 1510 Home and
+  1511–1513 Custom 1–3, read back as its per-mode siren action (the HomeBase 2 reading
+  is [reported by users](../reference/hardware-verification.md#reported-by-users)).
 - 1157–1161 (`ARM_DELAY_*`, not in the parameter dump) are, to the app, a base64 JSON
   copy of each mode's table, not a number.
 - **The body is the same on every model [app]**; models differ in where the station's
@@ -948,7 +953,7 @@ by a receipt (code 0) and no `0x0547`.
    copy is confirmed against that param instead: a fresh dump carrying it must hold the
    table; where the dump lacks it, the zero receipt confirms the write and the sent body
    (base64) is filed as the param's value until the cloud's copy changes. A stored copy
-   that names a siren-accessory trigger (`siren_sensor_action` 1) refuses the write.
+   that names a siren-accessory trigger (`siren_sensor_action` non-zero) refuses the write.
 
 The library's 1255 write is proven on a HomeBase 3 with two eufyCam 3 and a motion
 sensor: every delay of Home, Away and Custom 1 on a camera and the Home delays on the

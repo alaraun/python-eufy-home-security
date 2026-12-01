@@ -40,11 +40,11 @@ delay for this mode is non-zero" (``ArmingManager.f``), and so does
 
 **The table is whole.** Every device the mode lists must be written back with its
 current action, and the other count-down with its current value: the station
-takes the table as the mode's new state. ``siren_sensor_action`` (per device: whether
-its trigger sounds a paired eufy siren accessory, 0/1 in the app's
-``GuardSirenAlarmAdapter``) is not in the dump in a form the library reads, so it is
-always sent as 0 — what the app sent from a station without a siren. A client must
-not write a table for a station with a siren accessory paired.
+takes the table as the mode's new state. ``siren_sensor_action`` (per device: a bitmask
+of the paired siren accessories its trigger sounds, which the station reports per mode in
+the device's params 1509-1513; see docs/protocol/commands.md § Mode actions) is not
+carried into the table: it is always sent as 0, what the app sent from a station without
+a siren. A client must not write a table for a station with a siren accessory paired.
 """
 
 from __future__ import annotations
