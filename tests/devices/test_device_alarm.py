@@ -128,6 +128,24 @@ def test_a_handler_that_sends_its_stop_for_a_start_offers_no_alarm(connect: Conn
     assert device_alarms("T90F0", connect) is None
 
 
+@pytest.mark.parametrize(
+    ("code", "by_type"),
+    [
+        ("T8970", True),  # a siren: app category SirenSensor > Sensor
+        ("t90s0", True),  # a smoke sensor; the code is read in any case
+        ("T870G", True),  # a sensor whose alarm is the camera form (1202)
+        ("T8160", False),  # a camera
+        ("T8030", False),  # a HomeBase
+        ("T8110E", False),  # a product code that is no catalogued prefix
+        (None, False),
+    ],
+)
+def test_the_frames_of_a_model_the_app_files_as_a_sensor_read_by_type(
+    code: str | None, by_type: bool
+) -> None:
+    assert device_alarm.frames_read_by_type(code) is by_type
+
+
 @pytest.mark.parametrize("bad", [(None, {}), ("1826", {}), (True, {}), (1826, [])])
 def test_a_request_takes_any_command_and_refuses_a_malformed_one(
     bad: tuple[object, object],

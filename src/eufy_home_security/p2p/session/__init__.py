@@ -579,9 +579,9 @@ class StationSession:
         """Whether an alarm delay this session announced is running."""
         self._tone_waiters: list[tuple[bool, asyncio.Future[AlarmChanged]]] = []
         """SET_TONE_FILE writes waiting for an alarm-tone frame: (siren on?, result)."""
-        self._siren_waiters: list[tuple[int, bool, asyncio.Future[None]]] = []
+        self._siren_waiters: list[tuple[int, bool, bool, asyncio.Future[None]]] = []
         """Device-alarm writes other than SET_TONE_FILE waiting for a device-siren frame:
-        (channel, on?, result)."""
+        (channel, on?, read by type?, result)."""
         self._arming_to: GuardMode | None = None
         """The mode an arm in flight asks for (see :meth:`_note_mode_report`)."""
         self.channel_scopes: dict[int, Scope] = {}
@@ -1745,6 +1745,7 @@ class StationSession:
         *,
         channel: int,
         on: bool,
+        by_type: bool = False,
         timeout: float | None = None,
         receipt_result: bool = False,
         on_receipt: Callable[[], None] | None = None,
@@ -1757,8 +1758,11 @@ class StationSession:
         received after the send shows the alarm in the asked state: for SET_TONE_FILE
         (1201) the alarm-tone frame on any channel (the alarm on, or ended), for any other
         command (SET_DEVS_TONE_FILE (1202), an accessory's 1826, 1871 or 61017) the
-        device-siren frame on ``channel`` (:attr:`~..alarm.AlarmFrame.alarm_state`; a
-        frame that changes no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing). A
+        device-siren frame on ``channel``, read as the state is read
+        (:meth:`~..alarm.AlarmFrame.state`): with ``by_type`` (a channel whose frames the
+        app reads by type, an accessory's) by its event type alone, so ``[10, 0]``
+        confirms a start and ``[16, 5]`` a stop; otherwise by its time left too, and a
+        frame that changes no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing. A
         frame arriving after the command's own wait still counts within ``timeout``
         (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
         :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
@@ -1773,7 +1777,7 @@ class StationSession:
         started = time.monotonic()
         tone: asyncio.Future[AlarmChanged] = asyncio.get_running_loop().create_future()
         siren: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        tone_entry, siren_entry = (on, tone), (channel, on, siren)
+        tone_entry, siren_entry = (on, tone), (channel, on, by_type, siren)
         future: asyncio.Future[Any] = tone if command == CMD_SET_TONE_FILE else siren
 
         def watch() -> asyncio.Future[Any]:
@@ -3468,8 +3472,12 @@ class StationSession:
             except Exception:
                 _LOGGER.exception("%s: alarm listener failed", self._log_name)
         if alarm.param_id == FrameType.SIREN_NOTIFY:
-            for channel, on, waiter in self._siren_waiters:
-                if channel == alarm.channel and alarm.alarm_state is on and not waiter.done():
+            for channel, on, by_type, waiter in self._siren_waiters:
+                if (
+                    channel == alarm.channel
+                    and alarm.state(by_type=by_type) is on
+                    and not waiter.done()
+                ):
                     waiter.set_result(None)
         at = datetime.now(UTC)
         change = alarm.alarm_change(self.serial, at=at)

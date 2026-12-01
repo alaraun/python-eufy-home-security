@@ -24,6 +24,8 @@ SERIAL_PREFIX_LEN: Final = 5
 
 #: The eufy app's product category of every model it shows a camera card for.
 CAMERA_CATEGORY: Final = "Camera"
+#: The eufy app's product category of its accessories: sirens, sensors, keypads, keyfobs.
+SENSOR_CATEGORY: Final = "Sensor"
 
 
 class DeviceKind(StrEnum):

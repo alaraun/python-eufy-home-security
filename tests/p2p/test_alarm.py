@@ -113,6 +113,23 @@ def test_the_state_needs_time_left_for_on_and_none_for_off(
     assert AlarmFrame(1202, 1, values).alarm_state is state
 
 
+@pytest.mark.parametrize(
+    ("values", "by_type", "state"),
+    [
+        ((53, 0), True, True),
+        ((53, 0), False, None),
+        ((16, 5), True, False),
+        ((16, 5), False, None),
+        ((25, 30), False, True),
+        ((0, 0), True, False),
+    ],
+)
+def test_a_channel_read_by_type_takes_the_type_alone(
+    values: tuple[int, int], by_type: bool, state: bool | None
+) -> None:
+    assert AlarmFrame(1202, 1, values).state(by_type=by_type) is state
+
+
 @pytest.mark.parametrize(("seconds", "left"), [(30, 30), (1000, 1000), (1001, 1), (30000, 30)])
 def test_a_time_left_above_1000_is_milliseconds(seconds: int, left: int) -> None:
     assert AlarmFrame(1202, 1, (10, seconds)).seconds_left == left
