@@ -4,6 +4,41 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.22](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.21...v0.4.22) (2026-12-01)
+
+
+### Features
+
+* **cli:** `device-alarm` lists a device's own alarm choices, and triggers or stops one ([#261](https://github.com/alaraun/python-eufy-home-security/issues/261)) ([edc50fa](https://github.com/alaraun/python-eufy-home-security/commit/edc50fadc49823e4142eeec202c437202b3a7513))
+* **client:** `EufySecurity.station_for()` names the station that is or serves a device ([#261](https://github.com/alaraun/python-eufy-home-security/issues/261)) ([edc50fa](https://github.com/alaraun/python-eufy-home-security/commit/edc50fadc49823e4142eeec202c437202b3a7513))
+* **client:** list devices no station serves (`EufySecurity.unserved_devices`); a lock only MQTT serves, such as a Wi-Fi lock without a P2P id, is no longer reported as skipped ([issue 233](https://github.com/alaraun/homeassistant-eufy-home-security/issues/233)) ([#259](https://github.com/alaraun/python-eufy-home-security/issues/259)) ([bce4685](https://github.com/alaraun/python-eufy-home-security/commit/bce4685f0f430dabd9e55d33240c85e652476abb))
+* **client:** one account of the process serves a station-less MQTT lock (its station's account when that account lists it, else the owner's, else the first to discover it); the others read `served_by` `other_account` and raise `ServedByOtherAccountError` on lock commands ([issue 233](https://github.com/alaraun/homeassistant-eufy-home-security/issues/233)) ([#262](https://github.com/alaraun/python-eufy-home-security/issues/262)) ([a94079c](https://github.com/alaraun/python-eufy-home-security/commit/a94079ce6adbf03a8aa385a63256044d220c2a39))
+* **client:** opt-in WebRTC stations over the RTC link (EufySecurity rtc=True, CLI --rtc) ([#258](https://github.com/alaraun/python-eufy-home-security/issues/258)) ([a53fefc](https://github.com/alaraun/python-eufy-home-security/commit/a53fefca5a68f26182a83d8457f63680f6aaef91))
+* **cli:** read-only `eufy-security diagnose rtc` report for stations the eufy app reaches over WebRTC ([#251](https://github.com/alaraun/python-eufy-home-security/issues/251)) ([81569aa](https://github.com/alaraun/python-eufy-home-security/commit/81569aa1eec0041dc3dbd80e50954e6de013429f))
+* **cloud:** account check before each login; SHA-256 password when the account asks for it ([#253](https://github.com/alaraun/python-eufy-home-security/issues/253)) ([03b1152](https://github.com/alaraun/python-eufy-home-security/commit/03b1152826155fa945fa2f8fb393e31aa2c31f93))
+* **devices:** device-alarm choices that send the same requests are offered once ([#261](https://github.com/alaraun/python-eufy-home-security/issues/261)) ([edc50fa](https://github.com/alaraun/python-eufy-home-security/commit/edc50fadc49823e4142eeec202c437202b3a7513))
+* **devices:** siren accessory alarms (T8970, T8920 and others) through the device-alarm API, as the eufy app sends them by [@screamerbg](https://github.com/screamerbg) in [#255](https://github.com/alaraun/python-eufy-home-security/issues/255) ([#261](https://github.com/alaraun/python-eufy-home-security/issues/261)) ([edc50fa](https://github.com/alaraun/python-eufy-home-security/commit/edc50fadc49823e4142eeec202c437202b3a7513))
+* doorbell quick responses: list a doorbell's responses and play one, with the support grade per device ([issue 235](https://github.com/alaraun/homeassistant-eufy-home-security/issues/235)) ([#260](https://github.com/alaraun/python-eufy-home-security/issues/260)) ([b98bfa3](https://github.com/alaraun/python-eufy-home-security/commit/b98bfa353c1b47bc4de0decd5b9f887d7831cfad))
+* **rtc:** guard mode on WebRTC stations, graded declared ([#258](https://github.com/alaraun/python-eufy-home-security/issues/258)) ([a53fefc](https://github.com/alaraun/python-eufy-home-security/commit/a53fefca5a68f26182a83d8457f63680f6aaef91))
+* **rtc:** RtcLink, a station link over the WebRTC data channel ([#258](https://github.com/alaraun/python-eufy-home-security/issues/258)) ([a53fefc](https://github.com/alaraun/python-eufy-home-security/commit/a53fefca5a68f26182a83d8457f63680f6aaef91))
+* **rtc:** settings with a scalar write path over the WebRTC link ([#258](https://github.com/alaraun/python-eufy-home-security/issues/258)) ([a53fefc](https://github.com/alaraun/python-eufy-home-security/commit/a53fefca5a68f26182a83d8457f63680f6aaef91))
+* **rtc:** WebRTC signaling client and session up to the data channel's ICE (internal, rtc extra) ([#249](https://github.com/alaraun/python-eufy-home-security/issues/249)) ([47e1943](https://github.com/alaraun/python-eufy-home-security/commit/47e19433016e0eb350440d3df0c0781a2aea6e83))
+
+
+### Bug Fixes
+
+* **devices:** send an accessory's alarm test in the eufy app's body and take the station's receipt as its result, reported by [@screamerbg](https://github.com/screamerbg) ([#255](https://github.com/alaraun/python-eufy-home-security/issues/255)) ([#263](https://github.com/alaraun/python-eufy-home-security/issues/263)) ([d9822e9](https://github.com/alaraun/python-eufy-home-security/commit/d9822e9fc3b390281366bccf97836abffdaad2f9))
+* **logging:** treat a key ending in a coordinate word as a location key ([#252](https://github.com/alaraun/python-eufy-home-security/issues/252)) ([f14f4e1](https://github.com/alaraun/python-eufy-home-security/commit/f14f4e1eb646702079978b757f2cef9cb4f13bb4))
+* **p2p:** name a standalone device's own channel in its station-level commands ([#256](https://github.com/alaraun/python-eufy-home-security/issues/256)) ([6aebba6](https://github.com/alaraun/python-eufy-home-security/commit/6aebba6a59d522757451164c77f199440af324f0))
+* **p2p:** name the station channel 255 in station-level 1350 bodies ([#256](https://github.com/alaraun/python-eufy-home-security/issues/256)) ([6aebba6](https://github.com/alaraun/python-eufy-home-security/commit/6aebba6a59d522757451164c77f199440af324f0))
+* **p2p:** send a command's transaction inside its payload, as the app does ([#264](https://github.com/alaraun/python-eufy-home-security/issues/264)) ([8560bed](https://github.com/alaraun/python-eufy-home-security/commit/8560bedeaacc77b78c0506deee80075b834b35d2))
+* **p2p:** send the station header channel 255 on station-level commands ([#256](https://github.com/alaraun/python-eufy-home-security/issues/256)) ([6aebba6](https://github.com/alaraun/python-eufy-home-security/commit/6aebba6a59d522757451164c77f199440af324f0))
+
+
+### Documentation
+
+* the per-mode siren choice is a bitmask of sirens, reported by [@screamerbg](https://github.com/screamerbg) ([#255](https://github.com/alaraun/python-eufy-home-security/issues/255)) ([#265](https://github.com/alaraun/python-eufy-home-security/issues/265)) ([6a3fa68](https://github.com/alaraun/python-eufy-home-security/commit/6a3fa68bf9c8d6769aaa3222af2b9e0498969ed4))
+
 ## [0.4.21](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.20...v0.4.21) (2026-11-27)
 
 
