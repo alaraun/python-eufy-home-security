@@ -116,6 +116,18 @@ def test_bool_string_and_other_kinds() -> None:
     assert settings["blob"].kind is SettingKind.OTHER
 
 
+def test_an_enum_whose_value_list_is_not_at_the_top_of_its_specs_has_no_options() -> None:
+    """The app reads an enum's options from ``specs.eunmList`` only; a list nested one level
+    deeper gives it none, and the setting carries none either."""
+    nested = {"type": "enum", "specs": {"eunmList": [{"value": "60", "isDefault": 1}]}}
+    settings = parse(
+        {"identifier": "lockdown", "data_type": {"type": "enum", "specs": nested}},
+    )
+    assert settings["lockdown"].kind is SettingKind.OTHER
+    assert settings["lockdown"].values == ()
+    assert settings["lockdown"].default is None
+
+
 def test_identifiers_outside_the_key_alphabet_and_malformed_entries_are_skipped() -> None:
     settings = parse(
         range_property("ok_1", 0, 1),
