@@ -210,6 +210,26 @@ def test_every_retired_key_was_released_and_is_gone() -> None:
     }
 
 
+def test_every_seeded_write_is_a_released_key_its_file_writes() -> None:
+    """The seeded-writes list names only released keys whose bundled file writes them in
+    every context (the writes it restores), in its canonical form."""
+    text = gen_models.DEFAULT_SEEDED_WRITES.read_text(encoding="utf-8")
+    seeded = json.loads(text)
+    assert text == gen_models.released_text(seeded)
+    released = json.loads(gen_models.DEFAULT_RELEASED.read_text(encoding="utf-8"))
+    assert {pn: sorted(set(keys) - set(released.get(pn, ()))) for pn, keys in seeded.items()} == {
+        pn: [] for pn in seeded
+    }
+    contexts = [None, *sorted(gen_models.contexts_of("T0000"))]
+    assert {
+        (pn, key, context)
+        for pn, keys in seeded.items()
+        for key in keys
+        for context in contexts
+        if _settings(pn, context).get(key, {}).get("access") != "rw"
+    } == set()
+
+
 def test_merge_released_adds_new_keys_and_keeps_old_ones() -> None:
     released = {"T0002": ["b", "a"], "T0001": ["x", "w"]}
     bundled = {"T0001": ["y", "x"], "T0003": ["z"]}

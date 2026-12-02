@@ -97,6 +97,9 @@ DEFAULT_RELEASED = ROOT / "scripts" / "data" / "released_keys.json"
 # {PN: sorted released keys the model's thing description no longer declares}: the keys a
 # release bundled that a later regeneration drops, so the release checks expect them gone
 DEFAULT_RETIRED = ROOT / "scripts" / "data" / "retired_keys.json"
+# {PN: sorted released keys}: the writes probed on a device holding the stored parameters
+# the write reads (``sweep``); every other write that needs one stays read-only
+DEFAULT_SEEDED_WRITES = ROOT / "scripts" / "data" / "seeded_writes.json"
 DEFAULT_LABELS = ROOT / ".work" / "tools" / "data" / "app_choice_labels.json"
 DEFAULT_TREES = ROOT / ".work" / "tools" / "data" / "settings_trees.json"
 DEFAULT_TITLES = ROOT / ".work" / "tools" / "data" / "app_setting_titles.json"
@@ -113,6 +116,10 @@ PROBE_PARAMS = range(1000, 65536)  # the parameter ids locate_params() looks amo
 # Ids held at once: getProperty matches every held id against its commandId list.
 PROBE_CHUNK = 9000
 PROBE_ON, PROBE_OFF = "1", "0"  # the two values a held parameter takes while locating
+# The handler's error for a stored parameter the device does not hold, and the plain
+# value a seeded device holds in each parameter a write reads (``sweep``).
+STORED_PARAM_ERROR = "Cannot read properties of undefined (reading 'param_value')"
+STORED_PARAM_PROBE = "0"
 # A number literal of handler source: decimal, decimal with exponent (7e3) or hex.
 JS_NUMBER = re.compile(r"(?<![\w$.])(?:0[xX][0-9a-fA-F]+|\d+(?:[eE]\d{1,2})?)(?![\w$])")
 # Probes of an open-kind read beyond its domain: a multi-digit number and a JSON object.
@@ -1493,6 +1500,77 @@ def _is_error(reply: Any) -> bool:
     return "error" in reply or (isinstance(recipe, dict) and bool(recipe.get("error")))
 
 
+def lacks_stored_param(reply: Any) -> bool:
+    """A handler reply whose write failed reading a stored parameter the device does not
+    hold (:data:`STORED_PARAM_ERROR`, in the recipe's error or the driver's)."""
+    if not isinstance(reply, dict):
+        return False
+    data = reply.get("data")
+    recipe = data.get("p2p") if isinstance(data, dict) else None
+    error = recipe.get("error") if isinstance(recipe, dict) else None
+    text = error.get("error") if isinstance(error, dict) else reply.get("error")
+    return isinstance(text, str) and text.endswith(STORED_PARAM_ERROR)
+
+
+def needed_params(ids: Sequence[int], works: Callable[[list[int]], bool]) -> list[int] | None:
+    """The ids of ``ids`` a write reads, ascending: a smallest set ``works`` accepts, each
+    member found as the end of the shortest prefix of the remaining ids that, held with
+    those found so far, ``works`` accepts. None when all of ``ids`` are not enough."""
+    if not works(list(ids)):
+        return None
+    found: list[int] = []
+    rest = list(ids)
+    while not works(found):
+        lo, hi = 1, len(rest)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if works(found + rest[:mid]):
+                hi = mid
+            else:
+                lo = mid + 1
+        found.append(rest[lo - 1])
+        rest = rest[: lo - 1]
+    return sorted(found)
+
+
+def _holding(device: dict[str, Any], ids: Iterable[int]) -> dict[str, Any]:
+    """``device`` holding :data:`STORED_PARAM_PROBE` in each of ``ids``."""
+    device["params"] = [{"param_type": i, "param_value": STORED_PARAM_PROBE} for i in ids]
+    return device
+
+
+def _write_reads(
+    product_code: str,
+    handler: Path,
+    context: codec.Context,
+    index: Sequence[tuple[str, Any]],
+    replies: Sequence[Any],
+    *,
+    seeded: Collection[str],
+    wire: codec.WireValues | None,
+) -> dict[str, list[int]]:
+    """Per identifier of ``seeded`` whose write (``index`` / ``replies``) lacked a stored
+    parameter, the parameters it reads (:func:`needed_params` over the handler's ids, with
+    the first such payload)."""
+    out: dict[str, list[int]] = {}
+    asked: set[str] = set()
+    for (ident, value), reply in zip(index, replies, strict=True):
+        if ident not in seeded or ident in asked or not lacks_stored_param(reply):
+            continue
+        asked.add(ident)
+
+        def works(ids: list[int], ident: str = ident, value: Any = value) -> bool:
+            device = _holding(context.device(product_code), ids)
+            request = {"kind": "set", "identifier": ident, "payload": value, "device": device}
+            (got,) = run_driver(product_code, handler, [request], wire)
+            return not lacks_stored_param(got)
+
+        ids = needed_params(handler_param_ids(handler), works)
+        if ids:
+            out[ident] = ids
+    return out
+
+
 def td_fields(
     product_code: str, prop: dict[str, Any], kind: str, values: list[Any]
 ) -> dict[str, Any]:
@@ -1613,6 +1691,8 @@ def sweep(
     props: list[dict[str, Any]],
     contexts: dict[str, codec.Context],
     wire: codec.WireValues | None = None,
+    *,
+    seeded: Collection[str] = (),
 ) -> dict[str, dict[str, Sweep]]:
     """setProperty over every property's domain in every context, on both of each
     context's channels, and over each open number's type probes
@@ -1620,11 +1700,14 @@ def sweep(
 
     Each context and channel, and each context's type probes, is its own driver job (a
     fresh handler sandbox): a handler can keep state between requests, so one sweep must
-    not see another's.
+    not see another's. A property of ``seeded`` whose write lacks a stored parameter on
+    the main channel (:func:`lacks_stored_param`) is swept again, in a job of its own per
+    channel, on a device holding the parameters the write reads (:func:`_write_reads`).
     """
     out: dict[str, dict[str, Sweep]] = {name: {} for name in contexts}
     numbers = [p["identifier"] for p in props if codec.kind_of(p) == "other"]
     for name, ctx in contexts.items():
+        held: dict[str, list[int]] = {}
         for alt, c in ((False, ctx), (True, codec.alt_channel(ctx))):
             requests: list[dict[str, Any]] = []
             index: list[tuple[str, Any]] = []
@@ -1641,6 +1724,18 @@ def sweep(
                     )
                     index.append((prop["identifier"], v))
             replies = run_driver(product_code, handler, requests, wire) if requests else []
+            replies = list(replies)
+            if not alt:
+                held = _write_reads(
+                    product_code, handler, c, index, replies, seeded=seeded, wire=wire
+                )
+            again = [n for n, (ident, _) in enumerate(index) if ident in held]
+            for request in (requests[n] for n in again):
+                _holding(request["device"], held[request["identifier"]])
+            if again:
+                rerun = run_driver(product_code, handler, [requests[n] for n in again], wire)
+                for n, reply in zip(again, rerun, strict=True):
+                    replies[n] = reply
             for (ident, v), reply in zip(index, replies, strict=True):
                 recipe = p2p(reply)
                 row = out[name].setdefault(ident, Sweep())
@@ -1650,9 +1745,13 @@ def sweep(
                 (row.alt if alt else row.main).append((v, slotted))
                 if not alt:
                     row.raw.append((v, recipe))
-        device = ctx.device(product_code)
         typed = [
-            {"kind": "set", "identifier": ident, "payload": text, "device": device}
+            {
+                "kind": "set",
+                "identifier": ident,
+                "payload": text,
+                "device": _holding(ctx.device(product_code), held.get(ident, ())),
+            }
             for ident in numbers
             for text in codec.TYPE_PROBES
         ]
@@ -2790,6 +2889,7 @@ def generate(
     released: Collection[str] = (),
     shown: Mapping[str, str] | None = None,
     routes: Any = None,
+    seeded: Collection[str] = (),
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """The settings-file object of one model and its counters (the base context's).
 
@@ -2800,7 +2900,8 @@ def generate(
     ``released`` the model's keys in the released-keys manifest (never dropped);
     ``shown`` where the app's device cards, home page and settings pages read each
     identifier (:func:`shown_places`; the model's tree adds the ones its layout places
-    as pages); ``routes`` the app's write routing (:func:`build_context`).
+    as pages); ``routes`` the app's write routing (:func:`build_context`); ``seeded`` the
+    model's keys in the seeded-writes manifest (:func:`sweep`).
     Raises CheckError when a codec does not reproduce a swept recipe or an unaccepted
     reference row.
     """
@@ -2838,7 +2939,7 @@ def generate(
     props = typed
     wire = app_wire_values(props, switch_texts, joiner.screen_values(product_code, titles))
     contexts = contexts_of(product_code)
-    swept = sweep(product_code, handler, props, contexts, wire)
+    swept = sweep(product_code, handler, props, contexts, wire, seeded=seeded)
     objects = object_sweep(
         product_code, handler, props, contexts, joiner.object_writes(product_code, titles)
     )
@@ -3288,6 +3389,7 @@ class _Task:
     released: Collection[str]
     shown: Mapping[str, str] | None = None
     routes: Any = None
+    seeded: Collection[str] = ()
 
 
 type _Result = tuple[str, str | None, dict[str, int], str, answers.Stats]
@@ -3317,6 +3419,7 @@ def _build(task: _Task) -> _Result:
                 released=task.released,
                 shown=task.shown,
                 routes=task.routes,
+                seeded=task.seeded,
             )
         except node.NodeError as err:
             stop = err
@@ -3411,6 +3514,7 @@ def _generate_all(args: argparse.Namespace, cache: Path, out: Path, *, quiet: bo
         print(f"gen_models: {err}", file=sys.stderr)
         return 2
     released = _read_json(args.released)
+    seeded = _read_json(DEFAULT_SEEDED_WRITES)
     reference = load_reference()
     pns = args.product_codes or sorted(d.name for d in cache.iterdir() if d.is_dir())
     out.mkdir(parents=True, exist_ok=True)
@@ -3429,6 +3533,7 @@ def _generate_all(args: argparse.Namespace, cache: Path, out: Path, *, quiet: bo
             released.get(pn, ()),
             shown,
             routes,
+            seeded.get(pn, ()),
         )
         for pn in pns
     ]

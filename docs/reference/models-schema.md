@@ -312,7 +312,7 @@ Recipe templates are the handler's recipe with the value positions replaced:
 |---|---|
 | `no handler write path` | The TD declares the property writable, but setProperty gives no recipe |
 | `handler ignores the value` | Every value gives the same recipe |
-| `handler rejects the probed values` | The handler threw or returned an error for every probe |
+| `handler rejects the probed values` | The handler threw or returned an error for every probe (also a write that reads a stored parameter the probe device lacks; see the regeneration how-to) |
 | `handler rejects some values` | Some domain values give no recipe |
 | `handler transforms the value` | A string/other value is encoded (e.g. base64 JSON), not placed |
 | `handler expects a structured value` | The recipe shape depends on a free-form value |

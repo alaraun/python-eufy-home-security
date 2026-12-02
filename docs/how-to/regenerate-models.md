@@ -96,6 +96,15 @@ retired key must be in the manifest and absent from the model's file: one that c
 back leaves the list. A retired key is a breaking change for a consumer whose entity
 ids use it: name each in the release notes.
 
+Some handlers build a write from the parameter the device already stores (a stored JSON
+object is merged, a plain value replaced). The generator's probe device holds no
+parameters, so such a write throws reading the missing one, and its setting is read-only
+with the note `handler rejects the probed values`. For the released keys listed in
+`scripts/data/seeded_writes.json` (same form), the generator finds the parameters the
+write reads and probes it again on a device holding a plain stored value (`0`) in each;
+the release checks require every listed key to be released and writable in its file.
+Every other write of that kind stays read-only.
+
 The live-open table (`devices/_live_open_data.py`: which library open reproduces each
 product handler's `open_live_stream`, per connect type) is generated from the same cache:
 
