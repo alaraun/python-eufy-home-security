@@ -27,6 +27,7 @@ from typing import Any, Final
 from ..p2p.messages import CMD_SET_DEVS_TONE_FILE, CMD_SET_TONE_FILE
 from ._device_alarm_data import DEVICE_ALARMS
 from .recipes import ConnectType
+from .types import MODELS, SENSOR_CATEGORY
 
 __all__ = [
     "ALARM_IDENTIFIER",
@@ -38,6 +39,7 @@ __all__ = [
     "DeviceAlarm",
     "DeviceAlarms",
     "device_alarms",
+    "frames_read_by_type",
     "render",
 ]
 
@@ -145,6 +147,14 @@ def device_alarms(product_code: str | None, connect: ConnectType) -> DeviceAlarm
     if product_code is None:
         return None
     return _TABLE.get(product_code.upper(), {}).get(connect)
+
+
+def frames_read_by_type(product_code: str | None) -> bool:
+    """Whether the eufy app reads the device-siren frames (``0x04B2``) of
+    ``product_code`` by their event type alone, not their time left: a model it files
+    under :data:`~.types.SENSOR_CATEGORY` (a siren, a sensor)."""
+    model = None if product_code is None else MODELS.get(product_code.upper())
+    return model is not None and SENSOR_CATEGORY in model.categories
 
 
 def render(params: Mapping[str, Any], *, channel: int) -> dict[str, Any]:

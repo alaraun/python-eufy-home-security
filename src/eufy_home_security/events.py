@@ -1182,7 +1182,8 @@ class DeviceAlarmChanged:
     alarm from the library or the app), None for any other alarm (a detection's
     siren) and when off. ``event_type`` is the frame's or the station alarm's event
     type (see :class:`AlarmChanged`), None for a siren whose time left ran out without
-    an end frame. ``alarm_test`` is True when the change comes from an accessory's alarm
+    an end frame (for an accessory, whose frames carry no time the app reads, the
+    window :data:`~.station.ACCESSORY_ALARM_WINDOW_S`). ``alarm_test`` is True when the change comes from an accessory's alarm
     test this library sent (its start's or stop's receipt, or the test's expiry), not
     from a siren frame: on means the short test is running, not that the siren sounds
     for an alarm. ``at`` is when the library saw the change (UTC, the host clock); it is

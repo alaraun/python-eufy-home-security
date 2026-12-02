@@ -252,7 +252,7 @@ are u32le values.
 | frame (cmd) | body | meaning |
 |---|---|---|
 | `0x04B1` (1201 `SET_TONE_FILE`) | `[event_type, seconds]` | the station's alarm tone: `[3, 30]` on the triggering camera's channel starts a 30 s alarm; `[0, 0]` ends it; **`[16, 0]` on channel 255 = stopped from the app** |
-| `0x04B2` (1202 `SET_DEVS_TONE_FILE`) | `[event_type, seconds]` | the camera's siren: `[25, 30]` on, `[0, 0]` off |
+| `0x04B2` (1202 `SET_DEVS_TONE_FILE`) | `[event_type, seconds]` | the device's siren: on a camera's channel `[25, 30]` on, `[0, 0]` off; on a siren accessory's channel `[53, 0]` while an automation sounds it (reported on a HomeBase 2), `[0, 0]` off |
 | `0x0578` (1400 `FLOODLIGHT_MANUAL_SWITCH`, app enum `SET_FLOODLIGHT_MANUAL_SWITCH`) | `[0 \| 1]` | the camera's light: 1 on during the alarm; also 0 at each detection and periodically |
 | `0x047F` (1151) | u64le mode | the effective guard mode |
 | `0x048C` (1164 `GET_DELAY_ALARM`) | `[alarm_type, seconds]` | the alarm delay: `[6, 30]`, the alarm sounds in 30 s; on channel 255, not the trigger's ([Alarm delay](#alarm-delay)) **[declared: app]** |
@@ -318,18 +318,27 @@ it follows the command the model's handler sends for it
 
 | alarm request | state from | channel |
 |---|---|---|
-| 1202 `SET_DEVS_TONE_FILE`, or an accessory's 1826 | the siren frames (`0x04B2`), counted down; for an accessory's alarm test also the library's own start and stop receipts (on until the off frame `(0, 0)`, the stop's receipt or `ALARM_TEST_EXPIRY_S`; a stop's receipt never ends an on state a siren frame set) | the device's |
+| 1202 `SET_DEVS_TONE_FILE`, or an accessory's 1826 | the siren frames (`0x04B2`), counted down (a sensor-category model's read by type); for an accessory's alarm test also the library's own start and stop receipts (on until the off frame `(0, 0)`, the stop's receipt or `ALARM_TEST_EXPIRY_S`; a stop's receipt never ends an on state a siren frame set) | the device's |
 | 1201 `SET_TONE_FILE` | the station's alarm (`AlarmChanged`, `Station.alarming`) | any: the tone's start and end may name different channels |
 
 - None before the first report, for a paired device without a channel and after
   `async_close`; a parameter dump does not set it (the eufy app takes the siren state
   from the frames only).
-- A siren frame sets the state as the eufy app counts it down
+- On a camera's channel a siren frame sets the state as the eufy app counts it down
   (`AlarmFrame.alarm_state`): on for an on type with time left (`values[1]`, read as
-  milliseconds above 1000), off for an off type with none; `[10, 0]` or `[16, 5]`
-  change nothing. An on state reads off (`event_type` None) when its time left plus
+  milliseconds above 1000), off for an off type with none; `[10, 0]` or `[16, 5]` change
+  nothing. An on state reads off (`event_type` None) when its time left plus
   `SIREN_EXPIRY_MARGIN_S` (2 s) passes without another counted frame on that channel;
   the countdown runs on while the session is down, `async_close` cancels it.
+- On the channel of a model the eufy app files under its `Sensor` product category
+  (`frames_read_by_type`), such as the T8970 siren, the app does not read the time left,
+  and neither does the library: an on type reads on with its event type (a siren an
+  automation sounds is reported `[53, 0]`; the app names 58 for a mode's siren alarm),
+  an off type reads off whatever the seconds. The on state's time left is
+  `ACCESSORY_ALARM_WINDOW_S` (25 s, the app's window for it), plus the margin; the
+  station's own alarm end (`0x04B1` `[16, 0]` on 255) does not end it, the station
+  reports the siren's `[0, 0]` on its channel after it. A device alarm request on such a
+  channel is confirmed by the same reading (`AlarmFrame.state`).
 - A 1201 device follows `Station.alarming`, which has no countdown: it stays on until
   the next `AlarmChanged`.
 - One event per transition; before its first report a device counts as off, so the

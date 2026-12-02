@@ -139,6 +139,8 @@ _SESSION_FRAME_TYPES = frozenset(
 )
 """Frame types a GCM session carries; on an RSA session the same go ECB under its key."""
 CHUNK = 180  # split outbound frames so reassembly is exercised
+RULE_SIREN_TYPE = 53
+"""The event type of a siren an automation sounds (:attr:`FakeStation.rule_sirens`)."""
 
 # Clear HEVC: an Annex-B start code + VPS NAL header, > 257 bytes so it has a clear tail.
 MEDIA_KEYFRAME = b"\x00\x00\x00\x01\x40\x01" + bytes((i * 7) & 0xFF for i in range(394))
@@ -518,6 +520,11 @@ class FakeStation:
     siren_frames: bool = False
     """Answer SET_DEVS_TONE_FILE (1202) with a device-siren frame on the payload's channel
     (no result): ``[type, seconds]`` on, ``[0, 0]`` off."""
+    rule_sirens: tuple[int, ...] = ()
+    """Channels of siren accessories a station rule sounds with the station's alarm (an
+    automation): under :attr:`tone_frames`, each SET_TONE_FILE start is followed by a
+    device-siren frame ``[53, 0]`` on each channel and each stop by ``[0, 0]``, after the
+    alarm-tone frame, as a HomeBase 2 reports such a siren."""
     reply_codes: dict[int, int] = field(default_factory=dict)
     """Command → the non-zero ``code`` its 0x0547 reply carries under :attr:`reply_to_settings`
     (the command is then still recorded, as a station that rejects it after reading it)."""
@@ -1418,6 +1425,13 @@ class FakeStation:
                 self.send_alarm_frame(
                     FrameType.ALARM_TONE_NOTIFY, *start, channel=255, cipher=self.state_cipher
                 )
+                for siren in self.rule_sirens:
+                    self.send_alarm_frame(
+                        FrameType.SIREN_NOTIFY,
+                        *((RULE_SIREN_TYPE, 0) if seconds else (0, 0)),
+                        channel=siren,
+                        cipher=self.state_cipher,
+                    )
             if cmd == CMD_SET_DEVS_TONE_FILE and self.siren_frames and isinstance(payload, dict):
                 seconds = int(payload.get("time_out", 0))
                 values = (int(payload.get("type", 0)), seconds) if seconds else (0, 0)

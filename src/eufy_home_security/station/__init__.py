@@ -245,6 +245,10 @@ reads it off without an end frame."""
 ALARM_TEST_EXPIRY_S: Final = 15.0
 """Seconds after an accessory's alarm test start before :meth:`Station.device_alarm_on`
 reads it off without the station's off frame (the test is reported to end within 10 s)."""
+ACCESSORY_ALARM_WINDOW_S: Final = 25.0
+"""Seconds after an accessory's on frame that the eufy app reads its alarm on; with
+:data:`SIREN_EXPIRY_MARGIN_S`, the bound before :meth:`Station.device_alarm_on` reads it
+off without the station's off frame on its channel."""
 RECORDING_QUIET = 30.0
 """Seconds past a history row's end time before :meth:`Station.recording_settled` calls its
 clip finished (clips of 6 to 37 s seen; a detection's row exists while it records)."""
@@ -4039,7 +4043,9 @@ class Station:
         """The alarm waits as ``station`` holds them now, where tests and consumers patch
         them (:class:`~.alarms.StationAlarms` asks each time it sets an expiry)."""
         return AlarmWaits(
-            siren_expiry_margin=SIREN_EXPIRY_MARGIN_S, alarm_test_expiry=ALARM_TEST_EXPIRY_S
+            siren_expiry_margin=SIREN_EXPIRY_MARGIN_S,
+            alarm_test_expiry=ALARM_TEST_EXPIRY_S,
+            accessory_alarm_window=ACCESSORY_ALARM_WINDOW_S,
         )
 
     def device_alarms(self, device_sn: str) -> tuple[DeviceAlarm, ...]:
@@ -4074,7 +4080,11 @@ class Station:
         off for an off type (0, 1, 15/16/17) with none; other frames and parameter dumps
         change nothing. An on state reads off when its time left plus
         :data:`SIREN_EXPIRY_MARGIN_S` passes without another frame on that channel (an
-        end frame lost, or sent while the session was down). An accessory's alarm test
+        end frame lost, or sent while the session was down). On the channel of a model
+        the app files as a sensor (:func:`~..devices.device_alarm.frames_read_by_type`:
+        sirens, sensors) the time left is not read: an on type reads on (a siren a station
+        rule sounds is reported ``[53, 0]``) with :data:`ACCESSORY_ALARM_WINDOW_S` as its
+        time left, an off type off; the station's own alarm end does not end it. An accessory's alarm test
         (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`) reads on from the
         receipt of :meth:`async_trigger_device_alarm` until the station's off frame on its
         channel (the test ended), the stop's receipt, or :data:`ALARM_TEST_EXPIRY_S`
@@ -4101,7 +4111,9 @@ class Station:
         accessory's 1871 or 61017). Returns ``APPLIED`` once the station answered the
         command, or once the frame of the command sent shows the alarm on: for 1201 the
         alarm-tone frame on any channel, for any other command the device-siren frame
-        (``0x04B2``) on the device's channel (a transport ACK alone is never success).
+        (``0x04B2``) on the device's channel, read as :meth:`device_alarm_on` reads it
+        (by its type alone on a Sensor-category model's channel); a transport ACK alone
+        is never success.
 
         An accessory's alarm test (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`)
         is sent with the app's body (``transaction`` inside ``payload``) and completes as

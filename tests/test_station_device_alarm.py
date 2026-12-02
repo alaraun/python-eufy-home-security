@@ -34,7 +34,7 @@ from eufy_home_security.p2p.session import (
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.station import FakeStation, request_params
+from eufy_home_security.testing.station import RULE_SIREN_TYPE, FakeStation, request_params
 
 HB3 = CloudDevice(
     device_sn=SYNTHETIC.station_sn,
@@ -165,6 +165,16 @@ async def test_a_siren_frame_in_the_other_state_confirms_nothing(
         await station.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
 
 
+def _answer_with(fake: FakeStation, monkeypatch: pytest.MonkeyPatch, *values: int) -> None:
+    """The fake answers each device alarm request with a siren frame of ``values``."""
+    send = fake.send_alarm_frame
+
+    def answer(ftype: int, *_: int, channel: int, cipher: int) -> None:
+        send(ftype, *values, channel=channel, cipher=cipher)
+
+    monkeypatch.setattr(fake, "send_alarm_frame", answer)
+
+
 @pytest.mark.parametrize(("trigger", "values"), [(True, (10, 0)), (False, (16, 5))])
 async def test_a_siren_frame_that_sets_no_state_confirms_nothing(
     station: Station,
@@ -175,15 +185,65 @@ async def test_a_siren_frame_that_sets_no_state_confirms_nothing(
 ) -> None:
     """A trigger answered by an on type without time left, a stop by an off type with
     time left: neither frame sets a state, so neither confirms."""
-    send = fake.send_alarm_frame
-
-    def unchanged(ftype: int, *_: int, channel: int, cipher: int) -> None:
-        send(ftype, *values, channel=channel, cipher=cipher)
-
-    monkeypatch.setattr(fake, "send_alarm_frame", unchanged)
+    _answer_with(fake, monkeypatch, *values)
     call = station.async_trigger_device_alarm if trigger else station.async_stop_device_alarm
     with pytest.raises(CommandNotAppliedError):
         await call(CAMERA.device_sn, timeout=0.5)
+
+
+async def test_a_sensor_start_is_confirmed_by_its_frames_type(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a channel read by type the start's confirmation follows the state's rule: a
+    T870G answered only by ``[10, 0]`` is applied, reads on, and one on event says so."""
+    _answer_with(fake, monkeypatch, 10, 0)
+    station = _station(fake, [_camera("T870G")])
+    events = _changes(station)
+    try:
+        async with asyncio.timeout(3):
+            outcome = await station.async_trigger_device_alarm(CAMERA.device_sn, timeout=0.5)
+        assert outcome is CommandOutcome.APPLIED
+        assert station.device_alarm_on(CAMERA.device_sn) is True
+        assert not station.session._siren_waiters
+    finally:
+        await station.async_close()
+    assert _alarm_changes(events) == [(CAMERA.device_sn, True, DeviceAlarm.SOUND, 10)]
+
+
+async def test_a_sensor_stop_is_confirmed_by_its_frames_type(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop's mirror: an off type with time left (``[16, 5]``) confirms the stop of a
+    T870G, which then reads off."""
+    station = _station(fake, [_camera("T870G")])
+    try:
+        await _frames(station, fake, (SIREN, 10, 0, CHANNEL))
+        assert station.device_alarm_on(CAMERA.device_sn) is True
+        _answer_with(fake, monkeypatch, 16, 5)
+        async with asyncio.timeout(3):
+            outcome = await station.async_stop_device_alarm(CAMERA.device_sn, timeout=0.5)
+        assert outcome is CommandOutcome.APPLIED
+        assert station.device_alarm_on(CAMERA.device_sn) is False
+    finally:
+        await station.async_close()
+
+
+async def test_an_on_frame_never_confirms_a_sensor_stop(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read by type, a stop answered only by an on frame (``[10, 0]``) is not applied, and
+    the T870G stays on."""
+    station = _station(fake, [_camera("T870G")])
+    try:
+        await _frames(station, fake, (SIREN, 10, 0, CHANNEL))
+        _answer_with(fake, monkeypatch, 10, 0)
+        async with asyncio.timeout(3):
+            with pytest.raises(CommandNotAppliedError):
+                await station.async_stop_device_alarm(CAMERA.device_sn, timeout=0.5)
+        assert station.device_alarm_on(CAMERA.device_sn) is True
+        assert not station.session._siren_waiters
+    finally:
+        await station.async_close()
 
 
 @pytest.mark.parametrize(
@@ -701,10 +761,11 @@ async def test_an_alarm_test_start_keeps_a_siren_frames_own_expiry(
 async def test_an_alarm_test_stop_leaves_a_siren_frames_on_state(
     siren: Station, fake: FakeStation, event_type: int, started: bool
 ) -> None:
-    """A siren the station sounds for its own reason (an automation's 53, a mode's 58)
-    stays on through the stop's receipt, with its frame's expiry pending; a test start
-    in between does not take it over."""
-    await _frames(siren, fake, (SIREN, event_type, 60, CHANNEL))
+    """A siren the station sounds for its own reason stays on through the stop's
+    receipt, with its frame's expiry pending; a test start in between does not take it
+    over. An automation's alarm is reported ``[53, 0]``; a mode's (58, named by the app)
+    is read the same way."""
+    await _frames(siren, fake, (SIREN, event_type, 0, CHANNEL))
     timer = siren._alarms.siren_expiry[CHANNEL]
     events = _changes(siren)
     if started:
@@ -722,7 +783,7 @@ async def test_a_siren_frame_during_the_alarm_test_takes_its_state_over(
     """An on frame after the test's start: the state and its expiry are the frame's, and
     the stop's receipt leaves them."""
     assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
-    await _frames(siren, fake, (SIREN, 53, 60, CHANNEL))
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
     due = siren._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
     assert due > station_module.ALARM_TEST_EXPIRY_S
     assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
@@ -1061,6 +1122,171 @@ async def test_a_failing_alarm_listener_does_not_stop_the_others(
     assert station.device_alarm_on(HB3.device_sn) is True
     await _frames(station, fake, (SIREN, 10, 30, CHANNEL))
     assert station.device_alarm_on(CAMERA.device_sn) is True
+
+
+# ── siren accessories: their frames read by type ─────────────────────────────
+
+
+def _due(station: Station) -> float:
+    """Seconds until the pending off of :data:`CHANNEL`."""
+    return station._alarms.siren_expiry[CHANNEL].when() - asyncio.get_running_loop().time()
+
+
+def _accessory_due() -> float:
+    return station_module.ACCESSORY_ALARM_WINDOW_S + station_module.SIREN_EXPIRY_MARGIN_S
+
+
+async def test_a_siren_a_station_rule_sounds_reads_on_until_its_off_frame(
+    siren: Station, fake: FakeStation
+) -> None:
+    """The station's alarm sounds a siren accessory by an automation: the station reports
+    it as ``[53, 0]`` on the siren's channel, read on with its event type (not an alarm
+    test) until the ``[0, 0]`` that follows the alarm's stop."""
+    fake.tone_frames = True
+    fake.rule_sirens = (CHANNEL,)
+    events = _changes(siren)
+    sn = CAMERA.device_sn
+    assert await siren.async_trigger_alarm() is CommandOutcome.APPLIED
+    await _until(lambda: siren.device_alarm_on(sn) is True)
+    assert _due(siren) == pytest.approx(_accessory_due(), abs=0.5)
+    assert await siren.async_stop_alarm() is CommandOutcome.APPLIED
+    await _until(lambda: siren.device_alarm_on(sn) is False)
+    assert not siren._alarms.siren_expiry
+    own = [e for e in events if isinstance(e, DeviceAlarmChanged) and e.device_sn == sn]
+    assert [(e.on, e.alarm, e.event_type, e.alarm_test) for e in own] == [
+        (True, None, RULE_SIREN_TYPE, False),
+        (False, None, 0, False),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("on_frame", "off_frame"),
+    [((53, 0), (0, 0)), ((58, 0), (0, 0)), ((53, 10), (16, 5)), ((10, 30000), (1, 3))],
+)
+async def test_a_siren_accessorys_frame_reads_its_type_whatever_the_seconds(
+    siren: Station,
+    fake: FakeStation,
+    on_frame: tuple[int, int],
+    off_frame: tuple[int, int],
+) -> None:
+    """On a siren accessory's channel the seconds are not read: an on type reads on, its
+    off due after the app's window plus the margin, and an off type reads off."""
+    events = _changes(siren)
+    sn = CAMERA.device_sn
+    await _frames(siren, fake, (SIREN, *on_frame, CHANNEL))
+    assert siren.device_alarm_on(sn) is True
+    assert _due(siren) == pytest.approx(_accessory_due(), abs=0.5)
+    await _frames(siren, fake, (SIREN, *off_frame, CHANNEL))
+    assert siren.device_alarm_on(sn) is False
+    assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [
+        (sn, True, None, on_frame[0]),
+        (sn, False, None, off_frame[0]),
+    ]
+    assert _alarm_tests(events) == [False, False]
+
+
+async def test_a_siren_accessory_without_its_off_frame_reads_off_after_the_window(
+    siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window is read when the frame arrives; without an off frame the state reads off
+    when it and the margin have passed."""
+    monkeypatch.setattr(station_module, "ACCESSORY_ALARM_WINDOW_S", 0.05)
+    monkeypatch.setattr(station_module, "SIREN_EXPIRY_MARGIN_S", 0.0)
+    events = _changes(siren)
+    sn = CAMERA.device_sn
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+    assert siren.device_alarm_on(sn) is True
+    await _until(lambda: siren.device_alarm_on(sn) is False)
+    assert not siren._alarms.siren_expiry
+    assert _alarm_changes(events) == [(sn, True, None, 53), (sn, False, None, None)]
+    assert _alarm_tests(events) == [False, False]
+
+
+async def test_the_stations_alarm_end_leaves_a_siren_accessory_to_its_own_frame(
+    siren: Station, fake: FakeStation
+) -> None:
+    """The station's own alarm off (``[16, 0]`` on 255, ``[0, 0]`` on 0) does not end the
+    siren's state: the station reports the siren's end on the siren's channel."""
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL), (TONE, 16, 0, 255), (TONE, 0, 0, 0))
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+
+
+async def test_only_a_siren_accessorys_channel_reads_frames_by_type(fake: FakeStation) -> None:
+    """A camera on another channel of the same station keeps the time-left reading:
+    ``[53, 0]`` there changes nothing."""
+    other = dataclasses.replace(CAMERA, device_sn=SYNTHETIC.camera_sn[:-1] + "1", channel=4)
+    station = _station(fake, [_camera("T8970"), other])
+    try:
+        await _frames(station, fake, (SIREN, 53, 0, 4), (SIREN, 53, 0, CHANNEL))
+        assert station.device_alarm_on(other.device_sn) is None
+        assert station.device_alarm_on(CAMERA.device_sn) is True
+    finally:
+        await station.async_close()
+
+
+async def test_a_sensor_whose_alarm_is_the_camera_form_reads_its_frames_by_type(
+    fake: FakeStation,
+) -> None:
+    """A model the app files as a sensor reads by type also where its own alarm is the
+    camera's request (1202 type 10): ``[10, 0]`` reads on with its choice, ``[10, 30]``
+    keeps the app's window, not its 30 s."""
+    station = _station(fake, [_camera("T870G")])
+    events = _changes(station)
+    sn = CAMERA.device_sn
+    try:
+        await _frames(station, fake, (SIREN, 10, 0, CHANNEL))
+        assert station.device_alarm_on(sn) is True
+        await _frames(station, fake, (SIREN, 10, 30, CHANNEL))
+        assert _due(station) == pytest.approx(_accessory_due(), abs=0.5)
+        await _frames(station, fake, (SIREN, 0, 0, CHANNEL))
+        assert station.device_alarm_on(sn) is False
+    finally:
+        await station.async_close()
+    assert _alarm_changes(events) == [(sn, True, DeviceAlarm.SOUND, 10), (sn, False, None, 0)]
+
+
+async def test_a_repeated_on_frame_restarts_the_accessory_window(
+    siren: Station, fake: FakeStation
+) -> None:
+    """Each on frame on an accessory's channel sets its pending off anew."""
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+    first = siren._alarms.siren_expiry[CHANNEL]
+    await asyncio.sleep(0.5)
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+    second = siren._alarms.siren_expiry[CHANNEL]
+    assert second is not first
+    assert first.cancelled()
+    assert second.when() > first.when() + 0.4
+    assert _due(siren) == pytest.approx(_accessory_due(), abs=0.2)
+
+
+async def test_an_accessory_without_a_channel_leaves_the_cameras_reading(
+    fake: FakeStation,
+) -> None:
+    """A siren accessory paired without a channel binds no channel: a camera's ``[53, 0]``
+    still changes nothing."""
+    loose = dataclasses.replace(
+        CAMERA,
+        device_sn=SYNTHETIC.camera_sn[:-1] + "2",
+        channel=None,
+        raw={"device_new_pn": "T8970"},
+    )
+    station = _station(fake, [loose, CAMERA])
+    try:
+        assert station.device_alarms(loose.device_sn)
+        await _frames(station, fake, (SIREN, 53, 0, CHANNEL))
+        assert station.device_alarm_on(CAMERA.device_sn) is None
+        assert station.device_alarm_on(loose.device_sn) is None
+    finally:
+        await station.async_close()
+
+
+def test_the_accessory_window_is_the_apps() -> None:
+    """The app reads a siren accessory's alarm for 25 s after its frame; longer than the
+    alarm test's own bound."""
+    assert station_module.ACCESSORY_ALARM_WINDOW_S == 25.0
+    assert station_module.ACCESSORY_ALARM_WINDOW_S > station_module.ALARM_TEST_EXPIRY_S
 
 
 # ── expiry: an on state lasts its time left ──────────────────────────────────

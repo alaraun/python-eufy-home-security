@@ -1731,11 +1731,16 @@ the eufy app reads (declared: eufy app, not verified on hardware):
   from an alarm type with time left, off from an off type with none, other frames
   ignored; an on state reads off by itself (`event_type` None) a little after its time
   left runs out without an end frame, also across a dropped session. A parameter dump
-  does not count. An accessory's alarm test also reads on from the receipt of this
-  library's start (`alarm` and `event_type` None, `alarm_test` True) until the station's
-  off frame on its channel (the test ended), the stop's receipt, or 15 s
-  (`ALARM_TEST_EXPIRY_S`). The stop's receipt ends only that test: an on state a siren
-  frame set (an automation's or a mode's alarm sounding the accessory) stays on;
+  does not count. On the channel of a model the app files as a sensor (the sirens and
+  sensors with an alarm, `frames_read_by_type`) the time left is not read: an alarm type
+  reads on (a siren an automation sounds, reported on a HomeBase 2: `event_type` 53,
+  `alarm_test` False) until the off frame on its channel or about 27 s
+  (`ACCESSORY_ALARM_WINDOW_S` plus the margin), and an off type reads off. An
+  accessory's alarm test also reads on from the receipt of this library's start (`alarm`
+  and `event_type` None, `alarm_test` True) until the station's off frame on its channel
+  (the test ended), the stop's receipt, or 15 s (`ALARM_TEST_EXPIRY_S`). The stop's
+  receipt ends only that test: an on state a siren frame set (an automation's alarm
+  sounding the accessory) stays on;
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of

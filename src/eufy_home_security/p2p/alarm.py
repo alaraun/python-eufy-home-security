@@ -14,7 +14,11 @@ frame                     param    body                       meaning
                                                               ended (timeout, disarm);
                                                               ``[16, 0]`` on 255: stopped
                                                               from the app
-``0x04B2`` camera siren   1202     ``[event_type, seconds]``  ``[25, 30]`` on, ``[0, 0]`` off
+``0x04B2`` device siren   1202     ``[event_type, seconds]``  ``[25, 30]`` on, ``[0, 0]`` off
+                                                              on a camera's channel;
+                                                              ``[53, 0]`` on a siren
+                                                              accessory's: an automation
+                                                              sounds it
 ``0x0578`` camera light   1400     ``[state]``                1 on, 0 off (also 0 at each
                                                               detection and periodically)
 ``0x048C`` alarm delay    1164     ``[alarm_type, seconds]``  ``[6, 30]``: the alarm sounds
@@ -27,8 +31,11 @@ frame                     param    body                       meaning
 A tone or siren frame reports its alarm off when the event type is one of
 :data:`ALARM_OFF_TYPES` (0 ended, 1 stopped by the device, 15/16/17 stopped from a
 keypad, the app or the HomeBase) and on for any other type, as the eufy app reads them.
-As a state (:attr:`AlarmFrame.alarm_state`), the app takes an off type only with no
-time left and an on type only with time left; it ignores the other frames.
+As a camera's state (:attr:`AlarmFrame.alarm_state`), the app takes an off type only with
+no time left and an on type only with time left; it ignores the other frames. On the
+channel of a model it files as a sensor (a siren, a sensor) it does not read the time
+left: the type alone (:attr:`AlarmFrame.alarm_on`) is the state, which the station layer
+applies per channel (``docs/protocol/events.md`` § Device alarm state).
 
 Arming and disarming also send ``[0, 0]`` tone and siren frames on each channel. The
 station sends these frames under GCM, and some under the static key (the light frame
@@ -95,13 +102,20 @@ class AlarmFrame:
 
     @property
     def alarm_state(self) -> bool | None:
-        """The state a tone or siren frame sets, as the eufy app reads it: off for an
-        off type (:attr:`alarm_on` False) with no time left, on for an on type with time
-        left, None (no change) for the rest (``[10, 0]``, ``[16, 5]``)."""
+        """The state a tone or siren frame sets, as the eufy app reads it for a camera:
+        off for an off type (:attr:`alarm_on` False) with no time left, on for an on type
+        with time left, None (no change) for the rest (``[10, 0]``, ``[16, 5]``)."""
         left = self.values[1]
         if self.alarm_on:
             return True if left > 0 else None
         return False if left == 0 else None
+
+    def state(self, *, by_type: bool) -> bool | None:
+        """The state a siren frame sets on its channel: :attr:`alarm_on` where the app
+        reads the channel's frames ``by_type`` (an accessory's; the time left is not
+        read), else :attr:`alarm_state`. One rule for the state and for a request's
+        confirmation."""
+        return self.alarm_on if by_type else self.alarm_state
 
     def alarm_change(self, station_sn: str, *, at: datetime) -> AlarmChanged | None:
         """The alarm state an alarm-tone frame (1201) reports; None for other frames.
