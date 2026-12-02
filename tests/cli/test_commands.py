@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar, cast
 from unittest.mock import Mock
 
@@ -24,7 +25,7 @@ from eufy_home_security.cli.commands import Context, date_window, select_station
 from eufy_home_security.cli.config import EXIT_ERROR, UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
-from eufy_home_security.devices import model_settings
+from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
     LoginChallengeError,
     QuickResponseUnsupportedError,
@@ -980,10 +981,15 @@ async def test_device_alarm_without_a_receipt_prints_the_library_error_and_exits
 
 
 async def test_device_alarm_refuses_a_device_without_an_alarm(
-    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+    fake: FakeStation,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A doorbell the eufy app offers no alarm: the list says so, a trigger or stop is
     refused before anything is sent, as is a choice the device does not offer."""
+    table = {k: v for k, v in device_alarm._TABLE.items() if k != DOORBELL[:5]}
+    monkeypatch.setattr(device_alarm, "_TABLE", MappingProxyType(table))
     StubCloud.paired = [
         CloudDevice(
             device_sn=DOORBELL,

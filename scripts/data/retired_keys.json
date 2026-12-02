@@ -53,6 +53,9 @@
   "nas_select_video_type",
   "nas_select_video_type__v1"
  ],
+ "T8174": [
+  "device_pre_recording_switch"
+ ],
  "T817L": [
   "device_set_time_lapse_photography"
  ],
@@ -62,8 +65,37 @@
  "T81A0": [
   "spotlight_status"
  ],
+ "T8210": [
+  "microphone_on_off",
+  "record_resolution"
+ ],
+ "T8210C": [
+  "microphone_on_off",
+  "speaker_on_off"
+ ],
+ "T8213": [
+  "detection_radar_false_triggers",
+  "device_packages_live_check_swich",
+  "video_settings_led_activate_time",
+  "view_mode"
+ ],
+ "T8214": [
+  "device_packages_live_check_swich"
+ ],
+ "T8214C": [
+  "device_packages_live_check_swich"
+ ],
+ "T8215": [
+  "device_packages_live_check_swich"
+ ],
+ "T8217": [
+  "device_packages_live_check_swich"
+ ],
  "T8400": [
   "reset_device_mode"
+ ],
+ "T8404": [
+  "daily_highlight_switch"
  ],
  "T8414": [
   "hb_connect_support_hb_nas"
@@ -86,10 +118,31 @@
   "notification_ai_pet_switch"
  ],
  "T8532": [
-  "detection_type_set"
+  "detection_loitering_detection_length",
+  "detection_loitering_detection_range",
+  "detection_loitering_detection_switch",
+  "detection_radar_mode",
+  "detection_type_set",
+  "device_packages_live_check_swich"
+ ],
+ "T85M0": [
+  "detection_loitering_detection_length",
+  "detection_loitering_detection_range",
+  "detection_loitering_detection_switch",
+  "detection_radar_mode",
+  "device_packages_live_check_swich"
  ],
  "T85M1": [
-  "detection_type_set"
+  "detection_loitering_detection_length",
+  "detection_loitering_detection_range",
+  "detection_loitering_detection_switch",
+  "detection_radar_mode",
+  "detection_type_set",
+  "device_packages_live_check_swich"
+ ],
+ "T86C1": [
+  "device_set_time_lapse_photography",
+  "nas_select_video_type"
  ],
  "T8970": [
   "battery_value"
@@ -98,6 +151,7 @@
   "device_set_time_lapse_photography"
  ],
  "T8W11C": [
+  "device_silent_ota_switch",
   "gesture_control_quick_focus_tap_switch",
   "gesture_control_swipe_control_switch"
  ]

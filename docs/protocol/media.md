@@ -350,15 +350,15 @@ The open is the device's own handler's (`open_live_stream` in its `<PN>Handle.mi
 and it depends on how the device is reached. `scripts/gen_live_open.py` runs every
 cached handler standalone and behind each station kind and records which library open
 reproduces it (`devices/_live_open_data.py`, `devices.live_open`). From the eufy app's
-handlers (103 products with a live open):
+handlers (104 products with a live open):
 
 | handler's open | standalone | behind a HomeBase 2 / 3 |
 |---|---|---|
 | 1700/1000 with `extValue` (`single`) | 5 products | — / 2 |
 | 1700/1000 without `extValue` (`single_no_ext`) | 68 | 23 / 24 |
 | 1350/1003 `DeviceMsgBean`, plain payload (`station`) | 1 | 69 / 66 |
-| 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 8 / 8 |
-| another open (bare 1003 `cryptoKey`, version-dependent) | 24 | 3 / 3 |
+| 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 9 / 9 |
+| another open (bare 1003 `cryptoKey`, version-dependent) | 25 | 3 / 3 |
 
 Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
 with fields the library does not build, or flag the request `webRtc`; the app streams
@@ -415,7 +415,7 @@ What the thing descriptions declare, read through that rule:
 | HomeBase 3 (T8030) | firmware 3.7.4.3 to 4.1.9.999 (both included), when a product of its sub-device list is paired: T8223, T8224, T8215, and from 3.8.5.1 also T8L60, T8180, T8174, T8217, T85M1, T8532, T8404; outside that range, and from 4.2.0.0 (its 2 needs an app SDK version the app does not have), P2P |
 | HomeBase mini (T8025) | firmware 4.0.8.0 and later, the same way with its own lists |
 | T8223, T8224 | standalone, and behind a station that allows it (steps 1–2) |
-| T8215, T8172 | standalone, and behind a station other than a HomeBase 3 that allows it; T8215 also behind a HomeBase 3 from its firmware 3.7.4.3 |
+| T8215, T8172, T8172E | standalone, and behind a station other than a HomeBase 3 that allows it; T8215 also behind a HomeBase 3 from its firmware 3.7.4.3 |
 | T8532, T85M1 | from their own firmware 2.0.0.0, standalone or behind a station that allows it |
 | T8170 | from its firmware 3.4.0.0, standalone or behind a station other than a HomeBase 3 that allows it, unless the 7th character of its serial is `2` |
 | any other product (HomeBase 2 and its cameras, …) | never |

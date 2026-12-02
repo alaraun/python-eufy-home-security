@@ -12,229 +12,229 @@ Support legend (models, capabilities and guard modes):
 
 | model | name | kind | cloud device_type | support | source |
 |---|---|---|---|---|---|
-| T1206 | T1206 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T2801 | T2801 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T280B | T280B | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T2880 | T2880 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T600P | T600P | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T6010 | Bottle Washer S1 | station | 108 | declared | eufy app 6.1.32 model list: STATION_6010; device-type map (108) (no app product category; kind read from the constant's name) |
-| T6060 | Baby Mom Device Breast Pump 2 | other |  | declared | eufy app 6.1.32 model list: BABY_MOM_DEVICE_BREAST_PUMP_2 (no app product category; kind read from the constant's name) |
-| T6310 | T6310 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T6311 | T6311 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T7000 | Network Video Recorder E5 | station |  | declared | eufy app 6.1.32 model list: STATION_T7000 (app product category: HomeBase) |
-| T7100 | PoE Camera | camera |  | declared | eufy app 6.1.32 model list (app product category: Camera) |
-| T7200 | Dogcam | camera |  | declared | eufy app 6.1.32 model list: DOGCAM (app product category: PetCamera > Camera) |
-| T7203 | Dogcam Low | camera |  | declared | eufy app 6.1.32 model list: DOGCAM_LOW (app product category: PetCamera > Camera) |
-| T7260 | T7260 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T7400 | Smart Safe 7400 | other |  | declared | eufy app 6.1.32 model list: SMART_SAFE_7400 (app product category: SmartSafe) |
-| T7401 | Smart Safe 7401 | other | 141 | declared | eufy app 6.1.32 model list: SMART_SAFE_7401; device-type map (141) (app product category: SmartSafe) |
-| T7402 | Smart Safe 7402 | other |  | declared | eufy app 6.1.32 model list: SMART_SAFE_7402 (no app product category; kind read from the constant's name) |
-| T7403 | Smart Safe 7403 | other |  | declared | eufy app 6.1.32 model list: SMART_SAFE_7403 (no app product category; kind read from the constant's name) |
-| T7901 | T7901 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8001 | HomeBase | station | 0 | declared | eufy app 6.1.32 model list: STATION; device-type map (0) (app product category: HomeBase) |
+| T1206 | T1206 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T2801 | T2801 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T280B | T280B | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T2880 | T2880 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T600P | T600P | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T6010 | Bottle Washer S1 | station | 108 | declared | eufy app 6.1.40 model list: STATION_6010; device-type map (108) (no app product category; kind read from the constant's name) |
+| T6060 | Baby Mom Device Breast Pump 2 | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_DEVICE_BREAST_PUMP_2 (no app product category; kind read from the constant's name) |
+| T6310 | T6310 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T6311 | T6311 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T7000 | Network Video Recorder E5 | station |  | declared | eufy app 6.1.40 model list: STATION_T7000 (app product category: HomeBase) |
+| T7100 | PoE Camera | camera |  | declared | eufy app 6.1.40 model list (app product category: Camera) |
+| T7200 | Dogcam | camera |  | declared | eufy app 6.1.40 model list: DOGCAM (app product category: PetCamera > Camera) |
+| T7203 | Dogcam Low | camera |  | declared | eufy app 6.1.40 model list: DOGCAM_LOW (app product category: PetCamera > Camera) |
+| T7260 | T7260 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T7400 | Smart Safe 7400 | other |  | declared | eufy app 6.1.40 model list: SMART_SAFE_7400 (app product category: SmartSafe) |
+| T7401 | Smart Safe 7401 | other | 141 | declared | eufy app 6.1.40 model list: SMART_SAFE_7401; device-type map (141) (app product category: SmartSafe) |
+| T7402 | Smart Safe 7402 | other |  | declared | eufy app 6.1.40 model list: SMART_SAFE_7402 (no app product category; kind read from the constant's name) |
+| T7403 | Smart Safe 7403 | other |  | declared | eufy app 6.1.40 model list: SMART_SAFE_7403 (no app product category; kind read from the constant's name) |
+| T7901 | T7901 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8001 | HomeBase | station | 0 | declared | eufy app 6.1.40 model list: STATION; device-type map (0) (app product category: HomeBase) |
 | T8002 | HomeBase E | station | 0 | declared | eufy app model list: STATION_AI; eufy app device-type map (0) (the eufy app constant calls this prefix STATION_AI) |
 | T8010 | HomeBase 2 | station | 0 | declared | eufy app model list: STATION_2; eufy app device-type map (0) (the map files T8001/T8002/T8010/T8020 under one shared type 0) |
-| T8011 | T8011 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8012 | T8012 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8020 | Wi-Fi Doorbell Chime | station | 0 | declared | eufy app 6.1.32 model list: STATION_S; device-type map (0) (no app product category; kind read from the constant's name) |
-| T8021 | Wi-Fi Bridge & Doorbell Chime | station |  | declared | eufy app 6.1.32 model list: STATION_8021 (no app product category; kind read from the constant's name) |
-| T8023 | MiniBase Chime | station |  | declared | eufy app 6.1.32 model list: STATION_8023 (no app product category; kind read from the constant's name) |
-| T8024 | Repeater | station |  | declared | eufy app 6.1.32 model list: STATION_8024 (app product category: HomeBase) |
-| T8025 | HomeBase Mini | station |  | declared | eufy app 6.1.32 model list: STATION_8025 (app product category: HomeBase) |
-| T8026 | Wi-Fi Doorbell Chime 2 | station | 600 | declared | eufy app 6.1.32 model list: STATION_8026; device-type map (600) (no app product category; kind read from the constant's name) |
-| T8028 | eufy Doorbell Chime mini | other | 601 | declared | eufy app 6.1.32 model list: CHIME_8028; device-type map (601) (no app product category; kind read from the constant's name) |
+| T8011 | T8011 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8012 | T8012 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8020 | Wi-Fi Doorbell Chime | station | 0 | declared | eufy app 6.1.40 model list: STATION_S; device-type map (0) (no app product category; kind read from the constant's name) |
+| T8021 | Wi-Fi Bridge & Doorbell Chime | station |  | declared | eufy app 6.1.40 model list: STATION_8021 (no app product category; kind read from the constant's name) |
+| T8023 | MiniBase Chime | station |  | declared | eufy app 6.1.40 model list: STATION_8023 (no app product category; kind read from the constant's name) |
+| T8024 | Repeater | station |  | declared | eufy app 6.1.40 model list: STATION_8024 (app product category: HomeBase) |
+| T8025 | HomeBase Mini | station |  | declared | eufy app 6.1.40 model list: STATION_8025 (app product category: HomeBase) |
+| T8026 | Wi-Fi Doorbell Chime 2 | station | 600 | declared | eufy app 6.1.40 model list: STATION_8026; device-type map (600) (no app product category; kind read from the constant's name) |
+| T8028 | eufy Doorbell Chime mini | other | 601 | declared | eufy app 6.1.40 model list: CHIME_8028; device-type map (601) (no app product category; kind read from the constant's name) |
 | T8030 | HomeBase 3 | station | 18 | verified | live P2P sessions, HomeBase 3 fw 3.8.6.0 and 3.8.7.4 (device_type 18 is from the cloud device list; event-push and event-database records for the same station carry device_type 43) |
-| T8040 | MindBase | station |  | declared | eufy app 6.1.32 model list: STATION_4 (app product category: HomeBase) |
-| T8101 | Camera 101 | camera |  | declared | eufy app 6.1.32 model list: CAMERA_101 (no app product category; kind read from the constant's name) |
-| T8102 | Camera E 102 | camera |  | declared | eufy app 6.1.32 model list: CAMERA_E_102 (no app product category; kind read from the constant's name) |
-| T8110 | eufyCam C35 | camera | 10035 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8110; device-type map (10035) (app product category: BatteryCamera > Camera) |
-| T8111 | eufyCam | camera | 1 | declared | eufy app 6.1.32 model list: CAMERA; device-type map (1) (app product category: BatteryCamera > Camera) |
-| T8112 | eufyCam E | camera | 1 | declared | eufy app 6.1.32 model list: CAMERA_E; device-type map (1) (app product category: BatteryCamera > Camera) |
-| T8113 | eufyCam 2C | camera | 8 | declared | eufy app 6.1.32 model list: CAMERA2C; device-type map (8) (app product category: BatteryCamera > Camera) |
-| T8114 | eufyCam 2 | camera | 9 | declared | eufy app 6.1.32 model list: CAMERA2; device-type map (9) (app product category: BatteryCamera > Camera) |
-| T8115 | eufyCam C38 | camera | 10038 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8115; device-type map (10038) (app product category: BatteryCamera > Camera) |
-| T8119 | eufyCam C33 | camera | 10033 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_C33; device-type map (10033) (app product category: BatteryCamera > Camera) |
-| T8122 | SoloCam L20 | camera | 60 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_SPOTLIGHT_1080; device-type map (60) (app product category: BatteryCamera > Camera) |
-| T8123 | SoloCam L40 | camera | 61 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_SPOTLIGHT_2K; device-type map (61) (app product category: BatteryCamera > Camera) |
-| T8124 | SoloCam S40 | camera | 62 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_SPOTLIGHT_SOLAR_8124; device-type map (62) (app product category: BatteryCamera > Camera) |
-| T8126 | eufy 4G LTE Cam E10 | camera |  | declared | eufy app 6.1.32 model list (app product category: LteCamera > BatteryCamera > Camera) |
-| T8127 | T8127 | camera |  | declared | eufy app 6.1.32 model list (app product category: LteCamera > BatteryCamera > Camera) |
-| T8130 | SoloCam E20 | camera | 32 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8130; device-type map (32) (app product category: BatteryCamera > Camera) |
-| T8131 | SoloCam E40 | camera | 33 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_PRO; device-type map (33) (app product category: BatteryCamera > Camera) |
-| T8134 | SoloCam C20 | camera | 63 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8134; device-type map (63) (app product category: BatteryCamera > Camera) |
-| T8140 | eufyCam 2 Pro | camera | 14 | declared | eufy app 6.1.32 model list: CAMERA2_PRO; device-type map (14) (app product category: BatteryCamera > Camera) |
-| T8142 | eufyCam 2C Pro | camera | 15 | declared | eufy app 6.1.32 model list: CAMERA2C_PRO; device-type map (15) (app product category: BatteryCamera > Camera) |
-| T8144 | eufyCam E40 | camera | 49 | declared | eufy app 6.1.32 model list: CAMERA_8144; device-type map (49) (app product category: BatteryCamera > Camera) |
-| T814X | eufyCam C37 | camera | 10037 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_814X; device-type map (10037) (app product category: WiredCamera > Camera) |
-| T8150 | 4G Starlight Camera | camera |  | declared | eufy app 6.1.32 model list: CAM_4G (app product category: LteCamera > BatteryCamera > Camera) |
-| T8151 | 4G Starlight Camera | camera |  | declared | eufy app 6.1.32 model list: CAM_4G_EU (app product category: LteCamera > BatteryCamera > Camera) |
-| T8152 | Cam 4G AUS | camera |  | declared | eufy app 6.1.32 model list: CAM_4G_AUS (app product category: LteCamera > BatteryCamera > Camera) |
-| T8153 | Cam 4G TMO | camera |  | declared | eufy app 6.1.32 model list: CAM_4G_TMO (app product category: LteCamera > BatteryCamera > Camera) |
+| T8040 | MindBase | station |  | declared | eufy app 6.1.40 model list: STATION_4 (app product category: HomeBase) |
+| T8101 | Camera 101 | camera |  | declared | eufy app 6.1.40 model list: CAMERA_101 (no app product category; kind read from the constant's name) |
+| T8102 | Camera E 102 | camera |  | declared | eufy app 6.1.40 model list: CAMERA_E_102 (no app product category; kind read from the constant's name) |
+| T8110 | eufyCam C35 | camera | 10035 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8110; device-type map (10035) (app product category: BatteryCamera > Camera) |
+| T8111 | eufyCam | camera | 1 | declared | eufy app 6.1.40 model list: CAMERA; device-type map (1) (app product category: BatteryCamera > Camera) |
+| T8112 | eufyCam E | camera | 1 | declared | eufy app 6.1.40 model list: CAMERA_E; device-type map (1) (app product category: BatteryCamera > Camera) |
+| T8113 | eufyCam 2C | camera | 8 | declared | eufy app 6.1.40 model list: CAMERA2C; device-type map (8) (app product category: BatteryCamera > Camera) |
+| T8114 | eufyCam 2 | camera | 9 | declared | eufy app 6.1.40 model list: CAMERA2; device-type map (9) (app product category: BatteryCamera > Camera) |
+| T8115 | eufyCam C38 | camera | 10038 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8115; device-type map (10038) (app product category: BatteryCamera > Camera) |
+| T8119 | eufyCam C33 | camera | 10033 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_C33; device-type map (10033) (app product category: BatteryCamera > Camera) |
+| T8122 | SoloCam L20 | camera | 60 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_SPOTLIGHT_1080; device-type map (60) (app product category: BatteryCamera > Camera) |
+| T8123 | SoloCam L40 | camera | 61 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_SPOTLIGHT_2K; device-type map (61) (app product category: BatteryCamera > Camera) |
+| T8124 | SoloCam S40 | camera | 62 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_SPOTLIGHT_SOLAR_8124; device-type map (62) (app product category: BatteryCamera > Camera) |
+| T8126 | eufy 4G LTE Cam E10 | camera |  | declared | eufy app 6.1.40 model list (app product category: LteCamera > BatteryCamera > Camera) |
+| T8127 | T8127 | camera |  | declared | eufy app 6.1.40 model list (app product category: LteCamera > BatteryCamera > Camera) |
+| T8130 | SoloCam E20 | camera | 32 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8130; device-type map (32) (app product category: BatteryCamera > Camera) |
+| T8131 | SoloCam E40 | camera | 33 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_PRO; device-type map (33) (app product category: BatteryCamera > Camera) |
+| T8134 | SoloCam C20 | camera | 63 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8134; device-type map (63) (app product category: BatteryCamera > Camera) |
+| T8140 | eufyCam 2 Pro | camera | 14 | declared | eufy app 6.1.40 model list: CAMERA2_PRO; device-type map (14) (app product category: BatteryCamera > Camera) |
+| T8142 | eufyCam 2C Pro | camera | 15 | declared | eufy app 6.1.40 model list: CAMERA2C_PRO; device-type map (15) (app product category: BatteryCamera > Camera) |
+| T8144 | eufyCam E40 | camera | 49 | declared | eufy app 6.1.40 model list: CAMERA_8144; device-type map (49) (app product category: BatteryCamera > Camera) |
+| T814X | eufyCam C37 | camera | 10037 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_814X; device-type map (10037) (app product category: WiredCamera > Camera) |
+| T8150 | 4G Starlight Camera | camera |  | declared | eufy app 6.1.40 model list: CAM_4G (app product category: LteCamera > BatteryCamera > Camera) |
+| T8151 | 4G Starlight Camera | camera |  | declared | eufy app 6.1.40 model list: CAM_4G_EU (app product category: LteCamera > BatteryCamera > Camera) |
+| T8152 | Cam 4G AUS | camera |  | declared | eufy app 6.1.40 model list: CAM_4G_AUS (app product category: LteCamera > BatteryCamera > Camera) |
+| T8153 | Cam 4G TMO | camera |  | declared | eufy app 6.1.40 model list: CAM_4G_TMO (app product category: LteCamera > BatteryCamera > Camera) |
 | T8160 | eufyCam 3 | camera | 19 | verified | live settings write+read-back and media on T8030 HomeBase 3, camera fw 3.4.3.0 (device_type 19 is carried by live event pushes and matches the eufy app device-type map) |
 | T8161 | eufyCam 3C | camera | 23 | declared | eufy app model list: CAMERA3C; eufy app device-type map (23) |
-| T8162 | eufyCam S3 Pro | camera | 26 | declared | eufy app 6.1.32 model list: CAMERA3_PRO; device-type map (26) (app product category: BatteryCamera > Camera) |
-| T8165 | eufyCam C39 | camera |  | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8165 (no app product category; kind read from the constant's name) |
+| T8162 | eufyCam S3 Pro | camera | 26 | declared | eufy app 6.1.40 model list: CAMERA3_PRO; device-type map (26) (app product category: BatteryCamera > Camera) |
+| T8165 | eufyCam C39 | camera |  | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8165 (no app product category; kind read from the constant's name) |
 | T8170 | Battery Solo Cam 8170 | camera | 48 | declared | eufy app model list: BATTERY_SOLO_CAM_8170; eufy app device-type map (48) (a standalone camera, its own station; the cloud device list reports device_type 48 and the parameter dump labels its block 48) |
-| T8171 | eufy SoloCam E30 | camera | 88 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8171; device-type map (88) (app product category: BatteryCamera > Camera) |
-| T8172 | eufyCam S4 | camera | 89 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8172; device-type map (89) (app product category: BatteryCamera > Camera) |
-| T8173 | SoloCam E42 | camera | 98 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8173; device-type map (98) (app product category: BatteryCamera > Camera) |
-| T8174 | eufyCam E52 | camera | 316 | declared | eufy app 6.1.32 model list: SOLO_CAMERA_8174; device-type map (316) (app product category: BatteryCamera > Camera) |
-| T817L | eufyCam C31 | camera | 10031 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_817L; device-type map (10031) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8180 | SoloCam E50 | camera | 315 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8180; device-type map (315) (app product category: BatteryCamera > Camera) |
-| T8191 | SoloCam E60 | camera |  | declared | eufy app 6.1.32 model list (app product category: BatteryCamera > Camera) |
-| T81A0 | Solar Wall Light Cam S120 | camera | 10005 | declared | eufy app 6.1.32 model list: WALLLIGHT_T81A0; device-type map (10005) (app product category: WallLightCamera > Camera) |
-| T8200 | Video Doorbell 2K | doorbell | 5 | declared | eufy app 6.1.32 model list: DOORBELL_2K; device-type map (5) (app product category: VideoDoorbell > Camera) |
-| T8201 | Video Doorbell 1080p | doorbell | 5 | declared | eufy app 6.1.32 model list: WIRED_DOORBELL_1080P; device-type map (5) (app product category: VideoDoorbell > Camera) |
-| T8202 | Video Doorbell 2C | doorbell | 5 | declared | eufy app 6.1.32 model list: WIRED_DOORBELL_8202; device-type map (5) (app product category: VideoDoorbell > Camera) |
-| T8203 | Video Doorbell Dual (Wired) | doorbell |  | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8203 (app product category: VideoDoorbell > Camera) |
-| T8210 | Video Doorbell 2K | doorbell | 7 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8210; device-type map (7) (app product category: VideoDoorbell > Camera) |
-| T8212 | Battery Doorbell 8212 | doorbell |  | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8212 (no app product category; kind read from the constant's name) |
-| T8213 | Video Doorbell Dual S330 | doorbell | 91 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8213; device-type map (91) (app product category: VideoDoorbell > Camera) |
-| T8214 | Video Doorbell E340 | doorbell |  | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_T8214 (app product category: VideoDoorbell > Camera) |
-| T8215 | Video Doorbell S4 | doorbell | 97 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_T8215; device-type map (97) (app product category: VideoDoorbell > Camera) |
-| T8217 | Video doorbell C45 | doorbell | 312 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_SOLO_8217; device-type map (312) (app product category: VideoDoorbell > Camera) |
-| T8220 | Video Doorbell 1080p slim | doorbell | 16 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8220; device-type map (16) (app product category: VideoDoorbell > Camera) |
-| T8221 | Video Doorbell 2E | doorbell | 16 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8221; device-type map (16) (app product category: VideoDoorbell > Camera) |
-| T8222 | Video Doorbell 1080p | doorbell | 16 | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8222; device-type map (16) (app product category: VideoDoorbell > Camera) |
-| T8223 | Video Doorbell C31 | doorbell |  | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8223 (app product category: VideoDoorbell > Camera) |
-| T8224 | Video Doorbell C30 | doorbell |  | declared | eufy app 6.1.32 model list: BATTERY_DOORBELL_8224 (app product category: VideoDoorbell > Camera) |
-| T82B0 | T82B0 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8340 | Babycare Sock | other |  | declared | eufy app 6.1.32 model list: BABYCARE_SOCK (app product category: BabySock) |
-| T8350 | Babycare Monitor | other |  | declared | eufy app 6.1.32 model list: BABYCARE_MONITOR (no app product category; kind read from the constant's name) |
-| T8351 | Babycare Monitor No Screen | other |  | declared | eufy app 6.1.32 model list: BABYCARE_MONITOR_NO_SCREEN (app product category: BabySock) |
-| T8352 | Babycare 8352 | camera |  | declared | eufy app 6.1.32 model list: BABYCARE_8352 (app product category: BabyCamera > Camera) |
-| T8353 | Babycare 8353 | other |  | declared | eufy app 6.1.32 model list: BABYCARE_8353 (no app product category; kind read from the constant's name) |
-| T8354 | Babycare 8354 | camera |  | declared | eufy app 6.1.32 model list: BABYCARE_8354 (app product category: BabyCamera > Camera) |
-| T8360 | Babycare Camera | camera |  | declared | eufy app 6.1.32 model list: BABYCARE_CAMERA (app product category: BabyCamera > Camera) |
-| T8400 | Indoor Cam 2K | camera | 30 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA; device-type map (30) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8401 | Indoor Cam 1080p | camera | 34 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_1080; device-type map (34) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8404 | Window Camera E10 | camera | 314 | declared | eufy app 6.1.32 model list: CAMERA_8404; device-type map (314) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8171 | eufy SoloCam E30 | camera | 88 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8171; device-type map (88) (app product category: BatteryCamera > Camera) |
+| T8172 | eufyCam S4 | camera | 89 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8172; device-type map (89) (app product category: BatteryCamera > Camera) |
+| T8173 | SoloCam E42 | camera | 98 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8173; device-type map (98) (app product category: BatteryCamera > Camera) |
+| T8174 | eufyCam E52 | camera | 316 | declared | eufy app 6.1.40 model list: SOLO_CAMERA_8174; device-type map (316) (app product category: BatteryCamera > Camera) |
+| T817L | eufyCam C31 | camera | 10031 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_817L; device-type map (10031) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8180 | SoloCam E50 | camera | 315 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8180; device-type map (315) (app product category: BatteryCamera > Camera) |
+| T8191 | SoloCam E60 | camera |  | declared | eufy app 6.1.40 model list (app product category: BatteryCamera > Camera) |
+| T81A0 | Solar Wall Light Cam S120 | camera | 10005 | declared | eufy app 6.1.40 model list: WALLLIGHT_T81A0; device-type map (10005) (app product category: WallLightCamera > Camera) |
+| T8200 | Video Doorbell 2K | doorbell | 5 | declared | eufy app 6.1.40 model list: DOORBELL_2K; device-type map (5) (app product category: VideoDoorbell > Camera) |
+| T8201 | Video Doorbell 1080p | doorbell | 5 | declared | eufy app 6.1.40 model list: WIRED_DOORBELL_1080P; device-type map (5) (app product category: VideoDoorbell > Camera) |
+| T8202 | Video Doorbell 2C | doorbell | 5 | declared | eufy app 6.1.40 model list: WIRED_DOORBELL_8202; device-type map (5) (app product category: VideoDoorbell > Camera) |
+| T8203 | Video Doorbell Dual (Wired) | doorbell |  | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8203 (app product category: VideoDoorbell > Camera) |
+| T8210 | Video Doorbell 2K | doorbell | 7 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8210; device-type map (7) (app product category: VideoDoorbell > Camera) |
+| T8212 | Battery Doorbell 8212 | doorbell |  | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8212 (no app product category; kind read from the constant's name) |
+| T8213 | Video Doorbell Dual S330 | doorbell | 91 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8213; device-type map (91) (app product category: VideoDoorbell > Camera) |
+| T8214 | Video Doorbell E340 | doorbell |  | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_T8214 (app product category: VideoDoorbell > Camera) |
+| T8215 | Video Doorbell S4 | doorbell | 97 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_T8215; device-type map (97) (app product category: VideoDoorbell > Camera) |
+| T8217 | Video doorbell C45 | doorbell | 312 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_SOLO_8217; device-type map (312) (app product category: VideoDoorbell > Camera) |
+| T8220 | Video Doorbell 1080p slim | doorbell | 16 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8220; device-type map (16) (app product category: VideoDoorbell > Camera) |
+| T8221 | Video Doorbell 2E | doorbell | 16 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8221; device-type map (16) (app product category: VideoDoorbell > Camera) |
+| T8222 | Video Doorbell 1080p | doorbell | 16 | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8222; device-type map (16) (app product category: VideoDoorbell > Camera) |
+| T8223 | Video Doorbell C31 | doorbell |  | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8223 (app product category: VideoDoorbell > Camera) |
+| T8224 | Video Doorbell C30 | doorbell |  | declared | eufy app 6.1.40 model list: BATTERY_DOORBELL_8224 (app product category: VideoDoorbell > Camera) |
+| T82B0 | T82B0 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8340 | Babycare Sock | other |  | declared | eufy app 6.1.40 model list: BABYCARE_SOCK (app product category: BabySock) |
+| T8350 | Babycare Monitor | other |  | declared | eufy app 6.1.40 model list: BABYCARE_MONITOR (no app product category; kind read from the constant's name) |
+| T8351 | Babycare Monitor No Screen | other |  | declared | eufy app 6.1.40 model list: BABYCARE_MONITOR_NO_SCREEN (app product category: BabySock) |
+| T8352 | Babycare 8352 | camera |  | declared | eufy app 6.1.40 model list: BABYCARE_8352 (app product category: BabyCamera > Camera) |
+| T8353 | Babycare 8353 | other |  | declared | eufy app 6.1.40 model list: BABYCARE_8353 (no app product category; kind read from the constant's name) |
+| T8354 | Babycare 8354 | camera |  | declared | eufy app 6.1.40 model list: BABYCARE_8354 (app product category: BabyCamera > Camera) |
+| T8360 | Babycare Camera | camera |  | declared | eufy app 6.1.40 model list: BABYCARE_CAMERA (app product category: BabyCamera > Camera) |
+| T8400 | Indoor Cam 2K | camera | 30 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA; device-type map (30) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8401 | Indoor Cam 1080p | camera | 34 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_1080; device-type map (34) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8404 | Window Camera E10 | camera | 314 | declared | eufy app 6.1.40 model list: CAMERA_8404; device-type map (314) (app product category: IndoorCamera > WiredCamera > Camera) |
 | T8410 | Indoor Cam Pan&Tilt 2K | camera | 31 | declared | eufy app model list: INDOOR_CAMERA_PT; eufy app device-type map (31) (a standalone camera, its own station; a serial with '5' at index 6 is the app's separate product T8410C, with its own thing description and handler) |
-| T8411 | Indoor Cam Pan&Tilt 1080p | camera | 35 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_PT_1080; device-type map (35) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8414 | Indoor Cam Mini | camera | 100 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_COSTDOWN_T8414; device-type map (100) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8416 | 4K Indoor Cam Dual | camera | 104 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_8416; device-type map (104) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8417 | Indoor Cam Pan&Tilt 4K | camera | 105 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_8417; device-type map (105) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8419 | IndoorCam C210 | camera | 10009 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_T8419; device-type map (10009) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T8420 | Floodlight Cam 1080p | camera | 3 | declared | eufy app 6.1.32 model list: FLOODLIGHT; device-type map (3) (app product category: FloodlightCamera > Camera) |
-| T8421 | T8421 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8422 | Floodlight Cam E | camera | 37 | declared | eufy app 6.1.32 model list: FLOODLIGHT_E_2K; device-type map (37) (app product category: FloodlightCamera > Camera) |
-| T8423 | Floodlight Cam 2 Pro | camera | 38 | declared | eufy app 6.1.32 model list: FLOODLIGHT2; device-type map (38) (app product category: FloodlightCamera > Camera) |
-| T8424 | Floodlight Cam 2K | camera | 39 | declared | eufy app 6.1.32 model list: FLOODLIGHT_CAM_2K; device-type map (39) (app product category: FloodlightCamera > Camera) |
-| T8425 | Floodlight Cam E340 | camera | 47 | declared | eufy app 6.1.32 model list: FLOODLIGHT_8425; device-type map (47) (app product category: FloodlightCamera > Camera) |
-| T8426 | Floodlight Cam E30 | camera | 87 | declared | eufy app 6.1.32 model list: FLOODLIGHT_8426; device-type map (87) (app product category: FloodlightCamera > Camera) |
-| T8440 | Indoor Outdoor Camera 1080P No Light | camera |  | declared | eufy app 6.1.32 model list: INDOOR_OUTDOOR_CAMERA_1080P_NO_LIGHT (app product category: WiredCamera > Camera) |
-| T8441 | Outdoor Cam Pro | camera |  | declared | eufy app 6.1.32 model list: INDOOR_OUTDOOR_CAMERA_2K (app product category: WiredCamera > Camera) |
-| T8442 | Outdoor Cam | camera |  | declared | eufy app 6.1.32 model list: INDOOR_OUTDOOR_CAMERA_1080P (app product category: WiredCamera > Camera) |
-| T8450 | Garage Door Sensor | camera |  | declared | eufy app 6.1.32 model list (app product category: GarageCamera > Camera) |
-| T8451 | T8451 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8452 | Floodlight Cam 2 Pro | camera | 132 | declared | eufy app 6.1.32 model list; device-type map (132) (app product category: GarageCamera > Camera) |
-| T8453 | Garage-Control Cam Plus | camera | 133 | declared | eufy app 6.1.32 model list; device-type map (133) (app product category: GarageCamera > Camera) |
-| T8480 | Things Cam X7 | camera |  | declared | eufy app 6.1.32 model list (app product category: BatteryCamera > Camera) |
-| T84A0 | T84A0 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T84A1 | Wall Light Cam S100 | camera | 151 | declared | eufy app 6.1.32 model list: WALLLIGHT_T84A1; device-type map (151) (app product category: WallLightCamera > Camera) |
-| T84B1 | T84B1 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8500 | Smart Lock C100 | lock | 52 | declared | eufy app 6.1.32 model list: BLE_LOCK_NO_FINGER; device-type map (52) (app product category: SmartLock) |
-| T8501 | Smart Lock C110 | lock | 53 | declared | eufy app 6.1.32 model list: WIFI_LOCK_NO_FINGER; device-type map (53) (app product category: SmartLock) |
-| T8502 | Smart Lock C210 | lock |  | declared | eufy app 6.1.32 model list: LOCK_8502 (app product category: SmartLock) |
-| T8503 | Retrofit Smart Lock R10 | lock | 54 | declared | eufy app 6.1.32 model list: LOCK_8503; device-type map (54) (app product category: SmartLock) |
-| T8504 | Retrofit Smart Lock R20 | lock | 58 | declared | eufy app 6.1.32 model list: LOCK_8504; device-type map (58) (app product category: SmartLock) |
-| T8506 | Smart Lock C220 | lock |  | declared | eufy app 6.1.32 model list: LOCK_8506 (app product category: SmartLock) |
-| T8510 | Smart Lock E130 | lock | 50 | declared | eufy app 6.1.32 model list: BLE_LOCK; device-type map (50) (app product category: SmartLock) |
-| T8520 | Smart Lock S230 | lock | 51 | declared | eufy app 6.1.32 model list: WIFI_LOCK; device-type map (51) (app product category: SmartLock) |
-| T8522 | T8522 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8530 | Video Smart Lock S330 | lock |  | declared | eufy app 6.1.32 model list: LOCK_8530 (app product category: VideoSmartLock > Camera) |
-| T8531 | Video Smart Lock E330 | lock |  | declared | eufy app 6.1.32 model list: LOCK_8531 (app product category: VideoSmartLock > Camera) |
-| T8532 | Smart Lock E38 | lock |  | declared | eufy app 6.1.32 model list (app product category: VideoSmartLock > Camera) |
-| T853A | Video Smart Lock S330 | lock |  | declared | eufy app 6.1.32 model list (app product category: VideoSmartLock > Camera) |
-| T8592 | Keypad 8592 | keypad |  | declared | eufy app 6.1.32 model list: KEYPAD_8592 (no app product category; kind read from the constant's name) |
-| T85A3 | Keypad 85A3 | keypad |  | declared | eufy app 6.1.32 model list: KEYPAD_85A3 (no app product category; kind read from the constant's name) |
-| T85A4 | Keypad 85A4 | keypad |  | declared | eufy app 6.1.32 model list: KEYPAD_85A4 (no app product category; kind read from the constant's name) |
-| T85B0 | T85B0 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T85D0 | Smart Lock C30 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85D0 (app product category: SmartLock) |
-| T85D1 | T85D1 | lock |  | declared | eufy app 6.1.32 model list (app product category: SmartLock) |
-| T85D2 | Smart Lock C34 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85D2 (app product category: SmartLock) |
-| T85F0 | Smart Lock E31 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85F0 (app product category: SmartLock) |
-| T85F1 | Smart Lock E30 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85F1 (app product category: SmartLock) |
-| T85F2 | T85F2 | lock |  | declared | eufy app 6.1.32 model list (app product category: SmartLock) |
-| T85F3 | Smart Lock E33 | lock |  | declared | eufy app 6.1.32 model list (app product category: SmartLock) |
-| T85L0 | Lever Smart Lock C33 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85L0 (app product category: SmartLock) |
-| T85L1 | Smart Lock C32 | lock |  | declared | eufy app 6.1.32 model list (app product category: SmartLock) |
-| T85M0 | FamiLock E40 | lock |  | declared | eufy app 6.1.32 model list (app product category: VideoSmartLock > Camera) |
-| T85M1 | Smart Lock S4 | lock |  | declared | eufy app 6.1.32 model list (app product category: VideoSmartLock > Camera) |
-| T85M2 | T85M2 | lock |  | declared | eufy app 6.1.32 model list (app product category: VideoSmartLock > Camera) |
-| T85P0 | FamiLock E34 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85P0 (app product category: SmartLock) |
-| T85P1 | FamiLock E35 | lock |  | declared | eufy app 6.1.32 model list: LOCK_85P1 (app product category: SmartLock) |
-| T85V0 | FamiLock S3 Max | lock |  | declared | eufy app 6.1.32 model list: LOCK_85V0 (app product category: VideoSmartLock > Camera) |
-| T85V1 | T85V1 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T85V2 | T85V2 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8600 | eufyCam(Professional) solo | camera | 24 | declared | eufy app 6.1.32 model list: CAMERA_8600; device-type map (24) (app product category: WiredCamera > Camera) |
-| T8602 | T8602 | camera |  | declared | eufy app 6.1.32 model list (app product category: BatteryCamera > Camera) |
-| T86C0 | T86C0 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T86C1 | eufy Wall Light Cam S4 | camera | 298 | declared | eufy app 6.1.32 model list: CAMERA_86C1; device-type map (298) (app product category: WallLightCamera > Camera) |
-| T86P2 | 4G&Wi-Fi Spotlight Cam | camera |  | declared | eufy app 6.1.32 model list: CAM_4G_PT (app product category: LteCamera > BatteryCamera > Camera) |
-| T86P3 | T86P3 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T86P4 | T86P4 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T870G | Sensor 870G | sensor |  | declared | eufy app 6.1.32 model list: SENSOR_870G (app product category: Sensor) |
-| T8740 | Chime 433 | other |  | declared | eufy app 6.1.32 model list: CHIME_433 (no app product category; kind read from the constant's name) |
-| T8790 | Box SPB | camera |  | declared | eufy app 6.1.32 model list: BOX_SPB (app product category: Camera) |
-| T8791 | T8791 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T87A0 | eufy Smart Display E10 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T87B0 | Tracker 87B0 | other |  | declared | eufy app 6.1.32 model list: TRACKER_87B0 (app product category: SmartTracker) |
-| T87B1 | Tracker 87B1 | other |  | declared | eufy app 6.1.32 model list: TRACKER_87B1 (app product category: SmartTracker) |
-| T87B2 | Tracker 87B2 | other |  | declared | eufy app 6.1.32 model list: TRACKER_87B2 (app product category: SmartTracker) |
-| T87B3 | Tracker 87B3 | other |  | declared | eufy app 6.1.32 model list: TRACKER_87B3 (app product category: SmartTracker) |
-| T87B4 | Tracker 87B4 | other |  | declared | eufy app 6.1.32 model list: TRACKER_87B4 (app product category: SmartTracker) |
-| T87B5 | Tracker 87B5 | other |  | declared | eufy app 6.1.32 model list: TRACKER_87B5 (app product category: SmartTracker) |
-| T87C0 | Baby Mom Breast Pump Charging Chamber | other |  | declared | eufy app 6.1.32 model list: BABY_MOM_BREAST_PUMP_CHARGING_CHAMBER (no app product category; kind read from the constant's name) |
-| T8900 | Entry Sensor | sensor | 2 | declared | eufy app 6.1.32 model list: ENTRY_SENSOR; device-type map (2) (app product category: EntrySensor > Sensor) |
+| T8411 | Indoor Cam Pan&Tilt 1080p | camera | 35 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_PT_1080; device-type map (35) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8414 | Indoor Cam Mini | camera | 100 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_COSTDOWN_T8414; device-type map (100) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8416 | 4K Indoor Cam Dual | camera | 104 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_8416; device-type map (104) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8417 | Indoor Cam Pan&Tilt 4K | camera | 105 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_8417; device-type map (105) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8419 | IndoorCam C210 | camera | 10009 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_T8419; device-type map (10009) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T8420 | Floodlight Cam 1080p | camera | 3 | declared | eufy app 6.1.40 model list: FLOODLIGHT; device-type map (3) (app product category: FloodlightCamera > Camera) |
+| T8421 | T8421 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8422 | Floodlight Cam E | camera | 37 | declared | eufy app 6.1.40 model list: FLOODLIGHT_E_2K; device-type map (37) (app product category: FloodlightCamera > Camera) |
+| T8423 | Floodlight Cam 2 Pro | camera | 38 | declared | eufy app 6.1.40 model list: FLOODLIGHT2; device-type map (38) (app product category: FloodlightCamera > Camera) |
+| T8424 | Floodlight Cam 2K | camera | 39 | declared | eufy app 6.1.40 model list: FLOODLIGHT_CAM_2K; device-type map (39) (app product category: FloodlightCamera > Camera) |
+| T8425 | Floodlight Cam E340 | camera | 47 | declared | eufy app 6.1.40 model list: FLOODLIGHT_8425; device-type map (47) (app product category: FloodlightCamera > Camera) |
+| T8426 | Floodlight Cam E30 | camera | 87 | declared | eufy app 6.1.40 model list: FLOODLIGHT_8426; device-type map (87) (app product category: FloodlightCamera > Camera) |
+| T8440 | Indoor Outdoor Camera 1080P No Light | camera |  | declared | eufy app 6.1.40 model list: INDOOR_OUTDOOR_CAMERA_1080P_NO_LIGHT (app product category: WiredCamera > Camera) |
+| T8441 | Outdoor Cam Pro | camera |  | declared | eufy app 6.1.40 model list: INDOOR_OUTDOOR_CAMERA_2K (app product category: WiredCamera > Camera) |
+| T8442 | Outdoor Cam | camera |  | declared | eufy app 6.1.40 model list: INDOOR_OUTDOOR_CAMERA_1080P (app product category: WiredCamera > Camera) |
+| T8450 | Garage Door Sensor | camera |  | declared | eufy app 6.1.40 model list (app product category: GarageCamera > Camera) |
+| T8451 | T8451 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8452 | Floodlight Cam 2 Pro | camera | 132 | declared | eufy app 6.1.40 model list; device-type map (132) (app product category: GarageCamera > Camera) |
+| T8453 | Garage-Control Cam Plus | camera | 133 | declared | eufy app 6.1.40 model list; device-type map (133) (app product category: GarageCamera > Camera) |
+| T8480 | Things Cam X7 | camera |  | declared | eufy app 6.1.40 model list (app product category: WiredCamera > Camera) |
+| T84A0 | T84A0 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T84A1 | Wall Light Cam S100 | camera | 151 | declared | eufy app 6.1.40 model list: WALLLIGHT_T84A1; device-type map (151) (app product category: WallLightCamera > Camera) |
+| T84B1 | T84B1 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8500 | Smart Lock C100 | lock | 52 | declared | eufy app 6.1.40 model list: BLE_LOCK_NO_FINGER; device-type map (52) (app product category: SmartLock) |
+| T8501 | Smart Lock C110 | lock | 53 | declared | eufy app 6.1.40 model list: WIFI_LOCK_NO_FINGER; device-type map (53) (app product category: SmartLock) |
+| T8502 | Smart Lock C210 | lock |  | declared | eufy app 6.1.40 model list: LOCK_8502 (app product category: SmartLock) |
+| T8503 | Retrofit Smart Lock R10 | lock | 54 | declared | eufy app 6.1.40 model list: LOCK_8503; device-type map (54) (app product category: SmartLock) |
+| T8504 | Retrofit Smart Lock R20 | lock | 58 | declared | eufy app 6.1.40 model list: LOCK_8504; device-type map (58) (app product category: SmartLock) |
+| T8506 | Smart Lock C220 | lock |  | declared | eufy app 6.1.40 model list: LOCK_8506 (app product category: SmartLock) |
+| T8510 | Smart Lock E130 | lock | 50 | declared | eufy app 6.1.40 model list: BLE_LOCK; device-type map (50) (app product category: SmartLock) |
+| T8520 | Smart Lock S230 | lock | 51 | declared | eufy app 6.1.40 model list: WIFI_LOCK; device-type map (51) (app product category: SmartLock) |
+| T8522 | T8522 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8530 | Video Smart Lock S330 | lock |  | declared | eufy app 6.1.40 model list: LOCK_8530 (app product category: VideoSmartLock > Camera) |
+| T8531 | Video Smart Lock E330 | lock |  | declared | eufy app 6.1.40 model list: LOCK_8531 (app product category: VideoSmartLock > Camera) |
+| T8532 | Smart Lock E38 | lock |  | declared | eufy app 6.1.40 model list (app product category: VideoSmartLock > Camera) |
+| T853A | Video Smart Lock S330 | lock |  | declared | eufy app 6.1.40 model list (app product category: VideoSmartLock > Camera) |
+| T8592 | Keypad 8592 | keypad |  | declared | eufy app 6.1.40 model list: KEYPAD_8592 (no app product category; kind read from the constant's name) |
+| T85A3 | Keypad 85A3 | keypad |  | declared | eufy app 6.1.40 model list: KEYPAD_85A3 (no app product category; kind read from the constant's name) |
+| T85A4 | Keypad 85A4 | keypad |  | declared | eufy app 6.1.40 model list: KEYPAD_85A4 (no app product category; kind read from the constant's name) |
+| T85B0 | T85B0 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T85D0 | Smart Lock C30 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85D0 (app product category: SmartLock) |
+| T85D1 | T85D1 | lock |  | declared | eufy app 6.1.40 model list (app product category: SmartLock) |
+| T85D2 | Smart Lock C34 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85D2 (app product category: SmartLock) |
+| T85F0 | Smart Lock E31 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85F0 (app product category: SmartLock) |
+| T85F1 | Smart Lock E30 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85F1 (app product category: SmartLock) |
+| T85F2 | T85F2 | lock |  | declared | eufy app 6.1.40 model list (app product category: SmartLock) |
+| T85F3 | Smart Lock E33 | lock |  | declared | eufy app 6.1.40 model list (app product category: SmartLock) |
+| T85L0 | Lever Smart Lock C33 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85L0 (app product category: SmartLock) |
+| T85L1 | Smart Lock C32 | lock |  | declared | eufy app 6.1.40 model list (app product category: SmartLock) |
+| T85M0 | FamiLock E40 | lock |  | declared | eufy app 6.1.40 model list (app product category: VideoSmartLock > Camera) |
+| T85M1 | Smart Lock S4 Max | lock |  | declared | eufy app 6.1.40 model list (app product category: VideoSmartLock > Camera) |
+| T85M2 | T85M2 | lock |  | declared | eufy app 6.1.40 model list (app product category: VideoSmartLock > Camera) |
+| T85P0 | FamiLock E34 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85P0 (app product category: SmartLock) |
+| T85P1 | FamiLock E35 | lock |  | declared | eufy app 6.1.40 model list: LOCK_85P1 (app product category: SmartLock) |
+| T85V0 | FamiLock S3 Max | lock |  | declared | eufy app 6.1.40 model list: LOCK_85V0 (app product category: VideoSmartLock > Camera) |
+| T85V1 | T85V1 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T85V2 | T85V2 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8600 | eufyCam(Professional) solo | camera | 24 | declared | eufy app 6.1.40 model list: CAMERA_8600; device-type map (24) (app product category: WiredCamera > Camera) |
+| T8602 | T8602 | camera |  | declared | eufy app 6.1.40 model list (app product category: BatteryCamera > Camera) |
+| T86C0 | T86C0 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T86C1 | eufy Wall Light Cam S4 | camera | 298 | declared | eufy app 6.1.40 model list: CAMERA_86C1; device-type map (298) (app product category: WallLightCamera > Camera) |
+| T86P2 | 4G&Wi-Fi Spotlight Cam | camera |  | declared | eufy app 6.1.40 model list: CAM_4G_PT (app product category: LteCamera > BatteryCamera > Camera) |
+| T86P3 | T86P3 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T86P4 | T86P4 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T870G | Sensor 870G | sensor |  | declared | eufy app 6.1.40 model list: SENSOR_870G (app product category: Sensor) |
+| T8740 | Chime 433 | other |  | declared | eufy app 6.1.40 model list: CHIME_433 (no app product category; kind read from the constant's name) |
+| T8790 | Box SPB | camera |  | declared | eufy app 6.1.40 model list: BOX_SPB (app product category: Camera) |
+| T8791 | T8791 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T87A0 | eufy Smart Display E10 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T87B0 | Tracker 87B0 | other |  | declared | eufy app 6.1.40 model list: TRACKER_87B0 (app product category: SmartTracker) |
+| T87B1 | Tracker 87B1 | other |  | declared | eufy app 6.1.40 model list: TRACKER_87B1 (app product category: SmartTracker) |
+| T87B2 | Tracker 87B2 | other |  | declared | eufy app 6.1.40 model list: TRACKER_87B2 (app product category: SmartTracker) |
+| T87B3 | Tracker 87B3 | other |  | declared | eufy app 6.1.40 model list: TRACKER_87B3 (app product category: SmartTracker) |
+| T87B4 | Tracker 87B4 | other |  | declared | eufy app 6.1.40 model list: TRACKER_87B4 (app product category: SmartTracker) |
+| T87B5 | Tracker 87B5 | other |  | declared | eufy app 6.1.40 model list: TRACKER_87B5 (app product category: SmartTracker) |
+| T87C0 | Baby Mom Breast Pump Charging Chamber | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_BREAST_PUMP_CHARGING_CHAMBER (no app product category; kind read from the constant's name) |
+| T8900 | Entry Sensor | sensor | 2 | declared | eufy app 6.1.40 model list: ENTRY_SENSOR; device-type map (2) (app product category: EntrySensor > Sensor) |
 | T8910 | Motion Sensor | sensor | 10 | declared | eufy app model list: MOTION_SENSOR; eufy app device-type map (10) (a T8910 paired to a HomeBase 3 reports device_type 10 in the cloud device list; its battery is in the station's parameter dump) |
-| T8920 | Water and Freeze Sensor | sensor |  | declared | eufy app 6.1.32 model list: WATER_SENSOR (app product category: FloodSensor > Sensor) |
-| T8931 | Smoke Alarm Listener | sensor |  | declared | eufy app 6.1.32 model list: SMOKE_SENSOR (app product category: SmokeSensor > Sensor) |
-| T8960 | Keypad | keypad | 11 | declared | eufy app 6.1.32 model list: KEYPAD; device-type map (11) (app product category: Sensor) |
-| T8970 | Siren | other |  | declared | eufy app 6.1.32 model list: SIREN_SENSOR (app product category: SirenSensor > Sensor) |
-| T8B00 | SoloCam C210 | camera | 64 | declared | eufy app 6.1.32 model list: BATTERY_SOLO_CAM_8B00; device-type map (64) (app product category: BatteryCamera > Camera) |
-| T8C00 | T8C00 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8D00 | Baby Mom Device Breast Pump Both | other |  | declared | eufy app 6.1.32 model list: BABY_MOM_DEVICE_BREAST_PUMP_BOTH (no app product category; kind read from the constant's name) |
-| T8D02 | Baby Mom Device Breast Pump With Heating | other |  | declared | eufy app 6.1.32 model list: BABY_MOM_DEVICE_BREAST_PUMP_WITH_HEATING (app product category: BreastPump) |
-| T8D03 | Baby Mom Device Breast Pump | other |  | declared | eufy app 6.1.32 model list: BABY_MOM_DEVICE_BREAST_PUMP (app product category: BreastPump) |
-| T8D04 | Baby Mom Device Breast Pump S | other |  | declared | eufy app 6.1.32 model list: BABY_MOM_DEVICE_BREAST_PUMP_S (app product category: BreastPump) |
-| T8E00 | PoE Cam S4 | camera |  | declared | eufy app 6.1.32 model list: CAMERA_T8E00 (app product category: Camera) |
-| T8L00 | Light 8L00 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L00 (no app product category; kind read from the constant's name) |
-| T8L01 | Light 8L01 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L01 (no app product category; kind read from the constant's name) |
-| T8L02 | Light 8L02 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L02 (no app product category; kind read from the constant's name) |
-| T8L04 | Light 8L04 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L04 (no app product category; kind read from the constant's name) |
-| T8L10 | Light 8L10 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L10 (no app product category; kind read from the constant's name) |
-| T8L20 | Light 8L20 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L20 (no app product category; kind read from the constant's name) |
-| T8L30 | Light 8L30 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L30 (no app product category; kind read from the constant's name) |
-| T8L40 | Light 8L40 | other |  | declared | eufy app 6.1.32 model list: LIGHT_8L40 (no app product category; kind read from the constant's name) |
-| T8L50 | T8L50 | other |  | declared | eufy app 6.1.32 model list (no app product category or constant) |
-| T8L60 | eufy TrackLight Cam S1 | camera |  | declared | eufy app 6.1.32 model list: CAMERA_8L60 (app product category: FloodlightCamera > Camera) |
-| T8N00 | Network Video Recorder S4 | station |  | declared | eufy app 6.1.32 model list: STATION_NVR (app product category: HomeBase) |
-| T8P00 | PoE Cam E40 | camera |  | declared | eufy app 6.1.32 model list: CAMERA_T8P00 (app product category: Camera) |
-| T8P10 | PoE Cam E41 | camera |  | declared | eufy app 6.1.32 model list: CAMERA_T8P10 (app product category: Camera) |
-| T8W11 | IndoorCam C220 | camera | 10006 | declared | eufy app 6.1.32 model list: INDOOR_CAMERA_8W11; device-type map (10006) (app product category: IndoorCamera > WiredCamera > Camera) |
-| T9000 | HomeBase Professional S1 | station |  | declared | eufy app 6.1.32 model list: STATION_T9000 (app product category: HomeBase) |
-| T90C0 | Smoke Sensor T90C0 | sensor |  | declared | eufy app 6.1.32 model list: SMOKE_SENSOR_T90C0 (app product category: SmokeSensor > Sensor) |
-| T90E0 | eufy Entry Sensor E20 | sensor |  | declared | eufy app 6.1.32 model list: ENTRY_SENSOR_T90E0 (app product category: EntrySensor > Sensor) |
-| T90F0 | eufy Flood&Freeze Sensor E20 | sensor |  | declared | eufy app 6.1.32 model list: WATER_SENSOR_T90F0 (app product category: FloodSensor > Sensor) |
-| T90G0 | eufy Glass Break Sensor E10 | sensor |  | declared | eufy app 6.1.32 model list: GLASS_BREAK_SENSOR (app product category: GlassSensor > Sensor) |
-| T90H1 | T90H1 | station |  | declared | eufy app 6.1.32 model list (app product category: HomeBase) |
-| T90K0 | eufy Key Fob E10 | sensor |  | declared | eufy app 6.1.32 model list: KEYFOR_SENSOR_T90K0 (app product category: PanicSensor > Sensor) |
-| T90K2 | T90K2 | sensor |  | declared | eufy app 6.1.32 model list (app product category: Sensor) |
-| T90M0 | eufy Motion Sensor E20 | sensor |  | declared | eufy app 6.1.32 model list: MOTION_SENSOR_T90M0 (app product category: MotionSensor > Sensor) |
-| T90M2 | T90M2 | sensor |  | declared | eufy app 6.1.32 model list (app product category: MotionSensor > Sensor) |
-| T90P0 | eufy Panic Button E10 | sensor |  | declared | eufy app 6.1.32 model list: PANIC_SENSOR_T90P0 (app product category: PanicSensor > Sensor) |
-| T90R0 | eufy Indoor Siren E20 | other |  | declared | eufy app 6.1.32 model list: SIREN_SENSOR_T90R0 (app product category: SirenSensor > Sensor) |
-| T90R1 | Outdoor Siren E20 | other |  | declared | eufy app 6.1.32 model list: OUTDOOR_SIREN_SENSOR (app product category: SirenSensor > Sensor) |
-| T90S0 | eufy Smoke Sensor E10 | sensor |  | declared | eufy app 6.1.32 model list: SMOKE_SENSOR_T90S0 (app product category: SmokeSensor > Sensor) |
-| T9120 | T9120 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9130 | T9130 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9140 | T9140 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9146 | T9146 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9147 | T9147 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9148 | T9148 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9149 | T9149 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
-| T9150 | T9150 | other |  | declared | eufy app 6.1.32 model list (app product category: Scale) |
+| T8920 | Water and Freeze Sensor | sensor |  | declared | eufy app 6.1.40 model list: WATER_SENSOR (app product category: FloodSensor > Sensor) |
+| T8931 | Smoke Alarm Listener | sensor |  | declared | eufy app 6.1.40 model list: SMOKE_SENSOR (app product category: SmokeSensor > Sensor) |
+| T8960 | Keypad | keypad | 11 | declared | eufy app 6.1.40 model list: KEYPAD; device-type map (11) (app product category: Sensor) |
+| T8970 | Siren | other |  | declared | eufy app 6.1.40 model list: SIREN_SENSOR (app product category: SirenSensor > Sensor) |
+| T8B00 | SoloCam C210 | camera | 64 | declared | eufy app 6.1.40 model list: BATTERY_SOLO_CAM_8B00; device-type map (64) (app product category: BatteryCamera > Camera) |
+| T8C00 | T8C00 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8D00 | Baby Mom Device Breast Pump Both | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_DEVICE_BREAST_PUMP_BOTH (no app product category; kind read from the constant's name) |
+| T8D02 | Baby Mom Device Breast Pump With Heating | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_DEVICE_BREAST_PUMP_WITH_HEATING (app product category: BreastPump) |
+| T8D03 | Baby Mom Device Breast Pump | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_DEVICE_BREAST_PUMP (app product category: BreastPump) |
+| T8D04 | Baby Mom Device Breast Pump S | other |  | declared | eufy app 6.1.40 model list: BABY_MOM_DEVICE_BREAST_PUMP_S (app product category: BreastPump) |
+| T8E00 | PoE Cam S4 | camera |  | declared | eufy app 6.1.40 model list: CAMERA_T8E00 (app product category: Camera) |
+| T8L00 | Light 8L00 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L00 (no app product category; kind read from the constant's name) |
+| T8L01 | Light 8L01 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L01 (no app product category; kind read from the constant's name) |
+| T8L02 | Light 8L02 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L02 (no app product category; kind read from the constant's name) |
+| T8L04 | Light 8L04 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L04 (no app product category; kind read from the constant's name) |
+| T8L10 | Light 8L10 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L10 (no app product category; kind read from the constant's name) |
+| T8L20 | Light 8L20 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L20 (no app product category; kind read from the constant's name) |
+| T8L30 | Light 8L30 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L30 (no app product category; kind read from the constant's name) |
+| T8L40 | Light 8L40 | other |  | declared | eufy app 6.1.40 model list: LIGHT_8L40 (no app product category; kind read from the constant's name) |
+| T8L50 | T8L50 | other |  | declared | eufy app 6.1.40 model list (no app product category or constant) |
+| T8L60 | eufy TrackLight Cam S1 | camera |  | declared | eufy app 6.1.40 model list: CAMERA_8L60 (app product category: FloodlightCamera > Camera) |
+| T8N00 | Network Video Recorder S4 | station |  | declared | eufy app 6.1.40 model list: STATION_NVR (app product category: HomeBase) |
+| T8P00 | PoE Cam E40 | camera |  | declared | eufy app 6.1.40 model list: CAMERA_T8P00 (app product category: Camera) |
+| T8P10 | PoE Cam E41 | camera |  | declared | eufy app 6.1.40 model list: CAMERA_T8P10 (app product category: Camera) |
+| T8W11 | IndoorCam C220 | camera | 10006 | declared | eufy app 6.1.40 model list: INDOOR_CAMERA_8W11; device-type map (10006) (app product category: IndoorCamera > WiredCamera > Camera) |
+| T9000 | HomeBase Professional S1 | station |  | declared | eufy app 6.1.40 model list: STATION_T9000 (app product category: HomeBase) |
+| T90C0 | Smoke Sensor T90C0 | sensor |  | declared | eufy app 6.1.40 model list: SMOKE_SENSOR_T90C0 (app product category: SmokeSensor > Sensor) |
+| T90E0 | eufy Entry Sensor E20 | sensor |  | declared | eufy app 6.1.40 model list: ENTRY_SENSOR_T90E0 (app product category: EntrySensor > Sensor) |
+| T90F0 | eufy Flood&Freeze Sensor E20 | sensor |  | declared | eufy app 6.1.40 model list: WATER_SENSOR_T90F0 (app product category: FloodSensor > Sensor) |
+| T90G0 | eufy Glass Break Sensor E10 | sensor |  | declared | eufy app 6.1.40 model list: GLASS_BREAK_SENSOR (app product category: GlassSensor > Sensor) |
+| T90H1 | Station T90H1 | station |  | declared | eufy app 6.1.40 model list: STATION_T90H1 (app product category: HomeBase) |
+| T90K0 | eufy Key Fob E10 | sensor |  | declared | eufy app 6.1.40 model list: KEYFOR_SENSOR_T90K0 (app product category: PanicSensor > Sensor) |
+| T90K2 | T90K2 | sensor |  | declared | eufy app 6.1.40 model list (app product category: Sensor) |
+| T90M0 | eufy Motion Sensor E20 | sensor |  | declared | eufy app 6.1.40 model list: MOTION_SENSOR_T90M0 (app product category: MotionSensor > Sensor) |
+| T90M2 | T90M2 | sensor |  | declared | eufy app 6.1.40 model list (app product category: MotionSensor > Sensor) |
+| T90P0 | eufy Panic Button E10 | sensor |  | declared | eufy app 6.1.40 model list: PANIC_SENSOR_T90P0 (app product category: PanicSensor > Sensor) |
+| T90R0 | eufy Indoor Siren E20 | other |  | declared | eufy app 6.1.40 model list: SIREN_SENSOR_T90R0 (app product category: SirenSensor > Sensor) |
+| T90R1 | Outdoor Siren E20 | other |  | declared | eufy app 6.1.40 model list: OUTDOOR_SIREN_SENSOR (app product category: SirenSensor > Sensor) |
+| T90S0 | eufy Smoke Sensor E10 | sensor |  | declared | eufy app 6.1.40 model list: SMOKE_SENSOR_T90S0 (app product category: SmokeSensor > Sensor) |
+| T9120 | T9120 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9130 | T9130 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9140 | T9140 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9146 | T9146 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9147 | T9147 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9148 | T9148 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9149 | T9149 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
+| T9150 | T9150 | other |  | declared | eufy app 6.1.40 model list (app product category: Scale) |
 
 Model names come in three steps: the product's own name table where it names the prefix, as the eufy app shows it; else, as the library's choice, the newest name table that names the prefix; else the name derived from the app's model constant. A product whose thing description declares no `device_model` is named the same way, though the app shows no such name for it. Some units are named by their serial (`product_name`): the first rule of the unit's product that matches wins (serial characters count from 0).
 
@@ -269,6 +269,10 @@ Model names come in three steps: the product's own name table where it names the
 | T8172 | character 6 is `2` | eufyCam Solo S4 |
 | T8172 | character 6 is `3` | eufyCam S4 |
 | T8172 | character 6 is `4` | eufyCam Solo S4 |
+| T8172E | character 6 is `1` | eufyCam S4 |
+| T8172E | character 6 is `2` | eufyCam Solo S4 |
+| T8172E | character 6 is `3` | eufyCam S4 |
+| T8172E | character 6 is `4` | eufyCam Solo S4 |
 | T8224 | character 7 is `A` | eufy-VD33128B |
 | T8417 | character 7 is `A` | eufy-C548W |
 | T8506 | character 6 is `5` | Smart Lock C22 |
@@ -459,7 +463,7 @@ Lock state (`lock`: the lock-state parameter, behind a station and per other con
 | T85L0 | Lever Smart Lock C33 | lock | 1912 (standalone 6000) |
 | T85L1 | Smart Lock C32 | lock | 1912 (standalone 6000) |
 | T85M0 | FamiLock E40 | lock | 1912 (standalone 6000) |
-| T85M1 | Smart Lock S4 | lock | 1912 (standalone 6000) |
+| T85M1 | Smart Lock S4 Max | lock | 1912 (standalone 6000) |
 | T85P0 | FamiLock E34 | lock | 1912 (standalone 6000) |
 | T85P1 | FamiLock E35 | lock | 1912 (standalone 6000) |
 | T85V0 | FamiLock S3 Max | lock | 1912 (standalone 6000) |
@@ -1352,6 +1356,293 @@ rw 0 / ro 285
 | `ecl_support_siri` | other | - | - | no | - | - |
 
 ### Settings of T2880 T2880
+
+rw 0 / ro 280
+
+| key | kind | values or range | unit | writable | control | labels |
+|---|---|---|---|---|---|---|
+| `automation_config` | string | - | - | no | - | - |
+| `ecl_debug_log_sw` | bool | - | - | no | - | - |
+| `ecl_device_info_product_name` | string | - | - | no | - | - |
+| `ecl_device_name` | string | - | - | no | - | - |
+| `ecl_get_device_status` | other | - | - | no | - | - |
+| `ecl_get_device_status_icon` | string | - | - | no | - | - |
+| `ecl_get_device_status_text` | string | - | - | no | - | - |
+| `ecl_get_voice_list` | enum | 1, 2, 3 | - | no | - | 1=Language type chinese, 2=Language type english, 3=Language type german |
+| `ecl_get_voice_list__v1` | enum | 1, 2, 3, 4, 5 | - | no | - | 1=Language type chinese, 2=Language type english, 3=Language type german, 4=Language type spanish, 5=Language type french |
+| `ecl_get_voice_list__v2` | enum | 1, 2, 3, 4, 5, 6, 7, 8 | - | no | - | 1=Language type chinese, 2=Language type english, 3=Language type german, 4=Language type spanish, 5=Language type french, 6=Language type italian, 7=Language type dutch, 8=Language type polish |
+| `ecl_language_current_id` | other | - | - | no | - | - |
+| `ecl_language_default_id` | other | - | - | no | - | - |
+| `ecl_language_version` | other | - | - | no | - | - |
+| `ecl_mow_4g_module_type` | other | - | - | no | - | - |
+| `ecl_mow_anti_theft_cmd_response_cmd_type` | other | - | - | no | - | - |
+| `ecl_mow_anti_theft_cmd_response_ret` | other | - | - | no | - | - |
+| `ecl_mow_anti_theft_cmd_response_verify_pin_result` | bool | - | - | no | - | - |
+| `ecl_mow_anti_theft_status_has_pin` | bool | - | - | no | - | - |
+| `ecl_mow_anti_theft_status_mode` | string | - | - | no | - | - |
+| `ecl_mow_anti_theft_status_sensitivity` | other | - | - | no | - | - |
+| `ecl_mow_battery_status_charger_connected` | bool | - | - | no | - | - |
+| `ecl_mow_battery_status_is_switch_on` | bool | - | - | no | - | - |
+| `ecl_mow_battery_status_state` | other | - | - | no | - | - |
+| `ecl_mow_battery_status_tempreture` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_bundle_expire_time` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_bundle_state` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_bundle_terminate_time` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_bundle_total_data` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_bundle_used_data` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_error_code` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_error_type` | other | - | - | no | - | - |
+| `ecl_mow_cellular_info_has_error` | bool | - | - | no | - | - |
+| `ecl_mow_cellular_info_is_enabled` | bool | - | - | no | - | - |
+| `ecl_mow_cellular_info_type` | other | - | - | no | - | - |
+| `ecl_mow_clean_record_statistic_clean_area` | other | - | - | no | - | - |
+| `ecl_mow_clean_record_statistic_clean_times` | other | - | - | no | - | - |
+| `ecl_mow_clean_record_statistic_duration` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_dp` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_anti_theft` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_battery_status` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_battery_strategy` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_blade_disk_speed` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_ble_communication` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_bluetooth_remote_control` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_cellular_network` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_clean_record` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_cliff_detection` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_control` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_custom_mow_height` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_custom_mowing` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_custom_passage` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_daylight_period` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_defogger_control` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_device_info` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_edge_trim` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_extend_cmd` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_extra_info` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_high_grass_edge_trim` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_home_assistant` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_illuminate_light` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_main_direction_angle` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_map` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_map_area` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_map_status` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_mission_status` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_mow_height` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_mow_spacing` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_mow_speed` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_multi_base` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_ota` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_overnight_auto_resume` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_path` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_rain_sensor` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_remote_control` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_schedule` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_slope_detection` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_sparse_lawn_optimization` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_upload_log` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_video_stream` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_voice_notification` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_weather` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_wifi_roaming` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_work_mode` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_module_work_progress_control` | other | - | - | no | - | - |
+| `ecl_mow_compatibility_info_overall` | other | - | - | no | - | - |
+| `ecl_mow_control_pause_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_control_pause_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_control_resume_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_control_resume_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_control_start_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_control_start_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_control_stop_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_control_stop_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_is_length_enough` | bool | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_is_on_grass` | bool | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_length` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_selected_point_x` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_selected_point_y` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_stage` | other | - | - | no | - | - |
+| `ecl_mow_custom_passage_status_type` | other | - | - | no | - | - |
+| `ecl_mow_debug_panel_ack_result` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_ap_app` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_ap_system` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_cellular` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_drive_wheel` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_drive_wheel_loader` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_main_controller` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_main_controller_loader` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_mow_motor` | string | - | - | no | - | - |
+| `ecl_mow_detailed_version_info_mow_motor_loader` | string | - | - | no | - | - |
+| `ecl_mow_device_info_ble_info_id` | string | - | - | no | - | - |
+| `ecl_mow_device_info_ble_info_mac` | string | - | - | no | - | - |
+| `ecl_mow_device_info_ip` | string | - | - | no | - | - |
+| `ecl_mow_device_info_sn` | string | - | - | no | - | - |
+| `ecl_mow_device_info_ssid` | string | - | - | no | - | - |
+| `ecl_mow_device_info_uuid` | string | - | - | no | - | - |
+| `ecl_mow_device_info_version` | string | - | - | no | - | - |
+| `ecl_mow_device_info_warranty_first_online_time` | other | - | - | no | - | - |
+| `ecl_mow_device_info_warranty_first_use_time` | other | - | - | no | - | - |
+| `ecl_mow_device_info_warranty_is_activated` | bool | - | - | no | - | - |
+| `ecl_mow_device_info_warranty_is_first_use_time_accruate` | bool | - | - | no | - | - |
+| `ecl_mow_device_info_warranty_is_used` | bool | - | - | no | - | - |
+| `ecl_mow_device_info_wifi_mac` | string | - | - | no | - | - |
+| `ecl_mow_extend_cmd_ack_cmd_type` | other | - | - | no | - | - |
+| `ecl_mow_extend_cmd_ack_ret_code` | other | - | - | no | - | - |
+| `ecl_mow_extend_cmd_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_extend_status_is_defogger_heating` | bool | - | - | no | - | - |
+| `ecl_mow_extend_status_is_illuminate_light_on` | bool | - | - | no | - | - |
+| `ecl_mow_extend_status_is_not_in_daylight_period` | bool | - | - | no | - | - |
+| `ecl_mow_extend_status_sunrise_hour` | other | - | - | no | - | - |
+| `ecl_mow_extend_status_sunrise_minute` | other | - | - | no | - | - |
+| `ecl_mow_extend_status_sunset_hour` | other | - | - | no | - | - |
+| `ecl_mow_extend_status_sunset_minute` | other | - | - | no | - | - |
+| `ecl_mow_extream_weather_info_url` | string | - | - | no | - | - |
+| `ecl_mow_get_after_rain_stop_setting_auto_resume_delay_time_hours` | other | - | - | no | - | - |
+| `ecl_mow_get_after_rain_stop_setting_auto_resume_delay_time_minutes` | other | - | - | no | - | - |
+| `ecl_mow_get_after_rain_stop_setting_enable_auto_resume` | bool | - | - | no | - | - |
+| `ecl_mow_get_ai_forbidden_zone_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_base_station_use_time` | other | - | - | no | - | - |
+| `ecl_mow_get_bird_view_collection_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_blade_disk_use_time` | other | - | - | no | - | - |
+| `ecl_mow_get_ble_encryption_info_initial_key` | string | - | - | no | - | - |
+| `ecl_mow_get_cellular_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_children_lock` | bool | - | - | no | - | - |
+| `ecl_mow_get_daylight_period_minutes_after_sunrise` | other | - | - | no | - | - |
+| `ecl_mow_get_daylight_period_minutes_before_sunset` | other | - | - | no | - | - |
+| `ecl_mow_get_disable_wifi_roaming` | bool | - | - | no | - | - |
+| `ecl_mow_get_edge_cutting_distance` | other | - | - | no | - | - |
+| `ecl_mow_get_enable_cliff_detection` | bool | - | - | no | - | - |
+| `ecl_mow_get_enable_high_grass_edge_trim` | bool | - | - | no | - | - |
+| `ecl_mow_get_enable_slope_detection` | bool | - | - | no | - | - |
+| `ecl_mow_get_error_code` | other | - | - | no | - | - |
+| `ecl_mow_get_error_list` | string | - | - | no | - | - |
+| `ecl_mow_get_event_code` | other | - | - | no | - | - |
+| `ecl_mow_get_event_list` | string | - | - | no | - | - |
+| `ecl_mow_get_extra_info` | string | - | - | no | - | - |
+| `ecl_mow_get_force_cellular_network` | bool | - | - | no | - | - |
+| `ecl_mow_get_force_single_base_station_mode` | bool | - | - | no | - | - |
+| `ecl_mow_get_home_assistant_config_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_home_assistant_config_passwd` | string | - | - | no | - | - |
+| `ecl_mow_get_internet_connection_mode` | other | - | - | no | - | - |
+| `ecl_mow_get_low_battery_charge_to_resume_level` | other | - | - | no | - | - |
+| `ecl_mow_get_mow_boundary_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_mow_height` | other | - | - | no | - | - |
+| `ecl_mow_get_mow_param_mode` | other | - | - | no | - | - |
+| `ecl_mow_get_mow_spacing` | other | - | - | no | - | - |
+| `ecl_mow_get_mow_speed` | other | - | - | no | - | - |
+| `ecl_mow_get_overnight_auto_resume_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_overnight_auto_resume_time_hour` | other | - | - | no | - | - |
+| `ecl_mow_get_overnight_auto_resume_time_minute` | other | - | - | no | - | - |
+| `ecl_mow_get_power_level` | other | - | - | no | - | - |
+| `ecl_mow_get_rain_return` | bool | - | - | no | - | - |
+| `ecl_mow_get_rain_sensor_reading_response_is_rainy` | bool | - | - | no | - | - |
+| `ecl_mow_get_rain_sensor_reading_response_reading` | other | - | - | no | - | - |
+| `ecl_mow_get_rain_sensor_threshold_lower_limit` | other | - | - | no | - | - |
+| `ecl_mow_get_rain_sensor_threshold_upper_limit` | other | - | - | no | - | - |
+| `ecl_mow_get_sparse_lawn_optimization_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_stuck_escape_level` | other | - | - | no | - | - |
+| `ecl_mow_get_volume` | other | - | - | no | - | - |
+| `ecl_mow_get_weather_config_enable` | bool | - | - | no | - | - |
+| `ecl_mow_get_weather_config_enable_extream_weather_optimize` | bool | - | - | no | - | - |
+| `ecl_mow_get_weather_info_extream_weather_info_url` | string | - | - | no | - | - |
+| `ecl_mow_get_weather_info_has_extream_weather` | bool | - | - | no | - | - |
+| `ecl_mow_get_wifi_signal_strength` | bool | - | - | no | - | - |
+| `ecl_mow_gps_info_base_stations` | string | - | - | no | - | - |
+| `ecl_mow_gps_info_is_valid` | bool | - | - | no | - | - |
+| `ecl_mow_gps_info_robot_is_current_located` | bool | - | - | no | - | - |
+| `ecl_mow_gps_info_robot_is_out_of_boundary` | bool | - | - | no | - | - |
+| `ecl_mow_gps_info_robot_is_valid` | bool | - | - | no | - | - |
+| `ecl_mow_gps_info_robot_position_latitude` | other | - | - | no | - | - |
+| `ecl_mow_gps_info_robot_position_longitude` | other | - | - | no | - | - |
+| `ecl_mow_gps_info_robot_position_positioning_error` | other | - | - | no | - | - |
+| `ecl_mow_gps_info_time` | other | - | - | no | - | - |
+| `ecl_mow_log_upload_status_is_uploading` | bool | - | - | no | - | - |
+| `ecl_mow_log_upload_status_process` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_blade_disk_speed` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_current_mow_spacing` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_edge_cutting_distance` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_main_direction_angle_config_auto_rotate_mode_config_angle_interval` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_main_direction_angle_config_mode` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_main_direction_angle_config_multiple_mode_config_angles` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_main_direction_angle_config_single_mode_config_angle` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_main_direction_angle_current_angle` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_mow_height` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_mow_spacing` | other | - | - | no | - | - |
+| `ecl_mow_main_page_work_param_mow_speed` | other | - | - | no | - | - |
+| `ecl_mow_map_area_clean_area` | other | - | - | no | - | - |
+| `ecl_mow_map_area_is_completed` | bool | - | - | no | - | - |
+| `ecl_mow_map_area_total_area` | other | - | - | no | - | - |
+| `ecl_mow_map_area_type` | other | - | - | no | - | - |
+| `ecl_mow_map_area_work_duration` | other | - | - | no | - | - |
+| `ecl_mow_map_edit_ack_merge_region_ack_error_code` | other | - | - | no | - | - |
+| `ecl_mow_map_edit_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_map_edit_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_map_edit_ack_split_region_ack_error_code` | other | - | - | no | - | - |
+| `ecl_mow_map_get_save_progress` | other | - | - | no | - | - |
+| `ecl_mow_map_status_backup_map_backup_id` | bool | - | - | no | - | - |
+| `ecl_mow_map_status_backup_map_id` | other | - | - | no | - | - |
+| `ecl_mow_map_status_is_able_to_run_build_map` | bool | - | - | no | - | - |
+| `ecl_mow_map_status_is_backing_up_map` | bool | - | - | no | - | - |
+| `ecl_mow_map_status_is_map_detected` | bool | - | - | no | - | - |
+| `ecl_mow_map_status_is_spot_mode_map` | bool | - | - | no | - | - |
+| `ecl_mow_map_status_main_direction_angle` | other | - | - | no | - | - |
+| `ecl_mow_map_status_map_id` | other | - | - | no | - | - |
+| `ecl_mow_map_status_map_number` | other | - | - | no | - | - |
+| `ecl_mow_map_status_map_state` | other | - | - | no | - | - |
+| `ecl_mow_map_status_spot_mode_map_number` | other | - | - | no | - | - |
+| `ecl_mow_max_rain_sensor_threshold` | other | - | - | no | - | - |
+| `ecl_mow_min_rain_sensor_threshold` | other | - | - | no | - | - |
+| `ecl_mow_mission_status_back_to_station_reason` | other | - | - | no | - | - |
+| `ecl_mow_mission_status_has_error` | bool | - | - | no | - | - |
+| `ecl_mow_mission_status_is_data_conversion_in_progress` | bool | - | - | no | - | - |
+| `ecl_mow_mission_status_is_robot_navi_located` | bool | - | - | no | - | - |
+| `ecl_mow_mission_status_is_saving_data` | bool | - | - | no | - | - |
+| `ecl_mow_mission_status_is_upgrading` | bool | - | - | no | - | - |
+| `ecl_mow_mission_status_mission` | other | - | - | no | - | - |
+| `ecl_mow_mission_status_power_mode` | other | - | - | no | - | - |
+| `ecl_mow_mission_status_state` | other | - | - | no | - | - |
+| `ecl_mow_mission_status_sub_mission` | other | - | - | no | - | - |
+| `ecl_mow_multi_map_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_multi_map_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_multi_map_create_backup_response_error_code` | other | - | - | no | - | - |
+| `ecl_mow_multi_map_create_backup_response_need_delete_number` | other | - | - | no | - | - |
+| `ecl_mow_multi_map_create_backup_response_total_number` | other | - | - | no | - | - |
+| `ecl_mow_multi_map_update_backup_response_error_code` | other | - | - | no | - | - |
+| `ecl_mow_ota_cmd_ack_ota_status` | other | - | - | no | - | - |
+| `ecl_mow_ota_cmd_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_ota_cmd_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_ota_cmd_ack_type` | other | - | - | no | - | - |
+| `ecl_mow_remote_control_ack_error_code` | other | - | - | no | - | - |
+| `ecl_mow_remote_control_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_remote_control_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_schedule_ack_cmd_type` | other | - | - | no | - | - |
+| `ecl_mow_schedule_ack_code` | other | - | - | no | - | - |
+| `ecl_mow_schedule_ack_schedule_list` | string | - | - | no | - | - |
+| `ecl_mow_schedule_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_end_time_hour` | other | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_end_time_minute` | other | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_exist` | bool | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_item_id` | other | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_shift_id` | other | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_start_time_hour` | other | - | - | no | - | - |
+| `ecl_mow_schedule_upcoming_chedule_start_time_minute` | other | - | - | no | - | - |
+| `ecl_mow_upload_log_ack_ret` | other | - | - | no | - | - |
+| `ecl_mow_upload_log_ack_seq` | other | - | - | no | - | - |
+| `ecl_mow_video_stream_cmd_response_cmd_type` | other | - | - | no | - | - |
+| `ecl_mow_video_stream_cmd_response_generate_pin_salt_result_pin_salt` | string | - | - | no | - | - |
+| `ecl_mow_video_stream_cmd_response_get_pin_salt_result_pin_salt` | string | - | - | no | - | - |
+| `ecl_mow_video_stream_cmd_response_ret` | other | - | - | no | - | - |
+| `ecl_mow_video_stream_cmd_response_verify_pin_salt_result_pin_salt` | bool | - | - | no | - | - |
+| `ecl_mow_video_stream_status_has_pin_code` | bool | - | - | no | - | - |
+| `ecl_mow_video_stream_status_is_enabled` | bool | - | - | no | - | - |
+| `ecl_mow_video_stream_status_is_in_enable_procedure` | bool | - | - | no | - | - |
+| `ecl_mow_work_mode_map_mode` | other | - | - | no | - | - |
+| `ecl_mow_work_mode_move_mode` | other | - | - | no | - | - |
+| `ecl_mow_work_mode_mow_mode` | other | - | - | no | - | - |
+| `ecl_support_function` | string | - | - | no | - | - |
+| `ecl_support_siri` | other | - | - | no | - | - |
+
+### Settings of T2880B
 
 rw 0 / ro 280
 
@@ -4756,13 +5047,14 @@ rw 36 / ro 82
 
 ### Settings of T814X eufyCam C37
 
-rw 39 / ro 90
+rw 39 / ro 91
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
 | `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
 | `add_device_model_config` | string | - | - | no | - | - |
 | `ai_empower` | other | - | - | no | - | - |
+| `ai_support_service_access_switch` | bool | - | - | no | - | - |
 | `ai_tracking_status` | bool | - | - | yes | switch | - |
 | `arming_cust_mode_config` | string | - | - | no | - | - |
 | `arming_geofence_config` | string | - | - | no | - | - |
@@ -6176,12 +6468,13 @@ rw 39 / ro 104
 
 ### Settings of T8172 eufyCam S4
 
-rw 52 / ro 116
+rw 52 / ro 117
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
 | `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=4, positionNum=8, sideNum=6, zoneHeight=720, zoneWidth=1280 |
 | `ai_empower` | other | - | - | no | - | - |
+| `ai_support_service_access_switch` | bool | - | - | no | - | - |
 | `ai_tracking_status` | bool | - | - | yes | switch | - |
 | `aic_activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
 | `alarm_tones_mode` | enum | 1, 2, 3 | - | yes | select | 1=Alarm Tone1, 2=Alarm Tone2, 3=Alarm Tone3 |
@@ -6323,6 +6616,180 @@ rw 52 / ro 116
 | `reset_device_mode` | bool | - | - | no | - | - |
 | `sdk_model_config` | string | - | - | no | - | - |
 | `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=4, positionNum=2, sideNum=4, zoneHeight=720, zoneWidth=1280 |
+| `setting_model_config` | string | - | - | no | - | - |
+| `smart_lock_night_vision_optimization` | bool | - | - | yes | switch | - |
+| `solar_intensity` | enum | 0, 1, 2, 3 | - | no | - | 0=None, 1=Weak, 2=Good, 3=Excellent |
+| `solar_panel_connected_status` | bool | - | - | no | - | - |
+| `speaker_on_off` | bool | - | - | yes | switch | - |
+| `speaker_volume` | range | 1..100 step 1 | % | yes | slider | - |
+| `spotlight_brightness_level` | range | 0..100 step 1 | - | yes | slider | - |
+| `spotlight_switch` | bool | - | - | yes | switch | - |
+| `spotlight_switch_status_relate` | bool | - | - | no | - | - |
+| `support_platform_v2` | bool | - | - | no | - | - |
+| `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
+| `switching_notification` | flags | any of 0, 1 | - | yes | toggles | 0=Switch modes by schedule, 1=Switch modes from app |
+| `time_format_set` | enum | 0, 1 | - | yes | select | 0=12-hour, 1=24-hour |
+| `timezone_set` | string | - | - | yes | select | - |
+| `trigger_interval_time` | range | 5..120 step 1 | s | yes | slider | - |
+| `video_camera_count` | range | 1..2 step 1 | - | no | - | - |
+| `video_clip_length` | range | 10..120 step 1 | s | yes | slider | - |
+| `video_intercom_audio_type` | range | 0..100 step 1 | - | no | - | - |
+| `video_intercom_duplex` | range | 0..2 step 1 | - | no | - | - |
+| `video_mirror_mode_set` | enum | 0, 1, 2, 3 | - | yes | select | 0=Normal, 1=Rotated 180°, 2=Mirror, 3=Flipped vertically |
+| `video_setting_flickers_adjustment` | enum | 0, 1, 2 | - | yes | select | 0=Off, 1=50 Hz, 2=60 Hz |
+| `video_setting_image_effect_set` | string | - | - | no | - | - |
+| `video_watch_view_mode` | other | - | - | no | - | - |
+| `watermark_set` | enum | 0, 1, 2 | - | yes | select | 0=Off, 1=Timestamp, 2=Timestamp and logo |
+| `working_days` | range | 10..120 step 1 | - | no | - | - |
+
+### Settings of T8172E
+
+rw 51 / ro 116
+
+| key | kind | values or range | unit | writable | control | labels |
+|---|---|---|---|---|---|---|
+| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=4, positionNum=8, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `ai_empower` | other | - | - | no | - | - |
+| `ai_tracking_status` | bool | - | - | yes | switch | - |
+| `aic_activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `alarm_tones_mode` | enum | 1, 2, 3 | - | yes | select | 1=Alarm Tone1, 2=Alarm Tone2, 3=Alarm Tone3 |
+| `anti_theft_detection_switch` | bool | - | - | yes | switch | - |
+| `arming_cust_mode_config` | string | - | - | no | - | - |
+| `arming_modedetail_alarm_rules` | string | - | - | no | - | - |
+| `arming_modedetail_devices_rules` | string | - | - | no | - | - |
+| `arming_schedule_config` | string | - | - | no | - | - |
+| `arming_selected_mode` | range | 0..10 step 1 | - | no | - | - |
+| `arming_support_arming` | bool | - | - | no | - | - |
+| `arming_support_custom_mode` | bool | - | - | no | - | - |
+| `arming_support_geofence` | bool | - | - | no | - | - |
+| `arming_support_off_mode` | bool | - | - | no | - | - |
+| `arming_support_privacy` | bool | - | - | no | - | - |
+| `arming_support_query_working_mode` | bool | - | - | no | - | - |
+| `arming_support_show_user_name` | bool | - | - | no | - | - |
+| `arming_working_mode` | other | - | - | no | - | - |
+| `audio_recording_on_off` | bool | - | - | yes | switch | - |
+| `auto_cruise_schedule_list` | string | - | - | no | - | - |
+| `automation_config` | string | - | - | no | - | - |
+| `automation_detect_trigger_type` | enum | 0, 1, 2, 4 | - | no | - | 0=Human Detection, 1=Pet, 2=Vehicle, 4=Detected motion |
+| `battery_value` | string | - | - | no | - | - |
+| `camera_gun_ball_linkage_switch` | bool | - | - | yes | switch | - |
+| `camera_on_off` | bool | - | - | yes | switch | - |
+| `camera_snapshot_setting` | string | - | - | no | - | - |
+| `change_wifi_is_check_same_lan` | bool | - | - | no | - | - |
+| `change_wifi_is_press_sync` | bool | - | - | no | - | - |
+| `change_wifi_is_support` | bool | - | - | no | - | - |
+| `charging_status` | string | - | - | no | - | - |
+| `cloud_storage_support_show_device` | bool | - | - | no | - | - |
+| `cloud_storage_support_trail` | bool | - | - | no | - | - |
+| `detected_events` | range | 10..120 step 1 | - | no | - | - |
+| `detection_sensitivity` | range | 1..7 step 1 | - | yes | slider | - |
+| `device_ability_data` | other | - | - | no | - | - |
+| `device_charging_mode` | other | - | - | no | - | - |
+| `device_cloud_storage_status` | other | - | - | no | - | - |
+| `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
+| `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
+| `device_continuous_schedule_list` | string | - | - | no | - | - |
+| `device_event_create_switch` | bool | - | - | yes | switch | - |
+| `device_event_recording_time_config` | string | - | - | no | - | - |
+| `device_is_battery_device` | bool | - | - | no | - | - |
+| `device_is_online` | bool | - | - | no | - | - |
+| `device_linkage_tracking_bypass` | string | - | - | no | - | - |
+| `device_model` | string | - | - | no | - | - |
+| `device_motion_detection` | enum | 0, 1, 2, 3, 4 | - | no | - | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
+| `device_motion_detection__v1` | enum | 0, 1, 2, 3, 4, 7 | - | no | - | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions, 7=Vehicle Recognition |
+| `device_motion_detection__v2` | enum | 1, 2, 3, 4 | - | no | - | 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
+| `device_multiple_bridge_ap_type` | other | - | - | no | - | - |
+| `device_multiple_bridge_connect_fail_flag` | bool | - | - | no | - | - |
+| `device_multiple_bridge_connected_ssid` | string | - | - | no | - | - |
+| `device_multiple_bridge_mode` | enum | 0, 2 | - | yes | select | 0=Auto, 2=Router |
+| `device_multiple_bridge_style__v1` | string | - | - | no | - | - |
+| `device_multiple_bridge_style__v2` | string | - | - | no | - | - |
+| `device_multiple_bridge_switch` | bool | - | - | yes | switch | - |
+| `device_name` | string | - | - | no | - | - |
+| `device_power_supply_mode` | other | - | - | no | - | - |
+| `device_pre_recording_switch` | bool | - | - | yes | switch | - |
+| `device_query_event_retry_time` | other | - | - | no | - | - |
+| `device_query_event_timeout` | other | - | - | no | - | - |
+| `device_sensor_count` | string | - | - | no | - | - |
+| `device_serial_number` | string | - | - | no | - | - |
+| `device_set_alarm_light_type` | enum | 0, 1 | - | yes | select | 0=Spotlight flashing, 1=Red and blue lights flashing |
+| `device_silent_ota_switch` | bool | - | - | yes | switch | - |
+| `device_snooze_time` | enum | 0, 1, 2, 3, 4, -1 | - | yes | select | -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours |
+| `device_status` | other | - | - | no | - | - |
+| `device_storage_medium` | string | - | - | no | - | - |
+| `device_storage_type` | enum | 0 | - | no | - | 0=Local |
+| `device_storage_type__v1` | enum | 0, 2 | - | no | - | 0=Local, 2=NAS |
+| `device_storage_type__v2` | enum | 0, 1, 2 | - | no | - | 0=Local, 1=Cloud, 2=NAS |
+| `device_wifi_name` | string | - | - | no | - | - |
+| `device_wifi_signal_strength` | string | - | - | no | - | - |
+| `device_wifi_signal_strength_level` | other | - | - | no | - | - |
+| `entry_activity_zone_condition` | other | - | - | no | - | - |
+| `firmware_main_version` | string | - | - | no | - | - |
+| `firmware_main_version_time` | string | - | - | no | - | - |
+| `gesture_control_quick_focus_tap_switch` | bool | - | - | no | - | - |
+| `gesture_control_swipe_control_switch` | bool | - | - | no | - | - |
+| `get_device_old_p2p_did` | bool | - | - | no | - | - |
+| `hb_connect_is_connected` | string | - | - | no | - | - |
+| `hb_connect_support_version` | string | - | - | no | - | - |
+| `home_card_show_video_playback` | bool | - | - | no | - | - |
+| `homebase_connect_support` | bool | - | - | no | - | - |
+| `ip_address` | string | - | - | no | - | - |
+| `is_connect_webrtc` | other | - | - | no | - | - |
+| `is_connected_solar_panel` | other | - | - | no | - | - |
+| `is_device_upgrade` | string | - | - | no | - | - |
+| `is_support_dynamic_privacy_zone` | bool | - | - | no | - | - |
+| `is_support_multi_live_stream` | bool | - | - | no | - | - |
+| `is_support_multiple_bridge` | bool | - | - | no | - | - |
+| `is_support_multiple_bridge__v1` | bool | - | - | no | - | - |
+| `is_support_multiple_bridge__v2` | bool | - | - | no | - | - |
+| `is_support_online_change_wifi` | bool | - | - | no | - | - |
+| `is_support_silent_ota_switch` | bool | - | - | no | - | - |
+| `is_support_webrtc` | bool | - | - | no | - | - |
+| `led_on_off` | bool | - | - | yes | switch | - |
+| `live_bottom_hor_toolbar_list` | enum | 0, 4, 3, 1, 2 | - | no | - | 0=Record, 1=Screenshot, 2=Speaker, 3=Pantili, 4=Sound |
+| `live_bottom_toolbar_list` | enum | 0, 4, 2, 19, 13, 1, 18, 7, 8, 9, 6 | - | no | - | 0=Record, 1=Screenshot, 13=Spotlight, 18=PTZ Linkage, 19=PTZ Control Entrance, 2=Speaker, 4=Sound, 6=Roundlook, 7=AI Tracking, 8=Auto Night Vision, 9=Playback |
+| `live_ptz_toolbar_list` | enum | 0, 1, 2 | - | no | - | 0=Preset, 1=Control, 2=Panorama |
+| `live_streaming_resolution` | enum | 0, 4, 5, 2, 6 | - | yes | select | 0=Auto, 2=Full HD(1080P), 4=Ultra 4K, 5=2K HD, 6=HD (720P) |
+| `live_streaming_resolution__v1` | enum | 0, 4, 5, 2, 6 | - | no | - | 0=Auto, 2=Full HD(1080P), 4=Ultra 4K, 5=2K HD, 6=HD (720P) |
+| `live_support_long_time_watch` | bool | - | - | no | - | - |
+| `live_top_hor_toolbar_list` | enum | 0, 1 | - | no | - | 0=Alarm, 1=Setting |
+| `live_top_toolbar_list` | enum | 0, 1 | - | no | - | 0=Alarm, 1=Setting |
+| `mac_address` | string | - | - | no | - | - |
+| `microphone_on_off` | bool | - | - | yes | switch | - |
+| `montion_detection_ui_show_type` | string | - | - | no | - | - |
+| `motion_activated_light_setting` | string | - | - | no | - | - |
+| `motion_detection_status` | bool | - | - | yes | switch | - |
+| `motion_stop_end_early` | bool | - | - | yes | switch | - |
+| `multi_detection_sensitivity` | string | - | - | no | - | - |
+| `nas_select_video_type` | enum | 0 | - | no | - | 0=Event |
+| `nas_select_video_type__v1` | enum | 0, 1 | - | no | - | 0=Event, 1=Continue recording |
+| `nas_stream_switch` | bool | - | - | yes | switch | - |
+| `nightvision_image_aiisp_enhancement_switch` | bool | - | - | yes | switch | - |
+| `nightvision_supply_light_mode` | enum | 0, 1, 2, 3 | - | yes | select | 0=Off (infrared), 1=Off, 2=Spotlight, 3=Infrared |
+| `nightvision_type` | enum | 7, 10, 0 | - | yes | select | 0=Disable, 10=Infrared, 7=Spotlights |
+| `nightvision_type_new` | enum | 102, 103, 100 | - | yes | select | 100=Off, 102=Infrared, 103=Spotlights |
+| `notification_ai_face_recongnize_switch` | bool | - | - | yes | switch | - |
+| `notification_ai_motion_switch` | bool | - | - | yes | switch | - |
+| `notification_ai_person_switch` | bool | - | - | yes | switch | - |
+| `notification_ai_pet_switch` | bool | - | - | yes | switch | - |
+| `notification_ai_vehicle_switch` | bool | - | - | yes | switch | - |
+| `notification_type` | enum | 0, 1, 2 | - | yes | select | 0=Most Efficient, 1=Full Effect, 2=Include Thumbnail |
+| `ordered_trigger_actions` | enum | 0, 1, 2, 3 | - | no | - | 0=Record, 1=Push, 2=Camera alarm, 3=Light alarm |
+| `p2p_ping_interval` | other | - | ms | no | - | - |
+| `playback_play_speed` | enum | 0, 1, 2, 3, 2 | - | no | - | 0=2x, 1=4x, 2=2x, 3=16x |
+| `player_model_config` | string | - | - | no | - | - |
+| `power_charge_mode` | enum | 0, 1 | - | yes | select | 0=Battery, 1=External Solar Panel |
+| `power_manager_mode` | enum | 0, 1, 3 | - | yes | select | 0=Optimal battery life, 1=Optimal surveillance, 3=Custom recording |
+| `power_manager_mode__v1` | enum | 1, 3 | - | yes | select | 1=Optimal surveillance, 3=Custom recording |
+| `power_source_mode` | enum | 0, 1, 2, 3, 4, 5, 8, 12 | - | no | - | 0=Not charging, 1=USB charging, 12=External and built-in solar charging, 2=Not charging, 3=AC charging (doorbell), 4=Built-in solar charging, 5=USB and built-in solar charging, 8=External solar panel |
+| `preset_positions_calibrate_time` | other | - | - | no | - | - |
+| `ptz_turn_speed` | range | 1..5 step 1 | - | yes | slider | - |
+| `record_resolution` | enum | 4, 5, 2, 6 | - | yes | select | 2=Full HD(1080P), 4=Ultra 4K, 5=2K HD, 6=HD (720P) |
+| `record_resolution__v1` | enum | 0, 4, 5, 2, 6 | - | yes | select | 0=Auto, 2=Full HD(1080P), 4=4K Ultra, 5=2K HD, 6=720P |
+| `recording_number` | range | 10..120 step 1 | - | no | - | - |
+| `reset_device_mode` | bool | - | - | no | - | - |
+| `sdk_model_config` | string | - | - | no | - | - |
+| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=2, positionNum=2, sideNum=4, zoneHeight=720, zoneWidth=1280 |
 | `setting_model_config` | string | - | - | no | - | - |
 | `smart_lock_night_vision_optimization` | bool | - | - | yes | switch | - |
 | `solar_intensity` | enum | 0, 1, 2, 3 | - | no | - | 0=None, 1=Weak, 2=Good, 3=Excellent |
@@ -6500,7 +6967,7 @@ rw 43 / ro 99
 
 ### Settings of T8174 eufyCam E52
 
-rw 47 / ro 110
+rw 46 / ro 112
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -6547,6 +7014,7 @@ rw 47 / ro 110
 | `device_continuous_schedule_list` | string | - | - | no | - | - |
 | `device_event_create_switch` | bool | - | - | yes | switch | - |
 | `device_event_recording_time_config` | string | - | - | no | - | - |
+| `device_event_thumb_process_type` | other | - | - | no | - | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
 | `device_is_online` | bool | - | - | no | - | - |
 | `device_linkage_tracking_bypass` | string | - | - | no | - | - |
@@ -6559,7 +7027,6 @@ rw 47 / ro 110
 | `device_multiple_bridge_mode` | enum | 0, 1, 2 | - | yes | select | 0=Auto, 1=HomeBase, 2=Router |
 | `device_multiple_bridge_switch` | bool | - | - | yes | switch | - |
 | `device_name` | string | - | - | no | - | - |
-| `device_pre_recording_switch` | bool | - | - | yes | switch | - |
 | `device_query_event_retry_time` | other | - | - | no | - | - |
 | `device_query_event_timeout` | other | - | - | no | - | - |
 | `device_sensor_count` | string | - | - | no | - | - |
@@ -6628,6 +7095,7 @@ rw 47 / ro 110
 | `power_manager_mode` | enum | 0, 1, 3 | - | yes | select | 0=Optimal battery life, 1=Optimal surveillance, 3=Custom recording |
 | `power_manager_mode__v1` | enum | 1, 3 | - | yes | select | 1=Optimal surveillance, 3=Custom recording |
 | `power_source_mode` | enum | 0, 1, 2, 3, 4, 5, 8, 12 | - | no | - | 0=Not charging, 1=USB charging, 12=External and built-in solar charging, 2=Not charging, 3=AC charging (doorbell), 4=Built-in solar charging, 5=USB and built-in solar charging, 8=External solar panel |
+| `preset_position_hide_picture_zoom` | bool | - | - | no | - | - |
 | `preset_positions_calibrate_time` | other | - | - | no | - | - |
 | `ptz_turn_speed` | range | 1..5 step 1 | - | yes | slider | - |
 | `record_resolution` | enum | 4, 5, 2, 6 | - | yes | select | 2=Full HD(1080P), 4=Ultra 4K, 5=2K HD, 6=HD (720P) |
@@ -7563,12 +8031,13 @@ rw 20 / ro 62
 
 ### Settings of T8210 Video Doorbell 2K
 
-rw 28 / ro 56
+rw 27 / ro 60
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
-| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=1, positionNum=0, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=1, positionNum=0, sideNum=6, zoneHeight=600, zoneWidth=800 |
 | `ai_empower` | other | - | - | no | - | - |
+| `arming_schedule_config` | string | - | - | no | - | - |
 | `audio_recording_on_off` | bool | - | - | yes | switch | - |
 | `automation_config` | string | - | - | no | - | - |
 | `automation_config__v1` | string | - | - | no | - | - |
@@ -7583,6 +8052,7 @@ rw 28 / ro 56
 | `detection_sensitivity` | range | 1..5 step 1 | - | yes | slider | - |
 | `detection_type_set` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
 | `detection_type_set__v1` | flags | any of 0, 1, 2, 3, 4 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
+| `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet Detection, 4=All Other Motions, 7=Vehicle Recognition |
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `device_charging_mode` | other | - | - | no | - | - |
@@ -7619,12 +8089,13 @@ rw 28 / ro 56
 | `live_support_screenshot` | bool | - | - | no | - | - |
 | `live_top_hor_toolbar_list` | enum | 1 | - | no | - | 1=Setting |
 | `live_top_toolbar_list` | enum | 1 | - | no | - | 1=Setting |
-| `microphone_on_off` | bool | - | - | yes | switch | - |
 | `montion_detection_ui_show_type` | string | - | - | no | - | - |
 | `motion_detection_status` | bool | - | - | yes | switch | - |
 | `motion_stop_end_early` | bool | - | - | yes | switch | - |
 | `need_merge_quickresponse_list` | bool | - | - | no | - | - |
 | `nightvision_type` | bool | - | - | yes | switch | - |
+| `notification_ai_doorbell_pressed_switch` | bool | - | - | no | - | - |
+| `notification_ai_motion_switch` | bool | - | - | no | - | - |
 | `notification_jump_to` | enum | 0, 1 | - | no | - | 0=History event, 1=Live view |
 | `notification_motion_alert` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8 | - | no | - | 0=Default, 1=Silent, 2=Bell, 3=Change, 4=Ding, 5=Notify, 6=Security, 7=Success, 8=Type |
 | `notification_motion_onoff` | bool | - | - | no | - | - |
@@ -7635,10 +8106,10 @@ rw 28 / ro 56
 | `power_manager_mode` | enum | 0, 1, 2, 3 | - | yes | select | 0=Optimal battery life, 1=Optimal surveillance, 2=Balanced surveillance, 3=Custom recording |
 | `power_source_mode` | enum | 0, 1, 2, 3, 4, 5, 8, 12 | - | no | - | 0=Not charging, 1=USB charging, 12=External and built-in solar charging, 2=Not charging, 3=AC charging (doorbell), 4=Built-in solar charging, 5=USB and built-in solar charging, 8=External solar panel |
 | `quickresponse_show_config` | bool | - | - | no | - | - |
-| `record_resolution` | enum | 5, 2 | - | yes | select | 2=Full HD(1080P), 5=2K HD |
 | `recording_number` | other | - | - | no | - | - |
 | `reset_device_mode` | bool | - | - | no | - | - |
-| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=2, positionNum=0, sideNum=4, zoneHeight=600, zoneWidth=800 |
+| `setting_model_config` | string | - | - | no | - | - |
 | `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
 | `trigger_interval_time` | range | 2..60 step 1 | s | yes | slider | - |
@@ -7654,12 +8125,13 @@ rw 28 / ro 56
 
 ### Settings of T8210C
 
-rw 28 / ro 48
+rw 26 / ro 54
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
-| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=1, positionNum=0, sideNum=6, zoneHeight=600, zoneWidth=800 |
 | `ai_empower` | other | - | - | no | - | - |
+| `arming_schedule_config` | string | - | - | no | - | - |
 | `audio_recording_on_off` | bool | - | - | yes | switch | - |
 | `battery_temperature_value` | string | - | - | no | - | - |
 | `battery_value` | string | - | - | no | - | - |
@@ -7675,12 +8147,14 @@ rw 28 / ro 48
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 1..26 step 1 | - | yes | slider | - |
+| `device_chime_type` | enum | 0, 1 | - | no | - | 0=Mechanical, 1=Digital |
 | `device_existing_chime_time` | range | 0..20 step 1 | - | yes | slider | - |
 | `device_indoor_chime_switch` | bool | - | - | yes | switch | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
 | `device_is_online` | bool | - | - | no | - | - |
 | `device_model` | string | - | - | no | - | - |
 | `device_name` | string | - | - | no | - | - |
+| `device_power_supply_mode` | other | - | - | no | - | - |
 | `device_serial_number` | string | - | - | no | - | - |
 | `device_silent_ota_switch` | bool | - | - | yes | switch | - |
 | `device_snooze_time` | enum | -1, 0, 1, 2, 3, 4,  | - | yes | select | =, -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours |
@@ -7704,12 +8178,13 @@ rw 28 / ro 48
 | `live_support_screenshot` | bool | - | - | no | - | - |
 | `live_top_hor_toolbar_list` | enum | 1 | - | no | - | 1=Setting |
 | `live_top_toolbar_list` | enum | 1 | - | no | - | 1=Setting |
-| `microphone_on_off` | bool | - | - | yes | switch | - |
 | `montion_detection_ui_show_type` | string | - | - | no | - | - |
 | `motion_detection_status` | bool | - | - | yes | switch | - |
 | `motion_stop_end_early` | bool | - | - | yes | switch | - |
 | `need_merge_quickresponse_list` | bool | - | - | no | - | - |
 | `nightvision_type` | bool | - | - | yes | switch | - |
+| `notification_ai_doorbell_pressed_switch` | bool | - | - | no | - | - |
+| `notification_ai_motion_switch` | bool | - | - | no | - | - |
 | `notification_jump_to` | enum | 0, 1 | - | no | - | 0=History event, 1=Live view |
 | `notification_motion_alert` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8 | - | no | - | 0=Default, 1=Silent, 2=Bell, 3=Change, 4=Ding, 5=Notify, 6=Security, 7=Success, 8=Type |
 | `notification_motion_onoff` | bool | - | - | no | - | - |
@@ -7721,8 +8196,8 @@ rw 28 / ro 48
 | `record_resolution` | enum | 5, 2 | - | yes | select | 2=Full HD(1080P), 5=2K HD |
 | `recording_number` | other | - | - | no | - | - |
 | `reset_device_mode` | bool | - | - | no | - | - |
-| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=720, zoneWidth=1280 |
-| `speaker_on_off` | bool | - | - | yes | switch | - |
+| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=4, zoneHeight=600, zoneWidth=800 |
+| `setting_model_config` | string | - | - | no | - | - |
 | `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
 | `trigger_interval_time` | range | 2..60 step 1 | s | yes | slider | - |
@@ -7737,12 +8212,13 @@ rw 28 / ro 48
 
 ### Settings of T8213 Video Doorbell Dual S330
 
-rw 35 / ro 63
+rw 32 / ro 76
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
-| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=600, zoneWidth=800 |
 | `ai_empower` | other | - | - | no | - | - |
+| `arming_schedule_config` | string | - | - | no | - | - |
 | `audio_recording_on_off` | bool | - | - | yes | switch | - |
 | `automation_config` | string | - | - | no | - | - |
 | `automation_detect_trigger_type` | enum | 0, 4 | - | no | - | 0=Human Detection, 4=Detected motion |
@@ -7752,27 +8228,29 @@ rw 35 / ro 63
 | `camera_on_off` | bool | - | - | yes | switch | - |
 | `charging_status` | string | - | - | no | - | - |
 | `detected_events` | other | - | - | no | - | - |
-| `detection_loitering_detection_length` | enum | 0, 1, 2, 3, 4, 5 | - | yes | select | 0=15 s, 1=20 s, 2=25 s, 3=30 s, 4=45 s, 5=60 s |
-| `detection_loitering_detection_range` | enum | 0, 1, 2, 3, 4 | - | yes | select | 0=Within 2 ft, 1=Within 4 ft, 2=Within 6 ft, 3=Within 8 ft, 4=Within 10 ft |
-| `detection_loitering_detection_switch` | bool | - | - | yes | switch | - |
-| `detection_radar_false_triggers` | other | - | - | no | - | - |
-| `detection_radar_mode` | enum | 0, 1 | - | yes | select | 0=Standard, 1=Advanced |
+| `detection_loitering_detection_length` | enum | 0, 1, 2, 3, 4, 5 | - | no | - | 0=15 s, 1=20 s, 2=25 s, 3=30 s, 4=45 s, 5=60 s |
+| `detection_loitering_detection_range` | enum | 0, 1, 2, 3, 4 | - | no | - | 0=Within 2 ft, 1=Within 4 ft, 2=Within 6 ft, 3=Within 8 ft, 4=Within 10 ft |
+| `detection_loitering_detection_switch` | bool | - | - | no | - | - |
+| `detection_radar_mode` | string | - | - | no | - | - |
 | `detection_radar_sensitivity_advanced` | string | - | - | no | - | - |
 | `detection_radar_sensitivity_standard` | string | - | - | no | - | - |
 | `detection_type_set` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
 | `detection_type_set__v1` | flags | any of 0, 1, 2, 3, 4 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
+| `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet Detection, 4=All Other Motions, 7=Vehicle Recognition |
 | `device_ability_data` | other | - | - | no | - | - |
+| `device_agree_face_recognition_switch` | bool | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `device_charging_mode` | other | - | - | no | - | - |
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 1..26 step 1 | - | yes | slider | - |
 | `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_type` | enum | 0, 1 | - | no | - | 0=Mechanical, 1=Digital |
 | `device_delivered_guard_switch` | bool | - | - | yes | switch | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
 | `device_event_thumb_process_type` | other | - | - | no | - | - |
 | `device_existing_chime_time` | range | 0..20 step 1 | - | yes | slider | - |
-| `device_familiar_faces_detection_switch` | bool | - | - | no | - | - |
+| `device_familiar_faces_detection_switch` | bool | - | - | yes | switch | - |
 | `device_indoor_chime_switch` | bool | - | - | yes | switch | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
 | `device_is_online` | bool | - | - | no | - | - |
@@ -7781,9 +8259,12 @@ rw 35 / ro 63
 | `device_name` | string | - | - | no | - | - |
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | yes | switch | - |
-| `device_packages_live_check_swich` | bool | - | - | yes | switch | - |
+| `device_packages_init_guide_status` | bool | - | - | no | - | - |
+| `device_packages_live_check_switch` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
+| `device_power_supply_mode` | other | - | - | no | - | - |
+| `device_ring_auto_response` | string | - | - | no | - | - |
 | `device_serial_number` | string | - | - | no | - | - |
 | `device_silent_ota_switch` | bool | - | - | yes | switch | - |
 | `device_snooze_time` | enum | -1, 0, 1, 2, 3, 4,  | - | yes | select | =, -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours |
@@ -7793,6 +8274,7 @@ rw 35 / ro 63
 | `device_wifi_signal_strength_level` | other | - | - | no | - | - |
 | `firmware_main_version` | string | - | - | no | - | - |
 | `is_device_upgrade` | bool | - | - | no | - | - |
+| `is_support_main_auxiliary_camera` | bool | - | - | no | - | - |
 | `is_support_silent_ota_switch` | bool | - | - | no | - | - |
 | `led_on_off` | bool | - | - | yes | switch | - |
 | `live_bottom_hor_toolbar_list` | enum | 0, 1, 15, 4, 2 | - | no | - | 0=Record, 1=Screenshot, 15=Reply, 2=Speaker, 4=Sound |
@@ -7809,6 +8291,8 @@ rw 35 / ro 63
 | `motion_stop_end_early` | bool | - | - | yes | switch | - |
 | `need_merge_quickresponse_list` | bool | - | - | no | - | - |
 | `nightvision_type` | bool | - | - | yes | switch | - |
+| `notification_ai_doorbell_pressed_switch` | bool | - | - | no | - | - |
+| `notification_ai_motion_switch` | bool | - | - | no | - | - |
 | `notification_jump_to` | enum | 0, 1 | - | no | - | 0=History event, 1=Live view |
 | `notification_motion_alert` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8 | - | no | - | 0=Default, 1=Silent, 2=Bell, 3=Change, 4=Ding, 5=Notify, 6=Security, 7=Success, 8=Type |
 | `notification_motion_onoff` | bool | - | - | no | - | - |
@@ -7817,14 +8301,15 @@ rw 35 / ro 63
 | `notification_ring_onoff` | bool | - | - | no | - | - |
 | `notification_type` | enum | 0, 1, 2 | - | no | - | 0=Most Efficient, 1=Full Effect, 2=Include Thumbnail |
 | `player_hide_live_streaming_resolution` | bool | - | - | no | - | - |
-| `porch_activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
-| `porch_set_ignore_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `porch_activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=600, zoneWidth=800 |
+| `porch_set_ignore_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=1, positionNum=4, sideNum=6, zoneHeight=600, zoneWidth=800 |
 | `power_manager_mode` | enum | 0, 1, 2, 3 | - | yes | select | 0=Optimal battery life, 1=Optimal surveillance, 2=Balanced surveillance, 3=Custom recording |
 | `power_source_mode` | enum | 0, 1, 2, 3, 4, 5, 8, 12 | - | no | - | 0=Not charging, 1=USB charging, 12=External and built-in solar charging, 2=Not charging, 3=AC charging (doorbell), 4=Built-in solar charging, 5=USB and built-in solar charging, 8=External solar panel |
 | `recording_number` | other | - | - | no | - | - |
 | `reset_device_mode` | bool | - | - | no | - | - |
-| `set_ignore_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
-| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `set_ignore_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=1, positionNum=4, sideNum=6, zoneHeight=600, zoneWidth=800 |
+| `set_privacy_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=4, sideNum=4, zoneHeight=600, zoneWidth=800 |
+| `setting_model_config` | string | - | - | no | - | - |
 | `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
 | `trigger_interval_time` | range | 2..60 step 1 | s | yes | slider | - |
@@ -7833,16 +8318,16 @@ rw 35 / ro 63
 | `video_intercom_audio_type` | other | - | - | no | - | - |
 | `video_intercom_duplex` | other | - | - | no | - | - |
 | `video_quality_encode_format` | enum | 0, 1 | - | yes | select | 0=High, 1=Low |
+| `video_quality_hdr_switch` | bool | - | - | yes | switch | - |
 | `video_quality_streaming_smart_displays` | enum | 0, 1 | - | yes | select | 0=Smartphone first, 1=Smart display first |
-| `video_settings_led_activate_time` | enum | 0, 1 | - | yes | select | 0=At Night, 1=All Day |
 | `video_watch_view_mode` | enum | 5, 9 | - | no | - | 5=Main camera, lower right, 9=Second camera, lower right |
-| `view_mode` | enum | 0, 1, 2, 3, 4 | - | yes | select | 0=Split-view mode, 1=Picture-in-picture, top left, 2=Picture-in-picture, top right, 3=Picture-in-picture, bottom left, 4=Picture-in-picture, bottom right |
+| `watch_view_mode` | string | - | - | no | - | - |
 | `watermark_set` | bool | - | - | yes | switch | - |
 | `working_days` | other | - | - | no | - | - |
 
 ### Settings of T8214 Video Doorbell E340
 
-rw 50 / ro 109
+rw 49 / ro 110
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -7880,9 +8365,9 @@ rw 50 / ro 109
 | `detection_sensitivity` | range | 1..7 step 1 | - | yes | slider | - |
 | `detection_type_set` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
 | `detection_type_set__v1` | flags | any of 0, 1, 2, 3, 4 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
-| `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Vehicle Detection, 4=All Other Motions, 7=Vehicle Recognition |
+| `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet Detection, 4=All Other Motions, 7=Vehicle Recognition |
 | `device_ability_data` | other | - | - | no | - | - |
-| `device_agree_face_recognition_switch` | bool | - | - | yes | switch | - |
+| `device_agree_face_recognition_switch` | bool | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `device_charging_mode` | other | - | - | no | - | - |
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
@@ -7909,7 +8394,7 @@ rw 50 / ro 109
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | yes | switch | - |
 | `device_packages_init_guide_status` | bool | - | - | no | - | - |
-| `device_packages_live_check_swich` | bool | - | - | yes | switch | - |
+| `device_packages_live_check_switch` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_power_supply_mode` | other | - | - | no | - | - |
@@ -8008,7 +8493,7 @@ rw 50 / ro 109
 
 ### Settings of T8214C
 
-rw 48 / ro 101
+rw 49 / ro 103
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8036,6 +8521,7 @@ rw 48 / ro 101
 | `automation_detect_trigger_type__v1` | enum | 0, 1, 2, 3, 4 | - | no | - | 0=Human Detection, 1=Pet, 2=Vehicle, 3=Package, 4=Detected motion |
 | `battery_temperature_value` | string | - | - | no | - | - |
 | `battery_value` | string | - | - | no | - | - |
+| `bottom_spotlight_switch` | bool | - | - | yes | switch | - |
 | `camera_on_off` | bool | - | - | yes | switch | - |
 | `change_wifi_is_check_same_lan` | bool | - | - | no | - | - |
 | `change_wifi_is_press_sync` | bool | - | - | no | - | - |
@@ -8045,7 +8531,7 @@ rw 48 / ro 101
 | `detection_sensitivity` | range | 1..7 step 1 | - | yes | slider | - |
 | `detection_type_set` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
 | `detection_type_set__v1` | flags | any of 0, 1, 2, 3, 4 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
-| `detection_type_set__v2` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
+| `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet, 4=All Other Motions, 7=Vehicle Recognition |
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_agree_face_recognition_switch` | bool | - | - | yes | switch | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
@@ -8074,7 +8560,7 @@ rw 48 / ro 101
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | yes | switch | - |
 | `device_packages_init_guide_status` | bool | - | - | yes | switch | - |
-| `device_packages_live_check_swich` | bool | - | - | yes | switch | - |
+| `device_packages_live_check_switch` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_power_supply_mode` | other | - | - | no | - | - |
@@ -8097,6 +8583,7 @@ rw 48 / ro 101
 | `firmware_main_version` | string | - | - | no | - | - |
 | `get_storage_status` | string | - | - | no | - | - |
 | `homebase_connect_support` | bool | - | - | no | - | - |
+| `ip_address` | string | - | - | no | - | - |
 | `is_device_upgrade` | bool | - | - | no | - | - |
 | `is_support_main_auxiliary_camera` | bool | - | - | no | - | - |
 | `is_support_multiple_bridge` | bool | - | - | no | - | - |
@@ -8119,7 +8606,7 @@ rw 48 / ro 101
 | `motion_detection_status` | bool | - | - | yes | switch | - |
 | `motion_stop_end_early` | bool | - | - | yes | switch | - |
 | `nightvision_type` | enum | 2, 6, 0 | - | no | - | 0=Off, 2=Color, 6=Infrared Night Vision |
-| `nightvision_type_new` | enum | 103, 102, 100 | - | no | - | 100=Off, 102=Infrared, 103=Spotlights |
+| `nightvision_type_new` | enum | 103, 102, 100 | - | no | - | 100=Night vision off, 102=Night vision infrared, 103=Night vision spotlight |
 | `notification_ai_doorbell_pressed_switch` | bool | - | - | no | - | - |
 | `notification_ai_motion_switch` | bool | - | - | no | - | - |
 | `notification_jump_to` | enum | 0, 1 | - | no | - | 0=History event, 1=Live view |
@@ -8137,6 +8624,7 @@ rw 48 / ro 101
 | `record_resolution__v1` | enum | 0, 5, 2 | - | yes | select | 0=Auto, 2=Full HD(1080P), 5=2K HD |
 | `recording_number` | other | - | - | no | - | - |
 | `reset_device_mode` | bool | - | - | no | - | - |
+| `sd_card_max_capacity` | other | - | - | no | - | - |
 | `sdk_model_config` | string | - | - | no | - | - |
 | `set_ignore_object` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
 | `set_ignore_zone` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=1, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
@@ -8164,7 +8652,7 @@ rw 48 / ro 101
 
 ### Settings of T8215 Video Doorbell S4
 
-rw 55 / ro 126
+rw 54 / ro 126
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8229,7 +8717,6 @@ rw 55 / ro 126
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | yes | switch | - |
 | `device_packages_init_guide_status` | string | - | - | no | - | - |
-| `device_packages_live_check_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_power_supply_mode` | other | - | - | no | - | - |
@@ -8352,7 +8839,7 @@ rw 55 / ro 126
 
 ### Settings of T8217 Video doorbell C45
 
-rw 49 / ro 116
+rw 48 / ro 116
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8414,7 +8901,6 @@ rw 49 / ro 116
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | yes | switch | - |
 | `device_packages_init_guide_status` | string | - | - | no | - | - |
-| `device_packages_live_check_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_power_supply_mode` | enum | 1, 3, 4, 5 | - | yes | select | 1=Value 1, 3=Value 3, 4=Value 4, 5=Value 5 |
@@ -8816,7 +9302,7 @@ rw 35 / ro 95
 | `device_pre_recording_switch` | bool | - | - | yes | switch | - |
 | `device_query_event_retry_time` | other | - | - | no | - | - |
 | `device_query_event_timeout` | other | - | - | no | - | - |
-| `device_response_timeout_delay_time` | enum | 0, 5, 10, 15 | - | yes | select | 0=0s, 10=10s, 15=15s, 5=5s |
+| `device_response_timeout_delay_time` | enum | 0, 5, 10, 15 | s | yes | select | 0=0s, 10=10s, 15=15s, 5=5s |
 | `device_response_timeout_schedule` | string | - | - | no | - | - |
 | `device_response_timeout_switch` | bool | - | - | yes | switch | - |
 | `device_response_timeout_voice` | string | - | - | no | - | - |
@@ -8953,7 +9439,7 @@ rw 34 / ro 90
 | `device_name` | string | - | - | no | - | - |
 | `device_query_event_retry_time` | other | - | - | no | - | - |
 | `device_query_event_timeout` | other | - | - | no | - | - |
-| `device_response_timeout_delay_time` | enum | 0, 5, 10, 15 | - | yes | select | 0=0s, 10=10s, 15=15s, 5=5s |
+| `device_response_timeout_delay_time` | enum | 0, 5, 10, 15 | s | yes | select | 0=0s, 10=10s, 15=15s, 5=5s |
 | `device_response_timeout_schedule` | string | - | - | no | - | - |
 | `device_response_timeout_switch` | bool | - | - | yes | switch | - |
 | `device_response_timeout_voice` | string | - | - | no | - | - |
@@ -9540,7 +10026,7 @@ rw 39 / ro 78
 
 ### Settings of T8404 Window Camera E10
 
-rw 35 / ro 109
+rw 37 / ro 108
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -9574,7 +10060,6 @@ rw 35 / ro 109
 | `change_wifi_is_support` | bool | - | - | no | - | - |
 | `cloud_storage_support_show_device` | bool | - | - | no | - | - |
 | `cloud_storage_support_trail` | bool | - | - | no | - | - |
-| `daily_highlight_switch` | bool | - | - | no | - | - |
 | `detected_events` | range | 10..120 step 1 | - | no | - | - |
 | `detection_sensitivity` | range | 1..5 step 1 | - | yes | slider | - |
 | `device_ability_data` | other | - | - | no | - | - |
@@ -9583,6 +10068,7 @@ rw 35 / ro 109
 | `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
 | `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
 | `device_continuous_schedule_list` | string | - | - | no | - | - |
+| `device_date_format_set` | enum | 0, 1, 2 | - | yes | select | 0=MM/DD/YYYY, 1=YYYY/MM/DD, 2=DD/MM/YYYY |
 | `device_event_create_switch` | bool | - | - | yes | switch | - |
 | `device_event_recording_time_config` | string | - | - | no | - | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
@@ -9687,6 +10173,7 @@ rw 35 / ro 109
 | `video_setting_image_effect_set` | string | - | - | no | - | - |
 | `video_watch_view_mode` | other | - | - | no | - | - |
 | `watermark_set` | enum | 0, 1, 2 | - | yes | select | 0=Off, 1=Timestamp, 2=Timestamp and logo |
+| `watermark_set__v1` | enum | 0, 1, 3 | - | yes | select | 0=Off, 1=Timestamp, 3=Logo |
 | `working_days` | range | 10..120 step 1 | - | no | - | - |
 
 ### Settings of T8410 Indoor Cam Pan&Tilt 2K
@@ -11505,11 +11992,11 @@ rw 37 / ro 69
 
 ### Settings of T8441 Outdoor Cam Pro
 
-rw 41 / ro 75
+rw 43 / ro 77
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
-| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=0, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=432, zoneWidth=768 |
 | `ai_empower` | other | - | - | no | - | - |
 | `arming_cust_mode_config` | string | - | - | no | - | - |
 | `arming_modedetail_alarm_rules` | string | - | - | no | - | - |
@@ -11539,6 +12026,7 @@ rw 41 / ro 75
 | `detection_sensitivity` | range | 1..5 step 1 | - | yes | slider | - |
 | `detection_type_set` | flags | any of 1, 3, 4 | - | yes | toggles | 1=Human, 3=Pet, 4=All Other Motion |
 | `detection_type_set__v1` | flags | any of 0, 1, 2, 3, 4 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet Detection, 4=All Other Motions |
+| `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet Detection, 4=All Other Motions, 7=Vehicle Recognition |
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
 | `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
@@ -11556,6 +12044,7 @@ rw 41 / ro 75
 | `device_silent_ota_switch` | bool | - | - | yes | switch | - |
 | `device_snooze_time` | enum | 0, 1, 2, 3, 4, -1 | - | yes | select | -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours |
 | `device_status` | other | - | - | no | - | - |
+| `device_storage_medium` | string | - | - | no | - | - |
 | `device_storage_type` | enum | 0, 1, 2 | - | no | - | 0=Local, 1=Cloud, 2=NAS |
 | `device_wifi_name` | string | - | - | no | - | - |
 | `device_wifi_signal_strength` | string | - | - | no | - | - |
@@ -11594,6 +12083,7 @@ rw 41 / ro 75
 | `nas_select_video_type` | enum | 0, 1 | - | no | - | 0=Event, 1=Continue recording |
 | `nas_stream_switch` | bool | - | - | yes | switch | - |
 | `nightvision_type` | bool | - | - | yes | switch | - |
+| `nightvision_type_new` | enum | 102, 100 | - | yes | select | 100=Off, 102=Infrared |
 | `notification_ai_crying_switch` | bool | - | - | yes | switch | - |
 | `notification_ai_motion_switch` | bool | - | - | yes | switch | - |
 | `notification_ai_person_switch` | bool | - | - | yes | switch | - |
@@ -11603,6 +12093,7 @@ rw 41 / ro 75
 | `notification_type` | enum | 0, 1, 2 | - | yes | select | 0=Most Efficient, 1=Full Effect, 2=Include Thumbnail |
 | `playback_play_speed` | enum | 0, 1, 2, 3 | - | no | - | 0=2x, 1=4x, 2=8x, 3=16x |
 | `player_hide_live_streaming_resolution` | bool | - | - | no | - | - |
+| `player_model_config` | string | - | - | no | - | - |
 | `record_resolution` | enum | 5, 2 | - | yes | select | 2=Full HD(1080P), 5=2K HD |
 | `reset_device_mode` | bool | - | - | no | - | - |
 | `rotate_image_180_on_off` | bool | - | - | yes | switch | - |
@@ -11610,7 +12101,7 @@ rw 41 / ro 75
 | `sound_detection_status` | bool | - | - | yes | switch | - |
 | `sound_detection_type` | enum | 0, 1 | - | yes | select | 0=All sound, 1=Crying |
 | `speaker_on_off` | bool | - | - | yes | switch | - |
-| `speaker_volume` | range | 1..100 step 1 | - | yes | slider | - |
+| `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `spotlight_brightness_level` | enum | 0, 1, 2, 3, 4 | - | yes | select | 0=Level 1, 1=Level 2, 2=Level 3, 3=Level 4, 4=Level 5 |
 | `spotlight_schedule_config` | string | - | - | no | - | - |
 | `spotlight_schedule_switch` | bool | - | - | yes | switch | - |
@@ -12586,7 +13077,7 @@ rw 22 / ro 73
 
 ### Settings of T8532 Smart Lock E38
 
-rw 32 / ro 136
+rw 32 / ro 140
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -12612,13 +13103,10 @@ rw 32 / ro 136
 | `battery_level` | other | - | - | no | - | - |
 | `battery_value` | string | - | - | no | - | - |
 | `camera_on_off` | bool | - | - | yes | switch | - |
+| `change_wifi_is_press_sync` | bool | - | - | no | - | - |
 | `change_wifi_is_support` | bool | - | - | no | - | - |
 | `cloud_storage_support_trail` | bool | - | - | no | - | - |
 | `detected_events` | range | 10..120 step 1 | - | no | - | - |
-| `detection_loitering_detection_length` | range | 15..60 step 5 | - | no | - | - |
-| `detection_loitering_detection_range` | range | 2..10 step 2 | - | no | - | - |
-| `detection_loitering_detection_switch` | bool | - | - | no | - | - |
-| `detection_radar_mode` | enum | 0, 1, 2 | - | no | - | 0=Standard, 1=Advanced, 2=Automatic |
 | `detection_radar_sensitivity_standard` | string | - | - | no | - | - |
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
@@ -12648,7 +13136,6 @@ rw 32 / ro 136
 | `device_packages_detection_recording_switch` | bool | - | - | yes | switch | - |
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | no | - | - |
-| `device_packages_live_check_swich` | bool | - | - | no | - | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_response_timeout_schedule` | string | - | - | no | - | - |
@@ -12731,9 +13218,15 @@ rw 32 / ro 136
 | `smart_lock_enable_voip_switch` | bool | - | - | yes | switch | - |
 | `smart_lock_get_event_type` | other | - | - | no | - | - |
 | `smart_lock_integrate_with_doorbell_or_camera` | bool | - | - | no | - | - |
+| `smart_lock_is_support_auto_lock` | bool | - | - | no | - | - |
+| `smart_lock_is_support_doorbell_light` | bool | - | - | no | - | - |
+| `smart_lock_is_support_indoor_one_touch_locking` | bool | - | - | no | - | - |
 | `smart_lock_is_support_new_schedule_ui` | bool | - | - | no | - | - |
 | `smart_lock_is_support_one_time_user` | bool | - | - | no | - | - |
+| `smart_lock_is_support_outdoor_one_touch_locking` | bool | - | - | no | - | - |
+| `smart_lock_is_support_scramble_password` | bool | - | - | no | - | - |
 | `smart_lock_is_support_temporary_pw` | bool | - | - | no | - | - |
+| `smart_lock_is_support_wrong_try_protection` | bool | - | - | no | - | - |
 | `smart_lock_night_vision_open_direction` | other | - | - | no | - | - |
 | `smart_lock_night_vision_optimization` | bool | - | - | no | - | - |
 | `smart_lock_no_recording_while_unlocked` | string | - | - | no | - | - |
@@ -12746,6 +13239,8 @@ rw 32 / ro 136
 | `smart_lock_scramble_password_type` | other | - | - | no | - | - |
 | `smart_lock_set_back_screen` | string | - | - | no | - | - |
 | `smart_lock_setting_manage_access` | bool | - | - | no | - | - |
+| `smart_lock_wrong_try_protection_attempts` | range | 3..10 step 1 | - | no | - | - |
+| `smart_lock_wrong_try_protection_lockdown` | other | - | - | no | - | - |
 | `speaker_on_off` | bool | - | - | yes | switch | - |
 | `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
@@ -12984,7 +13479,7 @@ rw 0 / ro 31
 
 ### Settings of T85M0 FamiLock E40
 
-rw 31 / ro 136
+rw 31 / ro 138
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -13016,10 +13511,6 @@ rw 31 / ro 136
 | `change_wifi_is_support` | bool | - | - | no | - | - |
 | `cloud_storage_support_trail` | bool | - | - | no | - | - |
 | `detected_events` | range | 10..120 step 1 | - | no | - | - |
-| `detection_loitering_detection_length` | range | 15..60 step 5 | - | no | - | - |
-| `detection_loitering_detection_range` | range | 2..10 step 2 | - | no | - | - |
-| `detection_loitering_detection_switch` | bool | - | - | no | - | - |
-| `detection_radar_mode` | enum | 0, 1, 2 | - | no | - | 0=Standard, 1=Advanced, 2=Automatic |
 | `detection_radar_sensitivity_standard` | string | - | - | no | - | - |
 | `detection_type_set` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
 | `device_ability_data` | other | - | - | no | - | - |
@@ -13048,7 +13539,6 @@ rw 31 / ro 136
 | `device_packages_detection_recording_switch` | bool | - | - | yes | switch | - |
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | no | - | - |
-| `device_packages_live_check_swich` | bool | - | - | no | - | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_response_timeout_schedule` | string | - | - | no | - | - |
@@ -13128,9 +13618,14 @@ rw 31 / ro 136
 | `smart_lock_connect_to_wifi_bridge` | bool | - | - | no | - | - |
 | `smart_lock_get_event_type` | other | - | - | no | - | - |
 | `smart_lock_integrate_with_doorbell_or_camera` | bool | - | - | no | - | - |
+| `smart_lock_is_support_auto_lock` | bool | - | - | no | - | - |
+| `smart_lock_is_support_indoor_one_touch_locking` | bool | - | - | no | - | - |
 | `smart_lock_is_support_new_schedule_ui` | bool | - | - | no | - | - |
 | `smart_lock_is_support_one_time_user` | bool | - | - | no | - | - |
+| `smart_lock_is_support_outdoor_one_touch_locking` | bool | - | - | no | - | - |
+| `smart_lock_is_support_scramble_password` | bool | - | - | no | - | - |
 | `smart_lock_is_support_temporary_pw` | bool | - | - | no | - | - |
+| `smart_lock_is_support_wrong_try_protection` | bool | - | - | no | - | - |
 | `smart_lock_night_vision_open_direction` | other | - | - | no | - | - |
 | `smart_lock_night_vision_optimization` | bool | - | - | no | - | - |
 | `smart_lock_no_recording_while_unlocked` | string | - | - | no | - | - |
@@ -13143,6 +13638,8 @@ rw 31 / ro 136
 | `smart_lock_scramble_password_type` | other | - | - | no | - | - |
 | `smart_lock_set_back_screen` | string | - | - | no | - | - |
 | `smart_lock_setting_manage_access` | bool | - | - | no | - | - |
+| `smart_lock_wrong_try_protection_attempts` | range | 3..10 step 1 | - | no | - | - |
+| `smart_lock_wrong_try_protection_lockdown` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8 | - | no | - | 0=60 s, 1=90 s, 2=120 s, 3=150 s, 4=180 s, 5=210 s, 6=240 s, 7=270 s, 8=300 s |
 | `speaker_on_off` | bool | - | - | yes | switch | - |
 | `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
@@ -13156,9 +13653,9 @@ rw 31 / ro 136
 | `watermark_set` | bool | - | - | yes | switch | - |
 | `working_days` | range | 10..120 step 1 | - | no | - | - |
 
-### Settings of T85M1 Smart Lock S4
+### Settings of T85M1 Smart Lock S4 Max
 
-rw 32 / ro 143
+rw 32 / ro 147
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -13186,13 +13683,10 @@ rw 32 / ro 143
 | `battery_level` | other | - | - | no | - | - |
 | `battery_value` | string | - | - | no | - | - |
 | `camera_on_off` | bool | - | - | yes | switch | - |
+| `change_wifi_is_press_sync` | bool | - | - | no | - | - |
 | `change_wifi_is_support` | bool | - | - | no | - | - |
 | `cloud_storage_support_trail` | bool | - | - | no | - | - |
 | `detected_events` | range | 10..120 step 1 | - | no | - | - |
-| `detection_loitering_detection_length` | range | 15..60 step 5 | - | no | - | - |
-| `detection_loitering_detection_range` | range | 2..10 step 2 | - | no | - | - |
-| `detection_loitering_detection_switch` | bool | - | - | no | - | - |
-| `detection_radar_mode` | enum | 0, 1, 2 | - | no | - | 0=Standard, 1=Advanced, 2=Automatic |
 | `detection_radar_sensitivity_standard` | string | - | - | no | - | - |
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
@@ -13222,7 +13716,6 @@ rw 32 / ro 143
 | `device_packages_detection_recording_switch` | bool | - | - | yes | switch | - |
 | `device_packages_guard_active_time` | string | - | - | no | - | - |
 | `device_packages_guard_switch` | bool | - | - | no | - | - |
-| `device_packages_live_check_swich` | bool | - | - | no | - | - |
 | `device_packages_uncollected_alert_swich` | bool | - | - | yes | switch | - |
 | `device_packages_uncollected_check_time` | string | - | - | no | - | - |
 | `device_response_timeout_schedule` | string | - | - | no | - | - |
@@ -13309,9 +13802,15 @@ rw 32 / ro 143
 | `smart_lock_enable_voip_switch` | bool | - | - | yes | switch | - |
 | `smart_lock_get_event_type` | other | - | - | no | - | - |
 | `smart_lock_integrate_with_doorbell_or_camera` | bool | - | - | no | - | - |
+| `smart_lock_is_support_auto_lock` | bool | - | - | no | - | - |
+| `smart_lock_is_support_doorbell_light` | bool | - | - | no | - | - |
+| `smart_lock_is_support_indoor_one_touch_locking` | bool | - | - | no | - | - |
 | `smart_lock_is_support_new_schedule_ui` | bool | - | - | no | - | - |
 | `smart_lock_is_support_one_time_user` | bool | - | - | no | - | - |
+| `smart_lock_is_support_outdoor_one_touch_locking` | bool | - | - | no | - | - |
+| `smart_lock_is_support_scramble_password` | bool | - | - | no | - | - |
 | `smart_lock_is_support_temporary_pw` | bool | - | - | no | - | - |
+| `smart_lock_is_support_wrong_try_protection` | bool | - | - | no | - | - |
 | `smart_lock_model_config` | string | - | - | no | - | - |
 | `smart_lock_night_vision_open_direction` | other | - | - | no | - | - |
 | `smart_lock_night_vision_optimization` | bool | - | - | no | - | - |
@@ -13325,6 +13824,8 @@ rw 32 / ro 143
 | `smart_lock_scramble_password_type` | other | - | - | no | - | - |
 | `smart_lock_set_back_screen` | string | - | - | no | - | - |
 | `smart_lock_setting_manage_access` | bool | - | - | no | - | - |
+| `smart_lock_wrong_try_protection_attempts` | range | 3..10 step 1 | - | no | - | - |
+| `smart_lock_wrong_try_protection_lockdown` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8 | - | no | - | 0=60 s, 1=90 s, 2=120 s, 3=150 s, 4=180 s, 5=210 s, 6=240 s, 7=270 s, 8=300 s |
 | `speaker_on_off` | bool | - | - | yes | switch | - |
 | `speaker_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `support_video_codec` | enum | 0, 1 | - | no | - | 0=H264, 1=H265 |
@@ -13682,7 +14183,7 @@ rw 37 / ro 71
 
 ### Settings of T86C1 eufy Wall Light Cam S4
 
-rw 38 / ro 103
+rw 42 / ro 108
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -13707,6 +14208,7 @@ rw 38 / ro 103
 | `automation_config` | string | - | - | no | - | - |
 | `automation_detect_trigger_type` | enum | 0, 1, 2, 4 | - | no | - | 0=Human Detection, 1=Pet, 2=Vehicle, 4=Detected motion |
 | `automation_light_trigger_config` | string | - | - | no | - | - |
+| `battery_temperature_status` | other | - | - | no | - | - |
 | `battery_value` | string | - | - | no | - | - |
 | `camera_gun_ball_linkage_switch` | bool | - | - | yes | switch | - |
 | `camera_on_off` | bool | - | - | yes | switch | - |
@@ -13720,6 +14222,7 @@ rw 38 / ro 103
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_charging_mode` | other | - | - | no | - | - |
 | `device_cloud_storage_status` | other | - | - | no | - | - |
+| `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
 | `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
 | `device_continuous_schedule_list` | string | - | - | no | - | - |
 | `device_event_create_switch` | bool | - | - | yes | switch | - |
@@ -13730,19 +14233,26 @@ rw 38 / ro 103
 | `device_model` | string | - | - | no | - | - |
 | `device_motion_detection` | enum | 1, 2, 3, 4 | - | no | - | 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
 | `device_motion_detection__v1` | enum | 0, 1, 2, 3, 4 | - | no | - | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
+| `device_multiple_bridge_ap_type` | other | - | - | no | - | - |
+| `device_multiple_bridge_connect_fail_flag` | bool | - | - | no | - | - |
+| `device_multiple_bridge_connected_ssid` | string | - | - | no | - | - |
+| `device_multiple_bridge_mode` | enum | 0, 1, 2 | - | yes | select | 0=Auto, 1=HomeBase, 2=Router |
 | `device_multiple_bridge_switch` | bool | - | - | yes | switch | - |
 | `device_name` | string | - | - | no | - | - |
+| `device_power_supply_mode` | other | - | - | no | - | - |
+| `device_pre_recording_switch` | bool | - | - | yes | switch | - |
 | `device_query_event_retry_time` | other | - | - | no | - | - |
 | `device_query_event_timeout` | other | - | - | no | - | - |
 | `device_sensor_count` | string | - | - | no | - | - |
 | `device_serial_number` | string | - | - | no | - | - |
 | `device_set_alarm_light_type` | enum | 1 | - | yes | select | 1=Red and blue lights flashing |
-| `device_set_time_lapse_photography` | string | - | - | no | - | - |
 | `device_silent_ota_switch` | bool | - | - | yes | switch | - |
 | `device_snooze_time` | enum | 0, 1, 2, 3, 4, -1 | - | yes | select | -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours |
 | `device_status` | other | - | - | no | - | - |
-| `device_storage_type` | enum | 0, 2 | - | no | - | 0=Local, 2=NAS |
-| `device_storage_type__v1` | enum | 0 | - | no | - | 0=Local |
+| `device_storage_type` | enum | 0 | - | no | - | 0=Local |
+| `device_storage_type__v1` | enum | 0, 1, 2 | - | no | - | 0=Local, 1=Cloud, 2=NAS |
+| `device_storage_type__v2` | enum | 0, 2 | - | no | - | 0=Local, 2=NAS |
+| `device_storage_type__v3` | enum | 0, 1 | - | no | - | 0=Local, 1=Cloud |
 | `device_support_event_filter_detection_type` | enum | 1, 2, 3 | - | no | - | 1=Human, 2=Vehicle, 3=Pet |
 | `device_wifi_name` | string | - | - | no | - | - |
 | `device_wifi_signal_strength` | string | - | - | no | - | - |
@@ -13784,7 +14294,6 @@ rw 38 / ro 103
 | `motion_detection_status` | bool | - | - | yes | switch | - |
 | `motion_stop_end_early` | bool | - | - | yes | switch | - |
 | `multi_detection_sensitivity` | string | - | - | no | - | - |
-| `nas_select_video_type` | enum | 0, 1 | - | no | - | 0=Event, 1=Continue recording |
 | `nas_stream_switch` | bool | - | - | yes | switch | - |
 | `nightvision_type` | enum | 7, 10, 0 | - | yes | select | 0=Disable, 10=Infrared, 7=Spotlights |
 | `nightvision_type_new` | enum | 103, 102, 100 | - | yes | select | 100=Off, 102=Infrared, 103=Spotlights |
@@ -13795,6 +14304,7 @@ rw 38 / ro 103
 | `playback_play_speed` | enum | 0, 1, 2, 3, 2 | - | no | - | 0=2x, 1=4x, 2=2x, 3=16x |
 | `player_model_config` | string | - | - | no | - | - |
 | `power_manager_mode` | enum | 0, 1, 3 | - | yes | select | 0=Optimal battery life, 1=Optimal surveillance, 3=Custom recording |
+| `power_manager_mode__v1` | enum | 1, 3 | - | yes | select | 1=Optimal surveillance, 3=Custom recording |
 | `power_source_mode` | enum | 0, 1, 2, 3, 4, 5, 8, 12 | - | no | - | 0=Not charging, 1=USB charging, 12=External and built-in solar charging, 2=Not charging, 3=AC charging (doorbell), 4=Built-in solar charging, 5=USB and built-in solar charging, 8=External solar panel |
 | `preset_positions_calibrate_time` | other | - | - | no | - | - |
 | `record_resolution` | enum | 4, 5, 2, 6 | - | yes | select | 2=Full HD(1080P), 4=Ultra 4K, 5=2K HD, 6=HD (720P) |
@@ -13816,7 +14326,7 @@ rw 38 / ro 103
 | `switching_notification` | flags | any of 0, 1 | - | yes | toggles | 0=Switch modes by schedule, 1=Switch modes from app |
 | `time_format_set` | enum | 0, 1 | - | yes | select | 0=12-hour, 1=24-hour |
 | `timezone_set` | string | - | - | yes | select | - |
-| `trigger_interval_time` | range | 10..120 step 1 | s | yes | slider | - |
+| `trigger_interval_time` | range | 5..120 step 1 | s | yes | slider | - |
 | `video_camera_count` | range | 1..2 step 1 | - | no | - | - |
 | `video_clip_length` | range | 10..120 step 1 | s | yes | slider | - |
 | `video_intercom_audio_type` | range | 0..100 step 1 | - | no | - | - |
@@ -15244,11 +15754,12 @@ rw 31 / ro 64
 
 ### Settings of T8W11 IndoorCam C220
 
-rw 31 / ro 56
+rw 32 / ro 59
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
-| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=0, zoneWidth=0 |
+| `activityzone_config` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=432, zoneWidth=768 |
+| `add_device_model_config` | string | - | - | no | - | - |
 | `ai_empower` | other | - | - | no | - | - |
 | `arming_cust_mode_config` | string | - | - | no | - | - |
 | `arming_modedetail_alarm_rules` | string | - | - | no | - | - |
@@ -15287,6 +15798,7 @@ rw 31 / ro 56
 | `device_silent_ota_switch` | bool | - | - | yes | switch | - |
 | `device_snooze_time` | enum | 5, 0, 1, 2, 3, 4, -1 | - | yes | select | -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours, 5=15 min |
 | `device_status` | other | - | - | no | - | - |
+| `device_storage_medium` | string | - | - | no | - | - |
 | `device_storage_type` | enum | 0, 1 | - | no | - | 0=Local, 1=Cloud |
 | `device_storage_type__v1` | enum | 0 | - | no | - | 0=Local |
 | `device_wifi_name` | string | - | - | no | - | - |
@@ -15311,6 +15823,7 @@ rw 31 / ro 56
 | `microphone_on_off` | bool | - | - | yes | switch | - |
 | `montion_detection_ui_show_type` | string | - | - | no | - | - |
 | `motion_detection_status` | bool | - | - | yes | switch | - |
+| `motion_track_status` | bool | - | - | yes | switch | - |
 | `nightvision_type` | enum | 3, 4, 0 | - | yes | select | 0=Off, 3=Auto Night Vision, 4=Infrared |
 | `notification_ai_motion_switch` | bool | - | - | yes | switch | - |
 | `notification_ai_person_switch` | bool | - | - | yes | switch | - |
@@ -15321,6 +15834,7 @@ rw 31 / ro 56
 | `record_resolution` | enum | 5, 2 | - | yes | select | 2=Full HD(1080P), 5=2K HD |
 | `reset_device_mode` | bool | - | - | no | - | - |
 | `rotate_image_180_on_off` | bool | - | - | yes | switch | - |
+| `setting_model_config` | string | - | - | no | - | - |
 | `sound_detection_sensitivity` | range | 1..5 step 1 | - | yes | slider | - |
 | `sound_detection_status` | bool | - | - | yes | switch | - |
 | `sound_detection_type` | enum | 2 | - | yes | select | 2=Loud Sound |
@@ -15338,11 +15852,12 @@ rw 31 / ro 56
 
 ### Settings of T8W11C
 
-rw 44 / ro 89
+rw 46 / ro 88
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
 | `activityzone_config` | enum | sideNum, Normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | Normalized=1, panNum=1, polyNum=2, positionNum=4, sideNum=6, zoneHeight=720, zoneWidth=1280 |
+| `activityzone_config__v1` | enum | sideNum, normalized, polyNum, panNum, positionNum, zoneWidth, zoneHeight | - | no | - | normalized=1, panNum=0, polyNum=2, positionNum=0, sideNum=6, zoneHeight=720, zoneWidth=1280 |
 | `add_device_model_config` | string | - | - | no | - | - |
 | `ai_empower` | other | - | - | no | - | - |
 | `ai_tracking_status` | bool | - | - | yes | switch | - |
@@ -15392,7 +15907,6 @@ rw 44 / ro 89
 | `device_monitor_status` | bool | - | - | no | - | - |
 | `device_multiple_bridge_style` | string | - | - | no | - | - |
 | `device_name` | string | - | - | no | - | - |
-| `device_silent_ota_switch` | bool | - | - | yes | switch | - |
 | `device_snooze_time` | enum | 5, 0, 1, 2, 3, 4, -1 | - | yes | select | -1=Off, 0=30 min, 1=1 hour, 2=2 hours, 3=6 hours, 4=12 hours, 5=15 min |
 | `device_status` | string | - | - | no | - | - |
 | `device_storage_medium` | string | - | - | no | - | - |
@@ -15401,6 +15915,7 @@ rw 44 / ro 89
 | `device_wifi_name` | string | - | - | no | - | - |
 | `device_wifi_signal_strength` | string | - | - | no | - | - |
 | `device_wifi_signal_strength_level` | other | - | - | no | - | - |
+| `disable_ptz_turn_switch` | bool | - | - | yes | switch | - |
 | `firmware_main_version` | string | - | - | no | - | - |
 | `firmware_main_version_time` | string | - | - | no | - | - |
 | `firmware_sub_version` | string | - | - | no | - | - |
@@ -15453,8 +15968,8 @@ rw 44 / ro 89
 | `ptz_ai_follow_status` | string | - | - | no | - | - |
 | `ptz_turn_speed` | range | 1..5 step 1 | - | yes | slider | - |
 | `record_resolution` | enum | 5, 2 | - | yes | select | 2=Full HD(1080P), 5=2K HD |
-| `record_resolution__v1` | enum | 2 | - | no | - | 2=Full HD(1080P) |
-| `record_resolution__v2` | enum | 5, 2 | - | no | - | 2=Full HD(1080P), 5=2K HD |
+| `record_resolution__v1` | enum | 2 | - | yes | select | 2=Full HD(1080P) |
+| `record_resolution__v2` | enum | 5, 2 | - | yes | select | 2=Full HD(1080P), 5=2K HD |
 | `recording_number` | other | - | - | no | - | - |
 | `rotate_image_180_on_off` | bool | - | - | yes | switch | - |
 | `sdk_model_config` | string | - | - | no | - | - |
@@ -15665,10 +16180,11 @@ rw 2 / ro 18
 
 ### Settings of T90G0 eufy Glass Break Sensor E10
 
-rw 1 / ro 19
+rw 1 / ro 20
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
+| `arming_config_sub_device` | string | - | - | no | - | - |
 | `automation_config` | string | - | - | no | - | - |
 | `battery_value` | string | - | - | no | - | - |
 | `device_ability_data` | other | - | - | no | - | - |

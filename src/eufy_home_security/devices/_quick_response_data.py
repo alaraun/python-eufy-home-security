@@ -47,6 +47,9 @@ QUICK_RESPONSE: Final[dict[str, dict[str, Any]]] = {
                     ["parent_sn", "RE", "^(T8N00|T7000).*$"],
                     ["parent_version", ">=", "1.3.3.0"],
                 ],
+                [
+                    ["parent_sn", "RE", "^(T8040).*$"],
+                ],
             ],
         },
         "list": {
@@ -87,6 +90,9 @@ QUICK_RESPONSE: Final[dict[str, dict[str, Any]]] = {
                     ["parent_sn", "RE", "^(T8N00|T7000).*$"],
                     ["parent_version", ">=", "1.3.3.0"],
                 ],
+                [
+                    ["parent_sn", "RE", "T8040"],
+                ],
             ],
         },
         "list": {
@@ -126,6 +132,9 @@ QUICK_RESPONSE: Final[dict[str, dict[str, Any]]] = {
                 [
                     ["parent_sn", "RE", "^(T8N00|T7000).*$"],
                     ["parent_version", ">=", "1.3.3.0"],
+                ],
+                [
+                    ["parent_sn", "RE", "T8040"],
                 ],
             ],
         },

@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -294,7 +295,16 @@ async def test_a_serial_not_paired_here_has_no_alarm_and_is_refused_unsent(
     assert fake.received == []
 
 
-async def test_a_model_the_app_offers_no_alarm_is_refused_unsent(fake: FakeStation) -> None:
+def _without_alarm(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    """The device-alarm table as if the app offered ``code`` no alarm."""
+    table = {k: v for k, v in device_alarm._TABLE.items() if k != code}
+    monkeypatch.setattr(device_alarm, "_TABLE", MappingProxyType(table))
+
+
+async def test_a_model_the_app_offers_no_alarm_is_refused_unsent(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _without_alarm(monkeypatch, "T8210")
     station = _station(fake, [_camera("T8210")])
     try:
         assert station.device_alarms(CAMERA.device_sn) == ()
@@ -1032,7 +1042,10 @@ async def test_the_stations_own_serial_is_its_station_alarm(station: Station) ->
     assert _alarm_changes(events) == [(hub, True, None, 3), (hub, False, None, None)]
 
 
-async def test_a_device_without_an_alarm_or_not_paired_has_no_state(fake: FakeStation) -> None:
+async def test_a_device_without_an_alarm_or_not_paired_has_no_state(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _without_alarm(monkeypatch, "T8210")
     station = _station(fake, [_camera("T8210")])
     stranger = SYNTHETIC.camera_sn[:-1] + "9"
     events = _changes(station)

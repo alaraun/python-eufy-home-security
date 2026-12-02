@@ -31,6 +31,7 @@
    "3": 8,
    "30": 0,
    "31": 2,
+   "33": 22,
    "4": 2,
    "5": 7,
    "6": 7,
@@ -386,7 +387,7 @@
        {
         "qualifier": "RE",
         "type": "parent_sn",
-        "value": "(T8030|T9000|T8N00|T8025|T8040).*$"
+        "value": "(T8030|T9000|T8N00|T7000|T8025|T8040).*$"
        },
        {
         "default": "0",
@@ -440,6 +441,46 @@
    "section": "power",
    "shown": "card"
   },
+  "bottom_spotlight_switch": {
+   "access": "rw",
+   "control": "switch",
+   "default": false,
+   "kind": "bool",
+   "page": "FillLightMode",
+   "read": {
+    "map": {
+     "": false,
+     "0": true,
+     "1": false
+    },
+    "param": 6252
+   },
+   "role": "setting",
+   "section": "picture",
+   "shown": "page",
+   "write": {
+    "cmd": 1350,
+    "subCmd": 6252,
+    "params": {
+     "value": {
+      "$map": {
+       "false": 1,
+       "true": 0
+      }
+     }
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6252,
+     "paramValue": {
+      "$map": {
+       "false": "1",
+       "true": "0"
+      }
+     }
+    }
+   }
+  },
   "camera_on_off": {
    "access": "rw",
    "control": "switch",
@@ -491,9 +532,11 @@
    "access": "ro",
    "default": false,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -667,7 +710,7 @@
        {
         "qualifier": "RE",
         "type": "parent_sn",
-        "value": "^(?!(T8214|T8001|T8010|T8020|T8021|T8022|T8023)).*$"
+        "value": "^(?!(T8214|T8001|T8010|T8020|T8021|T8022|T8023|T8040)).*$"
        },
        {
         "default": "0",
@@ -688,7 +731,15 @@
        {
         "qualifier": "RE",
         "type": "parent_sn",
-        "value": "^(T8001|T8010|T8020|T8021|T8022|T8023).*$"
+        "value": "^(T8040).*$"
+       },
+       {
+        "default": "0",
+        "param": 1299,
+        "prop": "ai_empower",
+        "qualifier": "=",
+        "type": "associated_field",
+        "value": "1"
        }
       ]
      ]
@@ -760,48 +811,43 @@
   },
   "detection_type_set__v2": {
    "access": "rw",
-   "control": "select",
-   "default": 5,
-   "kind": "enum",
+   "control": "toggles",
+   "flags": {
+    "0": 196608,
+    "1": 3,
+    "2": 4,
+    "3": 8,
+    "4": 32768,
+    "7": 262144
+   },
+   "kind": "flags",
    "labels": {
-    "5": "Human Only",
-    "6": "All Motions"
+    "0": "Human Recognition",
+    "1": "Human Detection",
+    "2": "Vehicle Detection",
+    "3": "Pet",
+    "4": "All Other Motions",
+    "7": "Vehicle Recognition"
    },
    "read": {
-    "map": {
-     "": 6,
-     "0": 5,
-     "2": 6
-    },
-    "param": 1252
+    "map": null,
+    "param": 1298
    },
    "role": "setting",
    "section": "detection",
    "shown": "card",
-   "values": [
-    5,
-    6
-   ],
    "variant_of": "detection_type_set",
    "write": {
-    "cmd": 1252,
+    "cmd": 1350,
+    "subCmd": 1298,
     "params": {
-     "type": {
-      "$map": {
-       "5": 0,
-       "6": 2
-      }
-     }
+     "ai_detect_type": "$v:int",
+     "channel": "$channel"
     },
     "update": {
      "needUpdate": true,
-     "cmd": 1252,
-     "paramValue": {
-      "$map": {
-       "5": "0",
-       "6": "2"
-      }
-     }
+     "cmd": 1298,
+     "paramValue": "$v:str"
     }
    }
   },
@@ -1246,7 +1292,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -1425,12 +1470,11 @@
     }
    }
   },
-  "device_packages_live_check_swich": {
+  "device_packages_live_check_switch": {
    "access": "rw",
    "control": "switch",
    "default": false,
    "kind": "bool",
-   "page": "PackageLiveCheckAssistance",
    "read": {
     "map": {
      "": false,
@@ -1441,7 +1485,6 @@
    },
    "role": "setting",
    "section": "detection",
-   "shown": "page",
    "write": {
     "cmd": 1350,
     "subCmd": 2714,
@@ -1883,6 +1926,16 @@
    "section": "network",
    "shown": "page"
   },
+  "ip_address": {
+   "access": "ro",
+   "default": "0",
+   "kind": "string",
+   "name": "IP address",
+   "read": null,
+   "role": "status",
+   "section": "network",
+   "shown": "page"
+  },
   "is_device_upgrade": {
    "access": "ro",
    "default": false,
@@ -2061,7 +2114,7 @@
     },
     "param": 2730,
     "view": {
-     "by": 6243,
+     "by": "cur_mode",
      "map": {
       "0": 0,
       "1": 8,
@@ -2091,7 +2144,7 @@
        "10": 3
       }
      },
-     "mode": 0,
+     "mode": -1,
      "primary_view": 0,
      "channel": "$channel"
     },
@@ -2477,20 +2530,13 @@
    "default": 102,
    "kind": "enum",
    "labels": {
-    "100": "Off",
-    "102": "Infrared",
-    "103": "Spotlights"
+    "100": "Night vision off",
+    "102": "Night vision infrared",
+    "103": "Night vision spotlight"
    },
    "name": "Night vision",
-   "read": {
-    "map": {
-     "": 100,
-     "0": 100,
-     "1": 102,
-     "2": 103
-    },
-    "param": 1277
-   },
+   "note": "round trip does not return the written value",
+   "read": null,
    "role": "setting",
    "section": "picture",
    "shown": "page",
@@ -2499,44 +2545,94 @@
     102,
     100
    ],
-   "write": {
-    "cmd": 1350,
-    "subCmd": 1277,
-    "params": {
-     "night_sion": {
-      "$map": {
-       "103": 2,
-       "102": 1,
-       "100": 0
-      }
+   "write_table": {
+    "100": {
+     "cmd": 1350,
+     "subCmd": 1277,
+     "params": {
+      "night_sion": 0,
+      "channel": "$channel"
      },
-     "channel": "$channel"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 1277,
-     "paramValue": {
-      "$map": {
-       "103": "2",
-       "102": "1",
-       "100": "0"
+     "multipleRequest": [
+      {
+       "cmd": 1350,
+       "subCmd": 6252,
+       "params": {
+        "value": 0
+       }
       }
-     }
-    },
-    "multipleRequest": [
-     {
-      "cmd": 1350,
-      "subCmd": 6252,
-      "params": {
-       "value": 0
+     ],
+     "extUpdates": [
+      {
+       "needUpdate": true,
+       "cmd": 1277,
+       "paramValue": "0"
       },
-      "update": {
+      {
        "needUpdate": true,
        "cmd": 6252,
        "paramValue": "eyJ2YWx1ZSI6MH0="
       }
-     }
-    ]
+     ]
+    },
+    "102": {
+     "cmd": 1350,
+     "subCmd": 6252,
+     "params": {
+      "value": 1
+     },
+     "multipleRequest": [
+      {
+       "cmd": 1350,
+       "subCmd": 1277,
+       "params": {
+        "night_sion": 1,
+        "channel": "$channel"
+       }
+      }
+     ],
+     "extUpdates": [
+      {
+       "needUpdate": true,
+       "cmd": 6252,
+       "paramValue": "eyJ2YWx1ZSI6MX0="
+      },
+      {
+       "needUpdate": true,
+       "cmd": 1277,
+       "paramValue": "1"
+      }
+     ]
+    },
+    "103": {
+     "cmd": 1350,
+     "subCmd": 1277,
+     "params": {
+      "night_sion": 2,
+      "channel": "$channel"
+     },
+     "multipleRequest": [
+      {
+       "cmd": 1350,
+       "subCmd": 6252,
+       "params": {
+        "value": 0
+       }
+      }
+     ],
+     "extUpdates": [
+      {
+       "needUpdate": true,
+       "cmd": 1277,
+       "paramValue": "2"
+      },
+      {
+       "needUpdate": true,
+       "cmd": 6252,
+       "paramValue": "eyJ2YWx1ZSI6MH0="
+      }
+     ]
+    }
    }
   },
   "notification_ai_doorbell_pressed_switch": {
@@ -2919,8 +3015,8 @@
    "read": {
     "map": {
      "": 2,
-     "Mg==": 2,
-     "Mw==": 5
+     "2": 2,
+     "3": 5
     },
     "param": 2731,
     "view": {
@@ -2968,17 +3064,16 @@
        "2": 2
       }
      },
-     "channel": "$channel",
-     "mode": 0,
-     "primary_view": 0
+     "mode": -1,
+     "primary_view": -1
     },
     "update": {
      "needUpdate": true,
      "cmd": 2731,
      "paramValue": {
       "$map": {
-       "5": "Mw==",
-       "2": "Mg=="
+       "5": "3",
+       "2": "2"
       }
      }
     }
@@ -2997,9 +3092,9 @@
    "read": {
     "map": {
      "": 2,
-     "MA==": 0,
-     "Mg==": 2,
-     "Mw==": 5
+     "0": 0,
+     "2": 2,
+     "3": 5
     },
     "param": 2731,
     "view": {
@@ -3031,18 +3126,17 @@
        "2": 2
       }
      },
-     "channel": "$channel",
-     "mode": 0,
-     "primary_view": 0
+     "mode": -1,
+     "primary_view": -1
     },
     "update": {
      "needUpdate": true,
      "cmd": 2731,
      "paramValue": {
       "$map": {
-       "0": "MA==",
-       "5": "Mw==",
-       "2": "Mg=="
+       "0": "0",
+       "5": "3",
+       "2": "2"
       }
      }
     }
@@ -3066,6 +3160,15 @@
    "read": null,
    "role": "diagnostic",
    "section": "system"
+  },
+  "sd_card_max_capacity": {
+   "access": "ro",
+   "default": "512",
+   "kind": "other",
+   "read": null,
+   "role": "status",
+   "section": "storage",
+   "shown": "page"
   },
   "sdk_model_config": {
    "access": "ro",
@@ -3524,7 +3627,6 @@
    "contexts": [
     {
      "entry": {
-      "note": null,
       "read": {
        "map": {
         "": false,
@@ -3532,6 +3634,17 @@
         "1": true
        },
        "param": 1704
+      },
+      "write": {
+       "cmd": 1704,
+       "params": {
+        "status": "$v:int"
+       },
+       "update": {
+        "needUpdate": true,
+        "cmd": 1704,
+        "paramValue": "$v:str"
+       }
       }
      },
      "names": [
@@ -3549,52 +3662,31 @@
       "T7000",
       "T9000"
      ]
-    },
-    {
-     "entry": {
-      "note": null,
-      "read": {
-       "map": {
-        "": false,
-        "0": false,
-        "1": true
-       },
-       "param": 1019
-      },
-      "write": {
-       "cmd": 1350,
-       "subCmd": 1019,
-       "params": {
-        "status": "$v:int"
-       },
-       "update": {
-        "needUpdate": true,
-        "cmd": 1019,
-        "paramValue": "$v:str"
-       }
-      }
-     },
-     "names": [
-      "standalone"
-     ]
     }
    ],
    "control": "switch",
    "default": true,
    "kind": "bool",
-   "note": "round trip does not return the written value",
-   "read": null,
+   "read": {
+    "map": {
+     "": false,
+     "0": false,
+     "1": true
+    },
+    "param": 1019
+   },
    "role": "setting",
    "section": "picture",
    "shown": "page",
    "write": {
-    "cmd": 1704,
+    "cmd": 1350,
+    "subCmd": 1019,
     "params": {
      "status": "$v:int"
     },
     "update": {
      "needUpdate": true,
-     "cmd": 1704,
+     "cmd": 1019,
      "paramValue": "$v:str"
     }
    }
@@ -3770,9 +3862,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T8214CHandle.mix.js",
-  "handler_date": "2026-08-19",
-  "td_version": 49
+  "app_version": "6.1.40",
+  "handler": "1d517481-d401-4ec1-99b4-98794d8f7024_T8214CHandle.mix.js",
+  "handler_date": "2026-11-20",
+  "td_version": 67
  }
 }

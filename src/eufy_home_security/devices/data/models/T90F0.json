@@ -270,6 +270,7 @@
    },
    "role": "setting",
    "section": "notifications",
+   "shown": "card",
    "write": {
     "cmd": 1350,
     "subCmd": 1828,
@@ -321,7 +322,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "829789ef-3c3c-4c13-ade9-55a82b654af0_T90F0Handle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 79

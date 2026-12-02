@@ -238,6 +238,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Audio recording",
    "page": "SettingsHome",
    "read": {
     "map": {
@@ -425,9 +426,11 @@
    "access": "ro",
    "default": false,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_pull_ble": {
    "access": "ro",
@@ -796,6 +799,7 @@
    "kind": "range",
    "max": 26,
    "min": 1,
+   "name": "Ringtone volume",
    "page": "RingtoneSettings",
    "read": {
     "map": null,
@@ -928,7 +932,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -1059,6 +1062,7 @@
    "role": "setting",
    "section": "doorbell",
    "shown": "page",
+   "unit": "s",
    "values": [
     0,
     5,
@@ -1094,6 +1098,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Auto-response",
    "page": "ResponseSettingScreen",
    "read": {
     "map": {
@@ -1437,6 +1442,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "IP address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1664,6 +1670,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Status LED",
    "read": {
     "map": {
      "": false,
@@ -1743,6 +1750,7 @@
     "8": "Low",
     "9": "Middle"
    },
+   "name": "Streaming quality",
    "read": {
     "map": {
      "": 0,
@@ -1847,6 +1855,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "MAC address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1857,6 +1866,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Microphone",
    "read": {
     "map": {
      "": false,
@@ -1935,6 +1945,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Motion detection",
    "read": {
     "map": {
      "": false,
@@ -1968,6 +1979,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "End clip early if motion stops",
    "page": "CustomizeRecording",
    "read": {
     "map": {
@@ -2121,6 +2133,7 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "name": "All other motion",
    "note": "handler rejects the probed values",
    "read": null,
    "role": "setting",
@@ -2181,6 +2194,7 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "name": "Motion detect",
    "note": "handler rejects the probed values",
    "page": "SettingsHome",
    "read": null,
@@ -2225,6 +2239,7 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "name": "Doorbell ring",
    "note": "handler rejects the probed values",
    "page": "SettingsHome",
    "read": null,
@@ -2330,6 +2345,7 @@
     "2": "Balanced surveillance",
     "3": "Custom recording"
    },
+   "name": "Working mode",
    "page": "MotionDetection",
    "read": {
     "map": {
@@ -2435,6 +2451,7 @@
     "2": "Full HD(1080P)",
     "5": "2K HD"
    },
+   "name": "Recording quality",
    "read": {
     "map": {},
     "param": 2731,
@@ -2562,6 +2579,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Speaker",
    "read": {
     "map": {
      "": false,
@@ -2689,6 +2707,7 @@
    "kind": "range",
    "max": 60,
    "min": 2,
+   "name": "Intervals between triggers",
    "page": "CustomizeRecording",
    "read": {
     "map": null,
@@ -2723,6 +2742,7 @@
    "kind": "range",
    "max": 120,
    "min": 8,
+   "name": "Clip length",
    "page": "CustomizeRecording",
    "read": {
     "map": null,
@@ -2792,6 +2812,7 @@
     "0": "Smartphone first",
     "1": "Smart display first"
    },
+   "name": "Streaming to Alexa/Google smart displays",
    "read": {
     "map": {
      "0": 1,
@@ -2833,6 +2854,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Watermark",
    "read": {
     "map": {
      "1": false,
@@ -2882,7 +2904,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "5ccd396e-388e-4998-a108-a20695b3319d_T8224Handle.mix.js",
   "handler_date": "2026-11-06",
   "td_version": 159

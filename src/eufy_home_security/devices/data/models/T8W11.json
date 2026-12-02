@@ -26,6 +26,7 @@
    "3": 8,
    "30": 0,
    "31": 2,
+   "33": 22,
    "4": 2,
    "5": 7,
    "6": 7,
@@ -46,8 +47,8 @@
     "polyNum": "2",
     "positionNum": "0",
     "sideNum": "6",
-    "zoneHeight": "0",
-    "zoneWidth": "0"
+    "zoneHeight": "432",
+    "zoneWidth": "768"
    },
    "note": "handler rejects the probed values",
    "read": null,
@@ -63,6 +64,15 @@
     "zoneWidth",
     "zoneHeight"
    ]
+  },
+  "add_device_model_config": {
+   "access": "ro",
+   "default": "{ \t\"routeConfigForDeviceSetup\": { \t\t\"steps\": [{ \t\t\t\"props\": {}, \t\t\t\"route\": \"SettingPresentPosition\" \t\t}, { \t\t\t\"props\": {}, \t\t\t\"route\": \"UpdateFireware\" \t\t}] \t} }",
+   "kind": "string",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system",
+   "structured": true
   },
   "ai_empower": {
    "access": "ro",
@@ -277,6 +287,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Audio recording",
    "page": "SettingsHome",
    "read": {
     "map": {
@@ -419,9 +430,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -558,6 +571,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Continuous recording",
    "read": {
     "map": {
      "": false,
@@ -806,6 +820,15 @@
    "section": "system",
    "shown": "card"
   },
+  "device_storage_medium": {
+   "access": "ro",
+   "default": "[2]",
+   "kind": "string",
+   "read": null,
+   "role": "diagnostic",
+   "section": "storage",
+   "structured": true
+  },
   "device_storage_type": {
    "access": "ro",
    "kind": "enum",
@@ -966,6 +989,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "IP address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1033,6 +1057,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Status LED",
    "read": {
     "map": {
      "": false,
@@ -1122,6 +1147,7 @@
     "5": "2K HD",
     "6": "HD (720P)"
    },
+   "name": "Streaming quality",
    "read": {
     "map": {
      "": 0,
@@ -1200,6 +1226,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "MAC address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1210,6 +1237,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Microphone",
    "read": {
     "map": {
      "": false,
@@ -1248,6 +1276,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Motion detection",
    "read": {
     "map": {
      "": false,
@@ -1272,6 +1301,32 @@
     }
    }
   },
+  "motion_track_status": {
+   "access": "rw",
+   "control": "switch",
+   "default": false,
+   "kind": "bool",
+   "name": "Motion tracking",
+   "read": {
+    "map": null,
+    "param": 6016
+   },
+   "role": "setting",
+   "section": "ptz",
+   "shown": "page",
+   "write": {
+    "cmd": 1700,
+    "subCmd": 6016,
+    "params": {
+     "value": "$v:int"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6016,
+     "paramValue": "$v:str"
+    }
+   }
+  },
   "nightvision_type": {
    "access": "rw",
    "control": "select",
@@ -1282,6 +1337,7 @@
     "3": "Auto Night Vision",
     "4": "Infrared"
    },
+   "name": "Night vision",
    "read": {
     "map": {
      "": 3,
@@ -1330,6 +1386,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "All other motion",
    "read": {
     "map": {
      "": false,
@@ -1360,6 +1417,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Human",
    "read": {
     "map": null,
     "param": 6027
@@ -1386,6 +1444,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "All sound",
    "read": {
     "map": null,
     "param": 6027
@@ -1559,6 +1618,7 @@
     "2": "Full HD(1080P)",
     "5": "2K HD"
    },
+   "name": "Recording quality",
    "read": {
     "map": {
      "": 2,
@@ -1631,6 +1691,15 @@
     }
    }
   },
+  "setting_model_config": {
+   "access": "ro",
+   "default": "{\"config\":{\"ifHideDefaultPreset\": true}}",
+   "kind": "string",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system",
+   "structured": true
+  },
   "sound_detection_sensitivity": {
    "access": "rw",
    "control": "slider",
@@ -1665,6 +1734,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Sound detection",
    "page": "SoundDetection",
    "read": {
     "map": {
@@ -1730,6 +1800,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Speaker",
    "read": {
     "map": {
      "": false,
@@ -1935,6 +2006,7 @@
     "1": "Timestamp",
     "2": "Timestamp and logo"
    },
+   "name": "Watermark",
    "note": "round trip does not return the written value",
    "read": null,
    "role": "setting",
@@ -1974,9 +2046,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T8W11Handle.mix.js",
-  "handler_date": "2026-06-02",
-  "td_version": 95
+  "app_version": "6.1.40",
+  "handler": "41319bc4-a599-47e5-8471-8a92478ac786_T8W11Handle.mix.js",
+  "handler_date": "2026-10-16",
+  "td_version": 113
  }
 }

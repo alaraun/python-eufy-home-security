@@ -599,6 +599,16 @@
     }
    }
   },
+  "change_wifi_is_press_sync": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "page": "WiFiConnection",
+   "read": null,
+   "role": "status",
+   "section": "network",
+   "shown": "page"
+  },
   "change_wifi_is_support": {
    "access": "ro",
    "default": true,
@@ -630,63 +640,6 @@
    "role": "diagnostic",
    "section": "recording",
    "step": 1
-  },
-  "detection_loitering_detection_length": {
-   "access": "ro",
-   "default": 20,
-   "kind": "range",
-   "max": 60,
-   "min": 15,
-   "note": "handler rejects the probed values",
-   "read": null,
-   "role": "setting",
-   "section": "detection",
-   "step": 5
-  },
-  "detection_loitering_detection_range": {
-   "access": "ro",
-   "default": 6,
-   "kind": "range",
-   "max": 10,
-   "min": 2,
-   "note": "handler rejects the probed values",
-   "read": null,
-   "role": "setting",
-   "section": "detection",
-   "step": 2
-  },
-  "detection_loitering_detection_switch": {
-   "access": "ro",
-   "default": false,
-   "kind": "bool",
-   "note": "handler rejects the probed values",
-   "read": {
-    "map": null,
-    "no_default": true,
-    "param": 2706
-   },
-   "role": "setting",
-   "section": "detection"
-  },
-  "detection_radar_mode": {
-   "access": "ro",
-   "default": 0,
-   "kind": "enum",
-   "labels": {
-    "0": "Standard",
-    "1": "Advanced",
-    "2": "Automatic"
-   },
-   "note": "handler ignores the value",
-   "read": null,
-   "role": "setting",
-   "section": "detection",
-   "shown": "page",
-   "values": [
-    0,
-    1,
-    2
-   ]
   },
   "detection_radar_sensitivity_standard": {
    "access": "ro",
@@ -1227,17 +1180,6 @@
    "section": "detection",
    "shown": "page"
   },
-  "device_packages_live_check_swich": {
-   "access": "ro",
-   "default": true,
-   "kind": "bool",
-   "note": "no handler write path",
-   "page": "PackageLiveCheckAssistance",
-   "read": null,
-   "role": "setting",
-   "section": "detection",
-   "shown": "page"
-  },
   "device_packages_uncollected_alert_swich": {
    "access": "rw",
    "control": "switch",
@@ -1722,11 +1664,9 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
-   "page": "SLMatterIntroScreen",
    "read": null,
-   "role": "status",
-   "section": "network",
-   "shown": "page"
+   "role": "diagnostic",
+   "section": "network"
   },
   "is_support_mqtt": {
    "access": "ro",
@@ -2953,6 +2893,30 @@
    "role": "diagnostic",
    "section": "system"
   },
+  "smart_lock_is_support_auto_lock": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system"
+  },
+  "smart_lock_is_support_doorbell_light": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system"
+  },
+  "smart_lock_is_support_indoor_one_touch_locking": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system"
+  },
   "smart_lock_is_support_new_schedule_ui": {
    "access": "ro",
    "default": false,
@@ -2969,9 +2933,33 @@
    "role": "diagnostic",
    "section": "system"
   },
+  "smart_lock_is_support_outdoor_one_touch_locking": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system"
+  },
+  "smart_lock_is_support_scramble_password": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system"
+  },
   "smart_lock_is_support_temporary_pw": {
    "access": "ro",
    "default": false,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system"
+  },
+  "smart_lock_is_support_wrong_try_protection": {
+   "access": "ro",
+   "default": true,
    "kind": "bool",
    "read": null,
    "role": "diagnostic",
@@ -3201,6 +3189,26 @@
    "kind": "bool",
    "read": null,
    "role": "diagnostic",
+   "section": "system"
+  },
+  "smart_lock_wrong_try_protection_attempts": {
+   "access": "ro",
+   "default": 5,
+   "kind": "range",
+   "max": 10,
+   "min": 3,
+   "note": "no handler write path",
+   "read": null,
+   "role": "setting",
+   "section": "system",
+   "step": 1
+  },
+  "smart_lock_wrong_try_protection_lockdown": {
+   "access": "ro",
+   "kind": "other",
+   "note": "no handler write path",
+   "read": null,
+   "role": "setting",
    "section": "system"
   },
   "speaker_on_off": {
@@ -3481,9 +3489,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "bffe7f14-9419-4bc4-8b88-556b6d8442b0_T8532Handle.mix.js",
   "handler_date": "2026-10-15",
-  "td_version": 48
+  "td_version": 55
  }
 }

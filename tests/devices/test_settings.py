@@ -249,7 +249,7 @@ def test_an_alarm_only_without_a_station_is_no_alarm_behind_one(
     monkeypatch.setitem(DEVICE_ALARMS, "T0001", [single])
     assert not settings._alarm_behind_station("T0001")
     assert settings._alarm_behind_station("t8217")
-    assert not settings._alarm_behind_station("T8210")  # no alarm of its own
+    assert not settings._alarm_behind_station("T0002")  # no alarm of its own
 
 
 def test_a_doorbell_refuses_an_action_its_type_does_not_have() -> None:

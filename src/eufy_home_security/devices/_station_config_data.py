@@ -7,7 +7,7 @@ the mode-table storage and param per mode, the cross-camera tracking times
 from typing import Final
 
 APP_VERSION: Final = "6.1.10"
-REMOTE_CONFIG_TEMPLATE: Final = 1117
+REMOTE_CONFIG_TEMPLATE: Final = 1154
 
 FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T7000": {

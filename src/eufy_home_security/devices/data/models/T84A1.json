@@ -329,9 +329,11 @@
   "change_wifi_is_press_sync": {
    "access": "ro",
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -1964,7 +1966,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "57c4868b-3bfa-4112-9826-dac6a6f7f36f_T84A1Handle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 95

@@ -94,6 +94,14 @@
    "shown": "card",
    "structured": true
   },
+  "ai_support_service_access_switch": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "detection"
+  },
   "ai_tracking_status": {
    "access": "rw",
    "control": "switch",
@@ -492,9 +500,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -859,7 +869,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -2975,9 +2984,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "b34decc6-d359-4404-b6fa-30c7286b4511_T814XHandle.mix.js",
-  "handler_date": "2026-10-19",
-  "td_version": 88
+  "app_version": "6.1.40",
+  "handler": "de394396-0046-4480-a707-6eda222577be_T814XHandle.mix.js",
+  "handler_date": "2026-11-23",
+  "td_version": 90
  }
 }

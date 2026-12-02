@@ -1158,7 +1158,6 @@
     "0": "Auto",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -1348,36 +1347,6 @@
    "role": "setting",
    "section": "detection",
    "shown": "page"
-  },
-  "device_packages_live_check_swich": {
-   "access": "rw",
-   "control": "switch",
-   "default": true,
-   "kind": "bool",
-   "page": "PackageLiveCheckAssistance",
-   "read": {
-    "map": {
-     "": false,
-     "0": false,
-     "1": true
-    },
-    "param": 2714
-   },
-   "role": "setting",
-   "section": "detection",
-   "shown": "page",
-   "write": {
-    "cmd": 1350,
-    "subCmd": 2714,
-    "params": {
-     "package_assitant_switch": "$v:int"
-    },
-    "update": {
-     "needUpdate": true,
-     "paramValue": "$v:str",
-     "cmd": 2714
-    }
-   }
   },
   "device_packages_uncollected_alert_swich": {
    "access": "rw",
@@ -4470,9 +4439,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "a49a9921-9e10-4387-a11f-fe5fabcfdb4a_T8215Handle.mix.js",
   "handler_date": "2026-10-26",
-  "td_version": 258
+  "td_version": 259
  }
 }

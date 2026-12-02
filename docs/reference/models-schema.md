@@ -1,7 +1,7 @@
 # Settings files (schema v3)
 
 `src/eufy_home_security/devices/data/models/<PN>.json` holds one file per product
-code (166). Each file lists the model's settings, as the vendor's thing description (TD)
+code (168). Each file lists the model's settings, as the vendor's thing description (TD)
 declares them, with the write and read codecs the vendor's handler
 (`<PN>Handle.mix.js`) gives. `scripts/gen_models.py` generates the files and
 `INDEX.json` beside them, `{"schema_version": 3, "codes": [...]}`: the sorted product
@@ -457,7 +457,7 @@ Run it on the full corpus after changing the generator. The handler's replies ar
 a private answer store, so a run whose driver jobs were asked before replays them
 without running the handler ([regenerate-models.md § The answer store](../how-to/regenerate-models.md#the-answer-store)).
 
-Tests that need only committed files check the schema of all 166 files and the v1
+Tests that need only committed files check the schema of all 168 files and the v1
 reference. The `--check` test runs on three models and skips without Node of the pinned
 major or the cache.
 When and how to regenerate: [how-to/regenerate-models.md](../how-to/regenerate-models.md).
