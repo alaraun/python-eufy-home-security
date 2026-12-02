@@ -8212,7 +8212,7 @@ rw 26 / ro 54
 
 ### Settings of T8213 Video Doorbell Dual S330
 
-rw 32 / ro 76
+rw 35 / ro 73
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8228,9 +8228,9 @@ rw 32 / ro 76
 | `camera_on_off` | bool | - | - | yes | switch | - |
 | `charging_status` | string | - | - | no | - | - |
 | `detected_events` | other | - | - | no | - | - |
-| `detection_loitering_detection_length` | enum | 0, 1, 2, 3, 4, 5 | - | no | - | 0=15 s, 1=20 s, 2=25 s, 3=30 s, 4=45 s, 5=60 s |
-| `detection_loitering_detection_range` | enum | 0, 1, 2, 3, 4 | - | no | - | 0=Within 2 ft, 1=Within 4 ft, 2=Within 6 ft, 3=Within 8 ft, 4=Within 10 ft |
-| `detection_loitering_detection_switch` | bool | - | - | no | - | - |
+| `detection_loitering_detection_length` | enum | 0, 1, 2, 3, 4, 5 | - | yes | select | 0=15 s, 1=20 s, 2=25 s, 3=30 s, 4=45 s, 5=60 s |
+| `detection_loitering_detection_range` | enum | 0, 1, 2, 3, 4 | - | yes | select | 0=Within 2 ft, 1=Within 4 ft, 2=Within 6 ft, 3=Within 8 ft, 4=Within 10 ft |
+| `detection_loitering_detection_switch` | bool | - | - | yes | switch | - |
 | `detection_radar_mode` | string | - | - | no | - | - |
 | `detection_radar_sensitivity_advanced` | string | - | - | no | - | - |
 | `detection_radar_sensitivity_standard` | string | - | - | no | - | - |
