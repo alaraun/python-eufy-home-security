@@ -1513,7 +1513,7 @@ def lacks_stored_param(reply: Any) -> bool:
 
 
 def needed_params(ids: Sequence[int], works: Callable[[list[int]], bool]) -> list[int] | None:
-    """The ids of ``ids`` a write reads, ascending: a smallest set ``works`` accepts, each
+    """The ids of ``ids`` a write reads, ascending: a minimal set ``works`` accepts, each
     member found as the end of the shortest prefix of the remaining ids that, held with
     those found so far, ``works`` accepts. None when all of ``ids`` are not enough."""
     if not works(list(ids)):
