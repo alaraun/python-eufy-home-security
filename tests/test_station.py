@@ -1287,11 +1287,18 @@ def test_updating_paired_devices_reports_the_ones_whose_firmware_changed() -> No
 
 def test_a_station_record_with_another_firmware_emits_devices_changed() -> None:
     """The station's own record changing its main or second firmware emits
-    ``DevicesChanged`` naming the station once; the same record again, another field or
-    another serial's record emits none."""
+    ``DevicesChanged`` naming the station once, a firmware lost included, with the new
+    record already applied when a subscriber reads it; the same record again, another
+    field or another serial's record emits none."""
     station = _unconnected_station(host=None, local_ip=None, local_port=0)
-    events: list[Event] = []
-    station.subscribe(events.append)
+    one = DevicesChanged(station_sn=station.serial, firmware=(station.serial,))
+    seen: list[tuple[Event, str | None, str | None]] = []
+
+    def on_event(event: Event) -> None:
+        if isinstance(event, DevicesChanged):
+            seen.append((event, station.device.main_sw_version, station.device.sec_sw_version))
+
+    station.subscribe(on_event)
     station.apply_cloud_device(station.device)
     station.apply_cloud_device(dataclasses.replace(station.device, name="renamed"))
     updated = dataclasses.replace(station.device, main_sw_version="3.9.0.0")
@@ -1300,8 +1307,8 @@ def test_a_station_record_with_another_firmware_emits_devices_changed() -> None:
     station.apply_cloud_device(dataclasses.replace(updated, sec_sw_version="1.2.3.4"))
     other = dataclasses.replace(updated, device_sn=CAM_A, main_sw_version="9.9.9.9")
     station.apply_cloud_device(other)
-    one = DevicesChanged(station_sn=station.serial, firmware=(station.serial,))
-    assert [e for e in events if isinstance(e, DevicesChanged)] == [one, one]
+    station.apply_cloud_device(dataclasses.replace(station.device, main_sw_version=None))
+    assert seen == [(one, "3.9.0.0", None), (one, "3.9.0.0", "1.2.3.4"), (one, None, "1.2.3.4")]
 
 
 def test_camera_signal_is_wifi_and_kind_comes_from_markers() -> None:
