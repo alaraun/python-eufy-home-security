@@ -27,6 +27,8 @@ the :class:`~..transport.PPPPTransport`, the handshake and the frame ciphers, be
   unanswered. :class:`~...events.ConnectionChanged` ``connected=True`` is emitted
   after the first parameter read on a new connection, not after the handshake
   alone, so a session that punches but never answers does not flap up and down.
+  A station that pings the client (1152) gets the client's 1152 back, as the eufy
+  app answers it; a T8420 closes a session that leaves its pings unanswered.
 
 Two facts about success that the API encodes: a transport ACK only proves the
 datagram arrived — the station silently ignores a command carrying an
@@ -623,6 +625,10 @@ class StationSession:
         self._last_error_name: str | None = None
         self._media_counters = MediaCounters()
         self._supervisor: asyncio.Task[None] | None = None
+        self._device_ping_task: asyncio.Task[None] | None = None
+        """Answers the station's device pings (:meth:`_answer_device_pings`)."""
+        self._device_ping_owed = False
+        """A device ping arrived that no answer sent since covers."""
         self._throttle = LogThrottle()
         self._log_name = redact_serial(self.serial)
         self._p2p_link: P2PLink | None = None
@@ -1056,6 +1062,9 @@ class StationSession:
             media_pframes_without_start_code=media.pframes_without_start_code,
             state_frames_by_encryption=dict(self._health.state_frames),
             state_authenticated=self.state_authenticated,
+            device_pings_received=self._health.device_pings,
+            device_pings_answered=self._health.device_ping_answers,
+            device_ping_answers_failed=self._health.device_ping_failures,
         )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -1152,6 +1161,9 @@ class StationSession:
                 await self._supervisor
             self._supervisor = None
         self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
+        if (answer := self._device_ping_task) is not None:
+            self._device_ping_task = None
+            await asyncio.wait((answer,))  # cancelled by the teardown
         for extra in list(self._budget.extra_live):
             extra._budget.end_extra_live()
         self._budget.notify_capacity()
@@ -1986,8 +1998,17 @@ class StationSession:
         back. A ``channel`` or account id the frame cannot carry raises
         :class:`ValueError` before anything is sent, like any out-of-domain argument.
         """
-        timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
+        async with self._op("ECB command"):
+            await self._send_ecb_scalar(
+                command, value, channel=channel, timeout=_or(timeout, COMMAND_TIMEOUT)
+            )
+
+    async def _send_ecb_scalar(
+        self, command: int, value: int, *, channel: int, timeout: float
+    ) -> None:
+        """:meth:`async_send_ecb_scalar` on the link as it is, never connecting; the caller
+        holds the command lock."""
         creds = self._require_creds()
         p2p = self._p2p_link
         key, encryption = (b"", 0) if p2p is None else self._keys.scalar_cipher()
@@ -1996,56 +2017,55 @@ class StationSession:
             code = self._scalar_code(inbound, command)
             return None if code is None else (code, inbound.frame.cipher)
 
-        async with self._op("ECB command"):
-            indices: list[int] = []
-            if p2p is None:
-                header, plain = ecb_scalar_body(command, value, creds.account_id, channel=channel)
-                _LOGGER.debug(
-                    "%s: tx scalar cmd %d value %d ch%d (account %s) / %s",
-                    self._log_name,
-                    command,
-                    value,
-                    channel,
-                    Secret(creds.account_id),
-                    self._param(command, channel).describe(value),
-                )
+        indices: list[int] = []
+        if p2p is None:
+            header, plain = ecb_scalar_body(command, value, creds.account_id, channel=channel)
+            _LOGGER.debug(
+                "%s: tx scalar cmd %d value %d ch%d (account %s) / %s",
+                self._log_name,
+                command,
+                value,
+                channel,
+                Secret(creds.account_id),
+                self._param(command, channel).describe(value),
+            )
 
-                def send() -> None:
-                    indices.append(self._send_secure(plain, frame_type=command, dev_type=header))
+            def send() -> None:
+                indices.append(self._send_secure(plain, frame_type=command, dev_type=header))
 
-            else:
-                seq = self._keys.ecb_seq
-                self._keys.ecb_seq = (seq + 1) & 0xFF
-                frame = encode_ecb_scalar_frame(
-                    key,
-                    command,
-                    value,
-                    creds.account_id,
-                    channel=channel,
-                    seq=seq,
-                    encryption=encryption,
-                )
-                transport = self._require_transport()
-                _LOGGER.debug(
-                    "%s: tx ECB scalar cmd %d value %d ch%d seq %d (account %s) / %s",
-                    self._log_name,
-                    command,
-                    value,
-                    channel,
-                    seq,
-                    Secret(creds.account_id),
-                    self._param(command, channel).describe(value),
-                )
+        else:
+            seq = self._keys.ecb_seq
+            self._keys.ecb_seq = (seq + 1) & 0xFF
+            frame = encode_ecb_scalar_frame(
+                key,
+                command,
+                value,
+                creds.account_id,
+                channel=channel,
+                seq=seq,
+                encryption=encryption,
+            )
+            transport = self._require_transport()
+            _LOGGER.debug(
+                "%s: tx ECB scalar cmd %d value %d ch%d seq %d (account %s) / %s",
+                self._log_name,
+                command,
+                value,
+                channel,
+                seq,
+                Secret(creds.account_id),
+                self._param(command, channel).describe(value),
+            )
 
-                def send() -> None:
-                    indices.append(p2p._send_request(command, frame, transport))
+            def send() -> None:
+                indices.append(p2p._send_request(command, frame, transport))
 
-            try:
-                result = await self._request(
-                    send, match, timeout=timeout, label=f"scalar cmd {command}"
-                )
-            except DeviceTimeoutError:
-                raise self._unanswered_error(command, 0, indices) from None
+        try:
+            result = await self._request(
+                send, match, timeout=timeout, label=f"scalar cmd {command}"
+            )
+        except DeviceTimeoutError:
+            raise self._unanswered_error(command, 0, indices) from None
         code, cipher = cast(tuple[int, int | None], result)
         _LOGGER.debug(
             "%s: scalar cmd %d (%s) result %d %s",
@@ -2589,8 +2609,11 @@ class StationSession:
         return param_info(param_id, channel, self.channel_scopes.get(channel))
 
     @contextlib.asynccontextmanager
-    async def _op(self, label: str) -> AsyncIterator[None]:
-        """Hold the command lock for ``label``, logging a wait of :data:`OP_LOCK_WAIT_LOG` or more."""
+    async def _op(self, label: str, *, use: bool = True) -> AsyncIterator[None]:
+        """Hold the command lock for ``label``, logging a wait of :data:`OP_LOCK_WAIT_LOG` or more.
+
+        ``use`` False: keepalive traffic, which leaves the idle clock (``_last_used``) alone.
+        """
         started = time.monotonic()
         async with self._op_lock:
             waited = time.monotonic() - started
@@ -2601,11 +2624,13 @@ class StationSession:
             # Stamp on entry as well as exit: the idle check reads `_last_used`, and an
             # operation that runs longer than the idle window would otherwise look
             # idle while it is still working.
-            self._last_used = time.monotonic()
+            if use:
+                self._last_used = time.monotonic()
             try:
                 yield
             finally:
-                self._last_used = time.monotonic()
+                if use:
+                    self._last_used = time.monotonic()
 
     def _still_reply_is_for(self, path: str, file: object) -> bool:
         """Whether a 1308 reply naming ``file`` answers the request for ``path``."""
@@ -3102,6 +3127,7 @@ class StationSession:
         """Drop the link; with a ``cause``, report it when the connection was announced."""
         was_announced, self._announced = self._announced, False
         self._link.drop(reason)
+        self._drop_device_ping_answer()
         self._still_owed.clear()  # a late reply cannot cross into a new connection
         # A pending settle timer would otherwise fire _complete_dump on a dead link and
         # announce a completed dump assembled from whatever arrived before the drop.
@@ -3140,6 +3166,7 @@ class StationSession:
             _LOGGER.info("%s: %s session lost: %s", self._log_name, self._link_name(), exc)
         was_announced, self._announced = self._announced, False
         self._link.lost()
+        self._drop_device_ping_answer()
         error = StationUnreachableError(str(exc))
         self._last_error_name = type(error).__name__
         self._fail_waiters(error)
@@ -3289,6 +3316,9 @@ class StationSession:
         if inbound.type == FrameType.DOWNLOAD_FINISH:
             self._on_download_finish(stream)
             return
+        if inbound.type == FrameType.DEVICE_PING and inbound.channel != 0:
+            self._on_device_ping()  # on channel 0 the type is its answer's result
+            return
         receipt = inbound.receipt()
         if receipt is not None:
             self._note_receipt(inbound, receipt)
@@ -3385,6 +3415,49 @@ class StationSession:
                 self._bus.emit(event)
                 if event.authenticated:
                     self._check_stamped_account(event.raw)
+
+    def _on_device_ping(self) -> None:
+        """The station's device ping (1152 on the notify channel): owe it the client's
+        1152, as the eufy app answers every one, and start the answering task unless it
+        runs."""
+        self._health.device_pings += 1
+        self._device_ping_owed = True
+        if self._device_ping_task is None or self._device_ping_task.done():
+            self._device_ping_task = asyncio.get_running_loop().create_task(
+                self._answer_device_pings(), name=f"eufy-p2p-device-ping-{self._log_name}"
+            )
+
+    async def _answer_device_pings(self) -> None:
+        """Send the client's 1152 (channel 0, value 0) while a ping is owed, one at a time
+        through the command lock, so its result binds to it alone.
+
+        The owed mark clears as an answer goes out: pings that arrived before share that
+        answer, a ping after it gets one more. A failure is counted and logged (throttled),
+        never raised. The task ends with the link (:meth:`_drop_device_ping_answer`).
+        """
+        while self._device_ping_owed:
+            try:
+                async with self._op("device ping answer", use=False):
+                    self._device_ping_owed = False
+                    await self._send_ecb_scalar(
+                        FrameType.DEVICE_PING, 0, channel=0, timeout=COMMAND_TIMEOUT
+                    )
+            except Exception as err:
+                self._health.device_ping_failures += 1
+                if self._throttle.should_log(("device-ping-answer", type(err))):
+                    _LOGGER.debug(
+                        "%s: device ping answer failed: %s: %s",
+                        self._log_name,
+                        type(err).__name__,
+                        err,
+                    )
+            else:
+                self._health.device_ping_answers += 1
+
+    def _drop_device_ping_answer(self) -> None:
+        """End the device ping answer in flight or owed: it belongs to the link that goes."""
+        if self._device_ping_task is not None:
+            self._device_ping_task.cancel()
 
     def _take_param_notify(self, frame: Frame, obj: Mapping[str, Any], notify: ParamNotify) -> None:
         """File a parameter notify's values on the device the frame names (subheader

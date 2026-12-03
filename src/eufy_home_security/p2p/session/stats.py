@@ -184,6 +184,16 @@ class SessionStats:
     came under a key only the session holds (GCM, an RSA session's own key), False while
     it came only in clear or under a key anyone can derive (the fixed key, a static-key
     session), None before any state."""
+    device_pings_received: int = 0
+    """Device pings (1152) the station sent on the notify channel. The client answers each
+    with its own 1152, as the eufy app does; a station that pings (a T8420) closes a session
+    that leaves three in a row unanswered."""
+    device_pings_answered: int = 0
+    """Answers to device pings the station took (result 0). Pings that arrived while an
+    answer waited for the command lock share it, so this can stay below the pings."""
+    device_ping_answers_failed: int = 0
+    """Answers to device pings that ended in an error: not sent (the link went), refused, or
+    no result within the command timeout."""
     lens_lists_by_channel: Mapping[str, LensReport] = field(default_factory=dict)
     """The lens list of each camera sent a layout (a HomeBase 3's multi-camera open), by
     channel in channel order: count and source (:class:`~...devices.live_view.LensReport`).
@@ -243,6 +253,9 @@ class HealthCounters:
         "account_mismatch_seen",
         "connects",
         "connects_by_path",
+        "device_ping_answers",
+        "device_ping_failures",
+        "device_pings",
         "dropped_undecodable",
         "events_by_type",
         "extra_live_opened",
@@ -280,6 +293,9 @@ class HealthCounters:
         self.extra_live_opened = 0
         self.recording_downloads = 0
         self.recording_plays = 0
+        self.device_pings = 0
+        self.device_ping_answers = 0
+        self.device_ping_failures = 0
 
 
 def count_capped(counter: Counter[str], key: str, *, limit: int = STAT_KEY_LIMIT) -> None:
