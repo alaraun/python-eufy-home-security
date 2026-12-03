@@ -313,19 +313,20 @@ the integration is the device list:
   refresh that changed nothing emits nothing, and the list a station is built from emits
   nothing either. `firmware` names the devices kept in the list, and the station itself,
   whose record lists another main or second firmware (`main_sw_version`,
-  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`,
-  below) applies its list to the built stations the same way, so a paired device added,
-  removed, moved or updated to new firmware arrives within the interval without a
-  discovery; a station that appears in or leaves the list waits for the next
-  `async_discover()`. The firmware-dependent calls answer from these records, so re-read
-  them on a `DevicesChanged` with `firmware` (a reload does): `live_support`,
-  `preset_image_support`, `ptz_support`, `ptz_action_support`, `quick_response_support`,
-  `quick_response_list_support`, `config_support`, `setting_in_use`, `app_uses_webrtc`,
-  `lock_control`, and a paired device's `settings_for` / `has_setting` / `lights_for`
-  (its per-mode settings follow the station's firmware). A discovery after the first
-  that built a station, or whose list no longer names a built one, emits
-  `StationsChanged(added, removed, source)` (station serials, each removal once): reload
-  on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
+  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`, below)
+  applies its list to the built stations the same way, so a paired device added, removed,
+  moved or updated to new firmware arrives within the interval without a discovery; a
+  station that appears in or leaves the list waits for the next `async_discover()`. The
+  firmware-dependent calls answer from these records, so re-read them on a
+  `DevicesChanged` with `firmware` (a reload does): `live_support`,
+  `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
+  `quick_response_support`, `quick_response_list_support`, `config_support`,
+  `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
+  `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
+  lamps, `lights_for`, do not). A discovery after the first that built a station, or whose
+  list no longer names a built one, emits `StationsChanged(added, removed, source)`
+  (station serials, each removal once): reload on it too. A removed station stays in
+  `eufy.stations` until the client is rebuilt.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh
