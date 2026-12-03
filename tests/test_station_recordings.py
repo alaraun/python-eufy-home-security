@@ -1400,6 +1400,55 @@ async def test_waiting_for_a_detection_without_its_recording_gives_none_at_the_b
     assert datetime.now(UTC) >= started + timedelta(seconds=1.5)
 
 
+async def test_a_homebase_2_recording_names_its_still_for_the_event_image(
+    hb2: Station, fake: FakeStation
+) -> None:
+    """A HomeBase 2 row's still under its camera directory is bound to the event, and the
+    event's thumbnail is that still: a 1308 fetch of the row's own path."""
+    started = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=120)
+    stamp = started.astimezone().strftime("%Y%m%d%H%M%S")
+    still = f"/media/mmcblk0p1/Camera00/{stamp}.jpg"
+    row = HistoryRecord.from_row(
+        {
+            "record_id": 7,
+            "device_sn": SYNTHETIC.camera_sn,
+            "storage_path": f"/media/mmcblk0p1/Camera00/{stamp}.dat",
+            "thumb_path": still,
+        }
+    )
+    named = hb2.event_with_recording(_detection(started, station_sn=HB2_SN), row)
+    assert named.thumb_path == still
+    jpeg = b"\xff\xd8\xff\xe0" + bytes(16) + b"\xff\xd9"
+    fake.images[still] = jpeg
+    image = await hb2.async_event_image(named, ImageSource.THUMBNAIL)
+    assert (image.data, image.record_id) == (jpeg, 7)
+    assert fake.image_requests == [still]
+    assert fake.history_queries == []
+
+
+@pytest.mark.parametrize("row_thumb", [None, "/media/mmcblk0p1/Camera00/../x.jpg", "/zx/x.dat"])
+async def test_a_row_without_a_valid_still_keeps_the_event_s_own_thumbnail(
+    hb2: Station, row_thumb: str | None
+) -> None:
+    """The event keeps its own ``thumb_path`` (a push's ``/zx/`` still) when the row's
+    is missing or not a still path; the row's recording is bound all the same."""
+    started = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=120)
+    stamp = started.astimezone().strftime("%Y%m%d%H%M%S")
+    own = f"/zx/hdd_data0/Camera00/{stamp}/snapshort.jpg"
+    clip = f"/media/mmcblk0p1/Camera00/{stamp}.dat"
+    row = HistoryRecord.from_row(
+        {
+            "record_id": 7,
+            "device_sn": SYNTHETIC.camera_sn,
+            "storage_path": clip,
+            "thumb_path": row_thumb,
+        }
+    )
+    event = _detection(started, station_sn=HB2_SN, thumb_path=own)
+    named = hb2.event_with_recording(event, row)
+    assert (named.thumb_path, named.video_path, named.record_id) == (own, clip, 7)
+
+
 async def test_a_settled_homebase_3_recording_names_its_thumbnail_for_the_event_image(
     station: Station, fake: FakeStation
 ) -> None:

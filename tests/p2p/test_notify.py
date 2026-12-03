@@ -168,6 +168,18 @@ def test_the_matching_record_is_found_past_a_stale_one() -> None:
     assert ev.thumb_path == "/zx/Camera01/t.jpg"
 
 
+def test_a_push_names_no_homebase_2_still_path() -> None:
+    """A push's ``thumb_path`` keeps the ``/zx/`` rule: a still path a HomeBase 2's
+    history row may carry is rejected in a push."""
+    rec = {
+        "device_sn": SYNTHETIC.camera_sn,
+        "thumb_path": "/media/mmcblk0p1/Camera00/20310203112233.jpg",
+    }
+    ev = _decode(_payload(rec_content=[rec]))
+    assert ev.thumb_path is None
+    assert "thumb_path" in ev.rejected_fields
+
+
 RECORD_ID = 2026091600058
 EARLIER_RECORD_ID = 2026091600052
 

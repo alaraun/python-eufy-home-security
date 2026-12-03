@@ -17,6 +17,7 @@ from eufy_home_security.events import (
     EVENT_TIME_MIN_MS,
     GUARD_PUSH_MAX_AGE_SECONDS,
     GUARD_REPORT_SLACK_SECONDS,
+    MEDIA_PATH_MAX,
     MEDIA_PATH_PREFIX,
     PUSH_KIND_EVIDENCE,
     RECORDING_SUFFIX,
@@ -44,6 +45,7 @@ from eufy_home_security.events import (
     coerce_str,
     is_event_time_ms,
     is_station_recording_path,
+    is_station_still_path,
 )
 from eufy_home_security.exceptions import (
     AuthenticationError,
@@ -1083,6 +1085,100 @@ def test_homebase2_doorbell_prefixed_recording_path(camera: str, prefix: str) ->
 )
 def test_reject_bad_doorbell_recording_filename(filename: str) -> None:
     assert not is_station_recording_path(f"/media/mmcblk0p1/Camera05/{filename}")
+
+
+# Station stills: /zx/ ones and a HomeBase 2's under /media/.
+
+_HB2_CAMERA_DIR = "/media/mmcblk0p1/Camera05/"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{MEDIA_PATH_PREFIX}hdd_data0/Camera00/203102/20310203112233/snapshort.jpg",
+        "/media/mmcblk0p1/Camera00/20310203112233.jpg",
+        "/media/mmcblk0p1/Camera99/A123_20310203112233.jpg",
+        "/media/mmcblk0p1/Camera05/event/203102/20310203/20310203112233_snapshot.jpg",
+        "/media/mmcblk0p1/Camera12/20310203112233-1.jpg",
+        "/media/mmcblk0p1/Camera5/20310203112233.jpg",
+        "/media/mmcblk0p1/CameraAB/20310203112233.jpg",
+        "/media/mmcblk0p1/20310203112233.jpg",
+        "/media/mmcblk0p2/thumb/20310203112233.jpg",
+        "/media/sdcard/Camera05/20310203112233.thumb.jpg",
+        "/media/a/b.jpg",
+        _HB2_CAMERA_DIR + "a" * (MEDIA_PATH_MAX - len(_HB2_CAMERA_DIR) - 4) + ".jpg",
+    ],
+)
+def test_a_still_path_of_either_station_layout_is_accepted(path: str) -> None:
+    assert is_station_still_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        None,
+        9,
+        "",
+        "/zx/../x.jpg",
+        "/zx/x.zxvideo",
+        "/media/x.jpg",
+        "/media/",
+        "/media/a/",
+        "media/a/b.jpg",
+        "/mediax/a/b.jpg",
+        "/media2/a/b.jpg",
+        "05/20310203112233.jpg",
+        "/media/mmcblk0p1/Camera\u0660\u0665/20310203112233.jpg",
+        "/media/mmcblk0p1/Camera05",
+        "/media/mmcblk0p1/Camera05/",
+        "/media/mmcblk0p1/Camera05/.jpg",
+        "/media/mmcblk0p1/Camera05/.hidden.jpg",
+        "/media/mmcblk0p1/Camera05/a..jpg",
+        "/media/mmcblk0p1/Camera05./a.jpg",
+        "/media/./a/b.jpg",
+        "/media/a/./b.jpg",
+        "/media/../a/b.jpg",
+        "/media/mmcblk0p1/Camera05/../20310203112233.jpg",
+        "/media/mmcblk0p1/Camera05/event/../../x.jpg",
+        "/media//a/b.jpg",
+        "/media/mmcblk0p1/Camera05//20310203112233.jpg",
+        "/media/mmcblk0p1/Camera05/20310203112233.jpg/",
+        "/media/mmcblk0p1/Camera05/20310203112233jpg",
+        "/media/mmcblk0p1/Camera05/x_jpg",
+        "/media/mmcblk0p1/Camera05/20310203112233.jpeg",
+        "/media/mmcblk0p1/Camera05/20310203112233.JPG",
+        "/media/mmcblk0p1/Camera05/20310203112233.dat",
+        "/media/mmcblk0p1/Camera05/a b.jpg",
+        "/media/mmcblk0p1/Camera05/a\\b.jpg",
+        "/media/mmcblk0p1/Camera05/a:b.jpg",
+        "/media/mmcblk0p1/Camera05/2031020311223\u00e9.jpg",
+        "/media/mmcblk0p1/Camera05/20310203112233.jpg\n",
+        "/media/mmcblk0p1/Camera05/\x00.jpg",
+        _HB2_CAMERA_DIR + "a" * (MEDIA_PATH_MAX - len(_HB2_CAMERA_DIR) - 3) + ".jpg",
+    ],
+)
+def test_other_still_paths_are_rejected(path: object) -> None:
+    assert not is_station_still_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/media/sda1/Camera05/20310203112233.dat",
+        "/media/mmcblk0p1/video/20310203112233.dat",
+        "/media/mmcblk0p1/Camera05/event/20310203112233.dat",
+        "/media/mmcblk0p1/Camera05/20310203112233.x.dat",
+    ],
+)
+def test_the_wider_still_layout_leaves_the_recording_rule_as_it_is(path: str) -> None:
+    assert not is_station_recording_path(path)
+    assert is_station_still_path(path.removesuffix(".dat") + ".jpg")
+
+
+def test_a_homebase_2_still_is_no_recording_and_a_recording_no_still() -> None:
+    still = "/media/mmcblk0p1/Camera05/20310203112233.jpg"
+    recording = "/media/mmcblk0p1/Camera05/20310203112233.dat"
+    assert (is_station_recording_path(still), is_station_still_path(recording)) == (False, False)
 
 
 def test_a_guard_mode_change_is_a_report_unless_named_a_push() -> None:
