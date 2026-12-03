@@ -890,6 +890,33 @@ async def test_a_siren_frame_during_the_alarm_test_takes_its_state_over(
     assert CHANNEL in siren._alarms.siren_expiry
 
 
+@pytest.mark.parametrize("test_first", [True, False])
+async def test_a_station_alarm_taking_over_a_running_test_is_announced(
+    siren: Station, fake: FakeStation, test_first: bool
+) -> None:
+    """A siren frame on during a running test announces the change of meaning (on stays
+    on, ``alarm_test`` False, the frame's type); a test started while a frame holds the
+    state announces nothing. Either way the off frame announces the off, no test."""
+    events = _changes(siren)
+    if test_first:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+        await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+    else:
+        await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL), (SIREN, 0, 0, CHANNEL))
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    on_frame, off_frame = (CAMERA.device_sn, True, None, 53), (CAMERA.device_sn, False, None, 0)
+    if test_first:
+        assert _alarm_changes(events) == [(CAMERA.device_sn, True, None, None), on_frame, off_frame]
+        assert _alarm_tests(events) == [True, False, False]
+    else:
+        assert _alarm_changes(events) == [on_frame, off_frame]
+        assert _alarm_tests(events) == [False, False]
+
+
 async def test_a_second_alarm_test_start_restarts_its_expiry(siren: Station) -> None:
     events = _changes(siren)
     assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED

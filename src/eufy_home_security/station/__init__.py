@@ -4149,7 +4149,8 @@ class Station:
         receipt of :meth:`async_trigger_device_alarm` until the station's off frame on its
         channel (the test ended), the stop's receipt, or :data:`ALARM_TEST_EXPIRY_S`
         (``alarm_test`` in the event); an on state a siren frame set stays with the
-        frames, through a test's start and its stop's receipt."""
+        frames, through a test's start and its stop's receipt, and a siren frame on
+        during a test takes the state over, announced again (on, ``alarm_test`` False)."""
         return self._alarms.device_alarm_on(device_sn)
 
     async def async_trigger_device_alarm(

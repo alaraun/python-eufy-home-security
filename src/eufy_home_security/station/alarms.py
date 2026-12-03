@@ -198,15 +198,17 @@ class StationAlarms:
         self, channel: int, on: bool, event_type: int | None, *, alarm_test: bool = False
     ) -> None:
         """Store ``channel``'s siren state; announce a change for the devices it reports
-        (an unseen channel counts as off); ``alarm_test`` marks the state as an alarm
-        test's (:attr:`alarm_tests`)."""
+        (an unseen channel counts as off), and an on state that stays on but stops being
+        an alarm test's (a siren frame taking a running test over); ``alarm_test`` marks
+        the state as an alarm test's (:attr:`alarm_tests`)."""
         was = self.sirens.get(channel, False)
+        was_test = channel in self.alarm_tests
         self.sirens[channel] = on
         if on and alarm_test:
             self.alarm_tests.add(channel)
         else:
             self.alarm_tests.discard(channel)
-        if was == on:
+        if was == on and was_test == (channel in self.alarm_tests):
             return
 
         def reported(alarms: DeviceAlarms, device_sn: str) -> bool:
