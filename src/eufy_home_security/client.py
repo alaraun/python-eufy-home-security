@@ -1608,9 +1608,16 @@ class EufySecurity:
         device list as its lock-state parameter (its code and time), as the eufy app writes
         each status it receives into the lock's record: a warm start reads it at once. Every
         fetched list keeps it, the newer of it and the list's copy
-        (:meth:`~.storage.SessionCache.set_devices`). In the store with the next save (the
-        next fetch, :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
-        for device in self._copy_locks():
+        (:meth:`~.storage.SessionCache.set_devices`). A listed device that is no longer such
+        a lock (paired to a built station now, served by another account) has its kept state
+        dropped. In the store with the next save (the next fetch,
+        :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
+        locks = self._copy_locks()
+        kept = {d.device_sn for d in locks}
+        for serial in self.listed_devices:
+            if serial not in kept and self.cache.drop_device_params(serial):
+                self._kept_unsaved = True
+        for device in locks:
             param = self._listed_locks.param_of(device)
             reading = self._listed_locks.taken(device.device_sn)
             code = None if reading is None else STATE_CODES.get(reading.state)

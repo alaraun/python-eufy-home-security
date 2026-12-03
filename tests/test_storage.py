@@ -854,6 +854,10 @@ async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -
             "params": [lock_param(6000, "3", 9.0), lock_param(1912, "7", 2.0)],
         }
     ]
+    assert not reloaded.drop_device_params("T85L0P2000000002")  # keeps none
+    assert reloaded.drop_device_params(lock_sn)
+    assert not reloaded.drop_device_params(lock_sn)
+    assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
     reloaded.set_devices([{"device_sn": "T85L0P2000000002", "device_type": 201}])
     reloaded.set_devices([{"device_sn": lock_sn, "device_type": 201}])
     assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]

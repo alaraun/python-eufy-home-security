@@ -987,6 +987,29 @@ async def test_a_refresh_with_a_kept_lock_state_writes_the_store_once() -> None:
         await eufy.async_close()
 
 
+async def test_a_lock_paired_to_a_station_loses_its_kept_state() -> None:
+    """A lock kept as one no station serves that the list then pairs to a built station
+    reads its state from that station: its cached entry drops the kept state."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = two_stations()
+    cloud.devices.append(lock)
+    store = MemoryStore()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud, store=store)
+        await eufy.async_discover(refresh=True)
+        assert store.data is not None
+        entry = next(e for e in store.data["devices"] if e["device_sn"] == WIFI_LOCK_SN)
+        assert entry["kept_params"] == [lock_state_param("4", 1_700_000_000.0)]
+        lock["parent_sn"] = SYNTHETIC.station_sn
+        await eufy.async_discover(refresh=True)
+        assert eufy.station_for(WIFI_LOCK_SN) is not None
+        entry = next(e for e in store.data["devices"] if e["device_sn"] == WIFI_LOCK_SN)
+        assert "kept_params" not in entry
+        await eufy.async_close()
+    entry = next(e for e in store.data["devices"] if e["device_sn"] == WIFI_LOCK_SN)
+    assert "kept_params" not in entry
+
+
 async def test_a_lock_commands_move_is_not_kept_as_the_locks_state() -> None:
     """Locking or unlocking (a command of this client the lock took) is no report: the
     cached list keeps the lock's last report."""

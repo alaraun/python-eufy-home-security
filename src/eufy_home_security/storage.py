@@ -676,6 +676,15 @@ class SessionCache:
         entry[KEPT_PARAMS_KEY] = [p for p in kept if p.get("param_type") != param_id] + [param]
         return True
 
+    def drop_device_params(self, device_sn: str) -> bool:
+        """Drop the parameters kept for the cached entry of ``device_sn``
+        (:meth:`set_device_param`); returns whether it kept any."""
+        dropped = False
+        for entry in self._doc.get("devices") or ():
+            if isinstance(entry, dict) and entry.get("device_sn") == device_sn:
+                dropped = entry.pop(KEPT_PARAMS_KEY, None) is not None or dropped
+        return dropped
+
     def station_serials(self) -> list[str]:
         """The serials the cache holds per-station state for, sorted."""
         stations = self._doc.get("stations")
