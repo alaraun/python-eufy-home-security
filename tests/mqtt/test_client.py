@@ -528,14 +528,15 @@ async def test_a_raising_listener_keeps_the_connection_and_the_other_listeners(
 async def test_each_connection_change_reaches_on_connection_once(
     rig: Rig, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """``on_connection`` gets each change of ``connected`` (a raising one is logged and the
-    connection kept), none for a connect that fails before it is up; a stop of a connected
-    client reports it down once."""
+    """``on_connection`` gets each change of ``connected`` with the serials it concerns (up:
+    the devices served now; down: those named up), none for a connect that fails before it is
+    up; a raising one is logged once per interval and the connection kept; a stop of a
+    connected client reports it down once, a device update that leaves none too."""
     rig.cloud.call_errors.append(FakeCloud.refusal(401))  # the first certificate fetch fails
-    seen: list[bool] = []
+    seen: list[tuple[bool, tuple[str, ...]]] = []
 
-    def record(connected: bool) -> None:
-        seen.append(connected)
+    def record(connected: bool, device_sns: tuple[str, ...]) -> None:
+        seen.append((connected, device_sns))
         raise RuntimeError("consumer bug")
 
     client = EufyMqttClient(
@@ -547,11 +548,18 @@ async def test_each_connection_change_reaches_on_connection_once(
         rig.broker.drop_connections()
         await until(lambda: len(seen) == 3)
         assert client.connected
+        await client.async_update_devices([CAMERA])
     finally:
         await client.async_stop()
-    assert seen == [True, False, True, False]
+    assert seen == [
+        (True, (LOCK_SN,)),
+        (False, (LOCK_SN,)),
+        (True, (LOCK_SN,)),
+        (False, (LOCK_SN,)),
+    ]
     failures = [r for r in caplog.records if r.getMessage() == "MQTT connection callback failed"]
-    assert len(failures) == 4
+    assert len(failures) == 1
+    assert failures[0].exc_info is not None
 
 
 # ── losses, reconnects, certificate changes ─────────────────────────────────

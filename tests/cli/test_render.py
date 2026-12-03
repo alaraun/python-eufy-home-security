@@ -645,6 +645,10 @@ def test_event_lines() -> None:
         )
         == f"[03:04:05] MQTT broker connection up ({lock_sn}, {SYNTHETIC.station_sn})"
     )
+    assert (
+        render.render_event(MqttConnectionChanged(connected=True), now=NOW, show_serials=False)
+        == "[03:04:05] MQTT broker connection up"
+    )
 
 
 def test_event_json_round_trips() -> None:

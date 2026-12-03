@@ -1855,13 +1855,17 @@ MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for b
 account's connection, so it holds while the account starts or after a failed start, and
 a command then raises `CommunicationError`. A lock paired to a station the inclusion
 leaves out is writable on neither path. Give the `lock` entity lock and unlock where
-`writable`, and make it read-only otherwise. The account's connection is reported after
+`writable`, and make it read-only otherwise. The account's connections are reported after
 `eufy.use_mqtt(account)` as `MqttConnectionChanged(connected, device_sns)`, once per change
-of `EufyMqttAccount.connected` (every scope's connection up; none for the state it already
-has when handed over, so read `account.connected` then): availability of an MQTT lock
-can follow it, `connected=False` for the serials in `device_sns`. A drop that reconnects
-within seconds also emits `False` then `True`; a short grace before marking the lock
-unavailable is the integration's choice, as for a station's `ConnectionChanged`.
+of one login scope's connection, naming exactly the locks whose connection changed (up:
+those the scope serves now; down: those its last up named); a lock of another scope is not
+named. None is emitted for the state the account already has when handed over, so read
+`account.client_for(sn).connected` then. Availability of an MQTT lock can follow it: set
+the serials in `device_sns` to `connected`, and leave the other locks as they are. Adding
+or removing a lock of a scope reconnects that scope with a new certificate (its locks
+`False`, then `True` within seconds), and a drop that reconnects within seconds also emits
+`False` then `True`; a short grace before marking a lock unavailable is the integration's
+choice, as for a station's `ConnectionChanged`.
 
 `await eufy.async_lock(device_sn)` / `async_unlock(device_sn)` send the command over that
 path and return the `LockState` once the lock reports the asked state, never on an

@@ -344,12 +344,14 @@ async def test_a_certificate_fetchs_cloud_error_reaches_the_client_as_a_cloud_pr
     assert removed == []
 
 
-async def test_the_account_reports_each_change_of_its_connection_once(
+async def test_the_account_reports_each_scopes_connection_changes_with_its_serials(
     rig: Rig, account: EufyMqttAccount
 ) -> None:
-    """Each change of ``connected`` reaches every connection listener once, with the serials
-    served (on a stop, those served until then): a lost connection and its reconnect, a new
-    scope that is not connected yet; a scope dropped while the rest stays up changes nothing."""
+    """Each change of a scope's connection reaches every connection listener once, naming
+    exactly that scope's devices whose connection changed: up names those it serves now,
+    down those it named up. A lost connection and its reconnect, a new scope (nothing for
+    the scope that stays up, nothing until the new one is up), a device-set change of a
+    scope (its reconnect: its old devices down, its new ones up), a dropped scope and a stop."""
     seen: list[tuple[bool, tuple[str, ...]]] = []
     account.add_connection_listener(lambda up, sns: seen.append((up, sns)))
     removed: list[bool] = []
@@ -362,25 +364,25 @@ async def test_the_account_reports_each_change_of_its_connection_once(
     assert seen[1:] == [(False, (LOCK_SN,)), (True, (LOCK_SN,))]
     await account.async_update_devices([EU_LOCK, SCOPE_LOCK])
     await account.async_wait_connected(5)
-    await until(lambda: len(seen) == 5)
-    assert seen[3:] == [(False, (LOCK_SN, LOCK2_SN)), (True, (LOCK_SN, LOCK2_SN))]
-    await account.async_update_devices([EU_LOCK])
+    await until(lambda: len(seen) == 4)
+    assert seen[3:] == [(True, (LOCK2_SN,))]  # the eu scope stays up: nothing for it
+    other = lock("T85D0P2000054329", region="eu")
+    await account.async_update_devices([EU_LOCK, other, SCOPE_LOCK])
+    await account.async_wait_connected(5)
+    await until(lambda: len(seen) == 6)
+    assert seen[4:] == [(False, (LOCK_SN,)), (True, (LOCK_SN, other.device_sn))]
+    await account.async_update_devices([EU_LOCK, other])  # the scope's client stops
+    await until(lambda: len(seen) == 7)
+    assert seen[6:] == [(False, (LOCK2_SN,))]
     await account.async_stop()
     await asyncio.sleep(0.05)
-    assert seen[5:] == [(False, (LOCK_SN,))]
-    await account.async_start([SCOPE_LOCK])
-    await account.async_wait_connected(5)
-    await account.async_update_devices([CAMERA])  # no MQTT device left: no client
-    await asyncio.sleep(0.05)
-    assert seen[6:] == [(True, (LOCK2_SN,)), (False, (LOCK2_SN,))]
+    assert seen[7:] == [(False, (LOCK_SN, other.device_sn))]
     assert removed == []
 
 
-async def test_dropping_the_scope_that_holds_the_account_down_reports_it_up(
+async def test_a_scope_that_never_came_up_reports_nothing_when_dropped(
     rig: Rig, account: EufyMqttAccount
 ) -> None:
-    """A scope whose connection never comes up holds the account down; a device update
-    that drops it reports the account up."""
     seen: list[tuple[bool, tuple[str, ...]]] = []
     account.add_connection_listener(lambda up, sns: seen.append((up, sns)))
     await account.async_start([EU_LOCK])
@@ -391,16 +393,15 @@ async def test_dropping_the_scope_that_holds_the_account_down_reports_it_up(
     assert not account.clients[SCOPE].connected
     await account.async_update_devices([EU_LOCK])
     rig.cloud.call_errors.clear()
-    assert seen == [
-        (True, (LOCK_SN,)),
-        (False, (LOCK_SN, LOCK2_SN)),
-        (True, (LOCK_SN,)),
-    ]
+    assert seen == [(True, (LOCK_SN,))]
 
 
-async def test_a_failing_connection_listener_is_logged_and_the_rest_still_run(
+async def test_a_failing_connection_listener_is_logged_once_and_the_rest_still_run(
     rig: Rig, account: EufyMqttAccount, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Like a failing message listener: logged once per interval, the other listeners and
+    the connection untouched."""
+
     def failing(_up: bool, _sns: tuple[str, ...]) -> None:
         raise RuntimeError("listener")
 
@@ -410,7 +411,9 @@ async def test_a_failing_connection_listener_is_logged_and_the_rest_still_run(
     with caplog.at_level(logging.ERROR, logger=account_module.__name__):
         await account.async_start([EU_LOCK])
         await account.async_wait_connected(5)
-    assert seen == [True]
-    assert [r.getMessage() for r in caplog.records if r.name == account_module.__name__] == [
-        f"MQTT connection listener {failing!r} failed"
-    ]
+        rig.broker.drop_connections()
+        await until(lambda: len(seen) == 3)
+    assert seen == [True, False, True]
+    failures = [r for r in caplog.records if r.name == account_module.__name__]
+    assert [r.getMessage() for r in failures] == [f"MQTT connection listener {failing!r} failed"]
+    assert failures[0].exc_info is not None

@@ -1125,7 +1125,8 @@ def _cloud_problem_line(event: CloudProblem, show: bool) -> str:
 @_renders(MqttConnectionChanged)
 def _mqtt_connection_line(event: MqttConnectionChanged, show: bool) -> str:
     serials = ", ".join(fmt_serial(sn, show) for sn in event.device_sns)
-    return f"MQTT broker connection {'up' if event.connected else 'down'} ({serials})"
+    line = f"MQTT broker connection {'up' if event.connected else 'down'}"
+    return f"{line} ({serials})" if serials else line
 
 
 @_renders(PushChanged)

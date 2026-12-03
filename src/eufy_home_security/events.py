@@ -1335,15 +1335,17 @@ class PushChanged:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MqttConnectionChanged:
-    """The MQTT account's broker connection went up or down.
+    """The broker connection serving ``device_sns`` went up or down.
 
     Emitted by :class:`~.client.EufySecurity` after
-    :meth:`~.client.EufySecurity.use_mqtt` on every change of
-    :attr:`.EufyMqttAccount.connected <eufy_home_security.mqtt.account.EufyMqttAccount.connected>`
-    (every scope's connection up), never twice in a row with the same ``connected``; none for
-    the state the account already has when it is handed over. ``device_sns`` are the MQTT
-    devices the account serves at the change; on a stop, those it served until then. While
-    the connection is down a lock command over MQTT raises
+    :meth:`~.client.EufySecurity.use_mqtt` on every change of one login scope's connection
+    (:meth:`.EufyMqttAccount.add_connection_listener
+    <eufy_home_security.mqtt.account.EufyMqttAccount.add_connection_listener>`); none for
+    the state the account already has when it is handed over. ``device_sns`` names exactly
+    the MQTT devices whose connection changed: up, those the scope serves now; down, those
+    its last up named. Another scope's devices are not named; a device-set change of a scope
+    reconnects it (its devices down, then up). While a device's connection is down a lock
+    command over MQTT waits for it (10 s), then raises
     :class:`~.exceptions.CommunicationError`.
     """
 

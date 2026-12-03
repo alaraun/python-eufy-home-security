@@ -1543,9 +1543,9 @@ class EufySecurity:
         reports are dropped. Each command reads the
         account's user id and display name when it is sent, so this may come before the
         login. A cloud error of the account's certificate fetch (which never logs in) is
-        reported as :class:`~.events.CloudProblem` (``station_sn`` None), each change of its
-        broker connection (:attr:`~.mqtt.account.EufyMqttAccount.connected`) as
-        :class:`~.events.MqttConnectionChanged`.
+        reported as :class:`~.events.CloudProblem` (``station_sn`` None), each change of a
+        scope's broker connection as :class:`~.events.MqttConnectionChanged` naming the
+        devices it concerns.
         """
         if self._mqtt_locks is not None:
             self._mqtt_locks.close()
