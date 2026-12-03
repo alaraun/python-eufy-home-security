@@ -518,18 +518,18 @@ def test_holding_every_member_raises() -> None:
 
 
 def test_source_block_from_td_and_app_version() -> None:
-    assert join.source_block(_td(), "6.1.10") == {
+    assert join.source_block(_td(), "9.9.9") == {
         "td_version": 7,
         "handler": f"{PN}Handle.mix.js",
         "handler_date": "2024-05-06",  # hygiene: ok (parsed from the synthetic path)
-        "app_version": "6.1.10",
+        "app_version": "9.9.9",
     }
 
 
 def test_source_block_without_a_date_segment_raises() -> None:
     td = _td(plugin_path=f"https://cdn.example/product/abc/{PN}Handle.mix.js")
     with pytest.raises(join.GeneratorError, match="date"):
-        join.source_block(td, "6.1.10")
+        join.source_block(td, "9.9.9")
 
 
 def test_join_does_not_touch_its_inputs() -> None:

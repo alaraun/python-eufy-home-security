@@ -1,6 +1,6 @@
 """Outbound request builders and inbound payload decoders.
 
-The command channel carries a ``DeviceMsgBean`` — a compact JSON object the app
+The command channel carries a command object, a compact JSON object the app
 serializes for every command::
 
     {"account_id", "cmd", "mChannel", "mValue3", "payload"}
@@ -49,7 +49,7 @@ CMD_SET_ARMING = GUARD_MODE_PARAM
 CMD_DATABASE = int(FrameType.DB_SYNC)
 CMD_DATABASE_IMAGE = int(FrameType.MEDIA_DOWNLOAD)
 CMD_CAMERA_PUSH_NOTIFY = 2037
-#: Sound (``time_out`` seconds) or stop (0) the station's siren: a 1350 ``DeviceMsgBean``.
+#: Sound (``time_out`` seconds) or stop (0) the station's siren: a 1350 command object.
 CMD_SET_TONE_FILE = 1201
 CMD_SET_DEVS_TONE_FILE = 1202  # a device's own siren or light (see devices.device_alarm)
 #: The siren durations (seconds) the eufy app sounds a station's alarm for with 1201.
@@ -133,8 +133,8 @@ RESULT_INVALID_ACCOUNT = -104
 RECEIPT_WAKE_FAILED = -204
 #: Receipt codes meaning the camera, not the station, could not be reached.
 CAMERA_WAKE_CODES = frozenset({-203, RECEIPT_WAKE_FAILED, -205})
-#: Station result codes by name, spelled as in the app's
-#: ``com.anker.esiotkit.p2p.constants.P2PErrorCode`` (0, -100..-135, -203..-205); declared.
+#: Station result codes by name, spelled as in the eufy app (0, -100..-135, -203..-205;
+#: declared).
 P2P_ERROR_CODES: dict[int, str] = {
     0: "SUCCESSFUL",
     -100: "NULL_POINT",
@@ -255,7 +255,7 @@ def device_msg(
     head: Mapping[str, Any] | None = None,
     transaction_on_bean: bool = False,
 ) -> bytes:
-    """Serialize a ``DeviceMsgBean`` command to compact JSON bytes.
+    """Serialize a command object to compact JSON bytes.
 
     ``payload`` is an object for nearly every command, but a list for the image
     download (cmd 1308 takes ``[{"file": path}]``) and a string for a lock's sealed
@@ -263,11 +263,11 @@ def device_msg(
     ``mValueStrSub`` (the account id) and ``mValue5``. ``head`` holds fields written
     before ``account_id`` (a lock command's wrapped ``key``).
 
-    ``transaction`` goes where the app's request client puts it (docs/protocol/commands.md):
-    an object payload's last member (a ``transaction`` already there keeps its place and
-    takes the value), nowhere with any other payload (the image fetch's list), and the
-    bean's last member for a media command, whose request fields ride on the bean itself.
-    ``transaction_on_bean`` keeps it as the bean's last member whatever the payload: the
+    ``transaction`` goes where the app's request client puts it (docs/protocol/commands.md): an
+    object payload's last member (a ``transaction`` already there keeps its place and takes the
+    value), nowhere with any other payload (the image fetch's list), and the command object's last
+    member for a media command, whose request fields ride on the command object itself.
+    ``transaction_on_bean`` keeps it as the command object's last member whatever the payload: the
     library's lock commands, for which the app sends none (docs/protocol/locks.md).
     """
     if transaction is not None and not (media or transaction_on_bean):

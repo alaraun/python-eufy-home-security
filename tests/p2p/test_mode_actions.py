@@ -39,8 +39,8 @@ def _home() -> ModeTable:
     return mode_table_from_params(HOME_DUMP, GuardMode.HOME)
 
 
-def test_param_ids_follow_the_apk_mode_order() -> None:
-    """Actions are Away-first ids, the delays Home-first (ArmingManager.c/d)."""
+def test_param_ids_follow_the_app_mode_order() -> None:
+    """Actions are Away-first ids, the delays Home-first, as in the eufy app."""
     assert FIELD_PARAMS[ModeTableField.ACTION] == {
         GuardMode.AWAY: 1239,
         GuardMode.HOME: 1225,

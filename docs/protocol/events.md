@@ -445,7 +445,7 @@ What the library does with them:
   same station received it too. The library emits it as `GuardModeChanged` with source
   P2P and origin `REPORT`. Setting the mode already in force sends no report.
 - **Changes from the app and from a schedule are announced too [verified, fw
-  3.8.7.4, app 6.1.00].** Three app arms/disarms each produced one `0x047F` on the
+  3.8.7.4, eufy app].** Three app arms/disarms each produced one `0x047F` on the
   library's sessions within a second, and each schedule slot boundary produced one
   with the **slot's** mode (the effective mode — never 2). On fw 3.8.6.0 app arms
   produce no report. Keypad changes are untested.

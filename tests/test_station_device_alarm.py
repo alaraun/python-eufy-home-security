@@ -468,10 +468,10 @@ async def siren(fake: FakeStation) -> AsyncIterator[Station]:
 async def test_a_siren_accessory_sends_its_alarm_test_and_its_manual_stop(
     siren: Station, fake: FakeStation
 ) -> None:
-    """1826 to start, 1871 to stop, each in a 1350 frame on the siren's channel (header
-    and ``mChannel``) with the app's body: the handler's empty params plus
-    ``transaction`` as the payload, none on the bean. The station's receipt is the app's
-    result: ``DELIVERED`` at once, the state on from the start's receipt to the stop's."""
+    """1826 to start, 1871 to stop, each in a 1350 frame on the siren's channel (header and
+    ``mChannel``) with the app's body: the handler's empty params plus ``transaction`` as the
+    payload, none on the command object. The station's receipt is the app's result: ``DELIVERED`` at
+    once, the state on from the start's receipt to the stop's."""
     events = _changes(siren)
     assert siren.device_alarms(CAMERA.device_sn) == (DeviceAlarm.SOUND,)
     async with asyncio.timeout(1):  # the receipt ends the wait
@@ -513,8 +513,8 @@ async def test_a_sensor_whose_stop_is_its_own_command_takes_the_same_form(
 async def test_a_camera_siren_carries_the_transaction_in_its_payload(
     station: Station, fake: FakeStation
 ) -> None:
-    """A camera's siren takes the same body as an accessory's alarm test: the handler's
-    params, then ``transaction`` as the payload's last member, none on the bean."""
+    """A camera's siren takes the same body as an accessory's alarm test: the handler's params, then
+    ``transaction`` as the payload's last member, none on the command object."""
     await station.async_trigger_device_alarm(CAMERA.device_sn)
     (obj,) = [o for o in fake.received if o.get("cmd") == 1202]
     assert list(obj) == ["account_id", "cmd", "mChannel", "mValue3", "payload"]

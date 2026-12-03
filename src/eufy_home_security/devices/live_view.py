@@ -113,7 +113,7 @@ PIP_CORD_DEFAULT: Final = (0.65, 0.7, 0.95, 0.9)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LiveView:
-    """The parameters of one live view (the app's ``LiveParams``)."""
+    """The parameters of one live view, as the eufy app passes them."""
 
     view: LensView
     stitch_mode: StitchMode

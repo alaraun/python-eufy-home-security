@@ -188,8 +188,7 @@ PARAM_HUB_STATUS = 1140
 never in a P2P block). The client reports a station's reachability as its session state
 (:attr:`Station.connected`, ``ConnectionChanged``) instead."""
 DEV_STATUS_ONLINE = 1
-"""The one :data:`PARAM_DEV_STATUS` value that means online (the eufy app compares it
-against ``CameraParams.PARAM_ENABLE``)."""
+"""The one :data:`PARAM_DEV_STATUS` value that means online, as the eufy app reads it."""
 PARAM_SUB1G_RSSI = 1141
 """Sub-1 GHz signal (dBm): the motion sensor's only signal; a camera reports 0 here."""
 PARAM_WIFI_RSSI = 1142
@@ -220,7 +219,7 @@ SIREN_ACTION_PARAMS: Final[Mapping[GuardMode, int]] = MappingProxyType(
         GuardMode.CUSTOM_3: 1513,
     }
 )
-"""Per-mode siren action of a sub-device (app ``CameraParams`` ``m<Mode>SirenEnableParam``)."""
+"""Per-mode siren action of a sub-device, one parameter per guard mode (declared: eufy app)."""
 PARAM_SENSOR_LOW_BATTERY = 1601
 """Motion sensor low-battery flag (handler ``sensor_is_low_power``: 1 = low)."""
 PARAM_SENSOR_PIR_SENSITIVITY = 1609

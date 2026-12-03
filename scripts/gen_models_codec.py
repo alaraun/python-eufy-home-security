@@ -79,7 +79,7 @@ CONTEXTS = (CHILD, STANDALONE)
 ALT_CHANNEL = {CHILD.name: 5, STANDALONE.name: 2}
 """The second channel each context is swept on: a leaf that follows it is ``$channel``."""
 
-# One parent serial per connect type; the handler's ``getConnectType`` reads the prefix.
+# One parent serial per connect type; the handler reads the connect type from the prefix.
 CONNECT_PARENTS: Mapping[str, str] = {
     kind.value: f"{prefix}P0000000001" for prefix, kind in sorted(PARENT_CONNECT_TYPES.items())
 }

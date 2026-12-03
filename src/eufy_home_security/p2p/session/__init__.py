@@ -237,7 +237,7 @@ PROBE_EVERY = 300.0
 STALE_AFTER = 30.0
 UNSOLICITED_REPROBE_DELAY = 2.0
 #: Seconds an on-demand session stays open after its last use: the eufy app closes
-#: every session 120 s after it leaves the foreground (``P2PWatchDog``).
+#: every session 120 s after it leaves the foreground.
 ON_DEMAND_IDLE_CLOSE = 120.0
 #: How often an on-demand session checks whether it has been idle long enough.
 _IDLE_CHECK_EVERY = 5.0
@@ -1424,7 +1424,7 @@ class StationSession:
         receipt_result: bool = False,
         on_receipt: Callable[[], None] | None = None,
     ) -> CommandOutcome:
-        """Send a GCM ``DeviceMsgBean`` command and report how far it got.
+        """Send a GCM command object and report how far it got.
 
         The frame's subheader and the body's ``mChannel`` name ``channel``, and for the
         station itself (255) the session's :attr:`command_channel`, as the app's do: a
@@ -1452,12 +1452,11 @@ class StationSession:
         (code 0), so the effect is at most a skipped resend; a ``receipt_result``
         request leaves those naming another channel.
 
-        ``confirm``, for a command whose effect the station reports in another frame, is
-        called under the command lock just before the send; the future it returns counts
-        as the result once done (``APPLIED``), ending the wait like a 0x0547 reply.
-        ``head`` holds fields the bean carries before ``account_id`` and
-        ``transaction_on_bean`` keeps the request's ``transaction`` on the bean
-        (:func:`~..messages.device_msg`).
+        ``confirm``, for a command whose effect the station reports in another frame, is called
+        under the command lock just before the send; the future it returns counts as the result once
+        done (``APPLIED``), ending the wait like a 0x0547 reply. ``head`` holds fields the command
+        object carries before ``account_id`` and ``transaction_on_bean`` keeps the request's
+        ``transaction`` on the command object (:func:`~..messages.device_msg`).
 
         ``receipt_result`` takes receipt code 0 as the request's result, the app's result for an
         accessory's alarm test: it returns ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547
@@ -1832,7 +1831,7 @@ class StationSession:
         and raises :class:`DeviceTimeoutError` without one; any other recipe returns
         ``DELIVERED`` on its receipt, since nothing else confirms it.
 
-        A 1350 recipe (:attr:`RecipeCommand.SET_PAYLOAD`) is a ``DeviceMsgBean`` of its
+        A 1350 recipe (:attr:`RecipeCommand.SET_PAYLOAD`) is a command object of its
         sub-command. One answered by a notify returns that notify's payload as above (a
         non-zero command receipt raises as above). Any other goes through
         :meth:`async_send_command`; a standalone T8170 receipts it and sends no result, so
@@ -2819,8 +2818,8 @@ class StationSession:
         sub-command 1000 (:attr:`~...devices.live_open.LiveOpen.SINGLE`, the default, or
         without ``extValue``), or the station open below
         (:attr:`~...devices.live_open.LiveOpen.STATION`), and a bare 1004 stop.
-        A HomeBase 3's camera gets the app's T8030 1003 in a ``DeviceMsgBean`` and a
-        1004 ``DeviceMsgBean`` naming the channel; a camera behind any other station
+        A HomeBase 3's camera gets the app's T8030 1003 in a command object and a
+        1004 command object naming the channel; a camera behind any other station
         (a HomeBase 2) the camera handlers' 1003 without the T8030 fields
         (:func:`~...devices.recipes.open_live_stream_station`) and a bare 1004 carrying
         the channel. A 1700 ``live_open`` behind a station goes on this session with the

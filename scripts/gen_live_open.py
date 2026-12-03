@@ -54,7 +54,7 @@ APP_VERSION = json.loads(
 CHANNEL = 1
 ACCOUNT = "0123456789abcdef0123456789abcdef01234567"
 KEY = "0123456789ABCDEF" * 16
-#: What the app's live player hands the handler (P2PLiveStreamPlayer.play()).
+#: What the app's live player hands the handler when it starts playing.
 PLAYER_INPUT: Mapping[str, Any] = {
     "key": KEY,
     "userId": ACCOUNT,
@@ -165,7 +165,7 @@ def classify(
 
 def classify_stop(handler_p2p: Mapping[str, Any], channel: int) -> LiveStop | None:
     """The library stop the handler's ``close_live_stream`` is, or None: a bare 1004,
-    or a 1350 ``DeviceMsgBean`` of cmd 1004 naming ``channel`` (the library sends its
+    or a 1350 command object of cmd 1004 naming ``channel`` (the library sends its
     station stop for it, which names the channel too)."""
     if handler_p2p.get("webRtc"):
         return None
