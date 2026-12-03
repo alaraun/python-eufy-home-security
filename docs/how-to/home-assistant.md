@@ -933,6 +933,9 @@ push and across reconnects, so the integration never de-duplicates:
 - A push without a `unique_id` (a HomeBase 2's) is keyed by its `session_id`, else by
   device and second regardless of its kind, so a later push that classifies the same
   detection differently is an enrichment, not a second detection.
+- A standalone camera's cloud push that names no device (empty `device_sn`, no inner
+  `s`) arrives with the camera's serial in `device_sn`, as the eufy app reads it; any
+  other push without a device keeps `device_sn` None.
 - Station pushes (arming, alarm) are never merged away; a stale guard-mode push is
   dropped (see live guard mode above).
 - **Which devices ring.** A doorbell press is `event.detection is

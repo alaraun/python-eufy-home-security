@@ -9,7 +9,7 @@ Loggers follow the module path, so one subsystem can be turned up on its own:
 | `eufy_home_security` | everything |
 | `eufy_home_security.cloud.api` | every HTTP call (URL, headers, body, status, API code, ms, response); the login flow step by step (cached session, password source, key exchanges, the account check and whether the login wraps the password or its SHA-256, challenges, token), owner id and cipher keys, push-token upload, local hold-offs |
 | `eufy_home_security.storage` | session cache loaded / saved (sections, never values), version or account changes |
-| `eufy_home_security.client` | the P2P credentials handed to each station |
+| `eufy_home_security.client` | the P2P credentials handed to each station; a cloud push dropped for a device the account does not serve; a standalone camera's push that names no device, read as the camera's |
 | `eufy_home_security.identity` | which account serves a station shared between accounts |
 | `eufy_home_security.p2p.discovery` | LAN probe searches and who answered |
 | `eufy_home_security.p2p.transport` | bind, LAN_SEARCH / PUNCH_PKT / P2P_RDY, the rendezvous request and each PUNCH_TO punched, every DRW chunk and ack, retransmits, keepalive (sampled), CLOSE, link down |
