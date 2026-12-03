@@ -903,7 +903,8 @@ def _device_entries(raw_devices: list[Any]) -> list[dict[str, Any]]:
 def _newer_kept(kept: list[Any], params: object) -> list[dict[str, Any]]:
     """``kept`` (an entry's kept parameters), each replaced by the parameter of that id in
     ``params`` (a fetched entry's) when that one is at least as new: dated no earlier, or
-    both undated; an undated one never replaces a dated one."""
+    both undated; an undated one never replaces a dated one. A time is dated when it is
+    epoch seconds as :func:`_epoch_or_none` reads them (a number, not a bool)."""
     fetched = {
         p.get("param_type"): p
         for p in (params if isinstance(params, list) else ())
@@ -914,8 +915,8 @@ def _newer_kept(kept: list[Any], params: object) -> list[dict[str, Any]]:
         if not isinstance(param, dict):
             continue
         new = fetched.get(param.get("param_type"))
-        old_at = param.get("update_time")
-        new_at = None if new is None else new.get("update_time")
+        old_at = _epoch_or_none(param.get("update_time"))
+        new_at = None if new is None else _epoch_or_none(new.get("update_time"))
         newer = (
             new is not None
             and "param_value" in new

@@ -746,6 +746,42 @@ async def test_a_fetched_entry_without_the_kept_parameter_keeps_it(
     ]
 
 
+@pytest.mark.parametrize(
+    ("kept_at", "fetched_at", "kept"),
+    [
+        pytest.param(1.0, "2", True, id="string-fetched-is-undated"),
+        pytest.param(1.0, [2], True, id="list-fetched-is-undated"),
+        pytest.param(1.0, True, True, id="bool-fetched-is-undated"),
+        pytest.param("1", 2.0, False, id="string-kept-is-undated"),
+        pytest.param([1], 2.0, False, id="list-kept-is-undated"),
+        pytest.param("1", [2], False, id="both-undated"),
+        pytest.param(2.0, 2, False, id="equal-dated"),
+    ],
+)
+async def test_a_malformed_update_time_reads_as_undated(
+    kept_at: object, fetched_at: object, kept: bool
+) -> None:
+    """Both sides' ``update_time`` is read as the epoch seconds the rest of the library reads
+    (a non-number is undated): an undated fetched copy never replaces a dated kept state, a
+    dated one replaces an undated or older one, two undated ones the fetched one; nothing
+    raises out of the fetch."""
+    lock_sn = "T85L0P2000000001"
+    old = {"param_type": 6000, "param_value": "4", "update_time": kept_at}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [old]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    new = {"param_type": 6000, "param_value": "3", "update_time": fetched_at}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [new]}])
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [old if kept else new]
+
+
 async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -> None:
     """A parameter the client keeps for a cached device (a lock's state) is stored with its
     entry (only the parameter fields), survives a reload, reads as one of the entry's
