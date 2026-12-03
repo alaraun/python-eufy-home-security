@@ -15,6 +15,7 @@ from eufy_home_security import station as station_module
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices import device_alarm
 from eufy_home_security.devices.device_alarm import DeviceAlarm
+from eufy_home_security.devices.model_settings import product_code_of
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.support import Evidence, Support
 from eufy_home_security.events import AlarmChanged, DeviceAlarmChanged, Event, EventSource
@@ -67,14 +68,14 @@ async def fake() -> AsyncIterator[FakeStation]:
     station.stop()
 
 
-def _station(fake: FakeStation, cameras: Sequence[CloudDevice] = (CAMERA,)) -> Station:
+def _station(
+    fake: FakeStation, cameras: Sequence[CloudDevice] = (CAMERA,), hub: CloudDevice = HB3
+) -> Station:
     async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
 
-    session = StationSession(
-        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
-    )
-    return Station(HB3, session, sub_devices=cameras)
+    session = StationSession(hub.device_sn, credentials, host="127.0.0.1", port=fake.discovery_port)
+    return Station(hub, session, sub_devices=cameras)
 
 
 @pytest.fixture
@@ -377,11 +378,14 @@ async def test_every_product_with_an_alarm_test_in_the_data_answers_it(
 async def test_a_device_without_an_alarm_test_answers_false(
     fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No alarm offered, a serial not paired here, the HomeBase's own serial (its station
-    siren): no alarm test."""
+    """No alarm offered, a serial not paired here (of a model that runs the alarm test),
+    the HomeBase's own serial (its station siren): no alarm test."""
     _without_alarm(monkeypatch, "T8970")
     station = _station(fake, [_camera("T8970")])
-    stranger = SYNTHETIC.camera_sn[:-1] + "9"
+    stranger = "T8920" + SYNTHETIC.camera_sn[5:]
+    stranger_alarms = device_alarm.device_alarms(product_code_of(None, stranger), ConnectType.HB3)
+    assert stranger_alarms is not None
+    assert stranger_alarms.alarm_test
     try:
         assert station.device_alarms(CAMERA.device_sn) == ()
         assert station.device_alarm_test(CAMERA.device_sn) is False
@@ -396,26 +400,39 @@ async def test_the_alarm_test_follows_the_product_and_connect_type_the_station_r
     fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The cloud's product code wins over the serial's model, and the station's connect
-    type picks the entry: a product that runs the alarm test only behind a HomeBase 2
-    offers a camera's alarm, no test, behind this HomeBase 3."""
+    type picks the entry: a product that runs the alarm test behind a HomeBase 2 and on
+    its own offers a camera's alarm, no test, behind a HomeBase 3."""
 
     def alarms(start: int, stop: int) -> device_alarm.DeviceAlarms:
         return device_alarm._alarms({"default": 0, "choices": {0: ((start, {}), (stop, {}))}})
 
+    test, camera = alarms(1826, 1871), alarms(1202, 1202)
     table = {
-        "T9ZZ7": {ConnectType.HB3: alarms(1826, 1871)},
-        "T9ZZ8": {ConnectType.HB2: alarms(1826, 1871), ConnectType.HB3: alarms(1202, 1202)},
+        "T9ZZ7": {ConnectType.HB3: test},
+        "T9ZZ8": {ConnectType.HB2: test, ConnectType.SINGLE: test, ConnectType.HB3: camera},
     }
     monkeypatch.setattr(device_alarm, "_TABLE", MappingProxyType(table))
-    tested = _station(fake, [_camera("T9ZZ7")])
-    by_connect = _station(fake, [_camera("T9ZZ8")])
+    hb2 = dataclasses.replace(HB3, device_sn=SYNTHETIC.homebase2_station_sn, device_type=0)
+    behind_hb2 = dataclasses.replace(_camera("T9ZZ8"), station_sn=hb2.device_sn)
+    alone = dataclasses.replace(
+        HB3, device_sn=CAMERA.device_sn, station_sn=CAMERA.device_sn, raw=behind_hb2.raw
+    )
+    stations = {
+        "tested": _station(fake, [_camera("T9ZZ7")]),
+        "hb3": _station(fake, [_camera("T9ZZ8")]),
+        "hb2": _station(fake, [behind_hb2], hub=hb2),
+        "single": _station(fake, [], hub=alone),
+    }
     try:
-        assert tested.device_alarm_test(CAMERA.device_sn) is True
-        assert by_connect.device_alarms(CAMERA.device_sn)
-        assert by_connect.device_alarm_test(CAMERA.device_sn) is False
+        assert stations["single"].is_standalone
+        assert stations["tested"].device_alarm_test(CAMERA.device_sn) is True
+        assert stations["hb3"].device_alarms(CAMERA.device_sn)
+        assert stations["hb3"].device_alarm_test(CAMERA.device_sn) is False
+        assert stations["hb2"].device_alarm_test(CAMERA.device_sn) is True
+        assert stations["single"].device_alarm_test(CAMERA.device_sn) is True
     finally:
-        await tested.async_close()
-        await by_connect.async_close()
+        for station in stations.values():
+            await station.async_close()
 
 
 def _only_product(
