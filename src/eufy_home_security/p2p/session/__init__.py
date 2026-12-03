@@ -26,7 +26,9 @@ the :class:`~..transport.PPPPTransport`, the handshake and the frame ciphers, be
   fixed schedule (independent of other traffic) and reconnects when it goes
   unanswered. :class:`~...events.ConnectionChanged` ``connected=True`` is emitted
   after the first parameter read on a new connection, not after the handshake
-  alone, so a session that punches but never answers does not flap up and down.
+  alone, so a session that punches but never answers does not flap up and down
+  (an on-demand station's handshake that ends a key failure is the exception, see
+  :meth:`StationSession.async_connect`).
   A station that pings the client (1152) gets the client's 1152 back, as the eufy
   app answers it; a T8420 closes a session that leaves its pings unanswered.
 
@@ -82,6 +84,8 @@ from ...events import (
     as_guard_mode,
 )
 from ...exceptions import (
+    CipherKeyMissingError,
+    CipherUnavailableError,
     CipherUnusableError,
     CommandNotAppliedError,
     CommandRejectedError,
@@ -89,6 +93,7 @@ from ...exceptions import (
     DeviceTimeoutError,
     EndToEndEncryptedError,
     EufySecurityError,
+    HandshakeError,
     ProtocolError,
     StationUnreachableError,
     UnsupportedError,
@@ -254,6 +259,9 @@ still answers transport keepalives, so link silence is not the signal; a command
 into the sleep (a live open 8 s after the last use) goes unanswered and fails only
 after the 15 s silence timeout."""
 RECONNECT_BACKOFF = (5.0, 15.0, 60.0, 300.0)
+_KEY_FAILURES = (HandshakeError, CipherUnavailableError, CipherKeyMissingError)
+"""Connect failures about the station's key: the station refused it, it cannot be used, or
+the cloud holds none. An on-demand station reports only these (a sleeping one is normal)."""
 MEDIA_LIVE_FIRST_FRAME_TIMEOUT = 20.0
 """A battery camera takes about 2 to 2.5 s from the open to its first frame."""
 WAKE_BACKOFF = (60.0, 300.0, 900.0)
@@ -762,7 +770,8 @@ class StationSession:
 
     @property
     def last_error(self) -> EufySecurityError | None:
-        """The last connection failure; cleared by the next answered parameter read."""
+        """The last connection failure; cleared by the next answered parameter read, and a
+        key failure also by the next successful handshake (see :meth:`async_connect`)."""
         return self._last_error
 
     @property
@@ -1094,6 +1103,15 @@ class StationSession:
         cipher raise :class:`HandshakeError` without the latch. After
         :meth:`async_close` every call raises :class:`StationUnreachableError`: a closed
         session has no owner left to close it again.
+
+        On an on-demand station, which no start or supervisor reports for, a key failure (a
+        :class:`HandshakeError`, :class:`CipherUnavailableError` or
+        :class:`CipherKeyMissingError`) is recorded in :attr:`last_error` and reported as
+        ``ConnectionChanged(connected=False)`` once per outage; a station that is asleep or
+        out of reach, and a connect that ends after :meth:`async_close`, report nothing. A
+        handshake that succeeds clears a key failure from :attr:`last_error`, and on an
+        on-demand station also announces the session (``connected=True``), which ends the
+        outage.
         """
         self._raise_if_closed()
         async with self._connect_lock:
@@ -1107,11 +1125,21 @@ class StationSession:
                 self._last_used = time.monotonic()
                 return
             self._prepare_connect()
-            await self._link.connect()
+            try:
+                await self._link.connect()
+            except _KEY_FAILURES as err:
+                if self.on_demand and not self._closed:
+                    self._report_failure(err)
+                raise
             self._last_used = time.monotonic()
             if self._closed:  # closed while the handshake ran
                 self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
                 self._raise_if_closed()
+            if isinstance(self._last_error, _KEY_FAILURES):
+                self._last_error = None  # the station took the key
+                if self.on_demand:
+                    # Its state read, which announces a held session, may never come.
+                    self._announce_connected()
 
     async def async_start(
         self, *, probe_every: float = PROBE_EVERY, stale_after: float = STALE_AFTER
