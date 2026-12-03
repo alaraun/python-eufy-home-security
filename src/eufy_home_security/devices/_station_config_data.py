@@ -6,14 +6,14 @@ the mode-table storage and param per mode, the cross-camera tracking times
 
 from typing import Final
 
-APP_VERSION: Final = "6.1.10"
-REMOTE_CONFIG_TEMPLATE: Final = 1117
+APP_VERSION: Final = "6.1.40"
+REMOTE_CONFIG_TEMPLATE: Final = 1154
 
 FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T7000": {
         "guard_mode": (
             "declared",
-            "the T7000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
+            "the T7000 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",
@@ -41,7 +41,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T7000 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T7000 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -59,23 +59,23 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T8001": {
         "guard_mode": (
             "declared",
-            "the T8001 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8001 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8001 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8001 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8001 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8001 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8001 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8001 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "declared",
-            "the T8001 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8001 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "cross_camera": (
             "unknown",
@@ -87,41 +87,41 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8001 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8001 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8001 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8001 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "declared",
-            "the T8001 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8001 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "declared",
-            "the T8001 handler builds working_mode_value as 1296 (eufy app 6.1.10)",
+            "the T8001 handler builds working_mode_value as 1296 (eufy app 6.1.40)",
         ),
     },
     "T8002": {
         "guard_mode": (
             "declared",
-            "the T8002 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8002 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8002 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8002 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8002 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8002 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8002 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8002 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "declared",
-            "the T8002 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8002 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "cross_camera": (
             "unknown",
@@ -133,41 +133,41 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8002 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8002 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8002 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8002 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "declared",
-            "the T8002 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8002 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "declared",
-            "the T8002 handler builds working_mode_value as 1296 (eufy app 6.1.10)",
+            "the T8002 handler builds working_mode_value as 1296 (eufy app 6.1.40)",
         ),
     },
     "T8010": {
         "guard_mode": (
             "declared",
-            "the T8010 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8010 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8010 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8010 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8010 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8010 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8010 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8010 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "declared",
-            "the T8010 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8010 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "cross_camera": (
             "unknown",
@@ -179,37 +179,37 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8010 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8010 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8010 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8010 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "declared",
-            "the T8010 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8010 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "declared",
-            "the T8010 handler builds working_mode_value as 1296 (eufy app 6.1.10)",
+            "the T8010 handler builds working_mode_value as 1296 (eufy app 6.1.40)",
         ),
     },
     "T8020": {
         "guard_mode": (
             "declared",
-            "the T8020 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8020 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8020 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8020 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8020 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8020 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8020 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8020 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "unknown",
@@ -225,15 +225,15 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8020 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8020 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8020 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8020 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "declared",
-            "the T8020 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8020 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "unknown",
@@ -271,7 +271,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8021 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8021 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -279,7 +279,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "sound_alarm": (
             "declared",
-            "the T8021 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8021 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "unknown",
@@ -289,19 +289,19 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T8023": {
         "guard_mode": (
             "declared",
-            "the T8023 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8023 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8023 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8023 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8023 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8023 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8023 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8023 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "unknown",
@@ -317,7 +317,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8023 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8023 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -325,7 +325,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "sound_alarm": (
             "declared",
-            "the T8023 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8023 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "unknown",
@@ -335,19 +335,19 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T8024": {
         "guard_mode": (
             "declared",
-            "the T8024 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8024 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8024 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8024 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8024 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8024 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8024 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8024 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "unknown",
@@ -363,7 +363,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8024 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8024 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -381,65 +381,65 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T8025": {
         "guard_mode": (
             "declared",
-            "the T8025 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8025 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8025 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8025 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8025 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8025 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8025 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8025 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "declared",
-            "the T8025 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8025 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "cross_camera": (
             "declared",
-            "the T8025 handler builds device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list as 1065, 1069, 1070, 1072 (eufy app 6.1.10)",
+            "the T8025 handler builds device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list as 1065, 1069, 1070, 1072 (eufy app 6.1.40)",
         ),
         "cross_camera_groups": (
             "declared",
-            "the T8025 thing description declares device_cross_cam_group (eufy app 6.1.10); the app writes the groups as 1073",
+            "the T8025 thing description declares device_cross_cam_group (eufy app 6.1.40); the app writes the groups as 1073",
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8025 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8025 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8025 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8025 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "declared",
-            "the T8025 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8025 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "declared",
-            "the T8025 handler builds working_mode_value as 1296 (eufy app 6.1.10)",
+            "the T8025 handler builds working_mode_value as 1296 (eufy app 6.1.40)",
         ),
     },
     "T8026": {
         "guard_mode": (
             "declared",
-            "the T8026 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8026 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8026 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8026 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8026 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8026 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8026 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8026 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "unknown",
@@ -455,11 +455,11 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8026 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8026 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8026 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8026 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "unknown",
@@ -501,7 +501,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8028 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8028 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -519,53 +519,53 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T8030": {
         "guard_mode": (
             "declared",
-            "the T8030 handler builds arming_selected_mode as 1224 (eufy app 6.1.10)",
+            "the T8030 handler builds arming_selected_mode as 1224 (eufy app 6.1.40)",
         ),
         "custom_modes": (
             "declared",
-            "the T8030 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10)",
+            "the T8030 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40)",
         ),
         "schedule": (
             "declared",
-            "the T8030 handler builds arming_schedule_config as 1254 (eufy app 6.1.10)",
+            "the T8030 handler builds arming_schedule_config as 1254 (eufy app 6.1.40)",
         ),
         "mode_tables": (
             "declared",
-            "the T8030 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8030 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "mode_delays": (
             "declared",
-            "the T8030 handler builds arming_config as 1255 (eufy app 6.1.10)",
+            "the T8030 handler builds arming_config as 1255 (eufy app 6.1.40)",
         ),
         "cross_camera": (
             "declared",
-            "the T8030 handler builds device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list as 1065, 1069, 1070, 1072 (eufy app 6.1.10)",
+            "the T8030 handler builds device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list as 1065, 1069, 1070, 1072 (eufy app 6.1.40)",
         ),
         "cross_camera_groups": (
             "declared",
-            "the T8030 thing description declares device_cross_cam_group (eufy app 6.1.10); the app writes the groups as 1073",
+            "the T8030 thing description declares device_cross_cam_group (eufy app 6.1.40); the app writes the groups as 1073",
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8030 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8030 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "declared",
-            "the T8030 handler builds restart_device as 1034 (eufy app 6.1.10)",
+            "the T8030 handler builds restart_device as 1034 (eufy app 6.1.40)",
         ),
         "sound_alarm": (
             "declared",
-            "the T8030 handler builds set_alarm_type as 1201 (eufy app 6.1.10)",
+            "the T8030 handler builds set_alarm_type as 1201 (eufy app 6.1.40)",
         ),
         "working_mode": (
             "declared",
-            "the T8030 handler builds working_mode_value as 1296 (eufy app 6.1.10)",
+            "the T8030 handler builds working_mode_value as 1296 (eufy app 6.1.40)",
         ),
     },
     "T8040": {
         "guard_mode": (
             "declared",
-            "the T8040 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
+            "the T8040 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",
@@ -593,7 +593,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8040 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8040 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -611,7 +611,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T8N00": {
         "guard_mode": (
             "declared",
-            "the T8N00 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
+            "the T8N00 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",
@@ -639,7 +639,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
         ),
         "arming_groups": (
             "declared",
-            "the eufy app sets arming_support_arming for a T8N00 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode",
+            "the eufy app sets arming_support_arming for a T8N00 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode",
         ),
         "restart": (
             "unknown",
@@ -657,7 +657,7 @@ FEATURES: Final[dict[str, dict[str, tuple[str, str]]]] = {
     "T9000": {
         "guard_mode": (
             "declared",
-            "the T9000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel",
+            "the T9000 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel",
         ),
         "custom_modes": (
             "unknown",

@@ -19,11 +19,25 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_TABLE = (
-    ROOT / ".work" / "re" / "decompiled-6.1.10" / "apkres" / "base" / "resources" / "res" / "raw"
-) / "time_zone_local.json"
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "data" / "timezones.json"
-DEFAULT_APP_VERSION = "6.1.10"
+# the app build every generator's inputs come from: scripts/data/app_version.json
+DEFAULT_APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
+# the table inside the unpacked app of that build
+DEFAULT_TABLE = (
+    ROOT.joinpath(
+        ".work",
+        "re",
+        f"decompiled-{DEFAULT_APP_VERSION}",
+        "apkres",
+        "base",
+        "resources",
+        "res",
+        "raw",
+    )
+    / "time_zone_local.json"
+)
 SOURCE_FILE = "res/raw/time_zone_local.json"
 
 

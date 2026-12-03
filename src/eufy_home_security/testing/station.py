@@ -628,6 +628,10 @@ class FakeStation:
     receipt, applying the write."""
     drop_first_drw: bool = False
     apply_settings: bool = True
+    object_params: set[int] = field(default_factory=set)
+    """Parameters a 1350 write sets as a JSON object (a radar zone, 2705): with
+    :attr:`apply_settings`, the device on ``mChannel`` reports the written object's
+    compact JSON text for them."""
     ecb_apply_late: bool = False
     """Take an ECB scalar setting without answering it, and apply it only when the next
     parameter dump is asked for, as a T8160 does with a 1246 write: it applies it
@@ -1416,6 +1420,9 @@ class FakeStation:
                 value = next(v for k, v in payload.items() if k != "channel")
                 reported = self.params.setdefault(payload["channel"], {})
                 reported[cmd] = _stored_report(reported.get(cmd), payload, str(value))
+            elif self.apply_settings and cmd in self.object_params and isinstance(payload, dict):
+                text = json.dumps(request_params(obj), separators=(",", ":"))
+                self.params.setdefault(obj.get("mChannel", subheader[2]), {})[cmd] = text
             if self.reply_to_settings:
                 code = self.reply_codes.get(cmd, 0)
                 self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": cmd, "code": code})

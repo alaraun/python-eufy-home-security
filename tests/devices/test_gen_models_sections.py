@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 
 from eufy_home_security.devices.sections import OTHER_SECTION, SETTING_SECTIONS
+from eufy_home_security.devices.types import MODELS as MODELS_BY_PREFIX
+from eufy_home_security.devices.types import DeviceKind
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ROOT / "src" / "eufy_home_security" / "devices" / "data" / "models"
@@ -43,6 +45,22 @@ def _committed_pages() -> set[str]:
 
 def test_every_page_of_the_bundled_files_is_in_the_page_table() -> None:
     assert _committed_pages() <= set(sections.PAGE_SECTIONS)
+
+
+def test_a_smart_lock_page_in_the_page_table_is_a_lock_page_of_the_bundled_files() -> None:
+    """Smart-lock screens read props that cameras share; one becomes a page only through a
+    table entry, so the table keeps just those a bundled lock file names and a camera's
+    setting that lands on another refuses its model."""
+    pages: dict[str, set[str]] = {}
+    for path in MODELS.glob("T*.json"):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for entry in doc["settings"].values():
+            if str(entry.get("page", "")).startswith("SL"):
+                pages.setdefault(entry["page"], set()).add(doc["product_code"])
+    listed = {p for p in sections.PAGE_SECTIONS if p.startswith("SL")}
+    assert listed == set(pages)
+    for codes in pages.values():
+        assert {MODELS_BY_PREFIX[c[:5]].kind for c in codes} == {DeviceKind.LOCK}
 
 
 def test_the_tables_name_catalogue_sections_and_compile() -> None:

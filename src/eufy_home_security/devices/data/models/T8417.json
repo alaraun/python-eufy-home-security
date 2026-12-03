@@ -312,6 +312,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Audio recording",
    "page": "SettingsHome",
    "read": {
     "map": {
@@ -342,6 +343,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Auto calibration",
    "read": {
     "map": {
      "": false,
@@ -576,9 +578,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -859,6 +863,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Continuous recording",
    "read": {
     "map": {
      "": false,
@@ -1374,6 +1379,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Privacy zones",
    "read": {
     "map": {
      "": false,
@@ -1431,6 +1437,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Quick focus tap",
    "read": null,
    "role": "setting",
    "section": "ptz",
@@ -1447,6 +1454,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Swipe to control",
    "read": null,
    "role": "setting",
    "section": "ptz",
@@ -1649,6 +1657,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "IP address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1881,6 +1890,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Status LED",
    "read": {
     "map": {
      "": false,
@@ -1996,6 +2006,7 @@
     "5": "2K HD",
     "6": "HD (720P)"
    },
+   "name": "Streaming quality",
    "read": {
     "map": {
      "": 0
@@ -2080,6 +2091,7 @@
     "5": "2K HD",
     "6": "HD (720P)"
    },
+   "name": "Streaming quality",
    "note": "no handler write path",
    "read": null,
    "role": "setting",
@@ -2137,6 +2149,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "MAC address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -2147,6 +2160,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Microphone",
    "read": {
     "map": {
      "": false,
@@ -2184,6 +2198,7 @@
    "access": "rw",
    "control": "object",
    "kind": "object",
+   "name": "Motion-activated light",
    "read": {
     "map": null,
     "param": 1422
@@ -2248,6 +2263,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Motion detection",
    "read": {
     "map": {
      "": false,
@@ -2358,6 +2374,7 @@
     "1": "Black",
     "2": "Color"
    },
+   "name": "Night vision",
    "read": {
     "map": {
      "": 1,
@@ -2400,6 +2417,7 @@
     "102": "Infrared",
     "103": "Spotlights"
    },
+   "name": "Night vision",
    "read": {
     "map": {
      "": 100,
@@ -2449,6 +2467,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Crying",
    "read": {
     "map": null,
     "param": 6027
@@ -2474,6 +2493,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "All other motion",
    "read": {
     "map": {
      "": false,
@@ -2504,6 +2524,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Human",
    "read": {
     "map": null,
     "param": 6027
@@ -2530,6 +2551,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Pet",
    "read": {
     "map": null,
     "param": 6027
@@ -2556,6 +2578,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "All sound",
    "read": {
     "map": null,
     "param": 6027
@@ -2582,6 +2605,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Vehicle",
    "read": {
     "map": null,
     "param": 6027
@@ -2858,6 +2882,7 @@
    "kind": "range",
    "max": 5,
    "min": 1,
+   "name": "Rotate speed",
    "read": {
     "map": null,
     "param": 6015
@@ -2897,6 +2922,7 @@
     "5": "2K HD",
     "6": "HD (720P)"
    },
+   "name": "Recording quality",
    "read": {
     "map": {
      "": 2,
@@ -2979,6 +3005,7 @@
     "5": "2K HD",
     "6": "HD (720P)"
    },
+   "name": "Recording quality",
    "note": "no handler write path",
    "read": null,
    "role": "setting",
@@ -3076,6 +3103,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Round-look",
    "page": "SoundDetection",
    "read": {
     "map": {
@@ -3135,6 +3163,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Sound detection",
    "page": "SoundDetection",
    "read": {
     "map": {
@@ -3213,6 +3242,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Speaker",
    "read": {
     "map": {
      "": false,
@@ -3306,7 +3336,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
-   "name": "Enable light",
+   "name": "Lighting",
    "read": {
     "map": {
      "": false,
@@ -3567,6 +3597,7 @@
     "1": "Timestamp",
     "2": "Timestamp and logo"
    },
+   "name": "Watermark",
    "read": {
     "map": null,
     "param": 1214
@@ -3593,7 +3624,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "80fd6d9e-f8b0-4477-b737-2e91bcad8b58_T8417Handle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 131

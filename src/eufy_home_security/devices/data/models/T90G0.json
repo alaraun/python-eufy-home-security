@@ -7,6 +7,13 @@
  "product_code": "T90G0",
  "schema_version": 3,
  "settings": {
+  "arming_config_sub_device": {
+   "access": "ro",
+   "kind": "string",
+   "read": null,
+   "role": "diagnostic",
+   "section": "modes"
+  },
   "automation_config": {
    "access": "ro",
    "default": "{\"trigger\":[11],\"action\":[]}",
@@ -272,9 +279,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T90G0Handle.mix.js",
-  "handler_date": "2026-03-31",
-  "td_version": 54
+  "app_version": "6.1.40",
+  "handler": "97bee613-ff5a-44a2-a046-cb908b65c5ae_T90G0Handle.mix.js",
+  "handler_date": "2026-10-10",
+  "td_version": 59
  }
 }

@@ -482,15 +482,32 @@ def _domain_spec(pn: str, ident: str, rule: Any) -> dict[str, Any]:
     raise GeneratorError(f"{pn}: domain {ident} kind must be enum or range")
 
 
+def _for_ui(pn: str, ident: str, rule: Any, ui: str | None) -> Any:
+    """A ``domains`` rule with the fields its ``settings_ui`` entry gives the model's
+    settings UI (``native``, ``rn``) laid over it: the screen each UI opens can offer
+    other choices."""
+    if not isinstance(rule, Mapping) or "settings_ui" not in rule:
+        return rule
+    per_ui = rule["settings_ui"]
+    if not isinstance(per_ui, Mapping) or not all(isinstance(v, Mapping) for v in per_ui.values()):
+        raise GeneratorError(f"{pn}: domain {ident} settings_ui is not a mapping of rules")
+    base = {k: v for k, v in rule.items() if k != "settings_ui"}
+    return {**base, **per_ui.get(ui, {})} if ui is not None else base
+
+
 def apply_domains(
     pn: str,
     td: Mapping[str, Any],
     titles: Mapping[str, Any] | None,
     counts: dict[str, int],
     applied: dict[str, Mapping[str, Any]] | None = None,
+    *,
+    ui: str | None = None,
 ) -> dict[str, Any]:
     """``td`` with each property named in the title file's ``domains`` given the domain the
     app's screen offers (enum labels or an integer range), before the handler sweep.
+    ``ui`` is the model's settings UI (its tree's ``settings_ui``): a rule's
+    ``settings_ui`` entry for it overrides the rule's fields.
 
     A ``fill`` rule applies where the product's own TD declares no values or range (kind
     ``other`` or ``string``), a ``replace`` rule always (the screen never reads the TD's
@@ -502,6 +519,7 @@ def apply_domains(
     rules = (titles or {}).get("domains") or {}
     if not isinstance(rules, Mapping):
         raise GeneratorError(f"{pn}: domains must be a mapping of identifier to rule")
+    rules = {ident: _for_ui(pn, ident, rule, ui) for ident, rule in rules.items()}
     specs = {ident: _domain_spec(pn, ident, rule) for ident, rule in rules.items()}
     props = []
     for prop in td.get("properties", []):
@@ -603,17 +621,21 @@ def object_writes(pn: str, titles: Mapping[str, Any] | None) -> dict[str, list[d
 
 def screen_values(pn: str, titles: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
     """``{identifier: {value key: value}}``: the enum properties whose app screen writes
-    its own value for a thing-description value, for model ``pn``.
+    its own value for a thing-description value, for model ``pn``: a scalar, or the JSON
+    object the screen sends for that choice (``gen_models.app_wire_values`` applies an
+    object only where the thing description types the property ``text``).
 
     From the title file's ``screen_values`` (``values``, a per-model map under
-    ``models`` overriding it); raises GeneratorError for a value that is no scalar.
+    ``models`` overriding it); raises GeneratorError for a value that is neither.
     """
     out: dict[str, dict[str, Any]] = {}
     for ident, rule in ((titles or {}).get("screen_values") or {}).items():
         values = {**(rule.get("values") or {}), **(rule.get("models") or {}).get(pn, {})}
         for key, value in values.items():
-            if isinstance(value, bool) or not isinstance(value, int | float | str):
-                raise GeneratorError(f"{pn}: screen value {ident} {key} is not a scalar")
+            if isinstance(value, bool) or not isinstance(value, int | float | str | dict):
+                raise GeneratorError(
+                    f"{pn}: screen value {ident} {key} is not a scalar or an object"
+                )
         out[ident] = values
     return out
 

@@ -49,7 +49,7 @@ def test_every_model_with_a_lamp_switch_lists_its_lamps(
         code for code in bundled_codes() if lights_of(code, connect, standalone=standalone)
     }
     assert with_lights == _lamp_models()
-    assert len(with_lights) == 52
+    assert len(with_lights) == 53
     assert not {code for code in with_lights if code.startswith("T8L") and code != "T8L60"}
 
 

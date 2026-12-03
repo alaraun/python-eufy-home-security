@@ -85,6 +85,14 @@
    "shown": "card",
    "structured": true
   },
+  "ai_support_service_access_switch": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "detection"
+  },
   "ai_tracking_status": {
    "access": "rw",
    "control": "switch",
@@ -602,9 +610,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -1099,7 +1109,6 @@
     "0": "Auto",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -3903,9 +3912,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "df797bd5-f24b-42d9-a0ae-af32f3eba48b_T8172Handle.mix.js",
-  "handler_date": "2026-10-27",
-  "td_version": 304
+  "app_version": "6.1.40",
+  "handler": "b700d645-4763-4a1e-ad7f-43a24e056eaf_T8172Handle.mix.js",
+  "handler_date": "2026-11-23",
+  "td_version": 308
  }
 }

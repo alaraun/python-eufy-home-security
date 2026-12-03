@@ -73,10 +73,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+from eufy_home_security.devices import radar_zones
 from eufy_home_security.devices.garage import GarageDoorState, bound, door_state
 from eufy_home_security.devices.model_settings import (
     ACCOUNT_SLOT,
     BATTERY_PROPERTY,
+    ZONE_FORM,
     SdStatusGroups,
     SdStatusSource,
     decode_object,
@@ -97,6 +99,9 @@ DEFAULT_RELEASED = ROOT / "scripts" / "data" / "released_keys.json"
 # {PN: sorted released keys the model's thing description no longer declares}: the keys a
 # release bundled that a later regeneration drops, so the release checks expect them gone
 DEFAULT_RETIRED = ROOT / "scripts" / "data" / "retired_keys.json"
+# {PN: sorted released keys}: the writes probed on a device holding the stored parameters
+# the write reads (``sweep``); every other write that needs one stays read-only
+DEFAULT_SEEDED_WRITES = ROOT / "scripts" / "data" / "seeded_writes.json"
 DEFAULT_LABELS = ROOT / ".work" / "tools" / "data" / "app_choice_labels.json"
 DEFAULT_TREES = ROOT / ".work" / "tools" / "data" / "settings_trees.json"
 DEFAULT_TITLES = ROOT / ".work" / "tools" / "data" / "app_setting_titles.json"
@@ -104,8 +109,12 @@ DEFAULT_SHOWN = ROOT / ".work" / "tools" / "data" / "app_shown.json"
 DEFAULT_ROUTING = ROOT / ".work" / "tools" / "data" / "app_routing.json"
 DEFAULT_ANSWERS = ROOT / ".work" / "cache" / "gen_models_answers"  # the driver answer store
 REFERENCE = ROOT / "tests" / "fixtures" / "models_v1_reference.json"
-DEFAULT_APP_VERSION = "6.1.32"  # the app build the label and tree data come from
+# the app build every generator's inputs come from: scripts/data/app_version.json
+DEFAULT_APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 SCHEMA_VERSION = 3
+TEXT_TYPE = "text"  # the thing-description type an object screen value applies to
 BASE = "SINGLE"  # the base context: a station child whose parent is no station kind
 STANDALONE = "standalone"
 IDENTIFIER = re.compile(r"[a-z0-9_]+")
@@ -113,6 +122,10 @@ PROBE_PARAMS = range(1000, 65536)  # the parameter ids locate_params() looks amo
 # Ids held at once: getProperty matches every held id against its commandId list.
 PROBE_CHUNK = 9000
 PROBE_ON, PROBE_OFF = "1", "0"  # the two values a held parameter takes while locating
+# The handler's error for a stored parameter the device does not hold, and the plain
+# value a seeded device holds in each parameter a write reads (``sweep``).
+STORED_PARAM_ERROR = "Cannot read properties of undefined (reading 'param_value')"
+STORED_PARAM_PROBE = "0"
 # A number literal of handler source: decimal, decimal with exponent (7e3) or hex.
 JS_NUMBER = re.compile(r"(?<![\w$.])(?:0[xX][0-9a-fA-F]+|\d+(?:[eE]\d{1,2})?)(?![\w$])")
 # Probes of an open-kind read beyond its domain: a multi-digit number and a JSON object.
@@ -1493,6 +1506,77 @@ def _is_error(reply: Any) -> bool:
     return "error" in reply or (isinstance(recipe, dict) and bool(recipe.get("error")))
 
 
+def lacks_stored_param(reply: Any) -> bool:
+    """A handler reply whose write failed reading a stored parameter the device does not
+    hold (:data:`STORED_PARAM_ERROR`, in the recipe's error or the driver's)."""
+    if not isinstance(reply, dict):
+        return False
+    data = reply.get("data")
+    recipe = data.get("p2p") if isinstance(data, dict) else None
+    error = recipe.get("error") if isinstance(recipe, dict) else None
+    text = error.get("error") if isinstance(error, dict) else reply.get("error")
+    return isinstance(text, str) and text.endswith(STORED_PARAM_ERROR)
+
+
+def needed_params(ids: Sequence[int], works: Callable[[list[int]], bool]) -> list[int] | None:
+    """The ids of ``ids`` a write reads, ascending: a minimal set ``works`` accepts, each
+    member found as the end of the shortest prefix of the remaining ids that, held with
+    those found so far, ``works`` accepts. None when all of ``ids`` are not enough."""
+    if not works(list(ids)):
+        return None
+    found: list[int] = []
+    rest = list(ids)
+    while not works(found):
+        lo, hi = 1, len(rest)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if works(found + rest[:mid]):
+                hi = mid
+            else:
+                lo = mid + 1
+        found.append(rest[lo - 1])
+        rest = rest[: lo - 1]
+    return sorted(found)
+
+
+def _holding(device: dict[str, Any], ids: Iterable[int]) -> dict[str, Any]:
+    """``device`` holding :data:`STORED_PARAM_PROBE` in each of ``ids``."""
+    device["params"] = [{"param_type": i, "param_value": STORED_PARAM_PROBE} for i in ids]
+    return device
+
+
+def _write_reads(
+    product_code: str,
+    handler: Path,
+    context: codec.Context,
+    index: Sequence[tuple[str, Any]],
+    replies: Sequence[Any],
+    *,
+    seeded: Collection[str],
+    wire: codec.WireValues | None,
+) -> dict[str, list[int]]:
+    """Per identifier of ``seeded`` whose write (``index`` / ``replies``) lacked a stored
+    parameter, the parameters it reads (:func:`needed_params` over the handler's ids, with
+    the first such payload)."""
+    out: dict[str, list[int]] = {}
+    asked: set[str] = set()
+    for (ident, value), reply in zip(index, replies, strict=True):
+        if ident not in seeded or ident in asked or not lacks_stored_param(reply):
+            continue
+        asked.add(ident)
+
+        def works(ids: list[int], ident: str = ident, value: Any = value) -> bool:
+            device = _holding(context.device(product_code), ids)
+            request = {"kind": "set", "identifier": ident, "payload": value, "device": device}
+            (got,) = run_driver(product_code, handler, [request], wire)
+            return not lacks_stored_param(got)
+
+        ids = needed_params(handler_param_ids(handler), works)
+        if ids:
+            out[ident] = ids
+    return out
+
+
 def td_fields(
     product_code: str, prop: dict[str, Any], kind: str, values: list[Any]
 ) -> dict[str, Any]:
@@ -1562,10 +1646,12 @@ def write_read(
 ) -> tuple[dict[str, Any] | None, str | None, bool]:
     """``(read, note, inverse)`` of a written setting from the round trip of its swept
     writes ``raw`` (``samples``: :func:`read_samples`); ``inverse`` when the read is the
-    inverse of an enum's write, taken only when no write stores a failed conversion."""
+    inverse of an enum's write (the member of a stored object that holds the value
+    (:func:`codec.member_read`), else the map of each stored value), taken only when no
+    write stores a failed conversion."""
     read, note = codec.infer_read(kind, samples)
     if read is None and not stores_failed_conversion(raw):
-        inverse = codec.inverse_read(kind, samples)
+        inverse = codec.member_read(kind, samples) or codec.inverse_read(kind, samples)
         if inverse is not None:
             return inverse, None, True
     return read, note, False
@@ -1613,6 +1699,8 @@ def sweep(
     props: list[dict[str, Any]],
     contexts: dict[str, codec.Context],
     wire: codec.WireValues | None = None,
+    *,
+    seeded: Collection[str] = (),
 ) -> dict[str, dict[str, Sweep]]:
     """setProperty over every property's domain in every context, on both of each
     context's channels, and over each open number's type probes
@@ -1620,11 +1708,14 @@ def sweep(
 
     Each context and channel, and each context's type probes, is its own driver job (a
     fresh handler sandbox): a handler can keep state between requests, so one sweep must
-    not see another's.
+    not see another's. A property of ``seeded`` whose write lacks a stored parameter on
+    the main channel (:func:`lacks_stored_param`) is swept again, in a job of its own per
+    channel, on a device holding the parameters the write reads (:func:`_write_reads`).
     """
     out: dict[str, dict[str, Sweep]] = {name: {} for name in contexts}
     numbers = [p["identifier"] for p in props if codec.kind_of(p) == "other"]
     for name, ctx in contexts.items():
+        held: dict[str, list[int]] = {}
         for alt, c in ((False, ctx), (True, codec.alt_channel(ctx))):
             requests: list[dict[str, Any]] = []
             index: list[tuple[str, Any]] = []
@@ -1641,6 +1732,18 @@ def sweep(
                     )
                     index.append((prop["identifier"], v))
             replies = run_driver(product_code, handler, requests, wire) if requests else []
+            replies = list(replies)
+            if not alt:
+                held = _write_reads(
+                    product_code, handler, c, index, replies, seeded=seeded, wire=wire
+                )
+            again = [n for n, (ident, _) in enumerate(index) if ident in held]
+            for request in (requests[n] for n in again):
+                _holding(request["device"], held[request["identifier"]])
+            if again:
+                rerun = run_driver(product_code, handler, [requests[n] for n in again], wire)
+                for n, reply in zip(again, rerun, strict=True):
+                    replies[n] = reply
             for (ident, v), reply in zip(index, replies, strict=True):
                 recipe = p2p(reply)
                 row = out[name].setdefault(ident, Sweep())
@@ -1650,9 +1753,13 @@ def sweep(
                 (row.alt if alt else row.main).append((v, slotted))
                 if not alt:
                     row.raw.append((v, recipe))
-        device = ctx.device(product_code)
         typed = [
-            {"kind": "set", "identifier": ident, "payload": text, "device": device}
+            {
+                "kind": "set",
+                "identifier": ident,
+                "payload": text,
+                "device": _holding(ctx.device(product_code), held.get(ident, ())),
+            }
             for ident in numbers
             for text in codec.TYPE_PROBES
         ]
@@ -2537,10 +2644,13 @@ def build_context(  # noqa: C901
         for template in [entry.get("write"), *(entry.get("write_table") or {}).values()]:
             for path, slot_name in slots.get(ident, {}).items() if template else ():
                 _set_leaf(template, path, slot_name)
+        check_object_choices(product_code, ident, result.access, reads.get(ident, []), wire)
         if result.access == "rw":
             if inverse:
                 inverted.add(ident)
                 _count(counts, "read:inverse of the write")
+                if read is not None and "member" in read:
+                    _count(counts, "read:member of the write")
             _count(counts, "read:codec" if read else "read:null")
             if read is not None:
                 _count(counts, "read:identity" if read["map"] is None else "read:map")
@@ -2609,6 +2719,166 @@ def build_context(  # noqa: C901
         product_code, handler, settings, context, counts, wire=wire, skip=frozenset(inverted)
     )
     return settings, counts
+
+
+def _zone_rule(product_code: str, mode: str, rule: Any) -> tuple[str, str, dict[str, str]]:
+    """A ``radar_zones`` rule's ``(standard key, advanced key, labels)``; GeneratorError
+    on another shape."""
+    keys = (rule.get("standard"), rule.get("advanced")) if isinstance(rule, Mapping) else ()
+    labels = rule.get("labels") if isinstance(rule, Mapping) else None
+    if (
+        len(keys) != 2
+        or not all(isinstance(k, str) and IDENTIFIER.fullmatch(k) for k in keys)
+        or not isinstance(rule.get("source"), str)
+        or not isinstance(labels, Mapping)
+        or set(labels) != {str(d) for d in radar_zones.DISTANCES}
+        or not all(isinstance(t, str) and t.strip() for t in labels.values())
+    ):
+        raise GeneratorError(
+            f"{product_code}: radar zone rule {mode} needs standard, advanced, labels "
+            f"for {list(radar_zones.DISTANCES)} and a source"
+        )
+    return keys[0], keys[1], {str(k): v for k, v in labels.items()}
+
+
+def _zone_param(product_code: str, mode: str, entry: Mapping[str, Any]) -> tuple[int, int]:
+    """``(command, parameter)`` of a radar mode's write that stores the whole zone: a
+    sub-command whose body is the zone (``block_list`` and the mode) and whose update is
+    the same parameter, in every context; GeneratorError otherwise."""
+    writes = [entry.get("write")] + [
+        (item.get("entry") or {}).get("write", entry.get("write"))
+        for item in entry.get("contexts") or ()
+    ]
+    first = writes[0]
+    sub = first.get("subCmd") if isinstance(first, Mapping) else None
+    update = first.get("update") if isinstance(first, Mapping) else None
+    if (
+        any(w != first for w in writes)
+        or not isinstance(first.get("cmd"), int)
+        or isinstance(sub, bool)
+        or not isinstance(sub, int)
+        or not isinstance(first.get("params"), Mapping)
+        or set(first["params"]) != set(radar_zones.DEFAULT_ZONE.body())
+        or not isinstance(update, Mapping)
+        or update.get("cmd") != sub
+    ):
+        raise GeneratorError(f"{product_code}: radar zone {mode}: the mode write sends no zone")
+    return first["cmd"], sub
+
+
+def _zone_entry(
+    mode: str, where: tuple[int, int], angle: int | None, labels: Mapping[str, str]
+) -> dict[str, Any]:
+    """A radar zone distance setting: the Standard distance (``angle`` None) or one angle's."""
+    cmd, param = where
+    zone = {ZONE_FORM: {"param": param, "angle": angle}}
+    shown = radar_zones.STANDARD_SHOWN_ANGLE if angle is None else angle
+    when = radar_zones.STANDARD_MODE if angle is None else radar_zones.ADVANCED_MODE
+    return {
+        "access": "rw",
+        "applies_when": [mode, when],
+        "control": "select",
+        "default": radar_zones.DEFAULT_ZONE.distances()[shown - 1],
+        "kind": "enum",
+        "labels": dict(labels),
+        "read": {"param": param, "map": None, "zone": {"angle": angle}},
+        "values": list(radar_zones.DISTANCES),
+        "write": {
+            "cmd": cmd,
+            "subCmd": param,
+            "params": copy.deepcopy(zone),
+            "update": {"needUpdate": True, "cmd": param, "paramValue": {"$jsontext": zone}},
+        },
+    }
+
+
+def _zone_mode_read(product_code: str, mode: str, entry: dict[str, Any], param: int) -> None:
+    """Read radar mode ``entry`` from its zone as the app reads it (``read.zone`` mode:
+    an unreadable zone is the default zone, a mode past the app's list its nearest),
+    with the default zone's mode for an unreported zone; GeneratorError for a mode read
+    from another parameter or whose values are not the zone's modes."""
+    read = entry.get("read")
+    if (
+        not isinstance(read, Mapping)
+        or read.get("param") != param
+        or entry.get("values") != list(radar_zones.MODES)
+    ):
+        raise GeneratorError(
+            f"{product_code}: radar zone {mode}: the mode is not read from {param} "
+            f"with the zone's modes {list(radar_zones.MODES)}"
+        )
+    entry["read"] = {"param": param, "map": None, "zone": {"mode": True}}
+    entry["default"] = radar_zones.DEFAULT_ZONE.mode
+
+
+def apply_radar_zones(
+    product_code: str,
+    settings: dict[str, Any],
+    titles: Mapping[str, Any] | None,
+    counts: dict[str, int],
+) -> dict[str, str]:
+    """The distance settings of each radar zone (title file ``radar_zones``: ``{mode
+    identifier: {standard, advanced, labels, source}}``) on a model whose radar mode the
+    library writes as the whole zone (:func:`_zone_param`): the ``standard`` property
+    becomes the Standard distance (every angle), and the ``advanced`` property, kept as
+    it is, gets one setting per angle, ``<advanced>_angle_<a-h>``; each only where the
+    thing description declares that property. Their writes merge the distance into the
+    stored zone (``$zone``, ``devices.radar_zones``), and the mode is read from the zone
+    (:func:`_zone_mode_read`). Returns each distance setting's key with its radar mode's."""
+    added: dict[str, str] = {}
+    for mode, rule in ((titles or {}).get("radar_zones") or {}).items():
+        standard, advanced, labels = _zone_rule(product_code, mode, rule)
+        entry = settings.get(mode)
+        if entry is None or entry.get("access") != "rw":
+            continue
+        where = _zone_param(product_code, mode, entry)
+        _zone_mode_read(product_code, mode, entry, where[1])
+        if standard in settings:
+            name = settings[standard].get("name")
+            settings[standard] = _zone_entry(mode, where, None, labels)
+            if name is not None:
+                settings[standard]["name"] = name
+            added[standard] = mode
+            _count(counts, "radar zone:standard")
+        if advanced in settings:
+            for angle, letter in enumerate(radar_zones.ANGLES, start=1):
+                key = f"{advanced}_angle_{letter.lower()}"
+                settings[key] = _zone_entry(mode, where, angle, labels)
+                added[key] = mode
+            _count(counts, "radar zone:angles", len(radar_zones.ANGLES))
+    return added
+
+
+def check_object_choices(
+    product_code: str,
+    ident: str,
+    access: str,
+    samples: Sequence[Any],
+    wire: codec.WireValues | None,
+) -> None:
+    """Raise GeneratorError unless every JSON-object choice the app writes for ``ident``
+    (its ``wire`` values that are objects) is written and read back: the handler's read of
+    the value each choice stores answers the choice, or an object (or its text) holding
+    every member of the choice's object. ``samples``: the setting's :func:`read_samples`."""
+    choices = [(v, sent) for v, sent in (wire or {}).get(ident, ()) if isinstance(sent, dict)]
+    if not choices:
+        return
+    if access != "rw":
+        raise GeneratorError(f"{product_code}: {ident}: the handler writes no object choice")
+    answers = {codec.value_key(s.value): s.decoded for s in samples}
+    for public, sent in choices:
+        key = codec.value_key(public)
+        answer = answers.get(key, codec.MISSING)
+        if codec.decodes_to(answer, public):
+            continue  # an answer equal to the choice's object reads as the choice
+        got = codec.answer_object(None if answer is codec.MISSING else answer)
+        if got is None or any(
+            m not in got or json.dumps(got[m]) != json.dumps(v) for m, v in sent.items()
+        ):
+            shown = "nothing" if answer is codec.MISSING else repr(answer)
+            raise GeneratorError(
+                f"{product_code}: {ident}: the read of choice {key} gives {shown}, not {sent!r}"
+            )
 
 
 def _raise_unaccepted(
@@ -2790,6 +3060,7 @@ def generate(
     released: Collection[str] = (),
     shown: Mapping[str, str] | None = None,
     routes: Any = None,
+    seeded: Collection[str] = (),
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """The settings-file object of one model and its counters (the base context's).
 
@@ -2800,7 +3071,8 @@ def generate(
     ``released`` the model's keys in the released-keys manifest (never dropped);
     ``shown`` where the app's device cards, home page and settings pages read each
     identifier (:func:`shown_places`; the model's tree adds the ones its layout places
-    as pages); ``routes`` the app's write routing (:func:`build_context`).
+    as pages); ``routes`` the app's write routing (:func:`build_context`); ``seeded`` the
+    model's keys in the seeded-writes manifest (:func:`sweep`).
     Raises CheckError when a codec does not reproduce a swept recipe or an unaccepted
     reference row.
     """
@@ -2808,7 +3080,14 @@ def generate(
     domain_counts: dict[str, int] = {}
     domains: dict[str, Mapping[str, Any]] = {}
     own_td = json.loads((folder / "td.json").read_text(encoding="utf-8"))
-    td = joiner.apply_domains(product_code, own_td, titles, domain_counts, domains)
+    td = joiner.apply_domains(
+        product_code,
+        own_td,
+        titles,
+        domain_counts,
+        domains,
+        ui=None if tree is None else tree.get("settings_ui"),
+    )
     joiner.check_screen_switches(product_code, td, titles)
     handler = folder / f"{product_code}Handle.mix.js"
     props = []
@@ -2836,9 +3115,16 @@ def generate(
         else:
             typed.append(prop)
     props = typed
-    wire = app_wire_values(props, switch_texts, joiner.screen_values(product_code, titles))
+    text = {
+        p["identifier"]
+        for p in own_td.get("properties", [])
+        if isinstance(p, dict) and (p.get("data_type") or {}).get("type") == TEXT_TYPE
+    }
+    wire = app_wire_values(
+        props, switch_texts, joiner.screen_values(product_code, titles), text=text
+    )
     contexts = contexts_of(product_code)
-    swept = sweep(product_code, handler, props, contexts, wire)
+    swept = sweep(product_code, handler, props, contexts, wire, seeded=seeded)
     objects = object_sweep(
         product_code, handler, props, contexts, joiner.object_writes(product_code, titles)
     )
@@ -2924,6 +3210,7 @@ def generate(
     joiner.mark_structured(product_code, merged, titles, counts)
     joiner.finish_domains(merged, domains, domain_counts)
     _add_counts(counts, domain_counts)
+    zones = apply_radar_zones(product_code, merged, titles, counts)
     model = model_for_serial(product_code)
     station = model is not None and model.kind is DeviceKind.STATION
     for key, n in sections.assign(merged, station=station).items():
@@ -2932,7 +3219,7 @@ def generate(
         merged,
         td_writable={p["identifier"] for p in props if td_writable(p)},
         app_read_only=set((titles or {}).get("read_only") or {}),
-        shown=model_shown(shown or {}, tree),
+        shown=zone_shown(model_shown(shown or {}, tree), zones),
         state_params=STATE_PARAM_INFO.keys(),
         located={ident: where.param for ident, where in located.items()},
     ).items():
@@ -2972,6 +3259,14 @@ def model_shown(shown: Mapping[str, str], tree: Mapping[str, Any] | None) -> dic
     return out
 
 
+def zone_shown(shown: Mapping[str, str], zones: Mapping[str, str]) -> dict[str, str]:
+    """``shown`` with each radar zone distance setting (:func:`apply_radar_zones`: key ->
+    its radar mode) shown where its mode is: the app shows both on one screen."""
+    out = dict(shown)
+    out.update({key: shown[mode] for key, mode in zones.items() if mode in shown})
+    return out
+
+
 def shown_places(shown: Mapping[str, Any]) -> dict[str, str]:
     """Identifier -> ``card`` or ``page`` from the shown-property file: ``cards`` (device
     card and home page code that reads it, which wins) and ``pages`` (settings screens
@@ -2990,16 +3285,23 @@ def app_wire_values(
     props: list[dict[str, Any]],
     switch_texts: Mapping[str, Mapping[bool, Any]],
     screens: Mapping[str, Mapping[str, Any]],
+    *,
+    text: Collection[str] = (),
 ) -> dict[str, tuple[tuple[Any, Any], ...]]:
     """The values the app writes for the model's ``props``: a switch's text per state, an
-    enum's screen value per thing-description value it lists."""
+    enum's screen value per thing-description value it lists. A screen value that is a
+    JSON object (the object the screen sends for the choice) applies only to a property
+    of ``text``, the ones the thing description types ``text``: a property it types
+    otherwise keeps its own values."""
     out: dict[str, tuple[tuple[Any, Any], ...]] = {}
     for prop in props:
         ident = prop["identifier"]
         if ident in switch_texts:
             out[ident] = tuple(switch_texts[ident].items())
         elif ident in screens:
-            screen = screens[ident]
+            screen = {
+                k: v for k, v in screens[ident].items() if ident in text or not isinstance(v, dict)
+            }
             _, values = codec.domain(prop)
             out[ident] = tuple(
                 (v, screen[k]) for v in values if (k := codec.value_key(v)) in screen
@@ -3288,6 +3590,7 @@ class _Task:
     released: Collection[str]
     shown: Mapping[str, str] | None = None
     routes: Any = None
+    seeded: Collection[str] = ()
 
 
 type _Result = tuple[str, str | None, dict[str, int], str, answers.Stats]
@@ -3317,6 +3620,7 @@ def _build(task: _Task) -> _Result:
                 released=task.released,
                 shown=task.shown,
                 routes=task.routes,
+                seeded=task.seeded,
             )
         except node.NodeError as err:
             stop = err
@@ -3411,6 +3715,7 @@ def _generate_all(args: argparse.Namespace, cache: Path, out: Path, *, quiet: bo
         print(f"gen_models: {err}", file=sys.stderr)
         return 2
     released = _read_json(args.released)
+    seeded = _read_json(DEFAULT_SEEDED_WRITES)
     reference = load_reference()
     pns = args.product_codes or sorted(d.name for d in cache.iterdir() if d.is_dir())
     out.mkdir(parents=True, exist_ok=True)
@@ -3429,6 +3734,7 @@ def _generate_all(args: argparse.Namespace, cache: Path, out: Path, *, quiet: bo
             released.get(pn, ()),
             shown,
             routes,
+            seeded.get(pn, ()),
         )
         for pn in pns
     ]

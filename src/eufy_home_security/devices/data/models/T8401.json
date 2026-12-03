@@ -285,6 +285,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Audio recording",
    "page": "SettingsHome",
    "read": {
     "map": {
@@ -483,9 +484,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -656,6 +659,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Continuous recording",
    "read": {
     "map": {
      "": false,
@@ -1199,6 +1203,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "IP address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1450,6 +1455,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Status LED",
    "read": {
     "map": {
      "": false,
@@ -1594,6 +1600,7 @@
     "8": "Low",
     "9": "Medium"
    },
+   "name": "Streaming quality",
    "read": {
     "map": {
      "": 0,
@@ -1704,6 +1711,7 @@
    "access": "ro",
    "default": "0",
    "kind": "string",
+   "name": "MAC address",
    "read": null,
    "role": "status",
    "section": "network",
@@ -1714,6 +1722,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Microphone",
    "read": {
     "map": {
      "": false,
@@ -1752,6 +1761,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Motion detection",
    "read": {
     "map": {
      "": false,
@@ -1917,6 +1927,7 @@
     "3": "Auto Night Vision",
     "4": "Infrared"
    },
+   "name": "Night vision",
    "read": {
     "map": {
      "": 3,
@@ -2055,6 +2066,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Crying",
    "read": {
     "map": {
      "": false,
@@ -2125,6 +2137,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "All other motion",
    "read": {
     "map": {
      "": false,
@@ -2192,6 +2205,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Human",
    "read": {
     "map": {
      "": false,
@@ -2259,6 +2273,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Pet",
    "read": {
     "map": {
      "": false,
@@ -2326,6 +2341,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "All sound",
    "read": {
     "map": {
      "": false,
@@ -2597,6 +2613,7 @@
    "kind": "range",
    "max": 5,
    "min": 1,
+   "name": "Rotate speed",
    "read": {
     "map": null,
     "param": 6015
@@ -2702,6 +2719,7 @@
     "2": "Full HD(1080P)",
     "5": "2K HD"
    },
+   "name": "Recording quality",
    "read": {
     "map": {
      "": 2,
@@ -2808,6 +2826,7 @@
    "control": "switch",
    "default": false,
    "kind": "bool",
+   "name": "Sound detection",
    "page": "SoundDetection",
    "read": {
     "map": {
@@ -2886,6 +2905,7 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
+   "name": "Speaker",
    "read": {
     "map": {
      "": false,
@@ -3078,6 +3098,7 @@
     "1": "Timestamp",
     "2": "Timestamp and logo"
    },
+   "name": "Watermark",
    "read": {
     "map": {
      "": 1,
@@ -3121,7 +3142,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "1512a06f-e8fb-4024-a2b2-7ce210d888be_T8401Handle.mix.js",
   "handler_date": "2026-10-16",
   "td_version": 109

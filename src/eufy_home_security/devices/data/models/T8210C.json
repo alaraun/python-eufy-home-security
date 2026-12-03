@@ -31,6 +31,7 @@
    "3": 8,
    "30": 0,
    "31": 2,
+   "33": 22,
    "4": 2,
    "5": 7,
    "6": 7,
@@ -48,11 +49,11 @@
    "labels": {
     "normalized": "1",
     "panNum": "0",
-    "polyNum": "2",
+    "polyNum": "1",
     "positionNum": "0",
     "sideNum": "6",
-    "zoneHeight": "720",
-    "zoneWidth": "1280"
+    "zoneHeight": "600",
+    "zoneWidth": "800"
    },
    "note": "handler rejects the probed values",
    "read": null,
@@ -82,6 +83,19 @@
    "role": "setting",
    "section": "detection",
    "shown": "card",
+   "structured": true
+  },
+  "arming_schedule_config": {
+   "access": "ro",
+   "kind": "string",
+   "note": "handler transforms the value",
+   "read": {
+    "map": null,
+    "no_default": true,
+    "param": 1254
+   },
+   "role": "setting",
+   "section": "modes",
    "structured": true
   },
   "audio_recording_on_off": {
@@ -458,8 +472,7 @@
    "shown": "page",
    "step": 1,
    "write": {
-    "cmd": 1700,
-    "subCmd": 1012,
+    "cmd": 1708,
     "params": {
      "volume": "$v"
     },
@@ -596,6 +609,22 @@
     }
    }
   },
+  "device_chime_type": {
+   "access": "ro",
+   "kind": "enum",
+   "labels": {
+    "0": "Mechanical",
+    "1": "Digital"
+   },
+   "note": "no handler write path",
+   "read": null,
+   "role": "setting",
+   "section": "doorbell",
+   "values": [
+    0,
+    1
+   ]
+  },
   "device_existing_chime_time": {
    "access": "rw",
    "control": "slider",
@@ -699,6 +728,16 @@
     "payloadFrom": "mapOf",
     "sendRequestUrl": "app/devicemanage/update_device_info"
    }
+  },
+  "device_power_supply_mode": {
+   "access": "ro",
+   "default": "4",
+   "kind": "other",
+   "note": "handler transforms the value",
+   "read": null,
+   "role": "setting",
+   "section": "power",
+   "shown": "card"
   },
   "device_serial_number": {
    "access": "ro",
@@ -836,7 +875,7 @@
        {
         "qualifier": "RE",
         "type": "parent_sn",
-        "value": "^(T8030|T9000).*$"
+        "value": "^(T8030|T9000|T8010).*$"
        }
       ]
      ]
@@ -1151,34 +1190,6 @@
     1
    ]
   },
-  "microphone_on_off": {
-   "access": "rw",
-   "control": "switch",
-   "default": true,
-   "kind": "bool",
-   "read": {
-    "map": {
-     "": false,
-     "0": false,
-     "1": true
-    },
-    "param": 1240
-   },
-   "role": "setting",
-   "section": "audio",
-   "shown": "page",
-   "write": {
-    "cmd": 1240,
-    "params": {
-     "enable": "$v"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 1240,
-     "paramValue": "$v:str"
-    }
-   }
-  },
   "montion_detection_ui_show_type": {
    "access": "ro",
    "default": "{\"HB3+AI\": 1}",
@@ -1338,55 +1349,34 @@
     }
    }
   },
+  "notification_ai_doorbell_pressed_switch": {
+   "access": "ro",
+   "default": false,
+   "kind": "bool",
+   "note": "handler rejects the probed values",
+   "read": null,
+   "role": "setting",
+   "section": "notifications",
+   "shown": "page"
+  },
+  "notification_ai_motion_switch": {
+   "access": "ro",
+   "default": false,
+   "kind": "bool",
+   "note": "handler rejects the probed values",
+   "read": null,
+   "role": "setting",
+   "section": "notifications",
+   "shown": "page"
+  },
   "notification_jump_to": {
-   "access": "rw",
-   "contexts": [
-    {
-     "entry": {
-      "write": {
-       "http": {
-        "path": "v3/app/upload_devs_params",
-        "method": "post",
-        "domain": "eufy_security",
-        "body": {
-         "device_sn": "$device_sn",
-         "station_sn": "$device_sn",
-         "params": [
-          {
-           "param_type": 2038,
-           "param_value": {
-            "$map": {
-             "0": "1",
-             "1": "2"
-            }
-           }
-          }
-         ]
-        },
-        "update": {
-         "needUpdate": true,
-         "cmd": 2038,
-         "paramValue": {
-          "$map": {
-           "0": "1",
-           "1": "2"
-          }
-         }
-        }
-       }
-      }
-     },
-     "names": [
-      "standalone"
-     ]
-    }
-   ],
-   "control": "select",
+   "access": "ro",
    "kind": "enum",
    "labels": {
     "0": "History event",
     "1": "Live view"
    },
+   "note": "no handler write path",
    "read": null,
    "role": "setting",
    "section": "notifications",
@@ -1394,39 +1384,7 @@
    "values": [
     0,
     1
-   ],
-   "write": {
-    "http": {
-     "path": "v3/app/upload_devs_params",
-     "method": "post",
-     "domain": "eufy_security",
-     "body": {
-      "device_sn": "$device_sn",
-      "station_sn": "$station_sn",
-      "params": [
-       {
-        "param_type": 2038,
-        "param_value": {
-         "$map": {
-          "0": "1",
-          "1": "2"
-         }
-        }
-       }
-      ]
-     },
-     "update": {
-      "needUpdate": true,
-      "cmd": 2038,
-      "paramValue": {
-       "$map": {
-        "0": "1",
-        "1": "2"
-       }
-      }
-     }
-    }
-   }
+   ]
   },
   "notification_motion_alert": {
    "access": "ro",
@@ -1697,9 +1655,9 @@
     "panNum": "0",
     "polyNum": "2",
     "positionNum": "0",
-    "sideNum": "6",
-    "zoneHeight": "720",
-    "zoneWidth": "1280"
+    "sideNum": "4",
+    "zoneHeight": "600",
+    "zoneWidth": "800"
    },
    "note": "handler rejects the probed values",
    "read": null,
@@ -1716,33 +1674,14 @@
     "zoneHeight"
    ]
   },
-  "speaker_on_off": {
-   "access": "rw",
-   "control": "switch",
-   "default": true,
-   "kind": "bool",
-   "read": {
-    "map": {
-     "": false,
-     "0": false,
-     "1": true
-    },
-    "param": 1241
-   },
-   "role": "setting",
-   "section": "audio",
-   "shown": "page",
-   "write": {
-    "cmd": 1241,
-    "params": {
-     "enable": "$v:int"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 1241,
-     "paramValue": "$v:str"
-    }
-   }
+  "setting_model_config": {
+   "access": "ro",
+   "default": "{\"config\":{\"hidden_power_mode_tab\":true,\"hidden_local_storage_faq\":true}}",
+   "kind": "string",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system",
+   "structured": true
   },
   "speaker_volume": {
    "access": "rw",
@@ -2050,9 +1989,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T8210CHandle.mix.js",
-  "handler_date": "2026-04-23",
-  "td_version": 93
+  "app_version": "6.1.40",
+  "handler": "6d4d50c3-b63a-4267-9adc-0b1472b27f2d_T8210CHandle.mix.js",
+  "handler_date": "2026-10-10",
+  "td_version": 113
  }
 }

@@ -31,6 +31,7 @@
    "3": 8,
    "30": 0,
    "31": 2,
+   "33": 22,
    "4": 2,
    "5": 7,
    "6": 7,
@@ -46,13 +47,13 @@
    "access": "ro",
    "kind": "enum",
    "labels": {
-    "normalized": "1",
+    "normalized": "0",
     "panNum": "0",
     "polyNum": "1",
     "positionNum": "0",
     "sideNum": "6",
-    "zoneHeight": "720",
-    "zoneWidth": "1280"
+    "zoneHeight": "600",
+    "zoneWidth": "800"
    },
    "note": "handler rejects the probed values",
    "read": null,
@@ -82,6 +83,19 @@
    "role": "setting",
    "section": "detection",
    "shown": "card",
+   "structured": true
+  },
+  "arming_schedule_config": {
+   "access": "ro",
+   "kind": "string",
+   "note": "handler transforms the value",
+   "read": {
+    "map": null,
+    "no_default": true,
+    "param": 1254
+   },
+   "role": "setting",
+   "section": "modes",
    "structured": true
   },
   "audio_recording_on_off": {
@@ -429,7 +443,7 @@
    },
    "read": {
     "map": {
-     "": 6,
+     "": 5,
      "0": 5,
      "2": 6
     },
@@ -451,7 +465,28 @@
        {
         "qualifier": "RE",
         "type": "parent_sn",
-        "value": "^(?!(T8210|T8001|T8010|T8020|T8021|T8022|T8023)).*$"
+        "value": "^(?!(T8210|T8001|T8010|T8020|T8021|T8022|T8023|T8040)).*$"
+       },
+       {
+        "default": "0",
+        "param": 1299,
+        "prop": "ai_empower",
+        "qualifier": "=",
+        "type": "associated_field",
+        "value": "1"
+       }
+      ]
+     ]
+    },
+    {
+     "id": "detection_type_set__v2",
+     "key": "detection_type_set__v2",
+     "read_conditions": [
+      [
+       {
+        "qualifier": "RE",
+        "type": "parent_sn",
+        "value": "^(T8040).*$"
        },
        {
         "default": "0",
@@ -520,12 +555,53 @@
      "ai_detect_type": "$v:int",
      "channel": "$channel"
     },
-    "extUpdates": [
-     {
-      "cmd": 1298,
-      "paramValue": "$v:str"
-     }
-    ]
+    "update": {
+     "needUpdate": true,
+     "cmd": 1298,
+     "paramValue": "$v:str"
+    }
+   }
+  },
+  "detection_type_set__v2": {
+   "access": "rw",
+   "control": "toggles",
+   "flags": {
+    "0": 196608,
+    "1": 3,
+    "2": 4,
+    "3": 8,
+    "4": 32768,
+    "7": 262144
+   },
+   "kind": "flags",
+   "labels": {
+    "0": "Human Recognition",
+    "1": "Human Detection",
+    "2": "Vehicle Detection",
+    "3": "Pet Detection",
+    "4": "All Other Motions",
+    "7": "Vehicle Recognition"
+   },
+   "read": {
+    "map": null,
+    "param": 1298
+   },
+   "role": "setting",
+   "section": "detection",
+   "shown": "card",
+   "variant_of": "detection_type_set",
+   "write": {
+    "cmd": 1350,
+    "subCmd": 1298,
+    "params": {
+     "ai_detect_type": "$v:int",
+     "channel": "$channel"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 1298,
+     "paramValue": "$v:str"
+    }
    }
   },
   "device_ability_data": {
@@ -799,7 +875,7 @@
   },
   "device_power_supply_mode": {
    "access": "ro",
-   "default": "1",
+   "default": "4",
    "kind": "other",
    "note": "handler transforms the value",
    "read": null,
@@ -943,7 +1019,7 @@
        {
         "qualifier": "RE",
         "type": "parent_sn",
-        "value": "^(T8030|T9000).*$"
+        "value": "^(T8030|T9000|T8010).*$"
        }
       ]
      ]
@@ -1258,34 +1334,6 @@
     1
    ]
   },
-  "microphone_on_off": {
-   "access": "rw",
-   "control": "switch",
-   "default": false,
-   "kind": "bool",
-   "read": {
-    "map": {
-     "": false,
-     "0": false,
-     "1": true
-    },
-    "param": 1240
-   },
-   "role": "setting",
-   "section": "audio",
-   "shown": "page",
-   "write": {
-    "cmd": 1240,
-    "params": {
-     "enable": "$v"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 1240,
-     "paramValue": "$v:str"
-    }
-   }
-  },
   "montion_detection_ui_show_type": {
    "access": "ro",
    "default": "{\"HB3+AI\": 1}",
@@ -1445,56 +1493,35 @@
     }
    }
   },
+  "notification_ai_doorbell_pressed_switch": {
+   "access": "ro",
+   "default": false,
+   "kind": "bool",
+   "note": "handler rejects the probed values",
+   "read": null,
+   "role": "setting",
+   "section": "notifications",
+   "shown": "page"
+  },
+  "notification_ai_motion_switch": {
+   "access": "ro",
+   "default": false,
+   "kind": "bool",
+   "note": "handler rejects the probed values",
+   "read": null,
+   "role": "setting",
+   "section": "notifications",
+   "shown": "page"
+  },
   "notification_jump_to": {
-   "access": "rw",
-   "contexts": [
-    {
-     "entry": {
-      "write": {
-       "http": {
-        "path": "v3/app/upload_devs_params",
-        "method": "post",
-        "domain": "eufy_security",
-        "body": {
-         "device_sn": "$device_sn",
-         "station_sn": "$device_sn",
-         "params": [
-          {
-           "param_type": 2038,
-           "param_value": {
-            "$map": {
-             "0": "1",
-             "1": "2"
-            }
-           }
-          }
-         ]
-        },
-        "update": {
-         "needUpdate": true,
-         "cmd": 2038,
-         "paramValue": {
-          "$map": {
-           "0": "1",
-           "1": "2"
-          }
-         }
-        }
-       }
-      }
-     },
-     "names": [
-      "standalone"
-     ]
-    }
-   ],
-   "control": "select",
+   "access": "ro",
    "default": 0,
    "kind": "enum",
    "labels": {
     "0": "History event",
     "1": "Live view"
    },
+   "note": "no handler write path",
    "read": null,
    "role": "setting",
    "section": "notifications",
@@ -1502,39 +1529,7 @@
    "values": [
     0,
     1
-   ],
-   "write": {
-    "http": {
-     "path": "v3/app/upload_devs_params",
-     "method": "post",
-     "domain": "eufy_security",
-     "body": {
-      "device_sn": "$device_sn",
-      "station_sn": "$station_sn",
-      "params": [
-       {
-        "param_type": 2038,
-        "param_value": {
-         "$map": {
-          "0": "1",
-          "1": "2"
-         }
-        }
-       }
-      ]
-     },
-     "update": {
-      "needUpdate": true,
-      "cmd": 2038,
-      "paramValue": {
-       "$map": {
-        "0": "1",
-        "1": "2"
-       }
-      }
-     }
-    }
-   }
+   ]
   },
   "notification_motion_alert": {
    "access": "ro",
@@ -1747,53 +1742,6 @@
    "role": "diagnostic",
    "section": "doorbell"
   },
-  "record_resolution": {
-   "access": "rw",
-   "control": "select",
-   "default": 5,
-   "kind": "enum",
-   "labels": {
-    "2": "Full HD(1080P)",
-    "5": "2K HD"
-   },
-   "read": {
-    "map": {
-     "": 2,
-     "0": 5,
-     "2": 2
-    },
-    "param": 1286
-   },
-   "role": "setting",
-   "section": "recording",
-   "shown": "page",
-   "values": [
-    5,
-    2
-   ],
-   "write": {
-    "cmd": 1350,
-    "subCmd": 1286,
-    "params": {
-     "record_quality": {
-      "$map": {
-       "5": 0,
-       "2": 2
-      }
-     }
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 1286,
-     "paramValue": {
-      "$map": {
-       "5": "0",
-       "2": "2"
-      }
-     }
-    }
-   }
-  },
   "recording_number": {
    "access": "ro",
    "default": "0",
@@ -1817,13 +1765,13 @@
    "access": "ro",
    "kind": "enum",
    "labels": {
-    "normalized": "1",
+    "normalized": "0",
     "panNum": "0",
     "polyNum": "2",
     "positionNum": "0",
-    "sideNum": "6",
-    "zoneHeight": "720",
-    "zoneWidth": "1280"
+    "sideNum": "4",
+    "zoneHeight": "600",
+    "zoneWidth": "800"
    },
    "note": "handler rejects the probed values",
    "read": null,
@@ -1839,6 +1787,15 @@
     "zoneWidth",
     "zoneHeight"
    ]
+  },
+  "setting_model_config": {
+   "access": "ro",
+   "default": "{\"config\":{\"hidden_power_mode_tab\":true,\"hidden_local_storage_faq\":true}}",
+   "kind": "string",
+   "read": null,
+   "role": "diagnostic",
+   "section": "system",
+   "structured": true
   },
   "speaker_volume": {
    "access": "rw",
@@ -2229,9 +2186,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T8210Handle.mix.js",
-  "handler_date": "2026-04-23",
-  "td_version": 107
+  "app_version": "6.1.40",
+  "handler": "f79896d9-3f23-46ce-8b55-e1b562c7e7d7_T8210Handle.mix.js",
+  "handler_date": "2026-10-10",
+  "td_version": 132
  }
 }

@@ -180,6 +180,18 @@ ROUTE_PROPERTIES: Final[
             ],
         ),
     ],
+    "T8172E": [
+        (
+            "is_connect_webrtc",
+            "1",
+            [],
+            [
+                [
+                    ["parent_sn", "RE", "^(?!T8030).*$"],
+                ],
+            ],
+        ),
+    ],
     "T8174": [
         (
             "is_connect_webrtc",

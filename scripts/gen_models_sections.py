@@ -70,7 +70,6 @@ PAGE_SECTIONS: dict[str, str | None] = {
     "PowerManager": "power",
     "ResponseSettingScreen": "doorbell",
     "RingtoneSettings": "doorbell",
-    "SLMatterIntroScreen": "network",
     "SLPowerDuoPowerSupplySystemScreen": "power",
     "SOSStrongReminder": "alarm",
     "SecurityCodesScreen": "modes",
