@@ -708,6 +708,17 @@ async def test_kept_parameters_are_reduced_to_the_parameter_fields_on_load() -> 
     ]
 
 
+async def test_dropping_kept_parameters_covers_every_entry_of_the_serial() -> None:
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    twice = {"device_sn": lock_sn, "device_type": 201}
+    cache.set_devices([twice, dict(twice)])  # a serial listed twice
+    assert cache.set_device_param(lock_sn, 6000, "4", 1.0)  # kept on its first entry
+    assert cache.drop_device_params(lock_sn)
+    assert cache.cached_devices() == [twice, twice]
+
+
 def test_the_previous_releases_loader_drops_the_kept_parameters() -> None:
     """A store with kept parameters read by the previous release: its loader reduces each
     entry with ``device_cache_entry`` (an allowlist this branch leaves unchanged), which keeps
