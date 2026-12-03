@@ -1828,25 +1828,28 @@ def test_a_malformed_index_names_the_index(
         bundled_codes()
 
 
-def _enum_round_trips() -> Iterator[tuple[str, Setting, WriteContext]]:
-    """Every readable, writable enum of the bundled models (per-view reads aside), in
-    the base, standalone and HomeBase 3 contexts."""
-    for code in bundled_codes():
-        for connect, ctx in ((None, CHILD), (None, ALONE), (ConnectType.HB3, CHILD)):
-            for setting in settings_of(code, connect, standalone=ctx.standalone).values():
-                if (
-                    setting.kind is SettingKind.ENUM
-                    and setting.readable
-                    and setting.writable
-                    and setting._read_view is None
-                ):
-                    yield code, setting, ctx
+ENUM_SWEEP = bundled_codes()
 
 
-def test_every_readable_enum_reads_each_stored_value_as_one_of_its_values() -> None:
-    """Write -> read: the parameter value each write stores decodes to the value written."""
+def _enum_round_trips(code: str) -> Iterator[tuple[Setting, WriteContext]]:
+    """Every readable, writable enum of the model (per-view reads aside), in the base,
+    standalone and HomeBase 3 contexts."""
+    for connect, ctx in ((None, CHILD), (None, ALONE), (ConnectType.HB3, CHILD)):
+        for setting in settings_of(code, connect, standalone=ctx.standalone).values():
+            if (
+                setting.kind is SettingKind.ENUM
+                and setting.readable
+                and setting.writable
+                and setting._read_view is None
+            ):
+                yield setting, ctx
+
+
+def _check_enum_reads(code: str) -> int:
+    """Assert each stored value of the model's enums reads as the value that wrote it;
+    returns the number of values checked."""
     checked = 0
-    for code, setting, ctx in _enum_round_trips():
+    for setting, ctx in _enum_round_trips(code):
         param = cast(int, setting.read_param)
         stored = {
             value: raw
@@ -1856,7 +1859,20 @@ def test_every_readable_enum_reads_each_stored_value_as_one_of_its_values() -> N
         decoded = {value: setting.decode(raw) for value, raw in stored.items()}
         assert decoded == {value: value for value in stored}, (code, setting.key, stored)
         checked += len(stored)
-    assert checked > 1000
+    return checked
+
+
+@pytest.mark.parametrize("code", ENUM_SWEEP)
+def test_every_readable_enum_reads_each_stored_value_as_one_of_its_values(code: str) -> None:
+    """Write -> read: the parameter value each write stores decodes to the value written."""
+    _check_enum_reads(code)
+
+
+def test_the_enum_sweep_covers_the_catalogue() -> None:
+    """The sweep runs per bundled model and checks values on a station, a camera and a
+    doorbell."""
+    assert len(ENUM_SWEEP) > 100
+    assert sum(_check_enum_reads(code) for code in ("T8030", "T8160", "T8213")) > 300
 
 
 @pytest.mark.parametrize(
