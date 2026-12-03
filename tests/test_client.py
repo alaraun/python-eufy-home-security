@@ -88,6 +88,7 @@ from eufy_home_security.identity import StationClaims
 from eufy_home_security.images import JPEG_CONTENT_TYPE, PushImage
 from eufy_home_security.inclusion import Reach
 from eufy_home_security.install import InstallState
+from eufy_home_security.lock_commands.actions import LockAction
 from eufy_home_security.lock_commands.control import LockControl, LockPath
 from eufy_home_security.models import (
     PARAM_DETECTED_EVENTS,
@@ -388,8 +389,9 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
     """The cloud-state refresh applies the fetched list to each built station as discovery
     does: a paired device added, removed or moved emits ``DevicesChanged``, a changed record
     is taken, an unchanged list emits nothing; one fetch each, the return value counts the
-    stations' values only."""
+    stations' values only. A station that leaves the list stays listed until discovery."""
     cloud = two_stations()
+    cloud.devices[0]["parent_sn"] = SYNTHETIC.station_sn  # a station that names itself
     events: list[Event] = []
     async with aiohttp.ClientSession() as http:
         eufy = account(http, cloud)
@@ -868,6 +870,11 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         pushed = second.lock_state(WIFI_LOCK_SN)
         assert pushed is not None
         assert pushed.source is LockStateSource.PUSH
+        jam = replace(unlock_push(WIFI_LOCK_SN), event_type=517)  # a state without a code
+        second._on_push(replace(jam, event_time_ms=jam.event_time_ms + 1000))
+        jammed = second.lock_state(WIFI_LOCK_SN)
+        assert jammed is not None
+        assert jammed.state is LockState.JAMMED  # taken, and not written: the app keeps no code
     finally:
         await second.async_close()
     third = client()
@@ -883,6 +890,25 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         )
     finally:
         await third.async_close()
+
+
+async def test_a_lock_commands_move_is_not_kept_as_the_locks_state() -> None:
+    """Locking or unlocking (a command of this client the lock took) is no report: the
+    cached list keeps the lock's last report."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=MemoryStore(), cloud=FakeCloud(devices=[lock])
+    )
+    try:
+        await eufy.async_discover(refresh=True)
+        eufy._listed_locks.begin_move(WIFI_LOCK_SN, LockAction.UNLOCK)
+        moving = eufy.lock_state(WIFI_LOCK_SN)
+        assert moving is not None
+        assert moving.source is LockStateSource.COMMAND
+        (entry,) = eufy.cache.cached_devices() or []
+        assert CloudDevice.from_api(entry).cloud_params[-1].value == "4"
+    finally:
+        await eufy.async_close()
 
 
 @pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
