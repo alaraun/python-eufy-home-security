@@ -7,6 +7,7 @@ import base64
 import contextlib
 import ipaddress
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import (
@@ -111,8 +112,7 @@ from ..devices.webrtc import app_uses_webrtc, route_device
 from ..events import (
     DETECTION_KINDS,
     MEDIA_PATH_PREFIX,
-    RECORDING_SUFFIX,
-    STILL_SUFFIX,
+    NATIVE_MEDIA_ROOT,
     AlarmChanged,
     ConnectionChanged,
     DevicesChanged,
@@ -126,8 +126,8 @@ from ..events import (
     StationStateChanged,
     Unsubscribe,
     coerce_int,
-    is_station_media_path,
     is_station_recording_path,
+    is_station_still_path,
 )
 from ..exceptions import (
     CommandNotAppliedError,
@@ -901,17 +901,59 @@ def _shape_part(text: str) -> str | None:
     return None
 
 
-def _path_shape(path: str, suffix: str) -> str:
-    """A rejected media path's shape for a log line: its root directory and file
-    extension only (``/media/… no extension``); ``unsafe`` when it has the right
-    prefix and suffix but fails another rule of :func:`~..events.is_station_media_path`."""
-    if path.startswith(MEDIA_PATH_PREFIX) and path.endswith(suffix):
-        return f"{MEDIA_PATH_PREFIX}…{suffix} unsafe"
+#: The station roots under which a rejected path's layout is logged, masked.
+_SHAPE_ROOTS: Final = (MEDIA_PATH_PREFIX, NATIVE_MEDIA_ROOT)
+#: The most parts and characters a masked layout shows.
+_LAYOUT_PARTS_MAX: Final = 8
+_LAYOUT_LEN_MAX: Final = 120
+_LAYOUT_TOKEN: Final = re.compile(r"([0-9]+)|([A-Za-z]+)|(.)", re.DOTALL)
+#: The storage words a masked layout keeps (exact, case-sensitive letter runs).
+_LAYOUT_WORDS: Final = (
+    "media", "mmcblk", "sdcard", "hdd", "data", "Camera", "camera", "event", "events",
+    "record", "records", "video", "snapshot", "snapshort", "snap", "thumb", "thumbs",
+    "thumbnail", "pic", "pics", "image", "images", "face", "crop", "cache", "jpg", "dat",
+    "zxvideo",
+)  # fmt: skip
+
+
+def _mask_token(token: re.Match[str]) -> str:
+    """One run of a path part for :func:`_masked_layout`."""
+    digits, letters, other = token.groups()
+    if digits:
+        return "N" * len(digits) if len(digits) <= 4 else f"N{{{len(digits)}}}"
+    if letters:
+        return letters if letters in _LAYOUT_WORDS else "a"
+    return other if other in ("_", "-", ".") else "?"
+
+
+def _masked_layout(root: str, rest: str) -> str:
+    """``root`` and the layout of ``rest``: digit runs as ``N`` (``N{k}`` past four),
+    letter runs kept only when they are one of :data:`_LAYOUT_WORDS`, every other
+    letter run as ``a``, ``_ - .`` kept, anything else ``?``; at most
+    :data:`_LAYOUT_PARTS_MAX` parts and :data:`_LAYOUT_LEN_MAX` characters. The result
+    holds no letters but those words, ``a`` and ``N``, and no digits but run lengths, so
+    no serial, stamp, id, name, label or e-mail address survives it."""
+    parts = rest.split("/")
+    masked = [
+        "".join(_mask_token(t) for t in _LAYOUT_TOKEN.finditer(part))
+        for part in parts[:_LAYOUT_PARTS_MAX]
+    ]
+    text = root + "/".join(masked) + ("/…" if len(parts) > _LAYOUT_PARTS_MAX else "")
+    return text if len(text) <= _LAYOUT_LEN_MAX else text[:_LAYOUT_LEN_MAX] + "…"
+
+
+def _path_shape(path: str) -> str:
+    """A rejected media path's shape for a log line: under ``/zx/`` or ``/media/`` its
+    masked layout (:func:`_masked_layout`), elsewhere its root directory and file
+    extension only (``/sdcard/….jpg``, ``/… no extension``)."""
+    for root in _SHAPE_ROOTS:
+        if path.startswith(root):
+            return _masked_layout(root, path.removeprefix(root))
     head, _, rest = path.removeprefix("/").partition("/")
-    root = _shape_part(head) if path.startswith("/") and rest else None
+    root_dir = _shape_part(head) if path.startswith("/") and rest else None
     name = path.rsplit("/", 1)[-1]
     ext = _shape_part(name.rpartition(".")[2]) if "." in name else None
-    start = f"/{root}/…" if root else ("/…" if path.startswith("/") else "relative …")
+    start = f"/{root_dir}/…" if root_dir else ("/…" if path.startswith("/") else "relative …")
     return f"{start}.{ext}" if ext else f"{start} no extension"
 
 
@@ -928,7 +970,6 @@ class _HistoryScan:
 
     device_sn: str
     path_field: Literal["thumb_path", "storage_path"]
-    suffix: str
     read: int = 0
     camera: int = 0
     devices: Counter[str] = field(default_factory=Counter)
@@ -955,14 +996,14 @@ class _HistoryScan:
         if (
             is_station_recording_path(path)
             if self.path_field == "storage_path"
-            else is_station_media_path(path, self.suffix)
+            else is_station_still_path(path)
         ):
             return True
         if path is None:
             self.skipped[f"no {self.path_field}"] += 1
         else:
             self.skipped[f"{self.path_field} of another shape"] += 1
-            self.shapes[_path_shape(path, self.suffix)] += 1
+            self.shapes[_path_shape(path)] += 1
         return False
 
     def brief(self) -> str:
@@ -3321,7 +3362,8 @@ class Station:
         ``record_id`` with a day; :class:`~..exceptions.StillNotWrittenError` when the
         history has no row for it or the row has no thumbnail yet (the station writes
         it when the clip is saved: retry later); :class:`~..exceptions.RecordNotFoundError`
-        when the row is another camera's or its thumbnail path is not a still's.
+        when the row is another camera's or its thumbnail path is not a still's
+        (:func:`~..events.is_station_still_path`).
         ``timeout`` bounds the history query and the still fetch each; None gives each
         its own default (:data:`~..p2p.session.HISTORY_QUERY_TIMEOUT`,
         :data:`~..p2p.session.STILL_FETCH_TIMEOUT`).
@@ -3355,7 +3397,7 @@ class Station:
                 outcome = "another camera's"
             elif not row.thumb_path:
                 outcome = "no thumbnail yet"
-            elif not is_station_media_path(row.thumb_path, STILL_SUFFIX):
+            elif not is_station_still_path(row.thumb_path):
                 outcome = "no valid thumbnail path"
             else:
                 outcome = "found"
@@ -3612,9 +3654,9 @@ class Station:
         what the rows held, and the error carries the counts.
         """
         if source is ImageSource.THUMBNAIL:
-            scan = _HistoryScan(device_sn, "thumb_path", STILL_SUFFIX)
+            scan = _HistoryScan(device_sn, "thumb_path")
         else:
-            scan = _HistoryScan(device_sn, "storage_path", RECORDING_SUFFIX)
+            scan = _HistoryScan(device_sn, "storage_path")
         today = datetime.now().astimezone().date()  # the host's day; stations keep local time
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
@@ -4577,7 +4619,7 @@ class Station:
             event,
             video_path=record.video_path,
             record_id=record.record_id if record.record_id > 0 else event.record_id,
-            thumb_path=thumb if is_station_media_path(thumb, STILL_SUFFIX) else event.thumb_path,
+            thumb_path=thumb if is_station_still_path(thumb) else event.thumb_path,
         )
 
     @staticmethod

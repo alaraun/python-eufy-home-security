@@ -239,10 +239,11 @@ refused, and neither of the two (`needs_media`) where the session's link carries
   event. For `THUMBNAIL` / `TRIGGER_FRAME` it lists the history one day at a time, today
   first (the host's local date; on a 10017 station each query names the camera, see
   [commands.md](commands.md#event-database-1306-verified)), takes the newest row of that
-  camera whose `thumb_path` (`.jpg`) or `storage_path` (`.zxvideo`, or HomeBase 2's
-  validated `.dat` recording paths) passes the media-path rules, and fetches or plays
-  it; `record_id` and `recorded_at` (the row's `start_time`) identify the event. No such
-  row in `days` days raises `RecordNotFoundError`, whose message counts the rows read,
+  camera whose `thumb_path` (`.jpg`, or a HomeBase 2's `.jpg` under `/media/`) or
+  `storage_path` (`.zxvideo`, or HomeBase 2's validated `.dat` recording paths) passes
+  the media-path rules, and fetches or plays it; `record_id` and `recorded_at` (the
+  row's `start_time`) identify the event. No such row in `days` days raises
+  `RecordNotFoundError`, whose message counts the rows read,
   the camera's and why the camera's were skipped (a DEBUG line adds the devices, path
   shapes and fields; see `docs/how-to/debug-logging.md`). `LIVE` takes a live keyframe.
 
@@ -1047,11 +1048,23 @@ syntactically valid path that is no longer on the station, the station
 sent no media frames or rejection; the open reached the first-frame
 timeout with `CommandNotAppliedError`.
 
+A HomeBase 2's history rows name `.jpg` thumbnails (`thumb_path`) under `/media`
+**[reported: root and extension only]**. The eufy app fetches every row's
+`thumb_path` as it is with the still fetch (1308), whatever the station **[app]**.
+The library accepts such a still when it has two or more parts below `/media/`, each
+of plain names (ASCII letters, digits, `_`, `-`) joined by single dots, the last
+ending in `.jpg`, at most 256 characters (`events.is_station_still_path`), and fetches
+it like a `/zx/` still. That layout is the library's rule, not an observed one: a
+rejected path's masked layout is logged (see
+[debug-logging.md](../how-to/debug-logging.md)). The full name layout and a 1308
+fetch of one through the library are not verified.
+
 ## Proven and not proven
 
 | item | status |
 |---|---|
 | thumbnail/crop fetch, plain JPEG on HomeBase 3 | **[verified]** |
+| thumbnail fetch (1308) of a HomeBase 2 history row's `thumb_path` | **[app]**, not verified |
 | live open, reassembly, keyframe decrypt, playable HEVC + AAC | **[verified]** (T8160 on HomeBase 3) |
 | recording download (1024), 4K trigger frame | **[verified]** |
 | recording playback (1025), identical output to 1024 | **[verified]** |

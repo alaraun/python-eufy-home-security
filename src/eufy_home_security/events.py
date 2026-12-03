@@ -359,8 +359,10 @@ def coerce_str(value: object) -> str | None:
 
 #: Every station media path starts here.
 MEDIA_PATH_PREFIX: Final = "/zx/"
+#: Root of a HomeBase 2's SD-card media (its recordings and stills).
+NATIVE_MEDIA_ROOT: Final = "/media/"
 #: Native SD-card recording directory prefix used by HomeBase 2.
-NATIVE_RECORDING_PREFIX: Final = "/media/mmcblk0p1/Camera"
+NATIVE_RECORDING_PREFIX: Final = f"{NATIVE_MEDIA_ROOT}mmcblk0p1/Camera"
 #: The longest media path accepted.
 MEDIA_PATH_MAX: Final = 256
 #: Suffix of a still (thumbnail, detection crop).
@@ -381,6 +383,8 @@ UNIQUE_ID_MAX: Final = 64
 MEDIA_PATH_FIELDS: Final = ("thumb_path", "crop_path", "video_path")
 
 _CAMERA_DIR: Final = re.compile(r"Camera\d+")
+#: One part of a HomeBase 2 still path: plain names joined by single inner dots.
+_NATIVE_NAME: Final = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 _UNIQUE_ID: Final = re.compile(rf"[\x21-\x7e]{{1,{UNIQUE_ID_MAX}}}")
 _SKEW_LOG: Final = LogThrottle(interval=math.inf)  # once per process and channel
 
@@ -455,6 +459,31 @@ def is_station_recording_path(value: object) -> TypeGuard[str]:
                 and filename[19:] == ".dat"
             )
         )
+    )
+
+
+def is_station_still_path(value: object) -> TypeGuard[str]:
+    """A validated station still path (a history row's ``thumb_path``).
+
+    A ``/zx/`` still (:func:`is_station_media_path` with :data:`STILL_SUFFIX`), or a
+    HomeBase 2 still under :data:`NATIVE_MEDIA_ROOT`: at most :data:`MEDIA_PATH_MAX`
+    characters, two or more parts below the root, each plain names of ASCII letters,
+    digits, ``_`` or ``-`` joined by single dots (no empty, ``.`` or ``..`` part), the
+    last ending in ``.jpg``.
+    """
+    if is_station_media_path(value, STILL_SUFFIX):
+        return True
+    if (
+        not isinstance(value, str)
+        or not value.startswith(NATIVE_MEDIA_ROOT)
+        or len(value) > MEDIA_PATH_MAX
+    ):
+        return False
+    parts = value.removeprefix(NATIVE_MEDIA_ROOT).split("/")
+    return (
+        len(parts) >= 2
+        and parts[-1].endswith(STILL_SUFFIX)
+        and all(_NATIVE_NAME.fullmatch(part) for part in parts)
     )
 
 

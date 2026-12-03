@@ -2783,11 +2783,13 @@ its trigger frame. The library finds it:
   without the station's own time carries one about 3 s later. The eufy app itself opens a
   push's clip only from the push's own recording fields.
 - `station.event_with_recording(event, record)` is the event naming that row (its
-  `video_path`, its `record_id`, its `thumb_path` when that is a valid still path): pass
-  it to `async_event_image(..., ImageSource.TRIGGER_FRAME)` for the trigger frame, and to
-  `THUMBNAIL` where the row's still path validates (a HomeBase 3's); otherwise `THUMBNAIL`
-  raises `UnsupportedError` there (a HomeBase 2's record ids carry no day to look the
-  still up by). Download the row itself with `async_download_recording`.
+  `video_path`, its `record_id`, its `thumb_path` when that is a valid still path,
+  `events.is_station_still_path`: a HomeBase 3's `/zx/` still or a HomeBase 2's `.jpg`
+  under `/media/`): pass it to `async_event_image(..., ImageSource.TRIGGER_FRAME)` for
+  the trigger frame, and to `THUMBNAIL` for that still. A row without a valid still keeps
+  the event's own `thumb_path`; on a HomeBase 2 `THUMBNAIL` then raises `UnsupportedError`
+  (its record ids carry no day to look the still up by). Download the row itself with
+  `async_download_recording`.
 - `await station.async_recording_for_detection(event, *, quiet=…, timeout=…)` is the
   same look without waiting: a `DetectionRecording(state, record, retry_at, offset_s)`
   whose `state` is `SETTLED`, `RECORDING` (the row is listed, its clip may still grow) or

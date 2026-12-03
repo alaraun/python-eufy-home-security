@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import pickle
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
@@ -942,6 +943,26 @@ async def test_event_thumbnail_fetches_thumb_path_from_history_by_record_id(
     assert len(fake.history_queries) == 1
     q = fake.history_queries[0]
     assert (q["start_date"], q["start_id"], q["count"]) == ("20260916", event.record_id, 2)
+
+
+async def test_event_thumbnail_from_a_history_row_takes_a_homebase_2_still(
+    station: Station, fake: FakeStation
+) -> None:
+    """A history row's still under a HomeBase 2 camera directory passes the still rule
+    like a ``/zx/`` one and is fetched as it is."""
+    still = "/media/mmcblk0p1/Camera00/20260916120000.jpg"  # hygiene: ok
+    fake.images[still] = b"\xff\xd8JFIF..."
+    record_id = 20260916 * HISTORY_RECORD_COUNTER + 42
+    fake.rows = [{"record_id": record_id, "device_sn": SYNTHETIC.camera_sn, "thumb_path": still}]
+    event = SecurityEvent(
+        source=EventSource.P2P,
+        station_sn=SYNTHETIC.station_sn,
+        device_sn=SYNTHETIC.camera_sn,
+        record_id=record_id,
+    )
+    got = await station.async_event_thumbnail(event)
+    assert (got.path, got.is_image) == (still, True)
+    assert fake.image_requests == [still]
 
 
 async def test_event_thumbnail_rejects_unsupported_events_without_sending(
@@ -2835,7 +2856,7 @@ async def test_homebase2_camera_image_trigger_frame_plays_native_dat_recording(
 
 _HB2_OTHER_CAMERA = "T8160P2000099999"
 _HB2_NATIVE = "/media/mmcblk0p1/Camera00/20310203112233.dat"
-_HB2_THUMB = "/zx/camera.jpg"
+_HB2_THUMB = "/media/mmcblk0p1/Camera00/20310203112233.jpg"
 
 
 def _homebase2_image_rows(fake: FakeStation, camera_day: date, other_day: date) -> None:
@@ -2848,7 +2869,7 @@ def _homebase2_image_rows(fake: FakeStation, camera_day: date, other_day: date) 
             "record_id": 100 + n,
             "device_sn": _HB2_OTHER_CAMERA,
             "storage_path": f"/media/mmcblk0p1/Camera01/203102031122{n:02d}.dat",
-            "thumb_path": f"/zx/other{n:02d}.jpg",
+            "thumb_path": f"/media/mmcblk0p1/Camera01/203102031122{n:02d}.jpg",
             "start_time": f"{other_at} 12:30:{n:02d}",
         }
         for n in range(1, HISTORY_LOCAL_PAGE_SIZE + 2)
@@ -2869,6 +2890,7 @@ def _assert_homebase2_image(fake: FakeStation, image: CameraImage, source: Image
     assert image.record_id == 50
     if source is ImageSource.THUMBNAIL:
         assert image.data == fake.images[_HB2_THUMB]
+        assert fake.image_requests == [_HB2_THUMB]
     else:
         assert fake.native_recording_requests == [(1025, 0, _HB2_NATIVE)]
 
@@ -3002,8 +3024,8 @@ async def test_async_camera_image_raises_when_no_usable_row_in_window(
 
 def _hb2_shaped_rows(day: int, path_field: str, ext: str) -> list[dict[str, Any]]:
     """A day of rows none of which the camera-image lookup can use: the station's
-    own, one naming no device, and the camera's without a path, with a path off
-    ``/zx/`` (with and without an extension) and with an unsafe ``/zx/`` path."""
+    own, one naming no device, and the camera's without a path, with a ``/media/``
+    path without an extension, one with a space and with an unsafe ``/zx/`` path."""
     base = day * HISTORY_RECORD_COUNTER
     cam = {
         "device_sn": SYNTHETIC.camera_sn,
@@ -3016,8 +3038,8 @@ def _hb2_shaped_rows(day: int, path_field: str, ext: str) -> list[dict[str, Any]
         {"record_id": base + 5, "device_sn": "", path_field: f"/zx/a{ext}"},
         {"record_id": base + 4, **cam},
         {"record_id": base + 3, **cam, path_field: "/media/mmcblk0p1/Camera00/20260916120000"},
-        {"record_id": base + 2, **cam, path_field: f"/media/mmcblk0p1/Camera00/x{ext}"},
-        {"record_id": base + 1, **cam, path_field: f"/zx/../escape{ext}"},
+        {"record_id": base + 2, **cam, path_field: f"/media/{SYNTHETIC.camera_sn}/x y{ext}"},
+        {"record_id": base + 1, **cam, path_field: f"/zx/../20260916120000{ext}"},
     ]
 
 
@@ -3062,8 +3084,8 @@ async def test_a_camera_image_lookup_that_finds_nothing_says_what_the_history_he
         f"6 record(s) read, 4 of the camera; devices {cam} 4, {sta} 1, none 1; "
         "device types 7 4, 0 1, none 1; "
         f"skipped {path_field} of another shape 3, other device 1, no device 1, "
-        f"no {path_field} 1; {path_field} shapes /media/… no extension 1, "
-        f"/media/…{ext} 1, /zx/…{ext} unsafe 1; "
+        f"no {path_field} 1; {path_field} shapes /media/mmcblkNaN/CameraNN/N{{14}} 1, "
+        f"/media/aNNNNaN{{10}}/a?a{ext} 1, /zx/../N{{14}}{ext} 1; "
         f"fields of the camera's records {', '.join(sorted({*own_fields, path_field}))}; "
         f"of other records {', '.join(sorted({*other_fields, path_field}))}"
     )
@@ -3071,8 +3093,7 @@ async def test_a_camera_image_lookup_that_finds_nothing_says_what_the_history_he
         for needle in (
             SYNTHETIC.camera_sn,
             SYNTHETIC.station_sn,
-            "mmcblk",
-            "escape",
+            "2026",
             "12:00",
             str(today),
         ):
@@ -3103,28 +3124,84 @@ async def test_a_repeated_fruitless_camera_image_lookup_is_logged_again_only_whe
 
 
 @pytest.mark.parametrize(
-    ("path", "suffix", "shape"),
+    ("path", "shape"),
     [
-        ("/media/mmcblk0p1/Camera00/20260916120000", ".zxvideo", "/media/… no extension"),
-        ("/media/mmcblk0p1/Camera00/x.dat", ".zxvideo", "/media/….dat"),
-        ("/zx/hdd_data0/x.jpg", ".zxvideo", "/zx/….jpg"),
-        ("/zx/../x.zxvideo", ".zxvideo", "/zx/….zxvideo unsafe"),
-        ("/x.dat", ".zxvideo", "/….dat"),
-        ("relative/x.jpg", ".jpg", "relative ….jpg"),
-        ("/a-long-root-name/x.jpg", ".zxvideo", "/….jpg"),
-        ("/20260916/x.20260916120000", ".zxvideo", "/… no extension"),
-        ("/media/x.verylongextension", ".jpg", "/media/… no extension"),
-        ("/media/x.", ".jpg", "/media/… no extension"),
-        ("/media/x.abcdefghijkl", ".jpg", "/media/….abcdefghijkl"),
-        ("/media/x.abcdefghijklm", ".jpg", "/media/… no extension"),
-        ("/name", ".jpg", "/… no extension"),
-        ("/media/a/clip", ".jpg", "/media/… no extension"),
+        ("/x.dat", "/….dat"),
+        ("relative/x.jpg", "relative ….jpg"),
+        ("/sdcard/x.jpg", "/sdcard/….jpg"),
+        ("/a-long-root-name/x.jpg", "/….jpg"),
+        ("/20260916/x.20260916120000", "/… no extension"),
+        ("/name", "/… no extension"),
+        ("/media", "/… no extension"),
+        ("/zx", "/… no extension"),
     ],
 )
-def test_a_rejected_media_path_is_shown_by_its_root_and_extension_only(
-    path: str, suffix: str, shape: str
+def test_a_rejected_path_off_the_station_roots_is_shown_by_its_root_and_extension(
+    path: str, shape: str
 ) -> None:
-    assert station_mod._path_shape(path, suffix) == shape
+    assert station_mod._path_shape(path) == shape
+
+
+@pytest.mark.parametrize(
+    ("path", "shape"),
+    [
+        (
+            "/media/mmcblk0p1/Camera05/event/203102/20310203/20310203112233_snapshot.jpg",
+            "/media/mmcblkNaN/CameraNN/event/N{6}/N{8}/N{14}_snapshot.jpg",
+        ),
+        ("/media/mmcblk0p1/Camera00/x.dat", "/media/mmcblkNaN/CameraNN/a.dat"),
+        (f"/media/{SYNTHETIC.camera_sn}/x.jpg", "/media/aNNNNaN{10}/a.jpg"),
+        ("/zx/hdd_data0/x.jpg", "/zx/hdd_dataN/a.jpg"),
+        ("/zx/../x.zxvideo", "/zx/../a.zxvideo"),
+        ("/media/x.", "/media/a."),
+        ("/media/snap/snaps/snapshot/snapshots/Snapshot", "/media/snap/a/snapshot/a/a"),
+        ("/media/thumb/Thumb/Camera/camera/CAMERA", "/media/thumb/a/Camera/camera/a"),
+        ("/media/face/cafe1/dead_beef/Fade", "/media/face/aN/a_a/a"),
+        ("/media/Camera05/john.doe@example.com/x.jpg", "/media/CameraNN/a.a?a.a/a.jpg"),
+        ("/media/mmcblk0p1/Grandmas_Garden/garden/x.jpg", "/media/mmcblkNaN/a_a/a/a.jpg"),
+        ("/zx/Camera05/aB3xyzq9Pmnbv2/x.jpg", "/zx/CameraNN/aNaNaN/a.jpg"),
+        ("/media/1/12/1234/12345", "/media/N/NN/NNNN/N{5}"),
+        ("/media/a b/\u00e9\x00\\:.jpg", "/media/a?a/????.jpg"),
+        ("/media/a\n/b\x1b[31m.jpg", "/media/a?/a??NNa.jpg"),
+        ("/media//x.jpg", "/media//a.jpg"),
+        ("/media/" + "/".join(["pic"] * 8), "/media/" + "/".join(["pic"] * 8)),
+        ("/media/" + "/".join(["pic"] * 9), "/media/" + "/".join(["pic"] * 8) + "/…"),
+        ("/media/" + "a1" * 56 + "a", "/media/" + "aN" * 56 + "a"),
+        ("/media/" + "a1" * 57, "/media/" + ("aN" * 57)[:113] + "…"),
+    ],
+)
+def test_a_rejected_station_path_is_shown_by_its_masked_layout(path: str, shape: str) -> None:
+    """Under ``/media/`` and ``/zx/``: digit runs as ``N`` (``N{k}`` past four), letter
+    runs kept only when they are a listed storage word (exact case), every other letter
+    run (a label, an e-mail address's words, a token's fragments) ``a``, ``_ - .`` kept,
+    anything else ``?``; at most 8 parts and 120 characters."""
+    assert station_mod._path_shape(path) == shape
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"/media/mmcblk0p1/{SYNTHETIC.camera_sn}/20260916120000.jpg",
+        f"/zx/{SYNTHETIC.station_sn}/{SYNTHETIC.did}.jpg",
+        f"/media/{SYNTHETIC.disk_label}/2026091600058_{SYNTHETIC.account_id}.dat",
+        f"/media/{SYNTHETIC.disk_serial}/{SYNTHETIC.account_id.upper()} y.jpg",
+        "/media/mmcblk0p1/Camera05/jane.roe@mail.example/Front_Door/x.jpg",
+    ],
+)
+def test_a_masked_station_path_shows_no_serial_id_or_stamp(path: str) -> None:
+    shape = station_mod._path_shape(path)
+    assert not re.search(r"[0-9]", re.sub(r"\{[0-9]+\}", "", shape)), shape
+    words = set(re.findall(r"[A-Za-z]+", shape.split("/", 2)[2].replace("N", " ")))
+    assert words <= {"a", *station_mod._LAYOUT_WORDS}, shape
+    for value in (
+        SYNTHETIC.camera_sn,
+        SYNTHETIC.station_sn,
+        SYNTHETIC.did,
+        SYNTHETIC.disk_serial,
+        SYNTHETIC.account_id,
+    ):
+        for run in re.findall(r"[A-Za-z]{2,}", value):
+            assert run not in shape, (run, shape)
 
 
 async def test_async_camera_image_live_does_not_query_history(
