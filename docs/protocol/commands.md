@@ -375,12 +375,13 @@ reply), so two distance writes or a mode switch in flight cannot lose one.
 ### Watch view mode
 
 **[declared]** (eufy app; not tested on hardware). A dual-camera doorbell's live-view
-layout (`watch_view_mode`) is written as 1350 with the object
-`{"video_type": v, "restore": 1}`, sub-command 2700 on a T8213 and 6243 on a T8214,
-T8214C and T8217; the device reports `v` in that parameter. `v`: 2-5 picture-in-picture
-with the small picture top left, top right, bottom left, bottom right; 12 split view;
-14 mirror (offered on the T8213 only). After the change the eufy app also stores which
-live-view tab to show; that stays in the app and sends nothing to the device.
+layout (`watch_view_mode`) is written as 1350 with the object `{"video_type": v,
+"restore": 1}`, sub-command 2700 on a T8213 and 6243 on a T8214, T8214C and T8217; the
+device reports `v` in that parameter. `v`: 2-5 picture-in-picture with the small picture
+top left, top right, bottom left, bottom right; 12 split view; 14 mirror (offered on the
+T8213 only). A device that reports no layout shows split view (12) in the eufy app, the
+setting's `default`. After the change the eufy app also stores which live-view tab to
+show; that stays in the app and sends nothing to the device.
 
 ### Frame forms
 

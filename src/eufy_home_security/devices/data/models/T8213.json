@@ -3157,6 +3157,7 @@
   "watch_view_mode": {
    "access": "rw",
    "control": "select",
+   "default": 12,
    "kind": "enum",
    "labels": {
     "12": "Split-view mode",

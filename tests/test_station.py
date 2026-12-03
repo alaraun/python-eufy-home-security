@@ -444,6 +444,31 @@ async def test_an_empty_or_unreadable_radar_zone_reads_standard(
     assert state.setting("detection_radar_mode", device_sn=_T8213_SN) == 0
 
 
+@pytest.mark.parametrize("product", ["T8213", "T8214", "T8214C", "T8217"])
+async def test_an_unreported_watch_view_mode_reads_split_view(
+    fake: FakeStation, product: str
+) -> None:
+    """A dual-camera doorbell that reports no live-view layout shows split view (12), as
+    the app's screens do."""
+    station = await _standalone(
+        fake, f"{product[:5]}P2000054321", raw={"device_new_pn": product}, update=False
+    )
+    try:
+        setting = station.setting("watch_view_mode")
+        assert setting.product_code == product
+        param = setting.read_param
+        assert param is not None
+        for block in fake.params.values():
+            block.pop(param, None)
+        state = await station.async_update()
+        assert (state.setting("watch_view_mode"), state.setting_source("watch_view_mode")) == (
+            12,
+            ValueSource.APP_DEFAULT,
+        )
+    finally:
+        await station.async_close()
+
+
 async def test_a_radar_mode_write_sends_the_default_zone_and_reads_the_mode_back(
     paired_t8213: Station, fake: FakeStation
 ) -> None:
