@@ -417,8 +417,8 @@ def synthetic_storage_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, An
 
 def synthetic_disk_list_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, Any]:
     """A disk-list reply ``body`` (``1307`` / ``11020``) with synthetic figures in bytes:
-    a 16000 MiB eMMC and the internal 256 GB SSD of :func:`synthetic_storage_body` (the
-    same used figure, 14.16 GiB)."""
+    a 16000 MiB eMMC and the internal SSD of :func:`synthetic_storage_body` (labelled
+    250 GB, the record's nominal 256000; the same used figure, 14.16 GiB)."""
     mib = 1 << 20
     return {
         "disks": [
@@ -445,7 +445,7 @@ def synthetic_disk_list_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, 
                 "bus_type": "sata",
                 "slot_id": 1,
                 "capacity_1024": 238475 * mib,
-                "capacity_1000": 256_000_000_000,
+                "capacity_1000": 250_000_000_000,
                 "used_size": 14500 * mib,
                 "available_size": 223975 * mib,
                 "sys_data_size": 13000 * mib,

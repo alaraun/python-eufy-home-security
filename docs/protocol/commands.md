@@ -663,7 +663,7 @@ Receipt 0, then a `0x0547` in about 0.2 s: `{"cmd": 1307, "payload": {"cmd": 110
 | `format_transaction`, `format_errcode` | the id of the last format request and its error (0) |
 | `hdd_info.device_module`, `serial_number`, `disk_path`, `hdd_type` | the attached disk (`/dev/sda`, a SATA SSD: `hdd_type` 1) |
 | `hdd_info.disk_size_1024` | disk size — the app's total (476940 MiB = 465.76 GiB) |
-| `hdd_info.disk_size` | nominal size (512000) |
+| `hdd_info.disk_size` | nominal size: the label size in GB x 1024 (512000 for this 500 GB disk) |
 | `hdd_info.system_size`, `system_size_data` | reserved system areas |
 | `hdd_info.video_used`, `video_size` | recordings used / recording capacity |
 | `hdd_info.disk_used` | file-system use: `video_used` + about 633 MiB |
@@ -706,7 +706,7 @@ field one record gains later is not lost.
 | `StorageMedium` (MiB unless noted) | `hdd_info` (`DiskInfo`) | `emmc_info` (`EmmcInfo`) |
 |---|---|---|
 | `size_mib` / `size_gib` | `disk_size_1024` — the app's total | `disk_size` |
-| `nominal_size_mib` (the station's decimal MB, 10^6 bytes, despite the name) | `disk_size` | `disk_nominal` |
+| `nominal_size_mib` (the label size in GB x 1024, MiB: 512000 for a 500 GB disk) | `disk_size` | `disk_nominal` |
 | `used_mib` / `used_gib` | `system_size + system_size_data + video_used` — the app's "used" | `disk_used` |
 | `system_mib` | `system_size + system_size_data` | `system_size` |
 | `free_mib` / `free_gib` | `size_mib - used_mib` | same |
@@ -763,7 +763,8 @@ send, so a station with several disks reports its first disk only.
 | `StorageMedium` field | from a `disks` entry |
 |---|---|
 | `model`, `path`, `label`, `serial` | `model`, `dev_path`, `label`, `serial` |
-| `size_mib`, `nominal_size_mib` | `capacity_1024` (MiB), `capacity_1000` (decimal MB, as the record's `disk_size`) |
+| `size_mib` | `capacity_1024` (bytes / 2^20) |
+| `nominal_size_mib` | `capacity_1000` (the label size in bytes) x 1024 / 10^9: the label size in GB x 1024, as the record's `disk_size` (500e9 → 512000) |
 | `used_mib`, `system_mib`, `recordings_used_mib` | `used_size`, `sys_data_size`, `video_data_size` |
 | `temperature_c` | `temperature` |
 

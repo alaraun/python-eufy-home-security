@@ -158,7 +158,7 @@ def test_a_disk_list_gives_the_emmc_and_the_disk_in_mib() -> None:
     assert (emmc.path, emmc.size_mib, emmc.nominal_size_mib, emmc.used_mib) == (
         "/dev/mmcblk0",
         16000,
-        16000,
+        16384,
         3000,
     )
     assert (emmc.system_mib, emmc.recordings_used_mib, emmc.free_mib) == (5000, 100, 13000)
@@ -198,13 +198,16 @@ def test_a_disk_list_leaves_what_it_does_not_carry_unknown() -> None:
 
 
 def test_the_nominal_size_reads_alike_on_the_record_and_the_disk_list() -> None:
-    """``nominal_size_mib`` is the station's decimal-MB figure on both forms: the
-    record's ``disk_size`` and the disk list's ``capacity_1000`` in 10**6 bytes."""
-    record = parse_storage_info(synthetic_storage_body()).disk
-    listed = parse_disk_list(synthetic_disk_list_body()).disk
-    assert record is not None
-    assert listed is not None
-    assert record.nominal_size_mib == listed.nominal_size_mib == 256000
+    """``nominal_size_mib`` is the label size in GB x 1024 on both forms: a 500 GB disk is
+    512000 in the record's ``disk_size``, and its disk-list ``capacity_1000`` of 500e9
+    bytes reads the same."""
+    record = parse_storage_info({"hdd_info": {"disk_path": "/dev/sda", "disk_size": 512000}})
+    listed = parse_disk_list(
+        {"disks": [{"type": "SSD", "dev_path": "/dev/sda", "capacity_1000": 500 * 10**9}]}
+    )
+    assert record.disk is not None
+    assert listed.disk is not None
+    assert record.disk.nominal_size_mib == listed.disk.nominal_size_mib == 512000
 
 
 def test_a_4_tb_disk_keeps_its_size() -> None:
@@ -221,7 +224,7 @@ def test_a_4_tb_disk_keeps_its_size() -> None:
     }
     disk = parse_disk_list({"disks": [entry]}).disk
     assert disk is not None
-    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib) == (3815447, 4000000, 1907723)
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib) == (3815447, 4096000, 1907723)
     assert (disk.size_gib, disk.recordings_used_mib) == (3726.02, 1716951)
 
 
