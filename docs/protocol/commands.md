@@ -584,6 +584,13 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   station-wide query omits the field. A camera-specific filter reduces
   the pages sent by the station; measured results are in
   [hardware verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011).
+  The app names the camera from its per-camera screens (a camera's events, playback,
+  download) and none from the station's history list; a 10011 query has no such field.
+  The library does the same: every camera-specific listing on a 10017 station names the
+  camera (`async_list_history(…, device_sn=…)`, used by `async_list_recordings`,
+  `async_list_recordings_page`, a detection's recording match, a lookup by `ref` and
+  `async_camera_image`), and a listing without a camera (`async_list_history` alone, the
+  CLI `history`) stays station-wide.
   The next page passes the previous page's oldest `start_time` as `start_time`, separators stripped
   (`YYYYMMDDHHMMSS`); a page shorter than `count`, or one that starts with the row the
   last one started with, is the last. The app's per-query timeout is the thing
