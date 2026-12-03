@@ -379,6 +379,67 @@ async def test_refresh_updates_the_stations_already_built() -> None:
     assert home.session.expect_channels == {0, 1}
 
 
+async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices() -> None:
+    """The cloud-state refresh applies the fetched list to each built station as discovery
+    does: a paired device added, removed or moved emits ``DevicesChanged``, a changed record
+    is taken, an unchanged list emits nothing; one fetch each, the return value counts the
+    stations' values only."""
+    cloud = two_stations()
+    events: list[Event] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
+        eufy.subscribe(events.append)
+        cloud.calls.clear()
+
+        def changes() -> list[DevicesChanged]:
+            return [e for e in events if isinstance(e, DevicesChanged)]
+
+        assert await eufy.async_refresh_cloud_state() == 0
+        assert changes() == []  # the same list: nothing changed
+        camera = next(d for d in cloud.devices if d["device_sn"] == SYNTHETIC.camera_sn)
+        camera |= {"device_name": "Porch", "main_sw_version": "2.0.0.0"}
+        new = camera_device(NEW_CAMERA_SN, channel=1, name="Back")
+        cloud.devices.append(new)
+        assert await eufy.async_refresh_cloud_state() == 0
+        assert changes() == [
+            DevicesChanged(station_sn=SYNTHETIC.station_sn, added=(NEW_CAMERA_SN,))
+        ]
+        record = next(d for d in home.sub_devices if d.device_sn == SYNTHETIC.camera_sn)
+        assert (record.name, record.main_sw_version) == ("Porch", "2.0.0.0")
+        assert eufy.listed_devices[SYNTHETIC.camera_sn].name == "Porch"
+        assert NEW_CAMERA_SN in eufy.listed_devices
+        assert home.session.expect_channels == {0, 1}
+        cloud.devices.remove(new)
+        camera["device_channel"] = 2
+        await eufy.async_refresh_cloud_state()
+        assert changes()[1:] == [
+            DevicesChanged(
+                station_sn=SYNTHETIC.station_sn,
+                removed=(NEW_CAMERA_SN,),
+                moved=(SYNTHETIC.camera_sn,),
+            )
+        ]
+        assert [d.device_sn for d in home.sub_devices] == [SYNTHETIC.camera_sn]
+        assert NEW_CAMERA_SN not in eufy.listed_devices
+        assert cloud.calls.count("devices") == 3
+        await eufy.async_close()
+
+
+async def test_a_cloud_state_refresh_leaves_the_skip_report_to_discovery(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cloud = FakeCloud(devices=[station_device(), {"device_sn": VACUUM_SN, "device_type": 0}])
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        await eufy.async_discover()
+        monkeypatch.setattr(client_module, "_SKIP_THROTTLE", LogThrottle())
+        with caplog.at_level(logging.INFO, logger=client_module.__name__):
+            await eufy.async_refresh_cloud_state()
+        await eufy.async_close()
+    assert not [r for r in caplog.records if r.getMessage().startswith("skipping device")]
+
+
 @pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
 async def test_a_refresh_takes_the_stations_new_firmware_into_its_routing(refresh: str) -> None:
     """A HomeBase 3 updated into the range where the eufy app routes a paired T8L60 over

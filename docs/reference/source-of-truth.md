@@ -139,7 +139,8 @@ default stands in for it). A paired device's settings read its dump block only.
 The cloud copy is the list the library already fetches: it is cached with the device
 list (a warm start has it without a cloud call) and replaced on every fetch of that list
 (`async_discover(refresh=True)`, `EufySecurity.async_refresh_cloud_state()`, and the
-hourly refresh that runs while a station is reached on demand). A station reached on
+hourly refresh that runs while the client runs a station or keeps a lock no station
+serves). A station reached on
 demand files the list's parameters into its state as before; they report `CLOUD`.
 
 A write the library sends shows at once (`P2P`), also for a parameter only the cloud

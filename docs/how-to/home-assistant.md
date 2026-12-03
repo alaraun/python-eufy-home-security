@@ -310,7 +310,11 @@ the integration is the device list:
   own record (`station.device`, firmware included) and its paired devices. When a
   station's devices change it emits `DevicesChanged(station_sn, added,
   removed, moved)` (serials): reload the entry on it, and never diff device lists in the
-  integration. A refresh that changed nothing emits nothing. A discovery after the first
+  integration. A refresh that changed nothing emits nothing. The hourly cloud-state
+  refresh (`async_refresh_cloud_state()`, below) applies its list to the built stations
+  the same way, so a paired device added, removed or moved arrives within the interval
+  without a discovery; a station that appears in or leaves the list waits for the next
+  `async_discover()`. A discovery after the first
   that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
@@ -730,10 +734,10 @@ A `DataUpdateCoordinator[StationState]` per station:
     a confirmed arm: `station.state` and the next `async_update()` carry the mode the
     station confirmed until a newer cloud snapshot or push reports another one.
     `await eufy.async_refresh_cloud_state()` fetches on request (a "refresh" button);
-    it also refreshes every other station's cloud copy of its settings (see **State**
-    below). The same interval keeps that copy fresh for every station, battery or not,
-    and a station without a copy yet (a list cached by an older version) is fetched once
-    at start.
+    it also refreshes every other station's cloud copy of its settings and its paired
+    devices (see **State** below). The same interval keeps that copy fresh for every
+    station, battery or not, and a station without a copy yet (a list cached by an older
+    version) is fetched once at start.
   - Every command (arm, a setting, a snapshot) **wakes the camera first**: the library
     fetches its device session key (DSK, cached ~1 h) and pokes its rendezvous servers
     so it punches back over the LAN, then connects — the same path the eufy app uses. A
@@ -2193,9 +2197,9 @@ wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
 hardware does not override it. The grades read the firmware of the device list last
-applied: `async_discover()` takes the records of each built station and its paired
-devices, the cloud-state refresh (`async_refresh_cloud_state()`, also on its timer) the
-station's own record. A standalone camera's firmware, or a station's, which decides for
+applied: `async_discover()` and the cloud-state refresh (`async_refresh_cloud_state()`,
+also on its timer) take the records of each built station and its paired devices. A
+standalone camera's firmware, or a station's, which decides for
 its paired devices, can move a device onto WebRTC, so read the grades again after
 either; until one runs, the grade and the refusal follow the older firmware together.
 `profile_for_serial(...).support(
