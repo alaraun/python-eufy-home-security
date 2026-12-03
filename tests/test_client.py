@@ -1467,6 +1467,43 @@ async def test_a_station_less_lock_two_accounts_list_is_served_by_its_owners_acc
             await owner.async_close()
 
 
+async def test_a_lock_another_account_takes_over_loses_its_kept_state() -> None:
+    """The shared account keeps the lock's state while it serves it; once the owner's
+    account takes the lock over, its next discovery drops that state from its cache."""
+    claims = StationClaims(lambda _account: None)
+    member_store = MemoryStore()
+    async with aiohttp.ClientSession() as http:
+        owner = account(
+            http,
+            lock_cloud(SYNTHETIC.account_id, SYNTHETIC.account_id, WIFI_LOCK_SN),
+            claims=claims,
+        )
+        member = account(
+            http,
+            lock_cloud(SYNTHETIC.account_id, MEMBER_ID, WIFI_LOCK_SN),
+            email=MEMBER_EMAIL,
+            claims=claims,
+            store=member_store,
+        )
+
+        def kept() -> object:
+            assert member_store.data is not None
+            (entry,) = member_store.data["devices"]
+            return entry.get("kept_params")
+
+        try:
+            await member.async_discover(refresh=True)
+            assert kept()
+            await owner.async_discover(refresh=True)
+            assert served_by(member) == {WIFI_LOCK_SN: "other_account"}
+            await member.async_discover()
+            assert kept() is None
+        finally:
+            await member.async_close()
+            await owner.async_close()
+    assert kept() is None
+
+
 async def test_between_shared_accounts_the_first_to_discover_serves_a_station_less_lock() -> None:
     rebuilds: list[str] = []
     claims = StationClaims(rebuilds.append)
