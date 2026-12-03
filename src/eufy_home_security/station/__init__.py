@@ -228,6 +228,8 @@ from .garage import StationGarage
 from .history import StationHistory
 from .lock_control import LockCloud, StationLockControl
 from .locks import StationLocks
+from .managed_alarm import ManagedAlarm as ManagedAlarm
+from .managed_alarm import ManagedAlarms
 from .ptz import PtzWaits, StationPtz
 from .quick_response import StationQuickResponse
 
@@ -259,6 +261,15 @@ ACCESSORY_ALARM_WINDOW_S: Final = 25.0
 """Seconds after an accessory's on frame that the eufy app reads its alarm on; with
 :data:`SIREN_EXPIRY_MARGIN_S`, the bound before :meth:`Station.device_alarm_on` reads it
 off without the station's off frame on its channel."""
+MANAGED_ALARM_INTERVAL_S: Final = 3.0
+"""The default spacing of a managed alarm's alarm test starts
+(:meth:`Station.async_start_managed_alarm`)."""
+MANAGED_ALARM_MIN_INTERVAL_S: Final = 1.5
+"""The shortest spacing a managed alarm takes."""
+MANAGED_ALARM_MAX_INTERVAL_S: Final = 10.0
+"""The longest spacing a managed alarm takes: an alarm test is reported to end within it."""
+MANAGED_ALARM_MAX_DURATION_S: Final = 180.0
+"""The longest a managed alarm runs."""
 RECORDING_QUIET = 30.0
 """Seconds past a history row's end time before :meth:`Station.recording_settled` calls its
 clip finished (clips of 6 to 37 s seen; a detection's row exists while it records)."""
@@ -1178,6 +1189,7 @@ class Station:
         """Per (channel, parameter), held by a setting write from its fresh read until
         its reply (:meth:`_merging`)."""
         self._alarms = StationAlarms(self)
+        self._managed = ManagedAlarms(self, self._alarms)
         self._locks = StationLocks(self, self._bus)
         self._garage = StationGarage(self, self._bus)
         self._lock_control = StationLockControl(self, self._locks, cloud=lock_cloud)
@@ -1792,6 +1804,7 @@ class Station:
             self._garage.on_param(event)
         # Preserve activity baselines on idle closes; reset PTZ on any disconnect.
         if isinstance(event, ConnectionChanged) and not event.connected:
+            self._managed.on_connection_lost(event.error)
             if event.cause is not DisconnectCause.IDLE:
                 self._activity.reopen()
             for device_sn in list(self._ptz.zooms):
@@ -1817,8 +1830,9 @@ class Station:
         await self.session.async_start()
 
     async def async_close(self) -> None:
-        """Close the session; forget the device-siren states and cancel their expiry and
-        the held garage doors' and locks' expiry."""
+        """End a managed alarm (no stop sent), close the session; forget the device-siren
+        states and cancel their expiry and the held garage doors' and locks' expiry."""
+        await self._managed.close()
         try:
             await self.session.async_close()
         finally:
@@ -4277,8 +4291,94 @@ class Station:
         app's preselected choice); confirmed by the frame of the command sent showing it
         off, or for an accessory's alarm test by the station's receipt (``DELIVERED``),
         which ends only that test. **Alarm-affecting.** Refuses, returns and raises as
-        :meth:`async_trigger_device_alarm`."""
+        :meth:`async_trigger_device_alarm`.
+
+        On the device of a running managed alarm (:meth:`async_start_managed_alarm`) with
+        its choice (``alarm`` None or the default) it ends that alarm instead, with its one
+        stop, as :meth:`async_stop_managed_alarm` (``timeout`` unused)."""
+        if alarm in (None, self.device_alarm_default(device_sn)):
+            outcome = await self._managed.stop(device_sn)
+            if outcome is not None:
+                return outcome
         return await self._alarms.stop_device_alarm(device_sn, alarm, timeout=timeout)
+
+    @property
+    def managed_alarm(self) -> ManagedAlarm | None:
+        """The managed alarm running on this station
+        (:meth:`async_start_managed_alarm`); None when none runs. No I/O."""
+        return self._managed.state
+
+    async def async_start_managed_alarm(
+        self, device_sn: str, duration: float, *, interval: float = MANAGED_ALARM_INTERVAL_S
+    ) -> ManagedAlarm:
+        """Sound ``device_sn``'s alarm test again and again for ``duration`` seconds: an
+        opt-in managed alarm for an accessory whose only alarm is the eufy app's short
+        alarm test (:meth:`device_alarm_test`; a siren, a sensor). **Alarm-affecting.**
+
+        The station has no sustained alarm for such a device: the library sends the
+        test's start every ``interval`` seconds from the first (by the clock, not the
+        receipts) while ``duration`` runs, then the test's stop once. ``duration`` is a
+        hard bound: no start is sent after it, a start still waiting for its result then
+        is given up, and the stop follows at its end. A start slower than ``interval``
+        does not bunch the next ones: a time it ran past is skipped. The sound is
+        intermittent: each test sounds a few seconds, and a start during a running test
+        does not make it continuous (reported by a user on a T8970 behind a HomeBase 2 at
+        spacings of 1.5 to 6 s; not verified). The requests are the alarm test's own
+        (:meth:`async_trigger_device_alarm`, :meth:`async_stop_device_alarm`), sent one
+        at a time by one task; nothing else is sent, the security mode is not changed.
+
+        ``duration`` is in (0, :data:`MANAGED_ALARM_MAX_DURATION_S`], ``interval`` in
+        [:data:`MANAGED_ALARM_MIN_INTERVAL_S`, :data:`MANAGED_ALARM_MAX_INTERVAL_S`]
+        (default :data:`MANAGED_ALARM_INTERVAL_S`); ``ValueError`` otherwise. Raises
+        ``UnsupportedError`` when :meth:`device_alarm_test` is False for ``device_sn`` and
+        :class:`~..exceptions.ManagedAlarmActiveError` while one runs on this station
+        (for any device; it runs on), each before anything is sent.
+
+        Returns once the first start was taken (:meth:`async_trigger_device_alarm`'s
+        result), with :attr:`managed_alarm`. When the managed alarm ends before that, no
+        managed alarm runs and no event comes; this call raises the first start's error
+        or the session's (after one stop was tried), or
+        :class:`~..exceptions.ManagedAlarmEndedError` for a stop, the end of ``duration``
+        (each after its one stop) or :meth:`async_close` (no stop).
+
+        It ends after ``duration``, on :meth:`async_stop_managed_alarm` or the device's
+        own :meth:`async_stop_device_alarm` (one stop each), when a later start fails or
+        the session goes down (one stop tried; nothing is resent or resumed after a
+        reconnect), when this call is cancelled before it returns, and on
+        :meth:`async_close` (no stop). :class:`~..events.ManagedAlarmChanged` announces it
+        on and off, with the reason; :class:`~..events.DeviceAlarmChanged` keeps reporting
+        each alarm test.
+        """
+        if isinstance(duration, bool) or not isinstance(duration, int | float):
+            raise ValueError(f"managed alarm duration must be seconds, not {duration!r}")
+        if not 0 < duration <= MANAGED_ALARM_MAX_DURATION_S:
+            raise ValueError(
+                f"managed alarm duration must be in (0, {MANAGED_ALARM_MAX_DURATION_S}] s,"
+                f" not {duration!r}"
+            )
+        if isinstance(interval, bool) or not isinstance(interval, int | float):
+            raise ValueError(f"managed alarm interval must be seconds, not {interval!r}")
+        if not MANAGED_ALARM_MIN_INTERVAL_S <= interval <= MANAGED_ALARM_MAX_INTERVAL_S:
+            raise ValueError(
+                f"managed alarm interval must be in [{MANAGED_ALARM_MIN_INTERVAL_S},"
+                f" {MANAGED_ALARM_MAX_INTERVAL_S}] s, not {interval!r}"
+            )
+        if not self.device_alarm_test(device_sn):
+            raise UnsupportedError(
+                f"{redact_serial(device_sn)}: the eufy app offers this device no alarm test",
+                device_sn=device_sn,
+            )
+        return await self._managed.start(device_sn, float(duration), float(interval))
+
+    async def async_stop_managed_alarm(self, device_sn: str) -> CommandOutcome | None:
+        """End ``device_sn``'s managed alarm (:meth:`async_start_managed_alarm`): no
+        further start (a start waiting for its result is given up), then the alarm test's
+        stop once. **Alarm-affecting.** Returns the stop's outcome and raises its error as
+        :meth:`async_stop_device_alarm`; the managed alarm has ended either way. Raises
+        ``StationUnreachableError`` when :meth:`async_close` ended it before that stop's
+        result. Returns None, sending nothing, when no managed alarm of ``device_sn``
+        runs. A cancelled call leaves the stop to be sent."""
+        return await self._managed.stop(device_sn)
 
     @property
     def storage(self) -> StorageInfo | None:

@@ -1207,6 +1207,25 @@ of a trigger and a stop with wire dumps shows what a station sends (the CLI's
 `eufy-security -vv --wire device-alarm trigger --device SN`, then `stop`;
 [debug logging](../how-to/debug-logging.md#wire-dumps), [CLI](../reference/cli.md)).
 
+**Managed alarm (library, opt-in).** The station has no sustained alarm for these
+accessories. `Station.async_start_managed_alarm(device_sn, duration, interval=3.0)`
+repeats the alarm test: the same start request every `interval` seconds (1.5 to 10;
+`MANAGED_ALARM_INTERVAL_S`, `MANAGED_ALARM_MIN_INTERVAL_S`,
+`MANAGED_ALARM_MAX_INTERVAL_S`) counted from the first start by the clock, while
+`duration` (at most `MANAGED_ALARM_MAX_DURATION_S`, 180 s) runs, then the stop request
+once at its end. The duration is a hard bound: no start goes out after it, a start still
+waiting for its result then is given up, and a start time that a slow start ran past is
+skipped, not sent late. No other request is sent and no new form: each is the alarm test's
+own, with its result rule above, one at a time. It is offered wherever
+`Station.device_alarm_test` is True. A start that fails (a non-zero receipt, no receipt,
+no ACK) or a session that goes down ends it with one stop tried; nothing is resent after a
+reconnect. A user reported on a HomeBase 2 with a T8970
+that starts at spacings of 1.5 to 6 s were each answered with receipt 0, that the sound
+had audible gaps at every spacing (2 s worse than 3 s), that a start during a running
+test was followed by no off frame, and that the final stop cut the sound and was followed
+by the off frame `(0, 0)` within about 1.3 s ([reported by
+users](../reference/hardware-verification.md#reported-by-users), not verified by us).
+
 ## Station configuration params **[app]**
 
 A station keeps its mode list, schedule, stored mode tables and cross-camera tracking

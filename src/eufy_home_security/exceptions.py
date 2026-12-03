@@ -552,6 +552,29 @@ class UnsupportedError(EufySecurityError):
     """The device or firmware does not support the requested operation."""
 
 
+class ManagedAlarmActiveError(EufySecurityError):
+    """A managed alarm already runs on this station; nothing was sent.
+
+    ``device_sn`` is the device of the running one (see
+    :meth:`~.station.Station.async_start_managed_alarm`).
+    """
+
+
+class ManagedAlarmEndedError(EufySecurityError):
+    """A managed alarm ended before its first start was taken, without an error of its
+    own; no managed alarm runs.
+
+    ``reason`` is the :class:`~.events.ManagedAlarmEnd` value: ``stopped`` (a stop of the
+    device, its stop sent), ``duration`` (the duration ran out during that start, its
+    stop sent) or ``closed`` (the station closed, no stop sent). ``device_sn`` is its
+    device (see :meth:`~.station.Station.async_start_managed_alarm`).
+    """
+
+    def __init__(self, message: str, *, reason: str, device_sn: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message, device_sn=device_sn)
+
+
 class EndToEndEncryptedError(UnsupportedError):
     """A recording is end-to-end encrypted under a key the library does not hold.
 
