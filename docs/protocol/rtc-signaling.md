@@ -381,28 +381,35 @@ supervisor) is the same as over P2P; only the link differs:
   data channel, route 0, sealed as the connection's commands are; the result and the mode
   come back as over P2P. The 1224 station scalar (`scalar=True`) goes as **scalar
   settings** above says.
+- **storage** (T9000, T8N00, T7000): declared (eufy app), not verified on hardware. The
+  query goes as over P2P (the 1350 payload with sub-command 1307 and the 11001 query,
+  header channel 255) on the data channel; the record comes back as a NOTIFY `0x0547`
+  JSON frame on the state channel, as over P2P. The eufy app asks a T8040 a different
+  disk-info query (11020), which the library does not implement: it sends the T8040 the
+  11001 query, whose answer is not known.
 - **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
   app writes it on both links: a 1350 command to the station itself names the session's
   `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every
   WebRTC-only model, all addressed as stations); the parameter query, a JSON-text frame
   other than 1204 and 1271, a string command and an empty-body query carry 255
   (`STATION_HEADER_CHANNEL`); a command to a device names the device's channel.
-- **inbound**: a COMMAND message is the station's acknowledgement of a command and reaches
-  the session on its request channel as it came, never decrypted: an empty body is code 0,
-  any other body's first `int32le` is the code; a body of 1 to 3 bytes is no
+- **inbound**: a COMMAND message is the station's acknowledgement of a command and
+  reaches the session on its request channel as it came, never decrypted: an empty body
+  is code 0, any other body's first `int32le` is the code; a body of 1 to 3 bytes is no
   acknowledgement and is dropped. On the request channel a frame only settles a command's
   receipt (or answers a query whose reply is the acknowledgement's body, such as the
   SD-card query 1144): it is never read as JSON, a guard-mode report or station state. A
-  NOTIFY message (station state, events, parameter dumps, command results) reaches the
-  session on its state channel, opened when header byte 0x0a is 10: a sealed frame is
-  authenticated (`SecurityEvent.authenticated`), a clear one is not, and a clear one on a
-  link that has seen an authenticated frame is dropped. Only the request channel carries
-  receipts. Before the link's first authenticated frame nothing tells a forged clear
-  NOTIFY from a station that sends clear: one that arrives first turns the connection's
-  commands clear and is taken unauthenticated, until a sealed frame authenticates (the
-  eufy app decides it from a per-model list the library does not copy). A frame that does
-  not decode or open is counted (`SessionStats.dropped_undecodable`) and dropped; any
-  other message type is ignored.
+  NOTIFY message (station state, events, parameter dumps, command results, the storage
+  record) reaches the session on its state channel, opened when header byte 0x0a is 10;
+  its body is then clear (the link holds no static key, and the eufy app reads it as text
+  once opened). A sealed frame is authenticated (`SecurityEvent.authenticated`), a clear
+  one is not, and a clear one on a link that has seen an authenticated frame is dropped.
+  Only the request channel carries receipts. Before the link's first authenticated frame
+  nothing tells a forged clear NOTIFY from a station that sends clear: one that arrives
+  first turns the connection's commands clear and is taken unauthenticated, until a
+  sealed frame authenticates (the eufy app decides it from a per-model list the library
+  does not copy). A frame that does not decode or open is counted
+  (`SessionStats.dropped_undecodable`) and dropped; any other message type is ignored.
 - **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
   of its message; that is transport delivery, never success: only the station's
   acknowledgement or result settles a command, as over P2P.
@@ -410,9 +417,12 @@ supervisor) is the same as over P2P; only the link differs:
   (`StationUnreachableError`) and marks the station disconnected; the `RtcSession`
   reconnects on its own schedule, and the session's next connect adopts the new
   connection and reads the parameters again.
-- **not applicable**: the P2P-only operations (live view, recording download and
-  playback with its 1025 string command, the snapshot trigger) raise `UnsupportedError`
-  before anything is sent; the session's P2P fields (host, DID, connect path) read None.
+- **not applicable**: the link carries no media (`StationSession.carries_media` is
+  False): live view, recording download and playback with its 1025 string command, a
+  recording's trigger frame and the snapshot trigger raise `UnsupportedError` before
+  anything is sent, and `Station.image_sources` lists `THUMBNAIL` alone (the history
+  query and the station's still, 1306 and 1308, are 1350 commands on the data channel);
+  the session's P2P fields (host, DID, connect path) read None.
   `SessionStats.connects_by_path` counts its connects under `webrtc`.
 
 The station's parameter dump is asked after link-up, as over P2P; the session waits for
