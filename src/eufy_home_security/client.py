@@ -35,9 +35,8 @@ from .devices.model_settings import (
     bundled_codes,
     bundled_td_version,
     canonical_code,
-    product_code_of,
+    load_device_data,
     reached_on_demand,
-    settings_of,
 )
 from .devices.quick_response import QuickResponse
 from .devices.support import Evidence, Support
@@ -274,22 +273,18 @@ def _ipv4_networks(networks: Iterable[object]) -> tuple[IPv4Network, ...]:
 
 def _account_codes(devices: Sequence[CloudDevice]) -> tuple[str, ...]:
     """The product codes of ``devices`` (canonical), deduplicated and sorted."""
-    codes = {product_code_of(d.raw.get("device_new_pn"), d.device_sn) for d in devices}
+    codes = {d.product_code for d in devices}
     return tuple(sorted(c for c in codes if c is not None))
 
 
 def _load_settings(devices: Sequence[CloudDevice]) -> frozenset[str]:
-    """Load the settings file of every device's model (blocking: package data, a worker
-    thread only), so :meth:`Station.settings_for` reads no disk on the loop. A malformed
-    file is left for :meth:`Station.settings_for` to raise.
+    """Load the model data of every device (:func:`~.devices.model_settings.load_device_data`;
+    blocking: package data, a worker thread only), so no path of a listed device reads disk
+    on the loop.
 
     Returns :func:`_on_demand_serials` of ``devices``.
     """
-    for device in devices:
-        code = product_code_of(device.raw.get("device_new_pn"), device.device_sn)
-        if code is not None:
-            with contextlib.suppress(ModelDataError):
-                settings_of(code)
+    load_device_data((device.product_code, device.device_sn) for device in devices)
     return _on_demand_serials(devices)
 
 
@@ -300,9 +295,7 @@ def _on_demand_serials(devices: Iterable[CloudDevice]) -> frozenset[str]:
     return frozenset(
         device.device_sn
         for device in devices
-        if reached_on_demand(
-            device.device_sn, product_code_of(device.raw.get("device_new_pn"), device.device_sn)
-        )
+        if reached_on_demand(device.device_sn, device.product_code)
     )
 
 
@@ -2711,7 +2704,7 @@ async def _mqtt_locks(devices: list[CloudDevice]) -> frozenset[str]:
     (:func:`~.mqtt.selection.mqtt_devices`). Both read bundled model data: off the loop."""
 
     def select() -> frozenset[str]:
-        return frozenset(d.device_sn for d in mqtt_devices(devices) if is_graded_lock(d.device_sn))
+        return frozenset(d.device_sn for d in mqtt_devices(devices) if is_graded_lock(d))
 
     return await asyncio.to_thread(select)
 

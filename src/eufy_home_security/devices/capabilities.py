@@ -33,11 +33,12 @@ from ..p2p.params import GUARD_MODE_PARAM
 from .garage import garage_evidence
 from .live_open import app_version, library_live_open
 from .locks import lock_evidence
+from .model_settings import product_code_of
 from .ptz import app_version as ptz_app_version
 from .ptz import ptz_form
 from .recipes import PARENT_CONNECT_TYPES, ConnectType, PtzAction
 from .support import Evidence, Support
-from .types import MODELS, DeviceKind, DeviceModel, model_for_serial, serial_product_code
+from .types import MODELS, DeviceKind, DeviceModel, model_for_serial
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -703,8 +704,13 @@ def _build_with_doors(profile: DeviceProfile, product_code: str) -> DeviceProfil
     return replace(profile, capabilities=MappingProxyType({**profile.capabilities, **graded}))
 
 
-def profile_for_serial(serial: str) -> DeviceProfile | None:
-    """The profile for a serial's model.
+def profile_for_serial(serial: str, product_code: str | None = None) -> DeviceProfile | None:
+    """The profile for a serial's model, graded for the device's product code.
+
+    ``product_code`` is the device's code (:attr:`~..cloud.models.CloudDevice.product_code`:
+    its cloud ``device_new_pn``), the one its settings, lock and garage data are read by;
+    without one, the code the serial alone names
+    (:func:`~.model_settings.product_code_of` without a cloud code).
 
     A model in the catalog without its own profile gets the generic profile for
     its kind; a serial whose model is not catalogued at all returns ``None``
@@ -719,10 +725,11 @@ def profile_for_serial(serial: str) -> DeviceProfile | None:
     (:func:`ring_evidence`), whatever the station. :attr:`Capability.LOCK` and
     :attr:`Capability.GARAGE_DOOR` are ``DECLARED`` where the model's file has a ``lock``
     or ``garage`` block; that reads the file like :func:`~.model_settings.settings_of` the
-    first time (off the event loop, or after the client loaded the account's models).
+    first time: off the event loop, or after the client loaded the device list's models
+    (:func:`~.model_settings.load_device_data`: both codes of every listed device).
     """
     profile = own_profile(serial)
     model = model_for_serial(serial)
     if profile is None or model is None:
         return None
-    return _with_generated(profile, serial_product_code(serial) or model.model, model)
+    return _with_generated(profile, product_code_of(product_code, serial) or model.model, model)

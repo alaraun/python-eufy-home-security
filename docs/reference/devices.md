@@ -285,7 +285,7 @@ Model names come in three steps: the product's own name table where it names the
 | T8P00 | character 7 is `A` | eufy-C528P-O |
 | T8P10 | character 7 is `A` | eufy-C538P-O |
 
-Each table below is a model's own profile. For every catalogued model, with or without one, `profile_for_serial` adds `live_stream`, `live_keyframe` and the pan/tilt/zoom capabilities as *declared* where the model's handler sends what the library sends (per station: `Station.live_support`, `Station.ptz_support`), and `doorbell_ring` as *declared* for a video doorbell or a video smart lock (`ring_evidence`), and `lock` and `garage_door` as *declared* where the model's settings file carries the data ([Locks and garage doors](#locks-and-garage-doors)). Any other capability of a model without a profile is *unknown*.
+Each table below is a model's own profile. For every catalogued model, with or without one, `profile_for_serial` adds `live_stream`, `live_keyframe` and the pan/tilt/zoom capabilities as *declared* where the model's handler sends what the library sends (per station: `Station.live_support`, `Station.ptz_support`), and `doorbell_ring` as *declared* for a video doorbell or a video smart lock (`ring_evidence`), and `lock` and `garage_door` as *declared* where the model's settings file carries the data ([Locks and garage doors](#locks-and-garage-doors)), all for the device's product code (`profile_for_serial(serial, product_code)` with `CloudDevice.product_code`: the cloud's `device_new_pn`, else the code the serial names). Any other capability of a model without a profile is *unknown*.
 
 ## T8010 HomeBase 2
 

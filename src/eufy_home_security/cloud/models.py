@@ -291,14 +291,21 @@ class CloudDevice:
         return serial_prefix(self.device_sn)
 
     @property
+    def product_code(self) -> str | None:
+        """The device's product code (:func:`~..devices.model_settings.product_code_of`):
+        the cloud's ``device_new_pn``, else the product its serial names; the code that keys
+        its settings file, handler data and capability grades. ``None`` when neither names
+        one."""
+        return product_code_of(self.raw.get("device_new_pn"), self.device_sn)
+
+    @property
     def model_name(self) -> str | None:
         """This unit's product name (``"eufyCam 3"``), by its product code and serial
         (:func:`~..devices.types.product_name`): the product's own name table, as the eufy
         app shows it; else, as the library's choice, the newest table naming it; else the
         name derived from the app's model constant. HA's ``DeviceInfo`` ``model``.
         ``None`` for a model none of these name."""
-        code = product_code_of(self.raw.get("device_new_pn"), self.device_sn)
-        return product_name(self.device_sn, code)
+        return product_name(self.device_sn, self.product_code)
 
     @property
     def is_station(self) -> bool:

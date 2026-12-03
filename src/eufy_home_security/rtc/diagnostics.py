@@ -56,7 +56,6 @@ from typing import Any, Final
 
 from .._logging import redact_serial
 from ..cloud.models import CloudDevice
-from ..devices.model_settings import product_code_of
 from ..devices.webrtc import app_uses_webrtc, app_webrtc_only, route_device
 from ..exceptions import CommunicationError, EufySecurityError, ProtocolError
 from ..p2p._json import MAX_JSON_DEPTH, json_int, loads_json
@@ -494,7 +493,7 @@ def describe_inputs(station: CloudDevice, devices: Sequence[CloudDevice]) -> Inp
     routes = [route_device(d) for d in devices]
     return InputsReport(
         outcome=StepOutcome(StepStatus.FAILED if missing else StepStatus.OK),
-        product_code=product_code_of(raw.get("device_new_pn"), station.device_sn),
+        product_code=station.product_code,
         present=present,
         missing=missing,
         signaling_ipv4=sum(signaling_ipv4([s]) is not None for s in servers),
@@ -507,7 +506,7 @@ def describe_inputs(station: CloudDevice, devices: Sequence[CloudDevice]) -> Inp
         devices=tuple(
             DeviceRoute(
                 serial=redact_serial(d.device_sn),
-                product_code=product_code_of(d.raw.get("device_new_pn"), d.device_sn),
+                product_code=d.product_code,
                 channel=d.channel,
                 webrtc=app_uses_webrtc(d.device_sn, routes),
             )

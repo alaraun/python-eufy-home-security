@@ -195,7 +195,7 @@ class StationPtz:
             )
         if device_sn is None:
             return None
-        profile = profile_for_serial(device_sn)
+        profile = profile_for_serial(device_sn, self._station._product_code(device_sn))
         if profile is None or profile.support(Capability.PTZ_ZOOM) is Support.UNKNOWN:
             return None
         return device_sn

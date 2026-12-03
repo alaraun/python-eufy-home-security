@@ -108,6 +108,22 @@ def test_model_name_takes_the_cloud_product_codes_row(monkeypatch: pytest.Monkey
     assert CloudDevice.from_api(entry).model_name == "SoloCam S40"
 
 
+@pytest.mark.parametrize(
+    ("serial", "new_pn", "code"),
+    [
+        ("T8160P2000067890", "t8160c", "T8160C"),  # the cloud's code, canonical
+        ("T8160P2000067890", None, "T8160"),  # else the serial's model
+        ("T8410P5000000001", " ", "T8410C"),  # a code that is none: the serial's rule
+        ("T9998P2000000001", None, None),  # neither names one
+    ],
+)
+def test_product_code_is_the_cloud_code_else_the_serials(
+    serial: str, new_pn: str | None, code: str | None
+) -> None:
+    entry: dict[str, object] = {"device_sn": serial, "device_type": 0, "device_new_pn": new_pn}
+    assert CloudDevice.from_api(entry).product_code == code
+
+
 def test_model_of_an_uncatalogued_device_keeps_the_prefix() -> None:
     device = CloudDevice.from_api({"device_sn": "T9998P2000000001", "device_type": 30})
     assert device.model is None

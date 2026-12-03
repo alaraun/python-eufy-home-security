@@ -14,7 +14,7 @@ from .._logging import LogThrottle, redact_serial
 from ..cloud.models import CloudDevice
 from ..devices.capabilities import Capability, profile_for_serial
 from ..devices.locks import PUSH_STATES, LockReading, LockState, LockStateSource, state_of_code
-from ..devices.model_settings import lock_state_read, product_code_of
+from ..devices.model_settings import lock_state_read
 from ..devices.support import Support
 from ..events import (
     GUARD_PUSH_MAX_AGE_SECONDS,
@@ -453,12 +453,12 @@ class LockStates:
         self._hold_expiry.clear()
 
 
-def is_graded_lock(device_sn: str) -> bool:
-    """Whether the model of ``device_sn`` is graded
-    :attr:`~..devices.capabilities.Capability.LOCK` (its file has a ``lock`` block). Reads the
-    model's file on its first call: off the event loop, or after the client loaded the
-    account's models."""
-    profile = profile_for_serial(device_sn)
+def is_graded_lock(device: CloudDevice) -> bool:
+    """Whether ``device`` is graded :attr:`~..devices.capabilities.Capability.LOCK` for its
+    product code (the file of :attr:`~..cloud.models.CloudDevice.product_code` has a
+    ``lock`` block). Reads that file on its first call: off the event loop, or after the
+    client loaded the device list's models."""
+    profile = profile_for_serial(device.device_sn, device.product_code)
     return profile is not None and profile.support(Capability.LOCK) is not Support.UNKNOWN
 
 
@@ -481,9 +481,9 @@ class StationLocks(LockStates):
         return self._station.serial
 
     def param_of(self, device: CloudDevice) -> int | None:
-        if not is_graded_lock(device.device_sn):
+        if not is_graded_lock(device):
             return None
-        read = lock_state_read(self._station._product_code(device.device_sn))
+        read = lock_state_read(device.product_code)
         if read is None:
             return None
         station = self._station
@@ -517,9 +517,9 @@ class ListedLocks(LockStates):
         return self._devices()
 
     def param_of(self, device: CloudDevice) -> int | None:
-        if not is_graded_lock(device.device_sn):
+        if not is_graded_lock(device):
             return None
-        read = lock_state_read(product_code_of(device.raw.get("device_new_pn"), device.device_sn))
+        read = lock_state_read(device.product_code)
         return None if read is None else read.param_for(standalone=True)
 
     def _report(self, device: CloudDevice, param_id: int) -> ParamReport | None:

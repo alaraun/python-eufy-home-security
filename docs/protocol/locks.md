@@ -24,8 +24,10 @@ follows: the app confirms by the new state, never by the transport answer.
 Which form a lock takes is the app's rule over per-product data generated from the app's
 lock configuration (`devices/_lock_routes_data.py`, `scripts/gen_lock_routes.py`):
 
-1. The product's rows: a row for a serial character (the serial's 7th character) wins over
-   the product's plain row.
+1. The rows of the product the lock's serial names (its first five characters): the app
+   picks a lock's route by its serial, while the lock grade and state parameter follow the
+   device's product code (`CloudDevice.product_code`). A row for a serial character (the
+   serial's 7th character) wins over the product's plain row.
 2. **MQTT** when the row says so always, or for a lock that is not behind a station when
    it says so for standalone locks only.
 3. Else the row's P2P form, with two per-unit switches: the **HKDF** key for the 1940 form

@@ -447,15 +447,17 @@ async def cmd_status(ctx: Context) -> int:
         elif ctx.args.raw:
             print(render.render_raw_params(state))
         else:
-            codes = {
-                model_settings.product_code_of(d.raw.get("device_new_pn"), d.device_sn)
-                for d in (station.device, *station.sub_devices)
-            }
+            codes = {d.product_code for d in (station.device, *station.sub_devices)}
             models = {m.product_code: m for m in eufy.model_status() if m.product_code in codes}
             host = station.session.host
             print(
                 render.render_status(
-                    state, name=name, host=host, show_serials=ctx.show_serials, models=models
+                    state,
+                    name=name,
+                    host=host,
+                    show_serials=ctx.show_serials,
+                    models=models,
+                    product_code=station.device.product_code,
                 )
             )
         return 0

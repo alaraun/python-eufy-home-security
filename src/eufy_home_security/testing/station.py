@@ -336,10 +336,10 @@ SYNTHETIC_SD_INFO: tuple[int, int, int] = (0, 32000, 16000)
 status normal, 32000 MB, half of it free."""
 
 
-def _garage_camera(serial: str) -> bool:
-    """Whether ``serial``'s model has garage doors (graded
+def _garage_camera(serial: str, product_code: str | None) -> bool:
+    """Whether the device ``serial`` of ``product_code`` has garage doors (graded
     :attr:`~..devices.capabilities.Capability.GARAGE_DOOR`)."""
-    profile = profile_for_serial(serial)
+    profile = profile_for_serial(serial, product_code)
     return profile is not None and profile.support(Capability.GARAGE_DOOR) is not Support.UNKNOWN
 
 
@@ -545,6 +545,9 @@ class FakeStation:
     """One fake HomeBase; ``await start()`` binds it on loopback, ``stop()`` silences it."""
 
     serial: str = SYNTHETIC.station_sn
+    product_code: str | None = None
+    """The product code the station's device-list entry names (``device_new_pn``), which
+    grades its model (a garage camera's default :attr:`sd_info`); None: its serial's."""
     did: Did = field(default_factory=lambda: Did.parse(SYNTHETIC.did))
     account_id: str = SYNTHETIC.account_id
     ecc_private_key: ec.EllipticCurvePrivateKey = field(
@@ -1258,7 +1261,7 @@ class FakeStation:
             # channel 0, three int32 (status, total, free), GCM-tagged but clear.
             self.sd_info_queries += 1
             answer = self.sd_info
-            if answer is None and _garage_camera(self.serial):
+            if answer is None and _garage_camera(self.serial, self.product_code):
                 answer = SYNTHETIC_SD_INFO
             if answer is not None:
                 body = struct.pack(f"<{len(answer)}i", *answer)

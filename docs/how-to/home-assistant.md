@@ -940,9 +940,10 @@ push and across reconnects, so the integration never de-duplicates:
   dropped (see live guard mode above).
 - **Which devices ring.** A doorbell press is `event.detection is
   DetectionType.DOORBELL_PRESS` with the pressed device's serial in `device_sn`. Give a
-  device the ring event when `profile_for_serial(serial).support(Capability.DOORBELL_RING)`
-  is not `Support.UNKNOWN`, not by its kind: a video smart lock (kind `LOCK`) rings too,
-  as in the eufy app. A pure lookup, the same under every station.
+  device the ring event when `profile_for_serial(device.device_sn,
+  device.product_code).support(Capability.DOORBELL_RING)` is not `Support.UNKNOWN`, not
+  by its kind: a video smart lock (kind `LOCK`) rings too, as in the eufy app. A pure
+  lookup, the same under every station.
 - For diagnostics, `eufy.deduplicator.dropped_duplicates` and `dropped_repeats`.
 - For diagnostics, count events by `frame_cipher`, alongside the session's
   `state_frames_by_encryption`.
@@ -1472,6 +1473,12 @@ For the integration this means:
   (`Capability`, `Support`, `profile_for_serial`), `MODE_ACTION_FLAGS`,
   `MODE_ACTION_LABELS`, `MODE_ACTION_INVERTED`, `MODE_ACTION_CLEARS` and `mode_action_on`
   from `eufy_home_security.devices`.
+- **Grade a device by its product code:** `profile_for_serial(device.device_sn,
+  device.product_code)` (`CloudDevice.product_code`: the cloud's `device_new_pn`, else the
+  code the serial names), the code its settings, lock and garage data are read by. For a
+  device the client listed it reads no package data on the event loop: discovery and both
+  refreshes load that code's file and the serial's own in a worker thread. Any other code
+  is a first read from disk; make it off the loop.
 
 `setting.name` is the eufy app's own title where the app has one (`Clip length`,
 `Intervals between triggers`, `Working mode` on a T8160), else a title made from the key;
@@ -1893,7 +1900,10 @@ path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
 [protocol/mqtt.md](../protocol/mqtt.md#which-devices)); `writable` does not follow the
 account's connection, so it holds while the account starts or after a failed start, and a
 command then raises `CommunicationError`. A lock paired to a station the inclusion leaves
-out is writable on neither path. Give the `lock` entity lock and unlock where `writable`,
+out is writable on neither path. The lock grade follows the device's product code
+(`CloudDevice.product_code`), the command route its serial, as the eufy app picks it: a
+record that lists a lock's product code on another product's serial has a lock state but
+no route (`reason` says so). Give the `lock` entity lock and unlock where `writable`,
 and make it read-only otherwise. The answer follows the lock's firmware: re-read it after
 a `DevicesChanged` whose `firmware` names the lock (a lock no built station serves gets
 one keyed by its own serial, see [Refreshing on purpose](#refreshing-on-purpose)). The

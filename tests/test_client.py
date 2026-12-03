@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import re
-import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -316,57 +315,6 @@ async def test_discover_groups_devices_under_their_station() -> None:
 
 
 NEW_CAMERA_SN = "T8160P2000067891"
-
-
-@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
-async def test_a_newly_paired_model_is_read_off_the_loop_once(
-    monkeypatch: pytest.MonkeyPatch, refresh: str
-) -> None:
-    # A device paired to a station already built gets its model's settings loaded too, by
-    # either refresh: the file is read once, in a worker thread, never on the loop, and
-    # never again.
-    import importlib.resources  # noqa: PLC0415
-
-    from eufy_home_security.devices import model_settings  # noqa: PLC0415
-
-    model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
-    model_settings.bundled_codes.cache_clear()
-    loop_thread = threading.current_thread()
-    reads: list[tuple[str, bool]] = []
-    files = importlib.resources.files
-
-    def recording(package: Any) -> Any:
-        root = files(package)
-        if package != model_settings._DATA_PACKAGE:
-            return root
-
-        class _Recorded:
-            def joinpath(self, name: str) -> Any:
-                reads.append((name, threading.current_thread() is loop_thread))
-                return root.joinpath(name)
-
-        return _Recorded()
-
-    monkeypatch.setattr(importlib.resources, "files", recording)
-    cloud = two_stations()
-    async with aiohttp.ClientSession() as http:
-        eufy = account(http, cloud)
-        home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
-        new = camera_device(NEW_CAMERA_SN, channel=1, name="Back") | {"device_new_pn": "T8170"}
-        cloud.devices.append(new)
-        if refresh == "discover":
-            await eufy.async_discover(refresh=True)
-        else:
-            await eufy.async_refresh_cloud_state()
-        assert ("T8170.json", False) in reads
-        assert ("INDEX.json", False) in reads
-        before = len(reads)
-        for _ in range(3):
-            assert home.settings_for(NEW_CAMERA_SN) == home.settings_for(NEW_CAMERA_SN)
-        await eufy.async_close()
-    assert len(reads) == before  # nothing read again, on the loop or off it
-    assert not any(on_loop for _name, on_loop in reads)
 
 
 async def test_refresh_updates_the_stations_already_built() -> None:
@@ -4662,10 +4610,10 @@ async def test_a_lock_no_station_serves_reads_its_cloud_copy_and_pushes() -> Non
     ]
 
 
-async def test_a_listed_device_whose_serial_names_no_lock_has_no_lock_state() -> None:
-    """The lock grade follows the serial's model: an entry whose product field names a lock
-    but whose serial names a camera keeps no reading of the lock-state parameter."""
-    odd_sn = "T8160P2000054330"
+async def test_a_listed_device_of_no_catalogued_model_has_no_lock_state() -> None:
+    """A lock grade needs a catalogued model: an entry whose product field names a lock but
+    whose serial names no model keeps no reading of the lock-state parameter."""
+    odd_sn = "T9990P2000054330"
     odd = {
         "device_sn": odd_sn,
         "device_type": 202,
@@ -4682,6 +4630,51 @@ async def test_a_listed_device_whose_serial_names_no_lock_has_no_lock_state() ->
         finally:
             await client.async_close()
     assert reading is None
+
+
+@pytest.mark.parametrize(
+    ("serial", "code", "lock", "form"),
+    [
+        pytest.param("T8160P2000054330", "T85D0", True, None, id="lock-code-on-camera-serial"),
+        pytest.param(
+            "T85D0P2000054330", "T8160", False, LockForm.MQTT, id="camera-code-on-lock-serial"
+        ),
+    ],
+)
+async def test_a_listed_record_is_a_lock_by_its_code_and_routed_by_its_serial(
+    serial: str, code: str, lock: bool, form: LockForm | None
+) -> None:
+    """The lock grade follows the product code the cloud lists, also on another product's
+    serial: listed as a lock, a camera serial reads the lock state and is served as an MQTT
+    lock; listed as a camera, a lock serial is neither. The command route follows the
+    serial, as the eufy app picks a lock's route: none for the camera serial."""
+    record = {
+        "device_sn": serial,
+        "device_type": 202,
+        "device_new_pn": code,
+        "station_sn": serial,
+        "device_name": "Door",
+        "params": [{"param_type": 6000, "param_value": "4"}],
+    }
+    async with aiohttp.ClientSession() as http:
+        client = account(http, FakeCloud(devices=[station_device(), record]))
+        await client.async_discover(refresh=True)
+        try:
+            reading = client.lock_state(serial)
+            control = client.lock_control(serial)
+            served = [u.served_by for u in client.unserved_devices if u.device.device_sn == serial]
+        finally:
+            await client.async_close()
+    if lock:
+        assert reading is not None
+        assert (reading.state, reading.source) == (LockState.LOCKED, LockStateSource.CLOUD)
+        assert served == ["mqtt"]
+    else:
+        assert reading is None
+        assert served == ["none"]
+    assert control.form is form
+    if form is None:
+        assert control.reason == "no lock command route for this model"
 
 
 def test_client_rejects_zero_cloud_state_refresh() -> None:

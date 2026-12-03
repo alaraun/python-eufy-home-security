@@ -264,8 +264,10 @@ def render_support_matrix() -> str:
         " library sends (per station: `Station.live_support`, `Station.ptz_support`), and"
         " `doorbell_ring` as *declared* for a video doorbell or a video smart lock"
         " (`ring_evidence`), and `lock` and `garage_door` as *declared* where the model's"
-        " settings file carries the data ([Locks and garage doors](#locks-and-garage-doors))."
-        " Any other capability of a model without a profile is *unknown*.",
+        " settings file carries the data ([Locks and garage doors](#locks-and-garage-doors)),"
+        " all for the device's product code (`profile_for_serial(serial, product_code)` with"
+        " `CloudDevice.product_code`: the cloud's `device_new_pn`, else the code the serial"
+        " names). Any other capability of a model without a profile is *unknown*.",
     ]
     for model in sorted(PROFILES):
         profile = PROFILES[model]

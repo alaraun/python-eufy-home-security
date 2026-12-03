@@ -115,10 +115,11 @@ class StationGarage:
     def params_of(self, device_sn: str) -> GarageParams | None:
         """The door parameters of ``device_sn``'s model when it is graded
         :attr:`~..devices.capabilities.Capability.GARAGE_DOOR`; else None."""
-        profile = profile_for_serial(device_sn)
+        code = self._station._product_code(device_sn)
+        profile = profile_for_serial(device_sn, code)
         if profile is None or profile.support(Capability.GARAGE_DOOR) is Support.UNKNOWN:
             return None
-        return garage_params(self._station._product_code(device_sn))
+        return garage_params(code)
 
     def doors(self, device: CloudDevice) -> tuple[GarageDoor, ...]:
         params = self.params_of(device.device_sn)

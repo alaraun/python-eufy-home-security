@@ -75,6 +75,7 @@ from ..devices.model_settings import (
     battery_level,
     declares_battery,
     json_frame_text,
+    load_device_data,
     mode_table_settings,
     product_code_of,
     sd_status_groups,
@@ -1048,11 +1049,6 @@ def _without_parentless_only(settings: tuple[Setting, ...]) -> tuple[Setting, ..
     return tuple(s for s in settings if s.key not in PARENTLESS_ONLY)
 
 
-def _load_settings(codes: set[str]) -> None:
-    for code in codes:
-        settings_of(code)
-
-
 @dataclass(frozen=True, slots=True)
 class _CloudValue:
     """One value of the cloud's copy of a station parameter."""
@@ -1168,7 +1164,7 @@ class Station:
 
     @property
     def profile(self) -> DeviceProfile | None:
-        return profile_for_serial(self.serial)
+        return profile_for_serial(self.serial, self._product_code(self.serial))
 
     @property
     def lan_path(self) -> LanPath:
@@ -1573,25 +1569,19 @@ class Station:
         return found
 
     async def async_load_settings(self) -> None:
-        """Load the settings file of the station's and every paired device's model, and
-        the station model's storage status grouping, off the event loop, so
-        :meth:`settings_for` and the state never read package data."""
-        codes = {self._product_code(d.device_sn) for d in (self.device, *self.sub_devices)}
-        await asyncio.to_thread(_load_settings, {c for c in codes if c is not None})
+        """Load the model data of the station and every paired device
+        (:func:`~..devices.model_settings.load_device_data`), and the station model's storage
+        status grouping, off the event loop, so :meth:`settings_for`, the state and the
+        capability grades never read package data."""
+        devices = [(d.product_code, d.device_sn) for d in (self.device, *self.sub_devices)]
+        await asyncio.to_thread(load_device_data, devices)
         await self._sd_status_groups()
 
     def _product_code(self, serial: str) -> str | None:
-        """``serial``'s product code (:func:`~..devices.model_settings.product_code_of`):
+        """``serial``'s product code (:attr:`~..cloud.models.CloudDevice.product_code`):
         the cloud's ``device_new_pn``, else the serial's rule or catalogued model."""
-        new_pn = next(
-            (
-                device.raw.get("device_new_pn")
-                for device in (self.device, *self.sub_devices)
-                if device.device_sn == serial
-            ),
-            None,
-        )
-        return product_code_of(new_pn, serial)
+        device = next((d for d in (self.device, *self.sub_devices) if d.device_sn == serial), None)
+        return product_code_of(None, serial) if device is None else device.product_code
 
     def _settings_by_key(self, serial: str) -> Mapping[str, Setting]:
         return {s.key: s for s in self._settings_of(serial)}
@@ -1723,7 +1713,10 @@ class Station:
 
         Emits and returns :class:`~..events.DevicesChanged` when a serial was added,
         removed or moved to another channel, or a kept device's record lists another
-        firmware; None (and no event) otherwise.
+        firmware; None (and no event) otherwise. Reads the lock and garage grades of the
+        devices: load their model data first (:meth:`async_load_settings`, or
+        :func:`~..devices.model_settings.load_device_data` in a worker thread, as the client
+        does), or the first read of a new model's file happens here, on the caller's thread.
         """
         old = {d.device_sn: d for d in self.sub_devices}
         new = {d.device_sn: d for d in sub_devices}

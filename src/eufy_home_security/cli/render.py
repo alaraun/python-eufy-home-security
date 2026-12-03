@@ -351,11 +351,14 @@ def render_status(
     host: str | None,
     show_serials: bool,
     models: Mapping[str, ModelStatus] | None = None,
+    product_code: str | None = None,
 ) -> str:
     """A human status card for one station and its sub-devices.
 
     ``models`` (product code -> :class:`~..client.ModelStatus`) adds one line per model
     listed read-only from the cloud or with newer vendor data than bundled.
+    ``product_code`` (the station's :attr:`~..cloud.models.CloudDevice.product_code`)
+    grades its profile; None: the code its serial names.
     """
     lines = [f'{model_label(state.serial)} "{name}"  {fmt_serial(state.serial, show_serials)}']
     lines.append(f"  Firmware:    {state.firmware or 'unknown'}")
@@ -364,7 +367,7 @@ def render_status(
         lines.append(f"  In force:    {guard_mode_label(state.active_mode)}")
     if host:
         lines.append(f"  Address:     {host}")
-    profile = profile_for_serial(state.serial)
+    profile = profile_for_serial(state.serial, product_code)
     for pname, pid in profile.params.items() if profile else ():
         value = state.params.get(pid)
         if pname in _CARD_PARAMS or value in (None, ""):

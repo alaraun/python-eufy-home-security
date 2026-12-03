@@ -37,7 +37,11 @@ from eufy_home_security.p2p.session.param_state import ParamOrigin
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.station import garage as garage_module
-from eufy_home_security.station.locks import LOCK_PUSH_MAX_AGE_SECONDS, LOCK_REPORT_SLACK_SECONDS
+from eufy_home_security.station.locks import (
+    LOCK_PUSH_MAX_AGE_SECONDS,
+    LOCK_REPORT_SLACK_SECONDS,
+    is_graded_lock,
+)
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import FakeStation
 
@@ -136,6 +140,25 @@ async def test_a_lock_behind_a_station_reads_its_1912(hub: Station, fake: FakeSt
     assert hub.lock_state(SYNTHETIC.station_sn) is None  # no lock
     with pytest.raises(UnsupportedError, match="not paired"):
         hub.lock_state("T8502P2000099999")
+
+
+async def test_a_lock_serial_listed_as_another_product_reads_no_lock_state(
+    fake: FakeStation,
+) -> None:
+    """A lock serial the cloud lists as a camera is graded as that camera: no lock state."""
+    as_camera = dataclasses.replace(LOCK, raw={"device_new_pn": "T8160"})
+    assert is_graded_lock(LOCK)
+    assert not is_graded_lock(as_camera)
+    assert is_graded_lock(dataclasses.replace(as_camera, raw={"device_new_pn": "t8502"}))
+    fake.params[1] = {1912: "4"}
+    station = Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[as_camera])
+    try:
+        await station.async_update()
+        assert station.state is not None
+        assert station.state.devices[1].params[1912] == "4"  # reported, not read
+        assert station.lock_state(LOCK_SN) is None
+    finally:
+        await station.async_close()
 
 
 def _push(event_type: int, at: int, device_sn: str = LOCK_SN) -> SecurityEvent:
@@ -1086,11 +1109,11 @@ async def test_a_garage_camera_without_a_dump_reads_the_cloud_copy(fake: FakeSta
 
 
 @pytest.mark.parametrize("product", ["T8502", "T8453"])
-async def test_a_device_whose_serial_is_graded_neither_has_no_lock_or_doors(
+async def test_a_device_is_graded_by_its_listed_product_code(
     fake: FakeStation, product: str
 ) -> None:
-    """The grade of the device's serial decides, even where the cloud lists another
-    product code whose file has a ``lock`` or ``garage`` block."""
+    """The product code the cloud lists decides, not the serial's model: a camera serial
+    listed as a lock reads its lock state, one listed as a garage camera its doors."""
     device = CloudDevice(
         device_sn=SYNTHETIC.camera_sn,
         device_type=52,
@@ -1103,10 +1126,15 @@ async def test_a_device_whose_serial_is_graded_neither_has_no_lock_or_doors(
     station = Station(STATION, _session(fake, SYNTHETIC.station_sn), sub_devices=[device])
     try:
         await station.async_update()
-        assert station.state is not None
-        assert station.state.devices[3].params[1912] == "4"  # reported, not read
-        assert station.lock_state(device.device_sn) is None
-        assert station.garage_doors(device.device_sn) == ()
+        lock = station.lock_state(device.device_sn)
+        doors = station.garage_doors(device.device_sn)
+        if product == "T8502":
+            assert lock is not None
+            assert lock.state is LockState.LOCKED
+            assert doors == ()
+        else:
+            assert lock is None
+            assert [d.door for d in doors] == [1, 2]
     finally:
         await station.async_close()
 
