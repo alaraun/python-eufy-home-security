@@ -155,13 +155,19 @@ two side fields first **[app]** (`PUSH_KIND_EVIDENCE`, declared; not seen on har
 | condition, in order | kind |
 |---|---|
 | `person_name` (short key `f`) set | identified person (3111) |
-| `fetch_id` (short key `i`) empty | the `event_type` |
+| `fetch_id` (short key `i`) empty | the `event_type` when it names a kind (the list above), else motion on the short form (`a`) |
 | `fetch_id` `3107`, or `event_type` 3107 | vehicle |
 | `fetch_id` `3106`, or `event_type` 3106 | pet |
 | any other `fetch_id` (a face id) | person, or the `event_type` when it already names a person (3102, 3111, 3112) |
 
-`event_type` stays the wire value. The app shows motion for any `msg_type` 1 push without
-a `fetch_id`; the library keeps the `event_type` there, so a pushed 3102 stays a person.
+`event_type` stays the wire value. The app applies this rule to the short form only (the
+message type in `a`, `SecurityEvent.short_form`) and shows motion for such a push without a
+`fetch_id`; the library keeps a catalogued `event_type` there, so a pushed 3102 stays a
+person, and reports motion when the push names no kind (no `event_type`, or a code outside
+the list above), such as a push carrying only `a`, `c`, `k`, `n`, `s` and `t`. A long-key
+push (`msg_type`) without a kind reports none. A `fetch_id` that fails its check
+(`rejected_fields`) is not empty: such a push keeps its `event_type`, so without a
+catalogued one it reports no kind.
 A camera paired to a HomeBase 2 is reported this way: a 3101 push with a face id is a
 person. `SecurityEvent.detection_evidence` names the grade of the kind an event reports.
 A doorbell press (3103) stays a press whatever `fetch_id` and `person_name` say, as the
@@ -604,7 +610,7 @@ The app uses FCM as its only push transport **[app]**. A headless client registe
 | `app_tab` | `eufy_security` (`eufy_home` = robot vacuums on the same channel). The listener drops any other value; a message without `app_tab` is kept. |
 | `type` | **device** type, not event type. ≥ 10100 = account-level server push (device removed, invitation, alarm notify). These decode raw-only: no fields are lifted. A message with a `doorbell` body is a video doorbell's push (device type 5) whatever its `type`, never a server push **[app]**. |
 | `event_type` | detection, same 31xx enum as local |
-| `station_sn`, `device_sn` | |
+| `station_sn`, `device_sn` | an empty `device_sn` falls back to the inner `device_sn` (short key `s`); a push naming neither from a standalone camera (its own station) is the camera's: the client sets its `device_sn` to the station serial, as the eufy app does |
 | `event_time`, `push_time`, `server_receive_time` | epoch, **seconds or milliseconds**: multiply by 1000 when < 10¹⁰ (10 digits or fewer). Every captured `event_time` was seconds (10 digits). The time checks above run after this conversion. |
 | `message_id`, `trace_id`, `push_type`, `event_level`, `title`, `content`, `origin`, `push_control` | metadata and pre-rendered text |
 
@@ -625,8 +631,11 @@ short keys onto long ones instead of choosing a dialect:
 most 64 characters); anything else is listed in `rejected_fields`. The push listener's
 debug line (`push event: …`) names the kind and whether the push carries a face id (by its
 length only), a person name, a `pic_url` (`https`, `station` or `other`) and a
-`session_id`, with the `push_count` and the outer field the body was read from
-(`body doorbell`, `body payload`, or `body none` without either).
+`session_id`, with the `push_count` and the outer field the body was read from (`body
+doorbell`, `body payload`, or `body none` without either). Its device is the one the push
+names: a standalone camera's push that names none shows `device None` there, and the
+client's debug line `push names no device: read as standalone camera …` follows when it
+sets the camera's serial.
 
 **Redelivery.** Because the token is re-registered on every start, old messages
 come back after a restart. The listener persists its dedupe ring (span ids with

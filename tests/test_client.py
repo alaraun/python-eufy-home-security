@@ -43,6 +43,8 @@ from eufy_home_security.devices.timezones import encode_zone, zone_ids
 from eufy_home_security.devices.types import MODELS
 from eufy_home_security.devices.webrtc import app_webrtc_only
 from eufy_home_security.events import (
+    DETECTION_KINDS,
+    PUSH_KIND_EVIDENCE,
     AlarmChanged,
     CloudProblem,
     ConnectionChanged,
@@ -105,7 +107,8 @@ from eufy_home_security.p2p import transport as transport_module
 from eufy_home_security.p2p.did import Did
 from eufy_home_security.p2p.discovery import DiscoveredStation
 from eufy_home_security.p2p.media import Still, StillFormat
-from eufy_home_security.p2p.messages import STANDALONE_RECEIPT_LEN
+from eufy_home_security.p2p.messages import CMD_CAMERA_PUSH_NOTIFY, STANDALONE_RECEIPT_LEN
+from eufy_home_security.p2p.notify import decode_camera_push
 from eufy_home_security.p2p.pppp import BROADCAST, encode_sockaddr
 from eufy_home_security.p2p.transport import RENDEZVOUS_PORT, ConnectPath, PPPPTransport, Wake
 from eufy_home_security.p2p.xzyh import FrameType
@@ -4303,6 +4306,107 @@ async def test_a_standalone_doorbells_pushed_press_reaches_the_consumer() -> Non
         if isinstance(e, SecurityEvent) and e.detection is DetectionType.DOORBELL_PRESS
     ]
     assert presses == [(sn, sn)]
+
+
+@pytest.mark.parametrize("inner_sn", [True, False], ids=["inner-s", "no-inner-s"])
+async def test_a_floodlights_push_without_a_kind_reaches_the_consumer_as_motion(
+    inner_sn: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A short-key security push naming neither a face nor a kind, with an empty outer
+    device serial, arrives as the standalone camera's MOTION detection: the device is the
+    inner ``s``, else the station serial (the camera is its own station)."""
+    sn = "T8420" + SYNTHETIC.camera_sn[5:]
+    at = int(time.time())
+    inner = {"a": 1, "c": 0, "k": 18, "n": "Front", "t": at} | ({"s": sn} if inner_sn else {})
+    message = {
+        "app_tab": "eufy_security",
+        "type": "3",
+        "span_id": "s1",
+        "station_sn": sn,
+        "device_sn": "",
+        "payload": json.dumps(inner),
+    }
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[standalone_device(sn)]))
+        await eufy.async_discover()
+        events: list[Event] = []
+        eufy.subscribe(events.append)
+        await eufy.async_start(p2p=False)
+        with caplog.at_level(logging.DEBUG, logger=client_module.__name__):
+            StubPush.instances[-1].callback(decode_push(message))
+        await eufy.async_close()
+    [event] = [e for e in events if isinstance(e, SecurityEvent)]
+    assert (event.station_sn, event.device_sn, event.event_type) == (sn, sn, None)
+    read_as = [r.getMessage() for r in caplog.records if "names no device" in r.getMessage()]
+    assert read_as == (
+        [] if inner_sn else [f"push names no device: read as standalone camera {redact_serial(sn)}"]
+    )
+    assert event.detection is DetectionType.MOTION
+    assert event.detection in DETECTION_KINDS
+    assert event.detection_evidence == PUSH_KIND_EVIDENCE
+    assert event.dedupe_key == f"{sn}:{at}:detection"
+
+
+@pytest.mark.parametrize(
+    ("devices", "station_sn"),
+    [
+        ([station_device(), camera_device()], SYNTHETIC.station_sn),
+        ([standalone_device("T8200" + SYNTHETIC.camera_sn[5:])], "T8200" + SYNTHETIC.camera_sn[5:]),
+        ([station_device(), camera_device()], SYNTHETIC.camera_sn),
+    ],
+    ids=["homebase", "standalone-doorbell", "paired-camera"],
+)
+async def test_a_push_without_a_device_names_one_only_for_a_standalone_camera(
+    devices: list[dict[str, Any]], station_sn: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A push without a device serial names no device unless its station is a standalone
+    camera: not for a HomeBase, a standalone doorbell, or a camera paired to a HomeBase."""
+    inner = {"a": 1, "c": 0, "n": "Front", "t": int(time.time())}
+    message = {
+        "app_tab": "eufy_security",
+        "span_id": "s1",
+        "station_sn": station_sn,
+        "device_sn": "",
+        "payload": json.dumps(inner),
+    }
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=devices))
+        await eufy.async_discover()
+        events: list[Event] = []
+        eufy.subscribe(events.append)
+        await eufy.async_start(p2p=False)
+        with caplog.at_level(logging.DEBUG, logger=client_module.__name__):
+            StubPush.instances[-1].callback(decode_push(message))
+        await eufy.async_close()
+    [event] = [e for e in events if isinstance(e, SecurityEvent)]
+    assert (event.station_sn, event.device_sn) == (station_sn, None)
+    assert not [r for r in caplog.records if "names no device" in r.getMessage()]
+
+
+async def test_a_p2p_push_without_a_device_keeps_none_for_a_standalone_camera(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a cloud push gets the standalone camera's serial as its device: a P2P push
+    from the same camera without a device serial arrives with none."""
+    sn = "T8420" + SYNTHETIC.camera_sn[5:]
+    payload = {"event_type": 3101, "trigger_time": int(time.time() * 1000)}
+    push = decode_camera_push(
+        {"cmd": CMD_CAMERA_PUSH_NOTIFY, "payload": json.dumps(payload)}, station_sn=sn
+    )
+    assert push is not None
+    assert push.device_sn is None
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[standalone_device(sn)]))
+        await eufy.async_discover()
+        events: list[Event] = []
+        eufy.subscribe(events.append)
+        await eufy.async_start(p2p=False)
+        with caplog.at_level(logging.DEBUG, logger=client_module.__name__):
+            eufy.stations[sn].session._bus.emit(push)
+        await eufy.async_close()
+    [event] = [e for e in events if isinstance(e, SecurityEvent)]
+    assert (event.source, event.station_sn, event.device_sn) == (EventSource.P2P, sn, None)
+    assert not [r for r in caplog.records if "names no device" in r.getMessage()]
 
 
 async def test_a_hub_gets_the_cloud_refresh_loop_and_a_missing_copy_is_fetched_at_start() -> None:

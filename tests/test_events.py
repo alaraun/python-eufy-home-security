@@ -623,6 +623,7 @@ def _short(event_type: int | None = DetectionType.MOTION, **fields: Any) -> Secu
         msg_type=PushMessageType.SECURITY,
         event_type=event_type,
         event_time_ms=1_700_000_000_000,
+        short_form=True,
         **fields,
     )
 
@@ -641,10 +642,16 @@ def _short(event_type: int | None = DetectionType.MOTION, **fields: Any) -> Secu
         (3112, "1a2b3c", None, DetectionType.STRANGER_PERSON),
         (3101, "1a2b3c", "Alice", DetectionType.IDENTITY_PERSON),
         (3101, None, "Alice", DetectionType.IDENTITY_PERSON),
+        (None, None, "Alice", DetectionType.IDENTITY_PERSON),  # a name before the motion default
         # a doorbell press stays a press, as the app's doorbell and lock pushes show it
         (3103, "1a2b3c", None, DetectionType.DOORBELL_PRESS),
         (3103, "3107", "Alice", DetectionType.DOORBELL_PRESS),
-        (None, None, None, None),
+        (3103, None, None, DetectionType.DOORBELL_PRESS),
+        # no face id and no catalogued kind: motion, as the app shows it
+        (None, None, None, DetectionType.MOTION),
+        (0, None, None, DetectionType.MOTION),
+        (9999, None, None, DetectionType.MOTION),
+        (3104, None, None, DetectionType.CRYING),  # a catalogued kind stands
     ],
 )
 def test_a_security_push_is_classified_as_the_eufy_app_names_it(
@@ -659,6 +666,23 @@ def test_a_security_push_is_classified_as_the_eufy_app_names_it(
     changed = detection is not None and detection != event_type
     expected = PUSH_KIND_EVIDENCE if changed else (detection.evidence if detection else None)
     assert event.detection_evidence == expected
+
+
+@pytest.mark.parametrize(
+    ("event_type", "fetch_id", "detection"),
+    [
+        (None, None, None),
+        (0, None, None),
+        (3101, None, DetectionType.MOTION),
+        (None, "1a2b3c", DetectionType.PERSON),
+    ],
+)
+def test_a_long_key_security_push_gets_no_motion_default(
+    event_type: int | None, fetch_id: str | None, detection: DetectionType | None
+) -> None:
+    """Only the short form (``a``) is motion without a kind; the long form keeps its result."""
+    event = dataclasses.replace(_short(event_type, fetch_id=fetch_id), short_form=False)
+    assert event.detection is detection
 
 
 def test_a_motion_sensor_push_is_classified_as_the_eufy_app_names_it() -> None:
@@ -723,6 +747,17 @@ def test_a_later_push_that_names_a_face_enriches_the_motion_it_upgrades() -> Non
     assert identified is not None
     assert identified.enriches
     assert dedupe.dropped_duplicates == 2
+
+
+def test_a_security_push_without_a_kind_is_the_detection_a_later_face_enriches() -> None:
+    dedupe = EventDeduplicator()
+    kindless = _short(None)
+    assert kindless.dedupe_key == "camera-a:1700000000:detection"
+    assert dedupe.admit(kindless) is kindless
+    upgraded = dedupe.admit(dataclasses.replace(kindless, fetch_id="1a2b3c"))
+    assert upgraded is not None
+    assert upgraded.enriches
+    assert upgraded.detection is DetectionType.PERSON
 
 
 def test_a_kind_change_in_one_second_is_one_detection_enriched() -> None:
