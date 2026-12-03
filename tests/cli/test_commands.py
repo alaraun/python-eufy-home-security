@@ -897,14 +897,15 @@ def _alarm_requests(fake: FakeStation) -> list[tuple[int, int | None, Any]]:
 async def test_device_alarm_lists_a_devices_choices(
     fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A T8160 behind the HomeBase 3 offers sound and sound with light, sound preselected;
-    listing sends nothing to the station."""
+    """A T8160 behind the HomeBase 3 offers sound and sound with light, sound preselected,
+    no alarm test; listing sends nothing to the station."""
     host = ["--host", "127.0.0.1"]
     argv = [*host, "device-alarm", "--device", SYNTHETIC.camera_sn]
     assert await run(argv, tmp_path) == 0
-    out = capsys.readouterr().out
-    assert f"Alarm choices of {SYNTHETIC.camera_sn} on station {SYNTHETIC.station_sn}" in out
-    assert "  0  SOUND (default)\n  2  SOUND_AND_LIGHT" in out
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {SYNTHETIC.camera_sn} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n  2  SOUND_AND_LIGHT\n"
+    )
     argv = [*host, "--redact-serials", "device-alarm", "list", "--device", SYNTHETIC.camera_sn]
     assert await run([*argv, "--json"], tmp_path) == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -912,7 +913,59 @@ async def test_device_alarm_lists_a_devices_choices(
         "station_sn": "T8030***2345",
         "default": "SOUND",
         "choices": [{"choice": 0, "name": "SOUND"}, {"choice": 2, "name": "SOUND_AND_LIGHT"}],
+        "alarm_test": False,
     }
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_lists_a_siren_accessorys_alarm_test(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A T8970's one choice is its alarm test (Station.device_alarm_test), said in the
+    list and as ``alarm_test`` in its JSON."""
+    _pair_siren()
+    argv = ["--host", "127.0.0.1", "device-alarm", "--device", SIREN]
+    assert await run(argv, tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {SIREN} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n"
+        "Its alarm is the accessory's alarm test: a test of a few seconds that the station ends by itself.\n"
+    )
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "device_sn": SIREN,
+        "station_sn": SYNTHETIC.station_sn,
+        "default": "SOUND",
+        "choices": [{"choice": 0, "name": "SOUND"}],
+        "alarm_test": True,
+    }
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_lists_a_single_choice_that_is_no_alarm_test(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A T8111 behind the HomeBase 3 has one alarm choice, a camera alarm: no alarm-test
+    line and ``alarm_test`` false."""
+    camera = "T8111P2000054322"
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=camera,
+            device_type=0,
+            name="Camera",
+            station_sn=SYNTHETIC.station_sn,
+            channel=SIREN_CHANNEL,
+            raw={"device_new_pn": "T8111"},
+        )
+    ]
+    argv = ["--host", "127.0.0.1", "device-alarm", "--device", camera]
+    assert await run(argv, tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {camera} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n"
+    )
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out)["alarm_test"] is False
     assert _alarm_requests(fake) == []
 
 
@@ -1008,6 +1061,7 @@ async def test_device_alarm_refuses_a_device_without_an_alarm(
         "station_sn": SYNTHETIC.station_sn,
         "default": None,
         "choices": [],
+        "alarm_test": False,
     }
     for action in ("trigger", "stop"):
         with pytest.raises(UnsupportedError, match="offers this device no alarm"):

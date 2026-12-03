@@ -15,6 +15,7 @@ from eufy_home_security import station as station_module
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices import device_alarm
 from eufy_home_security.devices.device_alarm import DeviceAlarm
+from eufy_home_security.devices.model_settings import product_code_of
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.support import Evidence, Support
 from eufy_home_security.events import AlarmChanged, DeviceAlarmChanged, Event, EventSource
@@ -67,14 +68,14 @@ async def fake() -> AsyncIterator[FakeStation]:
     station.stop()
 
 
-def _station(fake: FakeStation, cameras: Sequence[CloudDevice] = (CAMERA,)) -> Station:
+def _station(
+    fake: FakeStation, cameras: Sequence[CloudDevice] = (CAMERA,), hub: CloudDevice = HB3
+) -> Station:
     async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
 
-    session = StationSession(
-        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
-    )
-    return Station(HB3, session, sub_devices=cameras)
+    session = StationSession(hub.device_sn, credentials, host="127.0.0.1", port=fake.discovery_port)
+    return Station(hub, session, sub_devices=cameras)
 
 
 @pytest.fixture
@@ -327,6 +328,111 @@ async def test_the_default_choice_is_the_one_the_app_preselects(fake: FakeStatio
     finally:
         await station.async_close()
     assert _sent(fake, 1202) == [_siren(30, 22)]
+
+
+@pytest.mark.parametrize(
+    ("pn", "alarm_test"),
+    [
+        ("T8970", True),
+        ("T90R0", True),
+        ("T8920", True),
+        ("T90G0", True),
+        ("T90S0", True),
+        ("T870G", False),
+        ("T8160", False),
+    ],
+)
+async def test_whether_a_devices_alarm_is_the_accessorys_alarm_test(
+    fake: FakeStation, pn: str, alarm_test: bool
+) -> None:
+    """The siren and sensor accessories run the alarm test; the T870G, filed as a sensor,
+    offers a camera's alarm (sound, light, both); a camera too."""
+    station = _station(fake, [_camera(pn)])
+    try:
+        assert station.device_alarms(CAMERA.device_sn)
+        assert station.device_alarm_test(CAMERA.device_sn) is alarm_test
+    finally:
+        await station.async_close()
+
+
+async def test_every_product_with_an_alarm_test_in_the_data_answers_it(
+    fake: FakeStation,
+) -> None:
+    """Over the whole generated table behind a HomeBase 3: the answer is the data's."""
+    tested = sorted(
+        pn
+        for pn, by_connect in device_alarm._TABLE.items()
+        if ConnectType.HB3 in by_connect and by_connect[ConnectType.HB3].alarm_test
+    )
+    assert tested == ["T8920", "T8970", "T90G0", "T90R0", "T90S0"]
+    for pn, by_connect in device_alarm._TABLE.items():
+        if ConnectType.HB3 not in by_connect:
+            continue
+        station = _station(fake, [_camera(pn)])
+        try:
+            assert station.device_alarm_test(CAMERA.device_sn) is (pn in tested), pn
+        finally:
+            await station.async_close()
+
+
+async def test_a_device_without_an_alarm_test_answers_false(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No alarm offered, a serial not paired here (of a model that runs the alarm test),
+    the HomeBase's own serial (its station siren): no alarm test."""
+    _without_alarm(monkeypatch, "T8970")
+    station = _station(fake, [_camera("T8970")])
+    stranger = "T8920" + SYNTHETIC.camera_sn[5:]
+    stranger_alarms = device_alarm.device_alarms(product_code_of(None, stranger), ConnectType.HB3)
+    assert stranger_alarms is not None
+    assert stranger_alarms.alarm_test
+    try:
+        assert station.device_alarms(CAMERA.device_sn) == ()
+        assert station.device_alarm_test(CAMERA.device_sn) is False
+        assert station.device_alarm_test(stranger) is False
+        assert station.device_alarms(HB3.device_sn)
+        assert station.device_alarm_test(HB3.device_sn) is False
+    finally:
+        await station.async_close()
+
+
+async def test_the_alarm_test_follows_the_product_and_connect_type_the_station_resolves(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cloud's product code wins over the serial's model, and the station's connect
+    type picks the entry: a product that runs the alarm test behind a HomeBase 2 and on
+    its own offers a camera's alarm, no test, behind a HomeBase 3."""
+
+    def alarms(start: int, stop: int) -> device_alarm.DeviceAlarms:
+        return device_alarm._alarms({"default": 0, "choices": {0: ((start, {}), (stop, {}))}})
+
+    test, camera = alarms(1826, 1871), alarms(1202, 1202)
+    table = {
+        "T9ZZ7": {ConnectType.HB3: test},
+        "T9ZZ8": {ConnectType.HB2: test, ConnectType.SINGLE: test, ConnectType.HB3: camera},
+    }
+    monkeypatch.setattr(device_alarm, "_TABLE", MappingProxyType(table))
+    hb2 = dataclasses.replace(HB3, device_sn=SYNTHETIC.homebase2_station_sn, device_type=0)
+    behind_hb2 = dataclasses.replace(_camera("T9ZZ8"), station_sn=hb2.device_sn)
+    alone = dataclasses.replace(
+        HB3, device_sn=CAMERA.device_sn, station_sn=CAMERA.device_sn, raw=behind_hb2.raw
+    )
+    stations = {
+        "tested": _station(fake, [_camera("T9ZZ7")]),
+        "hb3": _station(fake, [_camera("T9ZZ8")]),
+        "hb2": _station(fake, [behind_hb2], hub=hb2),
+        "single": _station(fake, [], hub=alone),
+    }
+    try:
+        assert stations["single"].is_standalone
+        assert stations["tested"].device_alarm_test(CAMERA.device_sn) is True
+        assert stations["hb3"].device_alarms(CAMERA.device_sn)
+        assert stations["hb3"].device_alarm_test(CAMERA.device_sn) is False
+        assert stations["hb2"].device_alarm_test(CAMERA.device_sn) is True
+        assert stations["single"].device_alarm_test(CAMERA.device_sn) is True
+    finally:
+        for station in stations.values():
+            await station.async_close()
 
 
 def _only_product(
@@ -799,6 +905,33 @@ async def test_a_siren_frame_during_the_alarm_test_takes_its_state_over(
     assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
     assert siren.device_alarm_on(CAMERA.device_sn) is True
     assert CHANNEL in siren._alarms.siren_expiry
+
+
+@pytest.mark.parametrize("test_first", [True, False])
+async def test_a_station_alarm_taking_over_a_running_test_is_announced(
+    siren: Station, fake: FakeStation, test_first: bool
+) -> None:
+    """A siren frame on during a running test announces the change of meaning (on stays
+    on, ``alarm_test`` False, the frame's type); a test started while a frame holds the
+    state announces nothing. Either way the off frame announces the off, no test."""
+    events = _changes(siren)
+    if test_first:
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+        await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+    else:
+        await _frames(siren, fake, (SIREN, 53, 0, CHANNEL))
+        assert await siren.async_trigger_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    assert siren.device_alarm_on(CAMERA.device_sn) is True
+    assert await siren.async_stop_device_alarm(CAMERA.device_sn) is CommandOutcome.DELIVERED
+    await _frames(siren, fake, (SIREN, 53, 0, CHANNEL), (SIREN, 0, 0, CHANNEL))
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    on_frame, off_frame = (CAMERA.device_sn, True, None, 53), (CAMERA.device_sn, False, None, 0)
+    if test_first:
+        assert _alarm_changes(events) == [(CAMERA.device_sn, True, None, None), on_frame, off_frame]
+        assert _alarm_tests(events) == [True, False, False]
+    else:
+        assert _alarm_changes(events) == [on_frame, off_frame]
+        assert _alarm_tests(events) == [False, False]
 
 
 async def test_a_second_alarm_test_start_restarts_its_expiry(siren: Station) -> None:

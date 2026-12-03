@@ -1100,7 +1100,8 @@ Accessories start with 1826 and stop as their handlers do, behind every station 
 the T8970 siren and the T8920 water and freeze sensor with 1871; the T90R0 indoor siren,
 the T90G0 glass-break sensor and the T90S0 smoke sensor with 61017. The class is read from
 the data: a device whose start requests use neither 1201 nor 1202
-(`DeviceAlarms.alarm_test`).
+(`DeviceAlarms.alarm_test`; per device as the station reaches it,
+`Station.device_alarm_test`).
 
 **The accessory alarm is the app's alarm test**, a short sound of the accessory alone
 (about 5-6 s; the station ends it by itself and reports a device-siren frame `(0, 0)` on
@@ -1128,7 +1129,9 @@ receipt; `DeviceAlarmChanged` marks these changes `alarm_test`. A state a siren 
 type, [events.md § Device alarm state](events.md#device-alarm-state); a mode's alarm,
 type 58 in the app, is read the same way) stays with
 the frames: a test start keeps its countdown, and the stop's receipt leaves it on until
-the station's off frame on that channel.
+the station's off frame on that channel. A siren frame on during a running test takes
+the state over the same way, announced by a `DeviceAlarmChanged` that stays on with
+`alarm_test` False.
 
 A contributor reported on a HomeBase 2 (T8010) with a T8970 that 1826 sounds one short
 alarm test and 1871 stops a sounding test, both on the siren's channel, each answered with

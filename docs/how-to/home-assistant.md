@@ -1714,25 +1714,28 @@ card) is a call on the station it is paired to, for every device the app offers 
 |---|---|---|
 | `device_alarms(device_sn)` | the offered choices (`DeviceAlarm.SOUND`, `LIGHT`, `SOUND_AND_LIGHT`), empty when none | — |
 | `device_alarm_default(device_sn)` | the choice the app preselects, None when none | — |
+| `device_alarm_test(device_sn)` | whether its alarm is an accessory's short alarm test (`DeviceAlarms.alarm_test` by the model and connect type `device_alarms` reads), False where `device_alarms` is empty; no I/O | — |
 | `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one): 30 s on a camera, a siren accessory's alarm test (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
 | `async_stop_device_alarm(device_sn, alarm=None)` | stops it (**alarm-affecting**) | as the trigger |
 | `device_alarm_on(device_sn)` | whether it is on (`True`/`False`), None before any report, where `device_alarms` is empty and for a paired device without a channel | — |
 
-The choices and requests come from the model's handler per connect type (generated
-data, [commands.md § Device siren](../protocol/commands.md#device-siren-declared-app));
-graded *declared (eufy app)*, not verified on hardware. Each returns
-`CommandOutcome.APPLIED` only once the station answered or its alarm frame shows the
-alarm in the asked state; otherwise as the station actions above. A serial that is
-neither the station nor paired to it gets `()` / None and `UnsupportedError`, as does
-an int choice that is no `DeviceAlarm`. For a
-siren entity per device: create it where `device_alarms(sn)` is not empty, `turn_on` →
+The choices and requests come from the model's handler per connect type (generated data,
+[commands.md § Device siren](../protocol/commands.md#device-siren-declared-app)); graded
+*declared (eufy app)*, not verified on hardware. Each returns `CommandOutcome.APPLIED`
+only once the station answered or its alarm frame shows the alarm in the asked state;
+otherwise as the station actions above. A serial that is neither the station nor paired to
+it gets `()` / None and `UnsupportedError`, as does an int choice that is no
+`DeviceAlarm`. For a siren entity per device: create it where `device_alarms(sn)` is not
+empty, whatever the device's kind (cameras, sirens and sensors alike;
+`device_alarm_test(sn)` marks the accessories whose alarm is the short test), `turn_on` →
 trigger, `turn_off` → stop, offer the choices as tones, and take `is_on` from
-`device_alarm_on(sn)`, refreshed on `DeviceAlarmChanged` and read again on (re)connect
-and on `StationStateChanged` (a device list change can move a device's channel).
+`device_alarm_on(sn)`, refreshed on `DeviceAlarmChanged` and read again on (re)connect and
+on `StationStateChanged` (a device list change can move a device's channel).
 
 `DeviceAlarmChanged(station_sn, device_sn, on, alarm, event_type, alarm_test, at)` is
 emitted once per transition, whoever sounded or stopped the alarm (this library, the
-eufy app, a detection, a timeout, a disarm); the state is set before it is emitted.
+eufy app, a detection, a timeout, a disarm), and once more, still on, when a siren frame
+takes over a running alarm test (below); the state is set before it is emitted.
 `alarm` names the choice whose request sends the reported type (a manual alarm), None
 for a detection's siren and when off. A device counts as off before its first report, so
 the `[0, 0]` frames an arm or disarm sends emit nothing. The state comes from the frames
@@ -1752,7 +1755,10 @@ the eufy app reads (declared: eufy app, not verified on hardware):
   and `event_type` None, `alarm_test` True) until the station's off frame on its channel
   (the test ended), the stop's receipt, or 15 s (`ALARM_TEST_EXPIRY_S`). The stop's
   receipt ends only that test: an on state a siren frame set (an automation's alarm
-  sounding the accessory) stays on;
+  sounding the accessory) stays on. A siren frame on during a running test (a station
+  alarm starting within the test's few seconds) takes the state over: it stays on and is
+  announced again with `alarm_test` False and the frame's `event_type`; a test started
+  while a frame holds the state on changes nothing;
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of
@@ -1762,7 +1768,9 @@ No `source` is given: a manual alarm from this library and from the eufy app sen
 same request and are reported by the same frame. `alarm_test` is True only for a change
 that comes from an accessory's alarm test this library sent (its receipts or its
 expiry): show such an on state as "alarm test running" (an attribute, an icon), not as
-"siren sounding".
+"siren sounding". While the station is open the last event's `alarm_test` is the
+current one: keep it from each event (an event with `on` unchanged and `alarm_test` False
+is a station alarm taking the test over).
 
 A HomeBase's own serial is its station siren: it offers sound only where the app's
 choices all send the request of `async_trigger_alarm` (refused where that is); choices
@@ -1770,18 +1778,19 @@ that send the same requests are offered once (the app lists each; the library of
 one). Do not create a second siren entity for it; the existing station siren covers it.
 
 Accessories come through the same calls, for every station the app's data names
-(`DeviceAlarms.alarm_test`): they offer an alarm whose start is the accessory's alarm test
-(1826) and whose stop is the one its handler sends, the manual stop (1871) for the T8970
-siren and the T8920 water and freeze sensor, the device siren stop (61017) for the T90R0,
-T90G0 and T90S0. **The siren entity of an accessory is a short test, not an alarm:**
-`turn_on` sounds the app's alarm test of that accessory alone (about 5-6 s on a HomeBase
-2 with a T8970, reported by a contributor, not verified by us), once, with no duration;
-the station ends it by itself. `turn_off` sends the accessory's stop, which ends only that
-test. Both calls return `DELIVERED` on the station's receipt, the app's result for these
-requests: treat it as success. A receipt with a non-zero code raises
-`CommandRejectedError`; an ACK without a receipt raises `CommandNotAppliedError` (not
-confirmed: do not retry in a loop). Show the entity's state from `device_alarm_on`, which
-covers the test as above.
+(`DeviceAlarms.alarm_test`; per device `device_alarm_test(sn)`, the gate that tells an
+accessory's test from a camera-style alarm such as the T870G's, whatever the device's
+kind): they offer an alarm whose start is the accessory's alarm test (1826) and whose stop
+is the one its handler sends, the manual stop (1871) for the T8970 siren and the T8920
+water and freeze sensor, the device siren stop (61017) for the T90R0, T90G0 and T90S0.
+**The siren entity of an accessory is a short test, not an alarm:** `turn_on` sounds the
+app's alarm test of that accessory alone (about 5-6 s on a HomeBase 2 with a T8970,
+reported by a contributor, not verified by us), once, with no duration; the station ends
+it by itself. `turn_off` sends the accessory's stop, which ends only that test. Both calls
+return `DELIVERED` on the station's receipt, the app's result for these requests: treat it
+as success. A receipt with a non-zero code raises `CommandRejectedError`; an ACK without a
+receipt raises `CommandNotAppliedError` (not confirmed: do not retry in a loop). Show the
+entity's state from `device_alarm_on`, which covers the test as above.
 
 An alarm the station runs (the HomeBase's alarm, a camera's alarm, a mode's or an
 automation's alarm), even one that sounds the accessory, is not ended by the accessory's

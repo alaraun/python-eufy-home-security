@@ -1174,20 +1174,22 @@ class DeviceAlarmChanged:
 
     Emitted by :class:`~.station.Station` once per transition of
     :meth:`~.station.Station.device_alarm_on`, for every device whose
-    :meth:`~.station.Station.device_alarms` is not empty; the state is already set when
-    a subscriber receives it. Before the first report a device counts as off, so the
-    ``[0, 0]`` frames of an arm or disarm emit nothing.
+    :meth:`~.station.Station.device_alarms` is not empty, and once more, on still True,
+    when a siren frame takes over an on state an alarm test set (``alarm_test`` False); the
+    state is already set when a subscriber receives it. Before the first report a device
+    counts as off, so the ``[0, 0]`` frames of an arm or disarm emit nothing.
 
-    ``alarm`` is the choice whose request sends the reported event type (a manual
-    alarm from the library or the app), None for any other alarm (a detection's
-    siren) and when off. ``event_type`` is the frame's or the station alarm's event
-    type (see :class:`AlarmChanged`), None for a siren whose time left ran out without
-    an end frame (for an accessory, whose frames carry no time the app reads, the
-    window :data:`~.station.ACCESSORY_ALARM_WINDOW_S`). ``alarm_test`` is True when the change comes from an accessory's alarm
-    test this library sent (its start's or stop's receipt, or the test's expiry), not
-    from a siren frame: on means the short test is running, not that the siren sounds
-    for an alarm. ``at`` is when the library saw the change (UTC, the host clock); it is
-    not part of equality.
+    ``alarm`` is the choice whose request sends the reported event type (a manual alarm from
+    the library or the app), None for any other alarm (a detection's siren) and when off.
+    ``event_type`` is the frame's or the station alarm's event type (see
+    :class:`AlarmChanged`), None for a siren whose time left ran out without an end frame
+    (for an accessory, whose frames carry no time the app reads, the window
+    :data:`~.station.ACCESSORY_ALARM_WINDOW_S`). ``alarm_test`` is True when the change
+    comes from an accessory's alarm test this library sent (its start's or stop's receipt,
+    or the test's expiry), not from a siren frame: on means the short test is running, not
+    that the siren sounds for an alarm; while the station is open the last event's
+    ``alarm_test`` is the current one. ``at`` is when the library saw the change (UTC, the
+    host clock); it is not part of equality.
     """
 
     station_sn: str

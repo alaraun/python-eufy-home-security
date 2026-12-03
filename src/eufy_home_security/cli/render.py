@@ -633,26 +633,43 @@ def quick_responses_json(responses: Sequence[QuickResponse]) -> list[dict[str, A
 
 
 def render_device_alarms(
-    choices: Sequence[DeviceAlarm], default: DeviceAlarm | None, device: str, station: str
+    choices: Sequence[DeviceAlarm],
+    default: DeviceAlarm | None,
+    device: str,
+    station: str,
+    *,
+    alarm_test: bool,
 ) -> str:
-    """A device's own alarm choices, one per line: number and name, the default marked."""
+    """A device's own alarm choices, one per line: number and name, the default marked;
+    then a line when its alarm is an accessory's alarm test."""
     if not choices:
         return f"{device}: the eufy app offers this device no alarm"
     lines = [f"Alarm choices of {device} on station {station} (trigger one with --choice N):"]
     lines += [f"  {c.value}  {c.name}{' (default)' if c is default else ''}" for c in choices]
+    if alarm_test:
+        lines.append(
+            "Its alarm is the accessory's alarm test: a test of a few seconds that the station ends by itself."
+        )
     return "\n".join(lines)
 
 
 def device_alarms_json(
-    choices: Sequence[DeviceAlarm], default: DeviceAlarm | None, device: str, station: str
+    choices: Sequence[DeviceAlarm],
+    default: DeviceAlarm | None,
+    device: str,
+    station: str,
+    *,
+    alarm_test: bool,
 ) -> dict[str, Any]:
     """The choices as JSON-ready data: ``device_sn``, ``station_sn``, ``default`` (a name or
-    None) and ``choices`` (``choice`` number and ``name`` each)."""
+    None), ``choices`` (``choice`` number and ``name`` each) and ``alarm_test`` (whether the
+    alarm is an accessory's alarm test)."""
     return {
         "device_sn": device,
         "station_sn": station,
         "default": None if default is None else default.name,
         "choices": [{"choice": c.value, "name": c.name} for c in choices],
+        "alarm_test": alarm_test,
     }
 
 

@@ -835,11 +835,13 @@ async def cmd_device_alarm(ctx: Context) -> int:
         default = station.device_alarm_default(device)
         if ctx.args.action == "list":
             choices = station.device_alarms(device)
+            listing = (choices, default, shown, station_shown)
+            alarm_test = station.device_alarm_test(device)
             if ctx.args.json:
-                listed = render.device_alarms_json(choices, default, shown, station_shown)
+                listed = render.device_alarms_json(*listing, alarm_test=alarm_test)
                 print(json.dumps(listed, indent=2))
             else:
-                print(render.render_device_alarms(choices, default, shown, station_shown))
+                print(render.render_device_alarms(*listing, alarm_test=alarm_test))
             return 0
         alarm = default if ctx.args.choice is None else DeviceAlarm(ctx.args.choice)
         start = ctx.args.action == "trigger"
