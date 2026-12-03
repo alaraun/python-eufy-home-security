@@ -14,6 +14,7 @@ from aioresponses import aioresponses
 from eufy_home_security import storage
 from eufy_home_security.cloud.api import EufyCloudApi
 from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY
+from eufy_home_security.cloud.models import CACHED_DEVICE_FIELDS, device_cache_entry
 from eufy_home_security.exceptions import LoginLimitedError, StorageError
 from eufy_home_security.p2p.transport import ConnectPath
 from eufy_home_security.storage import (
@@ -688,6 +689,33 @@ async def test_stored_devices_hold_only_what_the_library_reads() -> None:
     # … and a fresh list the same way; the params snapshot stays only for on-demand devices.
     cache.set_devices([on_demand, hub])
     assert cache.cached_devices() == [slim_on_demand, slim_hub]
+
+
+async def test_kept_parameters_are_reduced_to_the_parameter_fields_on_load() -> None:
+    lock_sn = "T85L0P2000000001"
+    kept = lock_param(6000, "4", 1.0) | {"member_email": SYNTHETIC.email, "extra": 1}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [kept, "x"]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    assert cache.cached_devices() == [
+        {"device_sn": lock_sn, "device_type": 201, "params": [lock_param(6000, "4", 1.0)]}
+    ]
+
+
+def test_the_previous_releases_loader_drops_the_kept_parameters() -> None:
+    """A store with kept parameters read by the previous release: its loader reduces each
+    entry with ``device_cache_entry`` (an allowlist this branch leaves unchanged), which keeps
+    no ``kept_params``, so that release reads the entry as before (no lock state)."""
+    assert storage.KEPT_PARAMS_KEY not in CACHED_DEVICE_FIELDS
+    entry = {"device_sn": "T85L0P2000000001", "device_type": 201}
+    with_kept = entry | {storage.KEPT_PARAMS_KEY: [lock_param(6000, "4", 1.0)]}
+    assert device_cache_entry(with_kept, keep_params=False) == entry
 
 
 def lock_param(param_id: int, value: str, at: float | None) -> dict[str, Any]:
