@@ -3433,17 +3433,15 @@ class StationSession:
 
         A ping that comes during the handshake (with the CONN_INIT answer, while the
         credentials load) stays owed until the connect ends: answered once the session is
-        up, dropped when the connect failed. The owed mark clears as an answer goes out:
-        pings that arrived before share that answer, a ping after it gets one more. A
-        failure is counted and logged (throttled), never raised. The task ends with the link
-        (:meth:`_drop_device_ping_answer`).
+        up; a connect that fails tears the link down, which cancels this task. The owed
+        mark clears as an answer goes out: pings that arrived before share that answer, a
+        ping after it gets one more. A failure is counted and logged (throttled), never
+        raised. The task ends with the link (:meth:`_drop_device_ping_answer`).
         """
         while self._device_ping_owed:
             if self._connect_lock.locked():
                 async with self._connect_lock:
                     pass
-                if not self.connected:
-                    return
             try:
                 async with self._op("device ping answer", use=False):
                     self._device_ping_owed = False
