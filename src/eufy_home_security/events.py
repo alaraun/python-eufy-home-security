@@ -1239,6 +1239,44 @@ class DeviceAlarmChanged:
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
 
 
+class ManagedAlarmEnd(StrEnum):
+    """Why a managed alarm ended (:class:`ManagedAlarmChanged`)."""
+
+    DURATION = "duration"
+    """Its duration ran out (a start then waiting for its result is given up); its stop
+    was sent."""
+    STOPPED = "stopped"
+    """:meth:`~.station.Station.async_stop_managed_alarm`, the device's own
+    :meth:`~.station.Station.async_stop_device_alarm`, or the start call cancelled after the
+    on event; its stop was sent."""
+    FAILED = "failed"
+    """A start failed or the station's session went down; its stop was tried once."""
+    CLOSED = "closed"
+    """The station was closed; no stop was sent."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ManagedAlarmChanged:
+    """A managed alarm (:meth:`~.station.Station.async_start_managed_alarm`) turned on or off.
+
+    On once its first alarm test start was taken, off once when it ended, after its final
+    stop was sent or tried; ``reason`` says why (None when on). No event at all for one that
+    ends before its first start was taken: the start call raises instead. ``error`` is the
+    error that ended it (a start's, the session's) or, for an end by its duration or a stop,
+    the final stop's (a ``StationUnreachableError`` when the station closed before that
+    stop's result); None when there was none. Apart from :class:`DeviceAlarmChanged`, which
+    keeps reporting each alarm test the managed alarm sends. ``at`` is when the library saw
+    the change (UTC, the host clock); it is not part of equality.
+    """
+
+    station_sn: str
+    device_sn: str
+    on: bool
+    reason: ManagedAlarmEnd | None = None
+    error: EufySecurityError | None = field(default=None, compare=False)
+    at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ParamChanged:
     """One station/sub-device parameter changed.
@@ -1990,6 +2028,7 @@ type Event = (
     | AlarmChanged
     | AlarmDelayChanged
     | DeviceAlarmChanged
+    | ManagedAlarmChanged
     | ParamChanged
     | ConnectionChanged
     | CloudProblem

@@ -141,6 +141,9 @@ _SESSION_FRAME_TYPES = frozenset(
 CHUNK = 180  # split outbound frames so reassembly is exercised
 RULE_SIREN_TYPE = 53
 """The event type of a siren an automation sounds (:attr:`FakeStation.rule_sirens`)."""
+_ALARM_TEST_STARTS = (1826,)
+_ALARM_TEST_STOPS = (1871, 61017)
+"""An accessory's alarm test start and stop commands (:attr:`FakeStation.alarm_test_end`)."""
 
 # Clear HEVC: an Annex-B start code + VPS NAL header, > 257 bytes so it has a clear tail.
 MEDIA_KEYFRAME = b"\x00\x00\x00\x01\x40\x01" + bytes((i * 7) & 0xFF for i in range(394))
@@ -568,6 +571,11 @@ class FakeStation:
     siren_frames: bool = False
     """Answer SET_DEVS_TONE_FILE (1202) with a device-siren frame on the payload's channel
     (no result): ``[type, seconds]`` on, ``[0, 0]`` off."""
+    alarm_test_end: float | None = None
+    """Seconds after an accessory's alarm test start (1826) before the station reports the
+    test ended, a device-siren frame ``[0, 0]`` on the request's channel, as a HomeBase 2
+    reports a T8970's test (about 6 s); None: no frame. A start while one runs restarts
+    the wait, and a stop (1871, 61017) of a running test sends the frame at once."""
     rule_sirens: tuple[int, ...] = ()
     """Channels of siren accessories a station rule sounds with the station's alarm (an
     automation): under :attr:`tone_frames`, each SET_TONE_FILE start is followed by a
@@ -877,6 +885,9 @@ class FakeStation:
         self.static_key = static_key(self.serial, self.did)
         self._rsa_cipher_key: rsa.RSAPrivateKey | None = None
         self._peers: dict[tuple[str, int], _Peer] = {}
+        self._alarm_test_ends: dict[int, asyncio.TimerHandle] = {}
+        self.alarm_test_ended: list[int] = []
+        """Channels whose alarm test the station reported ended, in order."""
         self._discovery: asyncio.DatagramTransport | None = None
         self._session: asyncio.DatagramTransport | None = None
         self.discovery_port = 0
@@ -1035,6 +1046,9 @@ class FakeStation:
 
     def stop(self) -> None:
         self._stop_media()
+        for pending in self._alarm_test_ends.values():
+            pending.cancel()
+        self._alarm_test_ends.clear()
         for peer in self._peers.values():
             peer.stop_device_pings()
         for t in (self._discovery, self._session):
@@ -1552,6 +1566,9 @@ class FakeStation:
                         channel=siren,
                         cipher=self.state_cipher,
                     )
+            if cmd in (*_ALARM_TEST_STARTS, *_ALARM_TEST_STOPS) and self.alarm_test_end is not None:
+                end = self.alarm_test_end if cmd in _ALARM_TEST_STARTS else None
+                self._alarm_test(int(obj.get("mChannel", subheader[2])), end)
             if cmd == CMD_SET_DEVS_TONE_FILE and self.siren_frames and isinstance(payload, dict):
                 seconds = int(payload.get("time_out", 0))
                 values = (int(payload.get("type", 0)), seconds) if seconds else (0, 0)
@@ -1561,6 +1578,26 @@ class FakeStation:
                     channel=int(payload.get("channel", 0)),
                     cipher=self.state_cipher,
                 )
+
+    def _alarm_test(self, channel: int, end: float | None) -> None:
+        """(Re)start the alarm test on ``channel`` to end in ``end`` seconds, or stop it
+        (None; :attr:`alarm_test_end`)."""
+        pending = self._alarm_test_ends.pop(channel, None)
+        if pending is not None:
+            pending.cancel()
+        if end is not None:
+            self._alarm_test_ends[channel] = asyncio.get_running_loop().call_later(
+                end, self._end_alarm_test, channel
+            )
+        elif pending is not None:
+            self._end_alarm_test(channel)
+
+    def _end_alarm_test(self, channel: int) -> None:
+        self._alarm_test_ends.pop(channel, None)
+        self.alarm_test_ended.append(channel)
+        self.send_alarm_frame(
+            FrameType.SIREN_NOTIFY, 0, 0, channel=channel, cipher=self.state_cipher
+        )
 
     def add_detection_recording(
         self,

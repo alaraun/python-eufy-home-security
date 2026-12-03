@@ -32,6 +32,8 @@ from eufy_home_security.events import (
     GarageDoorChanged,
     GuardModeChanged,
     LockStateChanged,
+    ManagedAlarmChanged,
+    ManagedAlarmEnd,
     MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
@@ -44,7 +46,11 @@ from eufy_home_security.events import (
     StorageChanged,
     ZoomChanged,
 )
-from eufy_home_security.exceptions import CommunicationError, SessionReplacedError
+from eufy_home_security.exceptions import (
+    CommunicationError,
+    DeviceTimeoutError,
+    SessionReplacedError,
+)
 from eufy_home_security.models import FrameCipher, GuardMode, ValueSource
 from eufy_home_security.network import HostSource, LanPath
 from eufy_home_security.p2p.did import Did
@@ -933,6 +939,21 @@ def test_a_notified_param_change_names_its_source() -> None:
     line = render.render_event(event, now=NOW, show_serials=False)
     assert line == "[03:04:05] param ch 19 1550 ENTRY_SENSOR_STATUS: 0 → 1 (notify)"
     assert render.event_json(event)["source"] == "notify"
+
+
+def test_managed_alarm_changed_renders_and_serialises() -> None:
+    on = ManagedAlarmChanged(
+        station_sn=SYNTHETIC.station_sn, device_sn=SYNTHETIC.camera_sn, on=True
+    )
+    assert render.render_event(on, now=NOW, show_serials=False).endswith("managed alarm on")
+    off = dataclasses.replace(
+        on, on=False, reason=ManagedAlarmEnd.FAILED, error=DeviceTimeoutError("no answer")
+    )
+    assert render.render_event(off, now=NOW, show_serials=False).endswith(
+        "managed alarm off (failed)"
+    )
+    data = json.loads(json.dumps(render.event_json(off), default=str))
+    assert (data["type"], data["on"], data["reason"]) == ("ManagedAlarmChanged", False, "failed")
 
 
 def test_device_alarm_changed_renders_and_serialises() -> None:
