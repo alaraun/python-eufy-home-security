@@ -43,7 +43,10 @@ DEFAULT_CACHE = ROOT / ".work" / "cache" / "things_all"
 DEFAULT_REMOTE_CONFIG = ROOT / ".work" / "tools" / "data" / "firebase_rc_EE.json"
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "_station_config_data.py"
 CAPABILITY_FILE = "hb_capability_config.json"
-APP_VERSION = "6.1.10"  # the app build whose handlers the cache holds
+# the app build every generator's inputs come from: scripts/data/app_version.json
+APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 
 #: The station models the eufy app names (T6010, a station of another product line,
 #: is not one).

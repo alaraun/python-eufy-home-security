@@ -47,7 +47,10 @@ from eufy_home_security.devices.recipes import (
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = ROOT / ".work" / "cache" / "things_all"
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "_live_open_data.py"
-APP_VERSION = "6.1.10"  # the app build whose handlers the cache holds
+# the app build every generator's inputs come from: scripts/data/app_version.json
+APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 CHANNEL = 1
 ACCOUNT = "0123456789abcdef0123456789abcdef01234567"
 KEY = "0123456789ABCDEF" * 16

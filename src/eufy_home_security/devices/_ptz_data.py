@@ -4,7 +4,7 @@ edit. Per product code, declared pan/tilt/zoom action and connect type, the libr
 
 from typing import Final
 
-APP_VERSION: Final = "6.1.10"
+APP_VERSION: Final = "6.1.40"
 
 PTZ: Final[dict[str, dict[str, dict[str, str | None]]]] = {
     "T6310": {

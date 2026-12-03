@@ -107,7 +107,10 @@ DEFAULT_SHOWN = ROOT / ".work" / "tools" / "data" / "app_shown.json"
 DEFAULT_ROUTING = ROOT / ".work" / "tools" / "data" / "app_routing.json"
 DEFAULT_ANSWERS = ROOT / ".work" / "cache" / "gen_models_answers"  # the driver answer store
 REFERENCE = ROOT / "tests" / "fixtures" / "models_v1_reference.json"
-DEFAULT_APP_VERSION = "6.1.40"  # the app build the label and tree data come from
+# the app build every generator's inputs come from: scripts/data/app_version.json
+DEFAULT_APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 SCHEMA_VERSION = 3
 BASE = "SINGLE"  # the base context: a station child whose parent is no station kind
 STANDALONE = "standalone"

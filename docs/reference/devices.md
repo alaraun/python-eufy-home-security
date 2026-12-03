@@ -492,14 +492,14 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T7000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
+| guard_mode | declared | - | the T7000 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T7000 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T7000 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T7000 over WebRTC, which this library does not implement |
 | mode_delays | unknown | - | the eufy app sends arming_config to a T7000 over WebRTC, which this library does not implement |
 | cross_camera | unknown | - | the eufy app sends device_cross_cam_tracking_swtich to a T7000 over WebRTC, which this library does not implement |
 | cross_camera_groups | unknown | - | the eufy app sends device_cross_cam_tracking_swtich to a T7000 over WebRTC, which this library does not implement |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T7000 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T7000 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the eufy app sends restart_device to a T7000 over WebRTC, which this library does not implement |
 | sound_alarm | unknown | - | the T7000 thing description declares no set_alarm_type |
 | working_mode | unknown | - | the eufy app sends working_mode_value to a T7000 over WebRTC, which this library does not implement |
@@ -512,17 +512,17 @@ Restart: 1034
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8001 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8001 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8001 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8001 handler builds arming_config as 1255 (eufy app 6.1.10) |
-| mode_delays | declared | - | the T8001 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8001 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8001 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8001 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8001 handler builds arming_config as 1255 (eufy app 6.1.40) |
+| mode_delays | declared | - | the T8001 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | cross_camera | unknown | - | the T8001 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8001 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8001 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
-| restart | declared | - | the T8001 handler builds restart_device as 1034 (eufy app 6.1.10) |
-| sound_alarm | declared | - | the T8001 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
-| working_mode | declared | - | the T8001 handler builds working_mode_value as 1296 (eufy app 6.1.10) |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8001 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
+| restart | declared | - | the T8001 handler builds restart_device as 1034 (eufy app 6.1.40) |
+| sound_alarm | declared | - | the T8001 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
+| working_mode | declared | - | the T8001 handler builds working_mode_value as 1296 (eufy app 6.1.40) |
 
 ### Station configuration of T8002 HomeBase E
 
@@ -532,17 +532,17 @@ Restart: 1034
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8002 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8002 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8002 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8002 handler builds arming_config as 1255 (eufy app 6.1.10) |
-| mode_delays | declared | - | the T8002 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8002 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8002 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8002 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8002 handler builds arming_config as 1255 (eufy app 6.1.40) |
+| mode_delays | declared | - | the T8002 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | cross_camera | unknown | - | the T8002 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8002 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8002 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
-| restart | declared | - | the T8002 handler builds restart_device as 1034 (eufy app 6.1.10) |
-| sound_alarm | declared | - | the T8002 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
-| working_mode | declared | - | the T8002 handler builds working_mode_value as 1296 (eufy app 6.1.10) |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8002 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
+| restart | declared | - | the T8002 handler builds restart_device as 1034 (eufy app 6.1.40) |
+| sound_alarm | declared | - | the T8002 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
+| working_mode | declared | - | the T8002 handler builds working_mode_value as 1296 (eufy app 6.1.40) |
 
 ### Station configuration of T8010 HomeBase 2
 
@@ -552,17 +552,17 @@ Restart: 1034
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8010 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8010 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8010 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8010 handler builds arming_config as 1255 (eufy app 6.1.10) |
-| mode_delays | declared | - | the T8010 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8010 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8010 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8010 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8010 handler builds arming_config as 1255 (eufy app 6.1.40) |
+| mode_delays | declared | - | the T8010 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | cross_camera | unknown | - | the T8010 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8010 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8010 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
-| restart | declared | - | the T8010 handler builds restart_device as 1034 (eufy app 6.1.10) |
-| sound_alarm | declared | - | the T8010 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
-| working_mode | declared | - | the T8010 handler builds working_mode_value as 1296 (eufy app 6.1.10) |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8010 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
+| restart | declared | - | the T8010 handler builds restart_device as 1034 (eufy app 6.1.40) |
+| sound_alarm | declared | - | the T8010 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
+| working_mode | declared | - | the T8010 handler builds working_mode_value as 1296 (eufy app 6.1.40) |
 
 ### Station configuration of T8020 Wi-Fi Doorbell Chime
 
@@ -572,16 +572,16 @@ Restart: 1034
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8020 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8020 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8020 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8020 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8020 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8020 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8020 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8020 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | mode_delays | unknown | - | the eufy app sets arming_support_arm_delay false for a T8020 |
 | cross_camera | unknown | - | the T8020 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8020 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8020 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
-| restart | declared | - | the T8020 handler builds restart_device as 1034 (eufy app 6.1.10) |
-| sound_alarm | declared | - | the T8020 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8020 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
+| restart | declared | - | the T8020 handler builds restart_device as 1034 (eufy app 6.1.40) |
+| sound_alarm | declared | - | the T8020 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
 | working_mode | unknown | - | the T8020 thing description declares no working_mode_value |
 
 ### Station configuration of T8021 Wi-Fi Bridge & Doorbell Chime
@@ -595,9 +595,9 @@ Restart: 1034
 | mode_delays | unknown | - | the T8021 thing description declares no arming_config |
 | cross_camera | unknown | - | the T8021 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8021 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8021 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8021 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the T8021 thing description declares no restart_device |
-| sound_alarm | declared | - | the T8021 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
+| sound_alarm | declared | - | the T8021 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
 | working_mode | unknown | - | the T8021 thing description declares no working_mode_value |
 
 ### Station configuration of T8023 MiniBase Chime
@@ -606,16 +606,16 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8023 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8023 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8023 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8023 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8023 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8023 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8023 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8023 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | mode_delays | unknown | - | the eufy app sets arming_support_arm_delay false for a T8023 |
 | cross_camera | unknown | - | the T8023 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8023 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8023 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8023 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the T8023 thing description declares no restart_device |
-| sound_alarm | declared | - | the T8023 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
+| sound_alarm | declared | - | the T8023 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
 | working_mode | unknown | - | the T8023 thing description declares no working_mode_value |
 
 ### Station configuration of T8024 Repeater
@@ -624,14 +624,14 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8024 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8024 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8024 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8024 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8024 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8024 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8024 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8024 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | mode_delays | unknown | - | the eufy app sets arming_support_arm_delay false for a T8024 |
 | cross_camera | unknown | - | the T8024 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8024 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8024 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8024 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the T8024 thing description declares no restart_device |
 | sound_alarm | unknown | - | the T8024 thing description declares no set_alarm_type |
 | working_mode | unknown | - | the T8024 thing description declares no working_mode_value |
@@ -646,17 +646,17 @@ Restart: 1034
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8025 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8025 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8025 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8025 handler builds arming_config as 1255 (eufy app 6.1.10) |
-| mode_delays | declared | - | the T8025 handler builds arming_config as 1255 (eufy app 6.1.10) |
-| cross_camera | declared | - | the T8025 handler builds device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list as 1065, 1069, 1070, 1072 (eufy app 6.1.10) |
-| cross_camera_groups | declared | - | the T8025 thing description declares device_cross_cam_group (eufy app 6.1.10); the app writes the groups as 1073 |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8025 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
-| restart | declared | - | the T8025 handler builds restart_device as 1034 (eufy app 6.1.10) |
-| sound_alarm | declared | - | the T8025 handler builds set_alarm_type as 1201 (eufy app 6.1.10) |
-| working_mode | declared | - | the T8025 handler builds working_mode_value as 1296 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8025 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8025 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8025 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8025 handler builds arming_config as 1255 (eufy app 6.1.40) |
+| mode_delays | declared | - | the T8025 handler builds arming_config as 1255 (eufy app 6.1.40) |
+| cross_camera | declared | - | the T8025 handler builds device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list as 1065, 1069, 1070, 1072 (eufy app 6.1.40) |
+| cross_camera_groups | declared | - | the T8025 thing description declares device_cross_cam_group (eufy app 6.1.40); the app writes the groups as 1073 |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8025 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
+| restart | declared | - | the T8025 handler builds restart_device as 1034 (eufy app 6.1.40) |
+| sound_alarm | declared | - | the T8025 handler builds set_alarm_type as 1201 (eufy app 6.1.40) |
+| working_mode | declared | - | the T8025 handler builds working_mode_value as 1296 (eufy app 6.1.40) |
 
 ### Station configuration of T8026 Wi-Fi Doorbell Chime 2
 
@@ -666,15 +666,15 @@ Restart: 1034
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8026 handler builds arming_selected_mode as 1224 (eufy app 6.1.10) |
-| custom_modes | declared | - | the T8026 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.10) |
-| schedule | declared | - | the T8026 handler builds arming_schedule_config as 1254 (eufy app 6.1.10) |
-| mode_tables | declared | - | the T8026 handler builds arming_config as 1255 (eufy app 6.1.10) |
+| guard_mode | declared | - | the T8026 handler builds arming_selected_mode as 1224 (eufy app 6.1.40) |
+| custom_modes | declared | - | the T8026 handler builds arming_cust_mode_config as 1256 (eufy app 6.1.40) |
+| schedule | declared | - | the T8026 handler builds arming_schedule_config as 1254 (eufy app 6.1.40) |
+| mode_tables | declared | - | the T8026 handler builds arming_config as 1255 (eufy app 6.1.40) |
 | mode_delays | unknown | - | the eufy app sets arming_support_arm_delay false for a T8026 |
 | cross_camera | unknown | - | the T8026 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8026 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8026 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
-| restart | declared | - | the T8026 handler builds restart_device as 1034 (eufy app 6.1.10) |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8026 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
+| restart | declared | - | the T8026 handler builds restart_device as 1034 (eufy app 6.1.40) |
 | sound_alarm | unknown | - | the T8026 thing description declares no set_alarm_type |
 | working_mode | unknown | - | the T8026 thing description declares no working_mode_value |
 
@@ -689,7 +689,7 @@ Restart: 1034
 | mode_delays | unknown | - | the T8028 handler builds arming_config as None, not 1255 |
 | cross_camera | unknown | - | the T8028 thing description declares no device_cross_cam_tracking_swtich, device_cross_cam_assistance_switch, device_cross_cam_interval, device_cross_cam_list |
 | cross_camera_groups | unknown | - | the T8028 thing description declares no device_cross_cam_group |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8028 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8028 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the T8028 handler builds restart_device as None, not 1034 |
 | sound_alarm | unknown | - | the T8028 thing description declares no set_alarm_type |
 | working_mode | unknown | - | the T8028 thing description declares no working_mode_value |
@@ -714,7 +714,7 @@ Restart: 1034
 | arming_groups | verified | - | live library create, rename, member change and delete of a group, each checked in the eufy app, and an activation with the HomeBase already in the group's mode, in a house with a T8030 HomeBase 3 fw 3.8.7.4 (an activation that changes the guard mode is declared) |
 | restart | verified | - | live library restart (1034): the station answered, rebooted and its session came back, T8030 HomeBase 3 fw 3.8.7.4 |
 | sound_alarm | verified | - | live library 1201 sound (30 s) and stop, each confirmed by the station's alarm-tone frame, the siren heard and then silent, T8030 HomeBase 3 fw 3.8.7.4 (the station acknowledges 1201 without a result) |
-| working_mode | declared | - | the T8030 handler builds working_mode_value as 1296 (eufy app 6.1.10) |
+| working_mode | declared | - | the T8030 handler builds working_mode_value as 1296 (eufy app 6.1.40) |
 
 ### Station configuration of T8040 MindBase
 
@@ -722,14 +722,14 @@ Mode tables: action_params (away 1239, home 1225, custom_1 1148, custom_2 1149, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8040 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
+| guard_mode | declared | - | the T8040 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T8040 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T8040 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T8040 over WebRTC, which this library does not implement |
 | mode_delays | unknown | - | the eufy app sends arming_config to a T8040 over WebRTC, which this library does not implement |
 | cross_camera | unknown | - | the eufy app sends device_cross_cam_tracking_swtich to a T8040 over WebRTC, which this library does not implement |
 | cross_camera_groups | unknown | - | the eufy app sends device_cross_cam_tracking_swtich to a T8040 over WebRTC, which this library does not implement |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8040 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8040 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the eufy app sends restart_device to a T8040 over WebRTC, which this library does not implement |
 | sound_alarm | unknown | - | the eufy app sends set_alarm_type to a T8040 over WebRTC, which this library does not implement |
 | working_mode | unknown | - | the eufy app sends working_mode_value to a T8040 over WebRTC, which this library does not implement |
@@ -740,14 +740,14 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T8N00 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
+| guard_mode | declared | - | the T8N00 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T8N00 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T8N00 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T8N00 over WebRTC, which this library does not implement |
 | mode_delays | unknown | - | the eufy app sends arming_config to a T8N00 over WebRTC, which this library does not implement |
 | cross_camera | unknown | - | the eufy app sends device_cross_cam_tracking_swtich to a T8N00 over WebRTC, which this library does not implement |
 | cross_camera_groups | unknown | - | the eufy app sends device_cross_cam_tracking_swtich to a T8N00 over WebRTC, which this library does not implement |
-| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8N00 (eufy app 6.1.10); a house-level cloud feature that sets each member's guard mode |
+| arming_groups | declared | - | the eufy app sets arming_support_arming for a T8N00 (eufy app 6.1.40); a house-level cloud feature that sets each member's guard mode |
 | restart | unknown | - | the eufy app sends restart_device to a T8N00 over WebRTC, which this library does not implement |
 | sound_alarm | unknown | - | the T8N00 thing description declares no set_alarm_type |
 | working_mode | unknown | - | the eufy app sends working_mode_value to a T8N00 over WebRTC, which this library does not implement |
@@ -758,7 +758,7 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 | feature | support | min firmware | source |
 |---|---|---|---|
-| guard_mode | declared | - | the T9000 handler builds arming_selected_mode as 1224 (eufy app 6.1.10), sent over the WebRTC data channel |
+| guard_mode | declared | - | the T9000 handler builds arming_selected_mode as 1224 (eufy app 6.1.40), sent over the WebRTC data channel |
 | custom_modes | unknown | - | the eufy app sends arming_cust_mode_config to a T9000 over WebRTC, which this library does not implement |
 | schedule | unknown | - | the eufy app sends arming_schedule_config to a T9000 over WebRTC, which this library does not implement |
 | mode_tables | unknown | - | the eufy app sends arming_config to a T9000 over WebRTC, which this library does not implement |

@@ -6,7 +6,7 @@ its ``close_live_stream`` is, or None."""
 
 from typing import Final
 
-APP_VERSION: Final = "6.1.10"
+APP_VERSION: Final = "6.1.40"
 
 LIVE_OPEN: Final[dict[str, dict[str, str | None]]] = {
     "T6310": {
