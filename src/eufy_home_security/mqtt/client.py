@@ -115,8 +115,9 @@ class EufyMqttClient:
     background and never logs in (``login=False``): with no usable session the fetch fails
     with :class:`NoCachedSessionError` and the client retries after its back-off, so the
     next login of the consumer brings the connection back. ``on_cloud_error`` receives
-    each cloud error of a certificate fetch. Raises :class:`MissingDependencyError` without
-    the ``mqtt`` extra.
+    each cloud error of a certificate fetch, ``on_connection(connected, device_sns)`` each
+    change of :attr:`connected` with the serials it concerns: up, the devices served now;
+    down, those the last up named. Raises :class:`MissingDependencyError` without the ``mqtt`` extra.
     """
 
     def __init__(
@@ -128,10 +129,14 @@ class EufyMqttClient:
         keepalive: int = KEEPALIVE_SECONDS,
         server_ca_pem: str | None = None,
         on_cloud_error: Callable[[CloudError], None] | None = None,
+        on_connection: Callable[[bool, tuple[str, ...]], None] | None = None,
     ) -> None:
         self._aiomqtt = require_aiomqtt()
         self._cloud = cloud
         self._on_cloud_error = on_cloud_error
+        self._on_connection = on_connection
+        self._up_sns: tuple[str, ...] = ()
+        """The serials the last up of :attr:`connected` named; a down names them."""
         self._region = region
         self._port = port
         self._keepalive = keepalive
@@ -292,8 +297,25 @@ class EufyMqttClient:
     def _end_connection(self) -> None:
         self._connection_task = None
         self._client = None
-        self._connected.clear()
+        self._set_connected(False)
         self._subscribed = set()
+
+    def _set_connected(self, connected: bool) -> None:
+        """Set :attr:`connected`; a change is reported to ``on_connection``."""
+        if self._connected.is_set() is connected:
+            return
+        if connected:
+            self._connected.set()
+            self._up_sns = tuple(self._devices)
+        else:
+            self._connected.clear()
+        device_sns = self._up_sns
+        if self._on_connection is not None:
+            try:
+                self._on_connection(connected, device_sns)
+            except Exception:
+                if self._throttle.should_log("on_connection"):
+                    _LOGGER.exception("MQTT connection callback failed")
 
     def _restart(self) -> None:
         """End the current connection without counting a loss; the run loop reconnects."""
@@ -404,7 +426,7 @@ class EufyMqttClient:
                 self._client = client
                 # Every end of a connection replaces this set: a late answer stays with it.
                 subscribed = self._subscribed
-                self._connected.set()
+                self._set_connected(True)
                 _LOGGER.info("MQTT broker connected for %d device(s)", len(self._devices))
                 subscriber = asyncio.create_task(
                     self._keep_subscribed(client, subscribed), name="eufy-mqtt-subscribe"

@@ -1336,6 +1336,26 @@ class PushChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MqttConnectionChanged:
+    """The broker connection serving ``device_sns`` went up or down.
+
+    Emitted by :class:`~.client.EufySecurity` after
+    :meth:`~.client.EufySecurity.use_mqtt` on every change of one login scope's connection
+    (:meth:`.EufyMqttAccount.add_connection_listener
+    <eufy_home_security.mqtt.account.EufyMqttAccount.add_connection_listener>`); none for
+    the state the account already has when it is handed over. ``device_sns`` names exactly
+    the MQTT devices whose connection changed: up, those the scope serves now; down, those
+    its last up named. Another scope's devices are not named; a device-set change of a scope
+    reconnects it (its devices down, then up). While a device's connection is down a lock
+    command over MQTT waits for it (10 s), then raises
+    :class:`~.exceptions.CommunicationError`.
+    """
+
+    connected: bool
+    device_sns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CredentialsRefreshed:
     """A station's credentials were re-fetched after its session key would not unwrap.
 
@@ -1923,6 +1943,7 @@ type Event = (
     | ConnectionChanged
     | CloudProblem
     | PushChanged
+    | MqttConnectionChanged
     | CredentialsRefreshed
     | AccountMismatch
     | DevicesChanged

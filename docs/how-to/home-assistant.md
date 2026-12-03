@@ -174,7 +174,7 @@ provides where it lives.
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
-| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`. The member's e-mail and phone, MAC addresses and the rest never reach the store | only on `async_discover(refresh=True)`; an entry stored with more fields is reduced on load |
+| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`), dropped once a station of the client or another account serves the lock, or the inclusion leaves it (or the station it is paired to) out. The member's e-mail and phone, MAC addresses and the rest never reach the store | on every device-list fetch (`async_discover(refresh=True)`, the cloud-state refresh, the session probe, a firmware or owner-id refresh), which keeps a lock's kept state while the lock is listed (the newer of it and the fetched copy); the kept state also when it changes; an entry stored with more fields is reduced on load |
 | `push` | FCM credentials, the registered token, recent push ids and guard-mode times | on push start; delivery state written at most 30 s after it changes, and on close |
 | `refresh_attempts` | when the owner id (account-wide) and each station's cipher key were last force-fetched | with those fetches |
 | `throttle` | hold-off end times (requests, logins) and recent login attempts | when the cloud throttles, and on every login |
@@ -310,7 +310,11 @@ the integration is the device list:
   own record (`station.device`, firmware included) and its paired devices. When a
   station's devices change it emits `DevicesChanged(station_sn, added,
   removed, moved)` (serials): reload the entry on it, and never diff device lists in the
-  integration. A refresh that changed nothing emits nothing. A discovery after the first
+  integration. A refresh that changed nothing emits nothing. The hourly cloud-state
+  refresh (`async_refresh_cloud_state()`, below) applies its list to the built stations
+  the same way, so a paired device added, removed or moved arrives within the interval
+  without a discovery; a station that appears in or leaves the list waits for the next
+  `async_discover()`. A discovery after the first
   that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
@@ -454,7 +458,13 @@ A normal HA restart performs no login and no device fetch: `async_login()` and
 station identities and cipher keys. The same holds during a eufy cloud outage or a
 throttle: every entity is built and local control works. Only the FCM push needs the
 cloud to be answering when it starts; `async_start()` logs that failure instead of
-raising, so call it again later to retry the push.
+raising, so call it again later to retry the push. One exception: for a lock no station
+of the client serves (a Wi-Fi lock) the cached list keeps its last state (the last
+reading taken: the fetched copy, a push, its MQTT status report), so `lock_state` reads
+it at once, and `async_start(p2p=True)` starts one device-list fetch to replace it, as
+the eufy app shows its kept record and refreshes its list when it starts. That fetch runs
+beside the stations' start, not before it: a slow or unanswering cloud delays no station
+and does not hold up `async_start()` (see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -727,10 +737,10 @@ A `DataUpdateCoordinator[StationState]` per station:
     a confirmed arm: `station.state` and the next `async_update()` carry the mode the
     station confirmed until a newer cloud snapshot or push reports another one.
     `await eufy.async_refresh_cloud_state()` fetches on request (a "refresh" button);
-    it also refreshes every other station's cloud copy of its settings (see **State**
-    below). The same interval keeps that copy fresh for every station, battery or not,
-    and a station without a copy yet (a list cached by an older version) is fetched once
-    at start.
+    it also refreshes every other station's cloud copy of its settings and its paired
+    devices (see **State** below). The same interval keeps that copy fresh for every
+    station, battery or not, and a station without a copy yet (a list cached by an older
+    version) is fetched once at start.
   - Every command (arm, a setting, a snapshot) **wakes the camera first**: the library
     fetches its device session key (DSK, cached ~1 h) and pokes its rendezvous servers
     so it punches back over the LAN, then connects — the same path the eufy app uses. A
@@ -1860,7 +1870,17 @@ MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for b
 account's connection, so it holds while the account starts or after a failed start, and
 a command then raises `CommunicationError`. A lock paired to a station the inclusion
 leaves out is writable on neither path. Give the `lock` entity lock and unlock where
-`writable`, and make it read-only otherwise.
+`writable`, and make it read-only otherwise. The account's connections are reported after
+`eufy.use_mqtt(account)` as `MqttConnectionChanged(connected, device_sns)`, once per change
+of one login scope's connection, naming exactly the locks whose connection changed (up:
+those the scope serves now; down: those its last up named); a lock of another scope is not
+named. None is emitted for the state the account already has when handed over, so read
+`account.client_for(sn).connected` then. Availability of an MQTT lock can follow it: set
+the serials in `device_sns` to `connected`, and leave the other locks as they are. Adding
+or removing a lock of a scope reconnects that scope with a new certificate (its locks
+`False`, then `True` within seconds), and a drop that reconnects within seconds also emits
+`False` then `True`; a short grace before marking a lock unavailable is the integration's
+choice, as for a station's `ConnectionChanged`.
 
 `await eufy.async_lock(device_sn)` / `async_unlock(device_sn)` send the command over that
 path and return the `LockState` once the lock reports the asked state, never on an
@@ -1957,8 +1977,18 @@ serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_sta
 the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
 reports, with `LockStateChanged.station_sn` None (none for a lock another account serves:
 `served_by` `other_account` below, nor for a lock paired to a station the inclusion leaves
-out). A lock that is its own station takes its MQTT status
-reports into its station's reading.
+out). The cached device list keeps such a lock's last reading taken as its lock-state
+parameter (the fetched copy, or the newer push or MQTT status report written into it, as
+the eufy app writes each status into its record), so after a warm start `eufy.lock_state`
+reads it at once: `source` `cloud`, `observed_at` the value's time, and
+`eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
+starts one fetch of the list beside the stations' start (not awaited) when no list was
+fetched in this run, and the fetched copy replaces that state unless the kept one is newer;
+the loop then refreshes it every `cloud_state_refresh`
+seconds as it does a station's copy (also on an account without any station); an account
+without such a lock fetches nothing more at start. A cache written by an older version
+keeps no state for the lock: `lock_state` is None until that fetch. A lock that is its own
+station takes its MQTT status reports into its station's reading.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`
@@ -2200,9 +2230,9 @@ wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
 hardware does not override it. The grades read the firmware of the device list last
-applied: `async_discover()` takes the records of each built station and its paired
-devices, the cloud-state refresh (`async_refresh_cloud_state()`, also on its timer) the
-station's own record. A standalone camera's firmware, or a station's, which decides for
+applied: `async_discover()` and the cloud-state refresh (`async_refresh_cloud_state()`,
+also on its timer) take the records of each built station and its paired devices. A
+standalone camera's firmware, or a station's, which decides for
 its paired devices, can move a device onto WebRTC, so read the grades again after
 either; until one runs, the grade and the refusal follow the older firmware together.
 `profile_for_serial(...).support(
@@ -3972,7 +4002,9 @@ throttle, claims and inclusion — to a `FakeCloud` and loopback `FakeStation`s,
 can prove what a boundary mock cannot:
 
 - **A warm restart makes no cloud call:** build with `warm_store(...)` and assert
-  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()`.
+  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()` (when
+  the list holds a lock no station serves, `async_start()` starts one list fetch beside it,
+  its `"devices"` and `"houses"` calls: wait for them before asserting).
 - **A first setup:** start from `MemoryStore()` instead.
 - **Repair flows:** set `cloud.login_error = LoginLimitedError(retry_after=…)`; the
   hold-off is recorded, so `async_cloud_status()` agrees with the error.

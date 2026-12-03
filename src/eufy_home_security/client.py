@@ -29,7 +29,7 @@ from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate
 from .cloud.status import CloudStatus, DeviceListSource
-from .devices.locks import LockReading, LockState
+from .devices.locks import STATE_CODES, LockReading, LockState
 from .devices.model_settings import (
     Setting,
     bundled_codes,
@@ -57,6 +57,8 @@ from .events import (
     GuardModeChanged,
     GuardModeOrigin,
     GuardModeTracker,
+    LockStateChanged,
+    MqttConnectionChanged,
     PushChanged,
     PushPictureSource,
     SecurityEvent,
@@ -533,8 +535,15 @@ class EufySecurity:
         self.listed_devices: Mapping[str, CloudDevice] = MappingProxyType({})
         self._mqtt_locks: MqttLocks | None = None
         self._mqtt_unlisten: Callable[[], None] | None = None
+        self._mqtt_unwatch: Callable[[], None] | None = None
         # The lock state of listed locks no built station serves.
         self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
+        self._bus.subscribe(self._on_listed_lock_state)
+        self._kept_unsaved = False
+        """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
+        self._list_fetched = False
+        """A device list was fetched whole in this run (a discovery's, a cloud-state
+        refresh's), so the listed locks' copies are not only the cached ones."""
         # Built stations the last discovery's list did not name (reported once each).
         self._unlisted: frozenset[str] = frozenset()
         self._discovered = False
@@ -789,7 +798,8 @@ class EufySecurity:
         first = not self._discovered
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
-        self.listed_devices = MappingProxyType({d.device_sn: d for d in devices})
+        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        self._set_listed_devices({d.device_sn: d for d in devices})
         self._closed = False
         mqtt_locks = await _mqtt_locks(devices)
         candidates, children, self.skipped_devices, skipped = _group(
@@ -826,15 +836,12 @@ class EufySecurity:
         self._not_served = frozenset(d.device_sn for d in candidates if d.device_sn not in served)
         on_demand_stations = await asyncio.to_thread(_load_settings, devices)
         await self._async_scan_models(devices, refresh=refresh or rescan_regions)
+        built_now = frozenset(self.stations)
+        self._apply_to_built_stations(candidates, children)
         for device in candidates:
             serial = device.device_sn
             sub_devices = tuple(children.get(serial, ()))
-            if serial in self.stations:
-                # Already built: its paired devices follow the list in place (DevicesChanged).
-                self.stations[serial].update_sub_devices(sub_devices)
-                self.stations[serial].apply_cloud_device(device)
-                continue
-            if serial not in served or serial in self.remote_stations:
+            if serial in built_now or serial not in served or serial in self.remote_stations:
                 continue
             if self._reach(serial) is Reach.REMOTE:
                 self.remote_stations[serial] = RemoteStation(device=device, sub_devices=sub_devices)
@@ -857,8 +864,32 @@ class EufySecurity:
             self._unsubs.append(station.subscribe(self._on_station_event))
         await self._forget_link_paths({d.device_sn for d in candidates})
         self._listed_locks.refresh()
+        await self._save_kept_lock_states()
         self._report_stations_changed(first, built, candidates)
         return list(self.stations.values())
+
+    def _set_listed_devices(self, devices: Mapping[str, CloudDevice]) -> None:
+        """Take ``devices`` as :attr:`listed_devices`: the one place a device list (a
+        discovery's, a cloud-state refresh's) replaces the listed records, before the built
+        stations take theirs."""
+        self.listed_devices = MappingProxyType(dict(devices))
+
+    def _apply_to_built_stations(
+        self, candidates: Iterable[CloudDevice], children: Mapping[str, Sequence[CloudDevice]]
+    ) -> int:
+        """Apply a device list (:func:`_group`'s stations and their paired devices) to each
+        built station: its paired devices follow the list in place
+        (:meth:`Station.update_sub_devices`, :class:`~.events.DevicesChanged`), then its own
+        record (:meth:`Station.apply_cloud_device`). Returns how many station values were
+        news. A station not built yet is left to :meth:`async_discover`."""
+        news = 0
+        for device in candidates:
+            station = self.stations.get(device.device_sn)
+            if station is None:
+                continue
+            station.update_sub_devices(tuple(children.get(device.device_sn, ())))
+            news += station.apply_cloud_device(device)
+        return news
 
     def _station_session(
         self, device: CloudDevice, sub_devices: tuple[CloudDevice, ...], *, on_demand: bool
@@ -1512,7 +1543,9 @@ class EufySecurity:
         reports are dropped. Each command reads the
         account's user id and display name when it is sent, so this may come before the
         login. A cloud error of the account's certificate fetch (which never logs in) is
-        reported as :class:`~.events.CloudProblem` (``station_sn`` None).
+        reported as :class:`~.events.CloudProblem` (``station_sn`` None), each change of a
+        scope's broker connection as :class:`~.events.MqttConnectionChanged` naming the
+        devices it concerns.
         """
         if self._mqtt_locks is not None:
             self._mqtt_locks.close()
@@ -1520,8 +1553,12 @@ class EufySecurity:
         if self._mqtt_unlisten is not None:
             self._mqtt_unlisten()
             self._mqtt_unlisten = None
+        if self._mqtt_unwatch is not None:
+            self._mqtt_unwatch()
+            self._mqtt_unwatch = None
         if account is not None:
             self._mqtt_unlisten = account.add_cloud_error_listener(self._on_mqtt_cloud_error)
+            self._mqtt_unwatch = account.add_connection_listener(self._on_mqtt_connection)
             from .mqtt.locks import MqttLocks  # noqa: PLC0415 - the optional extra's module
 
             self._mqtt_locks = MqttLocks(
@@ -1533,6 +1570,9 @@ class EufySecurity:
 
     def _on_mqtt_cloud_error(self, error: CloudError) -> None:
         self._cloud_failed(error, None)
+
+    def _on_mqtt_connection(self, connected: bool, device_sns: tuple[str, ...]) -> None:
+        self._bus.emit(MqttConnectionChanged(connected=connected, device_sns=device_sns))
 
     def _listed_device(self, device_sn: str) -> CloudDevice | None:
         return self.listed_devices.get(device_sn)
@@ -1550,6 +1590,49 @@ class EufySecurity:
             for d in self._unserved_devices()
             if not self._served_elsewhere(d) and not self._is_left_out(d)
         ]
+
+    def _copy_locks(self) -> list[CloudDevice]:
+        """The listed locks whose state the client reads from the device list's copy
+        (:meth:`_listed_lock_devices` whose model names a lock-state parameter): a lock no
+        station of this client serves."""
+        return [
+            d for d in self._listed_lock_devices() if self._listed_locks.param_of(d) is not None
+        ]
+
+    def _on_listed_lock_state(self, event: Event) -> None:
+        if isinstance(event, LockStateChanged) and event.station_sn is None:
+            self._keep_lock_states()
+
+    def _keep_lock_states(self) -> None:
+        """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached device
+        list as its lock-state parameter (its code and time), as the eufy app writes each status it
+        receives into the lock's record: a warm start reads it at once. Every fetched list keeps it,
+        the newer of it and the list's copy (:meth:`~.storage.SessionCache.set_devices`). A listed
+        device that is no longer such a lock (paired to a built station now, served by another
+        account, or left out by the inclusion, itself or with the station it is paired to) has its
+        kept state dropped. In the store with the next save (the next fetch,
+        :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
+        locks = self._copy_locks()
+        kept = {d.device_sn for d in locks}
+        for serial in self.listed_devices:
+            if serial not in kept and self.cache.drop_device_params(serial):
+                self._kept_unsaved = True
+        for device in locks:
+            param = self._listed_locks.param_of(device)
+            reading = self._listed_locks.taken(device.device_sn)
+            code = None if reading is None else STATE_CODES.get(reading.state)
+            if param is None or code is None or reading is None:
+                continue
+            if self.cache.set_device_param(device.device_sn, param, str(code), reading.observed_at):
+                self._kept_unsaved = True
+
+    async def _save_kept_lock_states(self) -> None:
+        """:meth:`_keep_lock_states`, saved when it changed what the fetch saved (a reading
+        the merge of the fetched list did not give: a lock kept for the first time)."""
+        self._keep_lock_states()
+        if self._kept_unsaved:
+            self._kept_unsaved = False
+            await self.cache.async_save()
 
     def _is_left_out(self, device: CloudDevice) -> bool:
         """Whether ``device``'s station (or itself) is one the inclusion leaves out."""
@@ -1904,19 +1987,26 @@ class EufySecurity:
         self._cloud_succeeded()
 
     async def async_refresh_cloud_state(self) -> int:
-        """Fetch the device list and apply each station's entry
-        (:meth:`Station.apply_cloud_device`): an on-demand station's state, every
-        station's cloud copy of its settings; the entries of :attr:`listed_devices` it
-        names are replaced by the fresh ones (a lock no station serves reads its state
-        from there). Returns how many station values were news; wakes no station and
-        fetches nothing without a station.
+        """Fetch the device list and apply it to each built station as
+        :meth:`async_discover` does: its paired devices (:meth:`Station.update_sub_devices`:
+        a device added, removed or moved emits :class:`~.events.DevicesChanged`, a changed
+        record is taken) and its own entry (:meth:`Station.apply_cloud_device`: an on-demand
+        station's state, every station's cloud copy of its settings). The entries of
+        :attr:`listed_devices` it names are replaced by the fresh ones (a lock no station
+        serves reads its state from there), a built station's new paired devices are added
+        and those that left its list dropped; a station that appears in or leaves the list
+        waits for the next :meth:`async_discover`. Returns how many station values were
+        news; wakes no station and fetches nothing without a station or such a lock
+        (:meth:`_copy_locks`).
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
-        station, and once at start when a station has no cloud copy yet. A cloud failure is raised here, and in that loop
-        reported as a :class:`~.events.CloudProblem` and retried at the next interval.
+        station or such a lock, and once at start when a station has no cloud copy yet or
+        no list was fetched in this run for such a lock (see :meth:`_start_cloud_state`), as
+        the eufy app refreshes its device list when it starts. A
+        cloud failure is raised here, and in that loop reported as a
+        :class:`~.events.CloudProblem` and retried at the next interval.
         """
-        stations = dict(self.stations)
-        if not stations:
+        if not self.stations and not self._copy_locks():
             return 0
         await self._ensure_cache_loaded()
         try:
@@ -1925,40 +2015,60 @@ class EufySecurity:
             self._cloud_failed(err, None)
             raise
         self._cloud_succeeded()
-        news = sum(
-            stations[d.device_sn].apply_cloud_device(d) for d in devices if d.device_sn in stations
-        )
+        await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
+        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
         listed = self.listed_devices
+        fetched = {d.device_sn for d in devices}
+        # A device that left a built station's list goes with it; a station itself, and a
+        # device no built station holds, stays until the next discovery.
+        kept = {
+            sn: d
+            for sn, d in listed.items()
+            if sn in fetched or sn in self.stations or d.station_sn not in self.stations
+        }
         fresh = {d.device_sn: d for d in devices if d.device_sn in listed}
-        self.listed_devices = MappingProxyType({**listed, **fresh})
+        paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
+        self._set_listed_devices({**kept, **fresh, **paired})  # before any DevicesChanged
+        news = self._apply_to_built_stations(candidates, children)
         self._listed_locks.refresh()  # the locks no station serves read the fresh copy
-        _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(stations), news)
+        await self._save_kept_lock_states()
+        _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news
 
     async def _start_cloud_state(self) -> None:
-        """Start the cloud-state loop once, when there is a station.
+        """Start the cloud-state loop once, when there is a station or a lock no station
+        serves (:meth:`_copy_locks`).
 
-        Every station takes the settings its dump lacks from the device list, and a
-        station reached on demand its whole state; the loop refreshes that copy every
-        ``cloud_state_refresh`` seconds. An on-demand station without any state yet (a
-        cold cache), or a station without a cloud copy (a list cached without station
-        parameters), is fetched before this returns, so a first ``async_update()`` finds
-        state instead of waking the device; otherwise the cached snapshot serves until
-        the first interval ends.
+        Every station takes the settings its dump lacks from the device list, a station
+        reached on demand its whole state, and such a lock its lock state; the loop
+        refreshes that copy every ``cloud_state_refresh`` seconds. An on-demand station
+        without any state yet (a cold cache), or a station without a cloud copy (a list
+        cached without station parameters), is fetched before this returns, so a first
+        ``async_update()`` finds state instead of waking the device. Such a lock whose list
+        was not fetched in this run (its state is the cached one, or none) is fetched by the
+        loop's first round at once, as the eufy app refreshes its list when it starts,
+        beside the stations' start: its kept state serves meanwhile. Otherwise the cached
+        snapshot serves until the first interval ends.
         """
         if self._cloud_state_task is not None and not self._cloud_state_task.done():
             return
-        if not self.stations:
+        locks = self._copy_locks()
+        if not self.stations and not locks:
             return
         on_demand = [s for s in self.stations.values() if s.connects_on_demand]
         no_copy = [s for s in self.stations.values() if not s.has_cloud_copy]
+        fetch_first = bool(locks) and not self._list_fetched
         if no_copy or any(s.state is None for s in on_demand):
             await self._refresh_cloud_state_logged()
+            fetch_first = False
         self._cloud_state_task = asyncio.get_running_loop().create_task(
-            self._refresh_cloud_state_every(), name="eufy-cloud-state"
+            self._refresh_cloud_state_every(first=fetch_first), name="eufy-cloud-state"
         )
 
-    async def _refresh_cloud_state_every(self) -> None:
+    async def _refresh_cloud_state_every(self, *, first: bool = False) -> None:
+        if first:
+            await self._refresh_cloud_state_logged()
         while True:
             await asyncio.sleep(self._cloud_state_refresh)
             await self._refresh_cloud_state_logged()
@@ -2467,6 +2577,8 @@ def _group(
     devices: list[CloudDevice],
     rtc_skip: Callable[[CloudDevice], SkipReason | None],
     mqtt: Collection[str],
+    *,
+    log: bool = True,
 ) -> tuple[
     list[CloudDevice], dict[str, list[CloudDevice]], tuple[SkippedDevice, ...], frozenset[str]
 ]:
@@ -2483,6 +2595,7 @@ def _group(
     (they are orphans). A device that is its own parent but has no P2P id is no station
     and is left out quietly. A device of ``mqtt`` (the locks the client serves over MQTT)
     that is no station and paired to no station of the list is neither a child nor skipped.
+    Without ``log`` nothing is logged (a refresh that leaves the skip report to discovery).
     """
     skipped: list[SkippedDevice] = []
     skipped_serials: set[str] = set()
@@ -2491,7 +2604,7 @@ def _group(
         label = redact_serial(device.device_sn) if device.device_sn else "empty"
         skipped.append(SkippedDevice(label, reason))
         skipped_serials.add(device.device_sn)
-        if not _SKIP_THROTTLE.should_log((reason, device.device_sn)):
+        if not log or not _SKIP_THROTTLE.should_log((reason, device.device_sn)):
             return
         if reason in ("webrtc_only", "rtc_unavailable") and not device.is_station:
             level, why = logging.INFO, "its station is reached only over the eufy app's WebRTC"

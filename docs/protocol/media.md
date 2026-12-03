@@ -389,8 +389,8 @@ The eufy app decides per device, for live view, talkback and commands alike, fro
 same rule for every device (`app_uses_webrtc`, `Station.app_uses_webrtc`), from data
 `scripts/gen_webrtc_routing.py` generates (`devices/_webrtc_routing_data.py`).
 `Station.app_uses_webrtc` reads the firmware of the device list the client applied last:
-the station's own record from every list (`async_discover`, `async_refresh_cloud_state`),
-its paired devices' from `async_discover`.
+the station's own record and its paired devices' from every list (`async_discover`,
+`async_refresh_cloud_state`).
 
 1. A device paired to a station on the account reads the station's `is_connect_webrtc`
    first: no such property or 0 means P2P; 2 means WebRTC; 1 means P2P unless the station
