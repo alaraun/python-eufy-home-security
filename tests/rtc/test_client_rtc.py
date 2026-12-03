@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -17,6 +18,7 @@ from eufy_home_security.devices.station_config_support import StationFeature
 from eufy_home_security.devices.support import Support
 from eufy_home_security.events import ConnectionChanged, Event, SecurityEvent
 from eufy_home_security.exceptions import UnsupportedError
+from eufy_home_security.images import ImageSource
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p.session import CommandOutcome
@@ -240,6 +242,58 @@ async def test_a_scalar_setting_is_written_over_webrtc_and_reads_back(  # noqa: 
     assert [(t, h) for t, h, _ in fake.commands if t == command] == [(command, channel)]
     assert fake.station.ecb_received == [(command, channel, wire)]
     assert dump.devices[channel][command] == str(wire)
+
+
+async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_only(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    """The WebRTC link carries no media: the trigger frame and the live image are not
+    offered and refused before anything is sent; the thumbnail (history and still over
+    the data channel) is offered and served."""
+    today = datetime.now().astimezone()
+    record_id = int(today.strftime("%Y%m%d") + "00034")  # a record of today
+    fake.station.rows = [
+        {
+            "record_id": record_id,
+            "device_sn": RTC_CAMERA_SN,
+            "station_sn": RTC_STATION_SN,
+            "start_time": today.strftime("%Y-%m-%d 00:00:01"),
+            "storage_type": 5,
+            "thumb_path": "/zx/rec.jpg",
+            "storage_path": "/zx/rec.zxvideo",
+        }
+    ]
+    fake.station.images["/zx/rec.jpg"] = b"\xff\xd8thumbnail"
+    eufy = client(rtc=True)
+    events: list[Event] = []
+    eufy.subscribe(events.append)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        await eufy.async_start(push=False)
+        station = eufy.stations[RTC_STATION_SN]
+        sources = station.image_sources(RTC_CAMERA_SN)
+        sent = len(fake.commands)
+        with pytest.raises(UnsupportedError, match="WebRTC"):
+            await station.async_camera_image(RTC_CAMERA_SN, ImageSource.TRIGGER_FRAME)
+        fake.station.push_camera_event(3102)
+        await _wait_until(lambda: any(isinstance(e, SecurityEvent) for e in events))
+        event = next(e for e in events if isinstance(e, SecurityEvent))
+        with pytest.raises(UnsupportedError, match="WebRTC"):
+            await station.async_event_image(event, ImageSource.TRIGGER_FRAME)
+        refused_sent = fake.commands[sent:]
+        async with asyncio.timeout(10):
+            image = await station.async_camera_image(RTC_CAMERA_SN, ImageSource.THUMBNAIL)
+    finally:
+        await eufy.async_close()
+
+    assert sources == (ImageSource.THUMBNAIL,)
+    assert refused_sent == []
+    assert (image.source, image.data, image.record_id) == (
+        ImageSource.THUMBNAIL,
+        b"\xff\xd8thumbnail",
+        record_id,
+    )
 
 
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00"])

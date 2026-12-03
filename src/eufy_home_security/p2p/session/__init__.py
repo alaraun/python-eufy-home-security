@@ -725,6 +725,14 @@ class StationSession:
         return connect_type(self.serial, self.serial) is ConnectType.SINGLE
 
     @property
+    def carries_media(self) -> bool:
+        """Whether this session's link carries media: live video, a recording's download
+        or playback, and so a recording's trigger frame. True on the P2P link; False on a
+        WebRTC station link, whose media call is not implemented (its media requests raise
+        :class:`UnsupportedError` before anything is sent)."""
+        return self._p2p_link is not None
+
+    @property
     def tags_live_camera(self) -> bool:
         """Whether this station's live frames name the streaming camera (subheader byte 2)
         and a frame for another camera is dropped: a HomeBase (serial ``T80…``), as in the
@@ -2676,7 +2684,7 @@ class StationSession:
         Raises what the recording's open raises (see :meth:`async_open_recording`),
         and :class:`DeviceTimeoutError` when the recording ends before a keyframe.
         """
-        self._require_p2p("a recording's frame")  # media rides the P2P link only
+        self._require_media("a recording's frame")
         return await self._budget.trigger_frame(
             path,
             channel,
@@ -2839,7 +2847,7 @@ class StationSession:
         (:func:`~..media.media_key_type_for`; :meth:`~...station.Station.async_open_live`
         picks it so). The station protects the stream for the key it is offered.
         """
-        self._require_p2p("live video")  # media rides the P2P link only
+        self._require_media("live video")
         return await self._media_slot.open_live(
             channel,
             first_frame_timeout=_or(first_frame_timeout, MEDIA_LIVE_FIRST_FRAME_TIMEOUT),
@@ -2883,7 +2891,7 @@ class StationSession:
         standalone device raises :class:`UnsupportedError` before anything is sent.
         ``e2e_key`` is as for :meth:`async_open_recording`.
         """
-        self._require_p2p("a recording download")  # media rides the P2P link only
+        self._require_media("a recording download")
         return await self._budget.download_recording(
             path,
             channel,
@@ -2920,7 +2928,7 @@ class StationSession:
         :meth:`async_download_recording` raises; ``e2e_key`` is as for
         :meth:`async_open_recording`.
         """
-        self._require_p2p("a recording's playback")  # media rides the P2P link only
+        self._require_media("a recording's playback")
         return await self._budget.play_recording(
             path,
             channel,
@@ -2984,7 +2992,7 @@ class StationSession:
         Without it, a recording found end-to-end encrypted holds its records while the
         key is fetched (see ``docs/protocol/media.md``).
         """
-        self._require_p2p("a recording")  # media rides the P2P link only
+        self._require_media("a recording")
         return await self._media_slot.open_recording(
             path,
             channel,
@@ -3883,6 +3891,12 @@ class StationSession:
     def _p2p(self) -> P2PLink:
         """The P2P link; :class:`UnsupportedError` on another link (:meth:`_require_p2p`)."""
         return self._require_p2p("a P2P-only operation")
+
+    def _require_media(self, what: str) -> None:
+        """Raise :class:`UnsupportedError` naming the media request ``what`` when the
+        session's link carries no media (:attr:`carries_media`)."""
+        if not self.carries_media:
+            raise UnsupportedError(f"{what} is not sent over this station's WebRTC link")
 
     def _require_p2p(self, what: str) -> P2PLink:
         """The P2P link, else :class:`UnsupportedError` naming ``what``: the session's link

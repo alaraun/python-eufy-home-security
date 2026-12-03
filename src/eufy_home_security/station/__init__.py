@@ -141,6 +141,7 @@ from ..exceptions import (
     UnsupportedError,
 )
 from ..images import (
+    IMAGE_SOURCES,
     JPEG_CONTENT_TYPE,
     CameraImage,
     ImageSource,
@@ -3382,17 +3383,12 @@ class Station:
         Each source fails on its own: a consumer that wants "the thumbnail at once, then
         the HD frame" calls it twice. Raises what the underlying call raises, and
         :class:`~..exceptions.UnsupportedError` before anything is sent for an event of
-        another station, naming no paired camera, a trigger frame of a standalone
-        device, or (thumbnail) a still that is not a plain JPEG.
+        another station, naming no paired camera, a source :meth:`image_sources` does
+        not list for the camera, or (thumbnail) a still that is not a plain JPEG.
         """
         self._require_own_event(event)
         device_sn, channel = self._event_camera(event)
-        if source is ImageSource.TRIGGER_FRAME and self.session.standalone:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
-                "so there is no trigger frame (use THUMBNAIL or LIVE)",
-                device_sn=device_sn,
-            )
+        self._refuse_source(device_sn, source)
         if source is ImageSource.THUMBNAIL:
             still = await self.async_event_thumbnail(event)
             if not still.is_image:
@@ -3415,21 +3411,39 @@ class Station:
         return await self._live_image(device_sn, channel, full_resolution=full_resolution)
 
     def image_sources(self, device_sn: str) -> tuple[ImageSource, ...]:
-        """The :class:`~..images.ImageSource` values :meth:`async_camera_image` can serve
-        for ``device_sn``: all three behind a station; on a standalone device
-        ``THUMBNAIL`` and ``LIVE``, since it lists no recordings (no trigger frame).
-        ``LIVE`` only where the library sends the device a live open: not where the open is
-        refused (:meth:`live_support` is then ``UNKNOWN`` with the reason). Offer only
-        these."""
+        """The :class:`~..images.ImageSource` values :meth:`async_camera_image` and
+        :meth:`async_event_image` can serve for ``device_sn``: all three behind a station
+        reached over P2P; on a standalone device ``THUMBNAIL`` and ``LIVE``, since it lists
+        no recordings (no trigger frame). ``LIVE`` only where the library sends the device
+        a live open: not where the open is refused (:meth:`live_support` is then
+        ``UNKNOWN`` with the reason). On a station whose session link carries no media (a
+        WebRTC station link, :attr:`~..p2p.session.StationSession.carries_media`) neither
+        ``TRIGGER_FRAME`` nor ``LIVE`` (:attr:`~..images.ImageSourceInfo.needs_media`):
+        ``THUMBNAIL`` alone. Offer only these; the others raise
+        :class:`~..exceptions.UnsupportedError` before anything is sent."""
         self.channel_for(device_sn)  # raises for a device not paired here
-        sources = (
-            (ImageSource.THUMBNAIL, ImageSource.LIVE)
-            if self.session.standalone
-            else tuple(ImageSource)
-        )
-        if self._live_refusal(device_sn) is not None:
-            return tuple(s for s in sources if s is not ImageSource.LIVE)
-        return sources
+        return tuple(s for s in ImageSource if self._source_refusal(device_sn, s) is None)
+
+    def _source_refusal(self, device_sn: str, source: ImageSource) -> str | None:
+        """Why this station serves no ``source`` image of ``device_sn``, or None when it
+        does: the one decision behind :meth:`image_sources` and the image calls' refusals.
+        A standalone device lists no recordings; a live image needs a live open
+        (:meth:`_live_refusal`); a source that rides media needs a link that carries it."""
+        if source is ImageSource.TRIGGER_FRAME and self.session.standalone:
+            return (
+                f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
+                "so there is no trigger frame (use THUMBNAIL or LIVE)"
+            )
+        if source is ImageSource.LIVE and (reason := self._live_refusal(device_sn)) is not None:
+            return reason
+        if IMAGE_SOURCES[source].needs_media and not self.session.carries_media:
+            return f"a {source} image needs media, which this station's WebRTC link does not carry"
+        return None
+
+    def _refuse_source(self, device_sn: str, source: ImageSource) -> None:
+        """Raise ``UnsupportedError`` with :meth:`_source_refusal`'s reason; nothing is sent."""
+        if (reason := self._source_refusal(device_sn, source)) is not None:
+            raise UnsupportedError(reason, device_sn=device_sn)
 
     async def async_camera_image(
         self,
@@ -3464,7 +3478,8 @@ class Station:
         after the first keyframe, and the largest size's keyframe is returned; the
         camera stays awake that long.
 
-        Raises :class:`~..exceptions.UnsupportedError` for a device not paired here, and
+        Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a
+        source :meth:`image_sources` does not list for it (before anything is sent), and
         :class:`~..exceptions.RecordNotFoundError` when the history holds no event of the
         camera with that media in the window (for example after a format).
         """
@@ -3475,12 +3490,13 @@ class Station:
         if source is not ImageSource.TRIGGER_FRAME and keyframe_number != 1:
             raise ValueError("keyframe_number requires TRIGGER_FRAME source")
         channel = self.channel_for(device_sn)
+        self._refuse_source(device_sn, source)
         if source is ImageSource.LIVE:
             return await self._live_image(
                 device_sn, channel, wait=wait, full_resolution=full_resolution
             )
         if self.session.standalone:
-            return await self._standalone_image(device_sn, source)
+            return await self._standalone_image(device_sn)
         row = await self._newest_camera_record(device_sn, source, days)
         if source is ImageSource.THUMBNAIL:
             still = await self.async_fetch_still(cast(str, row.thumb_path))
@@ -3555,15 +3571,9 @@ class Station:
         except (ZoneInfoNotFoundError, ValueError):
             return None
 
-    async def _standalone_image(self, device_sn: str, source: ImageSource) -> CameraImage:
+    async def _standalone_image(self, device_sn: str) -> CameraImage:
         """A standalone device's thumbnail: its newest still by the event-count query
         (10013), which it answers where it does not answer the history list."""
-        if source is not ImageSource.THUMBNAIL:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
-                "so there is no trigger frame (use THUMBNAIL or LIVE)",
-                device_sn=device_sn,
-            )
         summary = await self.session.async_event_summary(device_sn)
         if summary.newest_still is None:
             raise RecordNotFoundError(

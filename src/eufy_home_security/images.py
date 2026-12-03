@@ -66,6 +66,10 @@ class ImageSourceInfo:
     """Whether it wakes a battery camera (spends its battery)."""
     needs_recording: bool
     """Whether it needs an event with a stored recording."""
+    needs_media: bool
+    """Whether it rides the link's media (live video, a recording's playback): a station
+    whose session link carries none (:attr:`~.p2p.session.StationSession.carries_media`,
+    a WebRTC station link) cannot serve it."""
     typical_seconds: float
     """Time to the image on a HomeBase 3 over LAN, without decoding (order of magnitude:
     thumbnail 0.4 s, trigger frame 1.1-1.4 s)."""
@@ -80,6 +84,7 @@ IMAGE_SOURCES: Final[dict[ImageSource, ImageSourceInfo]] = {
         content_type=JPEG_CONTENT_TYPE,
         wakes_camera=False,
         needs_recording=False,
+        needs_media=False,
         typical_seconds=0.5,
         support=Support.VERIFIED,
     ),
@@ -89,6 +94,7 @@ IMAGE_SOURCES: Final[dict[ImageSource, ImageSourceInfo]] = {
         content_type=HEVC_CONTENT_TYPE,
         wakes_camera=False,
         needs_recording=True,
+        needs_media=True,
         typical_seconds=1.5,
         support=Support.VERIFIED,
     ),
@@ -98,6 +104,7 @@ IMAGE_SOURCES: Final[dict[ImageSource, ImageSourceInfo]] = {
         content_type=HEVC_CONTENT_TYPE,
         wakes_camera=True,
         needs_recording=False,
+        needs_media=True,
         typical_seconds=5.0,
         support=Support.VERIFIED,
     ),
