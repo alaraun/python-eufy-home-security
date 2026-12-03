@@ -722,6 +722,99 @@ async def test_unserved_devices_leave_out_every_device_of_a_built_station() -> N
             await eufy.async_close()
 
 
+def lock_state_param(value: str, at: float) -> dict[str, Any]:
+    """A Wi-Fi lock's device-list lock-state parameter (6000) with its update time."""
+    return {"param_type": 6000, "param_value": value, "update_time": at}
+
+
+async def test_a_station_less_lock_reads_its_state_after_a_warm_start() -> None:
+    """A warm start lists a lock no station serves from the cache, which keeps no lock
+    state: the start fetches the device list once for it, and the loop refreshes it on the
+    interval as it does a station's copy."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        cloud_state_refresh=0.2,
+    )
+    try:
+        await eufy.async_discover()
+        assert eufy.device_list_source == "cache"
+        assert eufy.lock_state(WIFI_LOCK_SN) is None
+        assert "devices" not in cloud.calls
+        await eufy.async_start(push=False)
+        assert cloud.calls.count("devices") == 1  # at start, not after the interval
+        reading = eufy.lock_state(WIFI_LOCK_SN)
+        assert reading is not None
+        assert (reading.state, reading.source) == (LockState.LOCKED, LockStateSource.CLOUD)
+        lock["params"] = [lock_state_param("3", 1_700_000_100.0)]
+        async with asyncio.timeout(5):
+            while (r := eufy.lock_state(WIFI_LOCK_SN)) is None or r.state is not LockState.UNLOCKED:
+                await asyncio.sleep(0.05)
+        assert cloud.calls.count("devices") >= 2
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_station_less_lock_with_a_reading_waits_for_the_interval() -> None:
+    """A lock no station serves that already has its state starts the loop without a
+    fetch at start."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=MemoryStore(), cloud=cloud, cloud_state_refresh=0.2
+    )
+    try:
+        await eufy.async_discover(refresh=True)
+        assert eufy.lock_state(WIFI_LOCK_SN) is not None
+        cloud.calls.clear()
+        await eufy.async_start(push=False)
+        assert "devices" not in cloud.calls
+        async with asyncio.timeout(5):
+            while "devices" not in cloud.calls:
+                await asyncio.sleep(0.05)
+    finally:
+        await eufy.async_close()
+
+
+@pytest.mark.parametrize(
+    ("devices", "include"),
+    [
+        pytest.param([MQTT_CHIME], None, id="mqtt-device-no-lock"),
+        pytest.param([{"device_sn": VACUUM_SN, "device_type": 0}], None, id="unserved-no-lock"),
+        pytest.param(
+            [station_device(SHED_SN, name="Shed"), wifi_lock(SHED_LOCK_SN, station_sn=SHED_SN)],
+            {OTHER_STATION_SN: Reach.LOCAL},
+            id="lock-left-out",
+        ),
+    ],
+)
+async def test_a_warm_start_without_a_station_or_station_less_lock_fetches_nothing(
+    devices: list[dict[str, Any]], include: dict[str, Reach] | None
+) -> None:
+    """Without a station and without a lock that reads its state from the device list (a
+    device that is no lock, or a lock of a station the inclusion leaves out), neither the
+    start nor a cloud-state refresh fetches the list."""
+    cloud = FakeCloud(devices=devices)
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        include=include,
+        cloud_state_refresh=0.05,
+    )
+    try:
+        await eufy.async_discover()
+        await eufy.async_start(push=False)
+        assert await eufy.async_refresh_cloud_state() == 0
+        await asyncio.sleep(0.2)
+        assert "devices" not in cloud.calls
+    finally:
+        await eufy.async_close()
+
+
 @pytest.mark.parametrize(
     ("rtc_inputs", "reason"),
     [

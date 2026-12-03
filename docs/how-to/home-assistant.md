@@ -454,7 +454,10 @@ A normal HA restart performs no login and no device fetch: `async_login()` and
 station identities and cipher keys. The same holds during a eufy cloud outage or a
 throttle: every entity is built and local control works. Only the FCM push needs the
 cloud to be answering when it starts; `async_start()` logs that failure instead of
-raising, so call it again later to retry the push.
+raising, so call it again later to retry the push. One exception: the cached list keeps
+no lock state for a lock no station of the client serves (a Wi-Fi lock), so
+`async_start(p2p=True)` fetches the device list once when such a lock has no reading yet,
+as the eufy app refreshes its list when it starts (see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -1942,8 +1945,12 @@ serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_sta
 the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
 reports, with `LockStateChanged.station_sn` None (none for a lock another account serves:
 `served_by` `other_account` below, nor for a lock paired to a station the inclusion leaves
-out). A lock that is its own station takes its MQTT status
-reports into its station's reading.
+out). The cached device list keeps no lock state for such a lock: after a warm start
+`eufy.lock_state` is None until `async_start(p2p=True)`, which fetches the list once
+before it returns when such a lock has no reading, then refreshes it every
+`cloud_state_refresh` seconds as it does a station's copy (also on an account without
+any station); an account without such a lock fetches nothing more at start. A lock that
+is its own station takes its MQTT status reports into its station's reading.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`
@@ -3952,7 +3959,8 @@ throttle, claims and inclusion — to a `FakeCloud` and loopback `FakeStation`s,
 can prove what a boundary mock cannot:
 
 - **A warm restart makes no cloud call:** build with `warm_store(...)` and assert
-  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()`.
+  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()` (one
+  `"devices"` call when the list holds a lock no station serves: its state).
 - **A first setup:** start from `MemoryStore()` instead.
 - **Repair flows:** set `cloud.login_error = LoginLimitedError(retry_after=…)`; the
   hold-off is recorded, so `async_cloud_status()` agrees with the error.

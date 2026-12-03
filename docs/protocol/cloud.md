@@ -647,13 +647,13 @@ per start.
 
 Rules the library follows: at most one automatic re-login per call, and only on a
 session-expired code (a login-free call raises `NoCachedSessionError` instead) — never
-on a re-key answer (a key exchange instead) and never
-after a kick-out (26084), which blocks automatic logins until a forced one;
-concurrent calls share one login; a cooldown (15 min) on forced cipher re-fetches and,
-separately, on the forced device-list re-read behind an owner-id refresh (inside it
-the cached owner id is used); no retries on throttle or credential codes; no cloud
-call on a timer except the device-list refresh (`cloud_state_refresh`, 1 h) while a
-station is reached on demand. The cipher fetch (security-realm key exchange plus
+on a re-key answer (a key exchange instead) and never after a kick-out (26084), which
+blocks automatic logins until a forced one; concurrent calls share one login; a cooldown
+(15 min) on forced cipher re-fetches and, separately, on the forced device-list re-read
+behind an owner-id refresh (inside it the cached owner id is used); no retries on
+throttle or credential codes; no cloud call on a timer except the device-list refresh
+(`cloud_state_refresh`, 1 h) while the client runs a station or keeps the state of a
+lock no station serves. The cipher fetch (security-realm key exchange plus
 `get_ciphers`) sits inside the same one-re-login retry as every other authenticated
 call. Every session change is saved to the store immediately.
 

@@ -1551,6 +1551,16 @@ class EufySecurity:
             if not self._served_elsewhere(d) and not self._is_left_out(d)
         ]
 
+    def _copy_locks(self) -> list[str]:
+        """The serials of the listed locks whose state the client reads from the device
+        list's copy (:meth:`_listed_lock_devices` whose model names a lock-state
+        parameter): a lock no station of this client serves."""
+        return [
+            d.device_sn
+            for d in self._listed_lock_devices()
+            if self._listed_locks.param_of(d) is not None
+        ]
+
     def _is_left_out(self, device: CloudDevice) -> bool:
         """Whether ``device``'s station (or itself) is one the inclusion leaves out."""
         return (device.station_sn or device.device_sn) in self._left_out
@@ -1909,14 +1919,16 @@ class EufySecurity:
         station's cloud copy of its settings; the entries of :attr:`listed_devices` it
         names are replaced by the fresh ones (a lock no station serves reads its state
         from there). Returns how many station values were news; wakes no station and
-        fetches nothing without a station.
+        fetches nothing without a station or such a lock (:meth:`_copy_locks`).
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
-        station, and once at start when a station has no cloud copy yet. A cloud failure is raised here, and in that loop
-        reported as a :class:`~.events.CloudProblem` and retried at the next interval.
+        station or such a lock, and once at start when a station has no cloud copy yet or
+        such a lock no state, as the eufy app refreshes its device list when it starts. A
+        cloud failure is raised here, and in that loop reported as a
+        :class:`~.events.CloudProblem` and retried at the next interval.
         """
         stations = dict(self.stations)
-        if not stations:
+        if not stations and not self._copy_locks():
             return 0
         await self._ensure_cache_loaded()
         try:
@@ -1936,23 +1948,27 @@ class EufySecurity:
         return news
 
     async def _start_cloud_state(self) -> None:
-        """Start the cloud-state loop once, when there is a station.
+        """Start the cloud-state loop once, when there is a station or a lock no station
+        serves (:meth:`_copy_locks`).
 
-        Every station takes the settings its dump lacks from the device list, and a
-        station reached on demand its whole state; the loop refreshes that copy every
-        ``cloud_state_refresh`` seconds. An on-demand station without any state yet (a
-        cold cache), or a station without a cloud copy (a list cached without station
-        parameters), is fetched before this returns, so a first ``async_update()`` finds
-        state instead of waking the device; otherwise the cached snapshot serves until
-        the first interval ends.
+        Every station takes the settings its dump lacks from the device list, a station
+        reached on demand its whole state, and such a lock its lock state; the loop
+        refreshes that copy every ``cloud_state_refresh`` seconds. An on-demand station
+        without any state yet (a cold cache), a station without a cloud copy (a list
+        cached without station parameters), or such a lock without a state (the cached
+        list keeps none for it), is fetched before this returns, so a first
+        ``async_update()`` or ``lock_state()`` finds state instead of waking the device or
+        reading None; otherwise the cached snapshot serves until the first interval ends.
         """
         if self._cloud_state_task is not None and not self._cloud_state_task.done():
             return
-        if not self.stations:
+        locks = self._copy_locks()
+        if not self.stations and not locks:
             return
         on_demand = [s for s in self.stations.values() if s.connects_on_demand]
         no_copy = [s for s in self.stations.values() if not s.has_cloud_copy]
-        if no_copy or any(s.state is None for s in on_demand):
+        unread = [sn for sn in locks if self._listed_locks.reading(sn) is None]
+        if no_copy or unread or any(s.state is None for s in on_demand):
             await self._refresh_cloud_state_logged()
         self._cloud_state_task = asyncio.get_running_loop().create_task(
             self._refresh_cloud_state_every(), name="eufy-cloud-state"
