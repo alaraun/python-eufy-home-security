@@ -335,6 +335,49 @@ as the app does, until the next real dump replaces them. The mode-table settings
 exception: they go through the 1255 table write
 ([below](#mode-actions-delays-and-schedule-app-writes-verified)).
 
+### Radar zone
+
+**[declared]** (eufy app; not tested on hardware). A radar doorbell (T8213) keeps its
+detection zone in one parameter, 2705, as JSON text `{"block_list": [r1, …, r5],
+"model": m}`, and every write of it (1350 with sub-command 2705) sends the whole zone.
+`model` is the mode: 0 Standard (one distance for every angle), 1 Advanced (a distance
+per angle). The zone has eight angles, A-H (bits 0-7), and five distance steps; row
+`r<i>` names the angles that detect at least step *i* far:
+
+| angles a row names | row value |
+|---|---|
+| all eight | `0` |
+| none | `65535` |
+| some | `65280 + (255 ^ bits)`: 65280 plus the bits of the angles it leaves out |
+
+An angle's distance is the last row naming it; a row names the angles whose bit is clear
+in its low byte (`0` and `65280` both name all). The default zone, which a device that
+reports no or no readable 2705 has, is `[0, 0, 0, 65535, 65535]` with mode 0: every
+angle at 3. The eufy app's screen writes:
+
+- a mode switch: the default zone with the new mode (the distances reset);
+- a Standard distance *d*: the stored zone with every angle at *d*
+  (`[0]*d + [65535]*(5-d)`), its mode kept;
+- an Advanced distance: the stored zone with the picked angle at *d*, the others and the
+  mode kept.
+
+The Standard screen shows the fourth angle's distance. The library writes these as the
+settings `detection_radar_mode` (member `model` of 2705), the Standard distance
+`detection_radar_sensitivity_standard` and one setting per angle,
+`detection_radar_sensitivity_advanced_angle_a` … `_h` (each 1-5, applying in its mode;
+[models-schema.md § Member and zone reads](../reference/models-schema.md#member-and-zone-reads)).
+A distance write reads 2705 fresh before it merges.
+
+### Watch view mode
+
+**[declared]** (eufy app; not tested on hardware). A dual-camera doorbell's live-view
+layout (`watch_view_mode`) is written as 1350 with the object
+`{"video_type": v, "restore": 1}`, sub-command 2700 on a T8213 and 6243 on a T8214,
+T8214C and T8217; the device reports `v` in that parameter. `v`: 2-5 picture-in-picture
+with the small picture top left, top right, bottom left, bottom right; 12 split view;
+14 mirror (offered on the T8213 only). After the change the eufy app also stores which
+live-view tab to show; that stays in the app and sends nothing to the device.
+
 ### Frame forms
 
 The eufy app's send handler picks a frame's form by its command id alone; a command in

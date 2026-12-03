@@ -18,7 +18,8 @@ from typing import Any
 import pytest
 
 from eufy_home_security.devices import model_settings
-from eufy_home_security.devices.model_settings import BINARY_MEANINGS, SettingMeaning
+from eufy_home_security.devices.model_settings import BINARY_MEANINGS, ZONE_FORM, SettingMeaning
+from eufy_home_security.devices.radar_zones import ANGLES, DISTANCES
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.sections import SETTING_SECTIONS
 
@@ -268,6 +269,13 @@ def _check_setting(ident: str, s: dict[str, Any], settings: dict[str, Any]) -> N
     templates += list(s.get("write_table", {}).values())
     for template in templates:
         for name, arg in _slots(template):
+            if name == ZONE_FORM:
+                assert kind == "enum", (ident, name)
+                assert set(arg) == {"param", "angle"}, (ident, arg)
+                continue
+            if name == "$jsontext" and set(arg) == {ZONE_FORM}:
+                assert kind == "enum", (ident, name)  # the update: the zone sent, as text
+                continue
             if arg is None and VALUE_OBJECT_SLOT.fullmatch(name):
                 assert kind == "object", (ident, name)
                 continue
@@ -292,8 +300,19 @@ def _check_setting(ident: str, s: dict[str, Any], settings: dict[str, Any]) -> N
     read = s.get("read")
     if read is not None:
         assert {"param", "map"} <= set(read) <= {
-            "param", "map", "view", "no_default", "fallback", "members", "span"
+            "param", "map", "view", "no_default", "fallback", "members", "span", "member", "zone"
         }  # fmt: skip
+        if "member" in read:
+            assert kind == "enum", ident
+            assert isinstance(read["member"], str), ident
+            assert not {"zone", "view", "span"} & set(read), ident
+        if "zone" in read:
+            assert kind == "enum", ident
+            assert s["values"] == list(DISTANCES), ident
+            assert set(read["zone"]) == {"angle"}, ident
+            angle = read["zone"]["angle"]
+            assert angle is None or angle in range(1, len(ANGLES) + 1), ident
+            assert s["write"]["params"] == {ZONE_FORM: {"param": read["param"], "angle": angle}}
         if "span" in read:
             span = read["span"]
             assert kind == "enum", ident
