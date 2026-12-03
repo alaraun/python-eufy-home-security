@@ -929,7 +929,7 @@ async def test_device_alarm_lists_a_siren_accessorys_alarm_test(
     assert capsys.readouterr().out == (
         f"Alarm choices of {SIREN} on station {SYNTHETIC.station_sn} "
         "(trigger one with --choice N):\n  0  SOUND (default)\n"
-        "Its alarm is the accessory's alarm test: a few seconds the station ends by itself.\n"
+        "Its alarm is the accessory's alarm test: a test of a few seconds that the station ends by itself.\n"
     )
     assert await run([*argv, "--json"], tmp_path) == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -939,6 +939,33 @@ async def test_device_alarm_lists_a_siren_accessorys_alarm_test(
         "choices": [{"choice": 0, "name": "SOUND"}],
         "alarm_test": True,
     }
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_lists_a_single_choice_that_is_no_alarm_test(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A T8111 behind the HomeBase 3 has one alarm choice, a camera alarm: no alarm-test
+    line and ``alarm_test`` false."""
+    camera = "T8111P2000054322"
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=camera,
+            device_type=0,
+            name="Camera",
+            station_sn=SYNTHETIC.station_sn,
+            channel=SIREN_CHANNEL,
+            raw={"device_new_pn": "T8111"},
+        )
+    ]
+    argv = ["--host", "127.0.0.1", "device-alarm", "--device", camera]
+    assert await run(argv, tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {camera} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n"
+    )
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out)["alarm_test"] is False
     assert _alarm_requests(fake) == []
 
 

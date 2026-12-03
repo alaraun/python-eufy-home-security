@@ -648,7 +648,7 @@ def render_device_alarms(
     lines += [f"  {c.value}  {c.name}{' (default)' if c is default else ''}" for c in choices]
     if alarm_test:
         lines.append(
-            "Its alarm is the accessory's alarm test: a few seconds the station ends by itself."
+            "Its alarm is the accessory's alarm test: a test of a few seconds that the station ends by itself."
         )
     return "\n".join(lines)
 
