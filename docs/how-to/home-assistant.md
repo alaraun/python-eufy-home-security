@@ -327,8 +327,9 @@ the integration is the device list:
   lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
   station, `served_by` `mqtt`; a device of a remote station) whose record lists another
   firmware emits `DevicesChanged` with its own serial as `station_sn` and in `firmware`,
-  after the stations' own events, from a discovery and from the cloud-state refresh (not
-  for a device another account serves or one of a station the inclusion leaves out):
+  after the stations' own events, from a discovery and, while that refresh runs, from the
+  cloud-state refresh (not for a device another account serves or one of a station the
+  inclusion leaves out; an account with only remote stations gets it from a discovery):
   reload on it the same way; its `lock_control` answers from that record. A discovery
   after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
