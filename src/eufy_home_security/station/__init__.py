@@ -2264,7 +2264,9 @@ class Station:
         A parameter the write merges into
         (:attr:`~..devices.model_settings.Setting.stored_params`) comes from a fresh read
         only, so that the merge keeps what the device holds now; one the device does not
-        report is left out (the write starts from its default)."""
+        report is left out (the write starts from its default). A fresh read without the
+        device's channel at all raises :class:`CommandNotAppliedError` before anything is
+        sent, since the merge would then start from the default over what it holds."""
         needed = setting.write_params
         stored = setting.stored_params
         if not needed and not stored:
@@ -2273,6 +2275,14 @@ class Station:
         fresh: Mapping[int, str] = {}
         if stored or not needed <= block.keys():
             dump = await self.session.async_get_params(expect_channels=(ctx.channel,))
+            if stored and ctx.channel not in dump.devices:
+                param = min(stored)
+                raise CommandNotAppliedError(
+                    param,
+                    f"{setting.key}: the device on channel {ctx.channel} does not report its "
+                    f"parameters, so parameter {param} cannot be merged; refusing to write "
+                    "it blind",
+                )
             fresh = dump.devices.get(ctx.channel, {})
             block = {**block, **fresh}
         missing = sorted(needed - block.keys())

@@ -351,6 +351,25 @@ async def test_a_radar_distance_write_merges_into_the_zone_the_device_reports_no
     assert setting.decode(_cached(paired_t8213, 1, 2705)) == 2
 
 
+async def test_a_radar_distance_write_is_refused_when_the_fresh_read_lacks_the_device(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """A zone write merges into what the device holds: when the fresh read does not
+    report the device's channel at all, nothing is sent (no write from the default
+    zone over a stored one)."""
+    fake.apply_settings = False
+    fake.params[1][2705] = '{"block_list":[65535,65535,65535,65535,65535],"model":1}'
+    await paired_t8213.async_update()
+    del fake.params[1]
+    sent_before = len(fake.received)
+    with pytest.raises(CommandNotAppliedError, match="channel 1") as err:
+        await paired_t8213.async_set_setting(
+            "detection_radar_sensitivity_advanced_angle_c", 2, device_sn=_T8213_SN
+        )
+    assert err.value.command == 2705
+    assert [r for r in fake.received[sent_before:] if r.get("cmd") == 2705] == []
+
+
 async def test_a_radar_mode_write_sends_the_default_zone_and_reads_the_mode_back(
     paired_t8213: Station, fake: FakeStation
 ) -> None:
