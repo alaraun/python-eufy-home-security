@@ -398,8 +398,8 @@ Both are framed by the magic `ba ab ba ab` **[verified on captures]**:
   ([commands.md § Device ping](commands.md#device-ping-1152-declared-app)). A T8420 sends
   one on DRW channel 2 about every 25 s from the session's start and ends a session that
   leaves three in a row unanswered with `CLOSE`, one interval after the third (about 75 s),
-  whatever `ALIVE` does **[observed in a user's log: T8420]**. The library answers each
-  ping the same way. Which other stations send it is not known; a HomeBase 3 sends none.
+  whatever `ALIVE` does **[observed in a user's log: T8420]**. The library answers them
+  the same way. Which other stations send it is not known; a HomeBase 3 sends none.
 
 ## DRW
 
