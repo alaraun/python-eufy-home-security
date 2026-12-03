@@ -1334,6 +1334,24 @@ class PushChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MqttConnectionChanged:
+    """The MQTT account's broker connection went up or down.
+
+    Emitted by :class:`~.client.EufySecurity` after
+    :meth:`~.client.EufySecurity.use_mqtt` on every change of
+    :attr:`.EufyMqttAccount.connected <eufy_home_security.mqtt.account.EufyMqttAccount.connected>`
+    (every scope's connection up), never twice in a row with the same ``connected``; none for
+    the state the account already has when it is handed over. ``device_sns`` are the MQTT
+    devices the account serves at the change; on a stop, those it served until then. While
+    the connection is down a lock command over MQTT raises
+    :class:`~.exceptions.CommunicationError`.
+    """
+
+    connected: bool
+    device_sns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CredentialsRefreshed:
     """A station's credentials were re-fetched after its session key would not unwrap.
 
@@ -1921,6 +1939,7 @@ type Event = (
     | ConnectionChanged
     | CloudProblem
     | PushChanged
+    | MqttConnectionChanged
     | CredentialsRefreshed
     | AccountMismatch
     | DevicesChanged

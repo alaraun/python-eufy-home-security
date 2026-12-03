@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+type ConnectionListener = Callable[[bool, tuple[str, ...]], None]
+"""Called with :attr:`EufyMqttAccount.connected` and the serials served, on each change."""
+
 
 class EufyMqttAccount:
     """Every MQTT connection of the account behind ``cloud``: one
@@ -60,6 +63,11 @@ class EufyMqttAccount:
         self._clients: dict[str, EufyMqttClient] = {}
         self._listeners: list[Listener] = []
         self._cloud_listeners: list[Callable[[CloudError], None]] = []
+        self._connection_listeners: list[ConnectionListener] = []
+        self._reported = False
+        """The :attr:`connected` last reported to the connection listeners."""
+        self._served_before: tuple[str, ...] = ()
+        """The serials served before clients were last removed: a report without any."""
         self._subscribe: frozenset[str] | None = None
         self._stopped = False
         """Set by :meth:`async_stop`, cleared by :meth:`async_start`: device updates are ignored."""
@@ -128,6 +136,37 @@ class EufyMqttAccount:
             except Exception:
                 _LOGGER.exception("MQTT cloud error listener %r failed", listener)
 
+    def add_connection_listener(self, listener: ConnectionListener) -> Callable[[], None]:
+        """Call ``listener(connected, device_sns)`` on each change of :attr:`connected` (never
+        twice in a row with the same value; nothing for the state at the call), with the
+        serials of the MQTT devices served (on a stop, those served until then); returns its
+        remover. :meth:`~..client.EufySecurity.use_mqtt` reports them as
+        :class:`~..events.MqttConnectionChanged`."""
+        self._connection_listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._connection_listeners:
+                self._connection_listeners.remove(listener)
+
+        return remove
+
+    def _served(self) -> tuple[str, ...]:
+        return tuple(d.device_sn for d in self.devices)
+
+    def _connection_changed(self) -> None:
+        """Report :attr:`connected` to the connection listeners when it changed, with the
+        devices served, or those served before the last removal when none is left."""
+        connected = self.connected
+        if connected is self._reported:
+            return
+        self._reported = connected
+        device_sns = self._served() or self._served_before
+        for listener in list(self._connection_listeners):
+            try:
+                listener(connected, device_sns)
+            except Exception:
+                _LOGGER.exception("MQTT connection listener %r failed", listener)
+
     def serves(self, device_sn: str) -> bool:
         """Whether a running client serves MQTT device ``device_sn``."""
         return any(
@@ -163,6 +202,7 @@ class EufyMqttAccount:
             keepalive=self._keepalive,
             server_ca_pem=self._server_ca_pem,
             on_cloud_error=self._cloud_error,
+            on_connection=lambda _connected: self._connection_changed(),
         )
         for listener in self._listeners:
             client.add_listener(listener)
@@ -170,6 +210,7 @@ class EufyMqttAccount:
         await client.async_start(
             devices, subscribe=self._subscribe, connect_without_devices=connect_without_devices
         )
+        self._connection_changed()  # a scope not connected yet holds the account down
 
     async def async_start(
         self,
@@ -212,8 +253,10 @@ class EufyMqttAccount:
                 return
             listed = list(devices)
             scopes = await self._scopes(listed)
+            self._served_before = self._served()
             for scope in [s for s in self._clients if s not in scopes]:
                 await self._clients.pop(scope).async_stop()
+                self._connection_changed()  # the scopes left may all be up
             for scope in scopes:
                 client = self._clients.get(scope)
                 if client is None:
@@ -234,6 +277,7 @@ class EufyMqttAccount:
         first such failure is raised to a caller still waiting."""
         self._stopped = True
         self._stop_generation += 1
+        self._served_before = self._served()  # each connected client's stop reports it down
         clients, self._clients = list(self._clients.values()), {}
         # Tasks, not awaits in turn: a cancel of the caller still stops every client.
         stops = [asyncio.create_task(c.async_stop()) for c in clients]

@@ -57,6 +57,7 @@ from .events import (
     GuardModeChanged,
     GuardModeOrigin,
     GuardModeTracker,
+    MqttConnectionChanged,
     PushChanged,
     PushPictureSource,
     SecurityEvent,
@@ -533,6 +534,7 @@ class EufySecurity:
         self.listed_devices: Mapping[str, CloudDevice] = MappingProxyType({})
         self._mqtt_locks: MqttLocks | None = None
         self._mqtt_unlisten: Callable[[], None] | None = None
+        self._mqtt_unwatch: Callable[[], None] | None = None
         # The lock state of listed locks no built station serves.
         self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
         # Built stations the last discovery's list did not name (reported once each).
@@ -1512,7 +1514,9 @@ class EufySecurity:
         reports are dropped. Each command reads the
         account's user id and display name when it is sent, so this may come before the
         login. A cloud error of the account's certificate fetch (which never logs in) is
-        reported as :class:`~.events.CloudProblem` (``station_sn`` None).
+        reported as :class:`~.events.CloudProblem` (``station_sn`` None), each change of its
+        broker connection (:attr:`~.mqtt.account.EufyMqttAccount.connected`) as
+        :class:`~.events.MqttConnectionChanged`.
         """
         if self._mqtt_locks is not None:
             self._mqtt_locks.close()
@@ -1520,8 +1524,12 @@ class EufySecurity:
         if self._mqtt_unlisten is not None:
             self._mqtt_unlisten()
             self._mqtt_unlisten = None
+        if self._mqtt_unwatch is not None:
+            self._mqtt_unwatch()
+            self._mqtt_unwatch = None
         if account is not None:
             self._mqtt_unlisten = account.add_cloud_error_listener(self._on_mqtt_cloud_error)
+            self._mqtt_unwatch = account.add_connection_listener(self._on_mqtt_connection)
             from .mqtt.locks import MqttLocks  # noqa: PLC0415 - the optional extra's module
 
             self._mqtt_locks = MqttLocks(
@@ -1533,6 +1541,9 @@ class EufySecurity:
 
     def _on_mqtt_cloud_error(self, error: CloudError) -> None:
         self._cloud_failed(error, None)
+
+    def _on_mqtt_connection(self, connected: bool, device_sns: tuple[str, ...]) -> None:
+        self._bus.emit(MqttConnectionChanged(connected=connected, device_sns=device_sns))
 
     def _listed_device(self, device_sn: str) -> CloudDevice | None:
         return self.listed_devices.get(device_sn)

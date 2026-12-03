@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from eufy_home_security import MqttConnectionChanged
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.lock_routes import LockForm
 from eufy_home_security.devices.locks import LockReading, LockState, LockStateSource
@@ -1117,3 +1118,26 @@ def _station_session(fake: FakeStation, serial: str) -> StationSession:
         return P2PCredentials(SYNTHETIC.account_id, "Nick", fake.ecc_private_key_hex)
 
     return StationSession(serial, credentials, host="127.0.0.1", port=fake.discovery_port)
+
+
+async def test_use_mqtt_reports_each_change_of_the_accounts_connection(rig: Rig) -> None:
+    """After ``use_mqtt`` the client's stream carries an ``MqttConnectionChanged`` per change
+    of the account's connection (none for the state it already had); after ``use_mqtt(None)``
+    none."""
+    seen = _events(rig)
+    account = await _served(rig)
+
+    def changes() -> list[MqttConnectionChanged]:
+        return [e for e in seen if isinstance(e, MqttConnectionChanged)]
+
+    assert changes() == []
+    rig.broker.drop_connections()
+    await until(lambda: len(changes()) == 2)
+    assert changes() == [
+        MqttConnectionChanged(connected=False, device_sns=(LOCK_SN,)),
+        MqttConnectionChanged(connected=True, device_sns=(LOCK_SN,)),
+    ]
+    rig.eufy.use_mqtt(None)
+    await account.async_stop()
+    await asyncio.sleep(0.05)
+    assert len(changes()) == 2

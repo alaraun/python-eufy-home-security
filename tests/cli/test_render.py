@@ -32,6 +32,7 @@ from eufy_home_security.events import (
     GarageDoorChanged,
     GuardModeChanged,
     LockStateChanged,
+    MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
     PushChanged,
@@ -626,6 +627,23 @@ def test_event_lines() -> None:
             show_serials=False,
         )
         == "[03:04:05] cloud push not listening: CommunicationError: down"
+    )
+    lock_sn = "T85L0P2000000001"
+    assert (
+        render.render_event(
+            MqttConnectionChanged(connected=False, device_sns=(lock_sn,)),
+            now=NOW,
+            show_serials=False,
+        )
+        == "[03:04:05] MQTT broker connection down (T85L0***0001)"
+    )
+    assert (
+        render.render_event(
+            MqttConnectionChanged(connected=True, device_sns=(lock_sn, SYNTHETIC.station_sn)),
+            now=NOW,
+            show_serials=True,
+        )
+        == f"[03:04:05] MQTT broker connection up ({lock_sn}, {SYNTHETIC.station_sn})"
     )
 
 

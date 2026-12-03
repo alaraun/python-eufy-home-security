@@ -32,6 +32,7 @@ from ..events import (
     GarageDoorChanged,
     GuardModeChanged,
     LockStateChanged,
+    MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
     PushChanged,
@@ -1119,6 +1120,12 @@ def _connection_line(event: ConnectionChanged, show: bool) -> str:
 def _cloud_problem_line(event: CloudProblem, show: bool) -> str:
     where = f"  {fmt_serial(event.station_sn, show)}" if event.station_sn else ""
     return f"cloud problem: {_error_text(event.error)}{where}"
+
+
+@_renders(MqttConnectionChanged)
+def _mqtt_connection_line(event: MqttConnectionChanged, show: bool) -> str:
+    serials = ", ".join(fmt_serial(sn, show) for sn in event.device_sns)
+    return f"MQTT broker connection {'up' if event.connected else 'down'} ({serials})"
 
 
 @_renders(PushChanged)

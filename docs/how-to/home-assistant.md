@@ -1848,7 +1848,13 @@ MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for b
 account's connection, so it holds while the account starts or after a failed start, and
 a command then raises `CommunicationError`. A lock paired to a station the inclusion
 leaves out is writable on neither path. Give the `lock` entity lock and unlock where
-`writable`, and make it read-only otherwise.
+`writable`, and make it read-only otherwise. The account's connection is reported after
+`eufy.use_mqtt(account)` as `MqttConnectionChanged(connected, device_sns)`, once per change
+of `EufyMqttAccount.connected` (every scope's connection up; none for the state it already
+has when handed over, so read `account.connected` then): availability of an MQTT lock
+can follow it, `connected=False` for the serials in `device_sns`. A drop that reconnects
+within seconds also emits `False` then `True`; a short grace before marking the lock
+unavailable is the integration's choice, as for a station's `ConnectionChanged`.
 
 `await eufy.async_lock(device_sn)` / `async_unlock(device_sn)` send the command over that
 path and return the `LockState` once the lock reports the asked state, never on an
