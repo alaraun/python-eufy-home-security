@@ -473,6 +473,7 @@
   "detection_radar_mode": {
    "access": "rw",
    "control": "select",
+   "default": 0,
    "kind": "enum",
    "labels": {
     "0": "Standard",
@@ -480,8 +481,10 @@
    },
    "read": {
     "map": null,
-    "member": "model",
-    "param": 2705
+    "param": 2705,
+    "zone": {
+     "mode": true
+    }
    },
    "role": "setting",
    "section": "detection",

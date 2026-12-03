@@ -169,14 +169,17 @@ chosen, not the time left.
 `read.member` (`{"param": <id>, "map": null, "member": "<name>"}`) reads one member of a
 parameter the device stores as a JSON object (its text or base64): the member's value
 (text as is, a number or bool as its JSON text) through `map`, and a plain value that is
-no object is read as before. A missing member reads unknown. The T8213 radar mode reads
-member `model` of 2705, the zone below.
+no object is read as before. A missing member reads unknown.
 
 `read.zone` (`{"param": <id>, "map": null, "zone": {"angle": <1-8 or null>}}`) reads a
 radar zone (`devices.radar_zones`, [commands.md § Radar zone](../protocol/commands.md#radar-zone)):
 an angle's distance, or for `null` the Standard distance (the one the eufy app's screen
 shows, its fourth angle's). An unreported or unreadable zone reads as the default zone,
 as in the app. Its write sends the stored zone with that one distance changed (below).
+`"zone": {"mode": true}`, on an `enum` of the zone's modes (0 Standard, 1 Advanced),
+reads the zone's mode as the app's mode list shows it: Standard for an empty or
+unreadable zone (no JSON object, a row or mode that is no integer) or one without a mode,
+a mode past the list its last one (Advanced).
 
 The generator gives a radar mode these distance settings where its title file's
 `radar_zones` input names the mode (`{mode: {standard, advanced, labels, source}}`) and
@@ -186,7 +189,10 @@ the thing description declares it, becomes the Standard distance, and the `advan
 property, kept as the description gives it, gets one setting per angle,
 `<advanced>_angle_a` … `_angle_h`. Each is an `enum` 1-5 with `applies_when` the mode
 (Standard 0, Advanced 1), its default the default zone's (3), shown where the mode is.
-Any other shape of the rule or the mode's write fails the model.
+The mode itself is read from the zone (`"zone": {"mode": true}`), its default the default
+zone's (Standard), so an unreported zone reads Standard and the Standard distance applies
+(the T8213 radar mode, 2705). Any other shape of the rule or the mode's write, or a mode
+read from another parameter or with other values, fails the model.
 
 ### Object writes
 

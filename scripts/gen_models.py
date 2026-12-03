@@ -2792,6 +2792,25 @@ def _zone_entry(
     }
 
 
+def _zone_mode_read(product_code: str, mode: str, entry: dict[str, Any], param: int) -> None:
+    """Read radar mode ``entry`` from its zone as the app reads it (``read.zone`` mode:
+    an unreadable zone is the default zone, a mode past the app's list its nearest),
+    with the default zone's mode for an unreported zone; GeneratorError for a mode read
+    from another parameter or whose values are not the zone's modes."""
+    read = entry.get("read")
+    if (
+        not isinstance(read, Mapping)
+        or read.get("param") != param
+        or entry.get("values") != list(radar_zones.MODES)
+    ):
+        raise GeneratorError(
+            f"{product_code}: radar zone {mode}: the mode is not read from {param} "
+            f"with the zone's modes {list(radar_zones.MODES)}"
+        )
+    entry["read"] = {"param": param, "map": None, "zone": {"mode": True}}
+    entry["default"] = radar_zones.DEFAULT_ZONE.mode
+
+
 def apply_radar_zones(
     product_code: str,
     settings: dict[str, Any],
@@ -2804,8 +2823,8 @@ def apply_radar_zones(
     becomes the Standard distance (every angle), and the ``advanced`` property, kept as
     it is, gets one setting per angle, ``<advanced>_angle_<a-h>``; each only where the
     thing description declares that property. Their writes merge the distance into the
-    stored zone (``$zone``, ``devices.radar_zones``). Returns each distance setting's key
-    with its radar mode's."""
+    stored zone (``$zone``, ``devices.radar_zones``), and the mode is read from the zone
+    (:func:`_zone_mode_read`). Returns each distance setting's key with its radar mode's."""
     added: dict[str, str] = {}
     for mode, rule in ((titles or {}).get("radar_zones") or {}).items():
         standard, advanced, labels = _zone_rule(product_code, mode, rule)
@@ -2813,6 +2832,7 @@ def apply_radar_zones(
         if entry is None or entry.get("access") != "rw":
             continue
         where = _zone_param(product_code, mode, entry)
+        _zone_mode_read(product_code, mode, entry, where[1])
         if standard in settings:
             name = settings[standard].get("name")
             settings[standard] = _zone_entry(mode, where, None, labels)

@@ -411,6 +411,39 @@ async def test_a_radar_mode_write_waits_for_a_distance_write_in_flight(
     assert mode.decode(fake.params[1][2705]) == 0
 
 
+async def test_an_unreported_radar_zone_reads_standard_where_the_distance_applies(
+    fake: FakeStation,
+) -> None:
+    """A radar doorbell that reports no zone shows Standard, as the app's screen does, so
+    the Standard distance applies and the Advanced ones do not."""
+    station = await _standalone(fake, "T8213P2000054321", update=False)
+    try:
+        for block in fake.params.values():
+            block.pop(2705, None)
+        state = await station.async_update()
+        mode = state.setting("detection_radar_mode")
+        assert (mode, state.setting_source("detection_radar_mode")) == (
+            0,
+            ValueSource.APP_DEFAULT,
+        )
+        standard = station.setting("detection_radar_sensitivity_standard")
+        angle = station.setting("detection_radar_sensitivity_advanced_angle_a")
+        assert standard.applies_when == ("detection_radar_mode", mode)
+        assert angle.applies_when != ("detection_radar_mode", mode)
+        assert state.setting(standard.key) == 3
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("stored", ["", "{}", '{"block_list":"x","model":1}'])
+async def test_an_empty_or_unreadable_radar_zone_reads_standard(
+    paired_t8213: Station, fake: FakeStation, stored: str
+) -> None:
+    fake.params[1][2705] = stored
+    state = await paired_t8213.async_update()
+    assert state.setting("detection_radar_mode", device_sn=_T8213_SN) == 0
+
+
 async def test_a_radar_mode_write_sends_the_default_zone_and_reads_the_mode_back(
     paired_t8213: Station, fake: FakeStation
 ) -> None:

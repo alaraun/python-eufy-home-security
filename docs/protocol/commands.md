@@ -362,7 +362,8 @@ angle at 3. The eufy app's screen writes:
   mode kept.
 
 The Standard screen shows the fourth angle's distance. The library writes these as the
-settings `detection_radar_mode` (member `model` of 2705), the Standard distance
+settings `detection_radar_mode` (the zone's mode; Standard when 2705 is unreported, empty or
+unreadable, as the app shows it), the Standard distance
 `detection_radar_sensitivity_standard` and one setting per angle,
 `detection_radar_sensitivity_advanced_angle_a` … `_h` (each 1-5, applying in its mode;
 [models-schema.md § Member and zone reads](../reference/models-schema.md#member-and-zone-reads)).

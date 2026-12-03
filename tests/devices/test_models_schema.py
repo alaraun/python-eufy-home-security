@@ -19,7 +19,7 @@ import pytest
 
 from eufy_home_security.devices import model_settings
 from eufy_home_security.devices.model_settings import BINARY_MEANINGS, ZONE_FORM, SettingMeaning
-from eufy_home_security.devices.radar_zones import ANGLES, DISTANCES
+from eufy_home_security.devices.radar_zones import ANGLES, DEFAULT_ZONE, DISTANCES, MODES
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.sections import SETTING_SECTIONS
 
@@ -306,7 +306,13 @@ def _check_setting(ident: str, s: dict[str, Any], settings: dict[str, Any]) -> N
             assert kind == "enum", ident
             assert isinstance(read["member"], str), ident
             assert not {"zone", "view", "span"} & set(read), ident
-        if "zone" in read:
+        if "zone" in read and read["zone"] == {"mode": True}:
+            assert kind == "enum", ident
+            assert s["values"] == list(MODES), ident
+            assert s["default"] == DEFAULT_ZONE.mode, ident
+            assert set(s["write"]["params"]) == set(DEFAULT_ZONE.body()), ident
+            assert s["write"]["subCmd"] == read["param"], ident
+        elif "zone" in read:
             assert kind == "enum", ident
             assert s["values"] == list(DISTANCES), ident
             assert set(read["zone"]) == {"angle"}, ident

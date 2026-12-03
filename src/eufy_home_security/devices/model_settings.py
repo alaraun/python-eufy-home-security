@@ -38,7 +38,7 @@ from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
 from .conditions import Groups, groups_of
 from .labels import setting_name
-from .radar_zones import ANGLES, DISTANCES, parse_zone, zone_distance
+from .radar_zones import ANGLES, DISTANCES, MODES, parse_zone, zone_distance, zone_mode
 from .recipes import ConnectType
 from .sections import (
     MODES_SECTION,
@@ -487,6 +487,8 @@ class Setting:
     _zone_angle: int | None = field(default=None, repr=False)
     """A radar zone read (``read.zone``): the distance of this angle (1-8), or for None the
     Standard distance (:mod:`.radar_zones`)."""
+    _zone_mode: bool = field(default=False, repr=False)
+    """A radar zone read of the zone's mode instead (:func:`.radar_zones.zone_mode`)."""
     _stored_params: frozenset[int] = field(default=frozenset(), repr=False)
     _no_default: bool = field(default=False, repr=False)
     """A status only the device reports: unreported, it reads None, never ``default``."""
@@ -575,6 +577,8 @@ class Setting:
             return None
         if self._read_members is not None:
             return members_read(self._read_members, {**(block or {}), self._read_param: raw})
+        if self._zone_mode:
+            return zone_mode(raw)
         if self._read_zone:
             distance = zone_distance(raw, self._zone_angle)
             return distance if self._in_values(distance) else None
@@ -2141,19 +2145,26 @@ def _span_spec(raw: Any) -> tuple[str, str, Mapping[str, Value]] | None:
     return end, start, MappingProxyType({k: _scalar(v, "read span value") for k, v in by.items()})
 
 
-def _zone_read(raw: Any, kind: SettingKind, values: tuple[Value, ...]) -> tuple[bool, int | None]:
-    """A read's ``zone`` (absent: no zone read): ``{"angle": 1-8 or null}``, on an enum of
-    radar distances only."""
+def _zone_read(
+    raw: Any, kind: SettingKind, values: tuple[Value, ...]
+) -> tuple[bool, int | None, bool]:
+    """A read's ``zone`` (absent: no zone read) as ``(zone read, angle, mode read)``:
+    ``{"angle": 1-8 or null}`` on an enum of radar distances, ``{"mode": true}`` on an
+    enum of the zone's modes."""
     if raw is None:
-        return False, None
+        return False, None, False
+    if isinstance(raw, dict) and set(raw) == {"mode"} and raw["mode"] is True:
+        if kind is not SettingKind.ENUM or tuple(values) != MODES:
+            raise ValueError(f"read.zone mode on a setting that is no enum of {list(MODES)}")
+        return True, None, True
     if not isinstance(raw, dict) or set(raw) != {"angle"}:
-        raise TypeError(f"read.zone is not {{angle}}: {raw!r}")
+        raise TypeError(f"read.zone is not {{angle}} or {{mode: true}}: {raw!r}")
     angle = raw["angle"]
     if angle is not None and (isinstance(angle, bool) or angle not in range(1, len(ANGLES) + 1)):
         raise ValueError(f"read.zone angle {angle!r} is not 1-{len(ANGLES)}")
     if kind is not SettingKind.ENUM or not values or not set(values) <= set(DISTANCES):
         raise ValueError(f"read.zone on a setting that is no enum of {list(DISTANCES)}")
-    return True, angle
+    return True, angle, False
 
 
 def _member_name(raw: Any) -> str | None:
@@ -2333,7 +2344,7 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
     read_members = None
     read_span = None
     read_member = None
-    zone: tuple[bool, int | None] = (False, None)
+    zone: tuple[bool, int | None, bool] = (False, None, False)
     if read is not None:
         if not isinstance(read, dict) or not isinstance(read.get("param"), int):
             raise TypeError("read is not {param, map}")
@@ -2439,6 +2450,7 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
         _read_member=read_member,
         _read_zone=zone[0],
         _zone_angle=zone[1],
+        _zone_mode=zone[2],
         _write_params=_template_params([write, *(table or {}).values()]),
         _stored_params=_template_zones([write, *(table or {}).values()]),
         _variants=_variant_rules(entry.get("variants")),

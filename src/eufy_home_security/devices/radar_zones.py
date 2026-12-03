@@ -26,6 +26,7 @@ __all__ = [
     "ANGLES",
     "DEFAULT_ZONE",
     "DISTANCES",
+    "MODES",
     "STANDARD_MODE",
     "STANDARD_SHOWN_ANGLE",
     "RadarZone",
@@ -33,6 +34,7 @@ __all__ = [
     "encode_rows",
     "parse_zone",
     "zone_distance",
+    "zone_mode",
 ]
 
 #: The angles of the zone, as the app's area picker names them (A = bit 0).
@@ -41,6 +43,8 @@ ANGLES: Final = ("A", "B", "C", "D", "E", "F", "G", "H")
 DISTANCES: Final = (1, 2, 3, 4, 5)
 STANDARD_MODE: Final = 0
 ADVANCED_MODE: Final = 1
+#: The modes the app's mode list offers, in its order.
+MODES: Final = (STANDARD_MODE, ADVANCED_MODE)
 #: The angle whose distance the Standard read shows (the app's screen shows angle D's).
 STANDARD_SHOWN_ANGLE: Final = 4
 _FULL_ROW: Final = 0
@@ -163,3 +167,10 @@ def zone_distance(raw: str | None, angle: int | None) -> int:
         _check_angle(angle)
     shown = STANDARD_SHOWN_ANGLE if angle is None else angle
     return parse_zone(raw).distances()[shown - 1]
+
+
+def zone_mode(raw: str | None) -> int:
+    """The mode a stored zone shows in the app's mode list: its mode moved into
+    :data:`MODES` (below the first: the first, past the last: the last), Standard for
+    an unreported or unreadable zone (:func:`parse_zone`)."""
+    return min(max(parse_zone(raw).mode, MODES[0]), MODES[-1])

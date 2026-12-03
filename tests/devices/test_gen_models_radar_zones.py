@@ -200,3 +200,32 @@ def test_a_distance_setting_is_shown_where_its_radar_mode_is() -> None:
     zones = {STANDARD: MODE, f"{ADVANCED}_angle_a": MODE, "other": "unshown_mode"}
     shown = gen_models.zone_shown({MODE: "page", STANDARD: "card"}, zones)
     assert shown == {MODE: "page", STANDARD: "page", f"{ADVANCED}_angle_a": "page"}
+
+
+@pytest.mark.parametrize("distances", [True, False], ids=["with distances", "mode only"])
+def test_the_radar_mode_is_read_from_the_zone_as_the_app_reads_it(distances: bool) -> None:
+    """The mode is the stored zone's (unreadable: the default zone's, Standard), and an
+    unreported zone reads the default zone's mode."""
+    settings = _settings()
+    if not distances:
+        del settings[STANDARD], settings[ADVANCED]
+    _apply(settings)
+    entry = settings[MODE]
+    assert entry["read"] == {"param": 2705, "map": None, "zone": {"mode": True}}
+    assert entry["default"] == 0
+    mode = build_setting(PN, MODE, {**entry, "section": "detection", "role": "setting"})
+    assert [mode.decode(raw) for raw in ('{"model":1}', "", "{}", '{"model":2}')] == [1, 0, 0, 1]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"read": {"param": 2706, "map": None, "member": "model"}},  # read from elsewhere
+        {"read": None},
+        {"values": [0, 1, 2], "labels": {"0": "a", "1": "b", "2": "c"}},
+    ],
+)
+def test_a_radar_mode_that_is_no_zone_mode_fails_the_model(change: dict[str, Any]) -> None:
+    settings = _settings(**{MODE: {**MODE_ENTRY, **change}})
+    with pytest.raises(gen_models.GeneratorError, match="radar zone"):
+        _apply(settings)

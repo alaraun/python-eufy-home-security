@@ -174,6 +174,54 @@ def test_a_malformed_zone_read_is_refused(change: dict[str, Any]) -> None:
         model_settings._build("T0000", "radar_distance", _zone_entry(**change))
 
 
+def _mode_setting(**change: Any) -> Setting:
+    entry: dict[str, Any] = {
+        "kind": "enum",
+        "values": [0, 1],
+        "labels": {"0": "Standard", "1": "Advanced"},
+        "access": "ro",
+        "section": "detection",
+        "role": "setting",
+        "read": {"param": 2705, "map": None, "zone": {"mode": True}},
+    }
+    entry.update(change)
+    return model_settings._build("T0000", "radar_mode", entry)
+
+
+@pytest.mark.parametrize(
+    ("raw", "value"),
+    [
+        (_stored((2, 2, 2, 2, 2, 2, 2, 2), 1), 1),
+        (_stored((2, 2, 2, 2, 2, 2, 2, 2), 0), 0),
+        ('{"model":"1"}', 1),  # quoted digits, the default rows
+        ("", 0),  # nothing stored: the default zone, Standard
+        ("not json", 0),
+        ('{"block_list":[0,0,0,65535,65535]}', 0),  # no mode: Standard
+        ('{"block_list":"x","model":1}', 0),  # unreadable rows: the default zone
+        ('{"model":1.5}', 0),
+        ('{"model":2}', 1),  # past the last mode: the last one, as the app's list shows it
+        ('{"model":-1}', 0),
+    ],
+)
+def test_a_zone_mode_read_gives_the_mode_the_app_shows(raw: str, value: int) -> None:
+    assert _mode_setting().decode(raw) == value
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"read": {"param": 2705, "map": None, "zone": {"mode": False}}},
+        {"read": {"param": 2705, "map": None, "zone": {"mode": 1}}},
+        {"read": {"param": 2705, "map": None, "zone": {"mode": True, "angle": None}}},
+        {"values": [0, 1, 2]},  # a mode the zone does not have
+        {"values": [1, 2, 3, 4, 5], "labels": {}},
+    ],
+)
+def test_a_malformed_zone_mode_read_is_refused(change: dict[str, Any]) -> None:
+    with pytest.raises((TypeError, ValueError), match="zone"):
+        _mode_setting(**change)
+
+
 @pytest.mark.parametrize("zone", [{"param": 2705, "angle": 0}, {"param": "x", "angle": None}, {}])
 def test_a_malformed_zone_write_is_refused_on_write(zone: dict[str, Any]) -> None:
     entry = _zone_entry()
