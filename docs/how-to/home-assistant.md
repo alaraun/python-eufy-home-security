@@ -767,12 +767,27 @@ A `DataUpdateCoordinator[StationState]` per station:
     code 0 is applied, as the eufy app takes it, though a T8170 sends no mode report
     (see **Live guard mode over P2P** below). The link ends
     when the camera falls asleep (a T8170 goes quiet about 7 s after the last command,
-    and the link times out 15 s later) or after 120 s idle at the latest, with
+    and the link times out 15 s later) or after 120 s idle at the latest. A link that
+    answered a parameter read, or whose handshake ended a reported key failure, emits
+    `ConnectionChanged(connected=True)`, and its end then emits
     `ConnectionChanged(connected=False, cause=DisconnectCause.IDLE)`: **not an outage**,
-    so do not mark anything unavailable on it. A `connected=True` precedes every command.
+    so do not mark anything unavailable on it. Other commands (an arm, a setting write)
+    may emit neither.
   - Availability: `SubDeviceState.online` (param 1131, from the snapshot), never
     `ConnectionChanged`. A live snapshot or stream wakes the camera: offer it on demand
     only, never on a timer.
+  - Key repairs: a command whose connect fails on the camera's key (a `HandshakeError`
+    such as `KeyRejectedError` or `CipherUnusableError`, or `CipherUnavailableError` /
+    `CipherKeyMissingError`) is reported as for a held station: `Station.last_error`
+    holds it and one `ConnectionChanged(connected=False)` per outage carries its cause
+    (`key_rejected`, `key_unusable`, `credentials_unavailable`). Raise the same repair
+    issues from it as for a held station, and mark nothing unavailable. A repair follows
+    the error: a `KeyRejectedError` or `CipherUnusableError` on the event, a
+    `CipherUnavailableError` or `CipherKeyMissingError` on `last_error`; a plain
+    `HandshakeError` (credentials for another cipher, also after the re-fetch) reports
+    `key_rejected` with no repair. The next handshake that succeeds clears that error
+    and emits `connected=True` (clear the repairs on it). A camera that is asleep or out
+    of reach reports nothing.
 - **Never call `coordinator.async_set_updated_data(...)` for a push.** In Home Assistant
   2026.8 it cancels and reschedules the poll timer, so steady push traffic postpones the
   guard-mode poll without bound. Setting `data` directly leaves `last_update_success`
@@ -970,7 +985,8 @@ commands (arming, stills). Raise an `account_id_mismatch` repair issue for that 
 it is emitted at most once per connection and never carries either id.
 
 **Availability.** `ConnectionChanged(connected=True)` arrives after the session's first
-successful parameter read. `ConnectionChanged(connected=False)` carries a `cause`
+successful parameter read (on an on-demand station also after the handshake that ends a
+reported key failure). `ConnectionChanged(connected=False)` carries a `cause`
 (`DisconnectCause`) and the `error`, and is emitted once per outage and cause, also for
 a station that never came up. `Station.connected` and `Station.last_error` give the
 same state on demand. Map it:
@@ -978,9 +994,9 @@ same state on demand. Map it:
 | `cause` | HA response |
 |---|---|
 | `unreachable`, `probe_unanswered`, `station_closed`, `link_silent` | entities unavailable; the supervisor is already reconnecting. After a grace period, the unreachable repair issue |
-| `key_rejected` | entities unavailable. The first rejection refreshes the key by itself; an `error` that is a `KeyRejectedError` means that refresh did not help (see the error table) |
-| `key_unusable` | entities unavailable. The cipher key cannot be used at all (`CipherUnusableError`; `error.reason` `no_ecc_key`: the cloud's record for the cipher of a station on the ECIES handshake has no `ecc_private_key`). A station on the legacy RSA handshake never reports it: when eufy serves no usable RSA key (no record, no `private_key`, or one lowercased), the session runs under the static key, as in the eufy app (`static_key_session`). No re-fetch helps. Raise a repair saying eufy serves no usable key for the station; do not call it a rejected key or suggest a reset. |
-| `credentials_unavailable` | entities unavailable. With `error=None` the reason is the `CloudProblem` already emitted; with a `RefreshCooldownError` just wait, no repair |
+| `key_rejected` | a held station's entities unavailable (an on-demand station: the repair only). The first rejection refreshes the key by itself; an `error` that is a `KeyRejectedError` means that refresh did not help (see the error table) |
+| `key_unusable` | a held station's entities unavailable (an on-demand station: the repair only). The cipher key cannot be used at all (`CipherUnusableError`; `error.reason` `no_ecc_key`: the cloud's record for the cipher of a station on the ECIES handshake has no `ecc_private_key`). A station on the legacy RSA handshake never reports it: when eufy serves no usable RSA key (no record, no `private_key`, or one lowercased), the session runs under the static key, as in the eufy app (`static_key_session`). No re-fetch helps. Raise a repair saying eufy serves no usable key for the station; do not call it a rejected key or suggest a reset. |
+| `credentials_unavailable` | a held station's entities unavailable (an on-demand station: the repair only). With `error=None` the reason is the `CloudProblem` already emitted; with a `RefreshCooldownError` just wait, no repair |
 | `protocol` | entities unavailable; log it, the supervisor retries |
 | `closed` | the integration's own `async_close`: nothing to do |
 

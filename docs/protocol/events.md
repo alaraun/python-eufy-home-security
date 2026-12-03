@@ -541,7 +541,12 @@ fw 3.8.7.4), so in practice a push is always the cloud's.
 - **`ConnectionChanged(connected=True)` means the session answered**, not just that
   the handshake completed: it is emitted once per connection, after the first
   successful parameter read. `connected=False` follows only a `True` that was
-  announced. A bare `async_connect()` emits nothing.
+  announced. A bare `async_connect()` emits nothing, except on a station reached on
+  demand, which holds no supervised session: there a connect that fails on the key (a
+  `HandshakeError`, `CipherUnavailableError` or `CipherKeyMissingError`) records it in
+  `last_error` and emits `connected=False` once per outage, and the next handshake that
+  succeeds clears it and emits `connected=True`. A sleeping or unreachable station
+  reports nothing.
 - **Background cloud failures are account events.** When a credential refresh, the
   push-token upload or the MQTT certificate request of an account given to `use_mqtt()`
   (which never logs in, [mqtt.md](mqtt.md)) hits a cloud error, `EufySecurity` emits one

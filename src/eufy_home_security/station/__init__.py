@@ -1831,7 +1831,8 @@ class Station:
 
     @property
     def last_error(self) -> EufySecurityError | None:
-        """The last connection failure; cleared by the next answered probe."""
+        """The last connection failure; cleared by the next answered probe, and a key
+        failure also by the next successful handshake."""
         return self.session.last_error
 
     def stats(self) -> SessionStats:
