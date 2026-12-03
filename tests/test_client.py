@@ -1091,16 +1091,74 @@ async def test_a_lock_listed_from_a_list_not_fetched_whole_is_fetched_at_start(
         await eufy.async_close()
 
 
-async def test_a_lock_of_a_list_fetched_in_this_run_is_not_fetched_again_at_start() -> None:
-    """A list fetched in this run needs no start fetch, also after a later discovery read
-    the cached list."""
+@pytest.mark.parametrize("fetch", ["discover", "refresh"])
+async def test_a_locks_first_kept_state_is_in_the_store_after_the_fetch(fetch: str) -> None:
+    """A lock kept for the first time (a fresh store, or a cache an older version wrote)
+    is in the store once the fetch that gave its state returns, not only at the close."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    store = MemoryStore() if fetch == "discover" else warm_store(email=SYNTHETIC.email, cloud=cloud)
+    eufy = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    try:
+        if fetch == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_discover()
+            await eufy.async_refresh_cloud_state()
+        assert store.data is not None
+        (entry,) = store.data["devices"]
+        assert entry["kept_params"] == [lock_state_param("4", 1_700_000_000.0)]
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_station_and_a_lock_needing_a_start_fetch_share_one() -> None:
+    """A station without a cloud copy is fetched before the stations start; that fetch
+    serves the lock too, and the loop's first round waits for the interval."""
+    fake = FakeStation()
+    await fake.start()
+    cloud = FakeCloud.for_stations(fake)
+    cloud.devices[0].pop("params")  # as a list cached before station entries kept them
+    cloud.devices.append(wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)]))
+    try:
+        eufy = build_eufy_security(
+            email=SYNTHETIC.email,
+            store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+            cloud=cloud,
+            stations={fake.serial: fake},
+            cloud_state_refresh=60,
+        )
+        await eufy.async_discover()
+        cloud.calls.clear()
+        await eufy.async_start(push=False)
+        await asyncio.sleep(0.2)
+        assert cloud.calls.count("devices") == 1
+        assert eufy.lock_state(WIFI_LOCK_SN) is not None
+        await eufy.async_close()
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize("fetch", ["discover", "refresh"])
+async def test_a_lock_of_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
+    fetch: str,
+) -> None:
+    """A list fetched in this run (by a discovery or a cloud-state refresh) needs no start
+    fetch, also after a later discovery read the cached list."""
     lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
     cloud = FakeCloud(devices=[lock])
     eufy = build_eufy_security(
-        email=SYNTHETIC.email, store=MemoryStore(), cloud=cloud, cloud_state_refresh=60
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        cloud_state_refresh=60,
     )
     try:
-        await eufy.async_discover(refresh=True)
+        if fetch == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_discover()
+            await eufy.async_refresh_cloud_state()
         await eufy.async_discover()
         assert eufy.device_list_source == "cache"
         cloud.calls.clear()

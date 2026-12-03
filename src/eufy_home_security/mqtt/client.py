@@ -310,8 +310,6 @@ class EufyMqttClient:
         else:
             self._connected.clear()
         device_sns = self._up_sns
-        if not connected:
-            self._up_sns = ()
         if self._on_connection is not None:
             try:
                 self._on_connection(connected, device_sns)
