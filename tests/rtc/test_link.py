@@ -679,7 +679,6 @@ async def test_every_station_1350_body_names_the_station_channel(
 ) -> None:
     fake.station.reply_to_settings = True
     fake.station.guard_mode = int(GuardMode.HOME)  # as its dump reports
-    fake.station.storage_reply_cipher = FrameCipher.GCM  # the link seals it
     fake.station.images["/zx/still.jpg"] = b"\xff\xd8still"
     session = make()
     await session.async_get_params()

@@ -223,7 +223,12 @@ succeeds on a later retry.
 `eufy_home_security.images` names the three sources of the table at the top as
 `ImageSource` (`THUMBNAIL`, `TRIGGER_FRAME`, `LIVE`) and describes each in
 `IMAGE_SOURCES` (`ImageSourceInfo`: resolution class, content type, whether it wakes the
-camera, whether it needs a recording, typical time, verification status).
+camera, whether it needs a recording, whether it rides the link's media, typical time,
+verification status). `Station.image_sources(device_sn)` lists the sources the station
+serves for the camera, from one decision that also refuses the others before anything is
+sent: no `TRIGGER_FRAME` on a standalone device, no `LIVE` where the live open is
+refused, and neither of the two (`needs_media`) where the session's link carries no media
+(`StationSession.carries_media`: False on a WebRTC station link).
 
 - `Station.async_event_image(event, source)` → `CameraImage`: the thumbnail
   (`async_event_thumbnail`, JPEG only: an obfuscated still raises `UnsupportedError`),

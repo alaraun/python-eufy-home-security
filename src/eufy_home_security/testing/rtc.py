@@ -611,6 +611,11 @@ class _RtcBrain(FakeStation):
     def _seal(self, plain: bytes) -> bytes:
         return plain
 
+    def _static_ecb(self, plain: bytes) -> bytes:
+        # The WebRTC link holds no static key: an ECB-tagged frame's body goes in clear
+        # inside the link's seal, the form the eufy app reads as text after opening it.
+        return plain
+
     def send_frame(
         self,
         ftype: int,

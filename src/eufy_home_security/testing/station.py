@@ -415,6 +415,51 @@ def synthetic_storage_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, An
     }
 
 
+def synthetic_disk_list_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, Any]:
+    """A disk-list reply ``body`` (``1307`` / ``11020``) with synthetic figures in bytes:
+    a 16000 MiB eMMC and the internal SSD of :func:`synthetic_storage_body` (labelled
+    250 GB, the record's nominal 256000; the same used figure, 14.16 GiB)."""
+    mib = 1 << 20
+    return {
+        "disks": [
+            {
+                "dev_name": "mmcblk0",
+                "dev_path": "/dev/mmcblk0",
+                "type": "EMMC",
+                "capacity_1024": 16000 * mib,
+                "capacity_1000": 16_000_000_000,
+                "used_size": 3000 * mib,
+                "available_size": 13000 * mib,
+                "sys_data_size": 5000 * mib,
+                "video_data_size": 100 * mib,
+                "health": "normal",
+                "status": "normal",
+            },
+            {
+                "dev_name": "sda",
+                "dev_path": "/dev/sda",
+                "serial": SYNTHETIC.disk_serial,
+                "model": "ExampleSSD256GB",
+                "vendor": "Example",
+                "type": "SSD",
+                "bus_type": "sata",
+                "slot_id": 1,
+                "capacity_1024": 238475 * mib,
+                "capacity_1000": 250_000_000_000,
+                "used_size": 14500 * mib,
+                "available_size": 223975 * mib,
+                "sys_data_size": 13000 * mib,
+                "video_data_size": 1500 * mib,
+                "temperature": 38,
+                "label": label,
+                "health": "normal",
+                "status": "normal",
+                "fs_type": "ext4",
+            },
+        ]
+    }
+
+
 def _record_id(row: dict[str, Any]) -> int | None:
     value = row.get("record_id")
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -581,11 +626,17 @@ class FakeStation:
     ignored)."""
     sd_info_queries: int = 0
     """``SDINFO_EX`` frames received."""
+    disk_list: dict[str, Any] | None = field(default_factory=synthetic_disk_list_body)
+    """The ``body`` a disk-list query (``1307`` / ``11020``) is answered with, in the
+    app's reply shape (``payload: {cmd, code, body, transaction}``); None: no answer."""
+    disk_list_code: int = 0
+    """``code`` of the disk-list reply (non-zero: the body is left out)."""
     storage_reply_code: int = 0
     """``mIntRet`` of the storage reply (non-zero: the body is left out)."""
     storage_reply_cipher: int = FrameCipher.ECB
     """The cipher of the answer to a storage query: ECB, as the live station answered
-    on a fresh session (a pushed record, :meth:`send_storage`, is GCM by default)."""
+    on a fresh session (a pushed record, :meth:`send_storage`, is GCM by default). On a
+    WebRTC fake an ECB body goes in clear inside the link's seal."""
     received: list[dict[str, Any]] = field(default_factory=list)
     received_header_channels: list[int] = field(default_factory=list)
     """The subheader channel (byte 2) of each command in :attr:`received`, in step."""
@@ -1371,8 +1422,15 @@ class FakeStation:
                 cipher=FrameCipher.ECB,
             )
         elif cmd == 1307:
-            if (obj.get("payload") or {}).get("cmd") == 11001:
+            inner = obj.get("payload") or {}
+            if inner.get("cmd") == 11001:
                 self.send_storage(cipher=self.storage_reply_cipher)
+            elif inner.get("cmd") == 11020 and self.disk_list is not None:
+                listed: dict[str, Any] = {"cmd": 11020, "code": self.disk_list_code}
+                if self.disk_list_code == 0:
+                    listed["body"] = self.disk_list
+                listed["transaction"] = inner.get("transaction")
+                self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1307, "payload": listed})
         elif cmd == 55000:
             if self.hub_storage is not None:
                 self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 55000, **self.hub_storage})
@@ -1932,7 +1990,7 @@ class FakeStation:
         encryption type 0."""
         self.send_frame(
             0x0517,
-            ecb_encrypt(self.static_key, bytes(16)),
+            self._static_ecb(bytes(16)),
             cipher=FrameCipher.ECB,
             channel=2,
             subheader=bytes([FrameCipher.ECB, 0, 0xFF, FRAME_STATIC_ECB, 0, 0]),
@@ -1966,7 +2024,7 @@ class FakeStation:
         body = struct.pack("<IB", value, 0)
         cipher = self.playback_end_cipher if cipher is None else cipher
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, body.ljust(16, b"\0"))
+            body = self._static_ecb(body.ljust(16, b"\0"))
             subheader = bytes([cipher, 0, 0xFF, FRAME_STATIC_ECB, 0, 0])
         else:
             subheader = bytes([cipher, 0, 0xFF, cipher, 0, 0])
@@ -2088,10 +2146,7 @@ class FakeStation:
     ) -> None:
         """A JSON frame on DRW ``channel``, about ``device_channel`` (subheader byte 2)."""
         plain = json.dumps(obj).encode() + b"\x00\x00"
-        if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, plain)
-        else:
-            body = self._seal(plain)
+        body = self._static_ecb(plain) if cipher == FrameCipher.ECB else self._seal(plain)
         subheader = bytes([cipher, 0, device_channel, cipher, 0, 0])
         self.send_frame(
             ftype, body, cipher=cipher, channel=channel, subheader=subheader, sealed=True
@@ -2158,7 +2213,7 @@ class FakeStation:
     def send_alarm_mode(self, mode: int, *, cipher: int = FrameCipher.GCM) -> None:
         """A guard-mode report (0x047F): GCM u64-LE, or ECB with the mode as the first u32."""
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, struct.pack("<I", mode) + bytes(12))
+            body = self._static_ecb(struct.pack("<I", mode) + bytes(12))
         else:
             body = self._seal(struct.pack("<Q", mode))
         self.send_frame(FrameType.ALARM_MODE_NOTIFY, body, cipher=cipher, channel=2)
@@ -2176,7 +2231,7 @@ class FakeStation:
         (``drw_channel``: another one)."""
         plain = struct.pack(f"<{len(values)}I", *values)
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, plain)
+            body = self._static_ecb(plain)
             subheader = bytes([cipher, 0, channel, FRAME_STATIC_ECB, 0, 0])
         else:
             body = self._seal(plain)
@@ -2184,6 +2239,10 @@ class FakeStation:
         self.send_frame(
             ftype, body, cipher=cipher, channel=drw_channel, subheader=subheader, sealed=True
         )
+
+    def _static_ecb(self, plain: bytes) -> bytes:
+        """A body the station sends under the static key (an ECB-tagged state frame)."""
+        return ecb_encrypt(self.static_key, plain)
 
     def _seal(self, plain: bytes) -> bytes:
         """A body under the session's cipher: GCM, or an RSA session's AES-128-ECB."""

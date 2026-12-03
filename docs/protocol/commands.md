@@ -629,7 +629,8 @@ Each station handler of the app builds its own `get_storage_info` request
 
 | station | query |
 |---|---|
-| T8030 (HomeBase 3), T8025, T9000, T8N00 | `1307` / `11001` (this section) |
+| T8030 (HomeBase 3), T8025, T9000, T8N00, T7000 | `1307` / `11001` (this section) |
+| T8040 | `1307` / `11020`, the disk list ([below](#disk-list-1307--11020-declared-app)) |
 | T8010 (HomeBase 2), listed `main_sw_version` ≥ 3.3.7.7 | `55000` ([below](#homebase-2-storage-55000-declared-app)) |
 | T8010 on older firmware, T8001, T8002, T8020, T8023 | `1144` ([below](#a-devices-sd-card-or-emmc-1144-get_sd_info_ext-verified)) |
 | T8024 | none |
@@ -662,7 +663,7 @@ Receipt 0, then a `0x0547` in about 0.2 s: `{"cmd": 1307, "payload": {"cmd": 110
 | `format_transaction`, `format_errcode` | the id of the last format request and its error (0) |
 | `hdd_info.device_module`, `serial_number`, `disk_path`, `hdd_type` | the attached disk (`/dev/sda`, a SATA SSD: `hdd_type` 1) |
 | `hdd_info.disk_size_1024` | disk size — the app's total (476940 MiB = 465.76 GiB) |
-| `hdd_info.disk_size` | nominal size (512000) |
+| `hdd_info.disk_size` | nominal size: the label size in GB x 1024 (512000 for this 500 GB disk) |
 | `hdd_info.system_size`, `system_size_data` | reserved system areas |
 | `hdd_info.video_used`, `video_size` | recordings used / recording capacity |
 | `hdd_info.disk_used` | file-system use: `video_used` + about 633 MiB |
@@ -705,7 +706,7 @@ field one record gains later is not lost.
 | `StorageMedium` (MiB unless noted) | `hdd_info` (`DiskInfo`) | `emmc_info` (`EmmcInfo`) |
 |---|---|---|
 | `size_mib` / `size_gib` | `disk_size_1024` — the app's total | `disk_size` |
-| `nominal_size_mib` | `disk_size` | `disk_nominal` |
+| `nominal_size_mib` (the label size in GB x 1024, MiB: 512000 for a 500 GB disk) | `disk_size` | `disk_nominal` |
 | `used_mib` / `used_gib` | `system_size + system_size_data + video_used` — the app's "used" | `disk_used` |
 | `system_mib` | `system_size + system_size_data` | `system_size` |
 | `free_mib` / `free_gib` | `size_mib - used_mib` | same |
@@ -732,6 +733,58 @@ and the rest still parses; `used_mib` is None when one of its terms is. **No dis
 `external` is None unless `move_disk_info` names a path or a size. That rule follows
 the record's shape; a station without an internal disk, and any external disk, have
 not been seen.
+
+### Disk list (1307 / 11020) **[declared: app]**
+
+A T8040's handler asks the disk list (`APP_CMD_GET_DISK_INFO`) instead of the record;
+with no disk named, as the app's storage screen asks it:
+
+```json
+{"account_id": "<owner>", "cmd": 1307, "mChannel": 255, "mValue3": 0,
+ "payload": {"cmd": 11020, "version": 0, "body": {}, "transaction": "<request id>"}}
+```
+
+in a 1350 frame to the station (header channel 255), as the record's query above.
+
+The answer is a `0x0547` `{"cmd": 1307, "payload": {"cmd": 11020, "code": 0, "body":
+{"disks": [...]}}}`, `body` an object or a JSON string. Each `disks` entry describes one
+medium with its sizes in **bytes** (`dev_name`, `dev_path`, `serial`, `model`, `type`,
+`bus_type`, `capacity_1024`, `capacity_1000`, `used_size`, `available_size`,
+`sys_data_size`, `video_data_size`, `temperature`, `label`, `health`, `status`, ...).
+`station.async_get_storage()` on a T8040 sends it (the session's `async_get_disk_list()`)
+and returns the same `StorageInfo`, sizes turned into MiB (rounded down): the entry whose
+`type` is `EMMC` is `emmc`, the first other entry `disk`. `disks: []` is a station
+without media (both None); a reply without a `body` raises `ProtocolError` (the app shows
+no disk then). An older firmware answers without a `disks` list (or with it null):
+`{"totalSpace", "freeSpace", "videoSpace", "sysSpace", "status"}`, sizes in MiB (a number
+or a numeric text, at most 2^40 like every size); a positive `totalSpace` is read as the
+app maps it, one eMMC with `size_mib` = `totalSpace`, `used_mib` = `totalSpace −
+freeSpace` (never below 0), `recordings_used_mib` = `videoSpace`, `system_mib` =
+`sysSpace` and `work_status` = `status` (the raw code; the app shows 0 as normal, 1, 4
+and 22 as an error). Any other body raises `ProtocolError`, where the app shows no disk.
+The app's storage screen shows that first disk when the station works in its single-disk
+mode; with several disks it adds them up per work mode (a sum, the smaller of a mirror, a
+security / photo split), read with a separate storage-mode query the library does not
+send, so a station with several disks reports its first disk only.
+
+| `StorageMedium` field | from a `disks` entry |
+|---|---|
+| `model`, `path`, `label`, `serial` | `model`, `dev_path`, `label`, `serial` |
+| `size_mib` | the total the app's storage screen shows, bytes / 2^20: a disk's `capacity_1000` (its single-disk view), the eMMC's `capacity_1024` (its local card); the screen divides by 2^30 and labels it GB, so `size_gib` is its figure |
+| `nominal_size_mib` | `capacity_1000` (the label size in bytes) x 1024 / 10^9: the label size in GB x 1024, as the record's `disk_size` (500e9 → 512000) |
+| `used_mib`, `system_mib`, `recordings_used_mib` | `used_size`, `sys_data_size`, `video_data_size` |
+| `temperature_c` | `temperature` |
+
+Unknown (None) on this form, as the reply has no counterpart: the record-level
+`storage_days`, `storage_events`, `continuous_video_hours`, `format_transaction`,
+`format_error`, `body_version` and `external` (a second disk is not reported), and per
+medium `disk_type`, `health`, `work_status` and `parted_status` (the entry's type,
+health and status are texts the library does not grade), `wear_percent`,
+`station_used_percent`, `recordings_capacity_mib`, `filesystem_used_mib`,
+`data_partition_mib`, `swap_mib` and `status_group`; so `healthy`, `formatting` and
+`ready` read None. A non-zero `code` raises `CommandRejectedError`, a reply without a
+`body` `ProtocolError`, silence `DeviceTimeoutError` after `STORAGE_TIMEOUT`, as for the
+record. Not verified on hardware.
 
 ### HomeBase 2 storage (55000) **[declared: app]**
 

@@ -9,12 +9,16 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from eufy_home_security.exceptions import ProtocolError
+from eufy_home_security.p2p.messages import device_msg
 from eufy_home_security.p2p.storage_info import (
     CMD_HUB_STORAGE,
     CMD_SD_INFO,
     CMD_STORAGE,
+    MIB,
     SD_STATUS_DEFAULT_GROUP,
     SD_STATUS_GROUPS,
+    STORAGE_GET_DISK_INFO,
     STORAGE_QUERY_INFO,
     DiskInfo,
     EmmcInfo,
@@ -23,7 +27,10 @@ from eufy_home_security.p2p.storage_info import (
     StorageMedium,
     StorageQuery,
     compare_versions,
+    disk_list_query_payload,
+    disk_list_record,
     hub_storage_query_payload,
+    parse_disk_list,
     parse_hub_storage,
     parse_sd_card_info,
     parse_storage_info,
@@ -34,7 +41,11 @@ from eufy_home_security.p2p.storage_info import (
     storage_record,
 )
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.station import synthetic_hub_storage, synthetic_storage_body
+from eufy_home_security.testing.station import (
+    synthetic_disk_list_body,
+    synthetic_hub_storage,
+    synthetic_storage_body,
+)
 
 
 def test_query_payloads_are_the_apps() -> None:
@@ -62,13 +73,329 @@ def test_query_payloads_are_the_apps() -> None:
         ("T8023P2000054321", None, False, StorageQuery.SD_INFO),
         ("T8024P2000054321", None, True, StorageQuery.NONE),
         ("T8170P2000054321", None, True, StorageQuery.SD_INFO),
-        ("T8040P2000054321", None, False, StorageQuery.DISK_INFO),
+        ("T7000P2000054321", None, False, StorageQuery.DISK_INFO),
+        ("T8040P2000054321", None, False, StorageQuery.DISK_LIST),
     ],
 )
 def test_the_storage_query_is_the_one_the_apps_handler_builds(
     serial: str, firmware: str | None, standalone: bool, query: StorageQuery
 ) -> None:
     assert storage_query(serial, firmware, standalone=standalone) is query
+
+
+def test_the_disk_list_query_is_the_apps() -> None:
+    """The v7 handler's params with no disk named: ``{cmd: 11020, version: 0, body: {}}``;
+    the request's ``transaction`` follows as the last member (``device_msg``)."""
+    assert STORAGE_GET_DISK_INFO == 11020
+    assert disk_list_query_payload() == {"cmd": 11020, "version": 0, "body": {}}
+    assert list(disk_list_query_payload()) == ["cmd", "version", "body"]
+
+
+def test_the_disk_list_query_goes_on_the_wire_in_the_apps_form() -> None:
+    """The command object the app's request client builds from the handler's params:
+    the station channel, the params as the payload, the request id as their last
+    member (a vector built independently from the app's handler)."""
+    wire = device_msg(
+        "ACC", CMD_STORAGE, disk_list_query_payload(), channel=255, transaction="1700000000000"
+    )
+    assert wire == (
+        b'{"account_id":"ACC","cmd":1307,"mChannel":255,"mValue3":0,'
+        b'"payload":{"cmd":11020,"version":0,"body":{},"transaction":"1700000000000"}}'
+    )
+
+
+@pytest.mark.parametrize("as_text", [False, True], ids=["object", "json-text"])
+def test_a_disk_list_record_is_recognised_with_its_code_and_body(as_text: bool) -> None:
+    body = synthetic_disk_list_body()
+    payload: Any = {"cmd": 11020, "code": 0, "body": json.dumps(body) if as_text else body}
+    record = disk_list_record({"cmd": 1307, "payload": json.dumps(payload) if as_text else payload})
+    assert record is not None
+    assert (record.code, record.body) == (0, body)
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        {"cmd": 1307, "payload": {"cmd": 11001, "body": {}}},
+        {"cmd": 1306, "payload": {"cmd": 11020, "body": {}}},
+        {"cmd": 1307, "payload": "not json"},
+        {"cmd": 1307, "payload": [1]},
+    ],
+    ids=["disk-info-record", "other-command", "bad-text", "not-an-object"],
+)
+def test_other_frames_are_no_disk_list_record(obj: dict[str, Any]) -> None:
+    assert disk_list_record(obj) is None
+
+
+def test_a_disk_list_record_is_no_disk_info_record() -> None:
+    assert storage_record({"cmd": 1307, "payload": {"cmd": 11020, "body": {}}}) is None
+
+
+@pytest.mark.parametrize(
+    ("payload", "code", "body"),
+    [
+        ({"cmd": 11020, "code": 5}, 5, None),
+        ({"cmd": 11020, "mIntRet": -3, "body": "{}"}, -3, {}),
+        ({"cmd": 11020, "body": "not json"}, 0, None),
+    ],
+    ids=["code-no-body", "mintret-text-body", "bad-body-text"],
+)
+def test_a_disk_list_records_code_and_body_are_read_as_they_come(
+    payload: dict[str, Any], code: int, body: dict[str, Any] | None
+) -> None:
+    record = disk_list_record({"cmd": 1307, "payload": payload})
+    assert record is not None
+    assert (record.code, record.body) == (code, body)
+
+
+def test_a_disk_list_gives_the_emmc_and_the_disk_in_mib() -> None:
+    """Sizes come in bytes and become MiB (floor); the ``EMMC`` entry is the eMMC, the
+    first other entry the disk."""
+    info = parse_disk_list(synthetic_disk_list_body())
+    emmc, disk = info.emmc, info.disk
+    assert emmc is not None
+    assert disk is not None
+    assert (emmc.path, emmc.size_mib, emmc.nominal_size_mib, emmc.used_mib) == (
+        "/dev/mmcblk0",
+        16000,
+        16384,
+        3000,
+    )
+    assert (emmc.system_mib, emmc.recordings_used_mib, emmc.free_mib) == (5000, 100, 13000)
+    assert (disk.path, disk.model, disk.size_mib, disk.nominal_size_mib) == (
+        "/dev/sda",
+        "ExampleSSD256GB",
+        238418,
+        256000,
+    )
+    assert (disk.used_mib, disk.system_mib, disk.recordings_used_mib, disk.temperature_c) == (
+        14500,
+        13000,
+        1500,
+        38,
+    )
+    assert (disk.serial, disk.label) == (SYNTHETIC.disk_serial, SYNTHETIC.disk_label)
+    assert disk.used_gib == 14.16
+
+
+def test_a_disk_list_leaves_what_it_does_not_carry_unknown() -> None:
+    """The fields the 11020 reply has no counterpart for stay None (``docs/protocol/
+    commands.md`` § Storage)."""
+    info = parse_disk_list(synthetic_disk_list_body())
+    assert info.external is None
+    assert (info.storage_days, info.storage_events, info.continuous_video_hours) == (None,) * 3
+    assert (info.format_transaction, info.format_error, info.body_version) == (None,) * 3
+    for medium in (info.disk, info.emmc):
+        assert medium is not None
+        assert (medium.disk_type, medium.health, medium.work_status, medium.parted_status) == (
+            (None,) * 4
+        )
+        assert (medium.wear_percent, medium.station_used_percent, medium.status_group) == (
+            (None,) * 3
+        )
+        assert (medium.recordings_capacity_mib, medium.filesystem_used_mib) == (None, None)
+        assert (medium.data_partition_mib, medium.swap_mib) == (None, None)
+
+
+def test_the_nominal_size_reads_alike_on_the_record_and_the_disk_list() -> None:
+    """``nominal_size_mib`` is the label size in GB x 1024 on both forms: a 500 GB disk is
+    512000 in the record's ``disk_size``, and its disk-list ``capacity_1000`` of 500e9
+    bytes reads the same."""
+    record = parse_storage_info({"hdd_info": {"disk_path": "/dev/sda", "disk_size": 512000}})
+    listed = parse_disk_list(
+        {"disks": [{"type": "SSD", "dev_path": "/dev/sda", "capacity_1000": 500 * 10**9}]}
+    )
+    assert record.disk is not None
+    assert listed.disk is not None
+    assert record.disk.nominal_size_mib == listed.disk.nominal_size_mib == 512000
+
+
+def test_the_nominal_size_of_a_byte_exact_label_is_bytes_x_1024_over_10_to_9() -> None:
+    """``capacity_1000`` that is not a whole GB: x 1024, then / 10**9, rounded down."""
+    disk = parse_disk_list({"disks": [{"type": "SSD", "capacity_1000": 500107862016}]}).disk
+    assert disk is not None
+    assert disk.nominal_size_mib == 500107862016 * 1024 // 10**9 == 512110
+
+
+def test_a_4_tb_disk_keeps_its_size() -> None:
+    """A disk of several TB, in the shape of the app's own sample: sizes in bytes."""
+    entry = {
+        "dev_path": "/dev/sdb",
+        "model": "ST4000",
+        "type": "HDD_CMR",
+        "capacity_1024": 4000787030016,
+        "capacity_1000": 4000000000000,
+        "used_size": 2000393515008,
+        "video_data_size": 1800354163507,
+        "temperature": 37,
+    }
+    disk = parse_disk_list({"disks": [entry]}).disk
+    assert disk is not None
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib) == (3814697, 4096000, 1907723)
+    assert (disk.size_gib, disk.recordings_used_mib) == (3725.29, 1716951)
+
+
+def test_the_disk_list_sizes_are_the_apps_totals() -> None:
+    """The total the app shows: a disk's ``capacity_1000`` (its single-disk view), the
+    eMMC's ``capacity_1024`` (its local card), each in bytes."""
+    info = parse_disk_list(
+        {
+            "disks": [
+                {"type": "EMMC", "capacity_1024": 15 * 2**30, "capacity_1000": 16 * 10**9},
+                {"type": "SSD", "capacity_1024": 476940 * 2**20, "capacity_1000": 500 * 10**9},
+            ]
+        }
+    )
+    assert info.emmc is not None
+    assert info.disk is not None
+    assert (info.emmc.size_mib, info.emmc.size_gib) == (15360, 15.0)
+    assert (info.disk.size_mib, info.disk.size_gib) == (476837, 465.66)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"disks": "x"},
+        {"disks": {"type": "SSD"}},
+        {"totalSpace": 0},
+        {"totalSpace": -5},
+        {"totalSpace": True},
+        {"totalSpace": "abc"},
+        {"totalSpace": ""},
+        {"totalSpace": "inf"},
+        {"totalSpace": None},
+    ],
+    ids=[
+        "empty",
+        "disks-text",
+        "disks-object",
+        "legacy-zero",
+        "legacy-negative",
+        "legacy-boolean",
+        "legacy-text",
+        "legacy-empty-text",
+        "legacy-infinite",
+        "legacy-null",
+    ],
+)
+def test_a_disk_list_of_neither_shape_raises(body: dict[str, Any]) -> None:
+    """Neither a ``disks`` list nor a positive legacy ``totalSpace``: the app shows no
+    disk, the library raises."""
+    with pytest.raises(ProtocolError, match="disks"):
+        parse_disk_list(body)
+
+
+def test_a_legacy_body_is_the_emmc_as_the_app_maps_it() -> None:
+    """A body without ``disks`` but with ``totalSpace`` (MiB) is one eMMC: used is the
+    total less ``freeSpace``, ``videoSpace`` and ``sysSpace`` the recordings and system
+    figures, ``status`` the raw status code."""
+    info = parse_disk_list(
+        {"totalSpace": 16000, "freeSpace": 12000, "videoSpace": 100, "sysSpace": 5000, "status": 0}
+    )
+    emmc = info.emmc
+    assert emmc is not None
+    assert info.disk is None
+    assert (emmc.size_mib, emmc.used_mib, emmc.free_mib) == (16000, 4000, 12000)
+    assert (emmc.recordings_used_mib, emmc.system_mib, emmc.work_status) == (100, 5000, 0)
+    assert (emmc.nominal_size_mib, emmc.path, emmc.model) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("body", "size", "used", "status"),
+    [
+        ({"totalSpace": "16000.7", "freeSpace": "4000"}, 16000, 12000, None),
+        ({"totalSpace": 100}, 100, 100, None),
+        ({"totalSpace": 100, "freeSpace": 250, "status": 22}, 100, 0, 22),
+        ({"totalSpace": 100, "freeSpace": "x", "status": "1"}, 100, 100, 1),
+    ],
+    ids=["numeric-text", "no-free", "free-over-total", "odd-free-and-status"],
+)
+def test_a_legacy_bodys_figures_read_as_the_app_reads_them(
+    body: dict[str, Any], size: int, used: int, status: int | None
+) -> None:
+    emmc = parse_disk_list(body).emmc
+    assert emmc is not None
+    assert (emmc.size_mib, emmc.used_mib, emmc.work_status) == (size, used, status)
+
+
+def test_a_null_disk_list_with_a_total_is_the_older_form() -> None:
+    emmc = parse_disk_list({"disks": None, "totalSpace": 2048}).emmc
+    assert emmc is not None
+    assert emmc.size_mib == 2048
+
+
+def test_an_oversized_legacy_figure_is_no_size() -> None:
+    """The older form's figures take the bound every size takes (1 << 40 MiB)."""
+    with pytest.raises(ProtocolError, match="disks"):
+        parse_disk_list({"totalSpace": 2**41})
+    emmc = parse_disk_list({"totalSpace": 100, "videoSpace": 2**41, "sysSpace": 2**40}).emmc
+    assert emmc is not None
+    assert (emmc.recordings_used_mib, emmc.system_mib) == (None, 2**40)
+
+
+def test_a_disk_list_wins_over_legacy_figures() -> None:
+    info = parse_disk_list({"disks": [], "totalSpace": 16000})
+    assert (info.disk, info.emmc) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [None, "", 0, False, "absent"],
+    ids=["null", "empty-text", "zero", "false", "absent"],
+)
+def test_a_reply_without_a_body_has_none_even_with_figures_in_its_payload(body: object) -> None:
+    """Figures carried beside the body are not read: the record has no body."""
+    payload: dict[str, Any] = {"cmd": 11020, "code": 0, "totalSpace": 1024}
+    if body != "absent":
+        payload["body"] = body
+    record = disk_list_record({"cmd": 1307, "payload": payload})
+    assert record is not None
+    assert record.body is None
+
+
+def test_an_empty_object_body_is_the_body() -> None:
+    """``{}`` is an object, so it is the body, and it lists nothing."""
+    record = disk_list_record({"cmd": 1307, "payload": {"cmd": 11020, "body": {}, "totalSpace": 9}})
+    assert record is not None
+    assert record.body == {}
+
+
+def test_an_empty_disk_list_is_a_station_without_media() -> None:
+    info = parse_disk_list({"disks": []})
+    assert (info.disk, info.emmc, info.external) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("body", "has_disk", "has_emmc"),
+    [
+        ({"disks": [1, None, {"type": "EMMC"}]}, False, True),
+        ({"disks": [{"type": "SSD", "dev_path": "/dev/sdb"}, {"type": "HDD"}]}, True, False),
+    ],
+    ids=["entries-not-objects", "two-disks"],
+)
+def test_a_disk_list_skips_entries_that_are_no_object_and_takes_the_first_disk(
+    body: dict[str, Any], has_disk: bool, has_emmc: bool
+) -> None:
+    info = parse_disk_list(body)
+    assert (info.disk is not None, info.emmc is not None) == (has_disk, has_emmc)
+    if has_disk:
+        assert info.disk is not None
+        assert info.disk.path == "/dev/sdb"  # the first non-eMMC entry
+
+
+def test_a_disk_list_size_that_is_no_byte_count_is_unknown() -> None:
+    entry = {
+        "type": "SSD",
+        "dev_path": "/dev/sda",
+        "capacity_1000": -1,
+        "used_size": True,
+        "sys_data_size": "x",
+    }
+    disk = parse_disk_list({"disks": [entry]}).disk
+    assert disk is not None
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib, disk.system_mib) == (None,) * 4
+    assert MIB == 1 << 20
 
 
 @pytest.mark.parametrize(

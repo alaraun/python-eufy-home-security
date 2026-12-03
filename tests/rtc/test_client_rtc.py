@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -16,10 +17,17 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.station_config_support import StationFeature
 from eufy_home_security.devices.support import Support
 from eufy_home_security.events import ConnectionChanged, Event, SecurityEvent
-from eufy_home_security.exceptions import UnsupportedError
+from eufy_home_security.exceptions import (
+    CommandRejectedError,
+    DeviceTimeoutError,
+    ProtocolError,
+    UnsupportedError,
+)
+from eufy_home_security.images import ImageSource
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p.session import CommandOutcome
+from eufy_home_security.p2p.storage_info import parse_disk_list, parse_storage_info
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.link import RtcLink
@@ -239,6 +247,200 @@ async def test_a_scalar_setting_is_written_over_webrtc_and_reads_back(  # noqa: 
     assert [(t, h) for t, h, _ in fake.commands if t == command] == [(command, channel)]
     assert fake.station.ecb_received == [(command, channel, wire)]
     assert dump.devices[channel][command] == str(wire)
+
+
+async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_only(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    """The WebRTC link carries no media: the trigger frame and the live image are not
+    offered and refused before anything is sent; the thumbnail (history and still over
+    the data channel) is offered and served."""
+    today = datetime.now().astimezone()
+    record_id = int(today.strftime("%Y%m%d") + "00034")  # a record of today
+    fake.station.rows = [
+        {
+            "record_id": record_id,
+            "device_sn": RTC_CAMERA_SN,
+            "station_sn": RTC_STATION_SN,
+            "start_time": today.strftime("%Y-%m-%d 00:00:01"),
+            "storage_type": 5,
+            "thumb_path": "/zx/rec.jpg",
+            "storage_path": "/zx/rec.zxvideo",
+        }
+    ]
+    fake.station.images["/zx/rec.jpg"] = b"\xff\xd8thumbnail"
+    eufy = client(rtc=True)
+    events: list[Event] = []
+    eufy.subscribe(events.append)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        await eufy.async_start(push=False)
+        station = eufy.stations[RTC_STATION_SN]
+        sources = station.image_sources(RTC_CAMERA_SN)
+        sent = len(fake.commands)
+        with pytest.raises(UnsupportedError, match="needs media") as on_demand:
+            await station.async_camera_image(RTC_CAMERA_SN, ImageSource.TRIGGER_FRAME)
+        fake.station.push_camera_event(3102)
+        await _wait_until(lambda: any(isinstance(e, SecurityEvent) for e in events))
+        event = next(e for e in events if isinstance(e, SecurityEvent))
+        with pytest.raises(UnsupportedError, match="needs media") as for_event:
+            await station.async_event_image(event, ImageSource.TRIGGER_FRAME)
+        refused_sent = fake.commands[sent:]
+        async with asyncio.timeout(10):
+            image = await station.async_camera_image(RTC_CAMERA_SN, ImageSource.THUMBNAIL)
+    finally:
+        await eufy.async_close()
+
+    assert sources == (ImageSource.THUMBNAIL,)
+    # the station's own refusal (it names the camera), not the session's
+    assert (on_demand.value.device_sn, for_event.value.device_sn) == (RTC_CAMERA_SN,) * 2
+    assert refused_sent == []
+    assert (image.source, image.data, image.record_id) == (
+        ImageSource.THUMBNAIL,
+        b"\xff\xd8thumbnail",
+        record_id,
+    )
+
+
+async def test_a_station_link_without_media_offers_no_live_image_whatever_the_live_open(
+    client: Callable[..., EufySecurity], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``LIVE`` needs media: on a link that carries none it is not offered even where
+    the device's live open would be sent."""
+    eufy = client(rtc=True)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        station = eufy.stations[RTC_STATION_SN]
+        monkeypatch.setattr(station, "_live_refusal", lambda _device_sn: None)
+        sources = station.image_sources(RTC_CAMERA_SN)
+    finally:
+        await eufy.async_close()
+
+    assert sources == (ImageSource.THUMBNAIL,)
+
+
+@pytest.mark.parametrize("prefix", ["T9000", "T8N00"])
+async def test_a_webrtc_station_answers_its_storage_query(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity], prefix: str
+) -> None:
+    """The storage query goes over the data channel in the P2P form (1350 / 1307 /
+    11001) and the station's record, clear JSON inside the link's seal, answers it."""
+    serial = prefix + RTC_STATION_SN[len(prefix) :]
+    fake.serial = fake.station.serial = serial
+    station = station_device(serial, name="Pro") | {
+        "p2p_license": LICENSE,
+        "signaling_servers": ["127.0.0.1"],
+        "webrtc_sdk_version": "1.0",
+    }
+    eufy = client(FakeCloud(devices=[station], owner_ids={serial: SYNTHETIC.account_id}), rtc=True)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        async with asyncio.timeout(10):
+            info = await eufy.stations[serial].async_get_storage(timeout=5.0)
+    finally:
+        await eufy.async_close()
+
+    assert info == parse_storage_info(fake.station.storage)
+    sent = [json.loads(p.rstrip(b"\0")) for t, _, p in fake.commands if t == 1350]
+    assert [(o["cmd"], o["payload"]["cmd"]) for o in sent if o["cmd"] == 1307] == [(1307, 11001)]
+
+
+T8040_SN = "T8040" + RTC_STATION_SN[5:]
+
+
+def _t8040_client(fake: FakeRtcStation, client: Callable[..., EufySecurity]) -> EufySecurity:
+    fake.serial = fake.station.serial = T8040_SN
+    station = station_device(T8040_SN, name="Pro") | {
+        "p2p_license": LICENSE,
+        "signaling_servers": ["127.0.0.1"],
+        "webrtc_sdk_version": "1.0",
+    }
+    return client(
+        FakeCloud(devices=[station], owner_ids={T8040_SN: SYNTHETIC.account_id}), rtc=True
+    )
+
+
+async def test_a_t8040_answers_the_disk_list_query_the_app_sends_it(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    """The storage query of a T8040 is the disk list (1350 / 1307 / 11020, body ``{}``,
+    the request's transaction), and its reply is the station's storage record."""
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        async with asyncio.timeout(10):
+            info = await eufy.stations[T8040_SN].async_get_storage(timeout=5.0)
+    finally:
+        await eufy.async_close()
+
+    assert fake.station.disk_list is not None
+    assert info == parse_disk_list(fake.station.disk_list)
+    assert info.disk is not None
+    sent = [json.loads(p.rstrip(b"\0")) for t, _, p in fake.commands if t == 1350]
+    queries = [o for o in sent if o["cmd"] == 1307]
+    assert [list(o["payload"]) for o in queries] == [["cmd", "version", "body", "transaction"]]
+    payload = queries[0]["payload"]
+    assert (payload["cmd"], payload["version"], payload["body"]) == (11020, 0, {})
+    assert payload["transaction"].isdigit()
+
+
+async def test_a_t8040_disk_list_refused_by_its_code_raises(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    fake.station.disk_list_code = 5
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        with pytest.raises(CommandRejectedError):
+            async with asyncio.timeout(10):
+                await eufy.stations[T8040_SN].async_get_storage(timeout=5.0)
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_t8040_disk_list_without_a_body_raises(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    fake.station.disk_list = None  # the fake stays silent; the reply below has no body
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        read = asyncio.create_task(eufy.stations[T8040_SN].async_get_storage(timeout=5.0))
+        await _wait_until(
+            lambda: any(
+                t == 1350 and json.loads(p.rstrip(b"\0"))["cmd"] == 1307
+                for t, _, p in fake.commands
+            )
+        )
+        fake.station.send_json(
+            FrameType.NOTIFY_PAYLOAD, {"cmd": 1307, "payload": {"cmd": 11020, "code": 0}}
+        )
+        with pytest.raises(ProtocolError, match="no body"):
+            async with asyncio.timeout(10):
+                await read
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_t8040_that_does_not_answer_ends_the_read_with_a_timeout(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    fake.station.disk_list = None  # the station answers nothing
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        with pytest.raises(DeviceTimeoutError):
+            async with asyncio.timeout(10):
+                await eufy.stations[T8040_SN].async_get_storage(timeout=0.5)
+    finally:
+        await eufy.async_close()
 
 
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])

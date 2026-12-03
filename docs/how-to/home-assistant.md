@@ -1288,6 +1288,12 @@ A closed session (`async_close`) never reconnects on its own — build a new
       `emmc_used_percent`. Keep `serial` and `label` out of state and attributes: they
       identify the drive, and the label changes on every format.
     - an external disk (`storage.external`) only when it is not None.
+    - On a **T8040** (served over WebRTC) the record comes from its disk list
+      ([protocol/commands.md](../protocol/commands.md#disk-list-1307--11020-declared-app)):
+      per medium the sizes, `recordings_used_gib`, `temperature_c`, model and path;
+      `wear_percent`, `healthy`, `formatting` and the record-level figures read None
+      there, so the "skip a figure that reads None" rule above covers it. With several
+      disks it reports the first one.
     - On a **standalone camera** (a T8170, a T817L), `async_get_storage()` reads the
       camera's own medium (its built-in eMMC or its SD card) through its own query and
       returns a `StorageInfo` with only `storage.emmc` set (no `disk`); it **wakes a
@@ -2044,8 +2050,12 @@ a second command while one waits on the camera `DeviceBusyError`, a refused comm
 
 A camera has three image sources, described as data in `IMAGE_SOURCES`
 (`ImageSourceInfo`: `high_resolution`, `content_type`, `wakes_camera`,
-`needs_recording`, `typical_seconds`, `support`). Build the option labels and
-descriptions from it rather than restating them.
+`needs_recording`, `needs_media`, `typical_seconds`, `support`). Build the option labels
+and descriptions from it rather than restating them, and offer for a camera only the
+sources `station.image_sources(device_sn)` lists: a standalone device has no
+`TRIGGER_FRAME`, a camera without a live open no `LIVE`, and a station whose session
+carries no media (a WebRTC station link) neither of the two (`needs_media`). Another
+source raises `UnsupportedError` before anything is sent.
 
 | `ImageSource` | what | size | camera | typical |
 |---|---|---|---|---|
@@ -2111,8 +2121,9 @@ previous image on any failure. Never serve `video/hevc` or `video/h264` as the c
 image.
 
 **Other rules:**
-- **Offer what `station.image_sources(device_sn)` lists.** Behind a station it is all
-  three; a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
+- **Offer what `station.image_sources(device_sn)` lists.** Behind a station reached
+  over P2P it is all three, behind a station served over WebRTC `THUMBNAIL` alone (its
+  link carries no media); a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
   (its newest event still, through the event-count query) and `LIVE`, and
   `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
   per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
@@ -4037,15 +4048,22 @@ A station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040) is 
 only when the integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra
 installed (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls
 `aioice`). It is then a `Station` like any other: its session runs over the WebRTC data
-channel instead of P2P (commands, settings, parameters, history, events; it reconnects
-on its own), its `SessionStats.connects_by_path` counts `webrtc`, and live view,
-recordings (download, playback and its 1025 command) and the snapshot trigger raise
-`UnsupportedError` before anything is sent, as does a feature its model's data grades
-unknown. A setting whose write is a scalar (ECB-form) command, of the station or a
-paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
-guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
-data channel. The link is declared from the eufy app and not verified on hardware: offer
-it as an experimental option, off by default. Without the opt-in or the extra the
+channel instead of P2P (commands, settings, parameters, history, events, the storage
+record; it reconnects on its own), its `SessionStats.connects_by_path` counts `webrtc`,
+and its session carries no media (`station.session.carries_media` is False): live view,
+recordings (download, playback and its 1025 command), a recording's trigger frame and
+the snapshot trigger raise `UnsupportedError` before anything is sent, as does a feature
+its model's data grades unknown. `station.image_sources(device_sn)` lists `THUMBNAIL`
+alone for its cameras (the history and the station's still ride the data channel), so a
+refresh source picked from it never lands on a refused one. `async_get_storage()` sends
+the storage query the eufy app sends the model (the 1307 record, on a T8040 the 11020
+disk list, whose `StorageInfo` leaves the fields that reply lacks None: [commands.md §
+Disk list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
+station's record. A setting whose write is a scalar (ECB-form) command, of the station
+or a paired device, goes as its body inside the link's seal, as the eufy app sends it.
+Its guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over
+the data channel. The link is declared from the eufy app and not verified on hardware:
+offer it as an experimental option, off by default. Without the opt-in or the extra the
 station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
 needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
 punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
