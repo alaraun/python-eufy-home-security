@@ -871,6 +871,7 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         assert pushed is not None
         assert pushed.source is LockStateSource.PUSH
         jam = replace(unlock_push(WIFI_LOCK_SN), event_type=517)  # a state without a code
+        assert jam.event_time_ms is not None
         second._on_push(replace(jam, event_time_ms=jam.event_time_ms + 1000))
         jammed = second.lock_state(WIFI_LOCK_SN)
         assert jammed is not None
