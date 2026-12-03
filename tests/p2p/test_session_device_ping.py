@@ -335,6 +335,54 @@ async def test_a_ping_after_the_answer_went_out_gets_one_more(
     ]
 
 
+async def test_a_ping_owed_after_a_throttled_failure_is_answered_at_once(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure whose log line the throttle holds back does not end the answering: a ping
+    that came while that answer waited is answered at once, not with the next ping."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
+    station.device_ping_reply_code = None
+    session = _gcm(station)
+    try:
+        await session.async_get_params(expect_channels={0})
+        _ping(station)
+        await wait_until(lambda: station.device_ping_replies == 1)
+        _ping(station)  # owed while the first answer fails, which is logged
+        await wait_until(lambda: station.device_ping_replies == 2, timeout=3.0)
+        _ping(station)  # owed while the second fails, whose log line is held back
+        await wait_until(lambda: station.device_ping_replies == 3, timeout=3.0)
+        await wait_until(lambda: session.stats().device_ping_answers_failed == 3, timeout=3.0)
+        stats = session.stats()
+    finally:
+        await session.async_close()
+    assert (stats.device_pings_received, stats.device_pings_answered) == (3, 0)
+
+
+async def test_a_refused_answer_is_logged_with_its_error(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An answer the station refuses is counted as failed, not raised, and logged with its
+    error class and text."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.session")
+    station.device_ping_reply_code = -110
+    session = _gcm(station)
+    try:
+        await session.async_get_params(expect_channels={0})
+        _ping(station)
+        await wait_until(lambda: session.stats().device_ping_answers_failed == 1)
+        await asyncio.sleep(0.1)
+        stats = session.stats()
+        assert session.connected
+    finally:
+        await session.async_close()
+    assert (stats.device_pings_received, stats.device_pings_answered) == (1, 0)
+    failed = [r for r in caplog.records if "device ping answer" in r.getMessage()]
+    assert [r.getMessage() for r in failed] == [
+        f"{session._log_name}: device ping answer failed: CommandRejectedError: "
+        "command 1152 rejected with code -110: INVALID_PARAM"
+    ]
+
+
 def _loop_errors() -> tuple[list[dict[str, Any]], Callable[[], None]]:
     loop = asyncio.get_running_loop()
     seen: list[dict[str, Any]] = []
