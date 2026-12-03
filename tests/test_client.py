@@ -893,6 +893,64 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         await third.async_close()
 
 
+@pytest.mark.parametrize("fetch", ["probe", "firmware", "owner_ids"])
+async def test_every_list_fetch_keeps_the_locks_kept_state(fetch: str) -> None:
+    """A device-list fetch outside discovery and the cloud-state refresh (the session probe,
+    a firmware refresh, an owner-id refresh) keeps the lock's state in the cached list, the
+    newer of the kept one and the fetched copy, so the next warm start reads it."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    store = MemoryStore()
+    first = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    await first.async_discover(refresh=True)
+    lock["params"] = [lock_state_param("3", 1_700_000_100.0)]
+    if fetch == "probe":
+        await first.async_probe_cloud_session()
+    elif fetch == "firmware":
+        await first.async_firmware_updates(refresh=True)
+    else:
+        await first.cloud.async_get_devices(refresh=True)
+    assert store.data is not None
+    assert store.data["devices"][0]["kept_params"] == [lock_state_param("3", 1_700_000_100.0)]
+    await first.async_close()
+    second = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    try:
+        await second.async_discover()
+        reading = second.lock_state(WIFI_LOCK_SN)
+        assert reading is not None
+        assert (reading.state, reading.observed_at) == (LockState.UNLOCKED, 1_700_000_100.0)
+    finally:
+        await second.async_close()
+
+
+class CountingStore(MemoryStore):
+    """A store that counts its writes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.saves = 0
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.saves += 1
+        await super().async_save(data)
+
+
+async def test_a_refresh_with_a_kept_lock_state_writes_the_store_once() -> None:
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    store = CountingStore()
+    eufy = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    try:
+        await eufy.async_discover(refresh=True)
+        for value, at in (("4", 1_700_000_000.0), ("3", 1_700_000_100.0)):
+            lock["params"] = [lock_state_param(value, at)]
+            before = store.saves
+            await eufy.async_refresh_cloud_state()
+            assert store.saves - before == 1
+    finally:
+        await eufy.async_close()
+
+
 async def test_a_lock_commands_move_is_not_kept_as_the_locks_state() -> None:
     """Locking or unlocking (a command of this client the lock took) is no report: the
     cached list keeps the lock's last report."""

@@ -634,8 +634,21 @@ class SessionCache:
         is kept for a station (its settings the P2P dump lacks are read from it) and a
         device on the eufy app's on-demand list (:func:`~.devices.connects_on_demand`),
         whose state comes from it between sessions; a paired device reports its own over
-        P2P."""
-        self._doc["devices"] = _device_entries(raw_devices)
+        P2P. The parameters kept for a device still listed (:meth:`set_device_param`) stay,
+        each replaced by the list's own of that id when that one is at least as new
+        (:func:`_newer_kept`), so every fetch path keeps them."""
+        before = {
+            e.get("device_sn"): e[KEPT_PARAMS_KEY]
+            for e in self._doc.get("devices") or ()
+            if isinstance(e, dict) and isinstance(e.get(KEPT_PARAMS_KEY), list)
+        }
+        entries = _device_entries(raw_devices)
+        raws: list[Any] = list(raw_devices)  # _device_entries skips a non-mapping entry
+        for entry, raw in zip(entries, (e for e in raws if isinstance(e, dict)), strict=True):
+            kept = before.get(entry.get("device_sn"))
+            if kept:
+                entry[KEPT_PARAMS_KEY] = _newer_kept(kept, raw.get("params"))
+        self._doc["devices"] = entries
 
     def set_device_param(
         self, device_sn: str, param_id: int, value: str, updated_at: float | None
@@ -644,8 +657,8 @@ class SessionCache:
         ``param_value`` and ``update_time`` only), replacing the one of that id it keeps:
         the client's newest reading of a value the cached entry does not carry otherwise (a
         lock no station serves, its lock state). :meth:`cached_devices` reads it as one of
-        the entry's ``params``; the next :meth:`set_devices` (a fetched list) drops it.
-        Returns whether it changed anything: False also without a cached entry for
+        the entry's ``params``; a fetched list (:meth:`set_devices`) keeps it while the
+        device is listed, replaced by the list's own when that is at least as new. Returns whether it changed anything: False also without a cached entry for
         ``device_sn``."""
         entries = self._doc.get("devices")
         listed = entries if isinstance(entries, list) else []
@@ -885,6 +898,35 @@ def _device_entries(raw_devices: list[Any]) -> list[dict[str, Any]]:
             ]
         entries.append(slim)
     return entries
+
+
+def _newer_kept(kept: list[Any], params: object) -> list[dict[str, Any]]:
+    """``kept`` (an entry's kept parameters), each replaced by the parameter of that id in
+    ``params`` (a fetched entry's) when that one is at least as new: dated no earlier, or
+    both undated; an undated one never replaces a dated one."""
+    fetched = {
+        p.get("param_type"): p
+        for p in (params if isinstance(params, list) else ())
+        if isinstance(p, dict)
+    }
+    result = []
+    for param in kept:
+        if not isinstance(param, dict):
+            continue
+        new = fetched.get(param.get("param_type"))
+        old_at = param.get("update_time")
+        new_at = None if new is None else new.get("update_time")
+        newer = (
+            new is not None
+            and "param_value" in new
+            and (
+                (old_at is None and new_at is None)
+                or (new_at is not None and (old_at is None or new_at >= old_at))
+            )
+        )
+        source = new if newer and new is not None else param
+        result.append({key: source[key] for key in CACHED_PARAM_FIELDS if key in source})
+    return result
 
 
 def _with_kept_params(entry: dict[str, Any]) -> dict[str, Any]:

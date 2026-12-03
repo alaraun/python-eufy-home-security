@@ -1596,9 +1596,10 @@ class EufySecurity:
     def _keep_lock_states(self) -> None:
         """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached
         device list as its lock-state parameter (its code and time), as the eufy app writes
-        each status it receives into the lock's record: a warm start reads it at once, and
-        the next fetched list replaces it. In the store with the next save
-        (:meth:`_save_kept_lock_states`, :meth:`async_close`)."""
+        each status it receives into the lock's record: a warm start reads it at once. Every
+        fetched list keeps it, the newer of it and the list's copy
+        (:meth:`~.storage.SessionCache.set_devices`). In the store with the next save (the
+        next fetch, :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
         for device in self._copy_locks():
             param = self._listed_locks.param_of(device)
             reading = self._listed_locks.taken(device.device_sn)
@@ -1609,8 +1610,8 @@ class EufySecurity:
                 self._kept_unsaved = True
 
     async def _save_kept_lock_states(self) -> None:
-        """:meth:`_keep_lock_states`, saved: after a fetched list, which the cache keeps
-        without them."""
+        """:meth:`_keep_lock_states`, saved when it changed what the fetch saved (a reading
+        the merge of the fetched list did not give: a lock kept for the first time)."""
         self._keep_lock_states()
         if self._kept_unsaved:
             self._kept_unsaved = False

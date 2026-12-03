@@ -690,10 +690,17 @@ async def test_stored_devices_hold_only_what_the_library_reads() -> None:
     assert cache.cached_devices() == [slim_on_demand, slim_hub]
 
 
-async def test_a_kept_parameter_rides_on_its_cached_entry_until_the_next_list() -> None:
+def lock_param(param_id: int, value: str, at: float | None) -> dict[str, Any]:
+    return {"param_type": param_id, "param_value": value} | (
+        {} if at is None else {"update_time": at}
+    )
+
+
+async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -> None:
     """A parameter the client keeps for a cached device (a lock's state) is stored with its
     entry (only the parameter fields), survives a reload, reads as one of the entry's
-    parameters (replacing the list's own of that id) and goes with the next fetched list."""
+    parameters (replacing the list's own of that id), and stays across fetched lists while
+    the device is listed, the newer of it and the list's own."""
     lock_sn = "T85L0P2000000001"
     store = MemoryStore()
     cache = SessionCache(store, "user@example.com")
@@ -721,6 +728,38 @@ async def test_a_kept_parameter_rides_on_its_cached_entry_until_the_next_list() 
             ],
         }
     ]
+    # A fetched list keeps them for a device still listed, each replaced by the list's own
+    # when that is at least as new; a device no longer listed loses them.
+    fetched = [
+        {"device_sn": lock_sn, "device_type": 201, "params": [lock_param(6000, "4", None)]},
+    ]
+    reloaded.set_devices(fetched)  # undated over undated: the list's
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "4", None), lock_param(1912, "4", 2.0)],
+        }
+    ]
+    fetched[0]["params"] = [lock_param(1912, "3", 1.0), lock_param(6000, "3", 9.0)]
+    reloaded.set_devices(fetched)  # older than the kept 1912; dated over undated 6000
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "3", 9.0), lock_param(1912, "4", 2.0)],
+        }
+    ]
+    fetched[0]["params"] = [lock_param(1912, "7", 2.0), lock_param(6000, "4", None)]
+    reloaded.set_devices(fetched)  # as new: the list's; undated never over dated
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "3", 9.0), lock_param(1912, "7", 2.0)],
+        }
+    ]
+    reloaded.set_devices([{"device_sn": "T85L0P2000000002", "device_type": 201}])
     reloaded.set_devices([{"device_sn": lock_sn, "device_type": 201}])
     assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
     solo = "T8170P2000012345"  # an on-demand device: the entry keeps its own params
