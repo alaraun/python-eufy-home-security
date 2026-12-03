@@ -12,7 +12,7 @@ import pickle
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -122,6 +122,7 @@ from eufy_home_security.p2p.session import (
     RecipeReply,
     StationSession,
 )
+from eufy_home_security.p2p.session.history import HISTORY_LOCAL_PAGE_SIZE
 from eufy_home_security.p2p.session.media_stream import MediaStream
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import (
@@ -2779,10 +2780,9 @@ async def test_async_camera_image_passes_numbered_keyframe_to_station_session(
     assert not fake.live_opens  # this is playback, not a camera wake
 
 
-async def test_homebase2_camera_image_trigger_frame_plays_native_dat_recording(
-    fake: FakeStation,
-) -> None:
-    """The camera-image scan must accept a HomeBase 2 .dat row, not only .zxvideo."""
+def _homebase2(fake: FakeStation, *more_cameras: str) -> Station:
+    """A HomeBase 2 (history verb 10017) on ``fake`` with the synthetic camera on channel 0
+    and ``more_cameras`` on the channels after it."""
     hb2_sn = SYNTHETIC.homebase2_station_sn
     fake.serial = hb2_sn
     fake.static_key = static_key(hb2_sn, fake.did)
@@ -2791,11 +2791,18 @@ async def test_homebase2_camera_image_trigger_frame_plays_native_dat_recording(
         return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
 
     session = StationSession(hb2_sn, credentials, host="127.0.0.1", port=fake.discovery_port)
-    hb2 = Station(
-        dataclasses.replace(STATION, device_sn=hb2_sn),
-        session,
-        sub_devices=[dataclasses.replace(CAMERA, station_sn=hb2_sn)],
-    )
+    cameras = [
+        dataclasses.replace(CAMERA, device_sn=sn, station_sn=hb2_sn, channel=channel)
+        for channel, sn in enumerate((SYNTHETIC.camera_sn, *more_cameras))
+    ]
+    return Station(dataclasses.replace(STATION, device_sn=hb2_sn), session, sub_devices=cameras)
+
+
+async def test_homebase2_camera_image_trigger_frame_plays_native_dat_recording(
+    fake: FakeStation,
+) -> None:
+    """The camera-image scan must accept a HomeBase 2 .dat row, not only .zxvideo."""
+    hb2 = _homebase2(fake)
     recorded_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     native = "/media/mmcblk0p1/Camera00/20310203112233.dat"
     fake.rows = [
@@ -2822,6 +2829,90 @@ async def test_homebase2_camera_image_trigger_frame_plays_native_dat_recording(
         assert fake.native_recording_requests == [(1025, 0, native)]
     finally:
         await hb2.async_close()
+
+
+_HB2_OTHER_CAMERA = "T8160P2000099999"
+_HB2_NATIVE = "/media/mmcblk0p1/Camera00/20310203112233.dat"
+_HB2_THUMB = "/zx/camera.jpg"
+
+
+def _homebase2_image_rows(fake: FakeStation, camera_day: date, other_day: date) -> None:
+    """One recording of the synthetic camera on ``camera_day``, and on ``other_day`` more
+    newer recordings of another camera than one 10017 page holds."""
+    other_at = other_day.strftime("%Y-%m-%d")
+    fake.images[_HB2_THUMB] = b"\xff\xd8JFIF\x00\x01\x02"
+    fake.rows = [
+        {
+            "record_id": 100 + n,
+            "device_sn": _HB2_OTHER_CAMERA,
+            "storage_path": f"/media/mmcblk0p1/Camera01/203102031122{n:02d}.dat",
+            "thumb_path": f"/zx/other{n:02d}.jpg",
+            "start_time": f"{other_at} 12:30:{n:02d}",
+        }
+        for n in range(1, HISTORY_LOCAL_PAGE_SIZE + 2)
+    ]
+    fake.rows.append(
+        {
+            "record_id": 50,
+            "device_sn": SYNTHETIC.camera_sn,
+            "storage_path": _HB2_NATIVE,
+            "thumb_path": _HB2_THUMB,
+            "start_time": f"{camera_day.strftime('%Y-%m-%d')} 12:00:00",
+        }
+    )
+
+
+def _assert_homebase2_image(fake: FakeStation, image: CameraImage, source: ImageSource) -> None:
+    """``image`` is the synthetic camera's recording of :func:`_homebase2_image_rows`."""
+    assert image.record_id == 50
+    if source is ImageSource.THUMBNAIL:
+        assert image.data == fake.images[_HB2_THUMB]
+    else:
+        assert fake.native_recording_requests == [(1025, 0, _HB2_NATIVE)]
+
+
+@pytest.mark.parametrize("source", [ImageSource.THUMBNAIL, ImageSource.TRIGGER_FRAME])
+async def test_a_homebase_2_camera_image_lookup_asks_the_station_for_the_camera_only(
+    fake: FakeStation, source: ImageSource
+) -> None:
+    """On a station listing with 10017 every day's history query of the lookup names the
+    camera (``device_info``): the station answers that camera's rows only, so a day
+    another camera fills past one page costs one query, and the image is the camera's
+    newest recording, a day back."""
+    fake.local_events_by_device = True
+    hb2 = _homebase2(fake, _HB2_OTHER_CAMERA)
+    today = datetime.now().astimezone().date()
+    _homebase2_image_rows(fake, camera_day=today - timedelta(days=1), other_day=today)
+    try:
+        image = await hb2.async_camera_image(SYNTHETIC.camera_sn, source=source, days=2)
+    finally:
+        await hb2.async_close()
+    assert [q.get("device_info") for q in fake.history_queries] == [
+        [{"device_sn": SYNTHETIC.camera_sn}],
+        [{"device_sn": SYNTHETIC.camera_sn}],
+    ]
+    _assert_homebase2_image(fake, image, source)
+
+
+@pytest.mark.parametrize("source", [ImageSource.THUMBNAIL, ImageSource.TRIGGER_FRAME])
+async def test_a_homebase_2_ignoring_the_camera_filter_still_gives_the_camera_s_image(
+    fake: FakeStation, source: ImageSource
+) -> None:
+    """A 10017 station that ignores ``device_info`` and answers every camera's rows: the
+    lookup pages the whole day past another camera's newer recordings and returns the
+    camera's own."""
+    hb2 = _homebase2(fake, _HB2_OTHER_CAMERA)
+    today = datetime.now().astimezone().date()
+    _homebase2_image_rows(fake, camera_day=today, other_day=today)
+    try:
+        image = await hb2.async_camera_image(SYNTHETIC.camera_sn, source=source, days=1)
+    finally:
+        await hb2.async_close()
+    assert len(fake.history_queries) == 2
+    assert all(
+        q.get("device_info") == [{"device_sn": SYNTHETIC.camera_sn}] for q in fake.history_queries
+    )
+    _assert_homebase2_image(fake, image, source)
 
 
 async def test_async_camera_image_thumbnail_returns_newest_thumbnail(
@@ -2879,6 +2970,8 @@ async def test_async_camera_image_searches_history_day_by_day(
         (today_dt - timedelta(days=1)).strftime("%Y%m%d"),
         (today_dt - timedelta(days=2)).strftime("%Y%m%d"),
     ]
+    # a HomeBase 3 (10011) query has no device field: every query stays station-wide
+    assert all("device_info" not in q for q in fake.history_queries)
 
 
 async def test_async_camera_image_raises_when_no_usable_row_in_window(

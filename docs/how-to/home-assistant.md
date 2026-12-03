@@ -2155,7 +2155,17 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
 | Live image when there is none | off (default) / on | `LIVE`, at most once per camera per 300 s: it wakes a battery camera |
 
 A "refresh image" button per camera calls `async_camera_image(device_sn, <the chosen
-HD or thumbnail source>)` and never `LIVE` unless the live option is on.
+HD or thumbnail source>)` and never `LIVE` unless the live option is on. A press costs
+one history listing per day back to the camera's newest recording, then one still fetch
+or one playback; on a standalone camera a thumbnail press is its event-count query and
+one still fetch instead, with no history listing. On a station listing with verb 10017
+(a HomeBase 2 and every other station outside the HomeBase 3 family, standalone cameras
+excluded) each day's query names the camera, so the station sends only that camera's
+rows: measured on a HomeBase 2, where a two-day scan took 3 pages / 5.5 s this way
+against 11 pages / 13.5 s station-wide ([hardware
+verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011)),
+and declared from the app for the other stations. On the HomeBase 3 family (10011) the
+query carries no camera and pages every camera's rows of the day.
 
 **Decoding a keyframe to JPEG stays in the integration** (Home Assistant ships ffmpeg;
 the library has no native dependencies). Pipe `data` into ffmpeg with the image's codec
@@ -2178,10 +2188,11 @@ image.
   `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
   per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
   event history and stills*); the verb the app sends it and every station outside the
-  HomeBase 3 family, 10017 (`history_query_verb`), is declared from the app and not
-  observed on hardware. An unanswered 10017 query ends after one resend with
-  `DeviceTimeoutError`, a reply without rows ends the listing empty; `THUMBNAIL` stays
-  a standalone camera's only still until a log shows 10017 rows. Its stills come in the V1
+  HomeBase 3 family, 10017 (`history_query_verb`), is declared from the app, answered by
+  a HomeBase 2 and not observed on a standalone camera. An unanswered 10017 query ends
+  after one resend with `DeviceTimeoutError`, a reply without rows ends the listing
+  empty; `THUMBNAIL` stays a standalone camera's only still until a log shows 10017
+  rows. Its stills come in the V1
   `eufysecurity` format, which the library decodes: the integration gets a JPEG.
   `LIVE` is listed only where the library sends the camera a live open: not where the
   open is refused (`live_support` is then `UNKNOWN` with the reason), such as a camera

@@ -67,7 +67,8 @@ DB_QUERY_HISTORY = 10011
 #: not name :data:`DB_QUERY_HISTORY` (a HomeBase 2, a standalone camera): with the
 #: app's field set (:func:`local_events_query_payload`) it returns one page of
 #: ``count`` records of one day, newest first; ``start_time`` pages back from the
-#: oldest row's start time **[declared: app]**.
+#: oldest row's start time **[declared: app; the reply and its ``start_time`` paging
+#: verified on a HomeBase 2]**.
 DB_QUERY_LOCAL_EVENTS = 10017
 HISTORY_VERB_BY_MODEL: Mapping[str, int] = {
     "T8030": DB_QUERY_HISTORY,

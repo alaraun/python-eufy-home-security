@@ -2417,7 +2417,7 @@ class StationSession:
         page comes back short. Under ``DB_QUERY_HISTORY`` (10011, the HomeBase 3 family)
         the cursor is ``start_id`` = the previous page's oldest ``record_id``; under
         ``DB_QUERY_LOCAL_EVENTS`` (10017, every other station, **[declared: app]**,
-        unverified on hardware) it is ``start_time`` = the previous page's oldest
+        verified on a HomeBase 2) it is ``start_time`` = the previous page's oldest
         ``start_time``, and a page whose first row repeats ends the day. The station
         answers a query with the rows of a single day only, so a multi-day window
         asked in one query misses every day after the first; a day with more rows

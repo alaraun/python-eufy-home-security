@@ -3610,6 +3610,10 @@ class Station:
     ) -> HistoryRecord:
         """The newest history record of ``device_sn`` carrying ``source``'s media path.
 
+        Each day's query names the camera where the station's verb carries a device
+        (``DB_QUERY_LOCAL_EVENTS``), as the app's per-camera lists do; the rows are
+        matched to the camera either way.
+
         When there is none, a DEBUG line (once per 5 minutes for the same counts) says
         what the rows held, and the error carries the counts.
         """
@@ -3620,7 +3624,7 @@ class Station:
         today = datetime.now().astimezone().date()  # the host's day; stations keep local time
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
-            rows = await self.async_list_history(day)
+            rows = await self.async_list_history(day, device_sn=device_sn)
             if found := next((row for row in rows if scan.usable(row)), None):
                 return found
         summary = scan.summary()
