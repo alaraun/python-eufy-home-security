@@ -244,7 +244,7 @@ def test_an_empty_disk_list_is_a_station_without_media() -> None:
     ],
     ids=["entries-not-objects", "two-disks"],
 )
-def test_a_disk_list_of_odd_shape_never_raises(
+def test_a_disk_list_skips_entries_that_are_no_object_and_takes_the_first_disk(
     body: dict[str, Any], has_disk: bool, has_emmc: bool
 ) -> None:
     info = parse_disk_list(body)
