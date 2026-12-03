@@ -17,7 +17,12 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.station_config_support import StationFeature
 from eufy_home_security.devices.support import Support
 from eufy_home_security.events import ConnectionChanged, Event, SecurityEvent
-from eufy_home_security.exceptions import DeviceTimeoutError, UnsupportedError
+from eufy_home_security.exceptions import (
+    CommandRejectedError,
+    DeviceTimeoutError,
+    ProtocolError,
+    UnsupportedError,
+)
 from eufy_home_security.images import ImageSource
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
@@ -379,6 +384,46 @@ async def test_a_t8040_answers_the_disk_list_query_the_app_sends_it(
     payload = queries[0]["payload"]
     assert (payload["cmd"], payload["version"], payload["body"]) == (11020, 0, {})
     assert payload["transaction"].isdigit()
+
+
+async def test_a_t8040_disk_list_refused_by_its_code_raises(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    fake.station.disk_list_code = 5
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        with pytest.raises(CommandRejectedError):
+            async with asyncio.timeout(10):
+                await eufy.stations[T8040_SN].async_get_storage(timeout=5.0)
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_t8040_disk_list_without_a_body_raises(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    fake.station.disk_list = None  # the fake stays silent; the reply below has no body
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        read = asyncio.create_task(eufy.stations[T8040_SN].async_get_storage(timeout=5.0))
+        await _wait_until(
+            lambda: any(
+                t == 1350 and json.loads(p.rstrip(b"\0"))["cmd"] == 1307
+                for t, _, p in fake.commands
+            )
+        )
+        fake.station.send_json(
+            FrameType.NOTIFY_PAYLOAD, {"cmd": 1307, "payload": {"cmd": 11020, "code": 0}}
+        )
+        with pytest.raises(ProtocolError, match="no body"):
+            async with asyncio.timeout(10):
+                await read
+    finally:
+        await eufy.async_close()
 
 
 async def test_a_t8040_that_does_not_answer_ends_the_read_with_a_timeout(

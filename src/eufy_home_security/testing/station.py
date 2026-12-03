@@ -629,6 +629,8 @@ class FakeStation:
     disk_list: dict[str, Any] | None = field(default_factory=synthetic_disk_list_body)
     """The ``body`` a disk-list query (``1307`` / ``11020``) is answered with, in the
     app's reply shape (``payload: {cmd, code, body, transaction}``); None: no answer."""
+    disk_list_code: int = 0
+    """``code`` of the disk-list reply (non-zero: the body is left out)."""
     storage_reply_code: int = 0
     """``mIntRet`` of the storage reply (non-zero: the body is left out)."""
     storage_reply_cipher: int = FrameCipher.ECB
@@ -1424,18 +1426,11 @@ class FakeStation:
             if inner.get("cmd") == 11001:
                 self.send_storage(cipher=self.storage_reply_cipher)
             elif inner.get("cmd") == 11020 and self.disk_list is not None:
-                self.send_json(
-                    FrameType.NOTIFY_PAYLOAD,
-                    {
-                        "cmd": 1307,
-                        "payload": {
-                            "cmd": 11020,
-                            "code": 0,
-                            "body": self.disk_list,
-                            "transaction": inner.get("transaction"),
-                        },
-                    },
-                )
+                reply: dict[str, Any] = {"cmd": 11020, "code": self.disk_list_code}
+                if self.disk_list_code == 0:
+                    reply["body"] = self.disk_list
+                reply["transaction"] = inner.get("transaction")
+                self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1307, "payload": reply})
         elif cmd == 55000:
             if self.hub_storage is not None:
                 self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 55000, **self.hub_storage})
