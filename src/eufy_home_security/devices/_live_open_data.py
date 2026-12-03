@@ -6,7 +6,7 @@ its ``close_live_stream`` is, or None."""
 
 from typing import Final
 
-APP_VERSION: Final = "6.1.10"
+APP_VERSION: Final = "6.1.40"
 
 LIVE_OPEN: Final[dict[str, dict[str, str | None]]] = {
     "T6310": {
@@ -554,6 +554,22 @@ LIVE_OPEN: Final[dict[str, dict[str, str | None]]] = {
         "T9000": None,
     },
     "T8172": {
+        "SINGLE": None,
+        "T7000": None,
+        "HB1": "nvr",
+        "HB2": "nvr",
+        "M8020": "nvr",
+        "M8021": "nvr",
+        "M8022": "nvr",
+        "M8023": "nvr",
+        "M8024": "nvr",
+        "M8025": "nvr",
+        "HB3": "nvr_lens",
+        "HB4": None,
+        "NVR": None,
+        "T9000": None,
+    },
+    "T8172E": {
         "SINGLE": None,
         "T7000": None,
         "HB1": "nvr",
@@ -1675,6 +1691,17 @@ LIVE_STOP: Final[dict[str, dict[str, str | None]]] = {
         "M8025": "station",
         "HB3": "station",
     },
+    "T8172E": {
+        "HB1": "bare",
+        "HB2": "bare",
+        "M8020": "bare",
+        "M8021": "bare",
+        "M8022": "bare",
+        "M8023": "bare",
+        "M8024": "bare",
+        "M8025": "station",
+        "HB3": "station",
+    },
     "T8174": {
         "HB1": "bare",
         "HB2": "bare",
@@ -1914,8 +1941,8 @@ LIVE_STOP: Final[dict[str, dict[str, str | None]]] = {
         "M8022": "bare",
         "M8023": "bare",
         "M8024": "bare",
-        "M8025": "bare",
-        "HB3": "bare",
+        "M8025": "station",
+        "HB3": "station",
     },
     "T8442": {
         "HB1": "bare",
@@ -2025,8 +2052,8 @@ LIVE_STOP: Final[dict[str, dict[str, str | None]]] = {
         "M8022": "bare",
         "M8023": "bare",
         "M8024": "bare",
-        "M8025": "bare",
-        "HB3": "bare",
+        "M8025": "station",
+        "HB3": "station",
     },
     "T9000": {
         "HB1": "bare",

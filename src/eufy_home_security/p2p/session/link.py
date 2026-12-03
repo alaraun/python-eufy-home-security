@@ -18,6 +18,7 @@ import os
 import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from enum import IntEnum
 from ipaddress import IPv4Network
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -76,8 +77,7 @@ from .keys import SessionKeys
 from .stats import HealthCounters
 
 if TYPE_CHECKING:
-    from . import CredentialProvider, KeyRefreshLatch, P2PCredentials, WakeProvider
-    from .media_slot import MediaSlot
+    from . import CommandIdentity, CredentialProvider, KeyRefreshLatch, P2PCredentials, WakeProvider
 
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("p2p")
@@ -136,6 +136,28 @@ class LinkTuning:
     rsa_result_window: float
 
 
+class CommandRoute(IntEnum):
+    """Which path of the link a command takes (a handler's ``rtcSendRoute``)."""
+
+    DATA = 0
+    """The link's command path: P2P's DRW channel 0, WebRTC's data channel."""
+    RTCP = 1
+    """WebRTC only: an RTCP APP packet on the media call."""
+
+
+@dataclass(frozen=True, slots=True)
+class LinkStats:
+    """A link's own counters for :class:`~.stats.SessionStats` (P2P-only fields stay
+    at their defaults on another link)."""
+
+    wrong_port_drops: int = 0
+    """Datagrams the live transport dropped from an unexpected port."""
+    connect_path: str | None = None
+    lan_reply_blocked: bool = False
+    conn_init_version: int | None = None
+    cipher_id: int | None = None
+
+
 class StationLink(Protocol):
     """What a station session needs from the link to its station.
 
@@ -154,8 +176,20 @@ class StationLink(Protocol):
         """Links brought up so far, the current one included."""
         ...
 
-    async def connect(self) -> P2PCredentials:
-        """Bring the link and its session key up; returns the credentials commands carry.
+    @property
+    def keys(self) -> SessionKeys:
+        """The P2P frame keys the session reads station frames under (empty on a link
+        that opens its frames itself, :attr:`plain_frames`)."""
+        ...
+
+    @property
+    def plain_frames(self) -> bool:
+        """Whether every frame the link hands the session carries its plaintext (the
+        link opened it); False: the session decrypts under :attr:`keys`."""
+        ...
+
+    async def connect(self) -> CommandIdentity:
+        """Bring the link and its session key up; returns who the commands name.
 
         Raises a :class:`~...exceptions.EufySecurityError` when it cannot.
         """
@@ -169,6 +203,10 @@ class StationLink(Protocol):
         """Forget a link that went down under the session, and its session key."""
         ...
 
+    async def close(self) -> None:
+        """Close the link for good (after the session's last :meth:`drop`)."""
+        ...
+
     def send_command(
         self,
         plaintext: bytes,
@@ -176,14 +214,16 @@ class StationLink(Protocol):
         frame_type: int = FrameType.CMD_TRANSFER,
         dev_type: int = 0,
         flag: int = 0,
+        route: CommandRoute = CommandRoute.DATA,
     ) -> int:
-        """Send ``plaintext`` sealed under the session's cipher; returns the send's index
-        for :meth:`acked`. Raises :class:`~...exceptions.StationUnreachableError` without
-        a session."""
+        """Send ``plaintext`` sealed under the session's cipher on ``route``; returns a
+        token of the send for :meth:`acked`. Raises
+        :class:`~...exceptions.StationUnreachableError` without a session."""
         ...
 
     def acked(self, indices: Sequence[int], channel: int = 0) -> bool:
-        """Whether the station acknowledged any of the sends ``indices`` on ``channel``."""
+        """Whether the station's transport acknowledged any of the sends whose tokens are
+        ``indices`` (on ``channel``, where the link has several)."""
         ...
 
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
@@ -191,20 +231,25 @@ class StationLink(Protocol):
         RSA session); None for any other frame."""
         ...
 
-    def decode_json(self, frame: Frame, *, plain_rsa: bool) -> dict[str, Any] | None:
+    def decode_json(self, frame: Frame) -> dict[str, Any] | None:
         """The JSON body of ``frame`` under the link's frame cipher; None when it has none."""
+        ...
+
+    def stats(self) -> LinkStats:
+        """The link's own counters."""
         ...
 
 
 class LinkHost(FrameDecoder, Protocol):
-    """The session members a :class:`P2PLink` calls: the handshake reply waits in the
-    session's request core, inbound frames go to its dispatcher, a lost link to
-    :meth:`_on_lost`, a failed handshake tears the session down."""
+    """The session members a link calls: the handshake reply waits in the session's
+    request core, inbound frames go to its dispatcher, a lost link to :meth:`_on_lost`,
+    a failed handshake tears the session down, a second connect attempt on the same call
+    is prepared like the first (:meth:`_prepare_connect`), and a link that is up reports
+    who its commands name (:meth:`_link_up`) before any later step of its connect."""
 
     on_demand: bool
-    _account_mismatch_reported: bool
-    _creds: P2PCredentials | None
-    _media_slot: MediaSlot
+    _log_name: str
+    _health: HealthCounters
 
     @property
     def static_key_session(self) -> bool: ...
@@ -233,6 +278,10 @@ class LinkHost(FrameDecoder, Protocol):
     def _on_lost(self, exc: Exception) -> None: ...
 
     def _link_tuning(self) -> LinkTuning: ...
+
+    def _prepare_connect(self) -> None: ...
+
+    def _link_up(self, identity: CommandIdentity) -> None: ...
 
 
 class P2PLink:
@@ -314,6 +363,29 @@ class P2PLink:
         included: a value read on one connection never matches on a later one."""
         return self._links
 
+    @property
+    def keys(self) -> SessionKeys:
+        """See :attr:`StationLink.keys`."""
+        return self._keys
+
+    @property
+    def plain_frames(self) -> bool:
+        """False: the session decrypts P2P frames under :attr:`keys`."""
+        return False
+
+    def stats(self) -> LinkStats:
+        """See :meth:`StationLink.stats`."""
+        return LinkStats(
+            wrong_port_drops=0 if self._transport is None else self._transport.wrong_port_drops,
+            connect_path=None if self._connect_path is None else str(self._connect_path),
+            lan_reply_blocked=self._lan_reply_blocked,
+            conn_init_version=self._conn_init_version,
+            cipher_id=self._cipher_id,
+        )
+
+    async def close(self) -> None:
+        """Nothing beyond :meth:`drop`: the PPPP transport closes there."""
+
     async def connect(self) -> P2PCredentials:
         """See :meth:`StationLink.connect` and :meth:`StationSession.async_connect`."""
         try:
@@ -326,6 +398,7 @@ class P2PLink:
             raise
         except HandshakeError as err:
             creds = await self._refetch_rejected_key(err)
+            self._session._prepare_connect()
             try:
                 creds = await self._establish(creds)
             except CipherUnusableError:
@@ -427,11 +500,10 @@ class P2PLink:
         another cipher's, the named cipher's credentials are loaded (from the cache,
         else the cloud) before the unwrap: a different cipher is not a stale key.
         """
-        self._session._teardown("reconnecting")
-        # A closed UDP transport releases its socket on the next loop iteration; a
-        # pinned local port is only free again after that.
+        # The session tore the old connection down (_prepare_connect). A closed UDP
+        # transport releases its socket on the next loop iteration; a pinned local port is
+        # only free again after that.
         await asyncio.sleep(0)
-        self._session._media_slot.rx_at = 0.0
         last_error: EufySecurityError = StationUnreachableError("no discovery attempt made")
         for attempt in range(1, self._session._link_tuning().discovery_attempts + 1):
             _LOGGER.debug(
@@ -557,8 +629,7 @@ class P2PLink:
             self._keys.session_key = session_key
         self._health.connects += 1
         self._health.connects_by_path[str(path)] += 1
-        self._session._creds = creds
-        self._session._account_mismatch_reported = False  # a new connection may report it again
+        self._session._link_up(creds)
         _LOGGER.debug(
             "%s: %s session key %s%s",
             self._log_name,
@@ -745,10 +816,10 @@ class P2PLink:
         for frame in frames:
             self._session._dispatch(Inbound(chunk.channel, frame, self._session))
 
-    def decode_json(self, frame: Frame, *, plain_rsa: bool) -> dict[str, Any] | None:
+    def decode_json(self, frame: Frame) -> dict[str, Any] | None:
         """The JSON object of a frame :meth:`StationSession._decode_json` lets through."""
         payload = frame.payload
-        if plain_rsa:
+        if self._keys.plain_rsa_frame(frame):
             return self._counted_json(payload)  # an RSA session's clear reply
         if (
             frame.cipher == FrameCipher.ECB
@@ -797,10 +868,12 @@ class P2PLink:
         frame_type: int = FrameType.CMD_TRANSFER,
         dev_type: int = 0,
         flag: int = 0,
+        route: CommandRoute = CommandRoute.DATA,
     ) -> int:
         """Send ``plaintext`` under the session's cipher: GCM after an ECIES handshake,
         AES-128-ECB under the session key after an RSA one (subheader
-        ``01 <seq> <dev_type> 02 <flag> 00``, as the app sends every command then)."""
+        ``01 <seq> <dev_type> 02 <flag> 00``, as the app sends every command then).
+        Every route is DRW channel 0; the token is the DRW index."""
         if self._keys.aes_key is not None:
             return self._send_session_ecb(
                 plaintext, frame_type=frame_type, dev_type=dev_type, flag=flag

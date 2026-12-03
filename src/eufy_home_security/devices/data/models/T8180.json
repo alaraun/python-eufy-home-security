@@ -560,9 +560,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -1246,7 +1248,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -3611,7 +3612,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "a4fad089-aacd-47f3-8c2b-d3171d82cc71_T8180Handle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 98

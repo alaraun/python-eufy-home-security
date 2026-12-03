@@ -281,11 +281,13 @@ def _inputs(
     return args
 
 
-def test_the_app_version_is_required(gen: ModuleType, tmp_path: Path) -> None:
-    with pytest.raises(SystemExit) as exc:
-        gen.main([*_inputs(tmp_path), "--out", str(tmp_path / "out.py")])
-    assert exc.value.code == 2
-    assert not (tmp_path / "out.py").exists()
+def test_the_app_version_defaults_to_the_generators_app_build(
+    gen: ModuleType, tmp_path: Path
+) -> None:
+    build = json.loads((ROOT / "scripts" / "data" / "app_version.json").read_text())
+    out = tmp_path / "out.py"
+    assert gen.main([*_inputs(tmp_path), "--out", str(out)]) == 0
+    assert f'APP_VERSION: Final = "{build["app_version"]}"' in out.read_text(encoding="utf-8")
 
 
 def test_no_rows_are_refused_and_nothing_is_written(gen: ModuleType, tmp_path: Path) -> None:

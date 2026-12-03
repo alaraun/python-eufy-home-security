@@ -252,6 +252,7 @@ class KcpDataChannel:
         self._throttle = LogThrottle()
         loop = asyncio.get_running_loop()
         self._ended: asyncio.Future[BaseException | None] = loop.create_future()
+        self._kicker: asyncio.Task[None] | None = None
         self._tasks = [loop.create_task(self._read_loop()), loop.create_task(self._tick())]
 
     def _on_segment(self, _kcp: _ikcp.KCP, data: bytes) -> None:
@@ -274,6 +275,29 @@ class KcpDataChannel:
         :class:`~.exceptions.UnsupportedError` for a payload that does not fit: with its
         link header at most :data:`MAX_FRAME_LEN`, and at most 65,535 bytes behind the
         older header (nothing is sent, no sequence number is used)."""
+        self._queue(payload, msg_type)
+        try:
+            await self._drain()
+        except Exception as exc:
+            self._fail(exc)
+            raise CommunicationError("RTC data channel send failed") from exc
+
+    def send_nowait(self, payload: bytes, *, msg_type: int = DataMsgType.COMMAND) -> int:
+        """Queue one ``payload`` as :meth:`send_message` does, without waiting for the
+        datagrams to leave (the channel's tick sends them); raises the same errors.
+        Returns the message's token for :meth:`delivered`."""
+        token = self._queue(payload, msg_type)
+        self._kick()
+        return token
+
+    def delivered(self, token: int) -> bool:
+        """Whether the peer acknowledged every KCP segment of the message ``token``
+        (:meth:`send_nowait`) names; a transport acknowledgement, not an answer."""
+        return _ikcp._itimediff(self._kcp.snd_una, token) > 0
+
+    def _queue(self, payload: bytes, msg_type: int) -> int:
+        """Frame ``payload`` into KCP; returns the KCP sequence number of its last
+        segment (segments are numbered in the order they are queued)."""
         self._check_open()
         limit = MAX_FRAME_LEN - (LINK_HEADER_LEN_OLD if self._old else LINK_HEADER_LEN)
         if self._old:
@@ -285,12 +309,22 @@ class KcpDataChannel:
         frame = encode_link_frame(payload, msg_type=msg_type, seq=self._seq, old=self._old)
         self._seq = (self._seq + 1) & 0xFFFFFFFF
         self._kcp.enqueue(frame)
+        token = (self._kcp.snd_nxt + len(self._kcp.snd_queue) - 1) & 0xFFFFFFFF
         self._kcp.flush()
+        return token
+
+    def _kick(self) -> None:
+        """Send what KCP queued now rather than on the next tick."""
+        if self._outbound and self._kicker is None:
+            self._kicker = asyncio.get_running_loop().create_task(self._kicked())
+
+    async def _kicked(self) -> None:
         try:
             await self._drain()
-        except Exception as exc:
+        except Exception as exc:  # the transport's own errors end the channel
             self._fail(exc)
-            raise CommunicationError("RTC data channel send failed") from exc
+        finally:
+            self._kicker = None
 
     async def recv_message(self) -> LinkMessage:
         """The next message the device sent. Raises
@@ -365,7 +399,8 @@ class KcpDataChannel:
         self._closed = True
         self._received.put_nowait(None)
         self._end(None)
-        for task in self._tasks:
+        tasks = [*self._tasks, *([self._kicker] if self._kicker is not None else [])]
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self._transport.close()

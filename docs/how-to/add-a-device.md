@@ -75,13 +75,13 @@ with each app release, from that build's source files:
 ```
 uv run python scripts/gen_app_models.py --device-config <device configuration JSON> \
     --constants <model constants file> --type-map <device-type map file> \
-    --device-types <device-type ints file> --station-check <station check source> \
-    --app-version <X.Y.Z>
+    --device-types <device-type ints file> --station-check <station check source>
 uv run python scripts/gen_device_matrix.py
 ```
 
-`--app-version` is required: it names the app build in the module and every row's
-evidence. The generator writes nothing (exit 1) when the inputs give no models or no
+The module and every row's evidence name the app build of
+`scripts/data/app_version.json` ([regenerate-models.md §
+Inputs](regenerate-models.md#inputs)). The generator writes nothing (exit 1) when the inputs give no models or no
 station prefix, or fewer than 90 % of the rows the committed module holds; pass
 `--allow-shrink` when a smaller list is expected.
 

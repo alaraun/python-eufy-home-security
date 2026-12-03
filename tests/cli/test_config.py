@@ -44,6 +44,16 @@ from eufy_home_security.testing import SYNTHETIC
         ],
         ["snapshot", "--channel", "1", "--recording", "/zx/clip.zxvideo", "--out", "x.hevc"],
         ["monitor", "--no-push", "--json"],
+        ["quick-response", "--device", SYNTHETIC.camera_sn],
+        ["quick-response", "list", "--device", SYNTHETIC.camera_sn, "--json"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "3"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "-2147483648"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "2147483647"],
+        ["device-alarm", "--device", SYNTHETIC.camera_sn],
+        ["device-alarm", "list", "--device", SYNTHETIC.camera_sn, "--json"],
+        ["device-alarm", "trigger", "--device", SYNTHETIC.camera_sn],
+        ["device-alarm", "trigger", "--device", SYNTHETIC.camera_sn, "--choice", "0", "--json"],
+        ["device-alarm", "stop", "--device", SYNTHETIC.camera_sn, "--choice", "2"],
     ],
 )
 def test_every_subcommand_parses(argv: list[str]) -> None:
@@ -115,6 +125,18 @@ def test_the_password_is_never_an_option(command: str, capsys: pytest.CaptureFix
         ["live", "--channel", "0", "--seconds", "0", "--out", "front"],
         ["discover", "--timeout", "0"],
         ["image", "/zx/thumb.jpg"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn],
+        ["quick-response", "list", "--device", SYNTHETIC.camera_sn, "--voice", "3"],
+        ["quick-response", "play", "--voice", "3"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "x"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "4294967296"],
+        ["quick-response", "play", "--device", SYNTHETIC.camera_sn, "--voice", "-2147483649"],
+        ["device-alarm", "list", "--device", SYNTHETIC.camera_sn, "--choice", "0"],
+        ["device-alarm", "trigger"],
+        ["device-alarm", "sound", "--device", SYNTHETIC.camera_sn],
+        ["device-alarm", "trigger", "--device", SYNTHETIC.camera_sn, "--choice", "3"],
+        ["device-alarm", "trigger", "--device", SYNTHETIC.camera_sn, "--choice", "-1"],
+        ["device-alarm", "stop", "--device", SYNTHETIC.camera_sn, "--choice", "sound"],
         ["registry"],  # no such command
         ["--registry-override", "x.json", "status"],  # no such option
         ["status", "--registry-override", "x.json"],
@@ -129,3 +151,12 @@ def test_usage_errors_exit_2(argv: list[str]) -> None:
 def test_default_store_path_follows_xdg() -> None:
     assert default_store_path({"XDG_CONFIG_HOME": "/cfg"}) == Path("/cfg/eufy-security/cache.json")
     assert default_store_path({}) == Path("~/.config/eufy-security/cache.json").expanduser()
+
+
+def test_device_alarm_help_shows_the_wire_dump_command_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(["device-alarm", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "eufy-security -vv --wire device-alarm trigger --device SN" in out

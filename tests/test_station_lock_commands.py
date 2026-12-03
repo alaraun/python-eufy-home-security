@@ -6,9 +6,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import gc
+import json
 import time
 from collections.abc import AsyncIterator, Callable
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 
@@ -1072,6 +1074,64 @@ async def test_the_anker_forms_are_confirmed_by_the_state_parameter(
     assert cloud.asked == [(serial, k) for k in keys]
 
 
+def _bean_with_transaction(
+    sent: lock_control_module._Sent, channel: int, transaction: str
+) -> bytes:
+    """A lock command's body: the built request on the command object, ``transaction`` its last
+    member."""
+    bean = {
+        **(sent.head or {}),
+        "account_id": SYNTHETIC.account_id,
+        "cmd": sent.command,
+        "mChannel": channel,
+        "mValue3": 0,
+        "payload": sent.payload,
+        "transaction": transaction,
+    }
+    return json.dumps(bean, separators=(",", ":")).encode()
+
+
+@pytest.mark.parametrize(
+    "serial",
+    [LOCK_1940, "T8520P2000000001", "T8530P2000000001", "T8501P2000000001"],
+    ids=["1940", "1961", "1961-plain", "1930"],
+)
+async def test_a_lock_body_keeps_the_transaction_on_the_bean(
+    fake: FakeStation, serial: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every P2P lock form is sent with the request's ``transaction`` as the command object's last
+    member and none inside its payload, byte for byte."""
+    built: list[lock_control_module._Sent] = []
+    plaintexts: list[bytes] = []
+    build = lock_control_module.StationLockControl._build
+    send_secure = StationSession._send_secure
+
+    async def recording_build(
+        self: lock_control_module.StationLockControl, *args: Any
+    ) -> lock_control_module._Sent:
+        built.append(await build(self, *args))
+        return built[-1]
+
+    def recording_send(self: StationSession, plaintext: bytes, **kw: Any) -> int:
+        plaintexts.append(plaintext)
+        return send_secure(self, plaintext, **kw)
+
+    monkeypatch.setattr(lock_control_module.StationLockControl, "_build", recording_build)
+    monkeypatch.setattr(StationSession, "_send_secure", recording_send)
+    lock = FakeLock(serial=serial, channel=1, user_id=SYNTHETIC.account_id)
+    station = await _hub(fake, _lock(serial), lock)
+    try:
+        assert await station.async_lock(serial) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    (sent,) = built
+    (body,) = [p for p in plaintexts if b'"cmd":%d,' % sent.command in p]
+    transaction = json.loads(body).get("transaction")
+    assert isinstance(transaction, str)
+    assert abs(int(transaction) - time.time() * 1000) < 60_000
+    assert body == _bean_with_transaction(sent, 1, transaction)
+
+
 async def test_the_1930_ecdh_form_when_the_lock_reports_it(fake: FakeStation) -> None:
     serial = "T8501P2000000001"
     lock = FakeLock(serial=serial, channel=1, state_code=4)
@@ -1164,6 +1224,30 @@ async def test_the_client_routes_a_station_lock_to_its_station(
         await station.async_close()
         await eufy.async_close()
     assert [a for _, a, _ in lock_1940.received] == [LockAction.LOCK, LockAction.UNLOCK]
+
+
+async def test_the_client_routes_a_standalone_lock_to_its_own_station(
+    fake: FakeStation, lock_1940: FakeLock
+) -> None:
+    """A lock that is its own station (its serial is the station's) takes the station path."""
+    own = _lock(LOCK_1940, channel=lock_1940.channel, station_sn=LOCK_1940, p2p_did=SYNTHETIC.did)
+    fake.locks[lock_1940.channel] = lock_1940
+    fake.params.setdefault(lock_1940.channel, {})[1912] = str(lock_1940.state_code)
+    station = Station(own, _session(fake), lock_cloud=_Cloud(lock_1940))
+    await station.async_update()
+    assert station.is_standalone
+    cloud = FakeCloud()
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=warm_store(email=SYNTHETIC.email, cloud=cloud), cloud=cloud
+    )
+    eufy.stations[LOCK_1940] = station
+    try:
+        assert eufy.lock_control(LOCK_1940).path is LockPath.STATION
+        assert await eufy.async_lock(LOCK_1940) is LockState.LOCKED
+    finally:
+        await station.async_close()
+        await eufy.async_close()
+    assert [a for _, a, _ in lock_1940.received] == [LockAction.LOCK]
 
 
 def _client() -> EufySecurity:

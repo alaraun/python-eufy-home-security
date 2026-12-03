@@ -1,10 +1,10 @@
 """Protocol constants of the eufy_mega cloud.
 
-Every static value here comes from the eufy Security Android app (``eufy_mega``
-v6): the two MegaCrypto preset keys and the login server's public key are the app's
-own constants, the header values are what its ktor client sends, and
-the body codes are the app's own ``ErrorVo`` / ``NetConstant`` tables. They are
-protocol constants shared by every install, not per-account secrets.
+Every static value here comes from the eufy Security Android app: the two preset
+keys and the login server's public key are the app's own constants, the header
+values are what its HTTP client sends, and the body codes are the app's own error
+code tables. They are protocol constants shared by every install, not per-account
+secrets.
 """
 
 from __future__ import annotations
@@ -15,11 +15,10 @@ from typing import Final, NamedTuple
 
 # ── regions and hosts ────────────────────────────────────────────────────────
 
-# The app's production clusters (``MegaEnvironment`` US_PR / EU_PR; the QA ones are
-# left out), each with its eufy_security realm gateway (the app's
-# ``DEFAULT_SECURITY_CONFIG_DOMAIN`` and ``…_EU``; the US one names no region). One
-# login serves one cluster and one country (its ``ab``): it lists only the devices
-# that cluster holds for that country.
+# The app's production clusters (US and EU; its test clusters are left out), each
+# with its eufy_security realm gateway (the app's default security domains; the US
+# one names no region). One login serves one cluster and one country (its ``ab``):
+# it lists only the devices that cluster holds for that country.
 _SECURITY_HOSTS: Final = {"eu": "security-app-eu.eufylife.com", "us": "security-app.eufylife.com"}
 REGIONS: Final = tuple(_SECURITY_HOSTS)
 DEFAULT_REGION: Final = "eu"
@@ -97,8 +96,7 @@ MEGA_PRESET_KEY: Final = "2500a7d5617812f9d52515b2c8f20a3d"
 SECURITY_PRESET_KEY: Final = "118c12c81e211149304bd70a0c071d01"
 
 # The login server's static P-256 public key (uncompressed SEC1 hex). The account
-# password is AES-CBC'd under an ECDH secret against it; the app ships the same
-# literal in ``MegaAccountNetManager``.
+# password is AES-CBC'd under an ECDH secret against it, as the eufy app does.
 LOGIN_SERVER_PUBLIC_KEY: Final = (
     "04c5c00c4f8d1197cc7c3167c52bf7acb054d722f0ef08dcd7e0883236e0d72a"
     "3868d9750cb47fa4619248f3d83f0f662671dadc6e2d31c2f41db0161651c7c076"
@@ -192,7 +190,7 @@ PICTURE_MAX_BYTES: Final = 8 * 1024 * 1024
 HANDLER_HOSTS: Final = frozenset({"aiot-public-cdn-pr.eufy.com", "d7p3a6aivdrwg.cloudfront.net"})
 
 # The OTA subsystem answers a well-formed ``get_rom_version`` with a body ``code`` 0
-# whose *data* is either the offered version's ``RomVersionData`` or, when the device is already on
+# whose *data* is either the offered version's record or, when the device is already on
 # the newest published firmware, the error object ``{"reason": "error: code = 20004
 # …"}``. So 20004 is "up to date", not a transport failure.
 OTA_NO_UPGRADE_CODE: Final = 20004
@@ -297,7 +295,7 @@ PENDING_LOGIN_TTL_SECONDS: Final = 15 * 60.0
 
 
 class CloudCode(IntEnum):
-    """Body ``code`` values, named after the app's ``ErrorVo`` / ``NetConstant``.
+    """Body ``code`` values, named as the eufy app names them.
 
     The cloud reports nearly every failure as HTTP 200 with one of these.
     """

@@ -19,8 +19,8 @@ left running. After that the session reconnects by itself: when the signaling so
 fails, the call is hung up or the data channel stops, it waits 1 s, closes everything,
 waits 0.5 s and connects again, as the eufy app does; a failed reconnect waits 1.5 s
 for its first three failures, then twice the previous wait, at most 64 s (the library's
-back-off). :meth:`RtcSession.close` stops it. Internal: no station uses it yet. See
-``docs/protocol/rtc-signaling.md`` § Session.
+back-off). :meth:`RtcSession.close` stops it. A station's
+:class:`~.link.RtcLink` runs one. See ``docs/protocol/rtc-signaling.md`` § Session.
 """
 
 from __future__ import annotations
@@ -205,9 +205,10 @@ class RtcSession:
     every login record for the consumer's quick-login cache, ``on_server_info`` the record
     of every login server (:func:`~.config.merge_server_info` keeps a list of them),
     ``on_step`` each :class:`ConnectStep` of a connect as it begins, with the data call once
-    it was sent (its ``answer`` and ``turn`` filled in from :attr:`ConnectStep.ANSWER` on); a
-    callback that raises is logged and does not stop the session. ``crypto``, ``clock`` and
-    ``rng`` exist for tests.
+    it was sent (its ``answer`` and ``turn`` filled in from :attr:`ConnectStep.ANSWER` on),
+    ``on_connection`` None when a connection comes up and the cause when it is lost
+    (before the reconnect's wait; not on :meth:`close`); a callback that raises is logged
+    and does not stop the session. ``crypto``, ``clock`` and ``rng`` exist for tests.
     """
 
     def __init__(
@@ -223,6 +224,7 @@ class RtcSession:
         on_login: Callable[[QuickLogin], None] | None = None,
         on_server_info: Callable[[ServerInfo], None] | None = None,
         on_step: Callable[[ConnectStep, Call | None], None] | None = None,
+        on_connection: Callable[[Exception | None], None] | None = None,
     ) -> None:
         self._config = config
         self._ice_factory = ice_factory
@@ -234,6 +236,7 @@ class RtcSession:
         self._on_login = on_login
         self._on_server_info = on_server_info
         self._on_step = on_step
+        self._on_connection = on_connection
         self._quick_login = config.quick_login
         self._lock = asyncio.Lock()
         self._generation = 0
@@ -364,11 +367,13 @@ class RtcSession:
             self._link_generation += 1
             if not first.done():
                 first.set_result(None)
+            self._notify(self._on_connection, None)
             try:
                 cause = await attempt.lost
                 self._attempt = None
                 self._last_error = cause
                 _LOGGER.debug("%s: RTC session lost: %s", self._log_name, cause)
+                self._notify(self._on_connection, cause)
                 await asyncio.sleep(LOSS_DELAY)
             finally:
                 self._attempt = None

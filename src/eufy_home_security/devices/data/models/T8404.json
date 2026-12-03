@@ -491,9 +491,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -519,15 +521,6 @@
    "read": null,
    "role": "diagnostic",
    "section": "storage"
-  },
-  "daily_highlight_switch": {
-   "access": "ro",
-   "default": false,
-   "kind": "bool",
-   "note": "no handler write path",
-   "read": null,
-   "role": "setting",
-   "section": "recording"
   },
   "detected_events": {
    "access": "ro",
@@ -676,6 +669,41 @@
    "section": "recording",
    "shown": "card",
    "structured": true
+  },
+  "device_date_format_set": {
+   "access": "rw",
+   "control": "select",
+   "default": 1,
+   "kind": "enum",
+   "labels": {
+    "0": "MM/DD/YYYY",
+    "1": "YYYY/MM/DD",
+    "2": "DD/MM/YYYY"
+   },
+   "read": {
+    "map": null,
+    "param": 6469
+   },
+   "role": "setting",
+   "section": "system",
+   "shown": "page",
+   "values": [
+    0,
+    1,
+    2
+   ],
+   "write": {
+    "cmd": 1350,
+    "subCmd": 6469,
+    "params": {
+     "value": "$v"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6469,
+     "paramValue": "$v:str"
+    }
+   }
   },
   "device_event_create_switch": {
    "access": "rw",
@@ -865,7 +893,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -2566,7 +2593,7 @@
   },
   "setting_model_config": {
    "access": "ro",
-   "default": "{\"style\":{\"notification_type\":\"v3\",\"detection_type_set\":\"v2\",\"detection_sensitivity\":\"v1\",\"motion_activated_light_setting\":\"v6\"},\"position\":{\"SettingsNotification\":[\"app_alert#C#1\",\"notification_type#A#1\",\"switching_notification#B#1\"],\"MotionDetection\":[\"detection_type_set#C#1\",\"detection_sensitivity#D#1\"]},\"config\":{\"disable_preset_positions_calibrate\":true,\"detection_sensitivity_include_radar\":{\"1_1\":[1,2,3,4,5,6,7],\"1_2\":[1,2,3,4,5,6,7],\"2_1\":[2,5,7,8,9,10,12]},\"ota_time\":30,\"timelapse_duration_use_field\":true}}",
+   "default": "{\"style\":{\"notification_type\":\"v3\",\"detection_type_set\":\"v2\",\"detection_sensitivity\":\"v1\",\"motion_activated_light_setting\":\"v6\"},\"position\":{\"SettingsNotification\":[\"app_alert#C#1\",\"notification_type#A#1\",\"switching_notification#B#1\"],\"MotionDetection\":[\"detection_type_set#C#1\",\"detection_sensitivity#D#1\"]},\"config\":{\"disable_preset_positions_calibrate\":true,\"detection_sensitivity_include_radar\":{\"1_1\":[1,2,3,4,5,6,7],\"1_2\":[1,2,3,4,5,6,7],\"2_1\":[2,5,7,8,9,10,12]},\"ota_time\":30,\"timelapse_duration_use_field\":true,\"watermark_page\":\"ipc\",\"storage_faq_key\":\"K_FAQ_T8404_sd_card_storage\"}}",
    "kind": "string",
    "read": null,
    "role": "diagnostic",
@@ -2972,7 +2999,7 @@
   "watermark_set": {
    "access": "rw",
    "control": "select",
-   "default": 2,
+   "default": 1,
    "kind": "enum",
    "labels": {
     "0": "Off",
@@ -2997,6 +3024,21 @@
     1,
     2
    ],
+   "variants": [
+    {
+     "id": "watermark_set__v1",
+     "key": "watermark_set__v1",
+     "read_conditions": [
+      [
+       {
+        "qualifier": ">=",
+        "type": "sdk_version",
+        "value": "2.3.5.0"
+       }
+      ]
+     ]
+    }
+   ],
    "write": {
     "cmd": 1214,
     "params": {
@@ -3006,6 +3048,60 @@
      "needUpdate": true,
      "cmd": 1214,
      "paramValue": "$v:str"
+    }
+   }
+  },
+  "watermark_set__v1": {
+   "access": "rw",
+   "control": "select",
+   "default": 3,
+   "kind": "enum",
+   "labels": {
+    "0": "Off",
+    "1": "Timestamp",
+    "3": "Logo"
+   },
+   "name": "Watermark",
+   "read": {
+    "map": {
+     "": 0,
+     "MA==": 0,
+     "MQ==": 1,
+     "Mg==": 3
+    },
+    "param": 9210
+   },
+   "role": "setting",
+   "section": "picture",
+   "shown": "page",
+   "values": [
+    0,
+    1,
+    3
+   ],
+   "variant_of": "watermark_set",
+   "write": {
+    "cmd": 1350,
+    "subCmd": 9210,
+    "params": {
+     "osd_value": {
+      "$map": {
+       "0": 0,
+       "1": 1,
+       "3": 2
+      }
+     }
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 9210,
+     "paramValue": {
+      "$map": {
+       "0": "MA==",
+       "1": "MQ==",
+       "3": "Mg=="
+      }
+     }
     }
    }
   },
@@ -3026,9 +3122,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "9c0859e1-557d-4caf-9d5d-cfaad383702b_T8404Handle.mix.js",
-  "handler_date": "2026-10-30",
-  "td_version": 73
+  "app_version": "6.1.40",
+  "handler": "ea281e8d-3653-4f78-ba41-23882aeabad4_T8404Handle.mix.js",
+  "handler_date": "2026-11-24",
+  "td_version": 81
  }
 }

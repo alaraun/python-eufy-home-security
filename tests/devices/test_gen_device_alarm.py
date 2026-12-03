@@ -8,6 +8,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -93,10 +95,34 @@ def test_a_value_equal_to_the_channel_on_one_channel_only_stays() -> None:
     ]
 
 
-def test_a_request_the_station_does_not_confirm_is_none() -> None:
+def test_a_wrapped_request_is_its_sub_command_whatever_the_command() -> None:
+    """A siren accessory's alarm test: the 1350 wrapper's sub-command, empty params."""
     sensor = {"cmd": 1350, "subCmd": 1826, "params": {}}
-    assert gen.request(sensor, sensor, (3, 5)) is None
+    assert gen.request(sensor, sensor, (3, 5)) == [1826, {}]
+
+
+def test_no_handler_request_is_none() -> None:
     assert gen.request(None, None, (3, 5)) is None
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        {"cmd": 1826, "params": {}},  # a bare command other than the tone commands
+        {"cmd": 1202, "subCmd": 1826, "params": {}},  # a sub-command without the wrapper
+        {"cmd": 1350, "params": {}},  # a wrapper without its sub-command
+        {"cmd": 1350, "subCmd": "1826", "params": {}},
+        {"cmd": 1350, "subCmd": 1826, "params": []},
+        {"cmd": 1350, "subCmd": 1826},
+        {"cmd": 1350, "subCmd": 1826, "params": {}, "msgType": 2},  # an unknown member
+    ],
+)
+def test_an_unknown_request_form_fails_the_generation(recipe: dict[str, Any]) -> None:
+    good = {"cmd": 1350, "subCmd": 1826, "params": {}}
+    with pytest.raises(gen.codec.GeneratorError, match="request form"):
+        gen.request(recipe, good, (3, 5))
+    with pytest.raises(gen.codec.GeneratorError, match="request form"):
+        gen.request(good, recipe, (3, 5))
 
 
 def test_the_choices_leave_out_the_homebase_alarm() -> None:
@@ -119,3 +145,23 @@ def test_a_choice_needs_a_start_and_a_stop_with_the_same_fields() -> None:
     assert gen.start_stop(START, [1202, {"time_out": 0}]) is None
     assert gen.start_stop(START, None) is None
     assert gen.start_stop(None, STOP) is None
+
+
+def test_a_choice_whose_start_is_its_stop_starts_nothing() -> None:
+    """A handler that sends its manual stop for both (a flood sensor's 1872)."""
+    stop = [1872, {}]
+    assert gen.start_stop(stop, [1872, {}]) is None
+    assert gen.start_stop([1826, {}], stop) == [[1826, {}], stop]
+
+
+SOUND = [[1826, {}], [1871, {}]]
+LIGHT = [[1202, {"type": 22}], [1202, {"type": 0}]]
+
+
+def test_choices_that_send_the_same_requests_are_one_choice() -> None:
+    """The default stands for the choices it equals; else the first of them."""
+    assert gen.distinct({0: SOUND, 1: SOUND, 2: LIGHT}, 1) == {1: SOUND, 2: LIGHT}
+    assert gen.distinct({0: SOUND, 1: SOUND, 2: SOUND}, 0) == {0: SOUND}
+    assert gen.distinct({0: LIGHT, 1: SOUND, 2: SOUND}, 0) == {0: LIGHT, 1: SOUND}
+    assert gen.distinct({1: SOUND, 2: SOUND}, None) == {1: SOUND}
+    assert gen.distinct({0: SOUND, 1: LIGHT}, 1) == {0: SOUND, 1: LIGHT}

@@ -13,8 +13,11 @@ codec output until a lock owner has tested the path.
 
 All P2P forms travel to the lock's **station** (for a Wi-Fi lock without a HomeBase, the
 lock is its own station) as the payload of a P2P command inside the station's command
-wrapper, on the lock's channel ([commands.md](commands.md)). A command is applied only when
-the lock's state follows: the app confirms by the new state, never by the transport answer.
+wrapper, on the lock's channel ([commands.md](commands.md)). The app sends no `transaction`
+with any lock form, neither on the wrapper nor inside the lock's payload; the library sends
+the request's `transaction` as the wrapper's last member, outside the lock's payload, until
+the app's form is checked on a lock. A command is applied only when the lock's state
+follows: the app confirms by the new state, never by the transport answer.
 
 ## Routes
 
@@ -186,10 +189,15 @@ acknowledgement alone never counts. In order:
    one whose account runs no client for it now (not started yet, starting, stopped, or a
    start that failed) raises `CommunicationError`, sending nothing: `lock_control()` does
    not follow the account's connection. A command still waiting for the same lock raises
-   `DeviceBusyError`. A lock whose reading already is the asked state returns it at once
-   and sends nothing (the app's lock card offers lock only for a lock it shows open,
-   unlock otherwise), unless that reading is a push that may be older than the lock's last
-   report (another state, dated no later, on another clock): then the command is sent.
+   `DeviceBusyError`. A lock another account of the process serves (it holds the lock's
+   claim, with its station or by itself, [mqtt.md](mqtt.md#which-devices)) raises
+   `ServedByOtherAccountError` (an `UnsupportedError`) before any other check. A lock
+   paired to a station the client's inclusion leaves out is writable on neither path and
+   raises `UnsupportedError` (`its station is left out by the inclusion`). A lock
+   whose reading already is the asked state returns it at once and sends nothing (the
+   app's lock card offers lock only for a lock it shows open, unlock otherwise), unless
+   that reading is a push that may be older than the lock's last report (another state,
+   dated no later, on another clock): then the command is sent.
    The reading is the lock's one merged reading of every source (its station's reports,
    pushes, its status reports over the station or MQTT; the newest report wins,
    [events.md](events.md#lock-pushes-declared-app)) on both paths, never the MQTT reports

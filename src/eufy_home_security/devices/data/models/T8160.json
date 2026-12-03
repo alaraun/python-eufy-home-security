@@ -732,7 +732,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -2343,7 +2342,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "4875f7e4-635b-451d-b85d-c46bc0ec4e66_T8160Handle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 131

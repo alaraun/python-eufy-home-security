@@ -27,12 +27,12 @@ from ..events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
-    DeviceAlarmOperationChanged,
     DevicesChanged,
     Event,
     GarageDoorChanged,
     GuardModeChanged,
     LockStateChanged,
+    MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
     PushChanged,
@@ -52,7 +52,9 @@ from ..p2p._json import parse_json
 if TYPE_CHECKING:
     from ..client import ModelStatus
     from ..cloud.models import CloudDevice, CloudInvite
+    from ..devices.device_alarm import DeviceAlarm
     from ..devices.model_settings import Setting, Value
+    from ..devices.quick_response import QuickResponse
     from ..p2p.discovery import DiscoveredStation
     from ..p2p.storage_info import StorageInfo, StorageMedium
     from ..station import StationState, SubDeviceState
@@ -611,6 +613,67 @@ def storage_json(storage: StorageInfo, *, show_serials: bool) -> dict[str, Any]:
     return data
 
 
+# ── quick responses ──────────────────────────────────────────────────────────
+
+
+def render_quick_responses(responses: Sequence[QuickResponse], device: str) -> str:
+    """A doorbell's quick responses, one per line: id and name."""
+    if not responses:
+        return f"{device} holds no quick responses"
+    lines = [f"Quick responses on {device} (play one with --voice ID):"]
+    lines += [f"  {r.voice_id:>6}  {r.name or '-'}" for r in responses]
+    return "\n".join(lines)
+
+
+def quick_responses_json(responses: Sequence[QuickResponse]) -> list[dict[str, Any]]:
+    """The responses as JSON-ready objects: ``voice_id``, ``name``, ``path``."""
+    return [{"voice_id": r.voice_id, "name": r.name, "path": r.path} for r in responses]
+
+
+# ── device alarms ────────────────────────────────────────────────────────────
+
+
+def render_device_alarms(
+    choices: Sequence[DeviceAlarm],
+    default: DeviceAlarm | None,
+    device: str,
+    station: str,
+    *,
+    alarm_test: bool,
+) -> str:
+    """A device's own alarm choices, one per line: number and name, the default marked;
+    then a line when its alarm is an accessory's alarm test."""
+    if not choices:
+        return f"{device}: the eufy app offers this device no alarm"
+    lines = [f"Alarm choices of {device} on station {station} (trigger one with --choice N):"]
+    lines += [f"  {c.value}  {c.name}{' (default)' if c is default else ''}" for c in choices]
+    if alarm_test:
+        lines.append(
+            "Its alarm is the accessory's alarm test: a test of a few seconds that the station ends by itself."
+        )
+    return "\n".join(lines)
+
+
+def device_alarms_json(
+    choices: Sequence[DeviceAlarm],
+    default: DeviceAlarm | None,
+    device: str,
+    station: str,
+    *,
+    alarm_test: bool,
+) -> dict[str, Any]:
+    """The choices as JSON-ready data: ``device_sn``, ``station_sn``, ``default`` (a name or
+    None), ``choices`` (``choice`` number and ``name`` each) and ``alarm_test`` (whether the
+    alarm is an accessory's alarm test)."""
+    return {
+        "device_sn": device,
+        "station_sn": station,
+        "default": None if default is None else default.name,
+        "choices": [{"choice": c.value, "name": c.name} for c in choices],
+        "alarm_test": alarm_test,
+    }
+
+
 # ── settings ─────────────────────────────────────────────────────────────────
 
 
@@ -1076,6 +1139,13 @@ def _cloud_problem_line(event: CloudProblem, show: bool) -> str:
     return f"cloud problem: {_error_text(event.error)}{where}"
 
 
+@_renders(MqttConnectionChanged)
+def _mqtt_connection_line(event: MqttConnectionChanged, show: bool) -> str:
+    serials = ", ".join(fmt_serial(sn, show) for sn in event.device_sns)
+    line = f"MQTT broker connection {'up' if event.connected else 'down'}"
+    return f"{line} ({serials})" if serials else line
+
+
 @_renders(PushChanged)
 def _push_line(event: PushChanged, show: bool) -> str:
     if event.running:
@@ -1103,9 +1173,15 @@ def _credentials_line(event: CredentialsRefreshed, show: bool) -> str:
 @_renders(DevicesChanged)
 def _devices_line(event: DevicesChanged, show: bool) -> str:
     changes = _serial_changes(
-        (("added", event.added), ("removed", event.removed), ("moved", event.moved)), show
+        (
+            ("added", event.added),
+            ("removed", event.removed),
+            ("moved", event.moved),
+            ("new firmware", event.firmware),
+        ),
+        show,
     )
-    return _on_serial(event.station_sn, show, f"paired devices changed: {changes}")
+    return _on_serial(event.station_sn, show, f"devices changed: {changes}")
 
 
 @_renders(StationsChanged)
@@ -1160,20 +1236,9 @@ def _presets_line(event: PresetsChanged, show: bool) -> str:
 def _device_alarm_line(event: DeviceAlarmChanged, show: bool) -> str:
     state = "alarm on" if event.on else "alarm off"
     kind = "" if event.alarm is None else f" ({event.alarm.name.lower()})"
+    if event.alarm_test:
+        kind = " (alarm test)"
     return _on_serial(event.device_sn, show, f"{state}{kind}")
-
-
-@_renders(DeviceAlarmOperationChanged)
-def _device_alarm_operation_line(
-    event: DeviceAlarmOperationChanged,
-    show: bool,
-) -> str:
-    state = "active" if event.active else "ended"
-    return _on_serial(
-        event.device_sn,
-        show,
-        f"alarm operation {state}",
-    )
 
 
 @_renders(ZoomChanged)

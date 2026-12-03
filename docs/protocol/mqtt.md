@@ -34,7 +34,32 @@ client of their own) and either connector selects it:
 decides whether a lock on the MQTT command route is writable (`lock_control()`,
 [locks.md](locks.md#commands)): a T8506 with 7th serial character `8` takes its commands
 over MQTT, but neither connector selects it, so the account runs no connection for it and
-it is not writable.
+it is not writable. It also decides which lock no station serves is served over MQTT: a
+lock (graded `Capability.LOCK`) the rule selects that is no station and paired to no
+station the library can build (a Wi-Fi lock without a P2P id, or one paired to a station
+not on the list, reached only over WebRTC and not built over it, or with a P2P id that
+does not parse) is never in `EufySecurity.skipped_devices`.
+`EufySecurity.unserved_devices` names every selected lock that is not skipped and that no
+built station of the client serves with `served_by` `mqtt`: those, a lock paired to a
+station included as remote and a lock that is itself a station included as remote (MQTT is
+checked before remote), unless its station is one another account serves or the inclusion
+left out. A lock paired to a station the inclusion leaves out reads `none`: the client
+keeps no state for it and refuses its commands with `UnsupportedError`. A selected device
+that is no lock (a chime) is skipped like any other device without a station.
+
+Several accounts in one process (one `StationClaims` shared by their clients) serve each
+such lock from one account only. A lock paired to a station goes with that station's claim
+when the account holding it lists the lock too: that account serves it, whichever
+discovered first. Any other lock (its station's account does not list it, nobody holds the
+station, or it has none) is claimed by itself, like a station, also by an account that
+lists the station and waits for it (it serves the lock while the station's account serves
+the station): the owner account's client serves it, else the first to discover it. The
+others read `served_by` `other_account`, keep no state for it, drop its status reports and
+pushes, and refuse its commands with `ServedByOtherAccountError`
+([locks.md](locks.md#commands)); a command already waiting on a client that loses the lock
+ends in `DeviceTimeoutError`. A claim is given up when the serving client closes or its
+device list no longer names the lock, and a claim held with a station when the station
+moves to an account that does not list the lock; the waiting accounts are told to rebuild.
 
 With no MQTT device on the account the app asks for no certificate and opens no
 connection; the library does the same.
@@ -187,6 +212,7 @@ await mqtt.async_stop()
 | `async_publish(sn, trans)` | publishes the command; returns its `MqttHead` once the broker acknowledged it, which is no answer of the device |
 | `async_request(sn, trans, match=None, timeout=20)` | publishes and waits for the device's message: the first that `match` accepts, or without `match` the one with the request's `msg_seq` or `sess_id`. One message ends only the first waiting request it matches. `DeviceTimeoutError` when none comes |
 | `add_listener(fn)` | `fn(MqttMessage)` for every message; returns its remover. An exception from `fn` is logged (once per 5 minutes per listener) and touches neither the connection nor the other listeners |
+| `connected`, `add_connection_listener(fn)` (account) | `connected`: whether every scope's connection is up. `fn(connected, device_sns)` on each change of one scope's connection (`on_connection=` on a single client), naming exactly the devices whose connection changed: up, those the scope serves now; down, those its last up named. Another scope's devices are not named; a device-set change of a scope reconnects it with a new certificate (its devices down, then up); a scope that never came up reports nothing. Returns its remover; a failing `fn` is logged once per 5 minutes. `EufySecurity.use_mqtt` emits each change as `MqttConnectionChanged` |
 | `async_update_devices(devices)` | a changed MQTT device set reconnects with a new certificate; an unchanged one changes nothing. On the account: a scope left without MQTT devices has its client stopped, a new one gets a client. After `async_stop()` it does nothing until the next `async_start()` |
 | `clients`, `client_for(sn)` | the account's client per scope, and the one serving a device |
 | `async_stop()` | stops every client; their pending requests get a `CommunicationError`. On the account it marks itself stopped and tells every client to stop before it awaits anything, so a cancelled (bounded) stop still stops them all, and a start or device update in progress, or one still waiting for another, starts no client after it |

@@ -43,7 +43,10 @@ from eufy_home_security.devices.recipes import (
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = ROOT / ".work" / "cache" / "things_all"
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "_ptz_data.py"
-APP_VERSION = "6.1.10"  # the app build whose handlers the cache holds
+# the app build every generator's inputs come from: scripts/data/app_version.json
+APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 CHANNEL = 1
 #: Firmware versions each request is run with; a form must hold under both.
 VERSIONS = ("1.0.0.0", "9.9.9.9")

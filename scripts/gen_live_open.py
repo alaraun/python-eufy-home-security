@@ -47,11 +47,14 @@ from eufy_home_security.devices.recipes import (
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = ROOT / ".work" / "cache" / "things_all"
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "_live_open_data.py"
-APP_VERSION = "6.1.10"  # the app build whose handlers the cache holds
+# the app build every generator's inputs come from: scripts/data/app_version.json
+APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 CHANNEL = 1
 ACCOUNT = "0123456789abcdef0123456789abcdef01234567"
 KEY = "0123456789ABCDEF" * 16
-#: What the app's live player hands the handler (P2PLiveStreamPlayer.play()).
+#: What the app's live player hands the handler when it starts playing.
 PLAYER_INPUT: Mapping[str, Any] = {
     "key": KEY,
     "userId": ACCOUNT,
@@ -162,7 +165,7 @@ def classify(
 
 def classify_stop(handler_p2p: Mapping[str, Any], channel: int) -> LiveStop | None:
     """The library stop the handler's ``close_live_stream`` is, or None: a bare 1004,
-    or a 1350 ``DeviceMsgBean`` of cmd 1004 naming ``channel`` (the library sends its
+    or a 1350 command object of cmd 1004 naming ``channel`` (the library sends its
     station stop for it, which names the channel too)."""
     if handler_p2p.get("webRtc"):
         return None

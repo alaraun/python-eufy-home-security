@@ -95,8 +95,8 @@ standing link to eufy's cloud while it sleeps and does not answer a `LAN_SEARCH`
 reach it, poke it through its rendezvous servers, exactly as the app does:
 
 1. Decode the servers from the cloud device list's `app_conn` (three IPs for the T8170;
-   `p2p_conn` is the same plus relay host names). The obfuscation is the app's
-   `PPPP_DecodeString` — see `p2p/pppp.py: decode_init_string`.
+   `p2p_conn` is the same plus relay host names). The obfuscation is the PPPP
+   init-string encoding — see `p2p/pppp.py: decode_init_string`.
 2. Fetch the station's **device session key (DSK)** from the cloud ([cloud.md](cloud.md)):
    a 20-character key, valid ~1 h, one per client.
 3. To each server on UDP **32100**: one `HELLO` (`0xF1 0x00`), then a `P2P_REQ_DSK` (`0x26`)
@@ -459,7 +459,7 @@ station uses both values within one session ([session-crypto.md](session-crypto.
 | client ECB scalar (type = command id) | `01 <seq> <channel> 01 00 00` | ECB tag, seq u8, **sub-device channel** (0..50, 255 = station; anything else is refused with −110), "encrypted" flag | **[verified]** |
 | station, any frame | `01 ...` or `08 ...` | `0x01` = AES-128-ECB under the static key, `0x08` = AES-256-GCM under the session key. The remaining bytes are not needed to decode. | **[verified]** byte 0, **[open]** bytes 1..5 |
 | RSA session (CONN_INIT version ≠ 8), both directions | `01 <seq> <dev_type> <enc> <flag> 00` | byte 3 is the encryption type: `02` AES-128-ECB under the key the RSA CONN_INIT carried, `01` the static key, `00` clear. A command result carries its code in clear whatever byte 3 says ([session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)). The app sends every command `02` ([session-crypto.md](session-crypto.md#rsa-conn_init-declared-app-legacy)) | **[declared: app]** |
-| station, receipt (request type on channel 0) | `08 00 <dev_type> 00 01 00` | byte 2 repeats the request's subheader channel (`FF` for the parameter query and a command to a HomeBase itself); a 132-byte body (36 bytes on a T8170) that is not ciphertext: `int32le` code (0 taken, −108 not handled) + zero bytes ([commands.md](commands.md#command-receipt-verified)) | **[verified]** |
+| station, receipt (request type on channel 0) | `08 00 <dev_type> 00 01 00` | byte 2 repeats the request's subheader channel (`FF` for the parameter query and a command to a HomeBase itself; a HomeBase 2 likewise repeats a siren accessory's channel on its receipts to 1826 and 1871 **[reporter logs]**, [hardware-verification.md](../reference/hardware-verification.md#reported-by-users)). An accessory's alarm test takes only a receipt whose byte 2 names its own channel, on a GCM session; every other request takes any receipt ([commands.md](commands.md#command-receipt-verified)); a 132-byte body (36 bytes on a T8170) that is not ciphertext: `int32le` code (0 taken, −108 not handled) + zero bytes ([commands.md](commands.md#command-receipt-verified)) | **[verified]** |
 
 For the image request (`1308`), neither the subheader dev_type byte nor `mChannel`
 changes the reply **[verified]**.
@@ -474,7 +474,7 @@ changes the reply **[verified]**.
 | `0x047F` | 1151 | ALARM_MODE_NOTIFY | station | the guard mode in force after any change, under either cipher: GCM (byte 0 `0x08`) body = u64le mode; ECB (byte 0 `0x01`) body = a 16-byte block whose first u32le is the mode ([commands.md](commands.md#arming-1224-verified)) |
 | `0x0402` | 1026 | RECORD_PLAY_CTRL | station | first body byte 2: a recording playback ended; GCM-tagged `02 00 00 00 00` in clear, or one block under the static key ([media.md](media.md#recording-playback-1025-and-download-1024-verified)) |
 | `0x0408` | 1032 | WIFI_STRENGTH (app enum WIFI_CONFIG) | station | camera RSSI while streaming |
-| `0x04B1`, `0x04B2` | 1201, 1202 | SET_TONE_FILE, SET_DEVS_TONE_FILE | station | alarm tone / camera siren, `[event_type, seconds]`, GCM ([events.md](events.md#alarm-over-p2p)). Client `0x04B2` = stop the alarm |
+| `0x04B1`, `0x04B2` | 1201, 1202 | SET_TONE_FILE, SET_DEVS_TONE_FILE | station | alarm tone / device siren, `[event_type, seconds]`, GCM ([events.md](events.md#alarm-over-p2p)). Client `0x04B2` = stop the alarm |
 | `0x04D3` | 1235 | SET_HUB_SPK_VOLUME | client | `u32 value ‖ account id` ([commands.md](commands.md)) |
 | `0x04E6`, `0x04E7` | 1254, 1255 | SET_JSON_SCHEDULE, SET_ALL_ACTION | client | JSON bodies ([commands.md](commands.md#mode-actions-delays-and-schedule-app-writes-verified)) |
 | `0x03EC` | 1004 | stream stop | client | bare stop: body = the camera channel as u32le (the app's form; four zero bytes for a standalone device) ([media.md](media.md)) |
@@ -483,7 +483,7 @@ changes the reply **[verified]**.
 | `0x0515` | 1301 | AUDIO_FRAME | station | media |
 | `0x051A` | 1306 | DB_SYNC | station | event-database reply, "new rows" notice |
 | `0x051C` | 1308 | MEDIA_DOWNLOAD / IMAGE | station | image reply (JSON + base64) |
-| `0x0546` | 1350 | CMD_TRANSFER / SET_PAYLOAD | both | client: GCM DeviceMsgBean. Station: the 132-byte command receipt ([commands.md](commands.md#command-receipt-verified)). |
+| `0x0546` | 1350 | CMD_TRANSFER / SET_PAYLOAD | both | client: GCM command object. Station: the 132-byte command receipt ([commands.md](commands.md#command-receipt-verified)). |
 | `0x0547` | 1351 | NOTIFY_PAYLOAD | station | command results **and** event pushes (`cmd` 2037) |
 | `0x0578` | 1400 | FLOODLIGHT_MANUAL_SWITCH (app enum SET_FLOODLIGHT_MANUAL_SWITCH) | station | a camera's light state, u32 0/1 under GCM, per channel (subheader byte 2): 1 during an alarm **[verified]**, 0 at detections and periodically. Also 16 bytes under the static key right after an ECB 1400 write, reading 0 for on and off in the observed runs (meaning not established); filed into param 1400 until the next dump, as the eufy app files it. On DRW channel 0 the frame type is the result of an ECB 1400 write instead ([session-crypto.md](session-crypto.md#legacy-ecb-scalar-frames-verified)) |
 | `0x083F` | 2111 | BATTERY_STATUS (app enum SUB1G_REP_UNPLUG_POWER_LINE) | station | seen when a session ends; body undecoded **[open]** |

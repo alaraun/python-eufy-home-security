@@ -23,7 +23,12 @@ from ..devices import model_settings
 from ..devices.settings import Scope, scope_for_kind
 from ..devices.types import MODELS, DeviceKind
 from ..events import Event
-from ..exceptions import LoginChallengeError, MissingDependencyError, UnsupportedError
+from ..exceptions import (
+    CommandNotAppliedError,
+    LoginChallengeError,
+    MissingDependencyError,
+    UnsupportedError,
+)
 from ..models import STATION_CHANNEL, GuardMode
 from ..p2p.discovery import discover_stations
 from ..storage import JsonFileStore, async_cached_account
@@ -145,6 +150,7 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
             region=ctx.args.region,
             station_hosts=hosts,
             local_ports=ports,
+            rtc=ctx.args.rtc,
         )
     except ValueError as err:
         raise UsageError(str(err)) from err
@@ -781,6 +787,95 @@ async def cmd_snapshot(ctx: Context) -> int:
     return await _with_station(ctx, action)
 
 
+async def cmd_quick_response(ctx: Context) -> int:
+    device: str = ctx.args.device
+    serial = await _pinned_station_serial(ctx)
+    async with await open_account(ctx, station_sn=serial) as eufy:
+        await eufy.async_login()
+        await eufy.async_discover()
+        if eufy.station_for(device) is None:
+            await eufy.async_discover(refresh=True)
+        shown = render.fmt_serial(device, ctx.show_serials)
+        if ctx.args.action == "play":
+            await eufy.async_play_quick_response(device, ctx.args.voice)
+            print(f"The station took quick response {ctx.args.voice} for {shown}")
+            return 0
+        responses = await eufy.async_quick_responses(device)
+        if ctx.args.json:
+            print(json.dumps(render.quick_responses_json(responses), indent=2))
+        else:
+            print(render.render_quick_responses(responses, shown))
+        return 0
+
+
+async def cmd_device_alarm(ctx: Context) -> int:
+    """``device-alarm list|trigger|stop --device SN``: a device's own alarm choices, or
+    start or stop one (:meth:`~..station.Station.async_trigger_device_alarm`). The station
+    is :meth:`~..client.EufySecurity.station_for` the device, the device list refetched
+    once on a miss."""
+    from ..devices.device_alarm import DeviceAlarm  # noqa: PLC0415 (keeps the CLI light)
+    from ..p2p.session import CommandOutcome  # noqa: PLC0415 (keeps the CLI light)
+    from .app import describe_error  # noqa: PLC0415 (app imports this module)
+
+    device: str = ctx.args.device
+    shown = render.fmt_serial(device, ctx.show_serials)
+    serial = await _pinned_station_serial(ctx)
+    async with await open_account(ctx, station_sn=serial) as eufy:
+        await eufy.async_login()
+        await eufy.async_discover()
+        station = eufy.station_for(device)
+        if station is None:
+            await eufy.async_discover(refresh=True)
+            station = eufy.station_for(device)
+        if station is None:
+            raise UsageError(
+                f"no station of this account serves {shown}; `{PROG} devices` lists the devices"
+            )
+        station_shown = render.fmt_serial(station.serial, ctx.show_serials)
+        default = station.device_alarm_default(device)
+        if ctx.args.action == "list":
+            choices = station.device_alarms(device)
+            listing = (choices, default, shown, station_shown)
+            alarm_test = station.device_alarm_test(device)
+            if ctx.args.json:
+                listed = render.device_alarms_json(*listing, alarm_test=alarm_test)
+                print(json.dumps(listed, indent=2))
+            else:
+                print(render.render_device_alarms(*listing, alarm_test=alarm_test))
+            return 0
+        alarm = default if ctx.args.choice is None else DeviceAlarm(ctx.args.choice)
+        start = ctx.args.action == "trigger"
+        send = station.async_trigger_device_alarm if start else station.async_stop_device_alarm
+        try:
+            outcome = await send(device, alarm)
+        except CommandNotAppliedError as err:
+            print(
+                f"{PROG}: {describe_error(err)}. Neither the station's reply nor a siren frame "
+                f"of {shown} followed the acknowledgement; a run with wire dumps logs what the "
+                f"station sent: {PROG} -vv --wire device-alarm {ctx.args.action} --device SN",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        # A device without a default offers no alarm: the library refused it above.
+        name = "?" if alarm is None else alarm.name
+        if ctx.args.json:
+            result = {
+                "device_sn": shown,
+                "station_sn": station_shown,
+                "action": ctx.args.action,
+                "choice": None if alarm is None else alarm.value,
+                "name": name,
+                "outcome": outcome.value,
+            }
+            print(json.dumps(result, indent=2))
+        else:
+            note = ""
+            if outcome is CommandOutcome.DELIVERED:
+                note = " (the station's receipt, the app's result for an alarm test)"
+            print(f"{ctx.args.action} {name} on {shown}: {outcome.value}{note}")
+        return 0
+
+
 async def cmd_monitor(ctx: Context) -> int:
     host_serial = await _pinned_station_serial(ctx)
     async with await open_account(ctx, station_sn=host_serial) as eufy:
@@ -950,6 +1045,8 @@ COMMANDS: dict[str, Callable[[Context], Coroutine[Any, Any, int]]] = {
     "live": cmd_live,
     "recording": cmd_recording,
     "snapshot": cmd_snapshot,
+    "quick-response": cmd_quick_response,
+    "device-alarm": cmd_device_alarm,
     "monitor": cmd_monitor,
     "diagnose": cmd_diagnose,
 }

@@ -256,7 +256,6 @@
    "control": "switch",
    "default": true,
    "kind": "bool",
-   "page": "SettingsHome",
    "read": {
     "map": {
      "": true,
@@ -267,7 +266,6 @@
    },
    "role": "setting",
    "section": "system",
-   "shown": "page",
    "write": {
     "cmd": 1035,
     "params": {
@@ -739,7 +737,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "T870GHandle.mix.js",
   "handler_date": "2026-07-16",
   "td_version": 48

@@ -79,7 +79,7 @@ CONTEXTS = (CHILD, STANDALONE)
 ALT_CHANNEL = {CHILD.name: 5, STANDALONE.name: 2}
 """The second channel each context is swept on: a leaf that follows it is ``$channel``."""
 
-# One parent serial per connect type; the handler's ``getConnectType`` reads the prefix.
+# One parent serial per connect type; the handler reads the connect type from the prefix.
 CONNECT_PARENTS: Mapping[str, str] = {
     kind.value: f"{prefix}P0000000001" for prefix, kind in sorted(PARENT_CONNECT_TYPES.items())
 }
@@ -535,6 +535,50 @@ def inverse_read(kind: str, samples: Sequence[ReadSample]) -> Any:
     if all(s.param_value == str_form(s.value) for s in samples):
         return {"param": cmd, "map": None}
     return {"param": cmd, "map": {s.param_value: s.value for s in samples}}
+
+
+def _member_text(part: Any) -> str | None:
+    """A scalar member as the text a parameter holds (a string as is, a number or bool
+    as its JSON text); None for anything else."""
+    if isinstance(part, str):
+        return part
+    if part is None or not isinstance(part, bool | int | float):
+        return None
+    return json.dumps(part)
+
+
+def answer_object(answer: Any) -> dict[str, Any] | None:
+    """A getProperty answer as an object: the object, or the object its text holds."""
+    if isinstance(answer, dict):
+        return answer
+    return decode_object(answer) if isinstance(answer, str) else None
+
+
+def member_read(kind: str, samples: Sequence[ReadSample]) -> dict[str, Any] | None:
+    """Read codec of an enum whose writes store each value inside a JSON object (its text
+    or base64), one sample per value: ``{"param", "map": null, "member": m}`` when exactly
+    one member of every stored object holds the value's text form and the handler's read
+    of each stored object answers an object (or its text) whose member ``m`` holds it too;
+    else None."""
+    cmd = _own_params(kind, samples)
+    if cmd is None:
+        return None
+    stored = [decode_object(s.param_value) for s in samples]
+    answers = [answer_object(s.decoded) for s in samples]
+    if any(o is None for o in stored) or any(a is None for a in answers):
+        return None
+    found = [
+        m
+        for m in cast(dict[str, Any], stored[0])
+        if all(
+            _member_text(cast(dict[str, Any], o).get(m)) == str_form(s.value)
+            and _member_text(cast(dict[str, Any], a).get(m)) == str_form(s.value)
+            for o, a, s in zip(stored, answers, samples, strict=True)
+        )
+    ]
+    if len(found) != 1:
+        return None
+    return {"param": cmd, "map": None, "member": found[0]}
 
 
 def infer_read(

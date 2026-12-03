@@ -38,6 +38,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..cloud.const import CIPHER_ID_P2P
 from ..devices.capabilities import Capability, profile_for_serial
+from ..devices.quick_response import LIST_SUB_COMMAND, PLAY_COMMAND
 from ..devices.recipes import MAX_PRESET_SLOTS, ConnectType, connect_type
 from ..devices.support import Support
 from ..devices.types import model_for_serial
@@ -112,6 +113,7 @@ from ..p2p.station_config_codecs import (
 from ..p2p.storage_info import CMD_SD_INFO
 from ..p2p.xzyh import Frame, FrameCipher, FrameType, StreamDecoder, encode_frame
 from .locks import LOCK_COMMANDS, FakeLock
+from .quick_response import FakeQuickResponses
 from .station_config import mode_list_params, schedule_params
 from .synthetic import SYNTHETIC
 
@@ -137,6 +139,8 @@ _SESSION_FRAME_TYPES = frozenset(
 )
 """Frame types a GCM session carries; on an RSA session the same go ECB under its key."""
 CHUNK = 180  # split outbound frames so reassembly is exercised
+RULE_SIREN_TYPE = 53
+"""The event type of a siren an automation sounds (:attr:`FakeStation.rule_sirens`)."""
 
 # Clear HEVC: an Annex-B start code + VPS NAL header, > 257 bytes so it has a clear tail.
 MEDIA_KEYFRAME = b"\x00\x00\x00\x01\x40\x01" + bytes((i * 7) & 0xFF for i in range(394))
@@ -411,6 +415,51 @@ def synthetic_storage_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, An
     }
 
 
+def synthetic_disk_list_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, Any]:
+    """A disk-list reply ``body`` (``1307`` / ``11020``) with synthetic figures in bytes:
+    a 16000 MiB eMMC and the internal SSD of :func:`synthetic_storage_body` (labelled
+    250 GB, the record's nominal 256000; the same used figure, 14.16 GiB)."""
+    mib = 1 << 20
+    return {
+        "disks": [
+            {
+                "dev_name": "mmcblk0",
+                "dev_path": "/dev/mmcblk0",
+                "type": "EMMC",
+                "capacity_1024": 16000 * mib,
+                "capacity_1000": 16_000_000_000,
+                "used_size": 3000 * mib,
+                "available_size": 13000 * mib,
+                "sys_data_size": 5000 * mib,
+                "video_data_size": 100 * mib,
+                "health": "normal",
+                "status": "normal",
+            },
+            {
+                "dev_name": "sda",
+                "dev_path": "/dev/sda",
+                "serial": SYNTHETIC.disk_serial,
+                "model": "ExampleSSD256GB",
+                "vendor": "Example",
+                "type": "SSD",
+                "bus_type": "sata",
+                "slot_id": 1,
+                "capacity_1024": 238475 * mib,
+                "capacity_1000": 250_000_000_000,
+                "used_size": 14500 * mib,
+                "available_size": 223975 * mib,
+                "sys_data_size": 13000 * mib,
+                "video_data_size": 1500 * mib,
+                "temperature": 38,
+                "label": label,
+                "health": "normal",
+                "status": "normal",
+                "fs_type": "ext4",
+            },
+        ]
+    }
+
+
 def _record_id(row: dict[str, Any]) -> int | None:
     value = row.get("record_id")
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -486,6 +535,11 @@ def _gcm_broadcast(key: bytes, plaintext: bytes) -> bytes:
     return sealed[-16:] + nonce + sealed[:-16]
 
 
+_LEGACY_PLAY = 1004
+"""The ``commandType`` of a quick response in the 1700 wrapper, a form the eufy app's
+current path does not send (refused like every other)."""
+
+
 @dataclass
 class FakeStation:
     """One fake HomeBase; ``await start()`` binds it on loopback, ``stop()`` silences it."""
@@ -511,6 +565,11 @@ class FakeStation:
     siren_frames: bool = False
     """Answer SET_DEVS_TONE_FILE (1202) with a device-siren frame on the payload's channel
     (no result): ``[type, seconds]`` on, ``[0, 0]`` off."""
+    rule_sirens: tuple[int, ...] = ()
+    """Channels of siren accessories a station rule sounds with the station's alarm (an
+    automation): under :attr:`tone_frames`, each SET_TONE_FILE start is followed by a
+    device-siren frame ``[53, 0]`` on each channel and each stop by ``[0, 0]``, after the
+    alarm-tone frame, as a HomeBase 2 reports such a siren."""
     reply_codes: dict[int, int] = field(default_factory=dict)
     """Command → the non-zero ``code`` its 0x0547 reply carries under :attr:`reply_to_settings`
     (the command is then still recorded, as a station that rejects it after reading it)."""
@@ -567,11 +626,17 @@ class FakeStation:
     ignored)."""
     sd_info_queries: int = 0
     """``SDINFO_EX`` frames received."""
+    disk_list: dict[str, Any] | None = field(default_factory=synthetic_disk_list_body)
+    """The ``body`` a disk-list query (``1307`` / ``11020``) is answered with, in the
+    app's reply shape (``payload: {cmd, code, body, transaction}``); None: no answer."""
+    disk_list_code: int = 0
+    """``code`` of the disk-list reply (non-zero: the body is left out)."""
     storage_reply_code: int = 0
     """``mIntRet`` of the storage reply (non-zero: the body is left out)."""
     storage_reply_cipher: int = FrameCipher.ECB
     """The cipher of the answer to a storage query: ECB, as the live station answered
-    on a fresh session (a pushed record, :meth:`send_storage`, is GCM by default)."""
+    on a fresh session (a pushed record, :meth:`send_storage`, is GCM by default). On a
+    WebRTC fake an ECB body goes in clear inside the link's seal."""
     received: list[dict[str, Any]] = field(default_factory=list)
     received_header_channels: list[int] = field(default_factory=list)
     """The subheader channel (byte 2) of each command in :attr:`received`, in step."""
@@ -614,6 +679,10 @@ class FakeStation:
     receipt, applying the write."""
     drop_first_drw: bool = False
     apply_settings: bool = True
+    object_params: set[int] = field(default_factory=set)
+    """Parameters a 1350 write sets as a JSON object (a radar zone, 2705): with
+    :attr:`apply_settings`, the device on ``mChannel`` reports the written object's
+    compact JSON text for them."""
     ecb_apply_late: bool = False
     """Take an ECB scalar setting without answering it, and apply it only when the next
     parameter dump is asked for, as a T8160 does with a 1246 write: it applies it
@@ -638,6 +707,9 @@ class FakeStation:
     one key whatever the id; the cloud fake serves that key under any id."""
     receipt_len: int = RECEIPT_LEN
     """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``)."""
+    receipt_channel: int | None = None
+    """Subheader byte 2 of the receipts :meth:`send_receipt` sends without its own
+    ``dev_type``; None: the last request's subheader channel, as a HomeBase echoes it."""
     conn_init_version: int = CONN_INIT_ECC_VERSION
     """The CONN_INIT reply's version (subheader byte 0). 8: the ECIES handshake and a GCM
     session. Any other (1, as a T8410): the RSA handshake, then every frame either way is
@@ -744,6 +816,12 @@ class FakeStation:
     locks: dict[int, FakeLock] = field(default_factory=dict)
     """Smart locks by channel: each answers the 1350 lock commands sent to its channel
     (:class:`~.locks.FakeLock`)."""
+    quick_responses: dict[int, FakeQuickResponses] = field(default_factory=dict)
+    """Doorbells with quick responses by channel: each answers the list query and the play
+    sent to its channel in the eufy app's forms (:class:`~.quick_response.FakeQuickResponses`)."""
+    quick_response_refused: list[str] = field(default_factory=list)
+    """Why each quick-response request in a form the eufy app does not send was refused
+    (nothing answered); a test that sends only the app's forms leaves it empty."""
     live_ends_unpinged_after: float | None = None
     """End a live stream when no 1139 ping arrived for this many seconds (a T8170: about
     10 s); None streams until stopped."""
@@ -833,7 +911,7 @@ class FakeStation:
         self.media_keys_offered: list[MediaKeyType] = []
         """The key type each media open offered (by its ``key`` length)."""
         self.live_open_payloads: list[dict[str, Any]] = []
-        """The ``payload`` object of every 1003 received through a ``DeviceMsgBean``."""
+        """The ``payload`` object of every 1003 received through a command object."""
         self.pings = 0
         """App 1139 pings received (empty 0x0473 frames)."""
         self.client_encryptions: set[int] = set()
@@ -1105,6 +1183,15 @@ class FakeStation:
                 return
             self.doorbell_payloads.append(obj)
             self.doorbell_subheaders.append(bytes(subheader))
+            data = obj.get("data")
+            kind = obj.get("commandType")
+            if kind in (LIST_SUB_COMMAND, PLAY_COMMAND) or (
+                kind == _LEGACY_PLAY and isinstance(data, dict) and "voiceID" in data
+            ):
+                self.quick_response_refused.append(
+                    f"a quick response sent in the 1700 wrapper: {obj!r}"
+                )
+                return
             code = self.doorbell_receipt_code()
             self.send_receipt(FrameType.DOORBELL_PAYLOAD, code)
             if code == RECEIPT_TAKEN:
@@ -1133,6 +1220,9 @@ class FakeStation:
                 return  # not a JSON command: the real station ignores it too
             self.received.append(obj)
             self.received_header_channels.append(subheader[2])
+            if obj.get("cmd") in (LIST_SUB_COMMAND, PLAY_COMMAND):
+                self._on_quick_response_list(obj, subheader)
+                return
             target = obj.get("mChannel")
             if obj.get("cmd") in self.unhandled_commands or (
                 target in self.relayed_channels and subheader[2] != target
@@ -1332,8 +1422,15 @@ class FakeStation:
                 cipher=FrameCipher.ECB,
             )
         elif cmd == 1307:
-            if (obj.get("payload") or {}).get("cmd") == 11001:
+            inner = obj.get("payload") or {}
+            if inner.get("cmd") == 11001:
                 self.send_storage(cipher=self.storage_reply_cipher)
+            elif inner.get("cmd") == 11020 and self.disk_list is not None:
+                listed: dict[str, Any] = {"cmd": 11020, "code": self.disk_list_code}
+                if self.disk_list_code == 0:
+                    listed["body"] = self.disk_list
+                listed["transaction"] = inner.get("transaction")
+                self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1307, "payload": listed})
         elif cmd == 55000:
             if self.hub_storage is not None:
                 self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 55000, **self.hub_storage})
@@ -1381,6 +1478,9 @@ class FakeStation:
                 value = next(v for k, v in payload.items() if k != "channel")
                 reported = self.params.setdefault(payload["channel"], {})
                 reported[cmd] = _stored_report(reported.get(cmd), payload, str(value))
+            elif self.apply_settings and cmd in self.object_params and isinstance(payload, dict):
+                text = json.dumps(request_params(obj), separators=(",", ":"))
+                self.params.setdefault(obj.get("mChannel", subheader[2]), {})[cmd] = text
             if self.reply_to_settings:
                 code = self.reply_codes.get(cmd, 0)
                 self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": cmd, "code": code})
@@ -1390,6 +1490,13 @@ class FakeStation:
                 self.send_alarm_frame(
                     FrameType.ALARM_TONE_NOTIFY, *start, channel=255, cipher=self.state_cipher
                 )
+                for siren in self.rule_sirens:
+                    self.send_alarm_frame(
+                        FrameType.SIREN_NOTIFY,
+                        *((RULE_SIREN_TYPE, 0) if seconds else (0, 0)),
+                        channel=siren,
+                        cipher=self.state_cipher,
+                    )
             if cmd == CMD_SET_DEVS_TONE_FILE and self.siren_frames and isinstance(payload, dict):
                 seconds = int(payload.get("time_out", 0))
                 values = (int(payload.get("type", 0)), seconds) if seconds else (0, 0)
@@ -1617,6 +1724,63 @@ class FakeStation:
             self.params.setdefault(channel, {})[ftype] = value
         self.send_receipt(ftype, code)
 
+    def _on_quick_response_list(self, obj: dict[str, Any], subheader: bytes) -> None:
+        """A 1350 quick-response request: the list query in the eufy app's form gets a
+        receipt and the doorbell's list in a 1351 notify; any other form is refused."""
+        target = obj.get("mChannel")
+        doorbell = self.quick_responses.get(target) if isinstance(target, int) else None
+        if doorbell is None:
+            self.quick_response_refused.append(
+                f"cmd {obj.get('cmd')} to channel {target!r}, which has no quick responses"
+            )
+            return
+        problem = None
+        if obj.get("cmd") != LIST_SUB_COMMAND:
+            problem = "a quick-response play sent as a 1350 command"
+        elif obj.get("account_id") != self.account_id:
+            problem = "a list query of another account"
+        elif subheader[2] != doorbell.channel & 0xFF:
+            problem = f"a list query to channel {target} under header channel {subheader[2]}"
+        elif request_params(obj) != {} or not str(obj["payload"].get("transaction", "")).isdigit():
+            problem = f"a list query with data {obj.get('payload')!r}"
+        if problem is not None:
+            self.quick_response_refused.append(problem)
+            return
+        doorbell.queries += 1
+        for ftype, code in doorbell.prelude_receipts:
+            self.send_receipt(ftype, code)
+        self.send_receipt(FrameType.CMD_TRANSFER, doorbell.list_receipt_code)
+        if doorbell.list_receipt_code != RECEIPT_TAKEN or not doorbell.answer_list:
+            return
+        header = doorbell.channel & 0xFF
+        for extra in doorbell.prelude:
+            self.send_json(FrameType.NOTIFY_PAYLOAD, extra, device_channel=header)
+        answer: dict[str, Any] = {"cmd": LIST_SUB_COMMAND}
+        named = doorbell.answer_channel
+        if named is not None:
+            answer["mChannel"] = doorbell.channel if named == "own" else named
+        answer["payload"] = {"voice_list": doorbell.voice_list}
+        self.send_json(FrameType.NOTIFY_PAYLOAD, answer, device_channel=header)
+
+    def _on_quick_response_play(
+        self, channel: int, body: bytes, value: int, code: int
+    ) -> int | None:
+        """An ECB 1706 play: the result code to answer with (the doorbell's, after the
+        account check), or None when refused: a channel without quick responses, or a
+        body naming another channel than the header."""
+        doorbell = self.quick_responses.get(channel)
+        named = struct.unpack_from("<I", body, 0)[0]
+        if doorbell is None:
+            self.quick_response_refused.append(f"a play to channel {channel}, which has none")
+            return None
+        if named != channel:
+            self.quick_response_refused.append(
+                f"a play naming channel {named} under header channel {channel}"
+            )
+            return None
+        doorbell.plays.append(value)
+        return doorbell.play_code if code == 0 else code
+
     def _on_ecb(self, ftype: int, subheader: bytes, body: bytes) -> None:
         if ftype in (CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW):
             # Native 10017-station media: five zero bytes then two 128-byte strings.
@@ -1654,7 +1818,12 @@ class FakeStation:
             else RESULT_INVALID_ACCOUNT
         )
         code = self.refused_scalars.get(ftype, code)
-        if self.ecb_apply_late and code == 0:
+        if ftype == PLAY_COMMAND:
+            answer = self._on_quick_response_play(channel, body, value, code)
+            if answer is None:
+                return
+            code = answer
+        elif self.ecb_apply_late and code == 0:
             self._late_writes.append((channel, ftype, value))
             return  # taken, never answered: the session reports it as not acted on
         if code == 0 and ftype == 1224:
@@ -1821,7 +1990,7 @@ class FakeStation:
         encryption type 0."""
         self.send_frame(
             0x0517,
-            ecb_encrypt(self.static_key, bytes(16)),
+            self._static_ecb(bytes(16)),
             cipher=FrameCipher.ECB,
             channel=2,
             subheader=bytes([FrameCipher.ECB, 0, 0xFF, FRAME_STATIC_ECB, 0, 0]),
@@ -1855,7 +2024,7 @@ class FakeStation:
         body = struct.pack("<IB", value, 0)
         cipher = self.playback_end_cipher if cipher is None else cipher
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, body.ljust(16, b"\0"))
+            body = self._static_ecb(body.ljust(16, b"\0"))
             subheader = bytes([cipher, 0, 0xFF, FRAME_STATIC_ECB, 0, 0])
         else:
             subheader = bytes([cipher, 0, 0xFF, cipher, 0, 0])
@@ -1977,10 +2146,7 @@ class FakeStation:
     ) -> None:
         """A JSON frame on DRW ``channel``, about ``device_channel`` (subheader byte 2)."""
         plain = json.dumps(obj).encode() + b"\x00\x00"
-        if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, plain)
-        else:
-            body = self._seal(plain)
+        body = self._static_ecb(plain) if cipher == FrameCipher.ECB else self._seal(plain)
         subheader = bytes([cipher, 0, device_channel, cipher, 0, 0])
         self.send_frame(
             ftype, body, cipher=cipher, channel=channel, subheader=subheader, sealed=True
@@ -2001,9 +2167,12 @@ class FakeStation:
         """A command receipt on channel 0: the request's frame type, ``int32le code`` + zeros,
         GCM-tagged clear (an RSA session: :meth:`_result_body` under
         :attr:`answer_encryption`, clear by default). Subheader byte 2 is ``dev_type``,
-        else the last request's subheader channel, as a HomeBase 3 echoes it."""
+        else :attr:`receipt_channel`, else the last request's subheader channel, as a
+        HomeBase 3 echoes it."""
         if dev_type is None:
-            dev_type = self._request_channel
+            dev_type = (
+                self._request_channel if self.receipt_channel is None else self.receipt_channel
+            )
         body = struct.pack("<i", code) + bytes(self.receipt_len - 4)
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:
@@ -2044,7 +2213,7 @@ class FakeStation:
     def send_alarm_mode(self, mode: int, *, cipher: int = FrameCipher.GCM) -> None:
         """A guard-mode report (0x047F): GCM u64-LE, or ECB with the mode as the first u32."""
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, struct.pack("<I", mode) + bytes(12))
+            body = self._static_ecb(struct.pack("<I", mode) + bytes(12))
         else:
             body = self._seal(struct.pack("<Q", mode))
         self.send_frame(FrameType.ALARM_MODE_NOTIFY, body, cipher=cipher, channel=2)
@@ -2062,7 +2231,7 @@ class FakeStation:
         (``drw_channel``: another one)."""
         plain = struct.pack(f"<{len(values)}I", *values)
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, plain)
+            body = self._static_ecb(plain)
             subheader = bytes([cipher, 0, channel, FRAME_STATIC_ECB, 0, 0])
         else:
             body = self._seal(plain)
@@ -2070,6 +2239,10 @@ class FakeStation:
         self.send_frame(
             ftype, body, cipher=cipher, channel=drw_channel, subheader=subheader, sealed=True
         )
+
+    def _static_ecb(self, plain: bytes) -> bytes:
+        """A body the station sends under the static key (an ECB-tagged state frame)."""
+        return ecb_encrypt(self.static_key, plain)
 
     def _seal(self, plain: bytes) -> bytes:
         """A body under the session's cipher: GCM, or an RSA session's AES-128-ECB."""
@@ -2173,6 +2346,15 @@ class _Peer:
 
 _CURRENT_PEER: ContextVar[_Peer | None] = ContextVar("fake_station_peer", default=None)
 """The session whose traffic is being handled; tasks and timers started meanwhile keep it."""
+
+
+def request_params(obj: Mapping[str, Any]) -> Any:
+    """A received 1350 body's ``payload`` without the request's ``transaction``: the
+    request's parameters (a list or other payload as it came)."""
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        return {k: v for k, v in payload.items() if k != "transaction"}
+    return payload
 
 
 def _stored_report(current: str | None, payload: Mapping[str, Any], plain: str) -> str:

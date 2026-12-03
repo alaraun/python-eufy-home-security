@@ -273,6 +273,12 @@ class CloudDevice:
         }
 
     @property
+    def firmware_versions(self) -> tuple[str | None, str | None]:
+        """The main and second firmware the record lists (``main_sw_version``,
+        ``sec_sw_version``): what :class:`~..events.DevicesChanged` ``firmware`` compares."""
+        return self.main_sw_version, self.sec_sw_version
+
+    @property
     def model(self) -> DeviceModel | None:
         """The catalogued model of this device's serial; ``None`` when the catalog does
         not know the prefix (:data:`~..devices.types.MODELS`)."""
@@ -444,14 +450,12 @@ SOURCE_KEY: Final = "cloud_source"
 def security_device_entry(data: Mapping[str, Any], *, station: bool) -> dict[str, Any]:
     """A security-realm list entry in the house list's shape, tagged ``"security"``.
 
-    ``station`` marks a ``get_hub_list`` entry (the app's ``QueryStationData``), else a
-    ``get_devs_list`` one (``QueryDeviceData``). A station entry may name itself only in
-    ``station_sn`` and has no parent unless it carries ``parent_sn``; a device entry names
-    its station in ``station_sn``, which becomes ``parent_sn``. The name is
+    ``station`` marks a ``get_hub_list`` entry, else a ``get_devs_list`` one. A station entry may
+    name itself only in ``station_sn`` and has no parent unless it carries ``parent_sn``; a device
+    entry names its station in ``station_sn``, which becomes ``parent_sn``. The name is
     ``device_name``, else ``station_name``. Every other field is kept as it is, so
-    :meth:`CloudDevice.from_api` and :func:`device_cache_entry` read the result like a
-    house-list entry. Seen on one account: a station entry has ``station_sn`` and no
-    ``device_sn``.
+    :meth:`CloudDevice.from_api` and :func:`device_cache_entry` read the result like a house-list
+    entry. Seen on one account: a station entry has ``station_sn`` and no ``device_sn``.
     """
     entry = dict(data)
     serial = _str_or_none(data.get("device_sn"))
@@ -711,10 +715,10 @@ def _key_or_none(value: object) -> str | None:
 
 
 # What of a ``get_devs_list`` entry is worth persisting: exactly what CloudDevice reads
-# (:meth:`CloudDevice.from_api` and its properties) and the product code in ``raw``. The
-# rest of an entry — the member's e-mail, phone and avatar, MAC addresses, MQTT and WebRTC
-# details, firmware build times, cover images … — is personal or never read, and is
-# four-fifths of the bytes.
+# (:meth:`CloudDevice.from_api` and its properties), the product code and a WebRTC
+# station's signaling inputs in ``raw``. The rest of an entry — the member's e-mail, phone
+# and avatar, MAC addresses, MQTT details, firmware build times, cover images … — is
+# personal or never read, and is four-fifths of the bytes.
 CACHED_DEVICE_FIELDS: Final = (
     "device_sn",
     "device_type",
@@ -730,6 +734,9 @@ CACHED_DEVICE_FIELDS: Final = (
     "time_zone",  # a station's time zone setting
     "bind_time",  # the MQTT device set's key
     "category",  # which app family (and MQTT selection) the device belongs to
+    "p2p_license",  # with the next two: a WebRTC station's signaling inputs
+    "signaling_servers",
+    "webrtc_sdk_version",
     REGION_KEY,
     SOURCE_KEY,
 )

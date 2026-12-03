@@ -252,7 +252,7 @@ are u32le values.
 | frame (cmd) | body | meaning |
 |---|---|---|
 | `0x04B1` (1201 `SET_TONE_FILE`) | `[event_type, seconds]` | the station's alarm tone: `[3, 30]` on the triggering camera's channel starts a 30 s alarm; `[0, 0]` ends it; **`[16, 0]` on channel 255 = stopped from the app** |
-| `0x04B2` (1202 `SET_DEVS_TONE_FILE`) | `[event_type, seconds]` | the camera's siren: `[25, 30]` on, `[0, 0]` off |
+| `0x04B2` (1202 `SET_DEVS_TONE_FILE`) | `[event_type, seconds]` | the device's siren: on a camera's channel `[25, 30]` on, `[0, 0]` off; on a siren accessory's channel `[53, 0]` while an automation sounds it (reported on a HomeBase 2), `[0, 0]` off |
 | `0x0578` (1400 `FLOODLIGHT_MANUAL_SWITCH`, app enum `SET_FLOODLIGHT_MANUAL_SWITCH`) | `[0 \| 1]` | the camera's light: 1 on during the alarm; also 0 at each detection and periodically |
 | `0x047F` (1151) | u64le mode | the effective guard mode |
 | `0x048C` (1164 `GET_DELAY_ALARM`) | `[alarm_type, seconds]` | the alarm delay: `[6, 30]`, the alarm sounds in 30 s; on channel 255, not the trigger's ([Alarm delay](#alarm-delay)) **[declared: app]** |
@@ -311,34 +311,55 @@ does not infer the triggering device.
 ### Device alarm state
 
 `Station.device_alarm_on(device_sn)` and `DeviceAlarmChanged(station_sn, device_sn, on,
-alarm, event_type, at)` give a device's own alarm (the eufy app's alarm button), for
+alarm, event_type, alarm_test, at)` give a device's own alarm (the eufy app's alarm button), for
 every device whose `device_alarms` is not empty **[declared: app]**. Which frame reports
 it follows the command the model's handler sends for it
 ([commands.md § Device siren](commands.md#device-siren-declared-app)):
 
 | alarm request | state from | channel |
 |---|---|---|
-| 1202 `SET_DEVS_TONE_FILE` | the siren frames (`0x04B2`), counted down | the device's |
+| 1202 `SET_DEVS_TONE_FILE`, or an accessory's 1826 | the siren frames (`0x04B2`), counted down (a sensor-category model's read by type); for an accessory's alarm test also the library's own start and stop receipts (on until the off frame `(0, 0)`, the stop's receipt or `ALARM_TEST_EXPIRY_S`; a stop's receipt never ends an on state a siren frame set) | the device's |
 | 1201 `SET_TONE_FILE` | the station's alarm (`AlarmChanged`, `Station.alarming`) | any: the tone's start and end may name different channels |
 
 - None before the first report, for a paired device without a channel and after
   `async_close`; a parameter dump does not set it (the eufy app takes the siren state
   from the frames only).
-- A siren frame sets the state as the eufy app counts it down
+- On a camera's channel a siren frame sets the state as the eufy app counts it down
   (`AlarmFrame.alarm_state`): on for an on type with time left (`values[1]`, read as
-  milliseconds above 1000), off for an off type with none; `[10, 0]` or `[16, 5]`
-  change nothing. An on state reads off (`event_type` None) when its time left plus
+  milliseconds above 1000), off for an off type with none; `[10, 0]` or `[16, 5]` change
+  nothing. An on state reads off (`event_type` None) when its time left plus
   `SIREN_EXPIRY_MARGIN_S` (2 s) passes without another counted frame on that channel;
   the countdown runs on while the session is down, `async_close` cancels it.
+- On the channel of a model the eufy app files under its `Sensor` product category
+  (`frames_read_by_type`), such as the T8970 siren, the app does not read the time left,
+  and neither does the library: an on type reads on with its event type (a siren an
+  automation sounds is reported `[53, 0]`; the app names 58 for a mode's siren alarm),
+  an off type reads off whatever the seconds. The on state's time left is
+  `ACCESSORY_ALARM_WINDOW_S` (25 s, the app's window for it), plus the margin; the
+  station's own alarm end (`0x04B1` `[16, 0]` on 255) does not end it, the station
+  reports the siren's `[0, 0]` on its channel after it. A device alarm request on such a
+  channel is confirmed by the same reading (`AlarmFrame.state`).
 - A 1201 device follows `Station.alarming`, which has no countdown: it stays on until
   the next `AlarmChanged`.
-- One event per transition; before its first report a device counts as off, so the
-  `[0, 0]` frames of an arm or disarm emit nothing. A change of the station's alarm
-  emits one event per 1201 device of that station.
+- One event per transition, plus the takeover of a running alarm test below; before its
+  first report a device counts as off, so the `[0, 0]` frames of an arm or disarm emit
+  nothing. A change of the station's alarm emits one event per 1201 device of that
+  station.
 - `alarm` is the choice whose start request sends the reported event type (10, 22, 23
   … per model), None for any other type (25: a detection's siren) and when off.
 - The frames do not say which client sounded a manual alarm (the library and the app
   send the same request), so the event carries no source.
+- `alarm_test` is True for a change that comes from an accessory's alarm test this
+  library sent rather than from a frame: its start's receipt (on: the short test is
+  running, not a siren sounding for an alarm), its stop's receipt and its expiry (off);
+  a `0x0547` reply that answers the start or stop before its receipt counts as that
+  receipt. The receipt sets the state even when the call is cancelled after the station
+  took the request. An off frame `(0, 0)` that ends the test, and every frame-driven
+  change, carry False. An on frame during the test takes the state over: it stays on and
+  is announced once more, with `alarm_test` False and the frame's `event_type` (the one
+  event that does not change `device_alarm_on`), so while the station is open the last
+  event's `alarm_test` is the current one (its close clears the state without an event).
+  A test started while a frame holds the state on changes nothing and emits nothing.
 
 ### Alarm lifecycle
 
@@ -428,7 +449,7 @@ What the library does with them:
   same station received it too. The library emits it as `GuardModeChanged` with source
   P2P and origin `REPORT`. Setting the mode already in force sends no report.
 - **Changes from the app and from a schedule are announced too [verified, fw
-  3.8.7.4, app 6.1.00].** Three app arms/disarms each produced one `0x047F` on the
+  3.8.7.4, eufy app].** Three app arms/disarms each produced one `0x047F` on the
   library's sessions within a second, and each schedule slot boundary produced one
   with the **slot's** mode (the effective mode — never 2). On fw 3.8.6.0 app arms
   produce no report. Keypad changes are untested.
@@ -647,8 +668,13 @@ parameter (1912 behind a station, 6000 for a lock that is its own station; the `
 block of its settings file), from a dump, a parameter notify or the device list's copy. A
 lock no station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a
 station this client does not run) has the same reading, kept by the client from the
-device list's copy, its pushes and its MQTT status reports. Every source feeds one reading
-per lock, and the newest report wins, with the guard mode's bounds:
+device list's copy, its pushes and its MQTT status reports. The cached device list keeps
+its last reading taken as that copy (the eufy app writes each status into its record), and
+the client fetches the list once at start (beside the stations' start) when no list was
+fetched in this run, then on the cloud-state interval. Whether such a lock's broker
+connection is up arrives as `MqttConnectionChanged` ([mqtt.md](mqtt.md#the-client)).
+Every source feeds one reading per lock, and the newest report wins, with the guard mode's
+bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older

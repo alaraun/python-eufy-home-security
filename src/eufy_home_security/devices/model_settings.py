@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import copy
 import functools
 import importlib.resources
@@ -37,6 +38,7 @@ from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
 from .conditions import Groups, groups_of
 from .labels import setting_name
+from .radar_zones import ANGLES, DISTANCES, MODES, parse_zone, zone_distance, zone_mode
 from .recipes import ConnectType
 from .sections import (
     MODES_SECTION,
@@ -149,6 +151,8 @@ OBJECT_SLOT: Final = re.compile(r"\$v((?:\.[A-Za-z0-9_]+)*):(json|b64json|str|fl
 JSON object (``json``), as base64 of its compact JSON text (``b64json``), a scalar member
 as text (``str``) or as a switch, 1 or 0 (``flag``)."""
 ACCOUNT_SLOT: Final = "$account_id"
+#: The write form of a radar zone distance: the stored zone with the value set (.radar_zones).
+ZONE_FORM: Final = "$zone"
 """A template leaf the session fills with the owner's account id when it sends the frame."""
 _BASE64_TEXT: Final = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 _WHOLE_TEXT: Final = re.compile(r"-?[0-9]+")
@@ -476,6 +480,16 @@ class Setting:
     _read_members: Mapping[str, tuple[int, str | None]] | None = field(default=None, repr=False)
     """An object read from several parameters: member -> (parameter, its JSON member, or
     None for the parameter itself read as a switch)."""
+    _read_member: str | None = field(default=None, repr=False)
+    """The member read from a parameter that holds a JSON object (a plain value is read
+    as it is)."""
+    _read_zone: bool = field(default=False, repr=False)
+    _zone_angle: int | None = field(default=None, repr=False)
+    """A radar zone read (``read.zone``): the distance of this angle (1-8), or for None the
+    Standard distance (:mod:`.radar_zones`)."""
+    _zone_mode: bool = field(default=False, repr=False)
+    """A radar zone read of the zone's mode instead (:func:`.radar_zones.zone_mode`)."""
+    _stored_params: frozenset[int] = field(default=frozenset(), repr=False)
     _no_default: bool = field(default=False, repr=False)
     """A status only the device reports: unreported, it reads None, never ``default``."""
     _write_params: frozenset[int] = field(default=frozenset(), repr=False)
@@ -508,6 +522,14 @@ class Setting:
         """The device parameters a write takes values from (``$param`` leaves): pass
         their current values in :attr:`WriteContext.params`."""
         return self._write_params
+
+    @property
+    def stored_params(self) -> frozenset[int]:
+        """The device parameters a write merges into when they are reported (a ``$zone``
+        write's stored radar zone): pass their current values in
+        :attr:`WriteContext.params` where the device reports them; one it does not report
+        stands for its default, as in the eufy app."""
+        return self._stored_params
 
     def validate(self, value: object) -> Value:
         """``value`` as the setting's public value; raises ValueError outside the domain."""
@@ -555,7 +577,12 @@ class Setting:
             return None
         if self._read_members is not None:
             return members_read(self._read_members, {**(block or {}), self._read_param: raw})
-        value = self._decode(raw)
+        if self._zone_mode:
+            return zone_mode(raw)
+        if self._read_zone:
+            distance = zone_distance(raw, self._zone_angle)
+            return distance if self._in_values(distance) else None
+        value = self._decode(raw) if self._read_member is None else self._member_value(raw)
         if value is None and self._read_span is not None:
             value = self._span_value(raw, *self._read_span)
         if value is None and self._read_view is not None:
@@ -567,6 +594,18 @@ class Setting:
             ):
                 return mapped
         return self._read_fallback if value is None else value
+
+    def _member_value(self, raw: str) -> Value | None:
+        """The value of :attr:`_read_member` of a stored JSON object (base64 of its text,
+        or the text), read as the parameter's value is; a value that is no object is read
+        as it is. None for an object without the member or one that is no scalar."""
+        stored = decode_object(raw)
+        if stored is None:
+            return self._decode(raw)
+        part = stored.get(cast(str, self._read_member))
+        if part is None or not isinstance(part, bool | int | float | str):
+            return None
+        return self._decode(part if isinstance(part, str) else _compact_json(part))
 
     def _span_value(
         self, raw: str, end: str, start: str, by_duration: Mapping[str, Value]
@@ -1113,6 +1152,11 @@ def _render(  # noqa: C901
                 raise ValueError(f"$affine of a non-number: {value!r}")
             a, b = arg
             return _intify(round(a * value + b, 9))
+        if name == ZONE_FORM:
+            param, angle = _zone_form(arg)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"$zone of a distance that is no int: {value!r}")
+            return parse_zone(params.get(param)).with_distance(value, angle).body()
         return derived_form(name, arg, fill)
 
     rendered: dict[str, Any] = fill(template)
@@ -1166,6 +1210,39 @@ def members_read(
         part = (found or {}).get(member)
         out[name] = part if isinstance(part, str | int | float) else ""
     return out
+
+
+def _zone_form(arg: Any) -> tuple[int, int | None]:
+    """A ``$zone`` form's ``(parameter, angle or None)``; ValueError for another shape."""
+    if not isinstance(arg, Mapping) or set(arg) != {"param", "angle"}:
+        raise ValueError(f"$zone is not {{param, angle}}: {arg!r}")
+    param, angle = arg["param"], arg["angle"]
+    if isinstance(param, bool) or not isinstance(param, int):
+        raise ValueError(f"$zone parameter {param!r} is no id")
+    if angle is not None and (isinstance(angle, bool) or angle not in range(1, len(ANGLES) + 1)):
+        raise ValueError(f"$zone angle {angle!r} is not 1-{len(ANGLES)}")
+    return param, angle
+
+
+def _template_zones(templates: list[Recipe | None]) -> frozenset[int]:
+    """The parameter ids of every well-formed ``$zone`` form in ``templates``."""
+    found: set[int] = set()
+
+    def walk(x: Any) -> None:
+        if isinstance(x, Mapping):
+            if set(x) == {ZONE_FORM}:
+                with contextlib.suppress(ValueError):  # refused when rendered
+                    found.add(_zone_form(x[ZONE_FORM])[0])
+                return
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    for template in templates:
+        walk(template)
+    return frozenset(found)
 
 
 def _template_params(templates: list[Recipe | None]) -> frozenset[int]:
@@ -2068,6 +2145,37 @@ def _span_spec(raw: Any) -> tuple[str, str, Mapping[str, Value]] | None:
     return end, start, MappingProxyType({k: _scalar(v, "read span value") for k, v in by.items()})
 
 
+def _zone_read(
+    raw: Any, kind: SettingKind, values: tuple[Value, ...]
+) -> tuple[bool, int | None, bool]:
+    """A read's ``zone`` (absent: no zone read) as ``(zone read, angle, mode read)``:
+    ``{"angle": 1-8 or null}`` on an enum of radar distances, ``{"mode": true}`` on an
+    enum of the zone's modes."""
+    if raw is None:
+        return False, None, False
+    if isinstance(raw, dict) and set(raw) == {"mode"} and raw["mode"] is True:
+        if kind is not SettingKind.ENUM or tuple(values) != MODES:
+            raise ValueError(f"read.zone mode on a setting that is no enum of {list(MODES)}")
+        return True, None, True
+    if not isinstance(raw, dict) or set(raw) != {"angle"}:
+        raise TypeError(f"read.zone is not {{angle}} or {{mode: true}}: {raw!r}")
+    angle = raw["angle"]
+    if angle is not None and (isinstance(angle, bool) or angle not in range(1, len(ANGLES) + 1)):
+        raise ValueError(f"read.zone angle {angle!r} is not 1-{len(ANGLES)}")
+    if kind is not SettingKind.ENUM or not values or not set(values) <= set(DISTANCES):
+        raise ValueError(f"read.zone on a setting that is no enum of {list(DISTANCES)}")
+    return True, angle, False
+
+
+def _member_name(raw: Any) -> str | None:
+    """A read's ``member`` (absent: None): the name of the stored object's member."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw:
+        raise TypeError(f"read.member is not a member name: {raw!r}")
+    return raw
+
+
 def _members_spec(raw: Any, kind: SettingKind) -> Mapping[str, tuple[int, str | None]] | None:
     """A read's ``members`` (absent: None), on an ``OBJECT`` only:
     ``{name: {"param": id, "as": "flag"}}`` or ``{name: {"param": id, "member": text}}``."""
@@ -2235,6 +2343,8 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
     read_view = None
     read_members = None
     read_span = None
+    read_member = None
+    zone: tuple[bool, int | None, bool] = (False, None, False)
     if read is not None:
         if not isinstance(read, dict) or not isinstance(read.get("param"), int):
             raise TypeError("read is not {param, map}")
@@ -2244,6 +2354,8 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
         read_view = _view_spec(read.get("view"))
         read_members = _members_spec(read.get("members"), kind)
         read_span = _span_spec(read.get("span"))
+        read_member = _member_name(read.get("member"))
+        zone = _zone_read(read.get("zone"), kind, values)
         if read.get("fallback") is not None:
             read_fallback = _scalar(read["fallback"], "read fallback")
     when = entry.get("applies_when")
@@ -2335,7 +2447,12 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
         _read_view=read_view,
         _read_span=read_span,
         _read_members=read_members,
+        _read_member=read_member,
+        _read_zone=zone[0],
+        _zone_angle=zone[1],
+        _zone_mode=zone[2],
         _write_params=_template_params([write, *(table or {}).values()]),
+        _stored_params=_template_zones([write, *(table or {}).values()]),
         _variants=_variant_rules(entry.get("variants")),
     )
 

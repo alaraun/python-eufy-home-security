@@ -80,6 +80,12 @@ CODE_STATES: Final[Mapping[int, LockState]] = MappingProxyType(
 """The state of each code of the lock-state parameter, as the eufy app's lock controls read
 the lock's ``smart_lock_onoff_status`` (declared, eufy app)."""
 
+STATE_CODES: Final[Mapping[LockState, int]] = MappingProxyType(
+    {state: code for code, state in CODE_STATES.items()}
+)
+"""The lock-state parameter's code of each state that has one (:data:`CODE_STATES` turned
+round), as the eufy app writes a status it receives into the lock's device record."""
+
 
 def state_of_code(raw: object) -> LockState:
     """The state of a lock-state parameter's value (its text or number): the code's state,

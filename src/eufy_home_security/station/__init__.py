@@ -9,7 +9,15 @@ import ipaddress
 import logging
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -73,6 +81,7 @@ from ..devices.model_settings import (
     settings_of,
     sort_settings,
 )
+from ..devices.quick_response import LIST_ACTION, QuickResponse
 from ..devices.recipes import (
     MIN_ZOOM,
     ConnectType,
@@ -132,6 +141,7 @@ from ..exceptions import (
     UnsupportedError,
 )
 from ..images import (
+    IMAGE_SOURCES,
     JPEG_CONTENT_TYPE,
     CameraImage,
     ImageSource,
@@ -218,6 +228,7 @@ from .history import StationHistory
 from .lock_control import LockCloud, StationLockControl
 from .locks import StationLocks
 from .ptz import PtzWaits, StationPtz
+from .quick_response import StationQuickResponse
 
 if TYPE_CHECKING:
     from ..storage import SessionCache
@@ -240,6 +251,13 @@ RECORDINGS_DAYS = 2
 SIREN_EXPIRY_MARGIN_S: Final = 2.0
 """Seconds past a device siren's reported time left before :meth:`Station.device_alarm_on`
 reads it off without an end frame."""
+ALARM_TEST_EXPIRY_S: Final = 15.0
+"""Seconds after an accessory's alarm test start before :meth:`Station.device_alarm_on`
+reads it off without the station's off frame (the test is reported to end within 10 s)."""
+ACCESSORY_ALARM_WINDOW_S: Final = 25.0
+"""Seconds after an accessory's on frame that the eufy app reads its alarm on; with
+:data:`SIREN_EXPIRY_MARGIN_S`, the bound before :meth:`Station.device_alarm_on` reads it
+off without the station's off frame on its channel."""
 RECORDING_QUIET = 30.0
 """Seconds past a history row's end time before :meth:`Station.recording_settled` calls its
 clip finished (clips of 6 to 37 s seen; a detection's row exists while it records)."""
@@ -465,7 +483,7 @@ class SubDeviceState:
     """Raw solar input (param 1309); 0 with no light or no panel. Its scale is model
     specific: some models' thing descriptions band it 0-20/20-40/40-85/85-100."""
     siren_actions: Mapping[GuardMode, int] = field(default_factory=dict)
-    """The raw per-mode siren action (params 1509-1513, app ``getSirenAction``), by mode;
+    """The raw per-mode siren action (params 1509-1513, a bitmask of sirens), by mode;
     only the modes the block reports."""
     low_battery: bool | None = None
     """A sensor's or siren's low-battery flag (param 1601, handler ``sensor_is_low_power``)."""
@@ -1101,6 +1119,7 @@ class Station:
         self._bus = EventBus()
         self._activity = StationActivity(self, self._bus.emit)
         self._ptz = StationPtz(self)
+        self._quick_response = StationQuickResponse(self)
         self._throttle = LogThrottle()
         self._emitted_state: StationState | None = None
         self._configuration = StationConfiguration(self)
@@ -1118,6 +1137,9 @@ class Station:
         a multi-camera open's parameter read counted for (:meth:`_read_lens_params`)."""
         self._lens_read_locks: dict[int, asyncio.Lock] = {}
         """Per channel, held while its parameter read runs, so concurrent opens share it."""
+        self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        """Per (channel, parameter), held by a setting write from its fresh read until
+        its reply (:meth:`_merging`)."""
         self._alarms = StationAlarms(self)
         self._locks = StationLocks(self, self._bus)
         self._garage = StationGarage(self, self._bus)
@@ -1684,8 +1706,7 @@ class Station:
         :class:`~..events.StationStateChanged`, :class:`~..events.StationConfigChanged`,
         :class:`~..events.CameraBusyChanged`,
         :class:`~..events.PresetsChanged`, :class:`~..events.ZoomChanged`,
-        :class:`~..events.DeviceAlarmChanged`,
-        :class:`~..events.DeviceAlarmOperationChanged`, :class:`~..events.LockStateChanged`,
+        :class:`~..events.DeviceAlarmChanged`, :class:`~..events.LockStateChanged`,
         :class:`~..events.GarageDoorChanged`,
         :class:`~..events.DetectedEventsCounted` and :class:`~..events.RecordedEventsCounted`);
         returns the unsubscribe callable."""
@@ -1701,21 +1722,26 @@ class Station:
         """Replace the paired devices (a newer cloud list) and the channels reads wait for.
 
         Emits and returns :class:`~..events.DevicesChanged` when a serial was added,
-        removed or moved to another channel; None (and no event) otherwise.
+        removed or moved to another channel, or a kept device's record lists another
+        firmware; None (and no event) otherwise.
         """
-        old = {d.device_sn: d.channel for d in self.sub_devices}
-        new = {d.device_sn: d.channel for d in sub_devices}
+        old = {d.device_sn: d for d in self.sub_devices}
+        new = {d.device_sn: d for d in sub_devices}
         self.sub_devices = tuple(sub_devices)
         self.session.expect_channels = self.channels
+        self._alarms.recheck_managed_bindings()
+        kept = new.keys() & old.keys()
         event = DevicesChanged(
             station_sn=self.serial,
             added=tuple(sorted(new.keys() - old.keys())),
             removed=tuple(sorted(old.keys() - new.keys())),
-            moved=tuple(sorted(sn for sn in new.keys() & old.keys() if new[sn] != old[sn])),
+            moved=tuple(sorted(sn for sn in kept if new[sn].channel != old[sn].channel)),
+            firmware=tuple(
+                sorted(sn for sn in kept if new[sn].firmware_versions != old[sn].firmware_versions)
+            ),
         )
-        self._alarms.devices_changed((*event.removed, *event.moved))
         self._refresh_doors()
-        if not (event.added or event.removed or event.moved):
+        if event == DevicesChanged(station_sn=self.serial):
             return None
         self._bus.emit(event)
         return event
@@ -1733,7 +1759,7 @@ class Station:
             self._garage.on_param(event)
         # Preserve activity baselines on idle closes; reset PTZ on any disconnect.
         if isinstance(event, ConnectionChanged) and not event.connected:
-            self._alarms.connection_lost()
+            self._alarms.recheck_managed_bindings()
             if event.cause is not DisconnectCause.IDLE:
                 self._activity.reopen()
             for device_sn in list(self._ptz.zooms):
@@ -1759,15 +1785,11 @@ class Station:
         await self.session.async_start()
 
     async def async_close(self) -> None:
-        """Stop managed siren operations, close the session and clear the device-siren
-        states and expiry timers, including those of the held garage doors and locks.
-
-        Managed sirens attempt interruption before the session closes, while the
-        connection is still available. Outstanding command receipts may delay closure.
-        """
+        """Close the session; forget the device-siren states and cancel their expiry and
+        the held garage doors' and locks' expiry."""
         try:
             try:
-                await self._alarms.close()
+                await self._alarms.close_managed_alarms()
             finally:
                 await self.session.async_close()
         finally:
@@ -1778,6 +1800,7 @@ class Station:
                 timer.cancel()
             self._alarms.siren_expiry.clear()
             self._alarms.sirens.clear()
+            self._alarms.alarm_tests.clear()
 
     @property
     def connected(self) -> bool:
@@ -1930,7 +1953,9 @@ class Station:
         station reached on demand merges the snapshot into its session instead (see
         :meth:`~..p2p.session.StationSession.ingest_cloud_params`), where it is its state.
         A state the entry changed (by news, or by the record's firmware, second firmware or
-        name) emits :class:`~..events.StationStateChanged` once the station has a state.
+        name) emits :class:`~..events.StationStateChanged` once the station has a state;
+        another firmware or second firmware in the record also emits
+        :class:`~..events.DevicesChanged` naming this station in ``firmware``.
         Only this station's own entry counts (a hub's paired devices report through the hub,
         :meth:`update_sub_devices` takes their records); an entry of another serial changes
         nothing.
@@ -1946,6 +1971,7 @@ class Station:
         if device.main_sw_version != old.main_sw_version:
             # A paired device's per-mode settings follow config_support's firmware gate.
             self._settings_memo.clear()
+        refirmed = device.firmware_versions != old.firmware_versions
         now = time.time()
         params = {} if self.connects_on_demand else {p.param_id: p for p in device.cloud_params}
         cloud = {
@@ -1964,6 +1990,8 @@ class Station:
                 dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
             )
         self._on_dump_complete()
+        if refirmed:
+            self._bus.emit(DevicesChanged(station_sn=self.serial, firmware=(self.serial,)))
         return news
 
     @property
@@ -2152,9 +2180,9 @@ class Station:
         (:meth:`~..p2p.session.StationSession.async_set_guard_mode`).
 
         Raises ``UnsupportedError`` before anything is sent for a station model on
-        record whose guard mode is *unknown* (:meth:`config_support`: T8N00, T9000 and
-        the models without data), and for a custom mode the station does not have while
-        its mode list is known (:meth:`target_mode_name`).
+        record whose guard mode is *unknown* (:meth:`config_support`: the T8021 and
+        T8028), and for a custom mode the station does not have while its mode list is
+        known (:meth:`target_mode_name`).
         """
         guard = GuardMode.parse(mode)
         self._require_guard_mode()
@@ -2164,8 +2192,8 @@ class Station:
 
     def _require_guard_mode(self) -> None:
         """``UnsupportedError`` (nothing sent) where the station's model is a station
-        model on record whose guard mode :meth:`config_support` grades ``UNKNOWN`` (the
-        eufy app reaches it over WebRTC, or no data for the model). A station whose
+        model on record whose guard mode :meth:`config_support` grades ``UNKNOWN`` (no
+        data for the model, a request the handler builds otherwise). A station whose
         model is not on record (no product code, a standalone camera) is not refused."""
         code = self._product_code(self.serial)
         if code is None or code.upper() not in station_config_models():
@@ -2215,14 +2243,15 @@ class Station:
                 setting._mode_table, int(cast(int, public)), ctx.channel
             )
             return CommandOutcome.APPLIED
-        ctx = await self._with_write_params(setting, ctx)
-        if setting.bit is not None:
-            current = await self._current_mask(setting, ctx.channel)
-            wanted = setting.mask_with(current, bool(public))
-            if wanted == current:
-                return CommandOutcome.APPLIED
-            return await self._async_send_write(setting, setting.encode_mask(wanted, ctx), ctx)
-        return await self._async_write(setting, public, ctx)
+        async with self._merging(setting, ctx.channel):
+            ctx = await self._with_write_params(setting, ctx)
+            if setting.bit is not None:
+                current = await self._current_mask(setting, ctx.channel)
+                wanted = setting.mask_with(current, bool(public))
+                if wanted == current:
+                    return CommandOutcome.APPLIED
+                return await self._async_send_write(setting, setting.encode_mask(wanted, ctx), ctx)
+            return await self._async_write(setting, public, ctx)
 
     async def async_set_flag(
         self,
@@ -2248,25 +2277,60 @@ class Station:
         if setting.kind is not SettingKind.FLAGS or not setting.writable:
             raise UnsupportedError(f"{key} is not a writable flags setting")
         setting.with_flag(0, flag, on=on)  # refuses an unknown member before any traffic
-        ctx = await self._with_write_params(setting, ctx)
-        current = await self._current_mask(setting, ctx.channel)
-        wanted = setting.with_flag(current, flag, on=on)
-        if wanted != current:
-            await self._async_write(setting, wanted, ctx)
+        async with self._merging(setting, ctx.channel):
+            ctx = await self._with_write_params(setting, ctx)
+            current = await self._current_mask(setting, ctx.channel)
+            wanted = setting.with_flag(current, flag, on=on)
+            if wanted != current:
+                await self._async_write(setting, wanted, ctx)
         return wanted
+
+    @contextlib.asynccontextmanager
+    async def _merging(self, setting: Setting, channel: int) -> AsyncIterator[None]:
+        """Hold, on ``channel``, the locks of the parameters ``setting``'s write merges
+        into (:attr:`~..devices.model_settings.Setting.stored_params`) and of the one
+        it is read from, until the write's reply: two writes of one parameter (two
+        angles of a radar zone, a mode switch, two bits of a mask) then run one after
+        the other, so neither starts from a read the other is about to overwrite.
+        Writes of other parameters or channels take other locks."""
+        params = set(setting.stored_params)
+        if setting.read_param is not None:
+            params.add(setting.read_param)
+        async with contextlib.AsyncExitStack() as stack:
+            for param in sorted(params):
+                lock = self._merge_locks.setdefault((channel, param), asyncio.Lock())
+                await stack.enter_async_context(lock)
+            yield
 
     async def _with_write_params(self, setting: Setting, ctx: WriteContext) -> WriteContext:
         """``ctx`` with the current values of the parameters ``setting``'s write takes
         (:attr:`~..devices.model_settings.Setting.write_params`): from the session's
         parameters, else from a fresh read. Raises :class:`CommandNotAppliedError` when
-        the device does not report one, since the handler would send null in its place."""
+        the device does not report one, since the handler would send null in its place.
+        A parameter the write merges into
+        (:attr:`~..devices.model_settings.Setting.stored_params`) comes from a fresh read
+        only, so that the merge keeps what the device holds now; one the device does not
+        report is left out (the write starts from its default). A fresh read without the
+        device's channel at all raises :class:`CommandNotAppliedError` before anything is
+        sent, since the merge would then start from the default over what it holds."""
         needed = setting.write_params
-        if not needed:
+        stored = setting.stored_params
+        if not needed and not stored:
             return ctx
         block = self.session.merged_params().devices.get(ctx.channel, {})
-        if not needed <= block.keys():
+        fresh: Mapping[int, str] = {}
+        if stored or not needed <= block.keys():
             dump = await self.session.async_get_params(expect_channels=(ctx.channel,))
-            block = {**block, **dump.devices.get(ctx.channel, {})}
+            if stored and ctx.channel not in dump.devices:
+                param = min(stored)
+                raise CommandNotAppliedError(
+                    param,
+                    f"{setting.key}: the device on channel {ctx.channel} does not report its "
+                    f"parameters, so parameter {param} cannot be merged; refusing to write "
+                    "it blind",
+                )
+            fresh = dump.devices.get(ctx.channel, {})
+            block = {**block, **fresh}
         missing = sorted(needed - block.keys())
         if missing:
             raise CommandNotAppliedError(
@@ -2274,7 +2338,9 @@ class Station:
                 f"{setting.key}: the write takes parameter {missing[0]}, which the device "
                 f"on channel {ctx.channel} does not report; refusing to send it without",
             )
-        return replace(ctx, params={p: block[p] for p in needed})
+        params = {p: block[p] for p in needed}
+        params.update({p: fresh[p] for p in stored if p in fresh})
+        return replace(ctx, params=params)
 
     async def _current_mask(self, setting: Setting, channel: int) -> int:
         """The mask ``setting``'s parameter holds now, from a fresh read; raises
@@ -2942,6 +3008,69 @@ class Station:
         """
         return self._ptz.ptz_action_support(device_sn, action)
 
+    def quick_response_support(self, device_sn: str) -> Evidence:
+        """How well playing a doorbell quick response on ``device_sn``
+        (:meth:`async_play_quick_response`) is supported through this station.
+
+        ``UNKNOWN`` with the reason for a device not paired here, when the device's thing
+        description does not declare the play action, the eufy app offers it only under
+        conditions the device does not meet (for some doorbells the station kinds and each
+        one's lowest firmware; a missing firmware is below every bound), its handler sends
+        no play request, or the eufy app reaches the device over WebRTC
+        (:meth:`app_uses_webrtc`). Otherwise ``DECLARED``
+        (generated from the eufy app's thing descriptions and handlers,
+        :mod:`..devices.quick_response`): the play is not verified on hardware. Where this
+        is ``UNKNOWN``, the quick-response methods raise
+        :class:`~..exceptions.QuickResponseUnsupportedError` before sending.
+        """
+        return self._quick_response.support(device_sn)
+
+    def quick_response_list_support(self, device_sn: str) -> Evidence:
+        """How well reading ``device_sn``'s quick responses (:meth:`async_quick_responses`)
+        is supported: as :meth:`quick_response_support`, and ``UNKNOWN`` also for a device
+        that holds no list (its thing description declares no list action) or whose list
+        action's own conditions fail. A device without a list still plays a response by
+        its id."""
+        return self._quick_response.support(device_sn, LIST_ACTION)
+
+    def quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...] | None:
+        """``device_sn``'s quick responses as last read by :meth:`async_quick_responses`;
+        None before the first read. Sync, no I/O."""
+        return self._quick_response.cached(device_sn)
+
+    async def async_quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...]:
+        """Read the quick responses ``device_sn`` holds, in its order, and keep them for
+        :meth:`quick_responses`.
+
+        A 1350 query answered by a 1351 notify carrying the list (**[declared: eufy app]**);
+        a list notify naming another device's channel is skipped. A list the eufy app would
+        show as empty (an entry without a usable id, name or path) is read as no responses,
+        with a throttled warning. Raises
+        :class:`~..exceptions.QuickResponseUnsupportedError` before sending (see
+        :meth:`quick_response_list_support`), :class:`~..exceptions.CommandRejectedError`
+        (:class:`~..exceptions.CommandUnsupportedError`,
+        :class:`~..exceptions.AccountRejectedError`) for a refusing command receipt, and
+        :class:`~..exceptions.DeviceTimeoutError` when no list arrives in time.
+        """
+        return await self._quick_response.async_list(device_sn)
+
+    async def async_play_quick_response(self, device_sn: str, voice_id: int) -> None:
+        """Play quick response ``voice_id`` on the doorbell ``device_sn``.
+
+        The ECB scalar 1706 carrying ``voice_id`` on the device's channel (**[declared:
+        eufy app]**). Returns when the station's result code is 0: the station took the
+        command; nothing reports that the doorbell played it. Any 32-bit int is sent; take
+        ids from :meth:`async_quick_responses`, as the eufy app does. Raises ``ValueError``
+        for another ``voice_id``, :class:`~..exceptions.QuickResponseUnsupportedError`
+        before sending (see :meth:`quick_response_support`),
+        :class:`~..exceptions.CommandRejectedError` with the station's result code
+        (:class:`~..exceptions.CommandUnsupportedError` for -103,
+        :class:`~..exceptions.AccountRejectedError` for -104), and
+        :class:`~..exceptions.CommandNotAppliedError` or
+        :class:`~..exceptions.DeviceTimeoutError` when no result comes back.
+        """
+        await self._quick_response.async_play(device_sn, voice_id)
+
     def config_support(self, feature: StationFeature) -> Evidence:
         """How well the station configuration ``feature`` is supported on this station:
         :func:`~..devices.station_config_support.config_support` for its product code and
@@ -3121,7 +3250,9 @@ class Station:
         session, and past the session budget it raises
         :class:`~..exceptions.LiveStreamLimitError`; a standalone camera with its stream
         open raises :class:`~..exceptions.CommunicationError`. With ``wait`` it waits for
-        a stream to end instead.
+        a stream to end instead. On a station whose session carries no media (a WebRTC
+        station link, :attr:`~..p2p.session.StationSession.carries_media`) both forms raise
+        :class:`~..exceptions.UnsupportedError` before anything is sent.
         """
         ch = self._media_channel(device_sn, channel)
         if recording is not None:
@@ -3147,7 +3278,9 @@ class Station:
         are in, so this station's session is neither flooded nor stalled (see
         :meth:`~..p2p.session.StationSession.async_trigger_frame`). ``trailing_frames``
         appends up to that many following P-frames. ``keyframe_number`` chooses
-        the 1-based keyframe, falling back to the last one in a shorter recording.
+        the 1-based keyframe, falling back to the last one in a shorter recording. Raises
+        :class:`~..exceptions.UnsupportedError` before anything is sent on a station whose
+        session carries no media (:attr:`~..p2p.session.StationSession.carries_media`).
         """
         return await self.session.async_trigger_frame(
             path,
@@ -3168,8 +3301,9 @@ class Station:
 
         The camera is the event's ``device_sn`` when it is paired here, else its
         ``channel``. Raises :class:`~..exceptions.UnsupportedError`, before anything is
-        sent, when the event has no ``video_path``, names another station, or names
-        no camera this station can address.
+        sent, when the event has no ``video_path``, names another station, names no
+        camera this station can address, or the station's session carries no media (a
+        WebRTC station link).
         """
         if event.video_path is None:
             raise UnsupportedError("the event carries no recording (video_path)")
@@ -3269,17 +3403,12 @@ class Station:
         Each source fails on its own: a consumer that wants "the thumbnail at once, then
         the HD frame" calls it twice. Raises what the underlying call raises, and
         :class:`~..exceptions.UnsupportedError` before anything is sent for an event of
-        another station, naming no paired camera, a trigger frame of a standalone
-        device, or (thumbnail) a still that is not a plain JPEG.
+        another station, naming no paired camera, a source :meth:`image_sources` does
+        not list for the camera, or (thumbnail) a still that is not a plain JPEG.
         """
         self._require_own_event(event)
         device_sn, channel = self._event_camera(event)
-        if source is ImageSource.TRIGGER_FRAME and self.session.standalone:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
-                "so there is no trigger frame (use THUMBNAIL or LIVE)",
-                device_sn=device_sn,
-            )
+        self._refuse_source(device_sn, source)
         if source is ImageSource.THUMBNAIL:
             still = await self.async_event_thumbnail(event)
             if not still.is_image:
@@ -3302,21 +3431,39 @@ class Station:
         return await self._live_image(device_sn, channel, full_resolution=full_resolution)
 
     def image_sources(self, device_sn: str) -> tuple[ImageSource, ...]:
-        """The :class:`~..images.ImageSource` values :meth:`async_camera_image` can serve
-        for ``device_sn``: all three behind a station; on a standalone device
-        ``THUMBNAIL`` and ``LIVE``, since it lists no recordings (no trigger frame).
-        ``LIVE`` only where the library sends the device a live open: not where the open is
-        refused (:meth:`live_support` is then ``UNKNOWN`` with the reason). Offer only
-        these."""
+        """The :class:`~..images.ImageSource` values :meth:`async_camera_image` and
+        :meth:`async_event_image` can serve for ``device_sn``: all three behind a station
+        reached over P2P; on a standalone device ``THUMBNAIL`` and ``LIVE``, since it lists
+        no recordings (no trigger frame). ``LIVE`` only where the library sends the device
+        a live open: not where the open is refused (:meth:`live_support` is then
+        ``UNKNOWN`` with the reason). On a station whose session link carries no media (a
+        WebRTC station link, :attr:`~..p2p.session.StationSession.carries_media`) neither
+        ``TRIGGER_FRAME`` nor ``LIVE`` (:attr:`~..images.ImageSourceInfo.needs_media`):
+        ``THUMBNAIL`` alone. Offer only these; the others raise
+        :class:`~..exceptions.UnsupportedError` before anything is sent."""
         self.channel_for(device_sn)  # raises for a device not paired here
-        sources = (
-            (ImageSource.THUMBNAIL, ImageSource.LIVE)
-            if self.session.standalone
-            else tuple(ImageSource)
-        )
-        if self._live_refusal(device_sn) is not None:
-            return tuple(s for s in sources if s is not ImageSource.LIVE)
-        return sources
+        return tuple(s for s in ImageSource if self._source_refusal(device_sn, s) is None)
+
+    def _source_refusal(self, device_sn: str, source: ImageSource) -> str | None:
+        """Why this station serves no ``source`` image of ``device_sn``, or None when it
+        does: the one decision behind :meth:`image_sources` and the image calls' refusals.
+        A standalone device lists no recordings; a live image needs a live open
+        (:meth:`_live_refusal`); a source that rides media needs a link that carries it."""
+        if source is ImageSource.TRIGGER_FRAME and self.session.standalone:
+            return (
+                f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
+                "so there is no trigger frame (use THUMBNAIL or LIVE)"
+            )
+        if source is ImageSource.LIVE and (reason := self._live_refusal(device_sn)) is not None:
+            return reason
+        if IMAGE_SOURCES[source].needs_media and not self.session.carries_media:
+            return f"a {source} image needs media, which this station's WebRTC link does not carry"
+        return None
+
+    def _refuse_source(self, device_sn: str, source: ImageSource) -> None:
+        """Raise ``UnsupportedError`` with :meth:`_source_refusal`'s reason; nothing is sent."""
+        if (reason := self._source_refusal(device_sn, source)) is not None:
+            raise UnsupportedError(reason, device_sn=device_sn)
 
     async def async_camera_image(
         self,
@@ -3351,7 +3498,8 @@ class Station:
         after the first keyframe, and the largest size's keyframe is returned; the
         camera stays awake that long.
 
-        Raises :class:`~..exceptions.UnsupportedError` for a device not paired here, and
+        Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a
+        source :meth:`image_sources` does not list for it (before anything is sent), and
         :class:`~..exceptions.RecordNotFoundError` when the history holds no event of the
         camera with that media in the window (for example after a format).
         """
@@ -3362,12 +3510,13 @@ class Station:
         if source is not ImageSource.TRIGGER_FRAME and keyframe_number != 1:
             raise ValueError("keyframe_number requires TRIGGER_FRAME source")
         channel = self.channel_for(device_sn)
+        self._refuse_source(device_sn, source)
         if source is ImageSource.LIVE:
             return await self._live_image(
                 device_sn, channel, wait=wait, full_resolution=full_resolution
             )
         if self.session.standalone:
-            return await self._standalone_image(device_sn, source)
+            return await self._standalone_image(device_sn)
         row = await self._newest_camera_record(device_sn, source, days)
         if source is ImageSource.THUMBNAIL:
             still = await self.async_fetch_still(cast(str, row.thumb_path))
@@ -3442,15 +3591,9 @@ class Station:
         except (ZoneInfoNotFoundError, ValueError):
             return None
 
-    async def _standalone_image(self, device_sn: str, source: ImageSource) -> CameraImage:
+    async def _standalone_image(self, device_sn: str) -> CameraImage:
         """A standalone device's thumbnail: its newest still by the event-count query
         (10013), which it answers where it does not answer the history list."""
-        if source is not ImageSource.THUMBNAIL:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
-                "so there is no trigger frame (use THUMBNAIL or LIVE)",
-                device_sn=device_sn,
-            )
         summary = await self.session.async_event_summary(device_sn)
         if summary.newest_still is None:
             raise RecordNotFoundError(
@@ -3842,7 +3985,9 @@ class Station:
 
         Read-only (the app's HDD screen). The query is the one the eufy app sends this
         model (:func:`~..p2p.storage_info.storage_query`, by serial and the listed
-        firmware): the ``1307`` record on the HomeBase 3 family, ``55000`` on a HomeBase 2
+        firmware): the ``1307`` record on the HomeBase 3 family, the ``1307`` / ``11020``
+        disk list on a HomeBase 4 class station (declared, its unknown fields None,
+        :func:`~..p2p.storage_info.parse_disk_list`), ``55000`` on a HomeBase 2
         from firmware 3.3.7.7, and ``SDINFO_EX`` (``1144``) on a standalone camera, an
         older HomeBase 2 and the small HomeBases, which sets
         :attr:`~..p2p.storage_info.StorageInfo.emmc` alone (the device's SD card or eMMC;
@@ -3862,6 +4007,8 @@ class Station:
             )
         if query is StorageQuery.HUB_STORAGE:
             return await self.session.async_get_hub_storage(timeout=timeout)
+        if query is StorageQuery.DISK_LIST:
+            return await self.session.async_get_disk_list(timeout=timeout)
         if query is StorageQuery.NONE:
             raise CommandUnsupportedError(
                 CMD_STORAGE, RECEIPT_NOT_HANDLED, "the eufy app asks this station no storage query"
@@ -3978,27 +4125,39 @@ class Station:
     def _alarm_waits(self) -> AlarmWaits:
         """The alarm waits as ``station`` holds them now, where tests and consumers patch
         them (:class:`~.alarms.StationAlarms` asks each time it sets an expiry)."""
-        return AlarmWaits(siren_expiry_margin=SIREN_EXPIRY_MARGIN_S)
+        return AlarmWaits(
+            siren_expiry_margin=SIREN_EXPIRY_MARGIN_S,
+            alarm_test_expiry=ALARM_TEST_EXPIRY_S,
+            accessory_alarm_window=ACCESSORY_ALARM_WINDOW_S,
+        )
 
     def device_alarms(self, device_sn: str) -> tuple[DeviceAlarm, ...]:
-        """The alarm choices offered for ``device_sn`` (a device paired here, or this
-        station): its own siren, light or both, by its model and how it is reached
-        (:mod:`~..devices.device_alarm`). The app's choices are declared, not verified
-        on hardware. Empty when no alarm is offered or the device is not served here.
+        """The alarm choices the eufy app's alarm button offers for ``device_sn`` (a
+        device paired here, or this station): its own siren, light or both, by its model
+        and how it is reached (:mod:`~..devices.device_alarm`; declared: eufy app, not
+        verified on hardware). Empty when the app offers the device none, or when
+        ``device_sn`` is neither this station nor paired to it.
 
-        A HomeBase's own serial offers sound, light and sound and light as the app does,
-        each sending the station siren request of :meth:`async_trigger_alarm`.
-
-        A T8970 dedicated siren paired to a compatible HomeBase offers a sound-only
-        alarm through repeated native sound tests. Hardware verified on HomeBase 2;
-        the other eligible station families remain unverified.
-        """
+        Choices that send the same start and stop requests are one choice (the app's
+        default where it is among them): a HomeBase's own serial whose choices all send
+        the station siren request of :meth:`async_trigger_alarm` offers sound only."""
         return self._alarms.device_alarms(device_sn)
 
     def device_alarm_default(self, device_sn: str) -> DeviceAlarm | None:
         """The choice the app preselects for ``device_sn``; None when it offers none or
         ``device_sn`` is neither this station nor paired to it."""
         return self._alarms.device_alarm_default(device_sn)
+
+    def device_alarm_test(self, device_sn: str) -> bool:
+        """Whether ``device_sn``'s alarm is an accessory's short alarm test (a siren, a
+        sensor: :attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`), by the model
+        and connect type :meth:`device_alarms` reads; False where :meth:`device_alarms`
+        is empty and for any other alarm (a camera's, the station tone). No I/O.
+
+        Its :meth:`async_trigger_device_alarm` sounds the test once, and an on state the
+        test set is announced with ``alarm_test`` (:class:`~..events.DeviceAlarmChanged`).
+        """
+        return self._alarms.device_alarm_test(device_sn)
 
     def device_alarm_on(self, device_sn: str) -> bool | None:
         """Whether ``device_sn``'s own alarm (siren, light or both) is on, from the frames
@@ -4015,54 +4174,18 @@ class Station:
         off for an off type (0, 1, 15/16/17) with none; other frames and parameter dumps
         change nothing. An on state reads off when its time left plus
         :data:`SIREN_EXPIRY_MARGIN_S` passes without another frame on that channel (an
-        end frame lost, or sent while the session was down)."""
+        end frame lost, or sent while the session was down). On the channel of a model
+        the app files as a sensor (:func:`~..devices.device_alarm.frames_read_by_type`:
+        sirens, sensors) the time left is not read: an on type reads on (a siren a station
+        rule sounds is reported ``[53, 0]``) with :data:`ACCESSORY_ALARM_WINDOW_S` as its
+        time left, an off type off; the station's own alarm end does not end it. An accessory's alarm test
+        (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`) reads on from the
+        receipt of :meth:`async_trigger_device_alarm` until the station's off frame on its
+        channel (the test ended), the stop's receipt, or :data:`ALARM_TEST_EXPIRY_S`
+        (``alarm_test`` in the event); an on state a siren frame set stays with the
+        frames, through a test's start and its stop's receipt, and a siren frame on
+        during a test takes the state over, announced again (on, ``alarm_test`` False)."""
         return self._alarms.device_alarm_on(device_sn)
-
-    def device_alarm_operation_active(
-        self,
-        device_sn: str,
-    ) -> bool | None:
-        """Whether a library-managed sustained alarm is active.
-
-        True from the first successful receipt attributed to an activation until the
-        operation finishes, including its interruption attempt. False when no such
-        operation is active; None for devices without this managed capability.
-
-        Each transition emits :class:`~..events.DeviceAlarmOperationChanged`. This
-        describes the library operation, not the hardware reports of
-        :meth:`device_alarm_on`. A single-pulse sound test does not change this state.
-        """
-        return self._alarms.device_alarm_operation_active(device_sn)
-
-    def supports_siren_test(self, device_sn: str) -> bool:
-        """Whether the native sound-test operation is offered for a paired device.
-
-        Available for T8970 dedicated sirens paired with HomeBase 2, HomeBase 3,
-        HomeBase Mini or HomeBase Professional S1. The command recipe is hardware
-        verified on HomeBase 2 only.
-        """
-        return self._alarms.supports_siren_test(device_sn)
-
-    async def async_test_siren(
-        self,
-        device_sn: str,
-        *,
-        timeout: float | None = None,
-    ) -> CommandOutcome:
-        """Play one native dedicated siren sound test. **Alarm-affecting.**
-
-        Submits the sound-test command once, without starting a sustained alarm
-        operation or repeating the command. Returns ``DELIVERED`` on a successful
-        receipt attributed to the command, with the receipt limitations of
-        :meth:`~..p2p.session.StationSession.async_send_command`.
-
-        Raises ``UnsupportedError`` for an unsupported device and ``DeviceBusyError``
-        while a sustained alarm operation is active or activation is superseded by OFF.
-        """
-        return await self._alarms.test_siren(
-            device_sn,
-            timeout=timeout,
-        )
 
     async def async_trigger_device_alarm(
         self,
@@ -4072,29 +4195,39 @@ class Station:
         timeout: float | None = None,
     ) -> CommandOutcome:
         """Sound ``device_sn``'s own alarm (``alarm``, default the app's preselected
-        choice) for the 30 s the app uses, as the eufy app's alarm button does; declared:
-        eufy app, not verified on hardware. **Alarm-affecting.**
+        choice) as the eufy app's alarm button does: for the 30 s the app uses on a
+        camera, and on an accessory (a siren, a sensor) as the app's short alarm test
+        (1826, about 5-6 s, no duration sent; reported on a HomeBase 2 with a T8970
+        siren, declared: eufy app elsewhere). **Alarm-affecting.**
 
         Sends the start request the device's handler builds for its model and connect
-        type: SET_DEVS_TONE_FILE (1202) on the device's channel, or SET_TONE_FILE (1201);
-        the stop request may use the other command. Returns ``APPLIED`` once the station
-        answered the command, or once the frame of the command sent shows the alarm on:
-        for 1202 the device-siren frame (``0x04B2``) on the device's channel, for 1201
-        the alarm-tone frame on any channel (a transport ACK alone is never success).
+        type: SET_DEVS_TONE_FILE (1202) or an accessory's 1826 on the device's channel,
+        or SET_TONE_FILE (1201); the stop request may use another command (an
+        accessory's 1871 or 61017). Returns ``APPLIED`` once the station answered the
+        command, or once the frame of the command sent shows the alarm on: for 1201 the
+        alarm-tone frame on any channel, for any other command the device-siren frame
+        (``0x04B2``) on the device's channel, read as :meth:`device_alarm_on` reads it
+        (by its type alone on a Sensor-category model's channel); a transport ACK alone
+        is never success.
+
+        An accessory's alarm test (:attr:`~..devices.device_alarm.DeviceAlarms.alarm_test`)
+        is sent with the app's body (``transaction`` inside ``payload``) and completes as
+        the app's does, on the station's receipt: the app's result for this request is
+        receipt code 0, returned as ``DELIVERED`` (sent and taken by the station, the
+        test's sound not confirmed); a 0x0547 reply or the siren frame arriving first
+        still returns ``APPLIED``, and :meth:`device_alarm_on` reads it on until the
+        test ends. Its stop ends only that test; a station-run alarm (the HomeBase's
+        alarm, a camera's alarm, a mode's alarm) ends with :meth:`async_stop_alarm`, the
+        camera's own :meth:`async_stop_device_alarm` or a mode change.
+
         A HomeBase's own serial is its station siren, refused like
         :meth:`async_trigger_alarm`. Raises ``UnsupportedError`` before sending when
         ``device_sn`` is neither this station nor paired to it, when the app offers the
         device no alarm or not ``alarm`` (:meth:`device_alarms`; an int that is no
-        :class:`DeviceAlarm` too), :class:`CommandRejectedError` for a non-zero result,
-        :class:`CommandNotAppliedError` when the station acknowledged it but no
-        confirmation came, and :class:`DeviceTimeoutError` without even an ACK.
-
-        Dedicated sirens (:meth:`supports_siren_test`) use library-managed repetition
-        of the native sound-test command, verified on HomeBase 2, for up to 30 s.
-        The first successful receipt attributed to an activation returns ``DELIVERED``.
-        This does not confirm physical ringing, and the 30 s limit bounds activation
-        scheduling, not physical silence. Acoustic gaps and delayed execution are
-        possible. Duplicate starts do not extend the operation.
+        :class:`DeviceAlarm` too), :class:`CommandRejectedError` for a non-zero result
+        or receipt, :class:`CommandNotAppliedError` when the station acknowledged it but
+        no confirmation came (for an alarm test: no receipt), and
+        :class:`DeviceTimeoutError` without even an ACK.
         """
         return await self._alarms.trigger_device_alarm(device_sn, alarm, timeout=timeout)
 
@@ -4107,13 +4240,9 @@ class Station:
     ) -> CommandOutcome:
         """Stop ``device_sn``'s own alarm with the stop request of ``alarm`` (default the
         app's preselected choice); confirmed by the frame of the command sent showing it
-        off. **Alarm-affecting.** Refuses, returns and raises as
-        :meth:`async_trigger_device_alarm`.
-
-        Dedicated sirens end the managed operation using the native stop command,
-        verified on HomeBase 2. Returns ``DELIVERED`` on a successful receipt
-        attributed to the stop, without confirmation of physical interruption.
-        """
+        off, or for an accessory's alarm test by the station's receipt (``DELIVERED``),
+        which ends only that test. **Alarm-affecting.** Refuses, returns and raises as
+        :meth:`async_trigger_device_alarm`."""
         return await self._alarms.stop_device_alarm(device_sn, alarm, timeout=timeout)
 
     @property
@@ -4483,8 +4612,9 @@ class Station:
         :attr:`~..p2p.clip.MediaClip.complete` says whether everything arrived.
 
         Raises :class:`~..exceptions.UnsupportedError`, before anything is sent, for a
-        record without a valid recording path, of a device not paired here, or on a
-        standalone device; :class:`~..exceptions.LiveStreamLimitError` past the session
+        record without a valid recording path, of a device not paired here, on a
+        standalone device, or on a station whose session carries no media (a WebRTC
+        station link); :class:`~..exceptions.LiveStreamLimitError` past the session
         budget (with ``wait``, after waiting for a stream to end); otherwise what the
         playback raises.
         """

@@ -26,13 +26,13 @@ from eufy_home_security.events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
-    DeviceAlarmOperationChanged,
     DevicesChanged,
     Event,
     EventSource,
     GarageDoorChanged,
     GuardModeChanged,
     LockStateChanged,
+    MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
     PushChanged,
@@ -87,7 +87,11 @@ def test_device_list_and_state_events_render_and_serialise() -> None:
     changed = DevicesChanged(station_sn=SYNTHETIC.station_sn, added=(SYNTHETIC.camera_sn,))
     assert (
         render.render_event(changed, now=NOW, show_serials=False)
-        == "[03:04:05] T8030***2345 paired devices changed: added T8160***7890"
+        == "[03:04:05] T8030***2345 devices changed: added T8160***7890"
+    )
+    firmware = DevicesChanged(station_sn=SYNTHETIC.station_sn, firmware=(SYNTHETIC.station_sn,))
+    assert render.render_event(firmware, now=NOW, show_serials=False) == (
+        "[03:04:05] T8030***2345 devices changed: new firmware T8030***2345"
     )
     snapshot = StationStateChanged(station_sn=SYNTHETIC.station_sn, state=_state())
     line = render.render_event(snapshot, now=NOW, show_serials=False)
@@ -628,6 +632,27 @@ def test_event_lines() -> None:
         )
         == "[03:04:05] cloud push not listening: CommunicationError: down"
     )
+    lock_sn = "T85L0P2000000001"
+    assert (
+        render.render_event(
+            MqttConnectionChanged(connected=False, device_sns=(lock_sn,)),
+            now=NOW,
+            show_serials=False,
+        )
+        == "[03:04:05] MQTT broker connection down (T85L0***0001)"
+    )
+    assert (
+        render.render_event(
+            MqttConnectionChanged(connected=True, device_sns=(lock_sn, SYNTHETIC.station_sn)),
+            now=NOW,
+            show_serials=True,
+        )
+        == f"[03:04:05] MQTT broker connection up ({lock_sn}, {SYNTHETIC.station_sn})"
+    )
+    assert (
+        render.render_event(MqttConnectionChanged(connected=True), now=NOW, show_serials=False)
+        == "[03:04:05] MQTT broker connection up"
+    )
 
 
 def test_event_json_round_trips() -> None:
@@ -927,43 +952,10 @@ def test_device_alarm_changed_renders_and_serialises() -> None:
     assert render.render_event(off, now=NOW, show_serials=False).endswith("alarm off")
     data = json.loads(json.dumps(render.event_json(on), default=str))
     assert (data["type"], data["on"], data["alarm"]) == ("DeviceAlarmChanged", True, 2)
-
-
-@pytest.mark.parametrize("active", [True, False])
-def test_device_alarm_operation_changed_renders_and_serialises(
-    active: bool,
-) -> None:
-    event = DeviceAlarmOperationChanged(
-        station_sn=SYNTHETIC.station_sn,
-        device_sn=SYNTHETIC.camera_sn,
-        active=active,
-    )
-
-    state = "active" if active else "ended"
-
-    hidden = render.render_event(
-        event,
-        now=NOW,
-        show_serials=False,
-    )
-
-    visible = render.render_event(
-        event,
-        now=NOW,
-        show_serials=True,
-    )
-
-    assert hidden.endswith(f"alarm operation {state}")
-    assert visible.endswith(f"alarm operation {state}")
-
-    assert SYNTHETIC.camera_sn not in hidden
-    assert SYNTHETIC.camera_sn in visible
-
-    data = json.loads(json.dumps(render.event_json(event)))
-
-    assert data["type"] == "DeviceAlarmOperationChanged"
-    assert data["active"] is active
-    assert data["device_sn"] == SYNTHETIC.camera_sn
+    assert data["alarm_test"] is False
+    test = dataclasses.replace(off, on=True, alarm_test=True)
+    assert render.render_event(test, now=NOW, show_serials=False).endswith("alarm on (alarm test)")
+    assert render.event_json(test)["alarm_test"] is True
 
 
 def test_an_object_setting_value_shows_as_its_json_text() -> None:

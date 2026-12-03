@@ -126,7 +126,6 @@ from ..messages import (
     CMD_DOWNLOAD_VIDEO,
     CMD_RECORD_VIEW,
     CMD_SET_ARMING,
-    CMD_SET_DEVS_TONE_FILE,
     CMD_SET_TONE_FILE,
     DB_EVENT_COUNT,
     ECB_RESULT_CODES,
@@ -141,6 +140,7 @@ from ..messages import (
     decode_image_content,
     decode_json_payload,
     device_msg,
+    ecb_scalar_body,
     encode_ecb_scalar_frame,
     event_count_payload,
     image_request_payload,
@@ -158,7 +158,10 @@ from ..storage_info import (
     CMD_SD_INFO,
     CMD_STORAGE,
     StorageInfo,
+    disk_list_query_payload,
+    disk_list_record,
     hub_storage_query_payload,
+    parse_disk_list,
     parse_hub_storage,
     parse_sd_card_info,
     parse_storage_info,
@@ -172,7 +175,7 @@ from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
 from .core import _RECORDING_COMMANDS, Inbound, Matcher, _receipt_error, _rejection
 from .history import HistoryQueries
-from .link import LinkTuning, P2PLink, StationLink
+from .link import LinkHost, LinkTuning, P2PLink, StationLink
 from .media_slot import MediaSlot, MediaWaits
 from .media_stream import MediaStream
 from .param_state import ParamOrigin, ParamState
@@ -237,7 +240,7 @@ PROBE_EVERY = 300.0
 STALE_AFTER = 30.0
 UNSOLICITED_REPROBE_DELAY = 2.0
 #: Seconds an on-demand session stays open after its last use: the eufy app closes
-#: every session 120 s after it leaves the foreground (``P2PWatchDog``).
+#: every session 120 s after it leaves the foreground.
 ON_DEMAND_IDLE_CLOSE = 120.0
 #: How often an on-demand session checks whether it has been idle long enough.
 _IDLE_CHECK_EVERY = 5.0
@@ -340,19 +343,26 @@ _UNAUTHENTICATED_STATE: Mapping[str, str] = MappingProxyType(
 
 
 @dataclass(frozen=True, slots=True)
-class P2PCredentials:
-    """What a session needs from the cloud, all of it the station OWNER's.
+class CommandIdentity:
+    """Who the session's commands name, whatever the link: ``account_id`` is the station
+    owner's user id (``member.admin_user_id``; a shared member's own id is silently
+    ignored by the station), ``user_name`` the account's name (``user_name`` fields)."""
 
-    ``account_id`` is the owner's user id (``member.admin_user_id``) — a shared
-    member's own id is silently ignored by the station. ``ecc_private_key`` is the
+    account_id: str
+    user_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class P2PCredentials(CommandIdentity):
+    """What a P2P session needs from the cloud, all of it the station OWNER's.
+
+    ``account_id`` and ``user_name`` as :class:`CommandIdentity`. ``ecc_private_key`` is the
     owner's private key of cipher ``cipher_id``, the cipher the station names in its
     CONN_INIT (40 on a HomeBase 3, 98 on a T8170); empty when the cipher has none.
     ``rsa_private_key`` is the same cipher's RSA key (the cloud's ``private_key``),
     which a station answering with the RSA CONN_INIT needs; None when not held.
     """
 
-    account_id: str
-    user_name: str
     ecc_private_key: str
     cipher_id: int = CIPHER_ID_P2P
     rsa_private_key: str | None = None
@@ -513,6 +523,7 @@ class StationSession:
         local_networks: Sequence[IPv4Network] | None = None,
         e2e_keys: E2EKeyProvider | None = None,
         command_channel: int = STATION_CHANNEL,
+        link_factory: Callable[[LinkHost], StationLink] | None = None,
     ) -> None:
         # command_channel: see the command_channel property.
         # max_sessions: see the max_sessions property.
@@ -533,6 +544,8 @@ class StationSession:
         # ConnectionChanged carries only their cause.
         # e2e_keys: the cloud cipher keys of end-to-end encrypted recordings (none: such
         # a recording fails naming its cipher).
+        # link_factory: builds the link to the station from the session (None: P2P, from
+        # the P2P arguments above; another link leaves them unused).
         self.serial = serial.strip()
         self._command_channel = _checked_command_channel(command_channel)
         self._e2e_keys = e2e_keys
@@ -548,7 +561,7 @@ class StationSession:
         """When an operation on this session last ended (an on-demand link closes after it)."""
         self._cloud_problems_reported = cloud_problems_reported
 
-        self._creds: P2PCredentials | None = None
+        self._creds: CommandIdentity | None = None
 
         self._closed = False
         self._waiters: list[_Waiter] = []
@@ -569,9 +582,9 @@ class StationSession:
         """Whether an alarm delay this session announced is running."""
         self._tone_waiters: list[tuple[bool, asyncio.Future[AlarmChanged]]] = []
         """SET_TONE_FILE writes waiting for an alarm-tone frame: (siren on?, result)."""
-        self._siren_waiters: list[tuple[int, bool, asyncio.Future[None]]] = []
-        """SET_DEVS_TONE_FILE writes waiting for a device-siren frame: (channel, on?,
-        result)."""
+        self._siren_waiters: list[tuple[int, bool, bool, asyncio.Future[None]]] = []
+        """Device-alarm writes other than SET_TONE_FILE waiting for a device-siren frame:
+        (channel, on?, read by type?, result)."""
         self._arming_to: GuardMode | None = None
         """The mode an arm in flight asks for (see :meth:`_note_mode_report`)."""
         self.channel_scopes: dict[int, Scope] = {}
@@ -612,28 +625,32 @@ class StationSession:
         self._supervisor: asyncio.Task[None] | None = None
         self._throttle = LogThrottle()
         self._log_name = redact_serial(self.serial)
-        self._p2p = P2PLink(
-            self,
-            self.serial,
-            credentials,
-            host=host,
-            port=port,
-            local_port=local_port,
-            did=did,
-            wake_provider=wake_provider,
-            key_refresh=key_refresh or MemoryKeyRefreshLatch(),
-            extra_hosts=extra_hosts,
-            connect_path=connect_path,
-            lan_reply_blocked=lan_reply_blocked,
-            local_networks=local_networks,
-            health=self._health,
-            throttle=self._throttle,
-            log_name=self._log_name,
-        )
-        self._link: StationLink = self._p2p
-        """The link to the station; :attr:`_p2p` is the same object, for what only a
-        P2P link has."""
-        self._keys = self._p2p._keys
+        self._p2p_link: P2PLink | None = None
+        """The P2P link, None for another link (see :meth:`_require_p2p`)."""
+        self._listed_did = Did.parse(did) if isinstance(did, str) else did
+        """The station's P2P id as given (a still's key when no link learned one)."""
+        if link_factory is not None:
+            self._link: StationLink = link_factory(self)
+        else:
+            self._p2p_link = self._link = P2PLink(
+                self,
+                self.serial,
+                credentials,
+                host=host,
+                port=port,
+                local_port=local_port,
+                did=did,
+                wake_provider=wake_provider,
+                key_refresh=key_refresh or MemoryKeyRefreshLatch(),
+                extra_hosts=extra_hosts,
+                connect_path=connect_path,
+                lan_reply_blocked=lan_reply_blocked,
+                local_networks=local_networks,
+                health=self._health,
+                throttle=self._throttle,
+                log_name=self._log_name,
+            )
+        self._keys = self._link.keys
         """The link's session keys (one object): station-state frames are read under them."""
         self._history = HistoryQueries(self)
         self._param_state = ParamState(
@@ -711,6 +728,14 @@ class StationSession:
         return connect_type(self.serial, self.serial) is ConnectType.SINGLE
 
     @property
+    def carries_media(self) -> bool:
+        """Whether this session's link carries media: live video, a recording's download
+        or playback, and so a recording's trigger frame. True on the P2P link; False on a
+        WebRTC station link, whose media call is not implemented (its media requests raise
+        :class:`UnsupportedError` before anything is sent)."""
+        return self._p2p_link is not None
+
+    @property
     def tags_live_camera(self) -> bool:
         """Whether this station's live frames name the streaming camera (subheader byte 2)
         and a frame for another camera is dropped: a HomeBase (serial ``T80…``), as in the
@@ -736,24 +761,27 @@ class StationSession:
 
     @property
     def host(self) -> str | None:
-        """The station's LAN address (learned from discovery when not given)."""
-        return self._p2p._host
+        """The station's LAN address (learned from discovery when not given); None on
+        another link than P2P."""
+        return None if self._p2p_link is None else self._p2p_link._host
 
     @property
     def search_host(self) -> str | None:
-        """The address discovery is sent to, as configured; None broadcasts."""
-        return self._p2p._search_host
+        """The address discovery is sent to, as configured; None broadcasts (and on
+        another link than P2P)."""
+        return None if self._p2p_link is None else self._p2p_link._search_host
 
     @property
     def extra_hosts(self) -> tuple[str, ...]:
-        """Addresses discovery also searches by unicast."""
-        return self._p2p._extra_hosts
+        """Addresses discovery also searches by unicast (none on another link than P2P)."""
+        return () if self._p2p_link is None else self._p2p_link._extra_hosts
 
     @property
     def connect_path(self) -> ConnectPath | None:
         """How the current or last link was set up (before this session's first link:
-        the ``connect_path`` it was built with); None when unknown."""
-        return self._p2p._connect_path
+        the ``connect_path`` it was built with); None when unknown, and on another link
+        than P2P."""
+        return None if self._p2p_link is None else self._p2p_link._connect_path
 
     @property
     def lan_reply_blocked(self) -> bool:
@@ -762,17 +790,21 @@ class StationSession:
         unanswered for the on-link grace (:attr:`~..transport.PPPPTransport.lan_reply_blocked`):
         the station is on this host's network, but a firewall drops its LAN replies, so
         each connect needs its rendezvous servers. Each link sets it; before the first,
-        the ``lan_reply_blocked`` the session was built with."""
-        return self._p2p._lan_reply_blocked
+        the ``lan_reply_blocked`` the session was built with. False on another link than
+        P2P."""
+        return self._p2p_link is not None and self._p2p_link._lan_reply_blocked
 
     @property
     def local_port(self) -> int:
-        """The pinned local UDP port; 0 binds an ephemeral one per session."""
-        return self._p2p._local_port
+        """The pinned local UDP port; 0 binds an ephemeral one per session (and on
+        another link than P2P)."""
+        return 0 if self._p2p_link is None else self._p2p_link._local_port
 
     @property
     def did(self) -> Did | None:
-        return self._p2p._did
+        """The P2P id the current or last P2P link learned; None before one, and on
+        another link than P2P."""
+        return None if self._p2p_link is None else self._p2p_link._did
 
     @property
     def guard_mode(self) -> GuardMode | int | None:
@@ -964,17 +996,15 @@ class StationSession:
     def stats(self) -> SessionStats:
         """A snapshot of this session's health counters (see :class:`SessionStats`)."""
         now = time.monotonic()
-        live_drops = (
-            self._p2p._transport.wrong_port_drops if self._p2p._transport is not None else 0
-        )
+        link = self._link.stats()
         media = self._media_counters
         return SessionStats(
             connected=self.announced,
             connects=self._health.connects,
             reconnects=max(self._health.connects - 1, 0),
-            connect_path=None if self._p2p._connect_path is None else str(self._p2p._connect_path),
+            connect_path=link.connect_path,
             connects_by_path=dict(self._health.connects_by_path),
-            lan_reply_blocked=self._p2p._lan_reply_blocked,
+            lan_reply_blocked=link.lan_reply_blocked,
             handshake_failures=self._health.handshake_failures,
             key_refreshes=self._health.key_refreshes,
             last_error=self._last_error_name,
@@ -987,7 +1017,7 @@ class StationSession:
             ecb_state_refused=self.ecb_state_refused,
             dropped_undecodable=self._health.dropped_undecodable,
             receipts_by_code=dict(self._health.receipts_by_code),
-            wrong_port_drops=self._health.retired_wrong_port_drops + live_drops,
+            wrong_port_drops=self._health.retired_wrong_port_drops + link.wrong_port_drops,
             account_mismatch_seen=self._health.account_mismatch_seen,
             media_opens=media.opens,
             media_failures_by_type=dict(media.failures),
@@ -1018,8 +1048,8 @@ class StationSession:
             recording_downloads=self._health.recording_downloads,
             recording_plays=self._health.recording_plays,
             media_slot_channel=self.media_slot_channel,
-            conn_init_version=self._p2p._conn_init_version,
-            cipher_id=self._p2p._cipher_id,
+            conn_init_version=link.conn_init_version,
+            cipher_id=link.cipher_id,
             static_key_session=self.static_key_session,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
@@ -1067,8 +1097,8 @@ class StationSession:
                 # that just connected for it.
                 self._last_used = time.monotonic()
                 return
-            creds = await self._link.connect()
-            self._creds = creds
+            self._prepare_connect()
+            await self._link.connect()
             self._last_used = time.monotonic()
             if self._closed:  # closed while the handshake ran
                 self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
@@ -1125,6 +1155,7 @@ class StationSession:
         for extra in list(self._budget.extra_live):
             extra._budget.end_extra_live()
         self._budget.notify_capacity()
+        await self._link.close()
 
     # ── requests ─────────────────────────────────────────────────────────────
 
@@ -1195,7 +1226,9 @@ class StationSession:
         The request is the 1350 payload object ``{mode_type, user_name}``, or with
         ``scalar`` the station scalar 1224 (frame type 1224, channel 255,
         ``[u32 mode][char[128] account]``): the form the eufy app sends a station whose
-        handler builds a bare 1224 (see docs/protocol/commands.md § Guard mode).
+        handler builds a bare 1224 (see docs/protocol/commands.md § Guard mode). Over
+        WebRTC the scalar's body goes in clear inside the link's seal, and the station's
+        acknowledgement of it is its result (declared, eufy app).
 
         The station's answer is read as the eufy app reads it (declared, eufy app):
 
@@ -1207,7 +1240,8 @@ class StationSession:
           :class:`AccountRejectedError`, any other :class:`CommandRejectedError`; on a GCM
           session a non-zero receipt too;
         - a GCM receipt 0 only says the station took the command off its queue: it stops
-          the resend, and the arm waits on for its result, a report or the read-back;
+          the resend, and the arm waits on for its result, a report or the read-back. On
+          the WebRTC link the station's acknowledgement 0 reads the same way;
         - a guard-mode report (0x047F) that comes first answers it, under any encryption
           (:meth:`_take_state`); another mode than asked raises
           :class:`CommandRejectedError`. While :attr:`GuardMode.SCHEDULE` is asked for,
@@ -1227,7 +1261,14 @@ class StationSession:
             raise UnsupportedError("guard mode OFF (6) is report-only; disarm with DISARMED (63)")
         await self.async_connect()
         creds = self._require_creds()
-        if scalar:
+        if scalar and self._p2p_link is None:
+            # Another link seals the plaintext body itself: no ECB inside it.
+            header, plain = ecb_scalar_body(CMD_SET_ARMING, int(mode), creds.account_id)
+
+            def send_once() -> int:
+                return self._send_secure(plain, frame_type=CMD_SET_ARMING, dev_type=header)
+
+        elif scalar:
             key, encryption = self._keys.scalar_cipher()
 
             def send_once() -> int:
@@ -1249,9 +1290,9 @@ class StationSession:
         slots: set[int] = set()  # an RSA session's result slots of the arm's sends
 
         def send() -> int:
-            first = self._p2p._result_slot
+            first = self._result_slot()
             index = send_once()
-            slots.update(range(first + 1, self._p2p._result_slot + 1))
+            slots.update(range(first + 1, self._result_slot() + 1))
             return index
 
         applied = False
@@ -1300,7 +1341,7 @@ class StationSession:
             try:
                 indices = [send()]
                 deadline = time.monotonic() + timeout
-                resent = False
+                resent = not self._resends_commands()
                 while not waiter.future.done():
                     now = time.monotonic()
                     remaining = deadline - now
@@ -1365,20 +1406,46 @@ class StationSession:
         naming 1224 to the payload form. Its channel-0 receipt or result names no
         command and is attributed in the arm's matcher."""
         if scalar:
-            return _scalar_result(inbound, CMD_SET_ARMING)
+            return self._scalar_code(inbound, CMD_SET_ARMING)
         return self._command_code(inbound, CMD_SET_ARMING)
 
-    def _require_command_generation(
+    def _scalar_code(self, inbound: Inbound, command: int) -> int | None:
+        """The result code of the scalar ``command`` in ``inbound``, else None: on P2P
+        :func:`_scalar_result`; on another link the acknowledgement of a frame of type
+        ``command`` on the request channel (:meth:`StationLink.decode_receipt`, an empty
+        body 0), as the eufy app reads it."""
+        if self._p2p_link is not None:
+            return _scalar_result(inbound, command)
+        if inbound.type != command:
+            return None
+        receipt = self._decode_receipt(inbound.channel, inbound.frame)
+        return None if receipt is None else receipt[0]
+
+    def _require_command_generation(self, generation: int | None) -> None:
+        """Refuse a guarded command on a closed, lost or replaced connection."""
+        if generation is not None:
+            self._raise_if_closed()
+            if not self.connected or self.link_generation != generation:
+                raise StationUnreachableError("command connection is no longer current")
+
+    async def _prepare_command_connection(
         self,
         expected_link_generation: int | None,
+        *,
+        receipt_result: bool,
+        confirm: Callable[[], asyncio.Future[Any]] | None,
+        before_send: Callable[[], None] | None,
     ) -> None:
-        """Require the original connection generation when specified."""
-        if expected_link_generation is None:
-            return
-        self._raise_if_closed()
+        """Connect normally, or validate a guarded request on its original link."""
+        if before_send is not None and expected_link_generation is None:
+            raise ValueError("before_send requires a connection generation")
 
-        if not self.connected or self.link_generation != expected_link_generation:
-            raise StationUnreachableError("command connection is no longer current")
+        if expected_link_generation is None:
+            await self.async_connect()
+        else:
+            if not receipt_result or confirm is not None:
+                raise ValueError("guarded commands require receipt_result without confirm")
+            self._require_command_generation(expected_link_generation)
 
     async def async_send_command(
         self,
@@ -1390,12 +1457,13 @@ class StationSession:
         timeout: float | None = None,
         confirm: Callable[[], asyncio.Future[Any]] | None = None,
         head: Mapping[str, Any] | None = None,
-        resend: bool = True,
-        receipt_only: bool = False,
+        transaction_on_bean: bool = False,
+        receipt_result: bool = False,
+        on_receipt: Callable[[], None] | None = None,
         expected_link_generation: int | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> CommandOutcome:
-        """Send a GCM ``DeviceMsgBean`` command and report how far it got.
+        """Send a GCM command object and report how far it got.
 
         The frame's subheader and the body's ``mChannel`` name ``channel``, and for the
         station itself (255) the session's :attr:`command_channel`, as the app's do: a
@@ -1419,56 +1487,41 @@ class StationSession:
         Receipts carry no command id. One arriving while this command is in flight is
         taken as its receipt: commands are serialised, but a media open, still fetch,
         history query or live-stream stop sent just before (none of them holds the lock
-        until its receipt) can still have its receipt arrive now. An unrelated
-        successful receipt can suppress retransmission or contribute to a
-        DELIVERED outcome, but cannot establish APPLIED.
+        until its receipt) can still have its receipt arrive now. Those are taken
+        (code 0), so the effect is at most a skipped resend; a ``receipt_result``
+        request leaves those naming another channel.
 
-        ``confirm``, for a command whose effect the station reports in another frame, is
-        called under the command lock just before the send; the future it returns counts
-        as the result once done (``APPLIED``), ending the wait like a 0x0547 reply.
-        ``head`` holds fields the bean carries before ``account_id``
-        (:func:`~..messages.device_msg`).
+        ``confirm``, for a command whose effect the station reports in another frame, is called
+        under the command lock just before the send; the future it returns counts as the result once
+        done (``APPLIED``), ending the wait like a 0x0547 reply. ``head`` holds fields the command
+        object carries before ``account_id`` and ``transaction_on_bean`` keeps the request's
+        ``transaction`` on the command object (:func:`~..messages.device_msg`).
 
-        With ``receipt_only=True`` and ``resend=False``, wait
-        for the command receipt rather than an application
-        result. A successful receipt returns ``DELIVERED``
-        immediately. A rejected receipt raises. A transport
-        ACK alone is insufficient.
+        ``receipt_result`` takes receipt code 0 as the request's result, the app's result for an
+        accessory's alarm test: it returns ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547
+        reply or ``confirm`` came first), and an ACK without a receipt raises
+        :class:`CommandNotAppliedError` instead of returning ``DELIVERED``. Such a request takes
+        only a receipt that names its own channel (:meth:`_receipt_names`), so a still fetch's
+        receipt arriving meanwhile is left to the fetch. ``on_receipt`` is called as that receipt
+        ends the wait, before the caller resumes, so it also runs when the call is cancelled after
+        the station took the request; an error it raises is logged and the receipt still ends the
+        wait.
 
-        Hold the command lock through the normal late-receipt
-        window if no receipt arrives. This mode is intended
-        for commands whose effect cannot be confirmed by an
-        application result, such as momentary siren pulses.
-
-        Receipts are not independently correlated to individual commands.
-        In receipt-only mode an unrelated successful receipt can therefore
-        complete the wait prematurely. DELIVERED does not guarantee that
-        the intended command was accepted or physically executed.
-        ``confirm`` cannot be combined with this mode.
-
-        ``expected_link_generation`` restricts the operation to
-        an existing connection and prevents automatic reconnection.
-        The generation is checked again under the command lock.
-
-        ``before_send`` is a synchronous pre-transmission guard
-        called under the command lock immediately before sending.
-        If it raises, the command is not transmitted.
-
-        Both guards require ``resend=False``.
+        A guarded command supplies ``expected_link_generation`` and optionally
+        ``before_send``. It uses only that open connection, checks the generation
+        under the command lock, and calls the guard immediately before sending.
+        It is not resent. The normal receipt wait is retained, including the
+        wait for a late rejection. Guarded commands require ``receipt_result``
+        without a frame-based ``confirm``.
         """
-        if receipt_only and (resend or confirm is not None):
-            raise ValueError("receipt_only requires resend=False and confirm=None")
-
-        if resend and (expected_link_generation is not None or before_send is not None):
-            raise ValueError("command transmission guards require resend=False")
+        await self._prepare_command_connection(
+            expected_link_generation,
+            receipt_result=receipt_result,
+            confirm=confirm,
+            before_send=before_send,
+        )
 
         timeout = _or(timeout, COMMAND_TIMEOUT)
-
-        if expected_link_generation is None:
-            await self.async_connect()
-        else:
-            self._require_command_generation(expected_link_generation)
-
         creds = self._require_creds()
         target = self._command_channel if channel == STATION_CHANNEL else channel
         body = device_msg(
@@ -1479,16 +1532,35 @@ class StationSession:
             value3=value3,
             transaction=str(int(time.time() * 1000)),
             head=head,
+            transaction_on_bean=transaction_on_bean,
         )
         receipt = asyncio.Event()
 
-        def match(inbound: Inbound) -> bool | None:
+        def match(inbound: Inbound) -> object | None:
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
+                if receipt_result and not self._receipt_names(inbound, target):
+                    _LOGGER.debug(
+                        "%s: cmd %d: a receipt for channel %d, not this request's (channel %d)",
+                        self._log_name,
+                        command,
+                        inbound.frame.subheader[2],
+                        target & 0xFF,
+                    )
+                    return None
                 receipt.set()
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
-                return None
-            code = None if receipt_only else self._command_code(inbound, command)
+                if not receipt_result:
+                    return None
+                if on_receipt is not None:
+                    try:
+                        on_receipt()
+                    except Exception:
+                        _LOGGER.warning(
+                            "%s: cmd %d receipt hook failed", self._log_name, command, exc_info=True
+                        )
+                return _RECEIPT_RESULT
+            code = self._command_code(inbound, command)
             if code is None:
                 return None
             _raise_for_code(command, code)
@@ -1496,7 +1568,6 @@ class StationSession:
 
         async with self._op("command"):
             self._require_command_generation(expected_link_generation)
-
             _LOGGER.debug(
                 "%s: cmd %d ch%d value3=%d / %s",
                 self._log_name,
@@ -1518,71 +1589,65 @@ class StationSession:
                     confirmed.add_done_callback(settle)
                 if before_send is not None:
                     before_send()
-
                 indices = [self._send_secure(body, dev_type=target)]
                 started = time.monotonic()
                 clock, label = _StallClock(), f"cmd {command}"
-                if receipt_only:
+                await self._wait_until(
+                    waiter.future,
+                    started + min(COMMAND_RESEND_AFTER, timeout),
+                    label,
+                    clock=clock,
+                    event=receipt,
+                )
+                if (
+                    expected_link_generation is None
+                    and self._resends_commands()
+                    and not waiter.future.done()
+                    and not receipt.is_set()
+                    and not self._link.acked(indices)
+                ):
+                    _LOGGER.debug(
+                        "%s: cmd %d (%s): no receipt or ACK after %.1fs; resending",
+                        self._log_name,
+                        command,
+                        self._param(command, channel).label,
+                        COMMAND_RESEND_AFTER,
+                    )
+                    indices.append(self._send_secure(body, dev_type=target))
+                await self._wait_until(waiter.future, started + timeout, label, clock=clock)
+                if not waiter.future.done() and not receipt.is_set() and self._link.acked(indices):
+                    _LOGGER.debug(
+                        "%s: cmd %d (%s) acknowledged without a receipt; waiting for it",
+                        self._log_name,
+                        command,
+                        self._param(command, channel).label,
+                    )
                     await self._wait_until(
                         waiter.future,
-                        started + max(timeout, COMMAND_RECEIPT_TIMEOUT),
+                        started + COMMAND_RECEIPT_TIMEOUT,
                         label,
                         clock=clock,
                         event=receipt,
                     )
-                else:
-                    await self._wait_until(
-                        waiter.future,
-                        started + min(COMMAND_RESEND_AFTER, timeout),
-                        label,
-                        clock=clock,
-                        event=receipt,
-                    )
-                    if (
-                        resend
-                        and not waiter.future.done()
-                        and not receipt.is_set()
-                        and not self._link.acked(indices)
-                    ):
-                        _LOGGER.debug(
-                            "%s: cmd %d (%s): no receipt or ACK after %.1fs; resending",
-                            self._log_name,
-                            command,
-                            self._param(command, channel).label,
-                            COMMAND_RESEND_AFTER,
-                        )
-                        indices.append(self._send_secure(body, dev_type=target))
-                    await self._wait_until(waiter.future, started + timeout, label, clock=clock)
-                    if (
-                        not waiter.future.done()
-                        and not receipt.is_set()
-                        and self._link.acked(indices)
-                    ):
-                        _LOGGER.debug(
-                            "%s: cmd %d (%s) acknowledged without a receipt; waiting for it",
-                            self._log_name,
-                            command,
-                            self._param(command, channel).label,
-                        )
-                        await self._wait_until(
-                            waiter.future,
-                            started + COMMAND_RECEIPT_TIMEOUT,
-                            label,
-                            clock=clock,
-                            event=receipt,
-                        )
             finally:
                 if confirmed is not None:
                     confirmed.remove_done_callback(settle)
                 self._remove_waiter(waiter)
         _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
-        if receipt_only:
-            if receipt.is_set():
-                return CommandOutcome.DELIVERED
-            raise DeviceTimeoutError(f"command {command} received no command receipt")
-
         if waiter.future.done() and not waiter.future.cancelled():
-            return CommandOutcome.APPLIED
+            if waiter.future.result() is not _RECEIPT_RESULT:
+                return CommandOutcome.APPLIED
+            _LOGGER.debug(
+                "%s: cmd %d (%s) receipt 0, the app's result for this request: DELIVERED",
+                self._log_name,
+                command,
+                self._param(command, channel).label,
+            )
+            return CommandOutcome.DELIVERED
+        if receipt_result and self._link.acked(indices):
+            raise CommandNotAppliedError(
+                command, f"command {command} acknowledged without the station's receipt"
+            )
         if receipt.is_set() or self._link.acked(indices):
             _LOGGER.debug(
                 "%s: cmd %d (%s) acknowledged without a result (receipt %s): DELIVERED",
@@ -1735,31 +1800,65 @@ class StationSession:
         *,
         channel: int,
         on: bool,
+        by_type: bool = False,
         timeout: float | None = None,
+        receipt_result: bool = False,
+        on_receipt: Callable[[], None] | None = None,
+        expected_link_generation: int | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> CommandOutcome:
-        """Start (``on``) or stop an alarm: SET_TONE_FILE (1201) or SET_DEVS_TONE_FILE
-        (1202) with ``payload`` on ``channel``; a payload value equal to
-        :data:`~..devices.device_alarm.USER_NAME_SLOT` is the session's user name.
+        """Start (``on``) or stop an alarm: ``command`` with ``payload`` on ``channel``; a
+        payload value equal to :data:`~..devices.device_alarm.USER_NAME_SLOT` is the
+        session's user name.
 
         Alarm-affecting. Returns ``APPLIED`` as soon as a result arrives or an alarm frame
-        received after the send shows the alarm in the asked state: for 1201 the
-        alarm-tone frame on any channel (the alarm on, or ended), for 1202 the device-siren
-        frame on ``channel`` (:attr:`~..alarm.AlarmFrame.alarm_state`; a frame that changes
-        no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing). A frame arriving after the
-        command's own wait still counts within ``timeout`` (:data:`TONE_CONFIRM_TIMEOUT`)
-        of the call. Otherwise returns and raises as :meth:`async_send_command`
-        (``DELIVERED``: acknowledged, never confirmed). ``ValueError`` for another
-        command; nothing is sent.
+        received after the send shows the alarm in the asked state: for SET_TONE_FILE
+        (1201) the alarm-tone frame on any channel (the alarm on, or ended), for any other
+        command (SET_DEVS_TONE_FILE (1202), an accessory's 1826, 1871 or 61017) the
+        device-siren frame on ``channel``, read as the state is read
+        (:meth:`~..alarm.AlarmFrame.state`): with ``by_type`` (a channel whose frames the
+        app reads by type, an accessory's) by its event type alone, so ``[10, 0]``
+        confirms a start and ``[16, 5]`` a stop; otherwise by its time left too, and a
+        frame that changes no state, ``[10, 0]`` or ``[16, 5]``, confirms nothing. A
+        frame arriving after the command's own wait still counts within ``timeout``
+        (:data:`TONE_CONFIRM_TIMEOUT`) of the call. Otherwise returns and raises as
+        :meth:`async_send_command` (``DELIVERED``: acknowledged, never confirmed).
+
+        ``receipt_result`` and ``on_receipt`` are passed on to :meth:`async_send_command`; with
+        ``receipt_result`` its ``DELIVERED`` (receipt code 0, the app's result for this request)
+        returns at once, without waiting for the frame.
+
+        Supplying ``expected_link_generation`` selects the guarded receipt
+        path for a managed alarm request: no reconnect, no resend, and no
+        completion from an intervening alarm state frame.
         """
-        if command not in (CMD_SET_TONE_FILE, CMD_SET_DEVS_TONE_FILE):
-            raise ValueError(f"command {command} is no alarm command")
+        if before_send is not None and expected_link_generation is None:
+            raise ValueError("before_send requires a connection generation")
+
+        if expected_link_generation is not None:
+            if not receipt_result:
+                raise ValueError("guarded alarms require receipt_result")
+            self._require_command_generation(expected_link_generation)
+            creds = self._require_creds()
+            body = {k: creds.user_name if v == USER_NAME_SLOT else v for k, v in payload.items()}
+            return await self.async_send_command(
+                command,
+                channel=channel,
+                payload=body,
+                timeout=timeout,
+                receipt_result=True,
+                on_receipt=on_receipt,
+                expected_link_generation=expected_link_generation,
+                before_send=before_send,
+            )
+
         await self.async_connect()
         creds = self._require_creds()
         body = {k: creds.user_name if v == USER_NAME_SLOT else v for k, v in payload.items()}
         started = time.monotonic()
         tone: asyncio.Future[AlarmChanged] = asyncio.get_running_loop().create_future()
         siren: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        tone_entry, siren_entry = (on, tone), (channel, on, siren)
+        tone_entry, siren_entry = (on, tone), (channel, on, by_type, siren)
         future: asyncio.Future[Any] = tone if command == CMD_SET_TONE_FILE else siren
 
         def watch() -> asyncio.Future[Any]:
@@ -1772,9 +1871,15 @@ class StationSession:
 
         try:
             outcome = await self.async_send_command(
-                command, channel=channel, payload=body, timeout=timeout, confirm=watch
+                command,
+                channel=channel,
+                payload=body,
+                timeout=timeout,
+                confirm=watch,
+                receipt_result=receipt_result,
+                on_receipt=on_receipt,
             )
-            if outcome is CommandOutcome.APPLIED:
+            if outcome is CommandOutcome.APPLIED or receipt_result:
                 return outcome
             left = started + _or(timeout, TONE_CONFIRM_TIMEOUT) - time.monotonic()
             try:
@@ -1808,13 +1913,16 @@ class StationSession:
         and raises :class:`DeviceTimeoutError` without one; any other recipe returns
         ``DELIVERED`` on its receipt, since nothing else confirms it.
 
-        A 1350 recipe (:attr:`RecipeCommand.SET_PAYLOAD`) is a ``DeviceMsgBean`` of its
-        sub-command and goes through :meth:`async_send_command`; a standalone T8170
-        receipts it and sends no result, so it returns ``DELIVERED`` after ``timeout``
-        (confirm by read-back).
+        A 1350 recipe (:attr:`RecipeCommand.SET_PAYLOAD`) is a command object of its
+        sub-command. One answered by a notify returns that notify's payload as above (a
+        non-zero command receipt raises as above). Any other goes through
+        :meth:`async_send_command`; a standalone T8170 receipts it and sends no result, so
+        it returns ``DELIVERED`` after ``timeout`` (confirm by read-back).
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
         if recipe.cmd == RecipeCommand.SET_PAYLOAD and recipe.sub_cmd is not None:
+            if recipe.result_from is not ResultFrom.CALLBACK:
+                return await self._run_notify_command(recipe, channel=channel, timeout=timeout)
             outcome = await self.async_send_command(
                 recipe.sub_cmd,
                 channel=channel,
@@ -1824,6 +1932,69 @@ class StationSession:
             return RecipeReply(outcome)
         async with self._recipe_lock:
             return await self._run_recipe(recipe, channel=channel, timeout=timeout)
+
+    async def _run_notify_command(
+        self, recipe: Recipe, *, channel: int, timeout: float
+    ) -> RecipeReply:
+        """Send the 1350 command of a notify-answered ``recipe`` to ``channel`` (the station
+        itself, 255: :attr:`command_channel`) and take the first 1351 notify naming its
+        :attr:`~Recipe.answer_cmd`; :class:`DeviceTimeoutError` without one. A notify whose
+        integer ``mChannel`` names another channel (neither the target nor its low byte,
+        the header's) answers another device's query and is skipped; one naming none is
+        taken."""
+        await self.async_connect()
+        creds = self._require_creds()
+        command = cast(int, recipe.sub_cmd)
+        target = self._command_channel if channel == STATION_CHANNEL else channel
+        named_target = (target, target & 0xFF)
+        body = device_msg(
+            creds.account_id,
+            command,
+            dict(recipe.params) if recipe.params else {},
+            channel=target,
+            transaction=str(int(time.time() * 1000)),
+        )
+
+        def match(inbound: Inbound) -> RecipeReply | None:
+            if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
+                if code != RECEIPT_TAKEN:
+                    raise _receipt_error(command, code)
+                return None
+            if inbound.type != FrameType.NOTIFY_PAYLOAD or (obj := inbound.json()) is None:
+                return None
+            if json_int(obj.get("cmd")) != recipe.answer_cmd:
+                return None
+            named = obj.get("mChannel")
+            if type(named) is int and named not in named_target:
+                _LOGGER.debug(
+                    "%s: recipe %s: skipped a notify for channel %d (asked %d)",
+                    self._log_name,
+                    recipe.identifier,
+                    named,
+                    target,
+                )
+                return None
+            payload = obj.get("payload")
+            return RecipeReply(
+                CommandOutcome.APPLIED, payload if isinstance(payload, Mapping) else {}
+            )
+
+        _LOGGER.debug(
+            "%s: recipe %s: cmd %d sub %d ch%d",
+            self._log_name,
+            recipe.identifier,
+            recipe.cmd,
+            command,
+            channel,
+        )
+        async with self._op(f"recipe {recipe.identifier}"):
+            reply = await self._request(
+                lambda: self._send_secure(body, dev_type=target),
+                match,
+                timeout=timeout,
+                label=f"recipe {recipe.identifier}",
+            )
+        return cast(RecipeReply, reply)
 
     async def _run_recipe(self, recipe: Recipe, *, channel: int, timeout: float) -> RecipeReply:
         if channel == STATION_CHANNEL:
@@ -1875,6 +2046,10 @@ class StationSession:
     ) -> None:
         """Send a legacy scalar setting (frame type = command id, AES-ECB body).
 
+        Over WebRTC the same body goes in clear inside the link's seal
+        (:func:`~..messages.ecb_scalar_body`, no ECB) and the station's acknowledgement
+        of it is its result (declared, eufy app).
+
         Raises :class:`CommandRejectedError` with the station's result code
         (:class:`CommandUnsupportedError` for -103, a command it takes in no scalar
         form; :class:`AccountRejectedError` for -104), or
@@ -1885,48 +2060,66 @@ class StationSession:
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
         creds = self._require_creds()
-        key, encryption = self._keys.scalar_cipher()
+        p2p = self._p2p_link
+        key, encryption = (b"", 0) if p2p is None else self._keys.scalar_cipher()
 
         def match(inbound: Inbound) -> tuple[int, int | None] | None:
-            code = _scalar_result(inbound, command)
+            code = self._scalar_code(inbound, command)
             return None if code is None else (code, inbound.frame.cipher)
 
         async with self._op("ECB command"):
-            seq = self._keys.ecb_seq
-            self._keys.ecb_seq = (seq + 1) & 0xFF
-            frame = encode_ecb_scalar_frame(
-                key,
-                command,
-                value,
-                creds.account_id,
-                channel=channel,
-                seq=seq,
-                encryption=encryption,
-            )
-            transport = self._require_transport()
             indices: list[int] = []
-            _LOGGER.debug(
-                "%s: tx ECB scalar cmd %d value %d ch%d seq %d (account %s) / %s",
-                self._log_name,
-                command,
-                value,
-                channel,
-                seq,
-                Secret(creds.account_id),
-                self._param(command, channel).describe(value),
-            )
+            if p2p is None:
+                header, plain = ecb_scalar_body(command, value, creds.account_id, channel=channel)
+                _LOGGER.debug(
+                    "%s: tx scalar cmd %d value %d ch%d (account %s) / %s",
+                    self._log_name,
+                    command,
+                    value,
+                    channel,
+                    Secret(creds.account_id),
+                    self._param(command, channel).describe(value),
+                )
+
+                def send() -> None:
+                    indices.append(self._send_secure(plain, frame_type=command, dev_type=header))
+
+            else:
+                seq = self._keys.ecb_seq
+                self._keys.ecb_seq = (seq + 1) & 0xFF
+                frame = encode_ecb_scalar_frame(
+                    key,
+                    command,
+                    value,
+                    creds.account_id,
+                    channel=channel,
+                    seq=seq,
+                    encryption=encryption,
+                )
+                transport = self._require_transport()
+                _LOGGER.debug(
+                    "%s: tx ECB scalar cmd %d value %d ch%d seq %d (account %s) / %s",
+                    self._log_name,
+                    command,
+                    value,
+                    channel,
+                    seq,
+                    Secret(creds.account_id),
+                    self._param(command, channel).describe(value),
+                )
+
+                def send() -> None:
+                    indices.append(p2p._send_request(command, frame, transport))
+
             try:
                 result = await self._request(
-                    lambda: indices.append(self._p2p._send_request(command, frame, transport)),
-                    match,
-                    timeout=timeout,
-                    label=f"ECB cmd {command}",
+                    send, match, timeout=timeout, label=f"scalar cmd {command}"
                 )
             except DeviceTimeoutError:
                 raise self._unanswered_error(command, 0, indices) from None
         code, cipher = cast(tuple[int, int | None], result)
         _LOGGER.debug(
-            "%s: ECB cmd %d (%s) result %d %s",
+            "%s: scalar cmd %d (%s) result %d %s",
             self._log_name,
             command,
             self._param(command, channel).label,
@@ -1960,11 +2153,18 @@ class StationSession:
         :class:`CommandRejectedError`, no answer :class:`CommandNotAppliedError` or
         :class:`DeviceTimeoutError`. A receipt is not a read-back. A value, account id or
         ``channel`` the body cannot carry raises ``ValueError`` before anything is sent.
+        Over WebRTC the body carries the public-key field, zero-filled (declared, eufy
+        app), and a recording's playback (1025) raises :class:`UnsupportedError` first.
         """
         timeout = _or(timeout, COMMAND_TIMEOUT)
+        rtc = self._p2p_link is None
+        if rtc and command == CMD_RECORD_VIEW:
+            raise UnsupportedError("a recording's playback is not sent over the WebRTC link")
         await self.async_connect()
         creds = self._require_creds()
-        body = string_command_body(value, creds.account_id, channel=channel, number=number)
+        body = string_command_body(
+            value, creds.account_id, channel=channel, number=number, key_field=rtc
+        )
 
         def match(inbound: Inbound) -> int | None:
             return inbound.receipt() if inbound.type == command else None
@@ -2028,6 +2228,28 @@ class StationSession:
 
         return await self._read_storage(
             CMD_STORAGE, lambda _account: storage_query_payload(), parse, timeout, "storage"
+        )
+
+    async def async_get_disk_list(self, *, timeout: float | None = None) -> StorageInfo:
+        """Read the station's disk list (``1307`` / ``11020``), the storage query the app
+        sends a HomeBase 4 class station (:func:`~..storage_info.storage_query`).
+
+        **[declared: app]**, not verified on hardware: the request names no disk (body
+        ``{}``) and the reply's ``body.disks`` becomes a :class:`StorageInfo`
+        (:func:`~..storage_info.parse_disk_list`). Read-only; errors, timeout and the kept
+        :attr:`storage` as for :meth:`async_get_storage`.
+        """
+
+        def parse(obj: Mapping[str, Any]) -> StorageInfo | None:
+            if (record := disk_list_record(obj)) is None:
+                return None
+            _raise_for_code(CMD_STORAGE, record.code)
+            if record.body is None:
+                raise ProtocolError("the disk list carries no body")
+            return parse_disk_list(record.body)
+
+        return await self._read_storage(
+            CMD_STORAGE, lambda _account: disk_list_query_payload(), parse, timeout, "disk list"
         )
 
     async def async_get_hub_storage(self, *, timeout: float | None = None) -> StorageInfo:
@@ -2378,9 +2600,7 @@ class StationSession:
         timeout = _or(timeout, STILL_FETCH_TIMEOUT)
         await self.async_connect()
         creds = self._require_creds()
-        body = self._station_msg(
-            creds.account_id, CMD_DATABASE_IMAGE, image_request_payload(path), transaction=path
-        )
+        body = self._station_msg(creds.account_id, CMD_DATABASE_IMAGE, image_request_payload(path))
 
         def match(inbound: Inbound) -> bytes | None:
             if inbound.type != FrameType.MEDIA_DOWNLOAD or (obj := inbound.json()) is None:
@@ -2425,7 +2645,7 @@ class StationSession:
     def _decode_still(self, still: Still) -> Still:
         """``still`` (V1 or V2) decoded with the station's DID, or unchanged when it
         cannot be."""
-        did = self._p2p._did or self._p2p._expected_did
+        did = self.did or self._listed_did
         if did is None:
             _LOGGER.debug("%s: %s still not decoded: no DID known", self._log_name, still.format)
             return still
@@ -2560,6 +2780,7 @@ class StationSession:
         Raises what the recording's open raises (see :meth:`async_open_recording`),
         and :class:`DeviceTimeoutError` when the recording ends before a keyframe.
         """
+        self._require_media("a recording's frame")
         return await self._budget.trigger_frame(
             path,
             channel,
@@ -2570,20 +2791,21 @@ class StationSession:
 
     def _short_lived_session(self) -> StationSession:
         """A second, unsupervised session to this station for one media request."""
+        p2p = self._require_p2p("a second session")
         short = StationSession(
             self.serial,
-            self._p2p._credentials,
-            host=self._p2p._host or self._p2p._search_host,
-            port=self._p2p._port,
+            p2p._credentials,
+            host=p2p._host or p2p._search_host,
+            port=p2p._port,
             local_port=0,
-            did=self._p2p._did or self._p2p._expected_did,
-            wake_provider=self._p2p._wake_provider,
-            key_refresh=self._p2p._key_refresh,
+            did=p2p._did or p2p._expected_did,
+            wake_provider=p2p._wake_provider,
+            key_refresh=p2p._key_refresh,
             cloud_problems_reported=self._cloud_problems_reported,
-            extra_hosts=self._p2p._extra_hosts,
-            connect_path=self._p2p._connect_path,
-            lan_reply_blocked=self._p2p._lan_reply_blocked,
-            local_networks=self._p2p._local_networks,
+            extra_hosts=p2p._extra_hosts,
+            connect_path=p2p._connect_path,
+            lan_reply_blocked=p2p._lan_reply_blocked,
+            local_networks=p2p._local_networks,
             e2e_keys=self._e2e_keys,
             command_channel=self._command_channel,
         )
@@ -2700,8 +2922,8 @@ class StationSession:
         sub-command 1000 (:attr:`~...devices.live_open.LiveOpen.SINGLE`, the default, or
         without ``extValue``), or the station open below
         (:attr:`~...devices.live_open.LiveOpen.STATION`), and a bare 1004 stop.
-        A HomeBase 3's camera gets the app's T8030 1003 in a ``DeviceMsgBean`` and a
-        1004 ``DeviceMsgBean`` naming the channel; a camera behind any other station
+        A HomeBase 3's camera gets the app's T8030 1003 in a command object and a
+        1004 command object naming the channel; a camera behind any other station
         (a HomeBase 2) the camera handlers' 1003 without the T8030 fields
         (:func:`~...devices.recipes.open_live_stream_station`) and a bare 1004 carrying
         the channel. A 1700 ``live_open`` behind a station goes on this session with the
@@ -2721,6 +2943,7 @@ class StationSession:
         (:func:`~..media.media_key_type_for`; :meth:`~...station.Station.async_open_live`
         picks it so). The station protects the stream for the key it is offered.
         """
+        self._require_media("live video")
         return await self._media_slot.open_live(
             channel,
             first_frame_timeout=_or(first_frame_timeout, MEDIA_LIVE_FIRST_FRAME_TIMEOUT),
@@ -2764,6 +2987,7 @@ class StationSession:
         standalone device raises :class:`UnsupportedError` before anything is sent.
         ``e2e_key`` is as for :meth:`async_open_recording`.
         """
+        self._require_media("a recording download")
         return await self._budget.download_recording(
             path,
             channel,
@@ -2800,6 +3024,7 @@ class StationSession:
         :meth:`async_download_recording` raises; ``e2e_key`` is as for
         :meth:`async_open_recording`.
         """
+        self._require_media("a recording's playback")
         return await self._budget.play_recording(
             path,
             channel,
@@ -2863,6 +3088,7 @@ class StationSession:
         Without it, a recording found end-to-end encrypted holds its records while the
         key is fetched (see ``docs/protocol/media.md``).
         """
+        self._require_media("a recording")
         return await self._media_slot.open_recording(
             path,
             channel,
@@ -2896,7 +3122,7 @@ class StationSession:
         just after the next open (it follows the last frame by about 0.5 s, the drain gap),
         before that stream's first keyframe.
         """
-        if self._keys.plain_rsa_frame(frame):
+        if self._plain_frame(frame):
             value = decode_record_play_ctrl(frame, clear=True)
         else:
             value = decode_record_play_ctrl(
@@ -2962,7 +3188,8 @@ class StationSession:
         (every op and media open/close), not the keepalives that outlast the sleep."""
         return (
             self.on_demand
-            and self._p2p._transport is not None
+            and self._p2p_link is not None
+            and self._p2p_link._transport is not None
             and self._media_slot.stream is None
             and not self._waiters
             and time.monotonic() - self._last_used >= ON_DEMAND_ASLEEP_AFTER
@@ -2981,7 +3208,7 @@ class StationSession:
         if asleep:
             _LOGGER.debug("%s: the on-demand station went quiet (asleep): %s", self._log_name, exc)
         else:
-            _LOGGER.info("%s: P2P session lost: %s", self._log_name, exc)
+            _LOGGER.info("%s: %s session lost: %s", self._log_name, self._link_name(), exc)
         was_announced, self._announced = self._announced, False
         self._link.lost()
         error = StationUnreachableError(str(exc))
@@ -3348,8 +3575,12 @@ class StationSession:
             except Exception:
                 _LOGGER.exception("%s: alarm listener failed", self._log_name)
         if alarm.param_id == FrameType.SIREN_NOTIFY:
-            for channel, on, waiter in self._siren_waiters:
-                if channel == alarm.channel and alarm.alarm_state is on and not waiter.done():
+            for channel, on, by_type, waiter in self._siren_waiters:
+                if (
+                    channel == alarm.channel
+                    and alarm.state(by_type=by_type) is on
+                    and not waiter.done()
+                ):
                     waiter.set_result(None)
         at = datetime.now(UTC)
         change = alarm.alarm_change(self.serial, at=at)
@@ -3432,7 +3663,7 @@ class StationSession:
         (:meth:`~.keys.SessionKeys.ecb_key`), a GCM body under the session key. None when
         it has no key or does not decode (counted)."""
         payload = frame.payload
-        if self._keys.plain_rsa_frame(frame):
+        if self._plain_frame(frame):
             return payload
         if frame.cipher == FrameCipher.ECB:
             key = self._keys.ecb_key(frame)
@@ -3449,7 +3680,7 @@ class StationSession:
             return None
 
     def _decode_alarm_mode(self, frame: Frame) -> int | None:
-        if self._keys.plain_rsa_frame(frame):
+        if self._plain_frame(frame):
             mode = decode_alarm_mode_notify(frame, clear=True)
         else:
             mode = decode_alarm_mode_notify(
@@ -3460,8 +3691,7 @@ class StationSession:
         return mode
 
     def _decode_json(self, frame: Frame) -> dict[str, Any] | None:
-        plain_rsa = self._keys.plain_rsa_frame(frame)
-        obj = self._link.decode_json(frame, plain_rsa=plain_rsa)
+        obj = self._link.decode_json(frame)
         if obj is not None and frame.type in _STATE_FRAME_TYPES:
             self._take_state(frame)
         return obj
@@ -3739,18 +3969,84 @@ class StationSession:
         """See :meth:`StationLink.decode_receipt`."""
         return self._link.decode_receipt(channel, frame)
 
+    def _receipt_names(self, inbound: Inbound, channel: int) -> bool:
+        """Whether a command receipt can answer a request sent with subheader channel
+        ``channel``: on a P2P GCM session its subheader byte 2 repeats the request's
+        channel. An RSA session binds its results by send slot instead, and a WebRTC
+        link's acknowledgements are taken as they come: there any receipt can."""
+        if self._p2p_link is None or self.rsa_session:
+            return True
+        return inbound.frame.subheader[2] == channel & 0xFF
+
     def _require_transport(self) -> PPPPTransport:
-        """The open PPPP transport, else :class:`StationUnreachableError`."""
-        return self._p2p._require_transport()
+        """The open PPPP transport, else :class:`StationUnreachableError`
+        (:class:`UnsupportedError` on another link than P2P)."""
+        return self._require_p2p("a raw P2P frame")._require_transport()
+
+    @property
+    def _p2p(self) -> P2PLink:
+        """The P2P link; :class:`UnsupportedError` on another link (:meth:`_require_p2p`)."""
+        return self._require_p2p("a P2P-only operation")
+
+    def _require_media(self, what: str) -> None:
+        """Raise :class:`UnsupportedError` naming the media request ``what`` when the
+        session's link carries no media (:attr:`carries_media`)."""
+        if not self.carries_media:
+            raise UnsupportedError(f"{what} is not sent over this station's WebRTC link")
+
+    def _require_p2p(self, what: str) -> P2PLink:
+        """The P2P link, else :class:`UnsupportedError` naming ``what``: the session's link
+        is another one (WebRTC), where only the link-neutral requests run."""
+        if self._p2p_link is None:
+            raise UnsupportedError(f"{what} is not sent over this station's WebRTC link")
+        return self._p2p_link
+
+    def _result_slot(self) -> int:
+        """The P2P link's latest RSA result slot (:meth:`~.link.P2PLink._send_request`);
+        0 on another link, which has none."""
+        return 0 if self._p2p_link is None else self._p2p_link._result_slot
+
+    def _prepare_connect(self) -> None:
+        """Before each link connect: end the old connection's requests and media clock."""
+        self._teardown("reconnecting")
+        self._media_slot.rx_at = 0.0
+
+    def _link_up(self, identity: CommandIdentity) -> None:
+        """The link is up: its commands name ``identity`` (see :class:`~.link.LinkHost`)."""
+        self._creds = identity
+        self._account_mismatch_reported = False  # a new connection may report it again
+
+    def _link_name(self) -> str:
+        """The link's name in log lines."""
+        return "P2P" if self._p2p_link is not None else "WebRTC"
+
+    def _resends_commands(self) -> bool:
+        """Whether a command with neither a receipt nor a transport ACK after
+        :data:`COMMAND_RESEND_AFTER` is sent again: on P2P only (the WebRTC link's KCP
+        retransmits by itself, so a second send would be a second command)."""
+        return self._p2p_link is not None
+
+    def _plain_frame(self, frame: Frame) -> bool:
+        """Whether ``frame``'s payload is its plaintext: an RSA session's clear frame, or
+        any frame of a link that opens frames itself (:attr:`StationLink.plain_frames`)."""
+        return self._link.plain_frames or self._keys.plain_rsa_frame(frame)
 
     def _raise_if_closed(self) -> None:
         if self._closed:
             raise StationUnreachableError("session closed")
 
-    def _require_creds(self) -> P2PCredentials:
+    def _require_creds(self) -> CommandIdentity:
         if self._creds is None:
             raise CommunicationError("session credentials not loaded")
         return self._creds
+
+    def _require_p2p_creds(self) -> P2PCredentials:
+        """The P2P link's credentials (:meth:`_require_creds`); :class:`UnsupportedError`
+        on another link, whose identity carries no keys."""
+        creds = self._require_creds()
+        if not isinstance(creds, P2PCredentials):
+            raise UnsupportedError("this station's WebRTC link holds no P2P keys")
+        return creds
 
 
 def _session_budget(value: object) -> int:
@@ -3841,6 +4137,10 @@ def _raise_for_code(command: int, code: int) -> None:
     """Raise the :func:`_rejection` of a non-zero result code."""
     if code != 0:
         raise _rejection(command, code, ECB_RESULT_CODES.get(code, ""))
+
+
+_RECEIPT_RESULT: Final = object()
+"""A ``receipt_result`` command's waiter result: receipt code 0 ended the wait."""
 
 
 def _raise_waiter_error(waiter: _Waiter) -> None:

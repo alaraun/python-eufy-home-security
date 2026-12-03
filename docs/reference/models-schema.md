@@ -1,7 +1,7 @@
 # Settings files (schema v3)
 
 `src/eufy_home_security/devices/data/models/<PN>.json` holds one file per product
-code (166). Each file lists the model's settings, as the vendor's thing description (TD)
+code (168). Each file lists the model's settings, as the vendor's thing description (TD)
 declares them, with the write and read codecs the vendor's handler
 (`<PN>Handle.mix.js`) gives. `scripts/gen_models.py` generates the files and
 `INDEX.json` beside them, `{"schema_version": 3, "codes": [...]}`: the sorted product
@@ -37,7 +37,7 @@ are 1-space-indented JSON with a trailing newline, and a re-run gives the same b
 | `access` | `rw`: the handler has a value-dependent write. `ro`: it has none, or the setting is a status the eufy app only reads (`hb_keypad_is_password_set`, `device_back_screen_connect_status`). The handler's write is probed for every property, whatever the TD's `access_mode` declares (the app does not check it before writing); a property the TD does not declare writable (no `W`) is `rw` only in a context where its write also gives a `read`: getProperty returns the written value (the motion light switch `motion_actived_light_switch` of a T8420), or the setting is an enum read by the inverse of its write (`read` below), or an `object` setting the handler reads from the value its write stores (*Object writes*). A handler write the eufy app does not send is `ro` (*Write routing*) |
 | `write` | Recipe template (base context, below) |
 | `write_table` | `{"<value>": recipe}` when the recipe's shape depends on the value. It replaces `write` |
-| `read` | `{"param": <id>, "map": null}`: the parameter's value is the public value's string form. An `object` read may carry `members` instead (*Object writes*). `{"param": <id>, "map": {"<param value>": <public value>}}`: decode through the map. Either may carry `view` or `span` (below). `fallback` (an enum's value): any reported value outside the values reads as it, as the eufy app's screen shows it (the recording type `device_recording_type` reads `3`, Continuous); writing a value outside the values is still refused. `null`: not readable. The generator takes it from the handler's getProperty of each written value; for a setting without a write, from the one parameter the handler fills it from (located once, in the base context: the parameter ids the handler's code names are held at two values, in ascending and in descending order, and the property is read back by name, else by command id), held at each value's string form. Such a read carries `"no_default": true`: unreported, the setting reads None, never its `default`. It stays `null` when several parameters decide the value (in either order, or together), when a bool does not read as a boolean for every value held (`"2"` too), or when an open kind (`string`, `other`) does not read a multi-digit number and a JSON object back unchanged; an `other` is also read as a number when each integer text reads back as that integer, the JSON object does not read as another structure, no other property reads its parameter and its own write, if any, stores the number as is (a property that reads one field of a JSON value stays `null`; reading such fields is not described). An enum whose getProperty does not return the written value, but whose write stores every value as its own parameter value (no failed conversion such as `NaN`), is read by the inverse of the write unless a per-view read decodes it: the value read is the one the client wrote. A setting without a write that getProperty fills from its located parameter as an object of booleans (or its JSON text, each member named once) is read as that parameter's mask, `kind` `flags`: held at 0 every member is off, held at each single bit below 2^32 at most one member is on, each member is on for exactly one bit, and held at the OR of those bits every member is on (a status compared with each bit's value fails this); `flags` maps each member to its bit, the TD's domain (`default`, `values`, a `bool` kind) is dropped. A smoke sensor's status reads so (e.g. the Smoke Sensor E10 `sensor_smoke_status`, from 1823). The eufy app's own display of the watermark setting (T8414, T8440, T8442) differs from it |
+| `read` | `{"param": <id>, "map": null}`: the parameter's value is the public value's string form. An `object` read may carry `members` instead (*Object writes*). `{"param": <id>, "map": {"<param value>": <public value>}}`: decode through the map. Either may carry `view` or `span` (below). `fallback` (an enum's value): any reported value outside the values reads as it, as the eufy app's screen shows it (the recording type `device_recording_type` reads `3`, Continuous); writing a value outside the values is still refused. `null`: not readable. The generator takes it from the handler's getProperty of each written value; for a setting without a write, from the one parameter the handler fills it from (located once, in the base context: the parameter ids the handler's code names are held at two values, in ascending and in descending order, and the property is read back by name, else by command id), held at each value's string form. Such a read carries `"no_default": true`: unreported, the setting reads None, never its `default`. It stays `null` when several parameters decide the value (in either order, or together), when a bool does not read as a boolean for every value held (`"2"` too), or when an open kind (`string`, `other`) does not read a multi-digit number and a JSON object back unchanged; an `other` is also read as a number when each integer text reads back as that integer, the JSON object does not read as another structure, no other property reads its parameter and its own write, if any, stores the number as is (a property that reads one field of a JSON value stays `null`; such a field is read only by `member` below). An enum whose getProperty does not return the written value, but whose write stores every value as its own parameter value (no failed conversion such as `NaN`), is read by the inverse of the write unless a per-view read decodes it: the value read is the one the client wrote. When the write stores every value inside a JSON object (its text or base64) instead, and exactly one member of each stored object holds the value's text form, which the handler's getProperty of that stored object also answers in the same member, the read is that member: `read.member` (*Member and zone reads*). A setting without a write that getProperty fills from its located parameter as an object of booleans (or its JSON text, each member named once) is read as that parameter's mask, `kind` `flags`: held at 0 every member is off, held at each single bit below 2^32 at most one member is on, each member is on for exactly one bit, and held at the OR of those bits every member is on (a status compared with each bit's value fails this); `flags` maps each member to its bit, the TD's domain (`default`, `values`, a `bool` kind) is dropped. A smoke sensor's status reads so (e.g. the Smoke Sensor E10 `sensor_smoke_status`, from 1823). The eufy app's own display of the watermark setting (T8414, T8440, T8442) differs from it |
 | `contexts` | What other contexts change (below); absent when every context sees the base entry |
 | `labels` | `{"<value>": "<title>"}` from the app's titles, else the cleaned TD description. The app's option titles of `working_mode_value`: `Standard` (EU), `Performance (beta)` (US) |
 | `section` | Always present: the UI section id, one of `devices/sections.py`'s `SETTING_SECTIONS`. Assigned by `scripts/gen_models_sections.py` from the app page the setting lives on, else the station rules (station models), else the identifier rules, else `other`; a variant has its primary's. Every context has the same section |
@@ -163,6 +163,36 @@ start + n, "startTime": start}` as the value whose stored member is `n`, for eac
 them and two starts. Whether a device clears the
 record when the time runs out is not known; until it does, the read gives the duration
 chosen, not the time left.
+
+### Member and zone reads
+
+`read.member` (`{"param": <id>, "map": null, "member": "<name>"}`) reads one member of a
+parameter the device stores as a JSON object (its text or base64): the member's value
+(text as is, a number or bool as its JSON text) through `map`, and a plain value that is
+no object is read as before. A missing member reads unknown.
+
+`read.zone` (`{"param": <id>, "map": null, "zone": {"angle": <1-8 or null>}}`) reads a
+radar zone (`devices.radar_zones`, [commands.md § Radar zone](../protocol/commands.md#radar-zone)):
+an angle's distance, or for `null` the Standard distance (the one the eufy app's screen
+shows, its fourth angle's). An unreported or unreadable zone reads as the default zone,
+as in the app. Its write sends the stored zone with that one distance changed (below).
+`"zone": {"mode": true}`, on an `enum` of the zone's modes (0 Standard, 1 Advanced),
+reads the zone's mode as the app's mode list shows it: Standard for an empty or
+unreadable zone (no JSON object, a row or mode that is no integer) or one without a mode,
+a mode past the list its last one (Advanced).
+
+The generator gives a radar mode these distance settings where its title file's
+`radar_zones` input names the mode (`{mode: {standard, advanced, labels, source}}`) and
+the mode's write sends the whole zone (a sub-command whose body is `block_list` and
+`model`, updating the same parameter, in every context): the `standard` property, when
+the thing description declares it, becomes the Standard distance, and the `advanced`
+property, kept as the description gives it, gets one setting per angle,
+`<advanced>_angle_a` … `_angle_h`. Each is an `enum` 1-5 with `applies_when` the mode
+(Standard 0, Advanced 1), its default the default zone's (3), shown where the mode is.
+The mode itself is read from the zone (`"zone": {"mode": true}`), its default the default
+zone's (Standard), so an unreported zone reads Standard and the Standard distance applies
+(the T8213 radar mode, 2705). Any other shape of the rule or the mode's write, or a mode
+read from another parameter or with other values, fails the model.
 
 ### Object writes
 
@@ -299,6 +329,7 @@ Recipe templates are the handler's recipe with the value positions replaced:
 | `{"$or": [slot, constant]}` | The slot's rendering, or the constant when the value lacks the slot's member |
 | `"$account_id"` | The owner's account id, filled when the frame is sent (a JSON-text frame's body) |
 | `"$v:b64json"`, `"$v.<member>:b64json"` | Base64 of the value's (or member's) compact JSON text: no blanks, members in order, non-ASCII kept, an integral number without a fraction. That is `JSON.stringify`'s text when no key is an integer (JavaScript lists such keys first), every integer lies within ±2^53 and every fraction between 1e-4 and 1e16 in magnitude; other values give the same JSON value spelled differently. In the bundled files this form is only a parameter-cache `update`, so such a difference changes the local copy until the next dump, never what is sent |
+| `{"$zone": {"param": <id>, "angle": <1-8 or null>}}` | The radar zone the device stores in `<id>` (the default zone when it is not reported) with the value as the distance at `angle`, or at every angle for `null`, its mode kept: `{"block_list": [...], "model": m}`. Only as the whole `params`, or inside `$jsontext` for the parameter-cache `update`. The value is 1-5 |
 | `"$param:<id>:int"`, `"$param:<id>:str"` | The device's current value of parameter `<id>`, as an int or as the string. A leaf the handler fills from the device's parameters: null in every sweep (the parameter absent) and that value with the parameter set to two values the file's writes give it. A T8170's 2731 write sends `"mode": "$param:6243:int"` |
 
 `write_table` uses the same forms. Volatile keys (`transaction`,
@@ -312,7 +343,7 @@ Recipe templates are the handler's recipe with the value positions replaced:
 |---|---|
 | `no handler write path` | The TD declares the property writable, but setProperty gives no recipe |
 | `handler ignores the value` | Every value gives the same recipe |
-| `handler rejects the probed values` | The handler threw or returned an error for every probe |
+| `handler rejects the probed values` | The handler threw or returned an error for every probe (also a write that reads a stored parameter the probe device lacks; see the regeneration how-to) |
 | `handler rejects some values` | Some domain values give no recipe |
 | `handler transforms the value` | A string/other value is encoded (e.g. base64 JSON), not placed |
 | `handler expects a structured value` | The recipe shape depends on a free-form value |
@@ -387,6 +418,16 @@ product code and turns each entry into a `Setting`:
 | `flags`, `bit` | `flags` (member → bits), `bit` |
 | `flag_meanings` | `flag_meanings` (member → `SettingMeaning`), empty when absent |
 
+A setting whose write merges into a stored value (`Setting.stored_params`: a `$zone`
+write's radar zone) is written through `Station.async_set_setting`, which reads those
+parameters fresh and passes the ones the device reports in `WriteContext.params`; one it
+does not report stands for its default, as in the eufy app. When the fresh read does not
+report the device at all, it raises `CommandNotAppliedError` and sends nothing.
+`Setting.encode` without them starts from the default zone. `Station.async_set_setting`
+and `Station.async_set_flag` run writes of one parameter on one device one after the
+other (from the fresh read to the reply), so two in flight never start from the same
+read.
+
 A `bit` setting's `encode` refuses: write it through `Station.async_set_setting`, which
 reads the current mask fresh, moves the one bit (`Setting.mask_with`) and sends the
 whole mask (`Setting.encode_mask`), and refuses when the mask cannot be read. A `flags`
@@ -457,7 +498,7 @@ Run it on the full corpus after changing the generator. The handler's replies ar
 a private answer store, so a run whose driver jobs were asked before replays them
 without running the handler ([regenerate-models.md § The answer store](../how-to/regenerate-models.md#the-answer-store)).
 
-Tests that need only committed files check the schema of all 166 files and the v1
+Tests that need only committed files check the schema of all 168 files and the v1
 reference. The `--check` test runs on three models and skips without Node of the pinned
 major or the cache.
 When and how to regenerate: [how-to/regenerate-models.md](../how-to/regenerate-models.md).

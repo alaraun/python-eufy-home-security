@@ -532,9 +532,11 @@
    "access": "ro",
    "default": false,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -823,7 +825,7 @@
     "0": "Human Recognition",
     "1": "Human Detection",
     "2": "Vehicle Detection",
-    "3": "Vehicle Detection",
+    "3": "Pet Detection",
     "4": "All Other Motions",
     "7": "Vehicle Recognition"
    },
@@ -867,31 +869,14 @@
    "default": false,
    "kind": "bool",
    "page": "FirstUseFamiliarFace",
-   "read": {
-    "map": {
-     "{\"device_agree_face_recognition_switch\":0}": false,
-     "{\"device_agree_face_recognition_switch\":1}": true
-    },
-    "param": 6498
-   },
+   "read": null,
    "role": "setting",
    "section": "detection",
    "shown": "page",
    "write": {
-    "cmd": 1350,
-    "subCmd": 6498,
-    "params": {
-     "device_agree_face_recognition_switch": "$v:int"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 6498,
-     "paramValue": {
-      "$map": {
-       "false": "{\"device_agree_face_recognition_switch\":0}",
-       "true": "{\"device_agree_face_recognition_switch\":1}"
-      }
-     }
+    "storeToLocal": true,
+    "localParams": {
+     "device_agree_face_recognition_switch": "$v"
     }
    }
   },
@@ -1290,7 +1275,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -1452,12 +1436,11 @@
     }
    }
   },
-  "device_packages_live_check_swich": {
+  "device_packages_live_check_switch": {
    "access": "rw",
    "control": "switch",
    "default": false,
    "kind": "bool",
-   "page": "PackageLiveCheckAssistance",
    "read": {
     "map": {
      "": false,
@@ -1468,7 +1451,6 @@
    },
    "role": "setting",
    "section": "detection",
-   "shown": "page",
    "write": {
     "cmd": 1350,
     "subCmd": 2714,
@@ -2303,7 +2285,7 @@
     },
     "param": 2730,
     "view": {
-     "by": 6243,
+     "by": "cur_mode",
      "map": {
       "0": 0,
       "1": 8,
@@ -2333,7 +2315,7 @@
        "10": 3
       }
      },
-     "mode": 0,
+     "mode": -1,
      "primary_view": 0,
      "channel": "$channel"
     },
@@ -3043,7 +3025,7 @@
   },
   "player_model_config": {
    "access": "ro",
-   "default": "{\"style\":{\"spotlight_switch\":\"v1\"},\"position\":{\"Live\":[\"media_record#F#1\",\"media_screenshot#F#2\",\"event_device_intercom#F#3\",\"play_quickresponse#F#4\",\"video_playback#G#1\",\"spotlight_switch#G#2\",\"live_streaming_resolution#G#3\"]},\"config\":{\"switchLandscape\":\"watch_view_mode\",\"SingleResolution\":\"16:18\"}}",
+   "default": "{\"style\":{\"spotlight_switch\":\"v1\"},\"position\":{\"Live\":[\"media_record#F#1\",\"media_screenshot#F#2\",\"event_device_intercom#F#3\",\"play_quickresponse#F#4\",\"video_playback#G#1\",\"spotlight_switch#G#2\",\"live_streaming_resolution#G#3\"]},\"config\":{\"switchLandscape\":\"watch_view_mode\",\"SingleResolution\":\"4:3\"}}",
    "kind": "string",
    "read": null,
    "role": "diagnostic",
@@ -3297,8 +3279,8 @@
    "read": {
     "map": {
      "": 2,
-     "Mg==": 2,
-     "Mw==": 5
+     "2": 2,
+     "3": 5
     },
     "param": 2731,
     "view": {
@@ -3346,17 +3328,16 @@
        "2": 2
       }
      },
-     "channel": "$channel",
-     "mode": 0,
-     "primary_view": 0
+     "mode": -1,
+     "primary_view": -1
     },
     "update": {
      "needUpdate": true,
      "cmd": 2731,
      "paramValue": {
       "$map": {
-       "5": "Mw==",
-       "2": "Mg=="
+       "5": "3",
+       "2": "2"
       }
      }
     }
@@ -3376,9 +3357,9 @@
    "read": {
     "map": {
      "": 2,
-     "MA==": 0,
-     "Mg==": 2,
-     "Mw==": 5
+     "0": 0,
+     "2": 2,
+     "3": 5
     },
     "param": 2731,
     "view": {
@@ -3410,18 +3391,17 @@
        "2": 2
       }
      },
-     "channel": "$channel",
-     "mode": 0,
-     "primary_view": 0
+     "mode": -1,
+     "primary_view": -1
     },
     "update": {
      "needUpdate": true,
      "cmd": 2731,
      "paramValue": {
       "$map": {
-       "0": "MA==",
-       "5": "Mw==",
-       "2": "Mg=="
+       "0": "0",
+       "5": "3",
+       "2": "2"
       }
      }
     }
@@ -3903,7 +3883,6 @@
    "contexts": [
     {
      "entry": {
-      "note": null,
       "read": {
        "map": {
         "": false,
@@ -3911,6 +3890,17 @@
         "1": true
        },
        "param": 1704
+      },
+      "write": {
+       "cmd": 1704,
+       "params": {
+        "status": "$v:int"
+       },
+       "update": {
+        "needUpdate": true,
+        "cmd": 1704,
+        "paramValue": "$v:str"
+       }
       }
      },
      "names": [
@@ -3928,52 +3918,31 @@
       "T7000",
       "T9000"
      ]
-    },
-    {
-     "entry": {
-      "note": null,
-      "read": {
-       "map": {
-        "": false,
-        "0": false,
-        "1": true
-       },
-       "param": 1019
-      },
-      "write": {
-       "cmd": 1350,
-       "subCmd": 1019,
-       "params": {
-        "status": "$v:int"
-       },
-       "update": {
-        "needUpdate": true,
-        "cmd": 1019,
-        "paramValue": "$v:str"
-       }
-      }
-     },
-     "names": [
-      "standalone"
-     ]
     }
    ],
    "control": "switch",
    "default": true,
    "kind": "bool",
-   "note": "round trip does not return the written value",
-   "read": null,
+   "read": {
+    "map": {
+     "": false,
+     "0": false,
+     "1": true
+    },
+    "param": 1019
+   },
    "role": "setting",
    "section": "picture",
    "shown": "page",
    "write": {
-    "cmd": 1704,
+    "cmd": 1350,
+    "subCmd": 1019,
     "params": {
      "status": "$v:int"
     },
     "update": {
      "needUpdate": true,
-     "cmd": 1704,
+     "cmd": 1019,
      "paramValue": "$v:str"
     }
    }
@@ -4088,13 +4057,44 @@
    ]
   },
   "watch_view_mode": {
-   "access": "ro",
-   "kind": "string",
-   "note": "handler ignores the value",
-   "read": null,
+   "access": "rw",
+   "control": "select",
+   "default": 12,
+   "kind": "enum",
+   "labels": {
+    "12": "Enjoy Mode",
+    "2": "PIP Mode, top left",
+    "3": "PIP Mode, top right",
+    "4": "PIP Mode, bottom left",
+    "5": "PIP Mode, bottom right"
+   },
+   "read": {
+    "map": null,
+    "param": 6243
+   },
    "role": "setting",
    "section": "picture",
-   "shown": "page"
+   "shown": "page",
+   "values": [
+    2,
+    3,
+    4,
+    5,
+    12
+   ],
+   "write": {
+    "cmd": 1350,
+    "subCmd": 6243,
+    "params": {
+     "video_type": "$v",
+     "restore": 1
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6243,
+     "paramValue": "$v:str"
+    }
+   }
   },
   "watermark_set": {
    "access": "rw",
@@ -4149,9 +4149,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T8214Handle.mix.js",
-  "handler_date": "2026-09-09",
-  "td_version": 196
+  "app_version": "6.1.40",
+  "handler": "d5367575-4a46-4dbc-9a60-fb41cb3f8ee8_T8214Handle.mix.js",
+  "handler_date": "2026-11-25",
+  "td_version": 212
  }
 }

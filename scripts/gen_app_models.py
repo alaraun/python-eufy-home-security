@@ -1,6 +1,7 @@
 """Generate ``src/eufy_home_security/devices/app_models.py`` from the eufy app's product tables.
 
-Four source files of the eufy Security app (build ``--app-version``) name the products:
+Four source files of the eufy Security app (the build ``scripts/data/app_version.json``
+names, or ``--app-version``) name the products:
 the device configuration (``device_configuration.json``: per product code its parent in
 a category tree, ``T8162`` → ``BatteryCamera`` → ``Camera`` → ``Base``), the model
 constants (one ``String`` constant per serial prefix, e.g. ``CAMERA2C = "T8113"``), the
@@ -23,7 +24,7 @@ committed module.
 Runs on a maintainer host (the app's code is not shipped):
 
     gen_app_models.py --device-config FILE --constants FILE --type-map FILE
-                      --device-types FILE --station-check FILE --app-version V
+                      --device-types FILE --station-check FILE [--app-version V]
                       [--out FILE] [--check] [--allow-shrink]
 
 It refuses (exit 1, nothing written) when the inputs give no rows or no station prefix,
@@ -40,6 +41,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "app_models.py"
+# the app build every generator's inputs come from: scripts/data/app_version.json
+DEFAULT_APP_VERSION = json.loads(
+    (ROOT / "scripts" / "data" / "app_version.json").read_text(encoding="utf-8")
+)["app_version"]
 #: The share of ``--out``'s rows a run must keep without ``--allow-shrink``.
 SHRINK_MARGIN = 0.9
 PREFIX = re.compile(r"T[0-9A-Z]{4}")
@@ -277,7 +282,9 @@ def main(argv: list[str] | None = None) -> int:
         "--station-check", type=Path, required=True, help="the app's station check source"
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--app-version", required=True, help="the app build the inputs are from")
+    parser.add_argument(
+        "--app-version", default=DEFAULT_APP_VERSION, help="the app build the inputs are from"
+    )
     parser.add_argument("--check", action="store_true", help="compare with --out, write nothing")
     parser.add_argument(
         "--allow-shrink", action="store_true", help="write even when rows drop beyond the margin"

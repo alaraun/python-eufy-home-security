@@ -174,7 +174,7 @@ provides where it lives.
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
-| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`. The member's e-mail and phone, MAC addresses and the rest never reach the store | only on `async_discover(refresh=True)`; an entry stored with more fields is reduced on load |
+| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`), dropped once a station of the client or another account serves the lock, or the inclusion leaves it (or the station it is paired to) out. The member's e-mail and phone, MAC addresses and the rest never reach the store | on every device-list fetch (`async_discover(refresh=True)`, the cloud-state refresh, the session probe, a firmware or owner-id refresh), which keeps a lock's kept state while the lock is listed (the newer of it and the fetched copy); the kept state also when it changes; an entry stored with more fields is reduced on load |
 | `push` | FCM credentials, the registered token, recent push ids and guard-mode times | on push start; delivery state written at most 30 s after it changes, and on close |
 | `refresh_attempts` | when the owner id (account-wide) and each station's cipher key were last force-fetched | with those fetches |
 | `throttle` | hold-off end times (requests, logins) and recent login attempts | when the cloud throttles, and on every login |
@@ -304,12 +304,34 @@ the integration is the device list:
   cleanup that must also see devices eufy stopped listing waits for `"fetched"`.
   `eufy.listed_devices` maps every serial of that list to its `CloudDevice`: built
   stations, stations served elsewhere, remote stations, paired and skipped devices.
-- A refresh adds new stations and updates the stations already built: each station's
-  own record (`station.device`, firmware included) and its paired devices. When a
-  station's devices change it emits `DevicesChanged(station_sn, added,
-  removed, moved)` (serials): reload the entry on it, and never diff device lists in the
-  integration. A refresh that changed nothing emits nothing. A discovery after the first
-  that built a station, or whose list no longer names a built one, emits
+  `eufy.unserved_devices` names the ones no built station serves, with what serves each
+  ([Locks](#locks)).
+- A refresh adds new stations and updates the stations already built: each station's own
+  record (`station.device`, firmware included) and its paired devices. When a station's
+  devices change it emits `DevicesChanged(station_sn, added, removed, moved, firmware)`
+  (serials): reload the entry on it, and never diff device lists in the integration. A
+  refresh that changed nothing emits nothing, and the list a station is built from emits
+  nothing either. `firmware` names the devices kept in the list, and the station itself,
+  whose record lists another main or second firmware (`main_sw_version`,
+  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`,
+  below), which runs while the client runs a station or keeps a lock no station serves,
+  applies its list to the built stations the same way, so a paired device added, removed,
+  moved or updated to new firmware arrives within the interval without a discovery; a
+  station that appears in or leaves the list waits for the next `async_discover()`. The
+  firmware-dependent calls answer from these records, so re-read them on a
+  `DevicesChanged` with `firmware` (a reload does): `live_support`,
+  `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
+  `quick_response_support`, `quick_response_list_support`, `config_support`,
+  `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
+  `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
+  lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
+  station, `served_by` `mqtt`; a device of a remote station) whose record lists another
+  firmware emits `DevicesChanged` with its own serial as `station_sn` and in `firmware`,
+  after the stations' own events, from a discovery and, while that refresh runs, from the
+  cloud-state refresh (not for a device another account serves or one of a station the
+  inclusion leaves out; an account with only remote stations gets it from a discovery):
+  reload on it the same way; its `lock_control` answers from that record. A discovery
+  after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
@@ -452,7 +474,13 @@ A normal HA restart performs no login and no device fetch: `async_login()` and
 station identities and cipher keys. The same holds during a eufy cloud outage or a
 throttle: every entity is built and local control works. Only the FCM push needs the
 cloud to be answering when it starts; `async_start()` logs that failure instead of
-raising, so call it again later to retry the push.
+raising, so call it again later to retry the push. One exception: for a lock no station
+of the client serves (a Wi-Fi lock) the cached list keeps its last state (the last
+reading taken: the fetched copy, a push, its MQTT status report), so `lock_state` reads
+it at once, and `async_start(p2p=True)` starts one device-list fetch to replace it, as
+the eufy app shows its kept record and refreshes its list when it starts. That fetch runs
+beside the stations' start, not before it: a slow or unanswering cloud delays no station
+and does not hold up `async_start()` (see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -527,7 +555,8 @@ the flow before the user enables one.
 - Store the answer as `entry.options["stations"] = {serial: "local" | "remote"}` and pass
   it back as `EufySecurity(stations={sn: Reach(value) for sn, value in …})`. A station
   missing from it is left out: the library builds nothing for it, does not claim it
-  from other accounts, and drops its push events.
+  from other accounts, and drops its push events; a lock paired to it keeps no state and
+  takes no command on this entry (`served_by` `none`).
 - Then the network step, for the local stations only.
 
 **Options flow:** the same step, run again with a fresh `async_station_choices()`.
@@ -542,6 +571,10 @@ the DHCP reservation and fixed address recommended in the network section.
 - Build entities from `eufy.stations` (full) and `eufy.remote_stations` (devices,
   event entities, and a read-only guard-mode sensor that stays unknown until the first
   push).
+- To act on a device by serial, take its station from `eufy.station_for(device_sn)`: the
+  station whose serial it is (a HomeBase, a standalone camera) or that has it paired; None
+  for a device no station of `eufy.stations` is or serves (a remote station's, or before
+  discovery).
 - Never demote a local station on its own: an unreachable one keeps its supervisor
   reconnecting and gets a repair issue (see the network section).
 - A remote station that answers a later probe (the options flow, or a periodic
@@ -720,10 +753,10 @@ A `DataUpdateCoordinator[StationState]` per station:
     a confirmed arm: `station.state` and the next `async_update()` carry the mode the
     station confirmed until a newer cloud snapshot or push reports another one.
     `await eufy.async_refresh_cloud_state()` fetches on request (a "refresh" button);
-    it also refreshes every other station's cloud copy of its settings (see **State**
-    below). The same interval keeps that copy fresh for every station, battery or not,
-    and a station without a copy yet (a list cached by an older version) is fetched once
-    at start.
+    it also refreshes every other station's cloud copy of its settings and its paired
+    devices (see **State** below). The same interval keeps that copy fresh for every
+    station, battery or not, and a station without a copy yet (a list cached by an older
+    version) is fetched once at start.
   - Every command (arm, a setting, a snapshot) **wakes the camera first**: the library
     fetches its device session key (DSK, cached ~1 h) and pokes its rendezvous servers
     so it punches back over the LAN, then connects — the same path the eufy app uses. A
@@ -808,7 +841,7 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
 |---|---|
 | Home Assistant itself (`async_set_guard_mode`) | yes, verified (HomeBase 3, fw 3.8.7.4) |
 | another P2P client on the LAN (the CLI, another integration) | yes, a separate session saw it (fw 3.8.7.4) |
-| the eufy app | yes, verified (fw 3.8.7.4, app 6.1.00): each app arm and disarm reached the library's sessions within a second |
+| the eufy app | yes, verified (fw 3.8.7.4, eufy app): each app arm and disarm reached the library's sessions within a second |
 | a schedule | yes, verified: each slot boundary reports the **slot's** mode (see below) |
 | the keypad, a key fob | **not verified** |
 
@@ -1143,6 +1176,18 @@ A closed session (`async_close`) never reconnects on its own — build a new
   address a setting with `device_sn=station.serial` (or no target): the library renders
   it for the camera's own channel.
 
+  A write that merges into a value the device stores (a radar doorbell's zone: the T8213
+  `detection_radar_sensitivity_standard` and `detection_radar_sensitivity_advanced_angle_a`
+  … `_h`, enums 1-5 applying in the mode `detection_radar_mode` names) reads that value
+  fresh first and changes only its own part, as the app does; a mode switch resets the
+  distances to the default zone, so refresh them after one ([commands.md § Radar
+  zone](../protocol/commands.md#radar-zone)). The mode reads Standard for an empty or
+  unreadable zone, as the app shows it (unreported: its `default`, Standard, on a standalone
+  doorbell). When the station's fresh read does not report the device, the write raises
+  `CommandNotAppliedError` and sends nothing. Writes of one parameter on one device (two
+  angles, a mode switch, two bits of one mask) run one after the other, so an automation may
+  send them at once. Declared, not tested on hardware.
+
   **Per-mode actions** — "sound the siren in Away", "notify in Home" — are bits of a
   per-mode action mask: each camera has `camera_action_away`, `camera_action_home` and
   `camera_action_custom_1`…`_3`, each doorbell `doorbell_action_<mode>`, each sensor
@@ -1269,6 +1314,12 @@ A closed session (`async_close`) never reconnects on its own — build a new
       `emmc_used_percent`. Keep `serial` and `label` out of state and attributes: they
       identify the drive, and the label changes on every format.
     - an external disk (`storage.external`) only when it is not None.
+    - On a **T8040** (served over WebRTC) the record comes from its disk list
+      ([protocol/commands.md](../protocol/commands.md#disk-list-1307--11020-declared-app)):
+      per medium the sizes, `recordings_used_gib`, `temperature_c`, model and path;
+      `wear_percent`, `healthy`, `formatting` and the record-level figures read None
+      there, so the "skip a figure that reads None" rule above covers it. With several
+      disks it reports the first one.
     - On a **standalone camera** (a T8170, a T817L), `async_get_storage()` reads the
       camera's own medium (its built-in eMMC or its SD card) through its own query and
       returns a `StorageInfo` with only `storage.emmc` set (no `disk`); it **wakes a
@@ -1344,8 +1395,11 @@ A closed session (`async_close`) never reconnects on its own — build a new
       `DetectedEventsCounted` (1192) and `RecordedEventsCounted` (1193); see
       [camera activity counters](../protocol/events.md#camera-activity-counters-observed-not-individual-detections)
       for their timing and limitations.
-    - `siren_actions` (params 1509-1513): the raw per-mode siren action by `GuardMode`,
-      no named bits; attributes at most.
+    - `siren_actions` (params 1509-1513): per `GuardMode`, a bitmask of the paired
+      sirens the device's trigger sounds in that mode (bit = the siren's channel − 32 on a
+      HomeBase 2, − 16 elsewhere; [commands.md § Mode
+      actions](../protocol/commands.md#mode-actions-delays-and-schedule-app-writes-verified));
+      attributes at most.
   - Sensor or siren: `low_battery` (param 1601) is the device's own low-battery flag, a
     battery binary sensor beside `battery` (or alone, where `has_battery` is False). It
     does not follow `has_battery`. `pir_sensitivity_raw` (1609) is raw; the
@@ -1428,9 +1482,10 @@ values): `station.setting_in_use(key, device_sn)` is True for the member in use,
 for the others and None when the library cannot tell yet (no device list or state for
 the device, or an input it lacks such as the account's country). Enable by default the
 member in use and register the others disabled; on None, fall back to the primary. Ask
-again after a firmware update or a state change (`StationStateChanged`): the answer can
-change; leave alone an entity the user changed. A key not in `settings_for(device_sn)`
-raises `UnsupportedError`, as `setting()` does. The firmware it compares is the device
+again after a firmware update (`DevicesChanged` with `firmware`) or a state change
+(`StationStateChanged`): the answer can change; leave alone an entity the user changed.
+A key not in `settings_for(device_sn)` raises `UnsupportedError`, as `setting()` does.
+The firmware it compares is the device
 list's, the country the one the library logs in with (which can differ from the
 account's registered country), and a HomeBase 2-generation station's firmware is
 compared as listed: see [models-schema.md § Variants](../reference/models-schema.md#variants)
@@ -1633,7 +1688,7 @@ for an unknown id). All are exported from the package root.
 
 ### Models without a settings file
 
-The bundled files cover 166 product codes. For any other code of the account,
+The bundled files cover 168 product codes. For any other code of the account,
 `async_discover()` asks the cloud for its thing description, once on the first discovery
 and again on every `async_discover(refresh=True)`, in the same request as every other
 code. The request uses the cached cloud session and never logs in: without one, the
@@ -1692,46 +1747,89 @@ card) is a call on the station it is paired to, for every device the app offers 
 |---|---|---|
 | `device_alarms(device_sn)` | the offered choices (`DeviceAlarm.SOUND`, `LIGHT`, `SOUND_AND_LIGHT`), empty when none | — |
 | `device_alarm_default(device_sn)` | the choice the app preselects, None when none | — |
-| `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one) for 30 s (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
+| `device_alarm_test(device_sn)` | whether its alarm is an accessory's short alarm test (`DeviceAlarms.alarm_test` by the model and connect type `device_alarms` reads), False where `device_alarms` is empty; no I/O | — |
+| `async_trigger_device_alarm(device_sn, alarm=None)` | sounds `alarm` (default: the preselected one): 30 s on a camera, a siren accessory's alarm test (**alarm-affecting**) | `UnsupportedError` when the app offers the device no alarm, or not that choice |
 | `async_stop_device_alarm(device_sn, alarm=None)` | stops it (**alarm-affecting**) | as the trigger |
 | `device_alarm_on(device_sn)` | whether it is on (`True`/`False`), None before any report, where `device_alarms` is empty and for a paired device without a channel | — |
 
-The choices and requests come from the model's handler per connect type (generated
-data, [commands.md § Device siren](../protocol/commands.md#device-siren-declared-app));
-graded *declared (eufy app)*, not verified on hardware. Each returns
-`CommandOutcome.APPLIED` only once the station answered or its alarm frame shows the
-alarm in the asked state; otherwise as the station actions above. A serial that is
-neither the station nor paired to it gets `()` / None and `UnsupportedError`, as does
-an int choice that is no `DeviceAlarm`. For a
-siren entity per device: create it where `device_alarms(sn)` is not empty, `turn_on` →
+The choices and requests come from the model's handler per connect type (generated data,
+[commands.md § Device siren](../protocol/commands.md#device-siren-declared-app)); graded
+*declared (eufy app)*, not verified on hardware. Each returns `CommandOutcome.APPLIED`
+only once the station answered or its alarm frame shows the alarm in the asked state;
+otherwise as the station actions above. A serial that is neither the station nor paired to
+it gets `()` / None and `UnsupportedError`, as does an int choice that is no
+`DeviceAlarm`. For a siren entity per device: create it where `device_alarms(sn)` is not
+empty, whatever the device's kind (cameras, sirens and sensors alike;
+`device_alarm_test(sn)` marks the accessories whose alarm is the short test), `turn_on` →
 trigger, `turn_off` → stop, offer the choices as tones, and take `is_on` from
-`device_alarm_on(sn)`, refreshed on `DeviceAlarmChanged` and read again on (re)connect
-and on `StationStateChanged` (a device list change can move a device's channel).
+`device_alarm_on(sn)`, refreshed on `DeviceAlarmChanged` and read again on (re)connect and
+on `StationStateChanged` (a device list change can move a device's channel).
 
-`DeviceAlarmChanged(station_sn, device_sn, on, alarm, event_type, at)` is emitted once per
-transition, whoever sounded or stopped the alarm (this library, the eufy app, a
-detection, a timeout, a disarm); the state is set before it is emitted. `alarm` names the
-choice whose request sends the reported type (a manual alarm), None for a detection's
-siren and when off. A device counts as off before its first report, so the `[0, 0]`
-frames an arm or disarm sends emit nothing. The state comes from the frames the eufy app
-reads (declared: eufy app, not verified on hardware):
+`DeviceAlarmChanged(station_sn, device_sn, on, alarm, event_type, alarm_test, at)` is
+emitted once per transition, whoever sounded or stopped the alarm (this library, the
+eufy app, a detection, a timeout, a disarm), and once more, still on, when a siren frame
+takes over a running alarm test (below); the state is set before it is emitted.
+`alarm` names the choice whose request sends the reported type (a manual alarm), None
+for a detection's siren and when off. A device counts as off before its first report, so
+the `[0, 0]` frames an arm or disarm sends emit nothing. The state comes from the frames
+the eufy app reads (declared: eufy app, not verified on hardware):
 
-- a device whose alarm request is 1202 (most cameras behind a HomeBase): the
-  device-siren frame on its channel, as the app counts it down: on from an alarm type
-  with time left, off from an off type with none, other frames ignored; an on state
-  reads off by itself (`event_type` None) a little after its time left runs out
-  without an end frame, also across a dropped session. A parameter dump does not count;
+- a device whose alarm request is 1202 (most cameras behind a HomeBase) or an
+  accessory's 1826: the device-siren frame on its channel, as the app counts it down: on
+  from an alarm type with time left, off from an off type with none, other frames
+  ignored; an on state reads off by itself (`event_type` None) a little after its time
+  left runs out without an end frame, also across a dropped session. A parameter dump
+  does not count. On the channel of a model the app files as a sensor (the sirens and
+  sensors with an alarm, `frames_read_by_type`) the time left is not read: an alarm type
+  reads on (a siren an automation sounds, reported on a HomeBase 2: `event_type` 53,
+  `alarm_test` False) until the off frame on its channel or about 27 s
+  (`ACCESSORY_ALARM_WINDOW_S` plus the margin), and an off type reads off. An
+  accessory's alarm test also reads on from the receipt of this library's start (`alarm`
+  and `event_type` None, `alarm_test` True) until the station's off frame on its channel
+  (the test ended), the stop's receipt, or 15 s (`ALARM_TEST_EXPIRY_S`). The stop's
+  receipt ends only that test: an on state a siren frame set (an automation's alarm
+  sounding the accessory) stays on. A siren frame on during a running test (a station
+  alarm starting within the test's few seconds) takes the state over: it stays on and is
+  announced again with `alarm_test` False and the frame's `event_type`; a test started
+  while a frame holds the state on changes nothing;
 - a device whose alarm request is 1201 (a HomeBase's own serial, most standalone
   devices, a few devices behind a station): the station's alarm tone, which is
   `alarming` and `AlarmChanged`, with their rules (no countdown); every such device of
   the station changes with it.
 
 No `source` is given: a manual alarm from this library and from the eufy app send the
-same request and are reported by the same frame.
+same request and are reported by the same frame. `alarm_test` is True only for a change
+that comes from an accessory's alarm test this library sent (its receipts or its
+expiry): show such an on state as "alarm test running" (an attribute, an icon), not as
+"siren sounding". While the station is open the last event's `alarm_test` is the
+current one: keep it from each event (an event with `on` unchanged and `alarm_test` False
+is a station alarm taking the test over).
 
-A HomeBase's own serial is its station siren: the app offers sound, light and sound
-and light there, and all send the request of `async_trigger_alarm` (refused where that
-is). Do not create a second siren entity for it; the existing station siren covers it.
+A HomeBase's own serial is its station siren: it offers sound only where the app's
+choices all send the request of `async_trigger_alarm` (refused where that is); choices
+that send the same requests are offered once (the app lists each; the library offers
+one). Do not create a second siren entity for it; the existing station siren covers it.
+
+Accessories come through the same calls, for every station the app's data names
+(`DeviceAlarms.alarm_test`; per device `device_alarm_test(sn)`, the gate that tells an
+accessory's test from a camera-style alarm such as the T870G's, whatever the device's
+kind): they offer an alarm whose start is the accessory's alarm test (1826) and whose stop
+is the one its handler sends, the manual stop (1871) for the T8970 siren and the T8920
+water and freeze sensor, the device siren stop (61017) for the T90R0, T90G0 and T90S0.
+**The siren entity of an accessory is a short test, not an alarm:** `turn_on` sounds the
+app's alarm test of that accessory alone (about 5-6 s on a HomeBase 2 with a T8970,
+reported by a contributor, not verified by us), once, with no duration; the station ends
+it by itself. `turn_off` sends the accessory's stop, which ends only that test. Both calls
+return `DELIVERED` on the station's receipt, the app's result for these requests: treat it
+as success. A receipt with a non-zero code raises `CommandRejectedError`; an ACK without a
+receipt raises `CommandNotAppliedError` (not confirmed: do not retry in a loop). Show the
+entity's state from `device_alarm_on`, which covers the test as above.
+
+An alarm the station runs (the HomeBase's alarm, a camera's alarm, a mode's or an
+automation's alarm), even one that sounds the accessory, is not ended by the accessory's
+stop. Offer the station's stop for it: `async_stop_alarm()` (the station siren entity's
+`turn_off`), the camera's own `async_stop_device_alarm(camera_sn)` for a camera's alarm,
+or a mode change ([commands.md § Device siren](../protocol/commands.md#device-siren-declared-app)).
 
 A camera's on/off switch is the setting `camera_on_off` (bool, `True` = on) on every
 model whose handler writes it; write it with `async_set_setting("camera_on_off", on,
@@ -1783,22 +1881,39 @@ state. Whether this client can also lock and unlock it is per unit:
 `eufy.lock_control(device_sn)` answers from the lock's command route, firmware and cloud
 record, without a session or network, with `writable`, `path` (`station` or `mqtt`),
 `reason` (a text for the UI when not writable) and `guest`. A lock whose route is its
-station's session is writable only while this client runs that station. A lock on the
-MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
+station's session is writable only while this client runs that station. A lock on the MQTT
+path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
 [protocol/mqtt.md](../protocol/mqtt.md#which-devices)); `writable` does not follow the
-account's connection, so it holds while the account starts or after a failed start, and
-a command then raises `CommunicationError`. Give the `lock` entity lock and unlock where
-`writable`, and make it read-only otherwise.
+account's connection, so it holds while the account starts or after a failed start, and a
+command then raises `CommunicationError`. A lock paired to a station the inclusion leaves
+out is writable on neither path. Give the `lock` entity lock and unlock where `writable`,
+and make it read-only otherwise. The answer follows the lock's firmware: re-read it after
+a `DevicesChanged` whose `firmware` names the lock (a lock no built station serves gets
+one keyed by its own serial, see [Refreshing on purpose](#refreshing-on-purpose)). The
+account's connections are reported after `eufy.use_mqtt(account)` as
+`MqttConnectionChanged(connected, device_sns)`, once per change of one login scope's
+connection, naming exactly the locks whose connection changed (up: those the scope serves
+now; down: those its last up named); a lock of another scope is not named. None is emitted
+for the state the account already has when handed over, so read
+`account.client_for(sn).connected` then. Availability of an MQTT lock can follow it: set
+the serials in `device_sns` to `connected`, and leave the other locks as they are. Adding
+or removing a lock of a scope reconnects that scope with a new certificate (its locks
+`False`, then `True` within seconds), and a drop that reconnects within seconds also emits
+`False` then `True`; a short grace before marking a lock unavailable is the integration's
+choice, as for a station's `ConnectionChanged`.
 
 `await eufy.async_lock(device_sn)` / `async_unlock(device_sn)` send the command over that
 path and return the `LockState` once the lock reports the asked state, never on an
 acknowledgement ([protocol/locks.md](../protocol/locks.md#commands)). Before sending they
 raise `GuestAccessError` (the account is a guest of the lock), `UnsupportedError` (no
-route the library sends, no member record for the lock in the cloud's device list, or no
-cloud user id before the first login), `MqttAccountRequiredError` (an MQTT lock: call
+route the library sends, no member record for the lock in the cloud's device list, no
+cloud user id before the first login, or a lock paired to a station the inclusion leaves
+out), `MqttAccountRequiredError` (an MQTT lock: call
 `eufy.use_mqtt(account)` with the account's `EufyMqttAccount`), `CommunicationError`
-(the account runs no connection for the lock now: not started, starting or stopped) or
-`DeviceBusyError` (a command for that lock still waits). After sending they raise
+(the account runs no connection for the lock now: not started, starting or stopped),
+`ServedByOtherAccountError` (another account of this Home Assistant serves the lock,
+`served_by` `other_account` below; `err.account` names it, None while no account holds
+it) or `DeviceBusyError` (a command for that lock still waits). After sending they raise
 `CommandRejectedError` (`err.code`; -151 is a refused sequence number),
 `LockNotMovedError` (`err.state`: jammed or stopped between positions) or
 `DeviceTimeoutError`. Every one of them imports from
@@ -1866,23 +1981,78 @@ another state than the lock's last status or parameter report, dated no later th
 shown, but the two may have come in either order: until the reading takes its next report
 (another push of the same kind leaves the order unknown too), a lock or unlock command is
 sent even when the reading already is the asked state, and such a push does not confirm a
-command waiting for its state. So on a lock whose clock runs behind and that sends no report
-of its own after a command, the command can end unconfirmed (`DeviceTimeoutError`) though
-the lock moved, as the push that would confirm it is dated before the lock's last report.
-The lock's own status report is always taken; a parameter value is taken when it differs
-from the lock's last value (the last status report's code included), and also when it
-repeats but dates from after the push the state came from. So the next dump after a push
+command waiting for its state. So on a lock whose clock runs behind and that sends no
+report of its own after a command, the command can end unconfirmed (`DeviceTimeoutError`)
+though the lock moved, as the push that would confirm it is dated before the lock's last
+report. The lock's own status report is always taken; a parameter value is taken when it
+differs from the lock's last value (the last status report's code included), and also when
+it repeats but dates from after the push the state came from. So the next dump after a push
 replaces it, and `jammed`, which only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
 replaces a dated reading. Keep `state` (and `raw`) as attributes when the entity maps
-passage and privacy mode to unlocked and locked.
-A lock that no station of this client serves (a Wi-Fi lock without a P2P id is skipped,
-`SkippedDevice`) has no `station.lock_state`; the client keeps its reading
-(`eufy.lock_state`) from the device list's copy, pushes about it and, served through
-`use_mqtt`, its MQTT status reports, with `LockStateChanged.station_sn` None. A lock that
-is its own station takes its MQTT status reports into its station's reading.
+passage and privacy mode to unlocked and locked. A lock that no station of this client
+serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_state`) from
+the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
+reports, with `LockStateChanged.station_sn` None (none for a lock another account serves:
+`served_by` `other_account` below, nor for a lock paired to a station the inclusion leaves
+out). The cached device list keeps such a lock's last reading taken as its lock-state
+parameter (the fetched copy, or the newer push or MQTT status report written into it, as
+the eufy app writes each status into its record), so after a warm start `eufy.lock_state`
+reads it at once: `source` `cloud`, `observed_at` the value's time, and
+`eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
+starts one fetch of the list beside the stations' start (not awaited) when no list was
+fetched in this run, and the fetched copy replaces that state unless the kept one is newer;
+the loop then refreshes it every `cloud_state_refresh`
+seconds as it does a station's copy (also on an account without any station); an account
+without such a lock fetches nothing more at start. A cache written by an older version
+keeps no state for the lock: `lock_state` is None until that fetch. A lock that is its own
+station takes its MQTT status reports into its station's reading.
+
+`eufy.unserved_devices` lists the devices of the last discovery's list that no built
+station of this client serves, in list order, as `UnservedDevice(device, served_by)`
+(`device` the `CloudDevice`); `()` before the first discovery and after `async_close()`.
+`served_by` says what serves each one. The rules apply in this order: `other_account`,
+then a station left out by the inclusion and its devices (`none`, an MQTT lock paired to
+it included), then `mqtt`, then `remote`, else `none`:
+
+| `served_by` | the device | entities from this entry |
+|---|---|---|
+| `other_account` | another account of the process serves it: it is a lock the `mqtt` row would take, paired to no station this entry's account holds, whose claim another account holds, with the station it is paired to or by itself (below); or any other device whose station (or itself) is in `eufy.stations_served_elsewhere` | none: that account's entry builds them. This client keeps no lock state for such a lock (`eufy.lock_state` None, no `LockStateChanged`), drops its pushes and refuses its commands with `ServedByOtherAccountError` |
+| `mqtt` | a lock (graded `Capability.LOCK`) the MQTT selection serves ([protocol/mqtt.md](../protocol/mqtt.md#which-devices)) that is not in `skipped_devices`: a Wi-Fi lock without a P2P id, or one paired to a station that is not on the list, that another account holds without listing the lock (below), that the library does not build (WebRTC only without the WebRTC link, a P2P id that does not parse) or that is included as remote, or a lock that is itself a station included as remote | a `lock` entity on its own device (no station of this entry to link to), state from `eufy.lock_state` and `LockStateChanged` (`station_sn` None), lock and unlock per `eufy.lock_control`; a command needs `eufy.use_mqtt(account)` with a running `EufyMqttAccount` (the `mqtt` extra), else it raises `MqttAccountRequiredError` |
+| `remote` | its station (or itself) is included as remote (`eufy.remote_stations`) and it is no lock the `mqtt` row takes | as for the remote station's devices: cloud pushes only |
+| `none` | nothing: a device in `skipped_devices` (an MQTT device that is no lock, a chime, among them), or a station left out by the inclusion and its devices | none. This client keeps no lock state for a lock paired to a station left out (`eufy.lock_state` None), and `eufy.lock_control` says it is not writable, so its commands raise `UnsupportedError` |
+
+A lock paired to no station of the list (a Wi-Fi lock) that several accounts of one Home
+Assistant list is claimed like a station (`StationClaims`, [§ A station that several
+accounts can see](#a-station-that-several-accounts-can-see)): it reads `mqtt` on exactly
+one entry's client and `other_account` on the others. A lock paired to a station goes with
+that station when the account that holds the station's claim lists the lock too: that
+entry serves it, whichever entry discovered first, and the lock's owner account does not
+take it over. There the lock is one of the station's devices when the station is built,
+and an `mqtt` row on its own device when the station is included as remote; an entry that
+lists the lock but not the station, or does not build it (such as a station reached only
+over WebRTC without the WebRTC link), reads `other_account`. When the station's account
+does not list the lock (its HomeBase is shared to it without the lock), or nobody holds
+the station's claim (or the lock has no station), the lock is claimed by itself: the owner
+account's client (`CloudDevice.account_is_owner`) serves it, else the first to discover
+it. That includes an entry that lists the station too while another entry holds the
+station's claim: it reads `mqtt` for the lock and `other_account` for the station and its
+other devices. Build the `lock` entity on the entry where `served_by` is `mqtt`, and start
+that account's `EufyMqttAccount` for it; nothing on the others. A client that loses a
+lock it holds by itself (to the owner's account, or to the station's account once its
+list names the lock) reads `other_account` at once, and `on_change` asks for its reload.
+A client that holds the lock with its station (built or remote) and loses the station to
+the station's owner account keeps the station until its reload, as for any station
+([§ A station that several accounts can see](#a-station-that-several-accounts-can-see)),
+and with it the lock: until then another entry may serve the lock too. When the serving
+entry unloads or its device list no longer names the lock (or the station moves to an
+account that does not list the lock), the waiting entries are asked to reload and the next
+discovery hands the lock over. A lock or unlock command over MQTT still waiting on the
+client that loses the lock takes no more of the lock's reports and ends in
+`DeviceTimeoutError`, though the lock may have moved; the reload that follows shows the
+lock's state on the entry that serves it.
 
 ### Garage doors
 
@@ -1930,8 +2100,12 @@ a second command while one waits on the camera `DeviceBusyError`, a refused comm
 
 A camera has three image sources, described as data in `IMAGE_SOURCES`
 (`ImageSourceInfo`: `high_resolution`, `content_type`, `wakes_camera`,
-`needs_recording`, `typical_seconds`, `support`). Build the option labels and
-descriptions from it rather than restating them.
+`needs_recording`, `needs_media`, `typical_seconds`, `support`). Build the option labels
+and descriptions from it rather than restating them, and offer for a camera only the
+sources `station.image_sources(device_sn)` lists: a standalone device has no
+`TRIGGER_FRAME`, a camera without a live open no `LIVE`, and a station whose session
+carries no media (a WebRTC station link) neither of the two (`needs_media`). Another
+source raises `UnsupportedError` before anything is sent.
 
 | `ImageSource` | what | size | camera | typical |
 |---|---|---|---|---|
@@ -1997,8 +2171,9 @@ previous image on any failure. Never serve `video/hevc` or `video/h264` as the c
 image.
 
 **Other rules:**
-- **Offer what `station.image_sources(device_sn)` lists.** Behind a station it is all
-  three; a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
+- **Offer what `station.image_sources(device_sn)` lists.** Behind a station reached
+  over P2P it is all three, behind a station served over WebRTC `THUMBNAIL` alone (its
+  link carries no media); a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
   (its newest event still, through the event-count query) and `LIVE`, and
   `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
   per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
@@ -2075,9 +2250,9 @@ wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
 hardware does not override it. The grades read the firmware of the device list last
-applied: `async_discover()` takes the records of each built station and its paired
-devices, the cloud-state refresh (`async_refresh_cloud_state()`, also on its timer) the
-station's own record. A standalone camera's firmware, or a station's, which decides for
+applied: `async_discover()` and the cloud-state refresh (`async_refresh_cloud_state()`,
+also on its timer) take the records of each built station and its paired devices. A
+standalone camera's firmware, or a station's, which decides for
 its paired devices, can move a device onto WebRTC, so read the grades again after
 either; until one runs, the grade and the refusal follow the older firmware together.
 `profile_for_serial(...).support(
@@ -3126,6 +3301,60 @@ How the camera behaves during a view (T8170, see the
   reaches both, with no error and no size change; one leaving does not end the other's
   view.
 
+### Doorbell quick responses
+
+A doorbell's quick responses are the short recorded messages the eufy app's live view
+offers to play to a visitor ("We will be right there", the owner's own recordings). The
+library reads the list the doorbell holds and plays one by its id
+([commands.md § Quick responses](../protocol/commands.md#quick-responses-1350--6237-ecb-1706-declared-app)).
+Both are **declared** from the eufy app and not verified on hardware.
+
+```python
+evidence = station.quick_response_support(device_sn)  # play: Evidence
+listing = station.quick_response_list_support(device_sn)  # list: Evidence
+responses = await station.async_quick_responses(device_sn)  # tuple[QuickResponse, ...]
+station.quick_responses(device_sn)  # last list read, no I/O; None before
+await station.async_play_quick_response(device_sn, responses[0].voice_id)
+```
+
+`EufySecurity` has the same five calls by device serial
+(`client.quick_response_support(device_sn)`, …) on the station `station_for(device_sn)`
+names. For a device no station the client runs is or serves, the two support calls answer
+`UNKNOWN` with that reason and `quick_responses` None, as a station answers for a device
+not paired to it; the list and the play raise `UnsupportedError`. A `QuickResponse`
+carries `voice_id` (int), `name` and `path` (str or None).
+
+Which devices: create the controls where `quick_response_support` is not `UNKNOWN`. It is
+`DECLARED` where the device's thing description offers the play under this station and the
+library sends it as the device's handler does; `UNKNOWN` with the reason (`source`) for a
+device not paired here, a model without the action (cameras, older wired doorbells), a
+doorbell whose conditions name other stations or a newer station firmware than this one (a
+T8210 on its own gets none; behind a HomeBase 3 only from 3.8.2.8), a doorbell whose
+handler sends no play (the eufy app sends nothing either), or a device the eufy app reaches
+over WebRTC. A firmware update of the doorbell or its station can change the answer:
+re-read it after a `DevicesChanged` whose `firmware` names either (see
+[Refreshing on purpose](#refreshing-on-purpose) for when a list brings it and the other
+calls to re-read).
+`quick_response_list_support` is `UNKNOWN` also for a doorbell that holds no list (it
+plays by id only): offer no list there.
+
+| entity | created when | options / value | action | refreshed by | available |
+|---|---|---|---|---|---|
+| `select` "Quick response" (or a button per response) | `quick_response_support` and `quick_response_list_support` not `UNKNOWN` | `name` of each `QuickResponse` (the id as fallback), from `quick_responses()`; no current value (playing is an action) | `async_play_quick_response(device_sn, voice_id)` | `async_quick_responses` at setup and on demand (a "reload" button or when the options open); whether the query wakes a battery doorbell is not measured | the station's session is up |
+| service `play_quick_response(voice_id)` | `quick_response_support` not `UNKNOWN` | — | `async_play_quick_response` with any 32-bit id | — | as above |
+
+| error | when | HA |
+|---|---|---|
+| `QuickResponseUnsupportedError` (`reason`; an `UnsupportedError`) | the library sends nothing to this device (as the support grade says); nothing sent | `ServiceValidationError` with the reason |
+| `UnsupportedError`, otherwise | a device no station of this client serves (`EufySecurity` calls only); nothing sent | `ServiceValidationError` |
+| `ValueError` | a `voice_id` that is no 32-bit int; nothing sent | `ServiceValidationError` |
+| `CommandUnsupportedError` / `AccountRejectedError` / `CommandRejectedError` | the station refused the play (result code -103 / -104 / other) or the list query (receipt code) | `HomeAssistantError` naming the code |
+| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play, or no list within the command timeout | `HomeAssistantError`; retry later |
+
+A play returns when the station's result code is 0: the station took it. Nothing reports
+that the doorbell played it, so show no "played" state. A list the eufy app would show as
+empty (an entry without a usable id) reads as no responses, with one warning in the log.
+
 ### Arming groups
 
 The eufy app's Group Control arms or disarms several stations at once: a group is a
@@ -3226,9 +3455,10 @@ station.config  # the same, built from the current state, no I/O
   like a built-in one; one the station does not have is refused (`UnsupportedError`,
   nothing sent) while its mode list is known, and sent as asked while it is not. A
   station model whose `config_support(StationFeature.GUARD_MODE)` is `UNKNOWN` (the
-  T8N00 and T9000, which the eufy app reaches over WebRTC, and the models without data)
-  is refused before sending (`UnsupportedError`, `device_sn` the station): hide the mode
-  control there. A station whose model is not a station on record is written as before.
+  T8021, whose thing description has no guard-mode selection, and the T8028, whose
+  handler builds no 1224 request) is refused before sending (`UnsupportedError`,
+  `device_sn` the station): hide the mode control there. A station whose model is not a
+  station on record is written as before.
 - **Names.** `ModeInfo.name` is the display name. For a code alone, `GuardMode.label` (or
   `guard_mode_label(code)`, which also names an unknown code) gives the sentence-case
   label: Away, Home, Schedule, Custom 1-3, Off, Geofencing, Disarmed.
@@ -3495,6 +3725,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `DoorStateUnknownError` (an `UnsupportedError`) | a garage door's state is unknown, so open and close were refused; nothing was sent. `raise HomeAssistantError` and offer the operate action (`operate=True`) separately |
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
+| `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it. Not a reauth and not a kick-out: no login was attempted and none helps by itself. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |
 | any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, or for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
@@ -3613,16 +3844,22 @@ be per host; a login hold-off stays with its own account.
   `on_change(account)`. Reload that entry. The account is the normalised e-mail, which
   is why the entry's `unique_id` must be exactly that. An account keeps its sessions
   until it is reloaded.
+- a lock paired to no station of the list (a Wi-Fi lock served over MQTT) is claimed by
+  the same rule; it is also released when the serving account's device list no longer
+  names it ([§ Locks](#locks), `served_by` `other_account`). A lock paired to a station
+  goes with that station's claim instead when the station's account lists the lock too;
+  else an account that lists the station and waits for it claims the lock by itself too.
 
-Create devices and entities only for `eufy.stations` and their `sub_devices`, never for
-`stations_served_elsewhere`.
+Create devices and entities only for `eufy.stations` and their `sub_devices`, and for the
+locks of `eufy.unserved_devices` whose `served_by` is `mqtt`; never for
+`stations_served_elsewhere` nor for a device whose `served_by` is `other_account`.
 
 ### Device and entity ids
 
 Since Home Assistant Core 2026.8, a device belongs to exactly one config entry and its
 identifiers are unique only within that entry. Entity unique ids stay unique across
 the whole integration. The claim above makes sure only one entry registers a
-station's serials, so the ids below never collide between accounts:
+station's serials (or a lock's), so the ids below never collide between accounts:
 
 | registry item | value |
 |---|---|
@@ -3706,6 +3943,7 @@ async def async_get_config_entry_diagnostics(hass, entry):
             "cache": await eufy.async_cache_summary(),  # never contacts the cloud
             "stations": stations,
             "served_elsewhere": [d.as_redacted_dict() for d in eufy.stations_served_elsewhere],
+            "unserved": [d.as_redacted_dict() for d in eufy.unserved_devices],
         },
         TO_REDACT,  # names, anything HA adds
     )
@@ -3726,14 +3964,24 @@ async def async_get_config_entry_diagnostics(hass, entry):
 - A non-empty `unclassified_sections` in the summary means the library is newer than the
   integration; it lists names only and is safe to show.
 - Add `eufy.skipped_devices` (`SkippedDevice(device_sn_redacted, reason)`: `bad_serial`,
-  `bad_did`, `webrtc_only`, `no_did`, `orphan`). A `bad_serial`, `bad_did`,
-  `webrtc_only` or `orphan` deserves a non-fixable repair issue; `bad_did` is a station
-  whose P2P id local P2P does not accept (the eufy app does not connect to it either),
-  and its paired devices are listed as `orphan`; `webrtc_only` is a station the eufy app
-  reaches only over its WebRTC path, whatever is paired to it (its thing description says
-  so: the HomeBase Professional S1 T9000, the NVR T8N00, the T7000 and the T8040), which
-  the library does not speak, and every device paired to it;
+  `bad_did`, `webrtc_only`, `rtc_unavailable`, `no_did`, `orphan`). A `bad_serial`,
+  `bad_did`, `webrtc_only` or `orphan` deserves a non-fixable repair issue; `bad_did` is a
+  station whose P2P id local P2P does not accept (the eufy app does not connect to it
+  either), and its paired devices are listed as `orphan`; `webrtc_only` is a station the
+  eufy app reaches only over its WebRTC path, whatever is paired to it (its thing
+  description says so: the HomeBase Professional S1 T9000, the NVR T8N00, the T7000 and
+  the T8040), whose device-list entry lacks the signaling inputs the library's WebRTC link
+  needs, and every device paired to it; `rtc_unavailable` is such a station the library
+  would serve over its WebRTC link with the opt-in (§ Manifest), and every device
+  paired to it;
   `no_did` is a device the library does not serve (a robot vacuum on the same account).
+  A lock that is no station and that the client serves over MQTT (a Wi-Fi lock without a
+  P2P id) is never skipped as `no_did`, `orphan`, `webrtc_only` or `rtc_unavailable`; an
+  MQTT device that is no lock (a chime) is.
+- `unserved` in the snippet lists each device no built station serves, as
+  `CloudDevice.as_redacted_dict()` plus `served_by` (`mqtt` for a lock the client serves
+  over MQTT). It carries the device's `name`, like the other redacted views: keep it
+  inside the `async_redact_data` payload, with `name` in `TO_REDACT`.
 - Add per station `dataclasses.asdict(station.stats())` (`SessionStats`): it carries no
   identifiers and needs no redaction. For "live view shows no picture", look at
   `media_video_codecs`, `media_codec_overrides`, `media_first_records`,
@@ -3776,7 +4024,9 @@ throttle, claims and inclusion — to a `FakeCloud` and loopback `FakeStation`s,
 can prove what a boundary mock cannot:
 
 - **A warm restart makes no cloud call:** build with `warm_store(...)` and assert
-  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()`.
+  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()` (when
+  the list holds a lock no station serves, `async_start()` starts one list fetch beside it,
+  its `"devices"` and `"houses"` calls: wait for them before asserting).
 - **A first setup:** start from `MemoryStore()` instead.
 - **Repair flows:** set `cloud.login_error = LoginLimitedError(retry_after=…)`; the
   hold-off is recorded, so `async_cloud_status()` agrees with the error.
@@ -3847,3 +4097,28 @@ ends. A device-list refresh that reaches `async_update_devices()` after the stop
 behind it during an unload) starts nothing; the next `async_start()` serves updates again.
 A cancel of the unload (an `asyncio.timeout` around the stop) raises at once while the
 clients still stop; a client stop that fails after it is logged as a warning.
+
+A station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040) is built
+only when the integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra
+installed (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls
+`aioice`). It is then a `Station` like any other: its session runs over the WebRTC data
+channel instead of P2P (commands, settings, parameters, history, events, the storage
+record; it reconnects on its own), its `SessionStats.connects_by_path` counts `webrtc`,
+and its session carries no media (`station.session.carries_media` is False): live view,
+recordings (download, playback and its 1025 command), a recording's trigger frame and
+the snapshot trigger raise `UnsupportedError` before anything is sent, as does a feature
+its model's data grades unknown. `station.image_sources(device_sn)` lists `THUMBNAIL`
+alone for its cameras (the history and the station's still ride the data channel), so a
+refresh source picked from it never lands on a refused one. `async_get_storage()` sends
+the storage query the eufy app sends the model (the 1307 record, on a T8040 the 11020
+disk list, whose `StorageInfo` leaves the fields that reply lacks None: [commands.md §
+Disk list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
+station's record. A setting whose write is a scalar (ECB-form) command, of the station
+or a paired device, goes as its body inside the link's seal, as the eufy app sends it.
+Its guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over
+the data channel. The link is declared from the eufy app and not verified on hardware:
+offer it as an experimental option, off by default. Without the opt-in or the extra the
+station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
+needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
+punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
+under `eufy_home_security.rtc`.

@@ -1,10 +1,11 @@
 """Outbound request builders and inbound payload decoders.
 
-The command channel carries a ``DeviceMsgBean`` — a compact JSON object the app
+The command channel carries a command object, a compact JSON object the app
 serializes for every command::
 
-    {"account_id", "cmd", "mChannel", "mValue3", "payload"[, "transaction"]}
+    {"account_id", "cmd", "mChannel", "mValue3", "payload"}
 
+with the request's ``transaction`` inside an object ``payload`` (:func:`device_msg`).
 ``account_id`` must be the station **owner's** cloud user id; the station drops,
 in silence, a command bearing any other id. Two wire schemes coexist: modern
 payload-object commands ride a GCM ``CMD_TRANSFER`` (0x0546) frame, while legacy
@@ -48,7 +49,7 @@ CMD_SET_ARMING = GUARD_MODE_PARAM
 CMD_DATABASE = int(FrameType.DB_SYNC)
 CMD_DATABASE_IMAGE = int(FrameType.MEDIA_DOWNLOAD)
 CMD_CAMERA_PUSH_NOTIFY = 2037
-#: Sound (``time_out`` seconds) or stop (0) the station's siren: a 1350 ``DeviceMsgBean``.
+#: Sound (``time_out`` seconds) or stop (0) the station's siren: a 1350 command object.
 CMD_SET_TONE_FILE = 1201
 CMD_SET_DEVS_TONE_FILE = 1202  # a device's own siren or light (see devices.device_alarm)
 #: The siren durations (seconds) the eufy app sounds a station's alarm for with 1201.
@@ -132,8 +133,8 @@ RESULT_INVALID_ACCOUNT = -104
 RECEIPT_WAKE_FAILED = -204
 #: Receipt codes meaning the camera, not the station, could not be reached.
 CAMERA_WAKE_CODES = frozenset({-203, RECEIPT_WAKE_FAILED, -205})
-#: Station result codes by name, spelled as in the app's
-#: ``com.anker.esiotkit.p2p.constants.P2PErrorCode`` (0, -100..-135, -203..-205); declared.
+#: Station result codes by name, spelled as in the eufy app (0, -100..-135, -203..-205;
+#: declared).
 P2P_ERROR_CODES: dict[int, str] = {
     0: "SUCCESSFUL",
     -100: "NULL_POINT",
@@ -252,15 +253,27 @@ def device_msg(
     transaction: str | None = None,
     media: bool = False,
     head: Mapping[str, Any] | None = None,
+    transaction_on_bean: bool = False,
 ) -> bytes:
-    """Serialize a ``DeviceMsgBean`` command to compact JSON bytes.
+    """Serialize a command object to compact JSON bytes.
 
     ``payload`` is an object for nearly every command, but a list for the image
-    download (cmd 1308 takes ``[{"file": path}]``). ``media`` adds the fields the
-    app sends on media commands only: ``mValueStrSub`` (the account id) and
-    ``mValue5``. ``head`` holds fields written before ``account_id`` (a lock command's
-    wrapped ``key``).
+    download (cmd 1308 takes ``[{"file": path}]``) and a string for a lock's sealed
+    request. ``media`` adds the fields the app sends on media commands only:
+    ``mValueStrSub`` (the account id) and ``mValue5``. ``head`` holds fields written
+    before ``account_id`` (a lock command's wrapped ``key``).
+
+    ``transaction`` goes where the app's request client puts it (docs/protocol/commands.md): an
+    object payload's last member (a ``transaction`` already there keeps its place and takes the
+    value), nowhere with any other payload (the image fetch's list), and the command object's last
+    member for a media command, whose request fields ride on the command object itself.
+    ``transaction_on_bean`` keeps it as the command object's last member whatever the payload: the
+    library's lock commands, for which the app sends none (docs/protocol/locks.md).
     """
+    if transaction is not None and not (media or transaction_on_bean):
+        if isinstance(payload, Mapping):
+            payload = {**payload, "transaction": transaction}
+        transaction = None
     obj: dict[str, Any] = {
         **(head or {}),
         "account_id": account_id,
@@ -671,9 +684,13 @@ _STRING_FIELD_LEN = 128
 _STRING_NUMBER_MAX = 0xFFFF
 
 
-def string_command_body(value: str, account_id: str, *, channel: int, number: int = 0) -> bytes:
+def string_command_body(
+    value: str, account_id: str, *, channel: int, number: int = 0, key_field: bool = False
+) -> bytes:
     """The body of a string command: ``u16 number | 00 00 | u8 channel | char[128] value |
-    char[128] account_id``, each string NUL-terminated within its field.
+    char[128] account_id``, each string NUL-terminated within its field; with
+    ``key_field`` (the WebRTC form) followed by the ``char[128]`` public-key field,
+    zero-filled (declared, eufy app).
 
     Raises ``ValueError`` for a channel outside 0..255, a number outside 0..65535, or a
     value or account id that is not ASCII or does not fit its field (127 bytes).
@@ -694,6 +711,8 @@ def string_command_body(value: str, account_id: str, *, channel: int, number: in
                 f"{_STRING_FIELD_LEN - 1} without NUL"
             )
         fields.append(raw.ljust(_STRING_FIELD_LEN, b"\x00"))
+    if key_field:
+        fields.append(bytes(_STRING_FIELD_LEN))
     return struct.pack("<HH", number, 0) + bytes([channel]) + b"".join(fields)
 
 
@@ -714,29 +733,22 @@ def decode_string_command_body(body: bytes) -> tuple[int, str, str]:
     return channel, value.decode("ascii"), account.decode("ascii")
 
 
-def encode_ecb_scalar_frame(
-    static_key: bytes,
-    cmd: int,
-    value: int,
-    account_id: str,
-    *,
-    channel: int = 255,
-    seq: int = 0,
-    encryption: int = crypto.FRAME_STATIC_ECB,
-) -> bytes:
-    """Build a legacy ECB scalar command frame (frame type == the command id).
+def ecb_scalar_body(
+    cmd: int, value: int, account_id: str, *, channel: int = STATION_CHANNEL
+) -> tuple[int, bytes]:
+    """The header channel and the plaintext body of the scalar command ``cmd``.
 
-    Layout: cleartext ``"XZYH" | type=cmd | len | 01 seq channel <encryption> 00 00``
-    then an AES-128-ECB body of ``[u32 channel]?[u32 value][char[128] account_id\\0]``
-    under ``static_key`` (``encryption`` 1), or under an RSA session's key
-    (``encryption`` 2); with ``encryption`` 0 the body goes in clear, unpadded. The
-    channel byte routes to the sub-device (255 = station); the account id in the body is
-    what the station authorises against. A :data:`CHANNEL_VALUE_CMDS` body is
-    ``[u32 channel][u32 value]`` with no account field. A command outside the scalar
-    handlers raises :class:`UnsupportedError` (the app never sends it this way).
+    Per family: :data:`ECB_STATION_CMDS` header 255, body ``[u32 value][char[128]
+    account_id\\0]`` (132 bytes); :data:`ECB_CHANNEL_VALUE_CMDS` header ``channel``, body
+    ``[u32 channel][u32 value][char[128] account_id\\0]`` (136 bytes);
+    :data:`ECB_VALUE_CMDS` header ``channel``, body ``[u32 value][char[128]
+    account_id\\0]``; :data:`CHANNEL_VALUE_CMDS` header ``channel``, body ``[u32
+    channel][u32 value]`` (8 bytes, no account). The channel routes to the sub-device
+    (255 = station); the account id is what the station authorises against.
 
-    Raises :class:`ValueError` for a channel outside 0..50/255 or an account id
-    that is not ASCII or does not fit the 128-byte NUL-terminated field.
+    Raises :class:`UnsupportedError` for a command outside these families (the app never
+    sends it this way), :class:`ValueError` for a channel outside 0..50/255 or an account
+    id that is not ASCII or does not fit the 128-byte NUL-terminated field.
     """
     if not (0 <= channel <= 50 or channel == STATION_CHANNEL):
         raise ValueError(f"ECB scalar channel must be 0..50 or 255, got {channel}")
@@ -763,6 +775,28 @@ def encode_ecb_scalar_frame(
     body = prefix + struct.pack("<I", value & 0xFFFFFFFF)
     if cmd not in CHANNEL_VALUE_CMDS:
         body += acct + b"\x00" * (_ECB_ACCOUNT_LEN - len(acct))
+    return channel, body
+
+
+def encode_ecb_scalar_frame(
+    static_key: bytes,
+    cmd: int,
+    value: int,
+    account_id: str,
+    *,
+    channel: int = 255,
+    seq: int = 0,
+    encryption: int = crypto.FRAME_STATIC_ECB,
+) -> bytes:
+    """Build a legacy ECB scalar command frame (frame type == the command id).
+
+    Layout: cleartext ``"XZYH" | type=cmd | len | 01 seq channel <encryption> 00 00``
+    then the :func:`ecb_scalar_body` body under AES-128-ECB with ``static_key``
+    (``encryption`` 1), or under an RSA session's key (``encryption`` 2); with
+    ``encryption`` 0 the body goes in clear, unpadded. The channel byte is the family's
+    header channel (:func:`ecb_scalar_body`). Raises what :func:`ecb_scalar_body` raises.
+    """
+    channel, body = ecb_scalar_body(cmd, value, account_id, channel=channel)
     body_wire = body if encryption == crypto.FRAME_PLAIN else crypto.ecb_encrypt(static_key, body)
     subheader = bytes([FrameCipher.ECB, seq & 0xFF, channel, encryption & 0xFF, 0x00, 0x00])
     return encode_frame(cmd, body_wire, subheader)

@@ -19,6 +19,10 @@ the client's first candidate; behind it the station runs a KCP data channel that
 every message (:attr:`FakeRtcServer.device_channels`) and records it
 (:attr:`FakeRtcServer.device_received`).
 
+:class:`FakeRtcStation` is that server with a station behind its data channel: a
+:class:`~.station.FakeStation` answers the commands it receives (parameter dumps,
+settings, arming, history) over the data channel, sealed under the call's media key.
+
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy``, ``hangup``, ``silent``) and
 ``kind_replies`` (the same per CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
 ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
@@ -37,13 +41,34 @@ import base64
 import contextlib
 import functools
 import json
+import os
+import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any, Final
 
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..exceptions import CommunicationError, ProtocolError
+from ..models import STATION_CHANNEL
+from ..p2p.crypto import GCM_AAD
+from ..p2p.messages import (
+    CHANNEL_VALUE_CMDS,
+    CMD_DATABASE,
+    CMD_DATABASE_IMAGE,
+    CMD_SET_ARMING,
+    ECB_CHANNEL_VALUE_CMDS,
+    ECB_STATION_CMDS,
+    JSON_TEXT_CALLER_CHANNEL_CMDS,
+    JSON_TEXT_CMDS,
+    STRING_CMDS,
+    decode_json_payload,
+    is_ecb_scalar,
+)
+from ..p2p.session import STATION_HEADER_CHANNEL
+from ..p2p.storage_info import CMD_HUB_STORAGE, CMD_STORAGE
+from ..p2p.xzyh import HEADER_LEN, FrameType, decode_frame, encode_frame
 from ..rtc import codec
 from ..rtc.codec import (
     BodyType,
@@ -55,11 +80,13 @@ from ..rtc.codec import (
     MessageBody,
     MessageType,
 )
+from ..rtc.command import decrypt_command_reply, is_sealed, media_key
 from ..rtc.config import RtcConfig
 from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
-from ..rtc.data_channel import KcpDataChannel, LinkMessage
+from ..rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
 from ..rtc.media import TurnServer
 from ..rtc.sdp import SdpInfo
+from .station import FakeStation
 from .synthetic import SYNTHETIC
 
 #: The synthetic P2P license of the fake station.
@@ -89,6 +116,8 @@ TURN: Final = {
 DEVICE_CANDIDATE: Final = "a=candidate:1 1 UDP 2130706431 127.0.0.1 9 typ host"
 #: How often the fake station sends an unacknowledged candidate again.
 CANDIDATE_RESEND: Final = 0.2
+#: The public-key field a string command carries over WebRTC after its P2P body.
+STRING_KEY_FIELD_LEN: Final = 128
 
 
 @functools.cache
@@ -192,6 +221,8 @@ class PipeIce:
 class FakeRtcServer(asyncio.DatagramProtocol):
     """eufy's signaling server and a station behind it, on loopback."""
 
+    serial: str = SYNTHETIC.station_sn
+    """The station's serial, named in every packet header."""
     call_reply: str = "answer"
     kind_replies: dict[int, str] = field(default_factory=dict)
     """A ``call_reply`` script per CALL kind; a kind not in it takes ``call_reply``."""
@@ -362,7 +393,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         fields.setdefault("packet_id", int(time.time()))
         return Header(
             message_type=message_type,
-            serial=SYNTHETIC.station_sn,
+            serial=self.serial,
             counter=self._counter,
             route=1,
             sender=Endpoint.DEVICE,
@@ -571,6 +602,242 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self.send(header, CallBody(call.channel, call.uuid, CONTACT, attach).encode(), addr)
 
 
+class _RtcBrain(FakeStation):
+    """A :class:`FakeStation` whose frames go out on a :class:`FakeRtcStation`'s data
+    channel, their bodies in clear for the RTC sealing."""
+
+    rtc: FakeRtcStation
+
+    def _seal(self, plain: bytes) -> bytes:
+        return plain
+
+    def _static_ecb(self, plain: bytes) -> bytes:
+        # The WebRTC link holds no static key: an ECB-tagged frame's body goes in clear
+        # inside the link's seal, the form the eufy app reads as text after opening it.
+        return plain
+
+    def send_frame(
+        self,
+        ftype: int,
+        payload: bytes,
+        *,
+        cipher: int,
+        channel: int = 0,
+        subheader: bytes | None = None,
+        sealed: bool | None = None,
+    ) -> None:
+        del sealed  # the RTC layer seals every frame alike
+        self.rtc.send_station_frame(
+            ftype, payload, subheader or bytes([cipher, 0, 0xFF, cipher, 0, 0]), channel
+        )
+
+
+@dataclass(eq=False)
+class FakeRtcStation(FakeRtcServer):
+    """A :class:`FakeRtcServer` whose station answers commands on the data channel.
+
+    It takes a command only in the eufy app's form: a COMMAND message holding an XZYH frame
+    whose subheader byte 1 (header byte 0x0b) is 0, its body sealed under the call's media key
+    (``tag | iv | counter | ciphertext``; with ``sealed`` False, clear) and an empty body always
+    clear (the 16-byte header alone); a string command carries the zero-filled public-key field
+    after its P2P body; a scalar command (the ECB families) carries its plaintext body in the
+    family's length and header channel (:func:`_scalar_problem`), no ECB inside the seal; a
+    station-level command names the header channel the eufy app writes
+    (:meth:`_station_header`) and a 1350 body's ``mChannel`` equals its header channel. The
+    opened command goes to :attr:`station` (a :class:`~.station.FakeStation`, its fields the
+    scripts: ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``,
+    ``refused_scalars``, ...). Anything else is recorded in
+    :attr:`~FakeRtcServer.refused` and not acted on.
+
+    Its answers on its channel 0 go back as COMMAND messages in clear (the
+    acknowledgement: header byte 0x0a :attr:`ack_version`, an ``int32le`` code first;
+    with ``empty_acks`` a code-0 one has no body), every other frame as a NOTIFY
+    message sealed with header byte 0x0a 10 (``tag | iv | ciphertext``; with ``sealed``
+    False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
+    channel is up.
+    """
+
+    sealed: bool = True
+    dump_on_connect: bool = False
+    ack_version: int = 10
+    """Header byte 0x0a of an acknowledgement (its body is clear either way)."""
+    empty_acks: bool = False
+    station: FakeStation = field(default_factory=_RtcBrain)
+    commands: list[tuple[int, int, bytes]] = field(default_factory=list)
+    """Every command taken: (frame type, subheader dev_type, plaintext)."""
+    command_headers: list[bytes] = field(default_factory=list)
+    """The 16-byte XZYH header of every command taken, as it came."""
+    command_channel: int = STATION_CHANNEL
+    """The channel the client's session names for this station itself
+    (:attr:`~..p2p.session.StationSession.command_channel`): 255 on every WebRTC-only
+    model, all addressed as stations."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.station, _RtcBrain):
+            raise TypeError("FakeRtcStation.station must be built by the fake")
+        self.station.rtc = self
+        self.station.serial = self.serial
+
+    @property
+    def key(self) -> bytes:
+        """The media key every frame is sealed under (the answer's content key)."""
+        return media_key(self.device_info.content_key)
+
+    def _attach(self, device: PipeIce) -> None:
+        channel = KcpDataChannel(
+            device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
+        )
+        self.device_channels.append(channel)
+        self._spawn(self._serve(channel))
+
+    async def _serve(self, channel: KcpDataChannel) -> None:
+        with contextlib.suppress(CommunicationError):
+            for msg_type, payload in self.unasked:
+                await channel.send_message(payload, msg_type=msg_type)
+            if self.dump_on_connect:
+                self.station.send_param_dump()
+            while True:
+                message = await channel.recv_message()
+                self.device_received.append(message)
+                self._on_client_message(message)
+
+    def _on_client_message(self, message: LinkMessage) -> None:
+        if message.msg_type != DataMsgType.COMMAND:
+            self.refused.append(f"data-channel message type {message.msg_type}")
+            return
+        data = message.payload
+        try:
+            frame = decode_frame(data)
+            sealed = is_sealed(data)
+            if frame.subheader[1] != 0:
+                self.refused.append(f"command header byte 0x0b {frame.subheader[1]}, not 0")
+                return
+            if len(data) == HEADER_LEN:
+                plain = b""
+            elif sealed != self.sealed:
+                self.refused.append(f"a {'sealed' if sealed else 'clear'} command")
+                return
+            else:
+                plain = decrypt_command_reply(self.key, frame.payload) if sealed else frame.payload
+            if sealed and not plain:
+                self.refused.append("a sealed empty body")
+                return
+        except ProtocolError as exc:
+            self.refused.append(f"command not opened: {exc}")
+            return
+        if (want := self._station_header(frame.type, plain)) is not None and (
+            want & 0xFF != frame.subheader[2]
+        ):
+            self.refused.append(
+                f"station command {frame.type} with header channel {frame.subheader[2]}"
+            )
+            return
+        body = _body_channel(frame.type, plain)
+        if body is not None and (not isinstance(body, int) or body & 0xFF != frame.subheader[2]):
+            self.refused.append(f"1350 body channel {body}, header channel {frame.subheader[2]}")
+            return
+        scalar = is_ecb_scalar(frame.type)
+        if scalar and (problem := _scalar_problem(frame.type, frame.subheader[2], plain)):
+            self.refused.append(problem)
+            return
+        if frame.type in STRING_CMDS:
+            key = plain[-STRING_KEY_FIELD_LEN:]
+            if len(plain) <= STRING_KEY_FIELD_LEN or any(key):
+                self.refused.append(f"string command {frame.type} without the key field")
+                return
+            plain = plain[:-STRING_KEY_FIELD_LEN]
+        self.command_headers.append(data[:HEADER_LEN])
+        self.commands.append((frame.type, frame.subheader[2], plain))
+        if scalar:
+            self.station._on_ecb(frame.type, frame.subheader, plain)
+        else:
+            self.station._on_session_frame(frame.type, frame.subheader, plain)
+
+    def _station_header(self, ftype: int, plain: bytes) -> int | None:
+        """The header channel the eufy app writes on a station-level command, None on a
+        command to a device: :data:`~..p2p.session.STATION_HEADER_CHANNEL` on an empty-body
+        query, a string command, a station scalar and a JSON-text frame other than the
+        caller-channel ones; :attr:`command_channel` on a 1350 to the station (its body names
+        that channel, or a station sub-command). Compared by its low byte: a body naming -1
+        goes with header 255."""
+        if not plain or ftype in STRING_CMDS or ftype in ECB_STATION_CMDS:
+            return STATION_HEADER_CHANNEL
+        if ftype == FrameType.CMD_TRANSFER:
+            obj = decode_json_payload(plain) or {}
+            station = obj.get("mChannel") == self.command_channel
+            return self.command_channel if station or obj.get("cmd") in _STATION_1350_CMDS else None
+        if ftype in JSON_TEXT_CMDS - JSON_TEXT_CALLER_CHANNEL_CMDS:
+            return STATION_HEADER_CHANNEL
+        return None
+
+    def send_station_frame(
+        self, ftype: int, payload: bytes, subheader: bytes, channel: int
+    ) -> None:
+        """Send one station frame on the newest data channel: channel 0 as a COMMAND
+        message (an acknowledgement, clear), any other as a NOTIFY message."""
+        if not self.device_channels:
+            return
+        ack = channel == 0
+        if ack:
+            if self.empty_acks and len(payload) >= 4 and not any(payload):
+                payload = b""
+            frame = encode_frame(ftype, payload, bytes([self.ack_version, *subheader[1:]]))
+        else:
+            frame = encode_frame(ftype, payload, subheader)
+            if self.sealed:
+                frame = _seal_notification(self.key, frame)
+        msg_type = DataMsgType.COMMAND if ack else DataMsgType.NOTIFY
+        with contextlib.suppress(CommunicationError):
+            self.device_channels[-1].send_nowait(frame, msg_type=msg_type)
+
+
+#: 1350 sub-commands addressed to the station whatever channel their body names.
+_STATION_1350_CMDS: Final = frozenset(
+    {CMD_SET_ARMING, CMD_DATABASE, CMD_DATABASE_IMAGE, CMD_STORAGE, CMD_HUB_STORAGE}
+)
+
+
+def _body_channel(ftype: int, plain: bytes) -> int | str | None:
+    """The ``mChannel`` of a 1350 body, which the eufy app writes equal to the header
+    channel by its low byte (a body naming -1 goes with header 255), ``"missing"`` when
+    the body names none; None for any other frame."""
+    if ftype != FrameType.CMD_TRANSFER:
+        return None
+    channel = (decode_json_payload(plain) or {}).get("mChannel")
+    return channel if isinstance(channel, int) else "missing"
+
+
+def _scalar_problem(ftype: int, header: int, plain: bytes) -> str | None:
+    """Why a scalar command's plaintext is not the eufy app's form over WebRTC, None when
+    it is: ``[u32 channel]`` (channel-value families, equal to the header channel), ``[u32
+    value]``, then the account id NUL-terminated in 128 bytes (all but
+    :data:`~..p2p.messages.CHANNEL_VALUE_CMDS`), in clear: no ECB inside the seal."""
+    channel_first = ftype in ECB_CHANNEL_VALUE_CMDS or ftype in CHANNEL_VALUE_CMDS
+    want = (8 if channel_first else 4) + (0 if ftype in CHANNEL_VALUE_CMDS else 128)
+    if len(plain) != want:
+        return f"scalar {ftype}: a {len(plain)}-byte body, not {want}"
+    if channel_first and (channel := struct.unpack_from("<I", plain)[0]) != header:
+        return f"scalar {ftype} body channel {channel}, header channel {header}"
+    if ftype not in CHANNEL_VALUE_CMDS:
+        account, _, tail = plain[-128:].partition(b"\x00")
+        if not account or not account.isascii() or any(tail):
+            return f"scalar {ftype}: the account field is not a clear text"
+    return None
+
+
+def _seal_notification(key: bytes, frame: bytes) -> bytes:
+    """An XZYH ``frame`` with its body sealed as a station notification:
+    ``tag | iv | ciphertext`` (version byte 10, encrypted flag set)."""
+    nonce = os.urandom(12)
+    sealed = AESGCM(key).encrypt(nonce, frame[HEADER_LEN:], GCM_AAD)
+    header = bytearray(frame[:HEADER_LEN])
+    header[0x0A] = 10
+    header[0x0D] = 1
+    struct.pack_into("<I", header, 0x06, len(sealed) + 12)
+    return bytes(header) + sealed[-16:] + nonce + sealed[:-16]
+
+
 def _call_kind(payload: dict[str, Any] | None) -> int:
     """The CALL kind a CALL attachment names; -1 when it names none."""
     payload = payload or {}
@@ -585,6 +852,7 @@ __all__ = [
     "LICENSE",
     "TURN",
     "FakeRtcServer",
+    "FakeRtcStation",
     "PipeIce",
     "Received",
     "rtc_config",

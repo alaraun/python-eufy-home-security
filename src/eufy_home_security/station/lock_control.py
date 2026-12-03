@@ -514,6 +514,9 @@ class StationLockControl:
                 channel=channel,
                 payload=sent.payload,
                 head=sent.head,
+                # The app sends no transaction with a lock form; the library keeps the command
+                # object's until that form is checked on a lock (docs/protocol/locks.md).
+                transaction_on_bean=True,
                 confirm=going_out,
             )
         except CommandRejectedError as err:

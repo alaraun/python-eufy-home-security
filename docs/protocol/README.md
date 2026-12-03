@@ -12,12 +12,12 @@ how-to and reference docs.
 | [cloud.md](cloud.md) | eufy_mega login, request signing and body encryption, login challenges, the device list, the station owner's id, the security realm and `get_ciphers`, firmware OTA, error codes, caching and rate limits |
 | [p2p-transport.md](p2p-transport.md) | PPPP datagrams, LAN discovery, punch, keepalive, DRW chunks and ACKs, the XZYH frame header and its subheader |
 | [session-crypto.md](session-crypto.md) | the static serial key, the CONN_INIT and ECIES handshake, AES-GCM command and broadcast frames, how each frame picks its cipher, legacy ECB scalar frames |
-| [commands.md](commands.md) | the DeviceMsgBean envelope, arming and how to confirm it, writing settings, the parameter dump, the event database, image fetch, result codes |
+| [commands.md](commands.md) | the command object, arming and how to confirm it, writing settings, the parameter dump, the event database, image fetch, result codes |
 | [events.md](events.md) | local P2P pushes, parameter-change pushes, guard-mode announcements and ordering, liveness, cloud FCM push, P2P vs cloud |
 | [mqtt.md](mqtt.md) | the eufy security MQTT broker the app uses for its Wi-Fi locks: which devices, the client certificate and its reuse, connecting, topics, the message envelope, the client, lock commands |
 | [media.md](media.md) | still images, live stream open, video/audio frame headers, keyframe decryption, recording download, what is proven |
 | [locks.md](locks.md) | lock and unlock command forms per lock family (1940 cm2 frame with a time or HKDF key, 1961 JSON with an ECIES-wrapped key or plain, 1930 cm frame with an ECIES or ECDH key), which form a lock takes, how its answer is read, how a command is sent and confirmed by the lock's state; declared, not tested on hardware |
-| [rtc-signaling.md](rtc-signaling.md) | the eufy app's WebRTC path up to the data channel (internal, not used by a station yet): signaling packets, DISCOVER, LOGIN, CALL, INFO and their cryptography, `sdp_info`, the signaling client and the session to ICE (the `rtc` extra) and its read-only diagnostics report, command encryption, the RTCP APP command channel, the data channel over KCP, RTP depacketizing |
+| [rtc-signaling.md](rtc-signaling.md) | the eufy app's WebRTC path up to the data channel and the station link over it (opt-in, `rtc` extra): signaling packets, DISCOVER, LOGIN, CALL, INFO and their cryptography, `sdp_info`, the signaling client and the session to ICE (the `rtc` extra) and its read-only diagnostics report, command encryption, the RTCP APP command channel, the data channel over KCP, the station link, RTP depacketizing |
 
 ## The layers
 
@@ -47,7 +47,7 @@ e-mail + password
        └─ P2P (UDP, PPPP)       LAN_SEARCH → PUNCH → ALIVE / DRW / DRW_ACK
             └─ XZYH frames      per-channel byte stream of typed records
                  └─ crypto      CONN_INIT (static key + ECIES) → GCM session key
-                      ├─ commands   DeviceMsgBean JSON (0x0546) · legacy ECB scalars
+                      ├─ commands   command object JSON (0x0546) · legacy ECB scalars
                       ├─ events     0x0547 cmd 2037 · 0x044F param dumps · 0x047F guard notify
                       └─ media      ch1 0x0514 / 0x0515, RSA-wrapped AES-128 keyframe prefix
   └─ cloud push (FCM)           Android registration → token on eufy → data messages
@@ -68,7 +68,7 @@ exception, because it can only be woken through eufy's servers.
 | owner `admin_user_id` | every P2P command (any other id is acknowledged and dropped) | until the sharing changes | cached; a station push also carries it (`rec_content[].account`) |
 | `ecc_private_key` of the cipher the station names (40 on a HomeBase 3, 98 on a T8170) | unwrapping the CONN_INIT session key: **the hard dependency** | until the station is re-bound **[open]** | **none.** The station encrypts the session key to the account's P-256 key from pairing; the private half exists only in eufy's cloud. Cached for good; a rotation costs one fetch |
 | DSK and the rendezvous servers (`app_conn`) | waking a sleeping battery station, and connecting any station LAN discovery does not reach ([p2p-transport.md](p2p-transport.md#waking-a-battery-station-verified)) | ~1 h, per client | a station on the LAN: none. A battery station or one only the servers reach: none (see below) |
-| cloud `params` snapshot | the state of a sleeping camera without waking it; a station's settings its dump lacks | refreshed hourly while a battery station is on the account, else with the device list | wake the camera, which needs the cloud anyway; a hub's cloud-only settings show the app's defaults |
+| cloud `params` snapshot | the state of a sleeping camera without waking it; a station's settings its dump lacks | refreshed hourly while the client runs a station or keeps a lock no station serves, else with the device list | wake the camera, which needs the cloud anyway; a hub's cloud-only settings show the app's defaults |
 | cloud push (FCM) | a guard-mode change as it happens | install-scoped | on fw 3.8.7.4 the station announces app, schedule and P2P changes itself (`0x047F`, [events.md](events.md#guard-mode-announcements)); keypad changes are untested. On fw 3.8.6.0 app changes reach only the push |
 
 **HomeBase 3 and its paired cameras.** After the bootstrap (login, device list, owner
@@ -130,7 +130,7 @@ Untagged statements in a section inherit that section's tag.
 | command builders and decoders | `src/eufy_home_security/p2p/messages.py`, `p2p/params.py`, `p2p/notify.py`, `p2p/alarm.py`, `p2p/mode_actions.py`, `p2p/storage_info.py` |
 | media | `src/eufy_home_security/p2p/media.py` |
 | session orchestration | `src/eufy_home_security/p2p/session/` (the P2P link: connect, handshake, frame ciphers, DRW reassembly in `p2p/session/link.py`) |
-| WebRTC path: protocol layers, signaling client, session, diagnostics report (internal, not wired in) | `src/eufy_home_security/rtc/` |
+| WebRTC path: protocol layers, signaling client, session, station link (`rtc/link.py`), diagnostics report | `src/eufy_home_security/rtc/` |
 | the MQTT transport (selection, envelope, TLS, client) | `src/eufy_home_security/mqtt/selection.py`, `mqtt/envelope.py`, `mqtt/tls.py`, `mqtt/client.py`, `mqtt/account.py`; the certificate in `cloud/api.py` |
 | cloud push registration and decoding | `src/eufy_home_security/push/fcm.py`, `push/decode.py`, `push/const.py` |
 | command names and the per-model settings | `src/eufy_home_security/devices/` (see `docs/reference/devices.md`, `docs/reference/models-schema.md`) |

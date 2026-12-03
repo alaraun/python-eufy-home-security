@@ -1,5 +1,5 @@
 {
-  "source": {"app_version": "6.1.10", "file": "res/raw/time_zone_local.json"},
+  "source": {"app_version": "6.1.40", "file": "res/raw/time_zone_local.json"},
   "zones": [
     {"id": "Africa/Abidjan", "posix": "GMT0", "sn": 1000},
     {"id": "Africa/Accra", "posix": "GMT0", "sn": 1001},

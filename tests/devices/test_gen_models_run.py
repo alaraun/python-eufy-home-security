@@ -240,6 +240,25 @@ def test_a_run_whose_node_runtime_cannot_be_asked_says_so_once_and_stores_nothin
     assert {p.name: p.read_bytes() for p in store.iterdir()} == before
 
 
+def test_a_run_hands_each_model_its_seeded_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each model gets its own keys of the seeded-writes manifest, the others none."""
+    manifest = tmp_path / "seeded_writes.json"
+    manifest.write_text(json.dumps({PNS[1]: ["k_a", "k_b"]}), encoding="utf-8")
+    monkeypatch.setattr(gen_models, "DEFAULT_SEEDED_WRITES", manifest)
+    seen: dict[str, list[str]] = {}
+
+    def generate(pn: str, *_: Any, seeded: Any = (), **__: Any) -> Any:
+        seen[pn] = list(seeded)
+        return {"product_code": pn}, {}
+
+    monkeypatch.setattr(gen_models, "generate", generate)
+    gen_models.DRIVERS.close()  # as an earlier run leaves it
+    assert gen_models._generate_all(_args(tmp_path, 1), tmp_path, tmp_path / "out", quiet=True) == 0
+    assert seen == {pn: (["k_a", "k_b"] if pn == PNS[1] else []) for pn in PNS}
+
+
 @pytest.mark.timeout(60)
 def test_the_runtime_is_asked_before_the_first_model_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

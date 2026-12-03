@@ -223,7 +223,12 @@ succeeds on a later retry.
 `eufy_home_security.images` names the three sources of the table at the top as
 `ImageSource` (`THUMBNAIL`, `TRIGGER_FRAME`, `LIVE`) and describes each in
 `IMAGE_SOURCES` (`ImageSourceInfo`: resolution class, content type, whether it wakes the
-camera, whether it needs a recording, typical time, verification status).
+camera, whether it needs a recording, whether it rides the link's media, typical time,
+verification status). `Station.image_sources(device_sn)` lists the sources the station
+serves for the camera, from one decision that also refuses the others before anything is
+sent: no `TRIGGER_FRAME` on a standalone device, no `LIVE` where the live open is
+refused, and neither of the two (`needs_media`) where the session's link carries no media
+(`StationSession.carries_media`: False on a WebRTC station link).
 
 - `Station.async_event_image(event, source)` → `CameraImage`: the thumbnail
   (`async_event_thumbnail`, JPEG only: an obfuscated still raises `UnsupportedError`),
@@ -261,7 +266,7 @@ The legacy `SNAPSHOT` command (1028) exists in the enum but is untested **[open]
 
 ### Open (1003) **[verified]**
 
-Sent as a GCM DeviceMsgBean on DRW channel 0, with the XZYH subheader
+Sent as a GCM command object on DRW channel 0, with the XZYH subheader
 `08 <ctr> <camera channel> 08 0a 00`:
 
 ```json
@@ -325,7 +330,7 @@ Sent as a GCM DeviceMsgBean on DRW channel 0, with the XZYH subheader
 
 Behind a station other than a T8030 the app opens a camera with its handler's
 `openLiveStream1350` recipe (T8113, T8142, T8140 on a T8010 identical): the same
-DeviceMsgBean and subheader as above, with the payload
+command object and subheader as above, with the payload
 
 ```json
 {"streamtype": 0, "camera_type": 0, "entrytype": 0, "accountId": "<owner user id>",
@@ -350,15 +355,15 @@ The open is the device's own handler's (`open_live_stream` in its `<PN>Handle.mi
 and it depends on how the device is reached. `scripts/gen_live_open.py` runs every
 cached handler standalone and behind each station kind and records which library open
 reproduces it (`devices/_live_open_data.py`, `devices.live_open`). From the eufy app's
-handlers (103 products with a live open):
+handlers (104 products with a live open):
 
 | handler's open | standalone | behind a HomeBase 2 / 3 |
 |---|---|---|
 | 1700/1000 with `extValue` (`single`) | 5 products | — / 2 |
 | 1700/1000 without `extValue` (`single_no_ext`) | 68 | 23 / 24 |
-| 1350/1003 `DeviceMsgBean`, plain payload (`station`) | 1 | 69 / 66 |
-| 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 8 / 8 |
-| another open (bare 1003 `cryptoKey`, version-dependent) | 24 | 3 / 3 |
+| 1350/1003 command object, plain payload (`station`) | 1 | 69 / 66 |
+| 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 9 / 9 |
+| another open (bare 1003 `cryptoKey`, version-dependent) | 25 | 3 / 3 |
 
 Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
 with fields the library does not build, or flag the request `webRtc`; the app streams
@@ -384,8 +389,8 @@ The eufy app decides per device, for live view, talkback and commands alike, fro
 same rule for every device (`app_uses_webrtc`, `Station.app_uses_webrtc`), from data
 `scripts/gen_webrtc_routing.py` generates (`devices/_webrtc_routing_data.py`).
 `Station.app_uses_webrtc` reads the firmware of the device list the client applied last:
-the station's own record from every list (`async_discover`, `async_refresh_cloud_state`),
-its paired devices' from `async_discover`.
+the station's own record and its paired devices' from every list (`async_discover`,
+`async_refresh_cloud_state`).
 
 1. A device paired to a station on the account reads the station's `is_connect_webrtc`
    first: no such property or 0 means P2P; 2 means WebRTC; 1 means P2P unless the station
@@ -415,7 +420,7 @@ What the thing descriptions declare, read through that rule:
 | HomeBase 3 (T8030) | firmware 3.7.4.3 to 4.1.9.999 (both included), when a product of its sub-device list is paired: T8223, T8224, T8215, and from 3.8.5.1 also T8L60, T8180, T8174, T8217, T85M1, T8532, T8404; outside that range, and from 4.2.0.0 (its 2 needs an app SDK version the app does not have), P2P |
 | HomeBase mini (T8025) | firmware 4.0.8.0 and later, the same way with its own lists |
 | T8223, T8224 | standalone, and behind a station that allows it (steps 1–2) |
-| T8215, T8172 | standalone, and behind a station other than a HomeBase 3 that allows it; T8215 also behind a HomeBase 3 from its firmware 3.7.4.3 |
+| T8215, T8172, T8172E | standalone, and behind a station other than a HomeBase 3 that allows it; T8215 also behind a HomeBase 3 from its firmware 3.7.4.3 |
 | T8532, T85M1 | from their own firmware 2.0.0.0, standalone or behind a station that allows it |
 | T8170 | from its firmware 3.4.0.0, standalone or behind a station other than a HomeBase 3 that allows it, unless the 7th character of its serial is `2` |
 | any other product (HomeBase 2 and its cameras, …) | never |
@@ -452,7 +457,7 @@ standalone frame below, sent on the **HomeBase's** session:
 - Media arrives on the HomeBase's DRW channel 1, tagged with the camera's channel in
   subheader byte 2, keyed as for any HomeBase child; no 1139 ping is sent.
 - **Stop** is the handler's `close_live_stream` under that station kind, recorded next to
-  the open (`LIVE_STOP`): a 1350 `DeviceMsgBean` of cmd 1004 naming the channel (the
+  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel (the
   library sends its HomeBase 3 stop above), or a bare 1004 whose body is the channel.
   Behind a HomeBase 2 every handler sends the bare 1004; behind a HomeBase 3 it depends
   on the product.
@@ -494,7 +499,7 @@ app does, in three steps (`devices.live_view`, `recipes.open_live_stream_nvr`):
    layout of several without a lens list names the fixed lens alone. Picture in picture
    (`stitch_mode` 7) adds `station_video_type` 9 and the inset `pip_cord`
    `{"x1":650,"y1":700,"x2":950,"y2":900}` (thousandths of the picture, the app's default).
-3. **Body.** A `DeviceMsgBean` in a `0x0546` frame, subheader byte 4 `0x0a`:
+3. **Body.** A command object in a `0x0546` frame, subheader byte 4 `0x0a`:
    `{cmd 1003, mChannel, account_id, mValue3 1003, mValue5 0, payload {accountId,
    streamtype 0, camera_type, entrytype 0, stitch_mode, chn_list, key, ClientOS,
    cameraType 0, …}}`, without `mValueStrSub` or `transaction`. To a HomeBase 3 the
@@ -509,7 +514,7 @@ the T8180).
 
 Media is one stream on the camera's channel, as for any HomeBase child: the station
 composes the layout. The stop is the handler's (`LIVE_STOP`): behind a HomeBase 3 a 1350
-`DeviceMsgBean` of cmd 1004 (the library sends its HomeBase 3 stop above) or a bare 1004,
+command object of cmd 1004 (the library sends its HomeBase 3 stop above) or a bare 1004,
 per product; behind a HomeBase 2 a bare 1004.
 
 **[verified]** for the body: a HomeBase 3 at 3.8.7.4 took it for its single-lens T8170
@@ -920,7 +925,7 @@ selects its value table by `param_value >= 5`; on a HomeBase 3 that is:
 | Ultra 4K | 10 | 3840×2160 | ~2280 kb/s |
 
 The write is a **legacy ECB scalar on command 1705 at the camera's own channel**, not a
-payload-object command: every `DeviceMsgBean` shape — 1705, 1205, 1020 and 2730, with and
+payload-object command: every command object shape — 1705, 1205, 1020 and 2730, with and
 without `channel`, either `value3` convention — is refused with receipt code `-108`
 (`NOT_HANDLED`). Channel 255 gives `-106` (`NOT_FIND_DEV`), so it is per-camera and not a
 station setting.
@@ -1009,7 +1014,7 @@ Whatever the setting, a stream still starts at full sensor resolution and steps 
   - `PLAY_BACK_EVENT_STOP` (1055, payload `{"filepath"}`) changed nothing: the rest of
     a 6 MB recording kept arriving for about 3.6 s, as with no stop at all.
   - `RECORD_PLAY_CTRL` (1026) with the app's stop payload `{"type": 2, "frame": 0}`
-    (`ControlEvent`: 1 PAUSE, 2 STOP, 3 DRAG with `frame` = the seek position), sent 1 s
+    (`type`: 1 pause, 2 stop, 3 drag with `frame` = the seek position), sent 1 s
     into a 36 s playback, changed nothing: all 1068 frames arrived.
 - **Closing the session stops it [verified].** The station stops sending to a session
   within about 5 ms of its CLOSE (in-flight datagrams only), and closing a short-lived

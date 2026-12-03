@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar, cast
 from unittest.mock import Mock
 
@@ -21,11 +22,15 @@ from eufy_home_security import client as client_module
 from eufy_home_security import network as network_module
 from eufy_home_security.cli import commands
 from eufy_home_security.cli.commands import Context, date_window, select_station
-from eufy_home_security.cli.config import UsageError, parse_args
+from eufy_home_security.cli.config import EXIT_ERROR, UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
-from eufy_home_security.devices import model_settings
-from eufy_home_security.exceptions import LoginChallengeError
+from eufy_home_security.devices import device_alarm, model_settings
+from eufy_home_security.exceptions import (
+    LoginChallengeError,
+    QuickResponseUnsupportedError,
+    UnsupportedError,
+)
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p import pppp
@@ -33,7 +38,7 @@ from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.pppp import DISCOVERY_PORT
 from eufy_home_security.push import fcm as fcm_module
 from eufy_home_security.station import Station
-from eufy_home_security.testing import SYNTHETIC
+from eufy_home_security.testing import SYNTHETIC, FakeQuickResponses
 from eufy_home_security.testing.cloud import range_property, thing_description
 from eufy_home_security.testing.station import MEDIA_AUDIO, MEDIA_KEYFRAME, FakeStation
 
@@ -57,6 +62,7 @@ class StubCloud:
         self.scanned_codes: list[list[str]] = []
         self.session_replaced = StubCloud.replaced
         self.device_list_source = "fetched"
+        self.login_country: str | None = None
         StubCloud.emails.append(args[2])
 
     async def async_login(self, **kwargs: Any) -> None:
@@ -456,6 +462,22 @@ async def test_country_is_split_on_commas_and_region_passed_through(
     assert seen["region"] == "us"
 
 
+@pytest.mark.parametrize(("options", "rtc"), [([], False), (["--rtc"], True)])
+async def test_rtc_opts_the_account_into_the_webrtc_link(
+    options: list[str], rtc: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: dict[str, Any] = {}
+    real = client_module.EufySecurity.__init__
+
+    def record(self: Any, *args: Any, **kwargs: Any) -> None:
+        built.update(kwargs)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(client_module.EufySecurity, "__init__", record)
+    await _open_account(tmp_path, options)
+    assert built["rtc"] is rtc
+
+
 async def test_a_bad_country_is_a_usage_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -789,6 +811,285 @@ async def test_media_commands_write_playable_files(
     ]
     assert await run(argv, tmp_path) == 0
     assert still.read_bytes() == MEDIA_KEYFRAME
+
+
+DOORBELL = "T8214P2000054321"
+
+
+async def test_quick_response_lists_and_plays_a_doorbells_responses(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=DOORBELL,
+            device_type=5,
+            name="Door",
+            station_sn=SYNTHETIC.station_sn,
+            channel=1,
+        )
+    ]
+    fake.quick_responses[1] = FakeQuickResponses(
+        channel=1, voice_list=[{"voice_id": 3, "voice_name": "Hi", "voice_path": "/v/3.aac"}]
+    )
+    host = ["--host", "127.0.0.1"]
+    assert await run([*host, "quick-response", "--device", DOORBELL], tmp_path) == 0
+    out = capsys.readouterr().out
+    assert f"Quick responses on {DOORBELL}" in out
+    assert "     3  Hi" in out
+    argv = [*host, "--redact-serials", "quick-response", "list", "--device", DOORBELL, "--json"]
+    assert await run(argv, tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {"voice_id": 3, "name": "Hi", "path": "/v/3.aac"}
+    ]
+    argv = [*host, "quick-response", "play", "--device", DOORBELL, "--voice", "3"]
+    assert await run(argv, tmp_path) == 0
+    assert f"The station took quick response 3 for {DOORBELL}" in capsys.readouterr().out
+    assert fake.quick_responses[1].plays == [3]
+    assert not fake.quick_response_refused
+
+
+async def test_quick_response_for_a_homebase_gives_its_stations_answer_without_a_refetch(
+    fake: FakeStation, tmp_path: Any
+) -> None:
+    """A HomeBase's own serial is served by its station: no second device-list fetch, and
+    the station's own refusal (its thing description declares no quick response)."""
+    with pytest.raises(QuickResponseUnsupportedError, match="declares no"):
+        await run(
+            ["--host", "127.0.0.1", "quick-response", "--device", SYNTHETIC.station_sn], tmp_path
+        )
+    assert StubCloud.device_refreshes
+    assert not any(StubCloud.device_refreshes)
+
+
+async def test_quick_response_for_a_device_no_station_serves_is_refused(
+    fake: FakeStation, tmp_path: Any
+) -> None:
+    with pytest.raises(UnsupportedError, match="served by no station"):
+        await run(["--host", "127.0.0.1", "quick-response", "--device", DOORBELL], tmp_path)
+    assert StubCloud.device_refreshes[-1] is True  # looked again before giving up
+
+
+SIREN = "T8970P2000054321"
+SIREN_CHANNEL = 3
+
+
+def _pair_siren() -> None:
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=SIREN,
+            device_type=0,
+            name="Siren",
+            station_sn=SYNTHETIC.station_sn,
+            channel=SIREN_CHANNEL,
+            raw={"device_new_pn": "T8970"},
+        )
+    ]
+
+
+def _alarm_requests(fake: FakeStation) -> list[tuple[int, int | None, Any]]:
+    return [
+        (obj["cmd"], obj.get("mChannel"), obj.get("payload"))
+        for obj in fake.received
+        if obj.get("cmd") in {1201, 1202, 1826, 1871}
+    ]
+
+
+async def test_device_alarm_lists_a_devices_choices(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A T8160 behind the HomeBase 3 offers sound and sound with light, sound preselected,
+    no alarm test; listing sends nothing to the station."""
+    host = ["--host", "127.0.0.1"]
+    argv = [*host, "device-alarm", "--device", SYNTHETIC.camera_sn]
+    assert await run(argv, tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {SYNTHETIC.camera_sn} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n  2  SOUND_AND_LIGHT\n"
+    )
+    argv = [*host, "--redact-serials", "device-alarm", "list", "--device", SYNTHETIC.camera_sn]
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "device_sn": "T8160***7890",
+        "station_sn": "T8030***2345",
+        "default": "SOUND",
+        "choices": [{"choice": 0, "name": "SOUND"}, {"choice": 2, "name": "SOUND_AND_LIGHT"}],
+        "alarm_test": False,
+    }
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_lists_a_siren_accessorys_alarm_test(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A T8970's one choice is its alarm test (Station.device_alarm_test), said in the
+    list and as ``alarm_test`` in its JSON."""
+    _pair_siren()
+    argv = ["--host", "127.0.0.1", "device-alarm", "--device", SIREN]
+    assert await run(argv, tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {SIREN} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n"
+        "Its alarm is the accessory's alarm test: a test of a few seconds that the station ends by itself.\n"
+    )
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "device_sn": SIREN,
+        "station_sn": SYNTHETIC.station_sn,
+        "default": "SOUND",
+        "choices": [{"choice": 0, "name": "SOUND"}],
+        "alarm_test": True,
+    }
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_lists_a_single_choice_that_is_no_alarm_test(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A T8111 behind the HomeBase 3 has one alarm choice, a camera alarm: no alarm-test
+    line and ``alarm_test`` false."""
+    camera = "T8111P2000054322"
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=camera,
+            device_type=0,
+            name="Camera",
+            station_sn=SYNTHETIC.station_sn,
+            channel=SIREN_CHANNEL,
+            raw={"device_new_pn": "T8111"},
+        )
+    ]
+    argv = ["--host", "127.0.0.1", "device-alarm", "--device", camera]
+    assert await run(argv, tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"Alarm choices of {camera} on station {SYNTHETIC.station_sn} "
+        "(trigger one with --choice N):\n  0  SOUND (default)\n"
+    )
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out)["alarm_test"] is False
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_triggers_and_stops_a_siren_accessory(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The T8970's alarm test (1826) and stop (1871) on its channel, each reported with
+    the library's outcome: the station's receipt, the app's result for an alarm test."""
+    _pair_siren()
+    host = ["--host", "127.0.0.1"]
+    assert await run([*host, "device-alarm", "trigger", "--device", SIREN], tmp_path) == 0
+    assert capsys.readouterr().out == (
+        f"trigger SOUND on {SIREN}: delivered "
+        "(the station's receipt, the app's result for an alarm test)\n"
+    )
+    argv = [*host, "--redact-serials", "device-alarm", "stop", "--device", SIREN, "--choice", "0"]
+    assert await run([*argv, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "device_sn": "T8970***4321",
+        "station_sn": "T8030***2345",
+        "action": "stop",
+        "choice": 0,
+        "name": "SOUND",
+        "outcome": "delivered",
+    }
+    assert [(cmd, ch, list(payload)) for cmd, ch, payload in _alarm_requests(fake)] == [
+        (1826, SIREN_CHANNEL, ["transaction"]),
+        (1871, SIREN_CHANNEL, ["transaction"]),
+    ]
+
+
+async def test_device_alarm_sends_the_chosen_choice(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake.reply_to_settings = True
+    argv = ["--host", "127.0.0.1", "device-alarm", "trigger", "--device", SYNTHETIC.camera_sn]
+    assert await run([*argv, "--choice", "2"], tmp_path) == 0
+    assert capsys.readouterr().out == f"trigger SOUND_AND_LIGHT on {SYNTHETIC.camera_sn}: applied\n"
+    ((cmd, channel, payload),) = _alarm_requests(fake)
+    assert (cmd, channel, payload["type"], payload["time_out"]) == (1202, 0, 23, 30)
+
+
+async def test_device_alarm_without_a_receipt_prints_the_library_error_and_exits_1(
+    fake: FakeStation,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No receipt, reply or siren frame: the library's CommandNotAppliedError, described
+    as every CLI error is, and the wire-dump command line that shows what the station
+    sent."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "TONE_CONFIRM_TIMEOUT", 0.3)
+    fake.unanswered_commands = {1826}
+    _pair_siren()
+    argv = ["--host", "127.0.0.1", "device-alarm", "trigger", "--device", SIREN]
+    assert await run(argv, tmp_path) == EXIT_ERROR
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    err = " ".join(captured.err.split())
+    assert "command 1826 acknowledged without the station's receipt" in err
+    assert "silently drops commands whose account id is not the station owner's" in err
+    assert "eufy-security -vv --wire device-alarm trigger --device SN" in err
+    assert [(cmd, ch) for cmd, ch, _ in _alarm_requests(fake)] == [(1826, SIREN_CHANNEL)]
+
+
+async def test_device_alarm_refuses_a_device_without_an_alarm(
+    fake: FakeStation,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A doorbell the eufy app offers no alarm: the list says so, a trigger or stop is
+    refused before anything is sent, as is a choice the device does not offer."""
+    table = {k: v for k, v in device_alarm._TABLE.items() if k != DOORBELL[:5]}
+    monkeypatch.setattr(device_alarm, "_TABLE", MappingProxyType(table))
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn=DOORBELL,
+            device_type=5,
+            name="Door",
+            station_sn=SYNTHETIC.station_sn,
+            channel=1,
+        )
+    ]
+    host = ["--host", "127.0.0.1"]
+    assert await run([*host, "device-alarm", "--device", DOORBELL], tmp_path) == 0
+    assert capsys.readouterr().out == f"{DOORBELL}: the eufy app offers this device no alarm\n"
+    assert await run([*host, "device-alarm", "list", "--device", DOORBELL, "--json"], tmp_path) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "device_sn": DOORBELL,
+        "station_sn": SYNTHETIC.station_sn,
+        "default": None,
+        "choices": [],
+        "alarm_test": False,
+    }
+    for action in ("trigger", "stop"):
+        with pytest.raises(UnsupportedError, match="offers this device no alarm"):
+            await run([*host, "device-alarm", action, "--device", DOORBELL], tmp_path)
+    argv = [*host, "device-alarm", "trigger", "--device", SYNTHETIC.camera_sn, "--choice", "1"]
+    with pytest.raises(UnsupportedError, match="no LIGHT alarm"):
+        await run(argv, tmp_path)
+    assert _alarm_requests(fake) == []
+
+
+async def test_device_alarm_for_a_device_no_station_serves_is_a_usage_error(
+    fake: FakeStation, tmp_path: Any
+) -> None:
+    with pytest.raises(UsageError, match=f"no station of this account serves {SIREN}"):
+        await run(["--host", "127.0.0.1", "device-alarm", "--device", SIREN], tmp_path)
+    assert StubCloud.device_refreshes[-1] is True  # looked again before giving up
+
+
+async def test_device_alarm_finds_the_station_of_its_own_serial(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A HomeBase's own serial is its station siren: one sound choice, found without a
+    second device-list fetch."""
+    argv = ["--host", "127.0.0.1", "device-alarm", "--device", SYNTHETIC.station_sn, "--json"]
+    assert await run(argv, tmp_path) == 0
+    assert json.loads(capsys.readouterr().out)["choices"] == [{"choice": 0, "name": "SOUND"}]
+    assert StubCloud.device_refreshes
+    assert not any(StubCloud.device_refreshes)
 
 
 async def test_storage_prints_the_apps_figures(

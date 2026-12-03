@@ -14,6 +14,7 @@ from aioresponses import aioresponses
 from eufy_home_security import storage
 from eufy_home_security.cloud.api import EufyCloudApi
 from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY
+from eufy_home_security.cloud.models import CACHED_DEVICE_FIELDS, device_cache_entry
 from eufy_home_security.exceptions import LoginLimitedError, StorageError
 from eufy_home_security.p2p.transport import ConnectPath
 from eufy_home_security.storage import (
@@ -516,7 +517,10 @@ async def test_a_scheduled_save_logs_a_storage_error_once_without_a_traceback(
     await cache.async_load()
     (path / "x").mkdir(parents=True)  # the file's place is taken by a directory
     cache.schedule_save(0)
-    await asyncio.sleep(0.05)
+    save = cache._pending_save
+    assert save is not None
+    async with asyncio.timeout(5):  # the write runs in a worker thread: wait for it
+        await save
     records = [r for r in caplog.records if "session cache not saved" in r.getMessage()]
     assert len(records) == 1
     assert "could not be written" in records[0].getMessage()
@@ -688,6 +692,360 @@ async def test_stored_devices_hold_only_what_the_library_reads() -> None:
     # … and a fresh list the same way; the params snapshot stays only for on-demand devices.
     cache.set_devices([on_demand, hub])
     assert cache.cached_devices() == [slim_on_demand, slim_hub]
+
+
+async def test_kept_parameters_are_reduced_to_the_parameter_fields_on_load() -> None:
+    lock_sn = "T85L0P2000000001"
+    kept = lock_param(6000, "4", 1.0) | {"member_email": SYNTHETIC.email, "extra": 1}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [kept, "x"]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    assert cache.cached_devices() == [
+        {"device_sn": lock_sn, "device_type": 201, "params": [lock_param(6000, "4", 1.0)]}
+    ]
+
+
+async def test_dropping_kept_parameters_covers_every_entry_of_the_serial() -> None:
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    twice = {"device_sn": lock_sn, "device_type": 201}
+    cache.set_devices([twice, dict(twice)])  # a serial listed twice
+    assert cache.set_device_param(lock_sn, 6000, "4", 1.0)  # kept on its first entry
+    assert cache.drop_device_params(lock_sn)
+    assert cache.cached_devices() == [twice, twice]
+
+
+def test_the_previous_releases_loader_drops_the_kept_parameters() -> None:
+    """A store with kept parameters read by the previous release: its loader reduces each
+    entry with ``device_cache_entry`` (an allowlist this branch leaves unchanged), which keeps
+    no ``kept_params``, so that release reads the entry as before (no lock state)."""
+    assert storage.KEPT_PARAMS_KEY not in CACHED_DEVICE_FIELDS
+    entry = {"device_sn": "T85L0P2000000001", "device_type": 201}
+    with_kept = entry | {storage.KEPT_PARAMS_KEY: [lock_param(6000, "4", 1.0)]}
+    assert device_cache_entry(with_kept, keep_params=False) == entry
+
+
+def lock_param(param_id: int, value: str, at: float | None) -> dict[str, Any]:
+    return {"param_type": param_id, "param_value": value} | (
+        {} if at is None else {"update_time": at}
+    )
+
+
+@pytest.mark.parametrize(
+    "fetched",
+    [
+        pytest.param({}, id="no-params"),
+        pytest.param({"params": []}, id="empty-params"),
+        pytest.param({"params": [lock_param(1912, "3", 9.0)]}, id="other-params-only"),
+    ],
+)
+async def test_a_fetched_entry_without_the_kept_parameter_keeps_it(
+    fetched: dict[str, Any],
+) -> None:
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201}])
+    assert cache.set_device_param(lock_sn, 6000, "4", 1.0)
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201} | fetched])
+    assert cache.cached_devices() == [
+        {"device_sn": lock_sn, "device_type": 201, "params": [lock_param(6000, "4", 1.0)]}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kept_at", "fetched_at", "kept"),
+    [
+        pytest.param(1.0, "2", True, id="string-fetched-is-undated"),
+        pytest.param(1.0, [2], True, id="list-fetched-is-undated"),
+        pytest.param(1.0, True, True, id="bool-fetched-is-undated"),
+        pytest.param("1", 2.0, False, id="string-kept-is-undated"),
+        pytest.param([1], 2.0, False, id="list-kept-is-undated"),
+        pytest.param("1", [2], False, id="both-undated"),
+        pytest.param(2.0, 2, False, id="equal-dated"),
+    ],
+)
+async def test_a_malformed_update_time_reads_as_undated(
+    kept_at: object, fetched_at: object, kept: bool
+) -> None:
+    """Both sides' ``update_time`` is read as the epoch seconds the rest of the library reads
+    (a non-number is undated): an undated fetched copy never replaces a dated kept state, a
+    dated one replaces an undated or older one, two undated ones the fetched one; nothing
+    raises out of the fetch."""
+    lock_sn = "T85L0P2000000001"
+    old = {"param_type": 6000, "param_value": "4", "update_time": kept_at}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [old]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    new = {"param_type": 6000, "param_value": "3", "update_time": fetched_at}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [new]}])
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [old if kept else new]
+
+
+_JSON_VALUES = [None, True, 0, 1.5, "6000", [6000], {"a": 1}, 10**400, float("nan"), float("inf")]
+_KEPT = {"param_type": 6000, "param_value": "4", "update_time": 5.0}
+
+
+@pytest.mark.parametrize(
+    "value", _JSON_VALUES, ids=lambda v: "huge-int" if v == 10**400 else repr(v)
+)
+@pytest.mark.parametrize(
+    "slot",
+    [
+        "device_sn",
+        "param_type",
+        "update_time",
+        "kept_param_type",
+        "kept_update_time",
+        "stored_device_sn",
+    ],
+)
+async def test_no_json_value_raises_out_of_a_fetched_lists_merge(slot: str, value: object) -> None:
+    """Whatever JSON value a fetched entry or a stored kept parameter carries in the fields
+    the merge reads, the fetch stores the list and the cache reads it back."""
+    lock_sn = "T85L0P2000000001"
+    kept = _KEPT | ({"param_type": value} if slot == "kept_param_type" else {})
+    kept |= {"update_time": value} if slot == "kept_update_time" else {}
+    stored = value if slot == "stored_device_sn" else lock_sn
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": stored, "device_type": 201, "kept_params": [kept]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    param: dict[str, Any] = {"param_type": 6000, "param_value": "3", "update_time": 9.0}
+    if slot in ("param_type", "update_time"):
+        param[slot] = value
+    entry: dict[str, Any] = {"device_sn": lock_sn, "device_type": 201, "params": [param]}
+    if slot == "device_sn":
+        entry["device_sn"] = value
+    cache.set_devices([entry])
+    (listed,) = cache.cached_devices() or []
+    assert listed["device_type"] == 201
+
+
+async def test_an_own_parameter_with_no_integer_id_stays_beside_a_kept_one() -> None:
+    """An on-demand device's own parameter snapshot keeps a parameter whose id is no
+    integer as it came; a kept parameter replaces only its own id."""
+    solo = "T8170P2000012345"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    odd = {"param_type": [1101], "param_value": "x"}
+    own = [odd, lock_param(1101, "87", 1.0)]
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": own}])
+    assert cache.set_device_param(solo, 1101, "90", 5.0)
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [odd, lock_param(1101, "90", 5.0)]
+
+
+def _kept_store(serial: str, kept: list[dict[str, object]], device_type: int = 201) -> MemoryStore:
+    return MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": serial, "device_type": device_type, "kept_params": kept}],
+        }
+    )
+
+
+async def test_a_kept_parameter_with_no_integer_id_hides_no_own_one() -> None:
+    """A kept parameter whose id is no integer replaces nothing: an own parameter without
+    an integer id stays in the cached view."""
+    solo = "T8170P2000012345"
+    odd_kept = {"param_type": [1], "param_value": "x", "update_time": 5.0}
+    cache = SessionCache(_kept_store(solo, [_KEPT, odd_kept], 48), "user@example.com")
+    await cache.async_load()
+    own = {"param_type": "x", "param_value": "y"}
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": [own]}])
+    (entry,) = cache.cached_devices() or []
+    assert own in entry["params"]
+
+
+async def test_a_digit_text_parameter_id_is_no_parameter_id() -> None:
+    """A fetched parameter whose id is digit text does not count as the kept integer id,
+    however new it is."""
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(_kept_store(lock_sn, [_KEPT]), "user@example.com")
+    await cache.async_load()
+    fetched = {"param_type": "6000", "param_value": "3", "update_time": 9.0}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [fetched]}])
+    (entry,) = cache.cached_devices() or []
+    assert _KEPT in entry["params"]
+
+
+async def test_a_bool_parameter_id_is_no_parameter_id() -> None:
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201}])
+    assert cache.set_device_param(lock_sn, 1, "4", 1.0)
+    fetched = {"param_type": True, "param_value": "3", "update_time": 9.0}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [fetched]}])
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [lock_param(1, "4", 1.0)]
+
+
+@pytest.mark.parametrize("serial", [[1], {"a": 1}, None, 5], ids=repr)
+async def test_an_entry_whose_serial_is_no_text_is_stored_as_it_came(serial: object) -> None:
+    """As the cache always stored it: the entry is kept (``CloudDevice`` reads its serial as
+    text), and it takes no kept parameters."""
+    store = MemoryStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": "T85L0P2000000001", "device_type": 201}])
+    assert cache.set_device_param("T85L0P2000000001", 6000, "4", 1.0)
+    cache.set_devices([{"device_sn": serial, "device_type": 201}])
+    assert cache.cached_devices() == [{"device_sn": serial, "device_type": 201}]
+
+
+@pytest.mark.parametrize(
+    ("kept_at", "fetched_at", "kept"),
+    [
+        pytest.param(float("nan"), 1.0, False, id="nan-kept-is-undated"),
+        pytest.param(float("inf"), 1.0, False, id="infinite-kept-is-undated"),
+        pytest.param(5.0, 10**400, True, id="overflowing-fetched-is-undated"),
+        pytest.param(5.0, float("nan"), True, id="nan-fetched-is-undated"),
+    ],
+)
+async def test_a_non_finite_update_time_reads_as_undated(
+    kept_at: object, fetched_at: object, kept: bool
+) -> None:
+    lock_sn = "T85L0P2000000001"
+    old = _KEPT | {"update_time": kept_at}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [old]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    new = {"param_type": 6000, "param_value": "3", "update_time": fetched_at}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [new]}])
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"][0]["param_value"] == ("4" if kept else "3")
+
+
+@pytest.mark.parametrize(
+    "at", [float("nan"), float("inf"), 10**400], ids=["nan", "inf", "huge-int"]
+)
+async def test_a_stored_stamp_that_is_no_finite_time_reads_as_none(at: object) -> None:
+    store = MemoryStore(
+        {"version": CACHE_VERSION, "account": "user@example.com", "replaced": {"at": at}}
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    assert cache.replaced_at is None
+
+
+async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -> None:
+    """A parameter the client keeps for a cached device (a lock's state) is stored with its
+    entry (only the parameter fields), survives a reload, reads as one of the entry's
+    parameters (replacing the list's own of that id), and stays across fetched lists while
+    the device is listed, the newer of it and the list's own."""
+    lock_sn = "T85L0P2000000001"
+    store = MemoryStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    assert not cache.set_device_param(lock_sn, 6000, "4", 1.0)  # no cached list yet
+    cache.set_devices(
+        [{"device_sn": lock_sn, "device_type": 201, "params": [{"param_type": 6000}]}]
+    )
+    assert cache.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
+    assert cache.set_device_param(lock_sn, 6000, "4", 1700000000.0)
+    assert not cache.set_device_param(lock_sn, 6000, "4", 1700000000.0)  # unchanged
+    assert not cache.set_device_param("T85L0P2000000002", 6000, "4", None)  # not listed
+    assert cache.set_device_param(lock_sn, 6000, "3", None)
+    assert cache.set_device_param(lock_sn, 1912, "4", 2.0)
+    await cache.async_save()
+    reloaded = SessionCache(store, "user@example.com")
+    await reloaded.async_load()
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [
+                {"param_type": 6000, "param_value": "3"},
+                {"param_type": 1912, "param_value": "4", "update_time": 2.0},
+            ],
+        }
+    ]
+    # A fetched list keeps them for a device still listed, each replaced by the list's own
+    # when that is at least as new; a device no longer listed loses them.
+    fetched = [
+        {"device_sn": lock_sn, "device_type": 201, "params": [lock_param(6000, "4", None)]},
+    ]
+    reloaded.set_devices(fetched)  # undated over undated: the list's
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "4", None), lock_param(1912, "4", 2.0)],
+        }
+    ]
+    fetched[0]["params"] = [lock_param(1912, "3", 1.0), lock_param(6000, "3", 9.0)]
+    reloaded.set_devices(fetched)  # older than the kept 1912; dated over undated 6000
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "3", 9.0), lock_param(1912, "4", 2.0)],
+        }
+    ]
+    fetched[0]["params"] = [lock_param(1912, "7", 2.0), lock_param(6000, "4", None)]
+    reloaded.set_devices(fetched)  # as new: the list's; undated never over dated
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "3", 9.0), lock_param(1912, "7", 2.0)],
+        }
+    ]
+    fetched[0]["params"] = [{"param_type": 1912, "update_time": 99.0}]
+    reloaded.set_devices(fetched)  # a parameter without a value replaces nothing
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [lock_param(6000, "3", 9.0), lock_param(1912, "7", 2.0)],
+        }
+    ]
+    assert not reloaded.drop_device_params("T85L0P2000000002")  # keeps none
+    assert reloaded.drop_device_params(lock_sn)
+    assert not reloaded.drop_device_params(lock_sn)
+    assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
+    reloaded.set_devices([{"device_sn": "T85L0P2000000002", "device_type": 201}])
+    reloaded.set_devices([{"device_sn": lock_sn, "device_type": 201}])
+    assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
+    solo = "T8170P2000012345"  # an on-demand device: the entry keeps its own params
+    own = [{"param_type": 1101, "param_value": "87"}, {"param_type": 1224, "param_value": "1"}]
+    reloaded.set_devices([{"device_sn": solo, "device_type": 48, "params": own}])
+    assert reloaded.set_device_param(solo, 1101, "90", 5.0)
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": solo,
+            "device_type": 48,
+            "params": [own[1], {"param_type": 1101, "param_value": "90", "update_time": 5.0}],
+        }
+    ]
 
 
 @pytest.mark.parametrize(

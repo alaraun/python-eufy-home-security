@@ -1218,3 +1218,33 @@ async def test_a_cancel_during_finish_reads_an_inner_task_s_own_error() -> None:
     finally:
         loop.set_exception_handler(None)
     assert seen == []
+
+
+async def test_on_connection_reports_each_connection_and_loss(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "LOSS_DELAY", 0.05)
+    monkeypatch.setattr(session_mod, "REINIT_DELAY", 0.05)
+    seen: list[tuple[Exception | None, bool, int]] = []
+    holder: list[RtcSession] = []
+
+    def on_connection(cause: Exception | None) -> None:
+        session = holder[0]
+        seen.append((cause, session.connected, session.link_generation))
+
+    session = make_session(on_connection=on_connection)
+    holder.append(session)
+    await session.start()
+    assert seen == [(None, True, 1)]
+
+    await fake.break_link()
+    async with asyncio.timeout(5):
+        while len(seen) < 3:
+            await asyncio.sleep(0.01)
+
+    lost, back = seen[1], seen[2]
+    assert isinstance(lost[0], CommunicationError)
+    assert (lost[1], lost[2]) == (False, 1)  # reported while down, before the reconnect
+    assert back == (None, True, 2)
+    await session.close()
+    assert len(seen) == 3  # a close reports nothing

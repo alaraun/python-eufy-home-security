@@ -573,9 +573,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -872,6 +874,14 @@
    "section": "recording",
    "shown": "page"
   },
+  "device_event_thumb_process_type": {
+   "access": "ro",
+   "default": "2",
+   "kind": "other",
+   "read": null,
+   "role": "diagnostic",
+   "section": "recording"
+  },
   "device_is_battery_device": {
    "access": "ro",
    "default": true,
@@ -1012,7 +1022,6 @@
     "1": "HomeBase",
     "2": "Router"
    },
-   "page": "MultiBridgeSetting",
    "read": {
     "map": null,
     "param": 60013
@@ -1098,36 +1107,6 @@
     },
     "payloadFrom": "mapOf",
     "sendRequestUrl": "app/devicemanage/update_device_info"
-   }
-  },
-  "device_pre_recording_switch": {
-   "access": "rw",
-   "control": "switch",
-   "default": false,
-   "kind": "bool",
-   "name": "Pre-recording",
-   "read": {
-    "map": {
-     "": false,
-     "0": false,
-     "1": true
-    },
-    "param": 6257
-   },
-   "role": "setting",
-   "section": "recording",
-   "shown": "page",
-   "write": {
-    "cmd": 1350,
-    "subCmd": 6257,
-    "params": {
-     "value": "$v:int"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 6257,
-     "paramValue": "$v:str"
-    }
    }
   },
   "device_query_event_retry_time": {
@@ -2766,6 +2745,14 @@
     12
    ]
   },
+  "preset_position_hide_picture_zoom": {
+   "access": "ro",
+   "default": true,
+   "kind": "bool",
+   "read": null,
+   "role": "diagnostic",
+   "section": "other"
+  },
   "preset_positions_calibrate_time": {
    "access": "ro",
    "default": "10",
@@ -3532,9 +3519,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "b33c9947-995e-4b48-8ac8-37fdfb8d52d1_T8174Handle.mix.js",
-  "handler_date": "2026-10-10",
-  "td_version": 47
+  "app_version": "6.1.40",
+  "handler": "cbd05c55-17d3-4327-8f95-34fcf1d189b4_T8174Handle.mix.js",
+  "handler_date": "2026-11-23",
+  "td_version": 50
  }
 }

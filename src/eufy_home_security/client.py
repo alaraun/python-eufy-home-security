@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -28,7 +29,7 @@ from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate
 from .cloud.status import CloudStatus, DeviceListSource
-from .devices.locks import LockReading, LockState
+from .devices.locks import STATE_CODES, LockReading, LockState
 from .devices.model_settings import (
     Setting,
     bundled_codes,
@@ -38,6 +39,8 @@ from .devices.model_settings import (
     reached_on_demand,
     settings_of,
 )
+from .devices.quick_response import QuickResponse
+from .devices.support import Evidence, Support
 from .devices.td import parse_thing_description, td_version
 from .devices.webrtc import app_webrtc_only, route_device
 from .diagnostics import AccountReport, async_account_report
@@ -47,6 +50,7 @@ from .events import (
     CloudProblem,
     ConnectionChanged,
     CredentialsRefreshed,
+    DevicesChanged,
     Event,
     EventBus,
     EventCallback,
@@ -54,6 +58,8 @@ from .events import (
     GuardModeChanged,
     GuardModeOrigin,
     GuardModeTracker,
+    LockStateChanged,
+    MqttConnectionChanged,
     PushChanged,
     PushPictureSource,
     SecurityEvent,
@@ -74,6 +80,7 @@ from .exceptions import (
     MqttAccountRequiredError,
     NoCachedSessionError,
     ProtocolError,
+    ServedByOtherAccountError,
     SessionReplacedError,
     UnsupportedError,
     VideoEncryptedPictureError,
@@ -84,6 +91,7 @@ from .inclusion import Reach, StationChoice
 from .lock_commands.actions import LockAction
 from .lock_commands.control import LockControl, LockPath, refuse
 from .models import GuardMode
+from .mqtt.selection import mqtt_devices
 from .network import (
     LanPath,
     check_local_ports,
@@ -98,6 +106,7 @@ from .p2p.media import StillFormat, classify_still, decode_still
 from .p2p.pppp import BROADCAST, DISCOVERY_PORT
 from .p2p.session import (
     DEFAULT_STATION_SESSIONS,
+    CommandIdentity,
     CredentialProvider,
     E2EKeyProvider,
     P2PCredentials,
@@ -105,9 +114,11 @@ from .p2p.session import (
     WakeProvider,
     _session_budget,
 )
+from .p2p.session.link import LinkHost, StationLink
 from .p2p.transport import ConnectPath, PPPPTransport, Wake
+from .rtc.config import RtcConfig, missing_inputs
 from .station import RemoteStation, Station, station_block_aliases, station_channels
-from .station.locks import ListedLocks, LockStates
+from .station.locks import ListedLocks, LockStates, is_graded_lock
 from .storage import SessionCache, Store
 
 if TYPE_CHECKING:
@@ -122,6 +133,13 @@ _LOGGER = logging.getLogger(__name__)
 
 _UNSERVED_LOCK: Final = "no station session of this client serves the lock"
 """Why a listed lock whose route is its station's session takes no command here."""
+_UNSERVED: Final = "served by no station this client runs"
+"""Why a device no station of this client serves gets no quick-response call."""
+_OTHER_ACCOUNT_LOCK: Final = "another eufy account of this process serves the lock"
+"""Why a lock another account's client serves (see :class:`StationClaims`) takes no
+command here."""
+_LEFT_OUT_LOCK: Final = "its station is left out by the inclusion"
+"""Why a lock paired to a station the inclusion leaves out takes no command here."""
 
 RENDEZVOUS_PROBE_TIMEOUT = 5.0
 """Seconds a setup probe waits for one station's punch through its rendezvous servers
@@ -139,7 +157,10 @@ _SCAN_KEY_REFUSED = (
 )
 
 type ModelState = Literal["bundled", "cloud-listed", "unknown"]
-type SkipReason = Literal["bad_serial", "bad_did", "webrtc_only", "no_did", "orphan"]
+type SkipReason = Literal[
+    "bad_serial", "bad_did", "webrtc_only", "rtc_unavailable", "no_did", "orphan"
+]
+type ServedBy = Literal["other_account", "mqtt", "remote", "none"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,15 +171,68 @@ class SkippedDevice:
     :func:`~.identity.is_device_serial`), ``"bad_did"`` (a station whose P2P id local P2P
     does not accept, see :meth:`~.p2p.did.Did.parse`; the eufy app's P2P stack refuses
     it too), ``"webrtc_only"`` (a station the eufy app reaches only over WebRTC, see
-    :func:`~.devices.webrtc.app_webrtc_only`, or a device paired to one),
-    ``"no_did"`` (its own parent but
+    :func:`~.devices.webrtc.app_webrtc_only`, whose device-list entry lacks what the
+    library's WebRTC link needs, or a device paired to one), ``"rtc_unavailable"`` (such a
+    station that the library would build over WebRTC with the ``rtc`` extra installed and
+    ``EufySecurity(..., rtc=True)``; or a device paired to one), ``"no_did"`` (its own parent but
     without a P2P id, so not a station: a non-security product, say) or ``"orphan"``
-    (paired to a station that is not on the list, or was itself skipped).
+    (paired to a station that is not on the list, or was itself skipped). A lock that is
+    no station and that the client serves over MQTT (graded
+    :attr:`~.devices.capabilities.Capability.LOCK` and selected by
+    :func:`~.mqtt.selection.is_mqtt_device`: a Wi-Fi lock, say) is never skipped for the
+    last four reasons: see :attr:`EufySecurity.unserved_devices`.
     """
 
     device_sn_redacted: str
     """The serial through :func:`~._logging.redact_serial` (``"empty"`` for none)."""
     reason: SkipReason
+
+
+@dataclass(frozen=True, slots=True)
+class UnservedDevice:
+    """A listed device no built station of this client serves, and what serves it.
+
+    ``served_by`` is, the first that applies: ``"other_account"`` (another account in the process
+    serves it, see :class:`~.identity.StationClaims`: it is a lock that would read ``"mqtt"``,
+    paired to no station this client holds, whose claim another account holds, with the station it
+    is paired to or by itself; or any other device whose station, or itself, is in
+    :attr:`EufySecurity.stations_served_elsewhere`; that account's client serves it, this one keeps
+    no lock state for it and refuses its commands with
+    :class:`~.exceptions.ServedByOtherAccountError`),
+    ``"none"`` (its station, or itself, is a station left out by the inclusion; this client keeps no
+    lock state for such a lock and refuses its commands, see :meth:`EufySecurity.lock_control`),
+    ``"mqtt"`` (a lock the client serves over MQTT: graded
+    :attr:`~.devices.capabilities.Capability.LOCK`, selected by
+    :func:`~.mqtt.selection.is_mqtt_device` and not in
+    :attr:`EufySecurity.skipped_devices`; this client keeps its state from the device list,
+    pushes and, through :meth:`EufySecurity.use_mqtt`, its MQTT status reports, and
+    :meth:`EufySecurity.lock_control` says whether it takes commands), ``"remote"`` (its
+    station, or itself, is included as remote: :attr:`EufySecurity.remote_stations`) or
+    ``"none"`` (nothing: a device in :attr:`EufySecurity.skipped_devices`, among them an
+    MQTT device that is no lock).
+
+    An MQTT lock that is no station, paired to no station this client holds, that several accounts
+    of the process list (one ``claims`` shared by their clients) is served by one client only
+    (:meth:`~.identity.StationClaims.claim`): when another account holds the claim of the station it
+    is paired to and lists the lock too (that account serves the lock with the station, which this
+    client does not list, skips or waits for), that account's, whichever discovered first; else
+    (that account does not list the lock, nobody holds the station, or it has none) the owner
+    account's, then the first to discover it, which reads ``"mqtt"``. Another client reads
+    ``"other_account"`` from the moment it loses a lock it holds by itself, even before its rebuild;
+    a client that holds the lock with its station (built or remote) and loses the station keeps the
+    station until its rebuild, as for any station, and serves the lock with it until then. When the
+    serving client closes or its list no longer names the lock (or the station's account loses the
+    station to one that does not list the lock), the others are told to rebuild (``on_change``) and
+    the next to discover it serves it.
+    """
+
+    device: CloudDevice
+    served_by: ServedBy
+
+    def as_redacted_dict(self) -> dict[str, Any]:
+        """The device's :meth:`~.cloud.models.CloudDevice.as_redacted_dict` plus
+        ``served_by``, for diagnostics."""
+        return {**self.device.as_redacted_dict(), "served_by": self.served_by}
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,8 +350,10 @@ class EufySecurity:
         cloud_state_refresh: float = CLOUD_STATE_REFRESH,
         max_sessions: int = DEFAULT_STATION_SESSIONS,
         local_networks: Sequence[IPv4Network] | None = None,
+        rtc: bool = False,
         _cloud_factory: Callable[..., EufyCloudApi] | None = None,
         _discovery_port: int | None = None,
+        _rtc_options: Mapping[str, Any] | None = None,
     ) -> None:
         """``password`` may be None once a login has cached it (see ``SessionCache``).
 
@@ -376,10 +452,19 @@ class EufySecurity:
         address and no private cloud ``local_ip`` is also searched at the LAN address it
         reports (:attr:`~.network.HostSource.DEVICE`).
 
-        ``_cloud_factory`` and ``_discovery_port`` are private seams for
+        A station the eufy app reaches only over WebRTC
+        (:func:`~.devices.webrtc.app_webrtc_only`) is built only with ``rtc`` True and the
+        ``rtc`` extra installed: its session runs over a :class:`~.rtc.link.RtcLink`
+        (commands, settings, parameters, history, notifications; no media yet), its
+        devices are built with it, and it is held like any mains station. Otherwise it is
+        skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``). The WebRTC link
+        is declared from the eufy app and not verified on hardware: opt in to try it.
+
+        ``_cloud_factory``, ``_discovery_port`` and ``_rtc_options`` are private seams for
         :mod:`eufy_home_security.testing` only: the factory is called like
-        :class:`EufyCloudApi`, and the port is the UDP port every station session
-        searches on (instead of the PPPP discovery port).
+        :class:`EufyCloudApi`, the port is the UDP port every station session searches on
+        (instead of the PPPP discovery port), and the options are passed to every
+        :class:`~.rtc.link.RtcLink` (its ICE factory and signaling ports).
         """
         if "@" not in email.strip():
             raise ValueError("not an e-mail address")
@@ -397,6 +482,8 @@ class EufySecurity:
             install=install,
         )
         self._discovery_port = DISCOVERY_PORT if _discovery_port is None else _discovery_port
+        self._rtc = rtc
+        self._rtc_options = dict(_rtc_options or {})
         if cloud_state_refresh <= 0:
             raise ValueError("cloud_state_refresh must be positive")
         self._cloud_state_refresh = cloud_state_refresh
@@ -434,13 +521,30 @@ class EufySecurity:
         self.stations_served_elsewhere: tuple[CloudDevice, ...] = ()
         # Devices of the last device list that nothing is built for (see SkippedDevice).
         self.skipped_devices: tuple[SkippedDevice, ...] = ()
+        # The serials of the last discovery's list the client serves over MQTT (see
+        # UnservedDevice); _closed: async_close ran and no discovery since.
+        self._mqtt_served: frozenset[str] = frozenset()
+        # The locks of the last discovery's list claimed through ``claims`` by themselves
+        # (StationClaims.claim): paired to none of its stations or to one another account
+        # holds; empty without claims.
+        self._claimed_locks: frozenset[str] = frozenset()
+        # The stations of the last discovery's list the inclusion leaves out.
+        self._left_out: frozenset[str] = frozenset()
+        self._closed = False
         # Every device the last discovery's list named, by serial: stations built, served
         # elsewhere, remote, paired devices and skipped devices alike.
         self.listed_devices: Mapping[str, CloudDevice] = MappingProxyType({})
         self._mqtt_locks: MqttLocks | None = None
         self._mqtt_unlisten: Callable[[], None] | None = None
+        self._mqtt_unwatch: Callable[[], None] | None = None
         # The lock state of listed locks no built station serves.
-        self._listed_locks = ListedLocks(self._bus, self._unserved_devices)
+        self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
+        self._bus.subscribe(self._on_listed_lock_state)
+        self._kept_unsaved = False
+        """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
+        self._list_fetched = False
+        """A device list was fetched whole in this run (a discovery's, a cloud-state
+        refresh's), so the listed locks' copies are not only the cached ones."""
         # Built stations the last discovery's list did not name (reported once each).
         self._unlisted: frozenset[str] = frozenset()
         self._discovered = False
@@ -688,57 +792,66 @@ class EufySecurity:
         the list in :attr:`listed_devices`, and how the list was obtained in
         :attr:`device_list_source`. A discovery after the first emits
         :class:`~.events.StationsChanged` when it built a station or the list no longer
-        names a built one.
+        names a built one, and :class:`~.events.DevicesChanged` for a built station whose
+        paired devices or firmware changed and for a listed device no built station serves
+        whose firmware changed (:meth:`_apply_listed`).
         """
         await self._ensure_cache_loaded()
         devices = await self.cloud.async_get_devices(refresh=refresh, rescan_regions=rescan_regions)
         first = not self._discovered
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
-        self.listed_devices = MappingProxyType({d.device_sn: d for d in devices})
-        candidates, children, self.skipped_devices = _group(devices)
+        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        before = self.listed_devices
+        self._set_listed_devices({d.device_sn: d for d in devices})
+        self._closed = False
+        mqtt_locks = await _mqtt_locks(devices)
+        candidates, children, self.skipped_devices, skipped = _group(
+            devices, self._rtc_skip, mqtt_locks
+        )
+        self._mqtt_served = mqtt_locks - skipped
+        # A station's claim decides for the devices paired to it. The MQTT locks that are
+        # no station are claimed too: with an included station they are paired to that
+        # this account wins (so another account that lists the lock alone leaves it to this
+        # one), else by themselves (paired to none of the list's stations, or to one another
+        # account holds: served without it); a lock paired to a station the inclusion
+        # leaves out is claimed by nobody here.
+        stations = {d.device_sn for d in candidates}
         included = [d for d in candidates if self._reach(d.device_sn) is not None]
+        left_out = stations - {d.device_sn for d in included}
+        self._left_out = frozenset(left_out)
+        locks = [
+            d
+            for d in devices
+            if d.device_sn in self._mqtt_served
+            and d.device_sn not in stations
+            and (d.station_sn or d.device_sn) not in left_out
+        ]
         if self._claims is None:
+            self._claimed_locks = frozenset()
             served: frozenset[str] = frozenset(d.device_sn for d in included)
         else:
-            served = self._claims.claim(self.cache.account, included)
+            served = self._claims.claim(self.cache.account, included, locks)
+            held_stations = served & stations
+            self._claimed_locks = frozenset(
+                d.device_sn for d in locks if (d.station_sn or d.device_sn) not in held_stations
+            )
         self.stations_served_elsewhere = tuple(d for d in included if d.device_sn not in served)
         self._not_served = frozenset(d.device_sn for d in candidates if d.device_sn not in served)
         on_demand_stations = await asyncio.to_thread(_load_settings, devices)
         await self._async_scan_models(devices, refresh=refresh or rescan_regions)
+        built_now = frozenset(self.stations)
+        self._apply_to_built_stations(candidates, children)
         for device in candidates:
             serial = device.device_sn
             sub_devices = tuple(children.get(serial, ()))
-            if serial in self.stations:
-                # Already built: its paired devices follow the list in place (DevicesChanged).
-                self.stations[serial].update_sub_devices(sub_devices)
-                self.stations[serial].apply_cloud_device(device)
-                continue
-            if serial not in served or serial in self.remote_stations:
+            if serial in built_now or serial not in served or serial in self.remote_stations:
                 continue
             if self._reach(serial) is Reach.REMOTE:
                 self.remote_stations[serial] = RemoteStation(device=device, sub_devices=sub_devices)
                 continue
-            on_demand = serial in on_demand_stations
-            session = StationSession(
-                serial,
-                self._credential_provider(serial),
-                host=self._search_host(device),
-                port=self._discovery_port,
-                local_port=self._local_ports.get(serial, 0),
-                did=device.p2p_did,
-                expect_channels=station_channels(device, sub_devices),
-                block_aliases=station_block_aliases(device),
-                on_demand=on_demand,
-                wake_provider=self._wake_provider(device),
-                key_refresh=_CachedKeyRefreshLatch(self.cache, serial),
-                cloud_problems_reported=True,
-                max_sessions=self._max_sessions,
-                extra_hosts=extra_search_hosts(device, self._search_host(device)),
-                connect_path=self.cache.link_path(serial),
-                lan_reply_blocked=self.cache.lan_reply_blocked(serial),
-                local_networks=self._local_networks,
-                e2e_keys=self._e2e_key_provider(serial),
+            session = self._station_session(
+                device, sub_devices, on_demand=serial in on_demand_stations
             )
             station = Station(
                 device,
@@ -754,9 +867,119 @@ class EufySecurity:
             self.stations[serial] = station
             self._unsubs.append(station.subscribe(self._on_station_event))
         await self._forget_link_paths({d.device_sn for d in candidates})
-        self._listed_locks.refresh()
+        self._apply_listed(before)
+        await self._save_kept_lock_states()
         self._report_stations_changed(first, built, candidates)
         return list(self.stations.values())
+
+    def _set_listed_devices(self, devices: Mapping[str, CloudDevice]) -> None:
+        """Take ``devices`` as :attr:`listed_devices`: the one place a device list (a
+        discovery's, a cloud-state refresh's) replaces the listed records, before the built
+        stations take theirs."""
+        self.listed_devices = MappingProxyType(dict(devices))
+
+    def _apply_to_built_stations(
+        self, candidates: Iterable[CloudDevice], children: Mapping[str, Sequence[CloudDevice]]
+    ) -> int:
+        """Apply a device list (:func:`_group`'s stations and their paired devices) to each
+        built station: its paired devices follow the list in place
+        (:meth:`Station.update_sub_devices`, :class:`~.events.DevicesChanged`), then its own
+        record (:meth:`Station.apply_cloud_device`). Returns how many station values were
+        news. A station not built yet is left to :meth:`async_discover`."""
+        news = 0
+        for device in candidates:
+            station = self.stations.get(device.device_sn)
+            if station is None:
+                continue
+            station.update_sub_devices(tuple(children.get(device.device_sn, ())))
+            news += station.apply_cloud_device(device)
+        return news
+
+    def _station_session(
+        self, device: CloudDevice, sub_devices: tuple[CloudDevice, ...], *, on_demand: bool
+    ) -> StationSession:
+        """The session of a station that :func:`_group` kept: over WebRTC for a station
+        the eufy app reaches only that way (:meth:`_rtc_skip` let it through), else P2P."""
+        serial = device.device_sn
+        common: dict[str, Any] = {
+            "did": device.p2p_did,
+            "expect_channels": station_channels(device, sub_devices),
+            "block_aliases": station_block_aliases(device),
+            "cloud_problems_reported": True,
+            "max_sessions": self._max_sessions,
+            "e2e_keys": self._e2e_key_provider(serial),
+        }
+        if app_webrtc_only(route_device(device)):
+            return StationSession(
+                serial,
+                self._credential_provider(serial),
+                link_factory=self._rtc_link_factory(device),
+                **common,
+            )
+        return StationSession(
+            serial,
+            self._credential_provider(serial),
+            host=self._search_host(device),
+            port=self._discovery_port,
+            local_port=self._local_ports.get(serial, 0),
+            on_demand=on_demand,
+            wake_provider=self._wake_provider(device),
+            key_refresh=_CachedKeyRefreshLatch(self.cache, serial),
+            extra_hosts=extra_search_hosts(device, self._search_host(device)),
+            connect_path=self.cache.link_path(serial),
+            lan_reply_blocked=self.cache.lan_reply_blocked(serial),
+            local_networks=self._local_networks,
+            **common,
+        )
+
+    def _rtc_config(self, device: CloudDevice) -> RtcConfig | None:
+        """The WebRTC inputs of ``device`` (a station): its device-list entry, the
+        account's user id and this install's id; None when one is missing."""
+        if missing_inputs(device.raw) or not (user_id := self.cloud.user_id):
+            return None
+        return RtcConfig.from_device(device.raw, user_id=user_id, app_id=self.cache.openudid)
+
+    def _rtc_skip(self, device: CloudDevice) -> SkipReason | None:
+        """Why a station the eufy app reaches only over WebRTC is not built (None: it is,
+        over WebRTC): ``"webrtc_only"`` when its WebRTC inputs are missing,
+        ``"rtc_unavailable"`` when only the opt-in (``rtc``) or the ``rtc`` extra is."""
+        if self._rtc_config(device) is None:
+            return "webrtc_only"
+        if not self._rtc or not _rtc_extra_installed():
+            return "rtc_unavailable"
+        return None
+
+    def _rtc_link_factory(self, device: CloudDevice) -> Callable[[LinkHost], StationLink]:
+        """Builds the station's :class:`~.rtc.link.RtcLink` (its inputs as
+        :meth:`_rtc_skip` checked them)."""
+        from .rtc.link import RtcLink  # noqa: PLC0415 - the rtc package, for RTC stations only
+
+        config = self._rtc_config(device)
+        if config is None:  # _rtc_skip passed it: the inputs were there
+            raise UnsupportedError("the station's WebRTC inputs are missing")
+        identity = self._identity_provider(device.device_sn)
+        options = self._rtc_options
+
+        def factory(session: LinkHost) -> StationLink:
+            return RtcLink(session, config, identity, **options)
+
+        return factory
+
+    def _identity_provider(self, station_sn: str) -> Callable[[], Awaitable[CommandIdentity]]:
+        """Who a WebRTC station's commands name: its owner's account id and this
+        account's user name; a cloud failure becomes a ``CloudProblem``, as for P2P."""
+
+        async def provide() -> CommandIdentity:
+            async with self._credentials_lock:
+                await self._ensure_cache_loaded()
+                try:
+                    account_id = await self.cloud.async_get_station_owner_id(station_sn)
+                except CloudError as err:
+                    self._cloud_failed(err, station_sn)
+                    raise
+            return CommandIdentity(account_id=account_id, user_name=self.cloud.user_name)
+
+        return provide
 
     async def _forget_link_paths(self, listed: Collection[str]) -> None:
         """Drop the kept link path of every station a whole device list (fetched now,
@@ -1143,7 +1366,10 @@ class EufySecurity:
         :data:`RENDEZVOUS_PROBE_BUDGET`.
         """
         await self._ensure_cache_loaded()
-        candidates, children, self.skipped_devices = _group(await self.cloud.async_get_devices())
+        devices = await self.cloud.async_get_devices()
+        candidates, children, self.skipped_devices, _ = _group(
+            devices, self._rtc_skip, await _mqtt_locks(devices)
+        )
         paths = [
             lan_path_for(
                 device,
@@ -1161,6 +1387,7 @@ class EufySecurity:
                 if not path.answered
                 and device.device_sn not in self.stations
                 and device.device_sn not in on_demand
+                and not app_webrtc_only(route_device(device))  # no P2P rendezvous
             ]
         )
         for serial, station in self.stations.items():
@@ -1315,10 +1542,14 @@ class EufySecurity:
         this account); None stops. Their status reports from the broker go into each
         lock's one merged reading (its station's, or the client's for a lock no station of
         this client serves: :class:`~.events.LockStateChanged` with ``station_sn`` None),
-        which a command reads and waits on. Each command reads the
+        which a command reads and waits on; a lock another account of the process serves,
+        or one paired to a station the inclusion leaves out, has no reading here, and its
+        reports are dropped. Each command reads the
         account's user id and display name when it is sent, so this may come before the
         login. A cloud error of the account's certificate fetch (which never logs in) is
-        reported as :class:`~.events.CloudProblem` (``station_sn`` None).
+        reported as :class:`~.events.CloudProblem` (``station_sn`` None), each change of a
+        scope's broker connection as :class:`~.events.MqttConnectionChanged` naming the
+        devices it concerns.
         """
         if self._mqtt_locks is not None:
             self._mqtt_locks.close()
@@ -1326,8 +1557,12 @@ class EufySecurity:
         if self._mqtt_unlisten is not None:
             self._mqtt_unlisten()
             self._mqtt_unlisten = None
+        if self._mqtt_unwatch is not None:
+            self._mqtt_unwatch()
+            self._mqtt_unwatch = None
         if account is not None:
             self._mqtt_unlisten = account.add_cloud_error_listener(self._on_mqtt_cloud_error)
+            self._mqtt_unwatch = account.add_connection_listener(self._on_mqtt_connection)
             from .mqtt.locks import MqttLocks  # noqa: PLC0415 - the optional extra's module
 
             self._mqtt_locks = MqttLocks(
@@ -1340,13 +1575,133 @@ class EufySecurity:
     def _on_mqtt_cloud_error(self, error: CloudError) -> None:
         self._cloud_failed(error, None)
 
+    def _on_mqtt_connection(self, connected: bool, device_sns: tuple[str, ...]) -> None:
+        self._bus.emit(MqttConnectionChanged(connected=connected, device_sns=device_sns))
+
     def _listed_device(self, device_sn: str) -> CloudDevice | None:
         return self.listed_devices.get(device_sn)
 
+    def _apply_listed(self, before: Mapping[str, CloudDevice]) -> None:
+        """Take a new :attr:`listed_devices` (``before``: the one it replaced) for the
+        devices no built station serves: the locks among them read their state from the new
+        copy, and each of :meth:`_listed_lock_devices` whose record lists another firmware
+        than in ``before`` emits :class:`~.events.DevicesChanged` keyed by its own serial
+        (a device a built station serves reports through that station)."""
+        self._listed_locks.refresh()
+        for device in self._listed_lock_devices():
+            old = before.get(device.device_sn)
+            if old is not None and old.firmware_versions != device.firmware_versions:
+                serial = device.device_sn
+                self._bus.emit(DevicesChanged(station_sn=serial, firmware=(serial,)))
+
     def _unserved_devices(self) -> list[CloudDevice]:
-        """The listed devices no built station serves."""
-        served = {d.device_sn for station in self.stations.values() for d in station.devices}
-        return [d for d in self.listed_devices.values() if d.device_sn not in served]
+        """The listed devices no built station serves (:meth:`station_for` finds none)."""
+        return [d for d in self.listed_devices.values() if self.station_for(d.device_sn) is None]
+
+    def _listed_lock_devices(self) -> list[CloudDevice]:
+        """The listed devices whose lock state the client keeps: those no built station
+        serves, less those another account serves and those of a station the inclusion
+        leaves out."""
+        return [
+            d
+            for d in self._unserved_devices()
+            if not self._served_elsewhere(d) and not self._is_left_out(d)
+        ]
+
+    def _copy_locks(self) -> list[CloudDevice]:
+        """The listed locks whose state the client reads from the device list's copy
+        (:meth:`_listed_lock_devices` whose model names a lock-state parameter): a lock no
+        station of this client serves."""
+        return [
+            d for d in self._listed_lock_devices() if self._listed_locks.param_of(d) is not None
+        ]
+
+    def _on_listed_lock_state(self, event: Event) -> None:
+        if isinstance(event, LockStateChanged) and event.station_sn is None:
+            self._keep_lock_states()
+
+    def _keep_lock_states(self) -> None:
+        """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached device
+        list as its lock-state parameter (its code and time), as the eufy app writes each status it
+        receives into the lock's record: a warm start reads it at once. Every fetched list keeps it,
+        the newer of it and the list's copy (:meth:`~.storage.SessionCache.set_devices`). A listed
+        device that is no longer such a lock (paired to a built station now, served by another
+        account, or left out by the inclusion, itself or with the station it is paired to) has its
+        kept state dropped. In the store with the next save (the next fetch,
+        :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
+        locks = self._copy_locks()
+        kept = {d.device_sn for d in locks}
+        for serial in self.listed_devices:
+            if serial not in kept and self.cache.drop_device_params(serial):
+                self._kept_unsaved = True
+        for device in locks:
+            param = self._listed_locks.param_of(device)
+            reading = self._listed_locks.taken(device.device_sn)
+            code = None if reading is None else STATE_CODES.get(reading.state)
+            if param is None or code is None or reading is None:
+                continue
+            if self.cache.set_device_param(device.device_sn, param, str(code), reading.observed_at):
+                self._kept_unsaved = True
+
+    async def _save_kept_lock_states(self) -> None:
+        """:meth:`_keep_lock_states`, saved when it changed what the fetch saved (a reading
+        the merge of the fetched list did not give: a lock kept for the first time)."""
+        self._keep_lock_states()
+        if self._kept_unsaved:
+            self._kept_unsaved = False
+            await self.cache.async_save()
+
+    def _is_left_out(self, device: CloudDevice) -> bool:
+        """Whether ``device``'s station (or itself) is one the inclusion leaves out."""
+        return (device.station_sn or device.device_sn) in self._left_out
+
+    def _served_elsewhere(self, device: CloudDevice) -> bool:
+        """Whether another account of the process serves ``device``: for a lock this client
+        claims by itself, whether this client does not hold its claim now (another account
+        holds it, with its station or by itself, or none does until this client's next
+        discovery); for any other device, whether its station (or itself) is in
+        :attr:`stations_served_elsewhere`. False after :meth:`async_close`."""
+        if self._closed:
+            return False
+        if self._claims is not None and device.device_sn in self._claimed_locks:
+            return self._claims.holder(device.device_sn) != self.cache.account
+        station_sn = device.station_sn or device.device_sn
+        return any(d.device_sn == station_sn for d in self.stations_served_elsewhere)
+
+    def _serving_account(self, device: CloudDevice) -> str | None:
+        """The account that serves ``device`` when :meth:`_served_elsewhere`: the holder of
+        its own claim for a lock this client claims by itself (None: none holds it now),
+        else its station's."""
+        if self._claims is None:
+            return None
+        if device.device_sn in self._claimed_locks:
+            return self._claims.holder(device.device_sn)
+        return self._claims.holder(device.station_sn or device.device_sn)
+
+    @property
+    def unserved_devices(self) -> tuple[UnservedDevice, ...]:
+        """The devices of the last discovery's list no built station of this client serves,
+        in list order, each with what serves it (:class:`UnservedDevice`); ``()`` before
+        the first discovery and after :meth:`async_close`."""
+        if self._closed:
+            return ()
+        remote = frozenset(self.remote_stations)
+
+        def served_by(device: CloudDevice) -> ServedBy:
+            station_sn = device.station_sn or device.device_sn
+            if self._served_elsewhere(device):
+                return "other_account"
+            if device.device_sn in self._claimed_locks:  # a lock this client holds by itself
+                return "mqtt"
+            if station_sn in self._not_served:  # left out by the inclusion
+                return "none"
+            if device.device_sn in self._mqtt_served:
+                return "mqtt"
+            if station_sn in remote:
+                return "remote"
+            return "none"
+
+        return tuple(UnservedDevice(d, served_by(d)) for d in self._unserved_devices())
 
     def _lock_states(self, device_sn: str) -> LockStates | None:
         """The merged lock state of ``device_sn``: its station's, or the client's for a
@@ -1357,10 +1712,11 @@ class EufySecurity:
         return self._listed_locks if self._listed_locks.serves(device_sn) else None
 
     def _lock_of(self, device_sn: str) -> tuple[Station | None, CloudDevice, LockControl]:
-        for station in self.stations.values():
-            if any(d.device_sn == device_sn for d in station.devices):
-                device = station.sub_device(device_sn)
-                return station, device, station.lock_control(device_sn)
+        station = self.station_for(device_sn)
+        # A hub's own serial is no device of its station (Station.devices): its list entry decides.
+        if station is not None and (station.is_standalone or device_sn != station.serial):
+            device = station.sub_device(device_sn)
+            return station, device, station.lock_control(device_sn)
         listed = self.listed_devices.get(device_sn)
         if listed is None:
             raise UnsupportedError(
@@ -1369,7 +1725,11 @@ class EufySecurity:
         from .mqtt.locks import mqtt_lock_control  # noqa: PLC0415 - no aiomqtt needed
 
         control = mqtt_lock_control(listed)
-        if control.path is LockPath.STATION:
+        if self._served_elsewhere(listed):
+            control = LockControl(form=control.form, path=None, reason=_OTHER_ACCOUNT_LOCK)
+        elif self._is_left_out(listed):
+            control = LockControl(form=control.form, path=None, reason=_LEFT_OUT_LOCK)
+        elif control.path is LockPath.STATION:
             control = LockControl(form=control.form, path=None, reason=_UNSERVED_LOCK)
         return None, listed, control
 
@@ -1383,18 +1743,22 @@ class EufySecurity:
         ``UnsupportedError`` for a device not listed.
         """
         states = self._lock_states(device_sn)
-        if states is None:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
-            )
-        return states.reading(device_sn)
+        if states is not None:
+            return states.reading(device_sn)
+        if device_sn in self.listed_devices:  # a built station's own serial, say
+            return None
+        raise UnsupportedError(
+            f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
+        )
 
     def lock_control(self, device_sn: str) -> LockControl:
         """Whether this client can lock and unlock ``device_sn``, over which path (its
         station's session or the MQTT broker), or why not; decided from the lock's command
         route as the eufy app picks it. A lock on the MQTT path also needs
-        :meth:`use_mqtt`; a lock on the station path whose station this client does not run
-        is not writable. Sync; raises ``UnsupportedError`` for a device not listed."""
+        :meth:`use_mqtt`; a lock on the station path whose station this client does not run,
+        a lock another account of the process serves (``served_by`` ``"other_account"``,
+        :class:`UnservedDevice`) and a lock paired to a station the inclusion leaves out are
+        not writable. Sync; raises ``UnsupportedError`` for a device not listed."""
         return self._lock_of(device_sn)[2]
 
     async def async_lock(self, device_sn: str, *, timeout: float | None = None) -> LockState:
@@ -1404,8 +1768,12 @@ class EufySecurity:
         eufy app's 15 s to take the command before the 20 s answer wait. ``timeout`` caps
         the whole call; each wait keeps its own default within it. An MQTT lock without
         :meth:`use_mqtt` raises :class:`~.exceptions.MqttAccountRequiredError`; a lock on
-        the station path whose station this client does not run raises
-        ``UnsupportedError``."""
+        the station path whose station this client does not run, and a lock paired to a
+        station the inclusion leaves out, raise ``UnsupportedError``; a lock another
+        account of the process serves raises
+        :class:`~.exceptions.ServedByOtherAccountError`. An MQTT command still waiting when
+        another account takes the lock over takes no more of the lock's reports and ends in
+        :class:`~.exceptions.DeviceTimeoutError`, though the lock may have moved."""
         return await self._lock_command(device_sn, LockAction.LOCK, timeout)
 
     async def async_unlock(self, device_sn: str, *, timeout: float | None = None) -> LockState:
@@ -1416,6 +1784,12 @@ class EufySecurity:
         self, device_sn: str, action: LockAction, timeout: float | None
     ) -> LockState:
         station, device, control = self._lock_of(device_sn)
+        if station is None and self._served_elsewhere(device):
+            raise ServedByOtherAccountError(
+                f"{redact_serial(device_sn)}: {_OTHER_ACCOUNT_LOCK}",
+                account=self._serving_account(device),
+                device_sn=device_sn,
+            )
         if control.path is LockPath.MQTT:
             if self._mqtt_locks is None:
                 raise MqttAccountRequiredError(
@@ -1431,6 +1805,62 @@ class EufySecurity:
         if action is LockAction.LOCK:
             return await station.async_lock(device_sn, timeout=timeout)
         return await station.async_unlock(device_sn, timeout=timeout)
+
+    def station_for(self, device_sn: str) -> Station | None:
+        """The built station whose serial is ``device_sn`` (a HomeBase, a standalone
+        device) or that has ``device_sn`` paired; None when no station of :attr:`stations`
+        is or serves it (before :meth:`async_discover`, or a device of a remote station).
+        Sync; reads the stations the last discovery built."""
+        return next(
+            (
+                s
+                for s in self.stations.values()
+                if s.serial == device_sn or any(d.device_sn == device_sn for d in s.sub_devices)
+            ),
+            None,
+        )
+
+    def _serving_station(self, device_sn: str) -> Station:
+        """:meth:`station_for`; ``UnsupportedError`` when no built station serves it."""
+        station = self.station_for(device_sn)
+        if station is None:
+            raise UnsupportedError(
+                f"{redact_serial(device_sn)} is {_UNSERVED}", device_sn=device_sn
+            )
+        return station
+
+    def quick_response_support(self, device_sn: str) -> Evidence:
+        """:meth:`~.station.Station.quick_response_support` of the station serving
+        ``device_sn``; ``UNKNOWN`` with that reason when no built station serves it, as a
+        station answers for a device not paired to it."""
+        station = self.station_for(device_sn)
+        if station is None:
+            return Evidence(Support.UNKNOWN, _UNSERVED)
+        return station.quick_response_support(device_sn)
+
+    def quick_response_list_support(self, device_sn: str) -> Evidence:
+        """:meth:`~.station.Station.quick_response_list_support` of the station serving
+        ``device_sn``; ``UNKNOWN`` as :meth:`quick_response_support`."""
+        station = self.station_for(device_sn)
+        if station is None:
+            return Evidence(Support.UNKNOWN, _UNSERVED)
+        return station.quick_response_list_support(device_sn)
+
+    def quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...] | None:
+        """:meth:`~.station.Station.quick_responses` of the station serving ``device_sn``;
+        None when no built station serves it."""
+        station = self.station_for(device_sn)
+        return None if station is None else station.quick_responses(device_sn)
+
+    async def async_quick_responses(self, device_sn: str) -> tuple[QuickResponse, ...]:
+        """:meth:`~.station.Station.async_quick_responses` on the station serving
+        ``device_sn``; ``UnsupportedError`` when no built station serves it."""
+        return await self._serving_station(device_sn).async_quick_responses(device_sn)
+
+    async def async_play_quick_response(self, device_sn: str, voice_id: int) -> None:
+        """:meth:`~.station.Station.async_play_quick_response` on the station serving
+        ``device_sn``; ``UnsupportedError`` as :meth:`async_quick_responses`."""
+        await self._serving_station(device_sn).async_play_quick_response(device_sn, voice_id)
 
     def subscribe(self, callback: EventCallback) -> Unsubscribe:
         """Receive events from every station and from cloud push."""
@@ -1516,6 +1946,7 @@ class EufySecurity:
         running, and the cache is saved regardless.
         """
         try:
+            self._closed = True
             self.use_mqtt(None)
             self._listed_locks.close()
             if self._cloud_state_task is not None:
@@ -1573,19 +2004,28 @@ class EufySecurity:
         self._cloud_succeeded()
 
     async def async_refresh_cloud_state(self) -> int:
-        """Fetch the device list and apply each station's entry
-        (:meth:`Station.apply_cloud_device`): an on-demand station's state, every
-        station's cloud copy of its settings; the entries of :attr:`listed_devices` it
-        names are replaced by the fresh ones (a lock no station serves reads its state
-        from there). Returns how many station values were news; wakes no station and
-        fetches nothing without a station.
+        """Fetch the device list and apply it to each built station as :meth:`async_discover`
+        does: its paired devices (:meth:`Station.update_sub_devices`: a device added, removed,
+        moved or listing another firmware emits :class:`~.events.DevicesChanged`, a changed
+        record is taken) and its own entry (:meth:`Station.apply_cloud_device`: an on-demand
+        station's state, every station's cloud copy of its settings; another firmware emits
+        :class:`~.events.DevicesChanged` too). The entries of :attr:`listed_devices` it names
+        are replaced by the fresh ones (a lock no station serves reads its state from there), a
+        built station's new paired devices are added and those that left its list dropped; a
+        station that appears in or leaves the list waits for the next :meth:`async_discover`.
+        Then a device no built station serves whose firmware changed emits
+        :class:`~.events.DevicesChanged` (:meth:`_apply_listed`). Returns how many station
+        values were news; wakes no station and fetches nothing without a station or such a lock
+        (:meth:`_copy_locks`).
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
-        station, and once at start when a station has no cloud copy yet. A cloud failure is raised here, and in that loop
-        reported as a :class:`~.events.CloudProblem` and retried at the next interval.
+        station or such a lock, and once at start when a station has no cloud copy yet or
+        no list was fetched in this run for such a lock (see :meth:`_start_cloud_state`), as
+        the eufy app refreshes its device list when it starts. A
+        cloud failure is raised here, and in that loop reported as a
+        :class:`~.events.CloudProblem` and retried at the next interval.
         """
-        stations = dict(self.stations)
-        if not stations:
+        if not self.stations and not self._copy_locks():
             return 0
         await self._ensure_cache_loaded()
         try:
@@ -1594,40 +2034,60 @@ class EufySecurity:
             self._cloud_failed(err, None)
             raise
         self._cloud_succeeded()
-        news = sum(
-            stations[d.device_sn].apply_cloud_device(d) for d in devices if d.device_sn in stations
-        )
+        await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
+        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
         listed = self.listed_devices
+        fetched = {d.device_sn for d in devices}
+        # A device that left a built station's list goes with it; a station itself, and a
+        # device no built station holds, stays until the next discovery.
+        kept = {
+            sn: d
+            for sn, d in listed.items()
+            if sn in fetched or sn in self.stations or d.station_sn not in self.stations
+        }
         fresh = {d.device_sn: d for d in devices if d.device_sn in listed}
-        self.listed_devices = MappingProxyType({**listed, **fresh})
-        self._listed_locks.refresh()  # the locks no station serves read the fresh copy
-        _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(stations), news)
+        paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
+        self._set_listed_devices({**kept, **fresh, **paired})  # before any DevicesChanged
+        news = self._apply_to_built_stations(candidates, children)
+        self._apply_listed(listed)  # after the stations' DevicesChanged
+        await self._save_kept_lock_states()
+        _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news
 
     async def _start_cloud_state(self) -> None:
-        """Start the cloud-state loop once, when there is a station.
+        """Start the cloud-state loop once, when there is a station or a lock no station
+        serves (:meth:`_copy_locks`).
 
-        Every station takes the settings its dump lacks from the device list, and a
-        station reached on demand its whole state; the loop refreshes that copy every
-        ``cloud_state_refresh`` seconds. An on-demand station without any state yet (a
-        cold cache), or a station without a cloud copy (a list cached without station
-        parameters), is fetched before this returns, so a first ``async_update()`` finds
-        state instead of waking the device; otherwise the cached snapshot serves until
-        the first interval ends.
+        Every station takes the settings its dump lacks from the device list, a station
+        reached on demand its whole state, and such a lock its lock state; the loop
+        refreshes that copy every ``cloud_state_refresh`` seconds. An on-demand station
+        without any state yet (a cold cache), or a station without a cloud copy (a list
+        cached without station parameters), is fetched before this returns, so a first
+        ``async_update()`` finds state instead of waking the device. Such a lock whose list
+        was not fetched in this run (its state is the cached one, or none) is fetched by the
+        loop's first round at once, as the eufy app refreshes its list when it starts,
+        beside the stations' start: its kept state serves meanwhile. Otherwise the cached
+        snapshot serves until the first interval ends.
         """
         if self._cloud_state_task is not None and not self._cloud_state_task.done():
             return
-        if not self.stations:
+        locks = self._copy_locks()
+        if not self.stations and not locks:
             return
         on_demand = [s for s in self.stations.values() if s.connects_on_demand]
         no_copy = [s for s in self.stations.values() if not s.has_cloud_copy]
+        fetch_first = bool(locks) and not self._list_fetched
         if no_copy or any(s.state is None for s in on_demand):
             await self._refresh_cloud_state_logged()
+            fetch_first = False
         self._cloud_state_task = asyncio.get_running_loop().create_task(
-            self._refresh_cloud_state_every(), name="eufy-cloud-state"
+            self._refresh_cloud_state_every(first=fetch_first), name="eufy-cloud-state"
         )
 
-    async def _refresh_cloud_state_every(self) -> None:
+    async def _refresh_cloud_state_every(self, *, first: bool = False) -> None:
+        if first:
+            await self._refresh_cloud_state_logged()
         while True:
             await asyncio.sleep(self._cloud_state_refresh)
             await self._refresh_cloud_state_logged()
@@ -1690,9 +2150,14 @@ class EufySecurity:
         self._bus.emit(event)
 
     def _on_push(self, event: SecurityEvent) -> None:
-        if event.station_sn in self._not_served:
-            # Left out, or served by another account (which gets its own push).
-            _LOGGER.debug("dropping a push for a station this account does not serve")
+        device = self.listed_devices.get(event.device_sn) if event.device_sn else None
+        claimed = device is not None and device.device_sn in self._claimed_locks
+        if (event.station_sn in self._not_served and not claimed) or (
+            device is not None and self._served_elsewhere(device)
+        ):
+            # Left out, or served by another account (which gets its own push); a lock
+            # claimed by itself is decided by its own claim, not its station's.
+            _LOGGER.debug("dropping a push for a device this account does not serve")
             return
         self._deliver(event)
 
@@ -2129,26 +2594,38 @@ def _last_login(cache: SessionCache) -> float | None:
 
 def _group(
     devices: list[CloudDevice],
-) -> tuple[list[CloudDevice], dict[str, list[CloudDevice]], tuple[SkippedDevice, ...]]:
-    """The stations in a device list, the devices paired to each, and the skipped rest.
+    rtc_skip: Callable[[CloudDevice], SkipReason | None],
+    mqtt: Collection[str],
+    *,
+    log: bool = True,
+) -> tuple[
+    list[CloudDevice], dict[str, list[CloudDevice]], tuple[SkippedDevice, ...], frozenset[str]
+]:
+    """The stations in a device list, the devices paired to each, the skipped rest and the
+    skipped serials.
 
     A device whose serial cannot name it in an id (see
     :func:`~.identity.is_device_serial`) or a station whose P2P id does not parse
     (:meth:`~.p2p.did.Did.parse`) is left out, with a warning: a consumer would
     otherwise fail on it while setting up every other device. A station the eufy app
-    reaches only over WebRTC is left out with a warning, and the devices paired to it
-    quietly, under the same reason. Any other station left out takes its devices with it
+    reaches only over WebRTC is kept when ``rtc_skip`` names no reason for it; otherwise
+    it is left out with a warning under that reason, and the devices paired to it
+    quietly, under the same one. Any other station left out takes its devices with it
     (they are orphans). A device that is its own parent but has no P2P id is no station
-    and is left out quietly.
+    and is left out quietly. A device of ``mqtt`` (the locks the client serves over MQTT)
+    that is no station and paired to no station of the list is neither a child nor skipped.
+    Without ``log`` nothing is logged (a refresh that leaves the skip report to discovery).
     """
     skipped: list[SkippedDevice] = []
+    skipped_serials: set[str] = set()
 
     def skip(device: CloudDevice, reason: SkipReason) -> None:
         label = redact_serial(device.device_sn) if device.device_sn else "empty"
         skipped.append(SkippedDevice(label, reason))
-        if not _SKIP_THROTTLE.should_log((reason, device.device_sn)):
+        skipped_serials.add(device.device_sn)
+        if not log or not _SKIP_THROTTLE.should_log((reason, device.device_sn)):
             return
-        if reason == "webrtc_only" and not device.is_station:
+        if reason in ("webrtc_only", "rtc_unavailable") and not device.is_station:
             level, why = logging.INFO, "its station is reached only over the eufy app's WebRTC"
         else:
             level, why = {
@@ -2156,16 +2633,23 @@ def _group(
                 "bad_did": (logging.WARNING, "its P2P id is not one local P2P accepts"),
                 "webrtc_only": (
                     logging.WARNING,
-                    "the eufy app reaches this station only over WebRTC, which the library "
-                    "does not support",
+                    "the eufy app reaches this station only over WebRTC, and its device-list "
+                    "entry lacks what the library's WebRTC link needs",
+                ),
+                "rtc_unavailable": (
+                    logging.WARNING,
+                    "the eufy app reaches this station only over WebRTC; the library's WebRTC "
+                    "link needs the 'rtc' extra and EufySecurity(..., rtc=True) (CLI --rtc)",
                 ),
                 "no_did": (logging.INFO, "not a station (no P2P id) and paired to none"),
                 "orphan": (logging.WARNING, "its station is not on the account's device list"),
             }[reason]
         _LOGGER.log(level, "skipping device %s: %s", label, why)
 
-    webrtc_only = {
-        d.device_sn for d in devices if d.is_station and app_webrtc_only(route_device(d))
+    webrtc_skipped = {
+        d.device_sn: reason
+        for d in devices
+        if d.is_station and app_webrtc_only(route_device(d)) and (reason := rtc_skip(d)) is not None
     }
     usable = []
     for device in devices:
@@ -2173,8 +2657,8 @@ def _group(
             skip(device, "bad_serial")
         elif device.is_station and not _did_parses(device.p2p_did):
             skip(device, "bad_did")
-        elif device.is_station and device.device_sn in webrtc_only:
-            skip(device, "webrtc_only")
+        elif device.is_station and device.device_sn in webrtc_skipped:
+            skip(device, webrtc_skipped[device.device_sn])
         else:
             usable.append(device)
     stations = [d for d in usable if d.is_station]
@@ -2183,15 +2667,34 @@ def _group(
     for device in usable:
         if device.is_station:
             continue
-        if not device.station_sn or device.station_sn == device.device_sn:
-            skip(device, "no_did")
-        elif device.station_sn in webrtc_only:
-            skip(device, "webrtc_only")
-        elif device.station_sn in serials:
+        own_parent = not device.station_sn or device.station_sn == device.device_sn
+        if not own_parent and device.station_sn in serials:
             children.setdefault(device.station_sn, []).append(device)
+        elif device.device_sn in mqtt:
+            continue
+        elif own_parent:
+            skip(device, "no_did")
+        elif device.station_sn in webrtc_skipped:
+            skip(device, webrtc_skipped[device.station_sn])
         else:
             skip(device, "orphan")
-    return stations, children, tuple(skipped)
+    return stations, children, tuple(skipped), frozenset(skipped_serials)
+
+
+def _rtc_extra_installed() -> bool:
+    """Whether the ``rtc`` extra (aioice) is importable."""
+    return importlib.util.find_spec("aioice") is not None
+
+
+async def _mqtt_locks(devices: list[CloudDevice]) -> frozenset[str]:
+    """The serials of ``devices`` the client can serve over MQTT: the locks
+    (:func:`~.station.locks.is_graded_lock`) the MQTT selection takes
+    (:func:`~.mqtt.selection.mqtt_devices`). Both read bundled model data: off the loop."""
+
+    def select() -> frozenset[str]:
+        return frozenset(d.device_sn for d in mqtt_devices(devices) if is_graded_lock(d.device_sn))
+
+    return await asyncio.to_thread(select)
 
 
 def _ignore(_value: object) -> None:

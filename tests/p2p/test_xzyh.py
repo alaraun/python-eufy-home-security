@@ -19,6 +19,7 @@ from eufy_home_security.p2p.xzyh import (
     FrameCipher,
     FrameType,
     StreamDecoder,
+    decode_frame,
     encode_frame,
 )
 
@@ -274,3 +275,29 @@ def test_decoder_only_raises_protocol_error_on_garbage(chunks: list[bytes]) -> N
                 assert len(frame.subheader) == HEADER_LEN - 10
     except ProtocolError:
         pass
+
+
+def test_decode_frame_reads_one_whole_frame() -> None:
+    data = encode_frame(FrameType.NOTIFY_PAYLOAD, b"{}", bytes([8, 1, 2, 3, 4, 5]))
+
+    frame = decode_frame(data)
+
+    assert frame == Frame(FrameType.NOTIFY_PAYLOAD, bytes([8, 1, 2, 3, 4, 5]), b"{}")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(b"XZY", id="short"),
+        pytest.param(b"ABCD" + bytes(12), id="magic"),
+        pytest.param(encode_frame(1, b"abc", bytes(6))[:-1], id="truncated"),
+        pytest.param(encode_frame(1, b"abc", bytes(6)) + b"x", id="trailing"),
+        pytest.param(
+            MAGIC + struct.pack("<HI", 1, MAX_FRAME_LEN + 1) + bytes(6 + MAX_FRAME_LEN + 1),
+            id="oversize",
+        ),
+    ],
+)
+def test_decode_frame_refuses_anything_but_one_frame(data: bytes) -> None:
+    with pytest.raises(ProtocolError):
+        decode_frame(data)

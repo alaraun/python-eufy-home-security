@@ -93,6 +93,7 @@ from eufy_home_security.p2p.messages import (
 )
 from eufy_home_security.p2p.session import (
     PARAM_SETTLE,
+    STATION_HEADER_CHANNEL,
     CommandOutcome,
     CredentialProvider,
     EventSummary,
@@ -126,6 +127,7 @@ from eufy_home_security.testing.station import (
     frame_parts,
     media_keyframe,
     media_keyframe_parts,
+    request_params,
     synthetic_hub_storage,
     v1_still,
     v2_still,
@@ -1468,167 +1470,6 @@ async def test_a_recording_open_names_no_camera_in_the_subheader(station: FakeSt
     assert station.received_header_channels[opened] == 0
 
 
-@pytest.mark.parametrize(
-    ("resend", "expected_sends"),
-    [(False, 1), (True, 2)],
-)
-async def test_command_resend_can_be_disabled(
-    station: FakeStation,
-    monkeypatch: pytest.MonkeyPatch,
-    resend: bool,
-    expected_sends: int,
-) -> None:
-    """A momentary action must not be submitted twice after a lost ACK."""
-    station.unanswered_commands.add(1826)
-    monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.1)
-
-    session = make_session(station, Provider(station))
-
-    try:
-        await session.async_connect()
-
-        # Hide transport acknowledgements to exercise the lost-ACK path.
-        monkeypatch.setattr(session._link, "acked", lambda *args: False)
-
-        with pytest.raises(DeviceTimeoutError):
-            await session.async_send_command(
-                1826,
-                channel=36,
-                payload={"transaction": "1234567890000"},
-                timeout=0.5,
-                resend=resend,
-            )
-
-        commands = [obj for obj in station.received if obj["cmd"] == 1826]
-
-        assert len(commands) == expected_sends
-        assert all(obj["mChannel"] == 36 for obj in commands)
-        assert not session._op_lock.locked()
-
-    finally:
-        await session.async_close()
-
-
-async def test_command_without_resend_preserves_delivery_outcome(
-    station: FakeStation,
-) -> None:
-    """A receipt without an execution result is DELIVERED, not APPLIED."""
-    station.reply_to_settings = False
-
-    session = make_session(station, Provider(station))
-
-    try:
-        outcome = await session.async_send_command(
-            1826,
-            channel=36,
-            payload={"transaction": "1234567890000"},
-            timeout=0.5,
-            resend=False,
-        )
-
-        assert outcome is CommandOutcome.DELIVERED
-
-        commands = [obj for obj in station.received if obj["cmd"] == 1826]
-
-        assert len(commands) == 1
-        assert commands[0]["mChannel"] == 36
-        assert commands[0]["mValue3"] == 0
-        assert commands[0]["payload"] == {"transaction": "1234567890000"}
-
-    finally:
-        await session.async_close()
-
-
-async def test_receipt_only_waits_for_delayed_rejection(
-    station: FakeStation,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep the command lock through a delayed rejection."""
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 1.0)
-    station.unhandled_commands.add(1826)
-    station.rejection_delay = 0.3
-    station.reply_to_settings = True
-
-    session = make_session(station, Provider(station))
-
-    async def rejected() -> None:
-        with pytest.raises(CommandUnsupportedError) as error:
-            await session.async_send_command(
-                1826,
-                channel=36,
-                timeout=0.1,
-                resend=False,
-                receipt_only=True,
-            )
-
-        assert error.value.command == 1826
-        assert error.value.code == -108
-
-    try:
-        await session.async_connect()
-        assert not session.rsa_session
-
-        async with asyncio.TaskGroup() as group:
-            first = group.create_task(rejected())
-
-            await wait_until(
-                lambda: [(obj["cmd"], obj["mChannel"]) for obj in station.received] == [(1826, 36)]
-            )
-
-            second = group.create_task(
-                session.async_send_command(
-                    1107,
-                    timeout=1.0,
-                    resend=False,
-                )
-            )
-
-            await wait_until(
-                lambda: any(not waiter.done() for waiter in (session._op_lock._waiters or ()))
-            )
-
-            assert not first.done()
-            assert not second.done()
-            assert len(station.received) == 1
-
-        assert second.result() is CommandOutcome.APPLIED
-        assert [obj["cmd"] for obj in station.received] == [
-            1826,
-            1107,
-        ]
-    finally:
-        await session.async_close()
-
-
-async def test_receipt_only_requires_more_than_packet_ack(
-    station: FakeStation,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A packet ACK alone cannot complete a receipt-only command."""
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 1.0)
-    station.unanswered_commands.add(1826)
-
-    session = make_session(station, Provider(station))
-
-    try:
-        await session.async_connect()
-        assert not session.rsa_session
-
-        with pytest.raises(DeviceTimeoutError):
-            await session.async_send_command(
-                1826,
-                channel=36,
-                timeout=0.1,
-                resend=False,
-                receipt_only=True,
-            )
-
-        assert [(obj["cmd"], obj["mChannel"]) for obj in station.received] == [(1826, 36)]
-        assert not session._op_lock.locked()
-    finally:
-        await session.async_close()
-
-
 async def test_a_late_not_handled_receipt_is_awaited_and_raised(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2448,7 +2289,8 @@ async def test_storage_is_read_kept_and_announced_on_change(station: FakeStation
         before = session.storage
         info = await session.async_get_storage()
         request = next(obj for obj in station.received if obj["cmd"] == 1307)
-        assert request["payload"] == {"cmd": 11001, "version": 0, "mChannel": 255}
+        assert request_params(request) == {"cmd": 11001, "version": 0, "mChannel": 255}
+        assert request["payload"]["transaction"].isdigit()
         disk = info.disk
         assert disk is not None
         assert disk.used_mib == 14500
@@ -5820,6 +5662,48 @@ async def test_an_rsa_conn_init_runs_the_session_under_its_aes_key(
     assert (stats.conn_init_version, stats.cipher_id) == (1, station.cipher_id)
 
 
+async def test_an_rsa_sessions_receipt_result_is_bound_by_its_slot_not_its_channel(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On an RSA session a ``receipt_result`` request takes the result of its own send
+    whatever channel the frame's byte 2 names (a GCM session would skip it)."""
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+    station.receipt_channel = STATION_HEADER_CHANNEL
+    session = make_rsa_session(station)
+    try:
+        async with asyncio.timeout(3):
+            outcome = await session.async_send_command(
+                1826, channel=3, timeout=0.5, receipt_result=True
+            )
+        assert session.rsa_session
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED
+
+
+@pytest.mark.parametrize("command_channel", [0, -1])
+async def test_a_receipt_result_to_the_station_takes_the_receipt_naming_its_header_channel(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, command_channel: int
+) -> None:
+    """On a GCM session a ``receipt_result`` request to the station itself goes out on
+    the session's command channel (-1 as 255) and takes the receipt naming that channel;
+    with the receipts naming another channel it has none."""
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    session = make_session(station, Provider(station), command_channel=command_channel)
+    try:
+        async with asyncio.timeout(3):
+            outcome = await session.async_send_command(1826, timeout=0.3, receipt_result=True)
+            station.receipt_channel = 3
+            with pytest.raises(CommandNotAppliedError, match="without the station's receipt"):
+                await session.async_send_command(1826, timeout=0.3, receipt_result=True)
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED
+    assert [ch for t, ch in station.received_frame_headers if t == FrameType.CMD_TRANSFER] == [
+        command_channel & 0xFF
+    ] * 2
+
+
 @pytest.mark.parametrize("tag", [FrameCipher.ECB, FrameCipher.GCM, 0x05])
 async def test_an_rsa_session_takes_clear_state_but_authenticates_no_clear_push(
     station: FakeStation, tag: int, short_settle: None
@@ -6996,7 +6880,7 @@ async def test_native_local_events_wrong_account_cipher_cannot_decrypt_media() -
         await session.async_connect()
         # A valid handshake took place with the real owner cipher. A wrong key
         # for just the *media decoder* must not decode the wrapped AES key.
-        assert session._creds is not None
+        assert isinstance(session._creds, P2PCredentials)
         session._creds = replace(session._creds, ecc_private_key=FakeStation().ecc_private_key_hex)
         stream = await session.async_open_recording(
             LOCAL_RECORDING_PATH, 5, first_frame_timeout=0.4
@@ -7053,7 +6937,7 @@ async def test_native_recording_rejects_unparsable_cipher_before_wire_send() -> 
     )
     try:
         await session.async_connect()
-        assert session._creds is not None
+        assert isinstance(session._creds, P2PCredentials)
         session._creds = replace(session._creds, ecc_private_key="not hex")
         with pytest.raises(CipherUnusableError):
             await session.async_open_recording(LOCAL_RECORDING_PATH, 5)
@@ -7088,3 +6972,260 @@ async def test_station_family_selects_recording_route_even_for_zxvideo(
     finally:
         await session.async_close()
         fake.stop()
+
+
+async def test_guarded_alarm_uses_existing_connection(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+    receipts: list[bool] = []
+    guards: list[bool] = []
+
+    async def forbidden_connect() -> None:
+        raise AssertionError("guarded alarm attempted to connect")
+
+    def before_send() -> None:
+        guards.append(session._op_lock.locked())
+
+    try:
+        await session.async_connect()
+        generation = session.link_generation
+        monkeypatch.setattr(session, "async_connect", forbidden_connect)
+
+        outcome = await session.async_send_alarm(
+            1826,
+            {},
+            channel=3,
+            on=True,
+            receipt_result=True,
+            expected_link_generation=generation,
+            before_send=before_send,
+            on_receipt=lambda: receipts.append(True),
+        )
+
+        assert outcome is CommandOutcome.DELIVERED
+        assert guards == [True]
+        assert receipts == [True]
+        assert session.link_generation == generation
+        assert [o["cmd"] for o in station.received] == [1826]
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_refuses_disconnected_session(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+
+    async def forbidden_connect() -> None:
+        raise AssertionError("guarded alarm attempted to connect")
+
+    monkeypatch.setattr(session, "async_connect", forbidden_connect)
+
+    try:
+        with pytest.raises(StationUnreachableError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                expected_link_generation=session.link_generation,
+            )
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_refuses_old_generation(station: FakeStation) -> None:
+    session = make_session(station, Provider(station))
+
+    try:
+        await session.async_connect()
+
+        with pytest.raises(StationUnreachableError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                expected_link_generation=session.link_generation + 1,
+            )
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_checks_stop_under_command_lock(
+    station: FakeStation,
+) -> None:
+    session = make_session(station, Provider(station))
+    stopped = False
+
+    def before_send() -> None:
+        assert session._op_lock.locked()
+        if stopped:
+            raise RuntimeError("synthetic stop requested")
+
+    try:
+        await session.async_connect()
+
+        async with session._op_lock:
+            task = asyncio.create_task(
+                session.async_send_alarm(
+                    1826,
+                    {},
+                    channel=3,
+                    on=True,
+                    receipt_result=True,
+                    expected_link_generation=session.link_generation,
+                    before_send=before_send,
+                )
+            )
+
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert station.received == []
+            stopped = True
+
+        with pytest.raises(RuntimeError, match="stop requested"):
+            await task
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_rechecks_generation_under_lock(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+
+    try:
+        await session.async_connect()
+        generation = session.link_generation
+
+        with monkeypatch.context() as patch:
+            async with session._op_lock:
+                task = asyncio.create_task(
+                    session.async_send_alarm(
+                        1826,
+                        {},
+                        channel=3,
+                        on=True,
+                        receipt_result=True,
+                        expected_link_generation=generation,
+                    )
+                )
+
+                await asyncio.sleep(0)
+                assert not task.done()
+
+                patch.setattr(
+                    StationSession,
+                    "link_generation",
+                    property(lambda _: generation + 1),
+                )
+
+            with pytest.raises(StationUnreachableError):
+                await task
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_does_not_resend_unanswered_command(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+    station.unanswered_commands.add(1826)
+
+    monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.05)
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+
+    try:
+        await session.async_connect()
+
+        monkeypatch.setattr(type(session._link), "acked", lambda *_: False)
+
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                timeout=0.2,
+                expected_link_generation=session.link_generation,
+            )
+
+        assert [o["cmd"] for o in station.received] == [1826]
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_preserves_rejection_receipt(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.8)
+    station.unhandled_commands.add(1826)
+    station.rejection_delay = 0.3
+
+    try:
+        await session.async_connect()
+
+        with pytest.raises(CommandUnsupportedError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                timeout=0.1,
+                expected_link_generation=session.link_generation,
+            )
+
+        assert [o["cmd"] for o in station.received] == [1826]
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_does_not_take_state_frame_as_receipt(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+    station.unanswered_commands.add(1871)
+
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+
+    try:
+        await session.async_connect()
+
+        task = asyncio.create_task(
+            session.async_send_alarm(
+                1871,
+                {},
+                channel=3,
+                on=False,
+                receipt_result=True,
+                timeout=0.2,
+                expected_link_generation=session.link_generation,
+            )
+        )
+
+        await wait_until(lambda: bool(station.received))
+
+        station.send_alarm_frame(1202, 0, 0, channel=3)
+
+        with pytest.raises(CommandNotAppliedError):
+            await task
+
+        assert [o["cmd"] for o in station.received] == [1871]
+    finally:
+        await session.async_close()

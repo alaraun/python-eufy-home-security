@@ -1174,16 +1174,22 @@ class DeviceAlarmChanged:
 
     Emitted by :class:`~.station.Station` once per transition of
     :meth:`~.station.Station.device_alarm_on`, for every device whose
-    :meth:`~.station.Station.device_alarms` is not empty; the state is already set when
-    a subscriber receives it. Before the first report a device counts as off, so the
-    ``[0, 0]`` frames of an arm or disarm emit nothing.
+    :meth:`~.station.Station.device_alarms` is not empty, and once more, on still True,
+    when a siren frame takes over an on state an alarm test set (``alarm_test`` False); the
+    state is already set when a subscriber receives it. Before the first report a device
+    counts as off, so the ``[0, 0]`` frames of an arm or disarm emit nothing.
 
-    ``alarm`` is the choice whose request sends the reported event type (a manual
-    alarm from the library or the app), None for any other alarm (a detection's
-    siren) and when off. ``event_type`` is the frame's or the station alarm's event
-    type (see :class:`AlarmChanged`), None for a siren whose time left ran out without
-    an end frame. ``at`` is when the library saw the change (UTC, the host clock); it is
-    not part of equality.
+    ``alarm`` is the choice whose request sends the reported event type (a manual alarm from
+    the library or the app), None for any other alarm (a detection's siren) and when off.
+    ``event_type`` is the frame's or the station alarm's event type (see
+    :class:`AlarmChanged`), None for a siren whose time left ran out without an end frame
+    (for an accessory, whose frames carry no time the app reads, the window
+    :data:`~.station.ACCESSORY_ALARM_WINDOW_S`). ``alarm_test`` is True when the change
+    comes from an accessory's alarm test this library sent (its start's or stop's receipt,
+    or the test's expiry), not from a siren frame: on means the short test is running, not
+    that the siren sounds for an alarm; while the station is open the last event's
+    ``alarm_test`` is the current one. ``at`` is when the library saw the change (UTC, the
+    host clock); it is not part of equality.
     """
 
     station_sn: str
@@ -1191,25 +1197,8 @@ class DeviceAlarmChanged:
     on: bool
     alarm: DeviceAlarm | None = None
     event_type: int | None = None
+    alarm_test: bool = False
     at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class DeviceAlarmOperationChanged:
-    """A library-managed sustained device alarm became active or ended.
-
-    Emitted by :class:`~.station.Station` on transitions of
-    :meth:`~.station.Station.device_alarm_operation_active`: after the first
-    successful receipt attributed to activation and when the operation finishes,
-    including its interruption attempt.
-
-    The state is already set when a subscriber receives the event. It describes
-    the library operation, not physical ringing. Single-pulse tests emit nothing.
-    """
-
-    station_sn: str
-    device_sn: str
-    active: bool
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1347,6 +1336,26 @@ class PushChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MqttConnectionChanged:
+    """The broker connection serving ``device_sns`` went up or down.
+
+    Emitted by :class:`~.client.EufySecurity` after
+    :meth:`~.client.EufySecurity.use_mqtt` on every change of one login scope's connection
+    (:meth:`.EufyMqttAccount.add_connection_listener
+    <eufy_home_security.mqtt.account.EufyMqttAccount.add_connection_listener>`); none for
+    the state the account already has when it is handed over. ``device_sns`` names exactly
+    the MQTT devices whose connection changed: up, those the scope serves now; down, those
+    its last up named. Another scope's devices are not named; a device-set change of a scope
+    reconnects it (its devices down, then up). While a device's connection is down a lock
+    command over MQTT waits for it (10 s), then raises
+    :class:`~.exceptions.CommunicationError`.
+    """
+
+    connected: bool
+    device_sns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CredentialsRefreshed:
     """A station's credentials were re-fetched after its session key would not unwrap.
 
@@ -1383,19 +1392,31 @@ class AccountMismatch:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DevicesChanged:
-    """The cloud device list changed the devices paired to a station already built.
+    """A cloud device list changed the devices paired to a station already built, or the
+    firmware of one of them, of the station, or of a listed device no built station serves.
 
-    Emitted by a discovery (:meth:`~.client.EufySecurity.async_discover`) that updated
-    the station's paired devices in place, only when something changed. Each field
-    holds serials, sorted: ``added`` and ``removed`` against the previous list,
-    ``moved`` for a serial whose channel changed. A consumer that keys entities by
-    serial reloads on this event rather than diffing the lists itself.
+    Emitted when a list applied to a built station changed something; never for the list the
+    station is built from. A discovery (:meth:`~.client.EufySecurity.async_discover`) and
+    the cloud-state refresh (:meth:`~.client.EufySecurity.async_refresh_cloud_state`) apply
+    both the paired devices and the station's own record. Each field holds serials, sorted:
+    ``added`` and ``removed`` against the previous list, ``moved`` for a serial whose
+    channel changed, ``firmware`` for a device kept in the list, or the station itself,
+    whose record lists another main or second firmware (``main_sw_version``,
+    ``sec_sw_version``). A listed device no built station serves (a lock without a station,
+    say; not one another account serves or one of a station the inclusion leaves out) whose
+    record lists another firmware emits it with its own serial as ``station_sn`` and in
+    ``firmware``, from either call, after the stations' events. A consumer that keys
+    entities by serial reloads on this event rather than diffing the lists itself; the
+    firmware-dependent support calls (``live_support``, ``ptz_support``,
+    ``quick_response_support``, ``config_support``, ``setting_in_use``, ``lock_control`` …)
+    can answer differently after it.
     """
 
     station_sn: str
     added: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
     moved: tuple[str, ...] = ()
+    firmware: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1930,11 +1951,11 @@ type Event = (
     | AlarmChanged
     | AlarmDelayChanged
     | DeviceAlarmChanged
-    | DeviceAlarmOperationChanged
     | ParamChanged
     | ConnectionChanged
     | CloudProblem
     | PushChanged
+    | MqttConnectionChanged
     | CredentialsRefreshed
     | AccountMismatch
     | DevicesChanged

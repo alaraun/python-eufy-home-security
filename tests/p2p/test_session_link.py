@@ -13,30 +13,48 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 import pytest
 
 import eufy_home_security.p2p.session as session_module
 from eufy_home_security._logging import redact_serial
-from eufy_home_security.events import ConnectionChanged, DisconnectCause, Event
-from eufy_home_security.exceptions import CloudError, StationUnreachableError
+from eufy_home_security.events import ConnectionChanged, DisconnectCause, Event, GuardModeChanged
+from eufy_home_security.exceptions import (
+    CloudError,
+    StationUnreachableError,
+    StorageError,
+    UnsupportedError,
+)
+from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p.pppp import MsgType, encode_packet
-from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
+from eufy_home_security.p2p.session import (
+    CommandIdentity,
+    CommandOutcome,
+    P2PCredentials,
+    StationSession,
+)
 from eufy_home_security.p2p.session.core import Inbound
-from eufy_home_security.p2p.session.link import LinkTuning, StationLink
+from eufy_home_security.p2p.session.keys import SessionKeys
+from eufy_home_security.p2p.session.link import (
+    CommandRoute,
+    LinkHost,
+    LinkStats,
+    LinkTuning,
+    StationLink,
+)
 from eufy_home_security.p2p.transport import SilentLinkError, Wake
 from eufy_home_security.p2p.xzyh import Frame, FrameCipher, FrameType
 from eufy_home_security.testing import SYNTHETIC, FakeStation
 
-CREDS = P2PCredentials(SYNTHETIC.account_id, "user", "")
+IDENTITY = CommandIdentity(SYNTHETIC.account_id, "user")
 
 
 class FakeLink:
     """A StationLink over clear JSON: records what the session sends, answers on demand."""
 
-    def __init__(self, session: StationSession, *, answer: bool = True) -> None:
+    def __init__(self, session: LinkHost, *, answer: bool = True) -> None:
         self._session = session
         self.answer = answer
         self.up = False
@@ -44,6 +62,8 @@ class FakeLink:
         self.sent: list[tuple[int, dict[str, Any]]] = []
         self.drops: list[str] = []
         self.losses = 0
+        self.closes = 0
+        self._keys = SessionKeys(SYNTHETIC.station_sn)
 
     @property
     def connected(self) -> bool:
@@ -53,10 +73,25 @@ class FakeLink:
     def link_generation(self) -> int:
         return self.generation
 
-    async def connect(self) -> P2PCredentials:
+    @property
+    def keys(self) -> SessionKeys:
+        return self._keys
+
+    @property
+    def plain_frames(self) -> bool:
+        return True
+
+    async def connect(self) -> CommandIdentity:
         self.up = True
         self.generation += 1
-        return CREDS
+        self._session._link_up(IDENTITY)
+        return IDENTITY
+
+    async def close(self) -> None:
+        self.closes += 1
+
+    def stats(self) -> LinkStats:
+        return LinkStats()
 
     def drop(self, reason: str) -> None:
         self.up = False
@@ -73,6 +108,7 @@ class FakeLink:
         frame_type: int = FrameType.CMD_TRANSFER,
         dev_type: int = 0,
         flag: int = 0,
+        route: CommandRoute = CommandRoute.DATA,
     ) -> int:
         if not self.up:
             raise StationUnreachableError("no link")
@@ -89,7 +125,7 @@ class FakeLink:
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         return None
 
-    def decode_json(self, frame: Frame, *, plain_rsa: bool) -> dict[str, Any] | None:
+    def decode_json(self, frame: Frame) -> dict[str, Any] | None:
         obj = json.loads(frame.payload)
         return obj if isinstance(obj, dict) else None
 
@@ -175,8 +211,140 @@ async def test_closing_the_session_drops_the_link() -> None:
 
     await session.async_close()
 
-    assert link.drops == ["closed by the client"]
+    assert link.drops == ["reconnecting", "closed by the client"]
+    assert link.closes == 1
     assert not session.connected
+
+
+def _linked_session(*, answer: bool = True) -> tuple[StationSession, FakeLink]:
+    """A session built on the fake link alone: no P2P link exists."""
+    links: list[FakeLink] = []
+
+    async def provider(**_: object) -> P2PCredentials:
+        raise AssertionError("a session on another link loads no P2P credentials")
+
+    def factory(host: LinkHost) -> StationLink:
+        links.append(FakeLink(host, answer=answer))
+        return links[-1]
+
+    session = StationSession(
+        SYNTHETIC.station_sn, provider, did=SYNTHETIC.did, link_factory=factory
+    )
+    return session, links[0]
+
+
+async def test_a_session_without_a_p2p_link_runs_commands_through_its_link() -> None:
+    session, link = _linked_session()
+
+    outcome = await session.async_send_command(1234, channel=0, value3=5)
+
+    assert outcome is CommandOutcome.APPLIED
+    assert session._p2p_link is None
+    assert session._keys is link.keys
+    assert [(t, o["cmd"], o["account_id"]) for t, o in link.sent] == [
+        (FrameType.CMD_TRANSFER, 1234, SYNTHETIC.account_id)
+    ]
+    assert session.user_name == "user"
+
+
+async def test_a_session_without_a_p2p_link_answers_not_applicable() -> None:
+    session, _ = _linked_session()
+    await session.async_connect()
+
+    assert (session.host, session.search_host, session.connect_path, session.did) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert (session.extra_hosts, session.lan_reply_blocked, session.local_port) == ((), False, 0)
+    stats = session.stats()
+    assert (stats.connect_path, stats.lan_reply_blocked, stats.wrong_port_drops) == (None, False, 0)
+    assert (stats.conn_init_version, stats.cipher_id) == (None, None)
+    assert not session._probably_asleep()
+
+
+@pytest.mark.parametrize(
+    ("call", "what"),
+    [
+        pytest.param(lambda s: s.async_open_live(0), "live video", id="live"),
+        pytest.param(
+            lambda s: s.async_open_recording("/x.zxvideo", 0), "a recording", id="recording"
+        ),
+        pytest.param(
+            lambda s: s.async_download_recording("/x.zxvideo", 0, lambda _f: None),
+            "a recording download",
+            id="download",
+        ),
+        pytest.param(
+            lambda s: s.async_play_recording("/x.zxvideo", 0, lambda _f: None),
+            "a recording's playback",
+            id="play",
+        ),
+        pytest.param(
+            lambda s: s.async_trigger_frame("/x.zxvideo", 0),
+            "a recording's frame",
+            id="trigger-frame",
+        ),
+    ],
+)
+async def test_a_p2p_only_request_is_refused_before_anything_is_sent(
+    call: Callable[[StationSession], Awaitable[object]], what: str
+) -> None:
+    """The link carries no media: each media request is refused by that rule, naming
+    itself, before anything is sent."""
+    session, link = _linked_session()
+
+    with pytest.raises(UnsupportedError) as raised:
+        await call(session)
+
+    assert not session.carries_media
+    assert str(raised.value) == f"{what} is not sent over this station's WebRTC link"
+    assert link.sent == []
+    assert link.generation == 0  # refused before the link was even brought up
+
+
+async def test_a_session_without_a_p2p_link_refuses_raw_p2p_sends() -> None:
+    session, _ = _linked_session()
+    await session.async_connect()
+
+    for call in (
+        session._require_transport,
+        session._short_lived_session,
+        session._require_p2p_creds,
+    ):
+        with pytest.raises(UnsupportedError):
+            call()
+    with pytest.raises(UnsupportedError):
+        session._p2p  # noqa: B018 - the property raises
+
+
+async def test_a_plain_frame_links_state_reaches_the_session_clear() -> None:
+    session, _ = _linked_session()
+    await session.async_connect()
+    events: list[Event] = []
+    session.subscribe(events.append)
+
+    report = Frame(
+        FrameType.ALARM_MODE_NOTIFY,
+        bytes([FrameCipher.GCM, 0, 0xFF, 1, 0, 0]),
+        (1).to_bytes(8, "little"),
+    )
+    session._dispatch(Inbound(2, report, session))
+
+    assert session.active_mode is GuardMode.HOME
+    assert session.state_authenticated is True
+    assert any(isinstance(e, GuardModeChanged) for e in events)
+
+
+async def test_closing_a_session_without_a_p2p_link_closes_its_link() -> None:
+    session, link = _linked_session()
+    await session.async_connect()
+
+    await session.async_close()
+
+    assert link.closes == 1
+    assert link.drops == ["reconnecting", "closed by the client"]
 
 
 def test_the_link_reads_the_session_constants_at_their_current_values(
@@ -249,6 +417,43 @@ def _p2p_session(station: FakeStation) -> StationSession:
     )
 
 
+class _FailingLatch:
+    """A stale-key latch whose save fails (a storage error) on every accepted handshake."""
+
+    def retry_blocked_for(self) -> float:
+        return 0.0
+
+    async def async_refreshed(self) -> None:
+        return None
+
+    async def async_accepted(self) -> None:
+        raise StorageError("disk full")
+
+
+async def test_a_failed_latch_save_leaves_the_commands_their_identity(
+    station: FakeStation,
+) -> None:
+    async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        provider,
+        host="127.0.0.1",
+        port=station.discovery_port,
+        key_refresh=_FailingLatch(),
+    )
+    try:
+        with pytest.raises(StorageError):
+            await session.async_connect()
+        assert session.connected
+        assert session._require_creds().account_id == SYNTHETIC.account_id
+        dump = await session.async_get_params()
+    finally:
+        await session.async_close()
+    assert 255 in dump.devices
+
+
 async def _wait_until(predicate: Any) -> None:
     async with asyncio.timeout(3):
         while not predicate():
@@ -268,7 +473,10 @@ async def test_a_p2p_reconnect_ends_the_old_connections_requests_and_announcemen
         task = asyncio.create_task(session.async_send_command(1234, channel=0, timeout=5.0))
         await _wait_until(lambda: session._waiters)
 
-        await session._p2p.connect()
+        transport = session._p2p._transport
+        assert transport is not None
+        transport.close()  # the link died unnoticed: the next connect is a reconnect
+        await session.async_connect()
 
         with pytest.raises(StationUnreachableError, match="reconnecting"):
             async with asyncio.timeout(3):

@@ -596,6 +596,21 @@ class MqttAccountRequiredError(UnsupportedError):
     :meth:`~.client.EufySecurity.use_mqtt`. Raised before anything is sent."""
 
 
+class ServedByOtherAccountError(UnsupportedError):
+    """Another account of the process serves the device (see
+    :class:`~.identity.StationClaims`), so this client sends it nothing; raised before
+    anything is sent.
+
+    ``account`` names the account that serves it (as the claims name it:
+    :class:`~.client.EufySecurity` uses its normalised e-mail); None while no account holds
+    it, until this client's next discovery claims it. The message never names the account.
+    """
+
+    def __init__(self, message: str, *, account: str | None, device_sn: str | None = None) -> None:
+        super().__init__(message, device_sn=device_sn)
+        self.account = account
+
+
 class ModeInUseError(UnsupportedError):
     """A guard mode cannot be changed or removed while it is in use.
 
@@ -622,6 +637,21 @@ class PtzActionUnsupportedError(UnsupportedError):
 
     def __init__(self, message: str, *, action: str, device_sn: str | None = None) -> None:
         self.action = action
+        super().__init__(message, device_sn=device_sn)
+
+
+class QuickResponseUnsupportedError(UnsupportedError):
+    """The library sends no quick response (list or play) to this device.
+
+    ``reason`` says why: the device is not paired to the station, its thing description
+    does not declare the action or the eufy app offers it only under conditions the device
+    does not meet (a station kind and firmware), its handler sends no such request, or the
+    eufy app reaches the device over WebRTC. Raised before
+    anything is sent; ``Station.quick_response_support`` answers the same up front.
+    """
+
+    def __init__(self, message: str, *, reason: str, device_sn: str | None = None) -> None:
+        self.reason = reason
         super().__init__(message, device_sn=device_sn)
 
 

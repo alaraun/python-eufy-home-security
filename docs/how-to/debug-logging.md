@@ -16,13 +16,13 @@ Loggers follow the module path, so one subsystem can be turned up on its own:
 | `eufy_home_security.p2p.xzyh` | duplicate and out-of-order chunks (sampled) |
 | `eufy_home_security.p2p.broadcast` | a shared live stream's subscribers falling behind, resolution changes, resize grace |
 | `eufy_home_security.p2p.encoder` | a video frame dropped before muxing because it does not start with a start code (WARNING, once per 5 minutes per stream) |
-| `eufy_home_security.p2p.session` (and its submodules) | handshake steps and keys, every request (label, resends, reply time), command-lock waits, parameter changes, guard mode, camera pushes and their record binding, still fetches, trigger frames, media streams (see [Tracing a detection](#tracing-a-detection)) |
+| `eufy_home_security.p2p.session` (and its submodules) | handshake steps and keys, every request (label, resends, reply time), command-lock waits, parameter changes, guard mode, camera pushes and their record binding, still fetches, trigger frames, media streams (see [Tracing a detection](#tracing-a-detection)), a recipe's notify naming another channel than the one asked, skipped (`recipe get_quickresponse_list_p2p: skipped a notify for channel 2 (asked 1)`) |
 | `eufy_home_security.devices.td` | thing-description properties skipped or units dropped while reading a cloud TD |
-| `eufy_home_security.station` (and its submodules) | event thumbnail source and history lookup outcome; a cloud `device_channel` outside −1 to 255, taken as none for the commands to that station (`station.base`, WARNING once per device and value per 5 minutes); lock commands (`station.lock_control`): a skipped answer to another request, an unreadable status report, a resend after a sequence report; lock state (`station.locks`): a push dropped as older than the lock's state, a push of another state dated no later than the lock's last report (both times and sources: their order is unknown, the next command is sent; once per lock per 5 minutes) |
+| `eufy_home_security.station` (and its submodules) | event thumbnail source and history lookup outcome; a cloud `device_channel` outside −1 to 255, taken as none for the commands to that station (`station.base`, WARNING once per device and value per 5 minutes); lock commands (`station.lock_control`): a skipped answer to another request, an unreadable status report, a resend after a sequence report; lock state (`station.locks`): a push dropped as older than the lock's state, a push of another state dated no later than the lock's last report (both times and sources: their order is unknown, the next command is sent; once per lock per 5 minutes); quick responses (`station.quick_response`): a list the eufy app would show as empty, read as no responses (WARNING once per device per 5 minutes) |
 | `eufy_home_security.events` | de-duplication drops and enrichments, stale guard and alarm pushes |
 | `eufy_home_security.push.fcm` | GCM checkin, Firebase install, GCM register, the MCS socket (connect, login, heartbeats, acks, resets), every push received and every drop decision |
 | `eufy_home_security.mqtt` (and its submodules) | MQTT devices selected, broker connects, losses and reconnects (a repeated connect or certificate failure at WARNING once per 5 minutes, DEBUG in between), refused topics, a failing message listener (once per 5 minutes), the socket of a failed connect that could not be closed (WARNING once per 5 minutes), a certificate drop the store could not save (WARNING once per 5 minutes), a DISCONNECT that fails on a stop (DEBUG, with its traceback), a client stop that failed (WARNING, from the account), each command published (sequence and redacted serial), dropped messages (sampled); the certificate request itself logs under `cloud.api`, its PEMs masked, and never logs in (a cloud error of it, `NoCachedSessionError` included, is the repeated certificate failure above and a `CloudProblem`). `aiomqtt` logs each MQTT packet under its own `mqtt` logger, outside this tree and **not redacted** (the client id carries the account's user id and the install id); lock commands (`mqtt.locks`): an unreadable answer or status report |
-| `eufy_home_security.rtc` (and its submodules) | the WebRTC path, not used by a station yet: the signaling client's server choice, logins, LOGIN resends, the TCP resend of a CALL, packets it drops (unknown sender, undecodable, for no open call), a socket error; the session's data channel coming up, a loss and its cause, a failed reconnect and a failing consumer callback (login, server record or connect step; each WARNING once per 5 minutes, DEBUG in between), an ignored ICE candidate; dropped command-channel frames and data-channel messages (unread queue full, task bound reached, an oversized video frame: each once per 5 minutes), a resend given up, a failed send (a failed heartbeat at WARNING once per 5 minutes, DEBUG in between), a data channel that ended (a dead link included); the diagnostics' probe hang-up that could not be sent |
+| `eufy_home_security.rtc` (and its submodules) | the WebRTC path (a station served over it with `rtc=True`): the station link's connects, closes and dropped frames; the signaling client's server choice, logins, LOGIN resends, the TCP resend of a CALL, packets it drops (unknown sender, undecodable, for no open call), a socket error; the session's data channel coming up, a loss and its cause, a failed reconnect and a failing consumer callback (login, server record or connect step; each WARNING once per 5 minutes, DEBUG in between), an ignored ICE candidate; dropped command-channel frames and data-channel messages (unread queue full, task bound reached, an oversized video frame: each once per 5 minutes), a resend given up, a failed send (a failed heartbeat at WARNING once per 5 minutes, DEBUG in between), a data channel that ended (a dead link included); the diagnostics' probe hang-up that could not be sent |
 | `eufy_home_security.wire.p2p` / `.wire.cloud` / `.wire.rtc` | hexdumps of every datagram (P2P; WebRTC signaling, UDP and TCP); the full decoded P2P JSON of every command sent and notification received; raw cloud request and response bodies (identifiers masked like everywhere else, see [Redaction](#redaction)) |
 | `eufy_home_security.secrets` | a switch, not a log source: see [Secrets](#secrets-the-full-auth-flow) |
 
@@ -48,7 +48,17 @@ from eufy_home_security import set_wire_logging
 set_wire_logging(True)
 ```
 
-The CLI does the same with `--wire`.
+The CLI does the same with `--wire`. Put `-vv --wire` before the command and send
+stderr to a file; for example, one start and one stop of a device's own alarm, with every
+datagram the station sent in between:
+
+```sh
+eufy-security -vv --wire device-alarm trigger --device SN 2> alarm-trigger.log
+eufy-security -vv --wire device-alarm stop --device SN 2> alarm-stop.log
+```
+
+Such a log carries no secret or identifier (see [Redaction](#redaction)) unless
+`--secrets` is given.
 
 ## Redaction
 

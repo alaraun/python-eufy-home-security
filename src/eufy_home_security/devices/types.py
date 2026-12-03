@@ -24,6 +24,8 @@ SERIAL_PREFIX_LEN: Final = 5
 
 #: The eufy app's product category of every model it shows a camera card for.
 CAMERA_CATEGORY: Final = "Camera"
+#: The eufy app's product category of its accessories: sirens, sensors, keypads, keyfobs.
+SENSOR_CATEGORY: Final = "Sensor"
 
 
 class DeviceKind(StrEnum):
@@ -286,7 +288,7 @@ SERIAL_PRODUCT_CODES: Final[tuple[tuple[str, str | None, str], ...]] = (
 )
 SERIAL_PRODUCT_CODES_EVIDENCE: Final = Evidence(
     Support.DECLARED,
-    "eufy app 6.1.10 serial-to-product rules",
+    f"eufy app {APP_VERSION} serial-to-product rules",
     "applied when the cloud names no product code (device_new_pn)",
 )
 

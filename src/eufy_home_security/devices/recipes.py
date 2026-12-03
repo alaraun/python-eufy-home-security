@@ -37,7 +37,7 @@ class RecipeCommand(IntEnum):
     STOP_LIVE_STREAM = FrameType.STOP_REALTIME_MEDIA
     """Sent bare: an XZYH frame of this type with four zero bytes."""
     SET_PAYLOAD = FrameType.CMD_TRANSFER
-    """A ``DeviceMsgBean`` with ``cmd`` = the sub-command (the station path)."""
+    """A command object with ``cmd`` = the sub-command (the station path)."""
     NOTIFY_PAYLOAD = FrameType.NOTIFY_PAYLOAD
     """Not sent: the frame type a notify-answered recipe waits for."""
     DOORBELL_PAYLOAD = FrameType.DOORBELL_PAYLOAD
@@ -45,7 +45,7 @@ class RecipeCommand(IntEnum):
 
 
 class SubCommand(IntEnum):
-    """Sub-commands the library's recipes use (the handler's ``P2PCommandCode`` names)."""
+    """Sub-commands the library's recipes use (named as in the handlers' command-code table)."""
 
     SUB_CMD_START_LIVESTREAM = 1000
     START_LIVE_STREAM = 1003
@@ -123,7 +123,7 @@ PARENT_CONNECT_TYPES: Final[Mapping[str, ConnectType]] = MappingProxyType(
     }
 )
 """The parent (station) serial prefix that makes a device a sub-device of that kind
-(the handler's ``getConnectType``); any other parent means a standalone device."""
+(as the handler reads it); any other parent means a standalone device."""
 
 
 def connect_type(parent_sn: str | None, device_sn: str | None) -> ConnectType:
@@ -267,7 +267,7 @@ def open_live_stream_station(*, channel: int, account_id: str, key_hex: str) -> 
     """Open live video on a camera behind a station other than a HomeBase 3
     (``openLiveStream1350``, every camera handler's recipe for a HomeBase 2).
 
-    A ``DeviceMsgBean`` of cmd 1003 whose payload (:func:`station_live_payload`)
+    A command object of cmd 1003 whose payload (:func:`station_live_payload`)
     carries no T8030 fields.
     """
     return Recipe(
@@ -322,10 +322,9 @@ is copied into its payload as given."""
 def open_live_stream_nvr(
     *, channel: int, player: Mapping[str, Any], camera_type_from_lens: bool = False
 ) -> Recipe:
-    """Open live video with the multi-camera payload (the handler's
-    ``OpenLiveStreamParser1350_NVR``): a ``DeviceMsgBean`` of cmd 1003 built from
-    ``player``, the input the app's live player hands the handler
-    (:func:`~.live_view.player_input`). ``channel`` is the camera's.
+    """Open live video with the multi-camera payload (the handler's multi-camera live form): a
+    command object of cmd 1003 built from ``player``, the input the app's live player hands the
+    handler (:func:`~.live_view.player_input`). ``channel`` is the camera's.
 
     The payload names the view (``stitch_mode``, ``chn_list``, the picture-in-picture
     fields) and keeps the player's other keys. ``camera_type`` is 0 unless ``chn_list``
@@ -416,7 +415,7 @@ asked for, within 10 %; the camera stops at about 14x, whatever is asked beyond.
 
 
 def set_picture_zoom(zoom: float) -> Recipe:
-    """Zoom the picture to ``zoom`` (``set_picture_zoom``): a 1350 ``DeviceMsgBean`` of
+    """Zoom the picture to ``zoom`` (``set_picture_zoom``): a 1350 command object of
     cmd 6203 about the picture centre (``offset`` false, no window).
 
     The camera receipts it and echoes the parameters in a 6203 notify; the picture
@@ -518,7 +517,7 @@ def preset_picture(index: int) -> Recipe:
 
 def set_default_preset(index: int, *, confirm: bool = False) -> Recipe:
     """Make preset ``index`` the slot the camera returns to when idle
-    (``default_preset_positions``): a 1350 ``DeviceMsgBean`` of cmd 6242.
+    (``default_preset_positions``): a 1350 command object of cmd 6242.
 
     ``confirm`` sends ``settingstate`` 1, the app's answer to a -502 refusal
     (its "set anyway?" dialog); 0 otherwise. The handler follows with a turn to the

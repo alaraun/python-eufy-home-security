@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from .._logging import redact_serial
+from .._logging import LogThrottle, redact_serial
 from ..exceptions import CloudError, CommunicationError, UnsupportedError
 from .client import (
     KEEPALIVE_SECONDS,
@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     from .envelope import MqttHead, MqttMessage
 
 _LOGGER = logging.getLogger(__name__)
+
+type ConnectionListener = Callable[[bool, tuple[str, ...]], None]
+"""Called with :attr:`EufyMqttAccount.connected` and the serials served, on each change."""
 
 
 class EufyMqttAccount:
@@ -60,6 +63,8 @@ class EufyMqttAccount:
         self._clients: dict[str, EufyMqttClient] = {}
         self._listeners: list[Listener] = []
         self._cloud_listeners: list[Callable[[CloudError], None]] = []
+        self._connection_listeners: list[ConnectionListener] = []
+        self._throttle = LogThrottle()
         self._subscribe: frozenset[str] | None = None
         self._stopped = False
         """Set by :meth:`async_stop`, cleared by :meth:`async_start`: device updates are ignored."""
@@ -128,6 +133,33 @@ class EufyMqttAccount:
             except Exception:
                 _LOGGER.exception("MQTT cloud error listener %r failed", listener)
 
+    def add_connection_listener(self, listener: ConnectionListener) -> Callable[[], None]:
+        """Call ``listener(connected, device_sns)`` on each change of a scope's broker
+        connection (:attr:`.EufyMqttClient.connected`; nothing for the state at the call),
+        naming exactly the devices whose connection changed: up, those the scope's client
+        serves now; down, those its last up named. A scope's change leaves the other scopes'
+        devices unnamed; a device-set change of a scope reconnects it with a new certificate
+        (its devices down, then up); a scope that never came up reports nothing. Returns its
+        remover; a failing listener is logged once per interval and the others still run.
+        :meth:`~..client.EufySecurity.use_mqtt` reports them as
+        :class:`~..events.MqttConnectionChanged`."""
+        self._connection_listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._connection_listeners:
+                self._connection_listeners.remove(listener)
+
+        return remove
+
+    def _connection_changed(self, connected: bool, device_sns: tuple[str, ...]) -> None:
+        """Pass a scope client's connection change on to the connection listeners."""
+        for listener in list(self._connection_listeners):
+            try:
+                listener(connected, device_sns)
+            except Exception:
+                if self._throttle.should_log(("connection", id(listener))):
+                    _LOGGER.exception("MQTT connection listener %r failed", listener)
+
     def serves(self, device_sn: str) -> bool:
         """Whether a running client serves MQTT device ``device_sn``."""
         return any(
@@ -163,6 +195,7 @@ class EufyMqttAccount:
             keepalive=self._keepalive,
             server_ca_pem=self._server_ca_pem,
             on_cloud_error=self._cloud_error,
+            on_connection=self._connection_changed,
         )
         for listener in self._listeners:
             client.add_listener(listener)

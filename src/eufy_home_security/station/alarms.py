@@ -4,40 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Protocol
 
 from .._logging import redact_serial
 from ..cloud.models import CloudDevice
-from ..devices.device_alarm import (
-    T8970_ALARMS,
-    AlarmRequest,
-    DeviceAlarm,
-    DeviceAlarms,
-)
+from ..devices.device_alarm import AlarmRequest, DeviceAlarm, DeviceAlarms, frames_read_by_type
 from ..devices.device_alarm import device_alarms as alarms_for
 from ..devices.device_alarm import render as render_alarm
 from ..devices.recipes import ConnectType
 from ..devices.station_config_support import StationFeature
-from ..events import (
-    AlarmChanged,
-    DeviceAlarmChanged,
-    DeviceAlarmOperationChanged,
-    EventBus,
-)
-from ..exceptions import (
-    DeviceBusyError,
-    StationUnreachableError,
-    UnsupportedError,
-)
+from ..events import AlarmChanged, DeviceAlarmChanged, EventBus
+from ..exceptions import DeviceBusyError, StationUnreachableError, UnsupportedError
+from ..models import STATION_CHANNEL
 from ..p2p.alarm import AlarmFrame
 from ..p2p.session import CommandOutcome, StationSession
 from ..p2p.xzyh import FrameType
 from .base import own_channel
-from .siren_loop import PulseResult, SirenLoop
+from .managed_alarm import MAX_DURATION_S, CanSend, ManagedAlarm
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,9 +32,11 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True, slots=True)
 class AlarmWaits:
     """The waits a :class:`StationAlarms` reads, as ``station`` holds them when asked
-    (``SIREN_EXPIRY_MARGIN_S``)."""
+    (``SIREN_EXPIRY_MARGIN_S``, ``ALARM_TEST_EXPIRY_S``, ``ACCESSORY_ALARM_WINDOW_S``)."""
 
     siren_expiry_margin: float
+    alarm_test_expiry: float
+    accessory_alarm_window: float
 
 
 class AlarmsOwner(Protocol):
@@ -77,8 +66,8 @@ class AlarmsOwner(Protocol):
     def _alarm_waits(self) -> AlarmWaits: ...
 
 
-class _SirenPulseSkippedError(Exception):
-    """The pre-transmission guard suppressed a siren activation."""
+class _ManagedPulseSkippedError(Exception):
+    """The scheduler withdrew permission before transmission."""
 
 
 class StationAlarms:
@@ -87,10 +76,6 @@ class StationAlarms:
     It keeps the last station alarm transition and each channel's device-siren state
     with its expiry, takes the device-siren frames, announces
     :class:`~..events.DeviceAlarmChanged` and sends the device alarm requests.
-
-    For dedicated sirens it also coordinates per-device managed operations, their
-    connection and binding validity, and their shutdown before session closure.
-    Managed operation transitions emit :class:`~..events.DeviceAlarmOperationChanged`.
     """
 
     def __init__(self, station: AlarmsOwner) -> None:
@@ -99,34 +84,14 @@ class StationAlarms:
         """The last alarm transition (:attr:`Station.last_alarm`)."""
         self.sirens: dict[int, bool] = {}
         """The device-siren state per channel (:meth:`Station.device_alarm_on`)."""
-        self._siren_loops: dict[str, SirenLoop] = {}
-        self._siren_locks: dict[str, asyncio.Lock] = {}
-        self._siren_stop_epochs: dict[str, int] = {}
-        self._siren_binding_epochs: dict[str, int] = {}
-        self._siren_requests: set[asyncio.Task[CommandOutcome]] = set()
-        self._siren_closing = False
-
         self.siren_expiry: dict[int, asyncio.TimerHandle] = {}
         """The pending off of each channel whose siren is on (:data:`~.SIREN_EXPIRY_MARGIN_S`)."""
-
-    def _supports_momentary_siren(self, device_sn: str) -> bool:
-        """Whether a paired device is eligible for the T8970 sound-test recipe."""
-        return any(
-            device.device_sn == device_sn
-            and device.model_id == "T8970"
-            and device.device_type == 21
-            and device.channel is not None
-            and 0 <= device.channel < 255
-            and device.station_sn == self._station.serial
-            and self._station._connect_type_of(device_sn)
-            in (
-                ConnectType.HB2,
-                ConnectType.HB3,
-                ConnectType.M8025,
-                ConnectType.T9000,
-            )
-            for device in self._station.sub_devices
-        )
+        self._managed: dict[str, tuple[ManagedAlarm[CommandOutcome], asyncio.Task[None]]] = {}
+        self._managed_closing = False
+        self._native_alarm_calls: dict[str, int] = {}
+        self.alarm_tests: set[int] = set()
+        """The channels whose on state is an accessory's alarm test this library started
+        (its receipt), not a siren frame's."""
 
     def device_alarms(self, device_sn: str) -> tuple[DeviceAlarm, ...]:
         """See :meth:`Station.device_alarms`."""
@@ -138,9 +103,12 @@ class StationAlarms:
         alarms = self._device_alarms_of(device_sn)
         return None if alarms is None else alarms.default
 
+    def device_alarm_test(self, device_sn: str) -> bool:
+        """See :meth:`Station.device_alarm_test`."""
+        alarms = self._device_alarms_of(device_sn)
+        return alarms is not None and alarms.alarm_test
+
     def _device_alarms_of(self, device_sn: str) -> DeviceAlarms | None:
-        if self._supports_momentary_siren(device_sn):
-            return T8970_ALARMS
         if all(
             d.device_sn != device_sn for d in (self._station.device, *self._station.sub_devices)
         ):
@@ -171,39 +139,85 @@ class StationAlarms:
     def on_alarm_frame(self, frame: AlarmFrame) -> None:
         """Take a device-siren frame's state for its channel; an on state expires after
         its time left plus :data:`~.SIREN_EXPIRY_MARGIN_S`, the next counted frame on that
-        channel replaces or cancels the expiry."""
+        channel replaces or cancels the expiry. On an accessory's channel
+        (:meth:`_accessory_channel`) the frame's type alone sets the state, and its time
+        left is :data:`~.ACCESSORY_ALARM_WINDOW_S`, whatever the frame carries."""
         if frame.param_id != FrameType.SIREN_NOTIFY:
             return
-        on = frame.alarm_state
+        waits = self._station._alarm_waits()
+        by_type = self._accessory_channel(frame.channel)
+        on = frame.state(by_type=by_type)
+        left = waits.accessory_alarm_window if by_type else frame.seconds_left
         if on is None:
             return
-        timer = self.siren_expiry.pop(frame.channel, None)
+        self._expire_after(frame.channel, left + waits.siren_expiry_margin if on else None)
+        self._set_siren(frame.channel, on, frame.values[0])
+
+    def _accessory_channel(self, channel: int) -> bool:
+        """Whether a device here whose frames the app reads by type
+        (:func:`~..devices.device_alarm.frames_read_by_type`) is on ``channel``. A sensor
+        without an alarm of its own may count: its state is never read."""
+        for device in (self._station.device, *self._station.sub_devices):
+            sn = device.device_sn
+            if not frames_read_by_type(self._station._product_code(sn)):
+                continue
+            try:
+                if self._alarm_channel(sn) == channel:
+                    return True
+            except UnsupportedError:
+                continue
+        return False
+
+    def on_alarm_test(self, channel: int, *, start: bool) -> None:
+        """Take the station's receipt of an accessory's alarm test (the app's result for
+        it) as its state on ``channel``: a start reads on until the station's off frame on
+        that channel, the stop's receipt, or :data:`~.ALARM_TEST_EXPIRY_S`. An on state a
+        siren frame set stays with the frames: a start keeps its expiry, a stop leaves it
+        on (the stop ends only the test)."""
+        if start:
+            if self.sirens.get(channel) is True and channel not in self.alarm_tests:
+                return
+            self._expire_after(channel, self._station._alarm_waits().alarm_test_expiry)
+            self._set_siren(channel, True, None, alarm_test=True)
+        elif channel in self.alarm_tests:
+            self._expire_after(channel, None)
+            self._set_siren(channel, False, None, alarm_test=True)
+
+    def _expire_after(self, channel: int, seconds: float | None) -> None:
+        """Replace ``channel``'s pending off with one due in ``seconds`` (None: none)."""
+        timer = self.siren_expiry.pop(channel, None)
         if timer is not None:
             timer.cancel()
-        if on:
-            self.siren_expiry[frame.channel] = asyncio.get_running_loop().call_later(
-                frame.seconds_left + self._station._alarm_waits().siren_expiry_margin,
-                self._expire_siren,
-                frame.channel,
+        if seconds is not None:
+            self.siren_expiry[channel] = asyncio.get_running_loop().call_later(
+                seconds, self._expire_siren, channel
             )
-        self._set_siren(frame.channel, on, frame.values[0])
 
     def _expire_siren(self, channel: int) -> None:
         # A loop callback: an error is logged, the state is set before the emit.
         try:
             self.siren_expiry.pop(channel, None)
-            self._set_siren(channel, False, None)
+            self._set_siren(channel, False, None, alarm_test=channel in self.alarm_tests)
         except Exception:
             _LOGGER.exception(
                 "%s: siren expiry on channel %d failed", self._station._log_name, channel
             )
 
-    def _set_siren(self, channel: int, on: bool, event_type: int | None) -> None:
+    def _set_siren(
+        self, channel: int, on: bool, event_type: int | None, *, alarm_test: bool = False
+    ) -> None:
         """Store ``channel``'s siren state; announce a change for the devices it reports
-        (an unseen channel counts as off)."""
+        (an unseen channel counts as off), and an on state that stays on but stops being
+        an alarm test's (a siren frame taking a running test over); ``alarm_test`` marks
+        the state as an alarm test's (:attr:`alarm_tests`)."""
         was = self.sirens.get(channel, False)
+        was_test = channel in self.alarm_tests
         self.sirens[channel] = on
-        if was == on:
+        if on and alarm_test:
+            self.alarm_tests.add(channel)
+        else:
+            self.alarm_tests.discard(channel)
+        if was == on and was_test == (channel in self.alarm_tests):
             return
 
         def reported(alarms: DeviceAlarms, device_sn: str) -> bool:
@@ -214,7 +228,7 @@ class StationAlarms:
             except UnsupportedError:
                 return False
 
-        self.emit_device_alarms(reported, on, event_type, datetime.now(UTC))
+        self.emit_device_alarms(reported, on, event_type, datetime.now(UTC), alarm_test=alarm_test)
 
     def emit_device_alarms(
         self,
@@ -222,6 +236,8 @@ class StationAlarms:
         on: bool,
         event_type: int | None,
         at: datetime,
+        *,
+        alarm_test: bool = False,
     ) -> None:
         """Emit :class:`~..events.DeviceAlarmChanged` for every device here with an alarm
         whose state ``reports(alarms, device_sn)`` says changed."""
@@ -236,309 +252,268 @@ class StationAlarms:
                     on=on,
                     alarm=alarms.choice_for(event_type) if on else None,
                     event_type=event_type,
+                    alarm_test=alarm_test,
                     at=at,
                 )
             )
 
-    def _request_siren_stop(self, device_sn: str) -> None:
-        """Invalidate pending starts and prevent further pulses."""
-        self._siren_stop_epochs[device_sn] = self._siren_stop_epochs.get(device_sn, 0) + 1
+    def managed_alarm_running(self, device_sn: str) -> bool:
+        """Whether a managed operation owns this device, including cleanup.
 
-        controller = self._siren_loops.get(device_sn)
-        if controller is not None:
-            controller.request_stop()
+        This is operation state, not a claim that the accessory is sounding.
+        """
+        return device_sn in self._managed
 
-    def connection_lost(self) -> None:
-        """End dedicated siren operations without reconnecting."""
-        for device_sn in self._siren_locks:
-            self._request_siren_stop(device_sn)
-
-    def devices_changed(self, device_sns: tuple[str, ...]) -> None:
-        """Invalidate operations for removed or reassigned devices."""
-        for device_sn in device_sns:
-            if device_sn not in self._siren_locks:
-                continue
-
-            self._siren_binding_epochs[device_sn] = self._siren_binding_epochs.get(device_sn, 0) + 1
-            self._request_siren_stop(device_sn)
-
-    def _new_siren_loop(
+    async def run_managed_alarm(
         self,
         device_sn: str,
-        channel: int,
         *,
-        timeout: float | None,
-    ) -> SirenLoop:
-        """Bind a dedicated siren operation to its current connection."""
-        session = self._station.session
-        generation = session.link_generation
-        binding_epoch = self._siren_binding_epochs.get(device_sn, 0)
+        duration: float = MAX_DURATION_S,
+        timeout: float | None = None,
+    ) -> None:
+        """Run or join a bounded operation on an already connected accessory.
 
-        def is_current() -> bool:
-            return (
-                session.connected
-                and session.link_generation == generation
-                and self._siren_binding_epochs.get(device_sn, 0) == binding_epoch
-                and self._supports_momentary_siren(device_sn)
-                and self._alarm_channel(device_sn) == channel
+        Duplicate requests share the existing operation without extending
+        its duration. Cancelling a waiter does not cancel the owned task.
+        Explicit interruption is through ``stop_managed_alarm``.
+
+        Internal API: the station lifecycle must be integrated before
+        exposing this operation to callers.
+        """
+        if self._managed_closing:
+            raise StationUnreachableError("station is closing")
+
+        if not 0 < duration <= MAX_DURATION_S:
+            raise ValueError("managed alarm duration outside the permitted range")
+
+        if self._native_alarm_calls.get(device_sn, 0):
+            raise DeviceBusyError(
+                "a native alarm request is in progress",
+                device_sn=device_sn,
             )
 
-        async def submit(
+        existing = self._managed.get(device_sn)
+
+        if existing is None:
+            operation = self._new_managed_alarm(
+                device_sn,
+                duration=duration,
+                timeout=timeout,
+            )
+            task = asyncio.create_task(self._run_managed_alarm(device_sn, operation))
+            self._managed[device_sn] = (operation, task)
+            task.add_done_callback(self._managed_finished)
+        else:
+            _, task = existing
+
+        await asyncio.shield(task)
+
+    async def _run_managed_alarm(
+        self,
+        device_sn: str,
+        operation: ManagedAlarm[CommandOutcome],
+    ) -> None:
+        """Retain ownership until the operation and its cleanup finish."""
+        try:
+            await operation.run()
+        finally:
+            self._managed.pop(device_sn, None)
+
+    def _managed_finished(self, task: asyncio.Task[None]) -> None:
+        """Observe failures even when every original waiter has cancelled."""
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _LOGGER.warning(
+                "%s: managed alarm operation failed",
+                self._station._log_name,
+                exc_info=error,
+            )
+
+    async def stop_managed_alarm(self, device_sn: str) -> bool:
+        """Interrupt and await the existing operation, without another STOP.
+
+        Returns False when there is no managed operation to interrupt.
+        Exceptions from the operation or its cleanup are propagated.
+        """
+        existing = self._managed.get(device_sn)
+        if existing is None:
+            return False
+
+        operation, task = existing
+        operation.request_stop()
+        await asyncio.shield(task)
+        return True
+
+    def recheck_managed_bindings(self) -> None:
+        """Invalidate obsolete bindings without waiting for the next pulse."""
+        for operation, _ in self._managed.values():
+            operation.recheck_binding()
+
+    async def close_managed_alarms(self) -> None:
+        """Request all managed stops and drain their tasks before closing the link."""
+        self._managed_closing = True
+        pending = tuple(self._managed.values())
+
+        for operation, _ in pending:
+            operation.request_stop()
+
+        if not pending:
+            return
+
+        # The task completion callbacks already report individual failures.
+        draining = asyncio.gather(
+            *(task for _, task in pending),
+            return_exceptions=True,
+        )
+
+        try:
+            await asyncio.shield(draining)
+        except asyncio.CancelledError:
+            # Do not abandon outstanding receipts on ordinary cancellation
+            # of the close caller.
+            await asyncio.shield(draining)
+            raise
+
+    def _new_managed_alarm(
+        self,
+        device_sn: str,
+        *,
+        duration: float = MAX_DURATION_S,
+        timeout: float | None = None,
+    ) -> ManagedAlarm[CommandOutcome]:
+        """Bind a managed sound operation to an existing connection and paired device.
+
+        Internal construction only: the caller owns serialisation, interruption
+        and task lifetime. No connection is opened here.
+        """
+        station = self._station
+        session = station.session
+        alarms = self._device_alarms_of(device_sn)
+
+        if (
+            device_sn == station.serial
+            or alarms is None
+            or not alarms.alarm_test
+            or DeviceAlarm.SOUND not in alarms.start
+            or DeviceAlarm.SOUND not in alarms.stop
+        ):
+            raise UnsupportedError(
+                "managed sound requires a paired accessory alarm test",
+                device_sn=device_sn,
+            )
+
+        channel = station.channel_for(device_sn)
+
+        if not 0 <= channel < STATION_CHANNEL:
+            raise UnsupportedError(
+                "managed alarm requires a valid accessory channel",
+                device_sn=device_sn,
+            )
+
+        firmware = station.sub_device(device_sn).firmware_versions
+        product = station._product_code(device_sn)
+        connect_type = station._connect_type_of(device_sn)
+
+        def binding_matches() -> bool:
+            matches = [
+                device
+                for device in station.sub_devices
+                if device.device_sn == device_sn or device.channel == channel
+            ]
+            return (
+                len(matches) == 1
+                and matches[0].device_sn == device_sn
+                and matches[0].channel == channel
+                and matches[0].firmware_versions == firmware
+                and station._product_code(device_sn) == product
+                and station._connect_type_of(device_sn) == connect_type
+                and self._device_alarms_of(device_sn) == alarms
+            )
+
+        if not binding_matches():
+            raise UnsupportedError(
+                "managed alarm requires an unambiguous device binding",
+                device_sn=device_sn,
+            )
+
+        if not session.connected:
+            raise StationUnreachableError("managed alarm requires an existing connection")
+
+        generation = session.link_generation
+        start_request = alarms.start[DeviceAlarm.SOUND]
+        stop_request = alarms.stop[DeviceAlarm.SOUND]
+        valid = True
+
+        def is_current() -> bool:
+            nonlocal valid
+            valid = (
+                valid
+                and station.session is session
+                and session.connected
+                and session.link_generation == generation
+                and binding_matches()
+            )
+            return valid
+
+        async def send(
             request: AlarmRequest,
+            *,
+            start: bool,
             before_send: Callable[[], None],
         ) -> CommandOutcome:
-            return await session.async_send_command(
+            def received() -> None:
+                if is_current():
+                    self.on_alarm_test(channel, start=start)
+
+            outcome = await session.async_send_alarm(
                 request.command,
+                render_alarm(request.params, channel=channel),
                 channel=channel,
-                value3=0,
-                payload={
-                    **render_alarm(request.params, channel=channel),
-                    "transaction": str(time.time_ns() // 1_000_000),
-                },
+                on=start,
                 timeout=timeout,
-                resend=False,
-                receipt_only=True,
+                receipt_result=True,
+                on_receipt=received,
                 expected_link_generation=generation,
                 before_send=before_send,
             )
 
-        async def pulse(
-            can_send: Callable[[], bool],
-        ) -> PulseResult:
+            if outcome is CommandOutcome.APPLIED:
+                received()
+
+            if outcome is not CommandOutcome.DELIVERED:
+                station._answered(request.command, outcome)
+
+            return outcome
+
+        async def pulse(can_send: CanSend) -> float | None:
             sent_at: float | None = None
 
             def before_send() -> None:
                 nonlocal sent_at
-
-                if self._siren_closing or not can_send():
-                    raise _SirenPulseSkippedError()
-
+                if not can_send():
+                    raise _ManagedPulseSkippedError
                 sent_at = asyncio.get_running_loop().time()
 
-            request = T8970_ALARMS.start[DeviceAlarm.SOUND]
-
             try:
-                outcome = await submit(request, before_send)
-            except _SirenPulseSkippedError:
+                await send(start_request, start=True, before_send=before_send)
+            except _ManagedPulseSkippedError:
                 return None
 
             if sent_at is None:
-                raise RuntimeError("siren transmission timestamp was not recorded")
+                raise RuntimeError("managed alarm completed without a transmission timestamp")
+            return sent_at
 
-            return outcome, sent_at
-
-        async def interrupt() -> CommandOutcome:
+        async def stop() -> CommandOutcome:
             def before_send() -> None:
                 if not is_current():
-                    raise StationUnreachableError("dedicated siren binding is no longer current")
+                    raise StationUnreachableError("managed alarm binding is no longer current")
 
-            request = T8970_ALARMS.stop[DeviceAlarm.SOUND]
+            return await send(stop_request, start=False, before_send=before_send)
 
-            return await submit(request, before_send)
-
-        def active_changed(active: bool) -> None:
-            self._station._bus.emit(
-                DeviceAlarmOperationChanged(
-                    station_sn=self._station.serial,
-                    device_sn=device_sn,
-                    active=active,
-                )
-            )
-
-        return SirenLoop(
+        return ManagedAlarm(
             pulse,
-            interrupt,
+            stop,
             is_current,
-            log_name=self._station._log_name,
-            on_active_changed=active_changed,
-        )
-
-    def _release_siren_request(
-        self,
-        task: asyncio.Task[CommandOutcome],
-    ) -> None:
-        self._siren_requests.discard(task)
-        if not task.cancelled():
-            task.exception()
-
-    async def _run_dedicated_alarm(
-        self,
-        device_sn: str,
-        *,
-        start: bool,
-        test: bool,
-        epoch: int,
-        timeout: float | None,
-    ) -> CommandOutcome:
-        async with self._siren_locks[device_sn]:
-
-            def require_available() -> None:
-                if self._siren_closing:
-                    raise StationUnreachableError("station is closing")
-
-                if not self._supports_momentary_siren(device_sn):
-                    raise UnsupportedError(
-                        "dedicated siren is no longer paired here",
-                        device_sn=device_sn,
-                    )
-
-                if start and self._siren_stop_epochs.get(device_sn, 0) != epoch:
-                    raise DeviceBusyError(
-                        "siren activation was superseded by a stop request",
-                        device_sn=device_sn,
-                    )
-
-            require_available()
-
-            controller = self._siren_loops.get(device_sn)
-
-            if controller is not None and controller.running:
-                if test:
-                    raise DeviceBusyError(
-                        "cannot test a siren with an active alarm",
-                        device_sn=device_sn,
-                    )
-                if start:
-                    return await controller.start()
-                return await controller.stop()
-
-            # Only an explicit new operation may establish a connection.
-            await self._station.session.async_connect()
-
-            require_available()
-
-            controller = self._new_siren_loop(
-                device_sn,
-                self._alarm_channel(device_sn),
-                timeout=timeout,
-            )
-
-            self._siren_loops[device_sn] = controller
-
-            if test:
-                try:
-                    return await controller.test()
-                finally:
-                    # If shutdown began during the single pulse,
-                    # attempt interruption before closing the link.
-                    if self._siren_closing:
-                        try:
-                            await controller.stop()
-                        except Exception:
-                            _LOGGER.exception(
-                                "%s: siren test shutdown failed",
-                                self._station._log_name,
-                            )
-
-            if start:
-                return await controller.start()
-
-            return await controller.stop()
-
-    async def _dedicated_alarm(
-        self,
-        device_sn: str,
-        *,
-        start: bool,
-        timeout: float | None,
-        test: bool = False,
-    ) -> CommandOutcome:
-        if self._siren_closing:
-            raise StationUnreachableError("station is closing")
-
-        self._siren_locks.setdefault(device_sn, asyncio.Lock())
-
-        if not start:
-            # Signal OFF before waiting for the per-device operation lock.
-            self._request_siren_stop(device_sn)
-
-        epoch = self._siren_stop_epochs.get(device_sn, 0)
-
-        task = asyncio.create_task(
-            self._run_dedicated_alarm(
-                device_sn,
-                start=start,
-                test=test,
-                epoch=epoch,
-                timeout=timeout,
-            ),
-            name="dedicated-siren-request",
-        )
-
-        self._siren_requests.add(task)
-        task.add_done_callback(self._release_siren_request)
-
-        # Do not abandon an outstanding receipt on caller cancellation.
-        return await asyncio.shield(task)
-
-    async def close(self) -> None:
-        """Stop dedicated operations before the session is closed."""
-        self._siren_closing = True
-
-        for device_sn in self._siren_locks:
-            self._request_siren_stop(device_sn)
-
-        if self._siren_requests:
-            await asyncio.gather(
-                *tuple(self._siren_requests),
-                return_exceptions=True,
-            )
-
-        active = [controller for controller in self._siren_loops.values() if controller.running]
-
-        if active:
-            results = await asyncio.gather(
-                *(controller.stop() for controller in active),
-                return_exceptions=True,
-            )
-
-            for result in results:
-                if isinstance(result, BaseException):
-                    _LOGGER.error(
-                        "%s: dedicated siren shutdown failed",
-                        self._station._log_name,
-                        exc_info=result,
-                    )
-
-        self._siren_loops.clear()
-        self._siren_locks.clear()
-        self._siren_stop_epochs.clear()
-        self._siren_binding_epochs.clear()
-
-    def device_alarm_operation_active(
-        self,
-        device_sn: str,
-    ) -> bool | None:
-        """The managed alarm operation state, not physical ringing."""
-        if not self._supports_momentary_siren(device_sn):
-            return None
-
-        controller = self._siren_loops.get(device_sn)
-
-        return controller is not None and controller.active
-
-    def supports_siren_test(self, device_sn: str) -> bool:
-        """Whether this device supports a native sound test."""
-        return self._supports_momentary_siren(device_sn)
-
-    async def test_siren(
-        self,
-        device_sn: str,
-        *,
-        timeout: float | None = None,
-    ) -> CommandOutcome:
-        """Submit one native sound-test request."""
-        if not self.supports_siren_test(device_sn):
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)}: no dedicated siren test",
-                device_sn=device_sn,
-            )
-
-        return await self._dedicated_alarm(
-            device_sn,
-            start=True,
-            timeout=timeout,
-            test=True,
+            duration=duration,
         )
 
     async def trigger_device_alarm(
@@ -549,7 +524,7 @@ class StationAlarms:
         timeout: float | None = None,
     ) -> CommandOutcome:
         """See :meth:`Station.async_trigger_device_alarm`."""
-        return await self._device_alarm(device_sn, alarm, start=True, timeout=timeout)
+        return await self._coordinated_device_alarm(device_sn, alarm, start=True, timeout=timeout)
 
     async def stop_device_alarm(
         self,
@@ -559,7 +534,68 @@ class StationAlarms:
         timeout: float | None = None,
     ) -> CommandOutcome:
         """See :meth:`Station.async_stop_device_alarm`."""
-        return await self._device_alarm(device_sn, alarm, start=False, timeout=timeout)
+        return await self._coordinated_device_alarm(device_sn, alarm, start=False, timeout=timeout)
+
+    async def _coordinated_device_alarm(
+        self,
+        device_sn: str,
+        alarm: DeviceAlarm | int | None,
+        *,
+        start: bool,
+        timeout: float | None,
+    ) -> CommandOutcome:
+        """Keep native requests and a managed owner from competing for a device."""
+        existing = self._managed.get(device_sn)
+
+        if existing is not None:
+            choice = self.device_alarm_default(device_sn) if alarm is None else alarm
+
+            if start or choice != DeviceAlarm.SOUND:
+                raise DeviceBusyError(
+                    "a managed sound operation is in progress",
+                    device_sn=device_sn,
+                )
+
+            operation, task = existing
+            return await self._stop_owned_alarm(operation, task)
+
+        self._native_alarm_calls[device_sn] = self._native_alarm_calls.get(device_sn, 0) + 1
+
+        try:
+            return await self._device_alarm(
+                device_sn,
+                alarm,
+                start=start,
+                timeout=timeout,
+            )
+        finally:
+            remaining = self._native_alarm_calls[device_sn] - 1
+            if remaining:
+                self._native_alarm_calls[device_sn] = remaining
+            else:
+                self._native_alarm_calls.pop(device_sn)
+
+    async def _stop_owned_alarm(
+        self,
+        operation: ManagedAlarm[CommandOutcome],
+        task: asyncio.Task[None],
+    ) -> CommandOutcome:
+        """Share the managed cleanup and return its actual command outcome."""
+        operation.request_stop(force_cleanup=True)
+
+        try:
+            await asyncio.shield(task)
+        except Exception:
+            # A START failure remains visible to the managed caller.
+            # A native STOP caller can receive a successful cleanup outcome.
+            if operation.stop_result is None:
+                raise
+
+        result = operation.stop_result
+        if result is None:
+            raise StationUnreachableError("managed alarm ended without a confirmed native STOP")
+
+        return result
 
     async def _device_alarm(
         self,
@@ -591,17 +627,22 @@ class StationAlarms:
         if device_sn == self._station.serial and own_channel(self._station.device) is None:
             self._station._require_action(StationFeature.SOUND_ALARM)
         channel = self._alarm_channel(device_sn)
-        if alarms.momentary:
-            return await self._dedicated_alarm(
-                device_sn,
-                start=start,
-                timeout=timeout,
-            )
+        alarm_test = alarms.alarm_test
         outcome = await self._station.session.async_send_alarm(
             request.command,
             render_alarm(request.params, channel=channel),
             channel=channel,
             on=start,
+            by_type=self._accessory_channel(channel),
             timeout=timeout,
+            receipt_result=alarm_test,
+            # At the receipt, so a request the station took sets the state even when
+            # the call is cancelled before it returns.
+            on_receipt=partial(self.on_alarm_test, channel, start=start) if alarm_test else None,
         )
+        if alarm_test and outcome is CommandOutcome.DELIVERED:
+            return outcome
+        if alarm_test and outcome is CommandOutcome.APPLIED:
+            # A 0x0547 reply or the siren frame came before the receipt: no receipt hook ran.
+            self.on_alarm_test(channel, start=start)
         return self._station._answered(request.command, outcome)

@@ -110,6 +110,20 @@ def encode_frame(frame_type: int, payload: bytes, subheader: bytes) -> bytes:
     return MAGIC + struct.pack("<HI", frame_type & 0xFFFF, len(payload)) + subheader + payload
 
 
+def decode_frame(data: bytes) -> Frame:
+    """The one XZYH record that is all of ``data`` (a message that carries exactly one).
+
+    Raises :class:`~.exceptions.ProtocolError` for a wrong magic, a declared length over
+    :data:`MAX_FRAME_LEN`, or a length that does not match the bytes after the header.
+    """
+    if len(data) < HEADER_LEN or data[:4] != MAGIC:
+        raise ProtocolError("not an XZYH frame")
+    frame_type, length = struct.unpack_from("<HI", data, 4)
+    if length > MAX_FRAME_LEN or len(data) - HEADER_LEN != length:
+        raise ProtocolError(f"XZYH frame declares {length} bytes, carries {len(data) - HEADER_LEN}")
+    return Frame(frame_type, bytes(data[10:HEADER_LEN]), bytes(data[HEADER_LEN:]))
+
+
 class StreamDecoder:
     """Ordered, incremental XZYH frame reassembly for one DRW channel."""
 

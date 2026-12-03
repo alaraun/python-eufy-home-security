@@ -2244,7 +2244,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "cf68eaad-4569-4391-8f7f-8c6a4d755566_T8142Handle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 139

@@ -31,6 +31,7 @@
    "3": 8,
    "30": 0,
    "31": 2,
+   "33": 22,
    "4": 2,
    "5": 7,
    "6": 7,
@@ -337,7 +338,7 @@
   },
   "automation_config": {
    "access": "ro",
-   "default": "{\"trigger\":[12],\"action\":[0,3,6]}",
+   "default": "{\"trigger\":[12],\"action\":[0,3,6,12]}",
    "kind": "string",
    "read": null,
    "role": "diagnostic",
@@ -371,6 +372,14 @@
    "role": "diagnostic",
    "section": "modes",
    "structured": true
+  },
+  "battery_temperature_status": {
+   "access": "ro",
+   "default": "0",
+   "kind": "other",
+   "read": null,
+   "role": "diagnostic",
+   "section": "power"
   },
   "battery_value": {
    "access": "ro",
@@ -466,9 +475,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -545,6 +556,36 @@
    "read": null,
    "role": "diagnostic",
    "section": "storage"
+  },
+  "device_continuous_recording_switch": {
+   "access": "rw",
+   "control": "switch",
+   "default": false,
+   "kind": "bool",
+   "name": "Continuous recording",
+   "read": {
+    "map": {
+     "": false,
+     "0": false,
+     "1": true
+    },
+    "param": 6010
+   },
+   "role": "setting",
+   "section": "recording",
+   "shown": "card",
+   "write": {
+    "cmd": 1700,
+    "subCmd": 6010,
+    "params": {
+     "enable": "$v:int"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6010,
+     "paramValue": "$v:str"
+    }
+   }
   },
   "device_continuous_recording_time": {
    "access": "rw",
@@ -738,6 +779,69 @@
    ],
    "variant_of": "device_motion_detection"
   },
+  "device_multiple_bridge_ap_type": {
+   "access": "ro",
+   "default": "0",
+   "kind": "other",
+   "page": "MultiBridgeSetting",
+   "read": null,
+   "role": "status",
+   "section": "network",
+   "shown": "page"
+  },
+  "device_multiple_bridge_connect_fail_flag": {
+   "access": "ro",
+   "default": false,
+   "kind": "bool",
+   "page": "MultiBridgeSetting",
+   "read": null,
+   "role": "status",
+   "section": "network",
+   "shown": "page"
+  },
+  "device_multiple_bridge_connected_ssid": {
+   "access": "ro",
+   "kind": "string",
+   "read": null,
+   "role": "status",
+   "section": "network",
+   "shown": "page"
+  },
+  "device_multiple_bridge_mode": {
+   "access": "rw",
+   "control": "select",
+   "default": 0,
+   "kind": "enum",
+   "labels": {
+    "0": "Auto",
+    "1": "HomeBase",
+    "2": "Router"
+   },
+   "read": {
+    "map": null,
+    "param": 60013
+   },
+   "role": "setting",
+   "section": "network",
+   "shown": "page",
+   "values": [
+    0,
+    1,
+    2
+   ],
+   "write": {
+    "cmd": 1350,
+    "subCmd": 60013,
+    "params": {
+     "value": "$v"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 60013,
+     "paramValue": "$v:str"
+    }
+   }
+  },
   "device_multiple_bridge_switch": {
    "access": "rw",
    "control": "switch",
@@ -801,6 +905,46 @@
     "sendRequestUrl": "app/devicemanage/update_device_info"
    }
   },
+  "device_power_supply_mode": {
+   "access": "ro",
+   "default": "1",
+   "kind": "other",
+   "note": "handler transforms the value",
+   "read": null,
+   "role": "setting",
+   "section": "power",
+   "shown": "card"
+  },
+  "device_pre_recording_switch": {
+   "access": "rw",
+   "control": "switch",
+   "default": false,
+   "kind": "bool",
+   "name": "Pre-recording",
+   "read": {
+    "map": {
+     "": false,
+     "0": false,
+     "1": true
+    },
+    "param": 6257
+   },
+   "role": "setting",
+   "section": "recording",
+   "shown": "page",
+   "write": {
+    "cmd": 1350,
+    "subCmd": 6257,
+    "params": {
+     "value": "$v:int"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6257,
+     "paramValue": "$v:str"
+    }
+   }
+  },
   "device_query_event_retry_time": {
    "access": "ro",
    "default": "3",
@@ -860,18 +1004,6 @@
      "paramValue": 1
     }
    }
-  },
-  "device_set_time_lapse_photography": {
-   "access": "ro",
-   "kind": "string",
-   "note": "handler expects a structured value",
-   "read": {
-    "map": null,
-    "no_default": true,
-    "param": 6270
-   },
-   "role": "setting",
-   "section": "recording"
   },
   "device_silent_ota_switch": {
    "access": "rw",
@@ -996,6 +1128,117 @@
   },
   "device_storage_type": {
    "access": "ro",
+   "default": 0,
+   "kind": "enum",
+   "labels": {
+    "0": "Local"
+   },
+   "read": null,
+   "role": "status",
+   "section": "storage",
+   "shown": "card",
+   "values": [
+    0
+   ],
+   "variants": [
+    {
+     "id": "device_storage_type__v1",
+     "key": "device_storage_type__v1",
+     "read_conditions": [
+      [
+       {
+        "qualifier": "RE",
+        "type": "parent_sn",
+        "value": "(T8030|T8025).*$"
+       },
+       {
+        "qualifier": "RE",
+        "type": "user_country",
+        "value": "(?i)^(?!(JP|OM)).*$"
+       }
+      ]
+     ]
+    },
+    {
+     "id": "device_storage_type__v2",
+     "key": "device_storage_type__v2",
+     "read_conditions": [
+      [
+       {
+        "qualifier": "RE",
+        "type": "parent_sn",
+        "value": "^(T86C1).*$"
+       }
+      ],
+      [
+       {
+        "qualifier": "RE",
+        "type": "parent_sn",
+        "value": "(T8N00|T7000).*$"
+       },
+       {
+        "qualifier": ">=",
+        "type": "parent_version",
+        "value": "4.4.2.1"
+       }
+      ],
+      [
+       {
+        "qualifier": "RE",
+        "type": "parent_sn",
+        "value": "(T8030|T8025).*$"
+       },
+       {
+        "qualifier": "RE",
+        "type": "user_country",
+        "value": "(?i)^(JP|OM)"
+       }
+      ]
+     ]
+    },
+    {
+     "id": "device_storage_type__v3",
+     "key": "device_storage_type__v3",
+     "read_conditions": [
+      [
+       {
+        "qualifier": "RE",
+        "type": "parent_sn",
+        "value": "(T9000).*$"
+       },
+       {
+        "qualifier": "RE",
+        "type": "user_country",
+        "value": "(?i)^(?!(JP|OM)).*$"
+       }
+      ]
+     ]
+    }
+   ]
+  },
+  "device_storage_type__v1": {
+   "access": "ro",
+   "default": 0,
+   "kind": "enum",
+   "labels": {
+    "0": "Local",
+    "1": "Cloud",
+    "2": "NAS"
+   },
+   "read": null,
+   "role": "status",
+   "section": "storage",
+   "shown": "card",
+   "values": [
+    0,
+    1,
+    2
+   ],
+   "variant_of": "device_storage_type"
+  },
+  "device_storage_type__v2": {
+   "access": "ro",
+   "default": 0,
    "kind": "enum",
    "labels": {
     "0": "Local",
@@ -1009,35 +1252,23 @@
     0,
     2
    ],
-   "variants": [
-    {
-     "id": "device_storage_type__v1",
-     "key": "device_storage_type__v1",
-     "read_conditions": [
-      [
-       {
-        "qualifier": "RE",
-        "type": "parent_sn",
-        "value": "^(?!T86C1|T8N00).*$"
-       }
-      ]
-     ]
-    }
-   ]
+   "variant_of": "device_storage_type"
   },
-  "device_storage_type__v1": {
+  "device_storage_type__v3": {
    "access": "ro",
    "default": 0,
    "kind": "enum",
    "labels": {
-    "0": "Local"
+    "0": "Local",
+    "1": "Cloud"
    },
    "read": null,
    "role": "status",
    "section": "storage",
    "shown": "card",
    "values": [
-    0
+    0,
+    1
    ],
    "variant_of": "device_storage_type"
   },
@@ -1906,54 +2137,6 @@
    "section": "detection",
    "shown": "page"
   },
-  "nas_select_video_type": {
-   "access": "rw",
-   "control": "select",
-   "default": 0,
-   "kind": "enum",
-   "labels": {
-    "0": "Event",
-    "1": "Continue recording"
-   },
-   "read": {
-    "map": null,
-    "param": 6050
-   },
-   "role": "setting",
-   "section": "storage",
-   "shown": "page",
-   "values": [
-    0,
-    1
-   ],
-   "write": {
-    "cmd": 1700,
-    "subCmd": 6050,
-    "params": {
-     "value": "$v"
-    },
-    "update": {
-     "needUpdate": true,
-     "cmd": 6050,
-     "paramValue": "$v:str"
-    },
-    "multipleRequest": [
-     {
-      "cmd": 1700,
-      "subCmd": 6010,
-      "params": {
-       "enable": "$v",
-       "index": 0,
-       "status": 0,
-       "type": 0,
-       "value": 0,
-       "voiceID": 0,
-       "zonecount": 0
-      }
-     }
-    ]
-   }
-  },
   "nas_stream_switch": {
    "access": "rw",
    "control": "switch",
@@ -2302,6 +2485,23 @@
     1,
     3
    ],
+   "variants": [
+    {
+     "id": "power_manager_mode__v1",
+     "key": "power_manager_mode__v1",
+     "read_conditions": [
+      [
+       {
+        "default": "1",
+        "prop": "device_power_supply_mode",
+        "qualifier": "=",
+        "type": "associated_field",
+        "value": "2"
+       }
+      ]
+     ]
+    }
+   ],
    "write": {
     "cmd": 1246,
     "params": {
@@ -2319,6 +2519,54 @@
      "paramValue": {
       "$map": {
        "0": "0",
+       "1": "1",
+       "3": "2"
+      }
+     }
+    }
+   }
+  },
+  "power_manager_mode__v1": {
+   "access": "rw",
+   "control": "select",
+   "default": 1,
+   "kind": "enum",
+   "labels": {
+    "1": "Optimal surveillance",
+    "3": "Custom recording"
+   },
+   "name": "Working mode",
+   "read": {
+    "map": {
+     "": 1,
+     "1": 1,
+     "2": 3
+    },
+    "param": 1246
+   },
+   "role": "setting",
+   "section": "power",
+   "shown": "page",
+   "values": [
+    1,
+    3
+   ],
+   "variant_of": "power_manager_mode",
+   "write": {
+    "cmd": 1246,
+    "params": {
+     "mode": {
+      "$map": {
+       "1": 1,
+       "3": 2
+      }
+     }
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 1246,
+     "paramValue": {
+      "$map": {
        "1": "1",
        "3": "2"
       }
@@ -2540,7 +2788,7 @@
   },
   "sdk_model_config": {
    "access": "ro",
-   "default": "{\"extraJsData\":{\"parent\":{\"property\":[\"firmware_main_version\"],\"params\":[1363]}}}",
+   "default": "{\"extraJsData\":{\"parent\":{\"property\":[\"firmware_main_version\"],\"params\":[1363],\"reservedParamsOnRebind\":[1101]}}}",
    "kind": "string",
    "read": null,
    "role": "diagnostic",
@@ -2576,7 +2824,7 @@
   },
   "setting_model_config": {
    "access": "ro",
-   "default": "{\"config\":{\"ota_time\":18,\"disable_preset_positions_calibrate\":true},\"style\":{\"notification_type\":\"v3\",\"detection_sensitivity\":\"v3\",\"detection_type_set\":\"v2\"},\"position\":{\"SettingsHome\":[\"edge_connection#B#3\",\"light_setting#B#1\",\"power_manager#B#4\",\"homekit_setup#B#5\",\"motion_detection#B#2\"],\"SettingsNotification\":[\"app_alert#C#1\",\"notification_type#A#1\",\"switching_notification#B#1\"],\"MotionDetection\":[\"detection_type_set#C#1\",\"detection_sensitivity#D#1\"]},\"detection_sensitivity_include_radar\":{\"1_1\":7,\"1_2\":7}}",
+   "default": "{\"config\":{\"ota_time\":18,\"disable_preset_positions_calibrate\":true,\"jumpToNewWifiConnection\":true},\"style\":{\"notification_type\":\"v3\",\"detection_sensitivity\":\"v3\",\"detection_type_set\":\"v2\"},\"position\":{\"SettingsHome\":[\"edge_connection#B#3\",\"light_setting#B#1\",\"power_manager#B#4\",\"homekit_setup#B#5\",\"motion_detection#B#2\"],\"SettingsNotification\":[\"app_alert#C#1\",\"notification_type#A#1\",\"switching_notification#B#1\"],\"MotionDetection\":[\"detection_type_set#C#1\",\"detection_sensitivity#D#1\"]},\"detection_sensitivity_include_radar\":{\"1_1\":7,\"1_2\":7}}",
    "kind": "string",
    "read": null,
    "role": "diagnostic",
@@ -2892,7 +3140,7 @@
    "default": 60,
    "kind": "range",
    "max": 120,
-   "min": 10,
+   "min": 5,
    "name": "Intervals between triggers",
    "page": "CustomizeRecording",
    "read": {
@@ -3117,9 +3365,9 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
-  "handler": "T86C1Handle.mix.js",
-  "handler_date": "2026-07-06",
-  "td_version": 102
+  "app_version": "6.1.40",
+  "handler": "50eb4c79-c610-4337-9fcc-36670b85506e_T86C1Handle.mix.js",
+  "handler_date": "2026-10-10",
+  "td_version": 133
  }
 }

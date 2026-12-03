@@ -304,7 +304,8 @@ The device entries:
 | `member.member_type` | 0 guest, 1 admin, 2 owner (super-admin). Only the app's UI enforces it; the station does not **[app]**. |
 | `main_sw_version`, `sec_sw_version` | firmware. The command set is firmware-dependent. |
 | `app_conn` | the PPPP **rendezvous servers** (obfuscated), which wake a battery station and connect a station LAN discovery does not reach ([p2p-transport.md](p2p-transport.md#waking-a-battery-station-verified)). Decoded by `pppp.decode_init_string` **[verified]**. `p2p_conn` is the same list plus relay host names. |
-| `p2p_license`, `signaling_servers`, `mqtt_info` | off-LAN relay / WebRTC / MQTT material, not used by LAN operation **[open]**. MQTT (`aiot-mqtt-eu.anker.com`) grants no topic for a camera, so it is not a camera channel **[verified]** |
+| `p2p_license`, `signaling_servers`, `webrtc_sdk_version` | a station's WebRTC signaling inputs ([rtc-signaling.md](rtc-signaling.md#inputs)); kept in the cache, read when a station the eufy app reaches only over WebRTC is served over the WebRTC link **[app]** |
+| `mqtt_info` | MQTT material, not used by LAN operation **[open]**. MQTT (`aiot-mqtt-eu.anker.com`) grants no topic for a camera, so it is not a camera channel **[verified]** |
 | `parent_sn` = own `device_sn` | a standalone device (a T8170), its own station; a HomeBase 3 leaves `parent_sn` empty **[verified]** |
 | `params` | the cloud's snapshot of every parameter: `[{param_type, param_value, update_time}]`, `update_time` in epoch seconds. The device (or its hub) uploads a value when it changes, so a battery camera's state is here without waking it **[verified]**: at one fetch a T8170's battery was 3 min old, its Wi-Fi signal 17 min and its guard mode 18 min. The library keeps it in the cache for stations (the second source of their settings, see [source-of-truth.md](../reference/source-of-truth.md#where-a-station-settings-value-comes-from)) and devices reached on demand. |
 | `time_zone` | a station's device time zone, in the form parameter 1215 takes (`<POSIX rule>\|1.<row>`); empty on a paired device. The eufy app reads a station's time zone from the station record's `time_zone` (the security realm's `get_hub_list` entry, which carries the same field) **[declared: app]**. The library's time-zone setting reads this one when the dump lacks 1215 (a HomeBase 3 never reports 1215) |
@@ -646,13 +647,13 @@ per start.
 
 Rules the library follows: at most one automatic re-login per call, and only on a
 session-expired code (a login-free call raises `NoCachedSessionError` instead) — never
-on a re-key answer (a key exchange instead) and never
-after a kick-out (26084), which blocks automatic logins until a forced one;
-concurrent calls share one login; a cooldown (15 min) on forced cipher re-fetches and,
-separately, on the forced device-list re-read behind an owner-id refresh (inside it
-the cached owner id is used); no retries on throttle or credential codes; no cloud
-call on a timer except the device-list refresh (`cloud_state_refresh`, 1 h) while a
-station is reached on demand. The cipher fetch (security-realm key exchange plus
+on a re-key answer (a key exchange instead) and never after a kick-out (26084), which
+blocks automatic logins until a forced one; concurrent calls share one login; a cooldown
+(15 min) on forced cipher re-fetches and, separately, on the forced device-list re-read
+behind an owner-id refresh (inside it the cached owner id is used); no retries on
+throttle or credential codes; no cloud call on a timer except the device-list refresh
+(`cloud_state_refresh`, 1 h) while the client runs a station or keeps the state of a
+lock no station serves. The cipher fetch (security-realm key exchange plus
 `get_ciphers`) sits inside the same one-re-login retry as every other authenticated
 call. Every session change is saved to the store immediately.
 

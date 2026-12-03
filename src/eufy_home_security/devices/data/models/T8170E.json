@@ -539,9 +539,11 @@
    "access": "ro",
    "default": true,
    "kind": "bool",
+   "page": "WiFiConnection",
    "read": null,
-   "role": "diagnostic",
-   "section": "network"
+   "role": "status",
+   "section": "network",
+   "shown": "page"
   },
   "change_wifi_is_support": {
    "access": "ro",
@@ -2867,7 +2869,7 @@
   }
  },
  "source": {
-  "app_version": "6.1.32",
+  "app_version": "6.1.40",
   "handler": "8bc0842f-a045-49e8-9c34-cda0f1e7742c_T8170EHandle.mix.js",
   "handler_date": "2026-10-10",
   "td_version": 32

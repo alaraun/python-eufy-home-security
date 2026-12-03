@@ -27,8 +27,8 @@ automatically, so do not add this repository to HACS.
 
 - **Local P2P to the station**: guard mode, status (battery, signal, storage,
   firmware), device settings, live video and audio, stored recordings and stills, the
-  station's event history, and pan/tilt presets. Once connected, commands and state
-  stay on your LAN.
+  station's event history, pan/tilt presets and doorbell quick responses. Once
+  connected, commands and state stay on your LAN.
 - **eufy cloud** (the `eufy_mega` backend): login with the e-mailed code or captcha,
   the device list, the per-station keys a local session needs, and firmware-update
   notices.
@@ -37,7 +37,7 @@ automatically, so do not add this repository to HACS.
 - **A session cache**, so a restart needs no cloud call.
 - **Per-model settings from eufy's own code**: each product's settings (values, labels,
   units, how to write and read them) are generated from the thing description and
-  handler the eufy app downloads, and ship with the library for 166 products.
+  handler the eufy app downloads, and ship with the library for 168 products.
 - **Every product the eufy app names**: the model list (223 serial prefixes, with kind
   and cloud device type) is generated from the app's own tables, so a camera is
   recognised as a camera even when nobody has tested it.
@@ -62,7 +62,7 @@ broker connect step, name lookup to TLS handshake, in the event loop's executor)
 | Battery SoloCam (T8170), standalone | guard mode, status, live stream, pan/tilt presets and control, zoom, and settings (write + read-back) verified on firmware 3.3.5.4. The camera sleeps, so each call first wakes it (seconds). From firmware 3.4.0.0 the eufy app streams most T8170 units over WebRTC (the exception: a serial whose 7th character is `2`), which the library does not implement: live view and pan/tilt are then graded unknown and refused |
 | Motion sensor (T8910) | battery and signal read through the station; of its settings, only the per-mode delays and actions were written |
 | HomeBase 2 (T8010)  | local P2P session, recording history, per-camera filtering, pagination, native playback and download verified on HomeBase 2 (firmware 3.4.2.6h) with eufyCam 2C (T8113); other eufyCam 2-series models are *declared* |
-| other HomeBases and cameras | *declared* only: known from the app, never tested. Every product the app names is in the model list; settings files for 166 products ship with the library, generated from eufy's own code; a product without one is listed read-only from the cloud |
+| other HomeBases and cameras | *declared* only: known from the app, never tested. Every product the app names is in the model list; settings files for 168 products ship with the library, generated from eufy's own code; a product without one is listed read-only from the cloud |
 | per-mode actions and delays | readable and writable; the Home, Away and Custom 1 delays are verified by write + read-back, the action flags' names are not checked against the app |
 | firmware updates | reported, never installed |
 | smart locks, garage doors | *declared* only, never tested: lock state and events for every bundled lock model, lock and unlock confirmed by the lock's state on every route but the BLE-bridge locks (T8500, T8510), garage-door state and open/close for the garage-door cameras (T8452, T8453) |
@@ -115,8 +115,11 @@ eufy-security monitor               # print events as they arrive
 The password is never a flag: it comes from `$EUFY_PASSWORD`, the session cache or a
 prompt. Every command is in [the CLI reference](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/reference/cli.md).
 
-Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040)? The
-read-only `eufy-security diagnose rtc` helps build its support: see
+Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040)? With
+the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its commands, settings,
+guard mode, parameters, history and events over the library's WebRTC link: declared from the eufy
+app, not verified on hardware, no media yet. The read-only `eufy-security diagnose rtc`
+helps build its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).
 
 ### Library

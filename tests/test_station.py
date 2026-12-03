@@ -55,6 +55,7 @@ from eufy_home_security.devices.model_settings import (
     sort_settings,
 )
 from eufy_home_security.devices.ptz import ptz_form
+from eufy_home_security.devices.radar_zones import encode_rows
 from eufy_home_security.devices.recipes import (
     MAX_PRESET_SLOTS,
     PARENT_CONNECT_TYPES,
@@ -138,6 +139,7 @@ from eufy_home_security.testing.station import (
     MEDIA_KEYFRAME,
     MEDIA_RECORDING_PFRAME,
     FakeStation,
+    request_params,
     synthetic_hub_storage,
     v1_still,
 )
@@ -303,7 +305,196 @@ async def test_a_write_takes_the_view_mode_the_device_reports(
     await paired_t8170.async_set_setting("record_resolution", 1, device_sn=_T8170_SN)
     last = fake.received[-1]
     assert (last["cmd"], last["mChannel"]) == (2731, 1)
-    assert last["payload"] == {"quality": 3, "mode": 12, "primary_view": 0}
+    assert request_params(last) == {"quality": 3, "mode": 12, "primary_view": 0}
+
+
+_T8213_SN = "T8213P0000000000"
+
+
+@pytest.fixture
+async def paired_t8213(fake: FakeStation) -> AsyncIterator[Station]:
+    """A T8030 with a T8213 paired on channel 1; settings writes answered."""
+    st = await _child_station(fake, dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN))
+    yield st
+    await st.async_close()
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('{"block_list":[65535,65535,65535,65535,65535],"model":1}', (0, 0, 0, 0, 0, 0, 0, 0)),
+        (None, (3, 3, 3, 3, 3, 3, 3, 3)),  # unreported: the default zone
+    ],
+    ids=["stored", "default"],
+)
+async def test_a_radar_distance_write_merges_into_the_zone_the_device_reports_now(
+    paired_t8213: Station, fake: FakeStation, stored: str | None, sent: tuple[int, ...]
+) -> None:
+    """An angle's distance is the zone the device reports at the write, that angle
+    changed: read fresh, so a zone the session holds from before does not count."""
+    fake.apply_settings = False  # only the library's own cache update can show the value
+    fake.params[1][2705] = '{"block_list":[0,0,0,0,0],"model":0}'
+    await paired_t8213.async_update()
+    if stored is None:
+        fake.params[1].pop(2705)
+    else:
+        fake.params[1][2705] = stored
+    key = "detection_radar_sensitivity_advanced_angle_c"
+    await paired_t8213.async_set_setting(key, 2, device_sn=_T8213_SN)
+    last = fake.received[-1]
+    assert (last["cmd"], last["mChannel"]) == (2705, 1)
+    distances = list(sent)
+    distances[2] = 2
+    mode = 0 if stored is None else 1
+    assert request_params(last) == {"block_list": list(encode_rows(distances)), "model": mode}
+    setting = paired_t8213.setting(key, device_sn=_T8213_SN)
+    assert setting.decode(_cached(paired_t8213, 1, 2705)) == 2
+
+
+async def test_a_radar_distance_write_is_refused_when_the_fresh_read_lacks_the_device(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """A zone write merges into what the device holds: when the fresh read does not
+    report the device's channel at all, nothing is sent (no write from the default
+    zone over a stored one)."""
+    fake.apply_settings = False
+    fake.params[1][2705] = '{"block_list":[65535,65535,65535,65535,65535],"model":1}'
+    await paired_t8213.async_update()
+    del fake.params[1]
+    sent_before = len(fake.received)
+    with pytest.raises(CommandNotAppliedError, match="channel 1") as err:
+        await paired_t8213.async_set_setting(
+            "detection_radar_sensitivity_advanced_angle_c", 2, device_sn=_T8213_SN
+        )
+    assert err.value.command == 2705
+    assert [r for r in fake.received[sent_before:] if r.get("cmd") == 2705] == []
+
+
+async def test_concurrent_radar_distance_writes_on_one_device_both_land(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """Two angle writes in flight at once: each merges into the zone the other one
+    wrote, so the device ends with both angles set."""
+    fake.object_params.add(2705)
+    fake.params[1][2705] = '{"block_list":[0,0,0,65535,65535],"model":1}'
+    await paired_t8213.async_update()
+    wanted = {
+        "detection_radar_sensitivity_advanced_angle_a": 1,
+        "detection_radar_sensitivity_advanced_angle_c": 5,
+    }
+    keys = tuple(wanted)
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            *(paired_t8213.async_set_setting(k, v, device_sn=_T8213_SN) for k, v in wanted.items())
+        )
+    settings = [paired_t8213.setting(k, device_sn=_T8213_SN) for k in keys]
+    assert [s.decode(fake.params[1][2705]) for s in settings] == [1, 5]
+    assert len([r for r in fake.received if r.get("cmd") == 2705]) == 2
+
+
+async def test_a_radar_mode_write_waits_for_a_distance_write_in_flight(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """A mode switch sent while a distance write merges into the zone lands after it,
+    so the distance write cannot put the old mode back."""
+    fake.object_params.add(2705)
+    fake.params[1][2705] = '{"block_list":[0,0,0,65535,65535],"model":1}'
+    await paired_t8213.async_update()
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            paired_t8213.async_set_setting(
+                "detection_radar_sensitivity_advanced_angle_c", 5, device_sn=_T8213_SN
+            ),
+            paired_t8213.async_set_setting("detection_radar_mode", 0, device_sn=_T8213_SN),
+        )
+    mode = paired_t8213.setting("detection_radar_mode", device_sn=_T8213_SN)
+    assert mode.decode(fake.params[1][2705]) == 0
+
+
+async def test_an_unreported_radar_zone_reads_standard_where_the_distance_applies(
+    fake: FakeStation,
+) -> None:
+    """A radar doorbell that reports no zone shows Standard, as the app's screen does, so
+    the Standard distance applies and the Advanced ones do not."""
+    station = await _standalone(fake, "T8213P2000054321", update=False)
+    try:
+        for block in fake.params.values():
+            block.pop(2705, None)
+        state = await station.async_update()
+        mode = state.setting("detection_radar_mode")
+        assert (mode, state.setting_source("detection_radar_mode")) == (
+            0,
+            ValueSource.APP_DEFAULT,
+        )
+        standard = station.setting("detection_radar_sensitivity_standard")
+        angle = station.setting("detection_radar_sensitivity_advanced_angle_a")
+        assert standard.applies_when == ("detection_radar_mode", mode)
+        assert angle.applies_when != ("detection_radar_mode", mode)
+        assert state.setting(standard.key) == 3
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("stored", ["", "{}", '{"block_list":"x","model":1}'])
+async def test_an_empty_or_unreadable_radar_zone_reads_standard(
+    paired_t8213: Station, fake: FakeStation, stored: str
+) -> None:
+    fake.params[1][2705] = stored
+    state = await paired_t8213.async_update()
+    assert state.setting("detection_radar_mode", device_sn=_T8213_SN) == 0
+
+
+@pytest.mark.parametrize("product", ["T8213", "T8214", "T8214C", "T8217"])
+async def test_an_unreported_watch_view_mode_reads_split_view(
+    fake: FakeStation, product: str
+) -> None:
+    """A dual-camera doorbell that reports no live-view layout shows split view (12), as
+    the app's screens do."""
+    station = await _standalone(
+        fake, f"{product[:5]}P2000054321", raw={"device_new_pn": product}, update=False
+    )
+    try:
+        setting = station.setting("watch_view_mode")
+        assert setting.product_code == product
+        param = setting.read_param
+        assert param is not None
+        for block in fake.params.values():
+            block.pop(param, None)
+        state = await station.async_update()
+        assert (state.setting("watch_view_mode"), state.setting_source("watch_view_mode")) == (
+            12,
+            ValueSource.APP_DEFAULT,
+        )
+    finally:
+        await station.async_close()
+
+
+async def test_a_radar_mode_write_sends_the_default_zone_and_reads_the_mode_back(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """A mode switch sends the default zone with the new mode, as the app's mode dialog
+    does, and the mode is read from that zone (2705), not from the loitering distance."""
+    fake.apply_settings = False
+    fake.params[1][2707] = "1"
+    await paired_t8213.async_set_setting("detection_radar_mode", 1, device_sn=_T8213_SN)
+    last = fake.received[-1]
+    assert (last["cmd"], request_params(last)) == (
+        2705,
+        {"block_list": [0, 0, 0, 65535, 65535], "model": 1},
+    )
+    setting = paired_t8213.setting("detection_radar_mode", device_sn=_T8213_SN)
+    assert setting.read_param == 2705
+    assert setting.decode(_cached(paired_t8213, 1, 2705)) == 1
+
+
+async def test_a_watch_view_write_sends_the_view_object(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    fake.apply_settings = False
+    await paired_t8213.async_set_setting("watch_view_mode", 14, device_sn=_T8213_SN)
+    last = fake.received[-1]
+    assert (last["cmd"], request_params(last)) == (2700, {"video_type": 14, "restore": 1})
+    assert _cached(paired_t8213, 1, 2700) == "14"
 
 
 async def test_a_snooze_write_is_the_json_text_frame_on_the_device_s_channel(
@@ -365,7 +556,7 @@ async def test_a_write_reads_a_view_mode_the_session_lacks(
 ) -> None:
     fake.params[1][6243] = "0"  # reported only after the session's last dump
     await paired_t8170.async_set_setting("record_resolution", 2, device_sn=_T8170_SN)
-    assert fake.received[-1]["payload"] == {"quality": 2, "mode": 0, "primary_view": 0}
+    assert request_params(fake.received[-1]) == {"quality": 2, "mode": 0, "primary_view": 0}
 
 
 async def test_a_write_whose_view_mode_is_not_reported_sends_nothing(
@@ -406,7 +597,7 @@ async def test_a_paired_device_write_goes_out_on_its_codecs_path(
     outcome = await child.async_set_setting(*write, device_sn=SYNTHETIC.camera_sn)
     assert outcome is CommandOutcome.APPLIED
     assert fake.ecb_received[-1:] == ([ecb] if ecb else [])
-    commands = [(r["cmd"], r["payload"]) for r in fake.received if r["cmd"] != 1224]
+    commands = [(r["cmd"], request_params(r)) for r in fake.received if r["cmd"] != 1224]
     assert commands == ([gcm] if gcm else [])
     if gcm:
         assert fake.received[-1]["mChannel"] == 1
@@ -437,10 +628,10 @@ async def test_a_shared_bit_write_keeps_the_other_bits(child: Station, fake: Fak
     fake.params[STATION_CHANNEL][1283] = "208"
     await child.async_set_setting("notification_ignore_switch", True)
     last = fake.received[-1]
-    assert (last["cmd"], last["payload"]) == (1283, {"arm_push_mode": 464})
+    assert (last["cmd"], request_params(last)) == (1283, {"arm_push_mode": 464})
     fake.params[STATION_CHANNEL][1283] = "464"
     await child.async_set_setting("notification_ignore_switch", False)
-    assert fake.received[-1]["payload"] == {"arm_push_mode": 208}
+    assert request_params(fake.received[-1]) == {"arm_push_mode": 208}
 
 
 async def test_a_shared_bit_write_without_the_current_mask_sends_nothing(
@@ -466,11 +657,28 @@ async def test_a_flag_write_moves_one_member(child: Station, fake: FakeStation) 
     assert setting.decode_flags(state.devices[1].params[1298])[0] == frozenset({"1", "2", "3"})
     mask = await child.async_set_flag("detection_type_set", "3", False, **camera)
     assert mask == 196615
-    assert fake.received[-1]["payload"] == {"ai_detect_type": 196615, "channel": 1}
+    assert request_params(fake.received[-1]) == {"ai_detect_type": 196615, "channel": 1}
     with pytest.raises(ValueError, match="unknown flag"):
         await child.async_set_flag("detection_type_set", "9", True, **camera)
     with pytest.raises(UnsupportedError, match="not a writable flags"):
         await child.async_set_flag("power_manager_mode", "1", True, **camera)
+
+
+async def test_concurrent_flag_writes_on_one_mask_both_land(
+    child: Station, fake: FakeStation
+) -> None:
+    """Two members of one mask turned off at once: each write reads the mask the other
+    wrote, so both bits end cleared and the bits no member names stay."""
+    camera: dict[str, Any] = {"device_sn": SYNTHETIC.camera_sn}
+    fake.params[1][1298] = "196623"
+    await child.async_update()
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            child.async_set_flag("detection_type_set", "1", False, **camera),
+            child.async_set_flag("detection_type_set", "3", False, **camera),
+        )
+    setting = child.setting("detection_type_set", **camera)
+    assert setting.decode_flags(fake.params[1][1298])[0] == frozenset({"2"})
 
 
 async def test_the_hubs_own_setting_goes_out_on_255(child: Station, fake: FakeStation) -> None:
@@ -478,7 +686,7 @@ async def test_the_hubs_own_setting_goes_out_on_255(child: Station, fake: FakeSt
         outcome = await child.async_set_setting("prompt_volume_value", 20, **target)
         assert outcome is CommandOutcome.APPLIED
         last = fake.received[-1]
-        assert (last["cmd"], last["mChannel"], last["payload"]) == (1292, 255, {"value": 20})
+        assert (last["cmd"], last["mChannel"], request_params(last)) == (1292, 255, {"value": 20})
     assert _cached(child, STATION_CHANNEL, 1292) == "20"
 
 
@@ -1045,6 +1253,62 @@ def test_updating_paired_devices_reports_what_was_added_removed_or_moved() -> No
     )
     assert events == [changed]
     assert station.session.expect_channels == {1, 2}
+
+
+def test_updating_paired_devices_reports_the_ones_whose_firmware_changed() -> None:
+    """A paired device kept in the list with another main or second firmware is in
+    ``firmware``; an added, removed or unchanged one is not; the same list again emits
+    nothing."""
+
+    def cam(serial: str, channel: int, main: str | None, sec: str | None = None) -> CloudDevice:
+        return dataclasses.replace(
+            _camera(serial, channel), main_sw_version=main, sec_sw_version=sec
+        )
+
+    base = _unconnected_station(host=None, local_ip=None, local_port=0)
+    cam_d = "T8160P2000067893"
+    station = Station(
+        base.device,
+        base.session,
+        sub_devices=[cam(CAM_A, 0, "1.0"), cam(CAM_B, 1, "1.0", "2.0"), cam(cam_d, 3, "1.0")],
+    )
+    events: list[Event] = []
+    station.subscribe(events.append)
+    listed = [cam(CAM_A, 0, "1.1"), cam(CAM_B, 1, "1.0", "2.1"), cam(CAM_C, 2, "9.9")]
+    changed = station.update_sub_devices(listed)
+    assert changed == DevicesChanged(
+        station_sn=station.serial, added=(CAM_C,), removed=(cam_d,), firmware=(CAM_A, CAM_B)
+    )
+    assert station.update_sub_devices(listed) is None
+    only = station.update_sub_devices([*listed[:2], cam(CAM_C, 2, None)])  # a firmware lost
+    assert only == DevicesChanged(station_sn=station.serial, firmware=(CAM_C,))
+    assert events == [changed, only]
+
+
+def test_a_station_record_with_another_firmware_emits_devices_changed() -> None:
+    """The station's own record changing its main or second firmware emits
+    ``DevicesChanged`` naming the station once, a firmware lost included, with the new
+    record already applied when a subscriber reads it; the same record again, another
+    field or another serial's record emits none."""
+    station = _unconnected_station(host=None, local_ip=None, local_port=0)
+    one = DevicesChanged(station_sn=station.serial, firmware=(station.serial,))
+    seen: list[tuple[Event, str | None, str | None]] = []
+
+    def on_event(event: Event) -> None:
+        if isinstance(event, DevicesChanged):
+            seen.append((event, station.device.main_sw_version, station.device.sec_sw_version))
+
+    station.subscribe(on_event)
+    station.apply_cloud_device(station.device)
+    station.apply_cloud_device(dataclasses.replace(station.device, name="renamed"))
+    updated = dataclasses.replace(station.device, main_sw_version="3.9.0.0")
+    station.apply_cloud_device(updated)
+    station.apply_cloud_device(updated)
+    station.apply_cloud_device(dataclasses.replace(updated, sec_sw_version="1.2.3.4"))
+    other = dataclasses.replace(updated, device_sn=CAM_A, main_sw_version="9.9.9.9")
+    station.apply_cloud_device(other)
+    station.apply_cloud_device(dataclasses.replace(station.device, main_sw_version=None))
+    assert seen == [(one, "3.9.0.0", None), (one, "3.9.0.0", "1.2.3.4"), (one, None, "1.2.3.4")]
 
 
 def test_camera_signal_is_wifi_and_kind_comes_from_markers() -> None:
@@ -1909,7 +2173,7 @@ async def test_mode_action_write_sends_the_whole_table(station: Station, fake: F
         }
     ]
     assert (fake.params[0][1239], fake.params[16][1239]) == ("11", "8")
-    assert fake.received == []  # no DeviceMsgBean: the table is its own frame type
+    assert fake.received == []  # no command object: the table is its own frame type
     assert await station.async_set_mode_action("away", "camera_siren", True, channel=0) == 11
     assert len(fake.mode_tables_received) == 1  # already on: nothing written
 
@@ -3511,7 +3775,7 @@ async def test_a_standalone_cameras_writes_go_to_its_own_channel(
     fake.reply_to_settings = True  # a result for the 1350 write, not the 6 s receipt wait
     await standalone_station.async_set_setting("nightvision_type", 2, channel=STATION_CHANNEL)
     assert fake.received[-1]["cmd"] == 1277
-    assert fake.received[-1]["payload"] == {"channel": 0, "night_sion": 2}
+    assert request_params(fake.received[-1]) == {"channel": 0, "night_sion": 2}
     await standalone_station.async_set_setting("timezone_set", "Europe/Helsinki")
     helsinki = "EET-2EEST,M3.5.0/3,M10.5.0/4|1.1386"
     assert fake.string_commands_received[-1] == (1215, 0, helsinki)
@@ -3709,7 +3973,7 @@ async def test_a_t8170_live_open_applies_its_handler_variant(
 async def test_a_standalone_product_whose_handler_sends_the_station_open_gets_it(
     fake: FakeStation,
 ) -> None:
-    # The T8213 handler opens live with the 1350/1003 DeviceMsgBean even standalone.
+    # The T8213 handler opens live with the 1350/1003 command object even standalone.
     station = await _standalone(fake, "T8213P2000054321")
     try:
         assert live_open("T8213", ConnectType.SINGLE) is LiveOpen.STATION
@@ -5315,7 +5579,7 @@ async def test_set_zoom_sends_6203_and_the_echo_sets_the_zoom(
 
     assert fake.zoom_writes == [2.5]
     body = next(o for o in reversed(fake.received) if o.get("cmd") == 6203)
-    assert body["payload"] == set_picture_zoom(2.5).params
+    assert request_params(body) == set_picture_zoom(2.5).params
     assert body["mChannel"] == 0  # a standalone camera is channel 0
     await _until(lambda: standalone_station.zoom("T8170P2000054321") == 2.5)
     zooms = [e for e in events if isinstance(e, ZoomChanged)]
@@ -6688,7 +6952,7 @@ async def test_a_homebase_2_from_3_3_7_7_reads_the_hub_storage_query(fake: FakeS
         await station.async_close()
     assert _sent_storage_queries(fake) == [55000]
     sent = next(obj for obj in fake.received if obj.get("cmd") == 55000)
-    assert sent["payload"] == {"account_id": SYNTHETIC.account_id, "type": 1, "value": 0}
+    assert request_params(sent) == {"account_id": SYNTHETIC.account_id, "type": 1, "value": 0}
     assert info.emmc is not None
     assert info.emmc.size_mib == 16000
     assert info.disk is not None
@@ -6767,7 +7031,7 @@ async def test_a_t8170_quality_write_reads_back_through_its_per_view_report(
     fake.params[0] = {2730: _per_view_quality(3), 6243: "0"}
     fake.reply_to_settings = True
     await station.async_set_setting("live_streaming_resolution", 2)  # Full HD
-    assert fake.received[-1]["payload"] == {
+    assert request_params(fake.received[-1]) == {
         "quality": 2,
         "mode": 0,
         "primary_view": 0,
