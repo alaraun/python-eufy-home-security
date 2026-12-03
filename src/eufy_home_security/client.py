@@ -1987,17 +1987,17 @@ class EufySecurity:
         self._cloud_succeeded()
 
     async def async_refresh_cloud_state(self) -> int:
-        """Fetch the device list and apply it to each built station as
-        :meth:`async_discover` does: its paired devices (:meth:`Station.update_sub_devices`:
-        a device added, removed or moved emits :class:`~.events.DevicesChanged`, a changed
+        """Fetch the device list and apply it to each built station as :meth:`async_discover`
+        does: its paired devices (:meth:`Station.update_sub_devices`: a device added, removed,
+        moved or listing another firmware emits :class:`~.events.DevicesChanged`, a changed
         record is taken) and its own entry (:meth:`Station.apply_cloud_device`: an on-demand
-        station's state, every station's cloud copy of its settings). The entries of
-        :attr:`listed_devices` it names are replaced by the fresh ones (a lock no station
-        serves reads its state from there), a built station's new paired devices are added
-        and those that left its list dropped; a station that appears in or leaves the list
-        waits for the next :meth:`async_discover`. Returns how many station values were
-        news; wakes no station and fetches nothing without a station or such a lock
-        (:meth:`_copy_locks`).
+        station's state, every station's cloud copy of its settings; another firmware emits
+        :class:`~.events.DevicesChanged` too). The entries of :attr:`listed_devices` it names
+        are replaced by the fresh ones (a lock no station serves reads its state from there), a
+        built station's new paired devices are added and those that left its list dropped; a
+        station that appears in or leaves the list waits for the next :meth:`async_discover`.
+        Returns how many station values were news; wakes no station and fetches nothing without
+        a station or such a lock (:meth:`_copy_locks`).
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
         station or such a lock, and once at start when a station has no cloud copy yet or

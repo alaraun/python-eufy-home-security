@@ -1080,6 +1080,11 @@ def _cloud_value(
     return _CloudValue(value, updated_at, now)
 
 
+def _firmware(device: CloudDevice) -> tuple[str | None, str | None]:
+    """The main and second firmware a device-list record lists for ``device``."""
+    return device.main_sw_version, device.sec_sw_version
+
+
 class Station:
     """A HomeBase and its paired devices, reached over local P2P."""
 
@@ -1722,20 +1727,23 @@ class Station:
         """Replace the paired devices (a newer cloud list) and the channels reads wait for.
 
         Emits and returns :class:`~..events.DevicesChanged` when a serial was added,
-        removed or moved to another channel; None (and no event) otherwise.
+        removed or moved to another channel, or a kept device's record lists another
+        firmware; None (and no event) otherwise.
         """
-        old = {d.device_sn: d.channel for d in self.sub_devices}
-        new = {d.device_sn: d.channel for d in sub_devices}
+        old = {d.device_sn: d for d in self.sub_devices}
+        new = {d.device_sn: d for d in sub_devices}
         self.sub_devices = tuple(sub_devices)
         self.session.expect_channels = self.channels
+        kept = new.keys() & old.keys()
         event = DevicesChanged(
             station_sn=self.serial,
             added=tuple(sorted(new.keys() - old.keys())),
             removed=tuple(sorted(old.keys() - new.keys())),
-            moved=tuple(sorted(sn for sn in new.keys() & old.keys() if new[sn] != old[sn])),
+            moved=tuple(sorted(sn for sn in kept if new[sn].channel != old[sn].channel)),
+            firmware=tuple(sorted(sn for sn in kept if _firmware(new[sn]) != _firmware(old[sn]))),
         )
         self._refresh_doors()
-        if not (event.added or event.removed or event.moved):
+        if event == DevicesChanged(station_sn=self.serial):
             return None
         self._bus.emit(event)
         return event
@@ -1943,7 +1951,9 @@ class Station:
         station reached on demand merges the snapshot into its session instead (see
         :meth:`~..p2p.session.StationSession.ingest_cloud_params`), where it is its state.
         A state the entry changed (by news, or by the record's firmware, second firmware or
-        name) emits :class:`~..events.StationStateChanged` once the station has a state.
+        name) emits :class:`~..events.StationStateChanged` once the station has a state;
+        another firmware or second firmware in the record also emits
+        :class:`~..events.DevicesChanged` naming this station in ``firmware``.
         Only this station's own entry counts (a hub's paired devices report through the hub,
         :meth:`update_sub_devices` takes their records); an entry of another serial changes
         nothing.
@@ -1959,6 +1969,7 @@ class Station:
         if device.main_sw_version != old.main_sw_version:
             # A paired device's per-mode settings follow config_support's firmware gate.
             self._settings_memo.clear()
+        refirmed = _firmware(device) != _firmware(old)
         now = time.time()
         params = {} if self.connects_on_demand else {p.param_id: p for p in device.cloud_params}
         cloud = {
@@ -1977,6 +1988,8 @@ class Station:
                 dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
             )
         self._on_dump_complete()
+        if refirmed:
+            self._bus.emit(DevicesChanged(station_sn=self.serial, firmware=(self.serial,)))
         return news
 
     @property

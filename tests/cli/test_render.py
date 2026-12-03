@@ -87,7 +87,11 @@ def test_device_list_and_state_events_render_and_serialise() -> None:
     changed = DevicesChanged(station_sn=SYNTHETIC.station_sn, added=(SYNTHETIC.camera_sn,))
     assert (
         render.render_event(changed, now=NOW, show_serials=False)
-        == "[03:04:05] T8030***2345 paired devices changed: added T8160***7890"
+        == "[03:04:05] T8030***2345 devices changed: added T8160***7890"
+    )
+    firmware = DevicesChanged(station_sn=SYNTHETIC.station_sn, firmware=(SYNTHETIC.station_sn,))
+    assert render.render_event(firmware, now=NOW, show_serials=False) == (
+        "[03:04:05] T8030***2345 devices changed: new firmware T8030***2345"
     )
     snapshot = StationStateChanged(station_sn=SYNTHETIC.station_sn, state=_state())
     line = render.render_event(snapshot, now=NOW, show_serials=False)

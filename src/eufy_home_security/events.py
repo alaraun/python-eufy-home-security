@@ -1392,19 +1392,27 @@ class AccountMismatch:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DevicesChanged:
-    """The cloud device list changed the devices paired to a station already built.
+    """A cloud device list changed the devices paired to a station already built, or the
+    firmware of one of them or of the station.
 
-    Emitted by a discovery (:meth:`~.client.EufySecurity.async_discover`) that updated
-    the station's paired devices in place, only when something changed. Each field
-    holds serials, sorted: ``added`` and ``removed`` against the previous list,
-    ``moved`` for a serial whose channel changed. A consumer that keys entities by
-    serial reloads on this event rather than diffing the lists itself.
+    Emitted when a list applied to a built station changed something; never for the list the
+    station is built from. A discovery (:meth:`~.client.EufySecurity.async_discover`) and
+    the cloud-state refresh (:meth:`~.client.EufySecurity.async_refresh_cloud_state`) apply
+    both the paired devices and the station's own record. Each field holds serials, sorted:
+    ``added`` and ``removed`` against the previous list, ``moved`` for a serial whose
+    channel changed, ``firmware`` for a device kept in the list, or the station itself,
+    whose record lists another main or second firmware (``main_sw_version``,
+    ``sec_sw_version``). A consumer that keys entities by serial reloads on this event
+    rather than diffing the lists itself; the firmware-dependent support calls
+    (``live_support``, ``ptz_support``, ``quick_response_support``, ``config_support``,
+    ``setting_in_use`` …) can answer differently after it.
     """
 
     station_sn: str
     added: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
     moved: tuple[str, ...] = ()
+    firmware: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

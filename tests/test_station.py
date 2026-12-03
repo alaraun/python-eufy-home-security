@@ -1255,6 +1255,55 @@ def test_updating_paired_devices_reports_what_was_added_removed_or_moved() -> No
     assert station.session.expect_channels == {1, 2}
 
 
+def test_updating_paired_devices_reports_the_ones_whose_firmware_changed() -> None:
+    """A paired device kept in the list with another main or second firmware is in
+    ``firmware``; an added, removed or unchanged one is not; the same list again emits
+    nothing."""
+
+    def cam(serial: str, channel: int, main: str | None, sec: str | None = None) -> CloudDevice:
+        return dataclasses.replace(
+            _camera(serial, channel), main_sw_version=main, sec_sw_version=sec
+        )
+
+    base = _unconnected_station(host=None, local_ip=None, local_port=0)
+    cam_d = "T8160P2000067893"
+    station = Station(
+        base.device,
+        base.session,
+        sub_devices=[cam(CAM_A, 0, "1.0"), cam(CAM_B, 1, "1.0", "2.0"), cam(cam_d, 3, "1.0")],
+    )
+    events: list[Event] = []
+    station.subscribe(events.append)
+    listed = [cam(CAM_A, 0, "1.1"), cam(CAM_B, 1, "1.0", "2.1"), cam(CAM_C, 2, "9.9")]
+    changed = station.update_sub_devices(listed)
+    assert changed == DevicesChanged(
+        station_sn=station.serial, added=(CAM_C,), removed=(cam_d,), firmware=(CAM_A, CAM_B)
+    )
+    assert station.update_sub_devices(listed) is None
+    only = station.update_sub_devices([*listed[:2], cam(CAM_C, 2, None)])  # a firmware lost
+    assert only == DevicesChanged(station_sn=station.serial, firmware=(CAM_C,))
+    assert events == [changed, only]
+
+
+def test_a_station_record_with_another_firmware_emits_devices_changed() -> None:
+    """The station's own record changing its main or second firmware emits
+    ``DevicesChanged`` naming the station once; the same record again, another field or
+    another serial's record emits none."""
+    station = _unconnected_station(host=None, local_ip=None, local_port=0)
+    events: list[Event] = []
+    station.subscribe(events.append)
+    station.apply_cloud_device(station.device)
+    station.apply_cloud_device(dataclasses.replace(station.device, name="renamed"))
+    updated = dataclasses.replace(station.device, main_sw_version="3.9.0.0")
+    station.apply_cloud_device(updated)
+    station.apply_cloud_device(updated)
+    station.apply_cloud_device(dataclasses.replace(updated, sec_sw_version="1.2.3.4"))
+    other = dataclasses.replace(updated, device_sn=CAM_A, main_sw_version="9.9.9.9")
+    station.apply_cloud_device(other)
+    one = DevicesChanged(station_sn=station.serial, firmware=(station.serial,))
+    assert [e for e in events if isinstance(e, DevicesChanged)] == [one, one]
+
+
 def test_camera_signal_is_wifi_and_kind_comes_from_markers() -> None:
     camera = _state_of(_sub_device_blocks()).devices[0]
     assert (camera.rssi, camera.wifi_rssi, camera.sub1g_rssi) == (-58, -58, None)
