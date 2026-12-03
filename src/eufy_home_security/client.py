@@ -1599,8 +1599,6 @@ class EufySecurity:
         each status it receives into the lock's record: a warm start reads it at once, and
         the next fetched list replaces it. In the store with the next save
         (:meth:`_save_kept_lock_states`, :meth:`async_close`)."""
-        if not self.cache.loaded:
-            return
         for device in self._copy_locks():
             param = self._listed_locks.param_of(device)
             reading = self._listed_locks.taken(device.device_sn)

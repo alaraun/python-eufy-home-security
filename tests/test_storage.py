@@ -723,6 +723,17 @@ async def test_a_kept_parameter_rides_on_its_cached_entry_until_the_next_list() 
     ]
     reloaded.set_devices([{"device_sn": lock_sn, "device_type": 201}])
     assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
+    solo = "T8170P2000012345"  # an on-demand device: the entry keeps its own params
+    own = [{"param_type": 1101, "param_value": "87"}, {"param_type": 1224, "param_value": "1"}]
+    reloaded.set_devices([{"device_sn": solo, "device_type": 48, "params": own}])
+    assert reloaded.set_device_param(solo, 1101, "90", 5.0)
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": solo,
+            "device_type": 48,
+            "params": [own[1], {"param_type": 1101, "param_value": "90", "update_time": 5.0}],
+        }
+    ]
 
 
 @pytest.mark.parametrize(

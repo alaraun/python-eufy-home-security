@@ -313,11 +313,13 @@ async def test_discover_groups_devices_under_their_station() -> None:
 NEW_CAMERA_SN = "T8160P2000067891"
 
 
+@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
 async def test_a_newly_paired_model_is_read_off_the_loop_once(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, refresh: str
 ) -> None:
-    # A device paired to a station already built gets its model's settings loaded too:
-    # the file is read once, in a worker thread, never on the loop, and never again.
+    # A device paired to a station already built gets its model's settings loaded too, by
+    # either refresh: the file is read once, in a worker thread, never on the loop, and
+    # never again.
     import importlib.resources  # noqa: PLC0415
 
     from eufy_home_security.devices import model_settings  # noqa: PLC0415
@@ -348,7 +350,10 @@ async def test_a_newly_paired_model_is_read_off_the_loop_once(
         home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
         new = camera_device(NEW_CAMERA_SN, channel=1, name="Back") | {"device_new_pn": "T8170"}
         cloud.devices.append(new)
-        await eufy.async_discover(refresh=True)
+        if refresh == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_refresh_cloud_state()
         assert ("T8170.json", False) in reads
         assert ("INDEX.json", False) in reads
         before = len(reads)
@@ -422,7 +427,11 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         ]
         assert [d.device_sn for d in home.sub_devices] == [SYNTHETIC.camera_sn]
         assert NEW_CAMERA_SN not in eufy.listed_devices
-        assert cloud.calls.count("devices") == 3
+        cloud.devices[:] = [d for d in cloud.devices if d["device_sn"] != SYNTHETIC.station_sn]
+        await eufy.async_refresh_cloud_state()  # a station that left the list: discovery's
+        assert SYNTHETIC.station_sn in eufy.stations
+        assert SYNTHETIC.station_sn in eufy.listed_devices
+        assert cloud.calls.count("devices") == 4
         await eufy.async_close()
 
 
@@ -874,6 +883,27 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         )
     finally:
         await third.async_close()
+
+
+@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
+async def test_a_station_less_locks_repeated_state_stays_kept_after_a_fetch(refresh: str) -> None:
+    """A fetched list that repeats the lock's state (no new reading) still leaves it kept,
+    saved with the fetch: the store holds it before the client closes."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    store = MemoryStore()
+    eufy = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    try:
+        await eufy.async_discover(refresh=True)
+        if refresh == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_refresh_cloud_state()
+        assert store.data is not None
+        (entry,) = store.data["devices"]
+        assert entry["kept_params"] == [lock_state_param("4", 1_700_000_000.0)]
+    finally:
+        await eufy.async_close()
 
 
 async def test_a_station_less_lock_of_a_fetched_list_waits_for_the_interval() -> None:
