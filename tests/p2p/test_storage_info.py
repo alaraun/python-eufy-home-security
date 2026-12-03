@@ -203,10 +203,16 @@ def test_a_disk_list_of_odd_shape_never_raises(
 
 
 def test_a_disk_list_size_that_is_no_byte_count_is_unknown() -> None:
-    entry = {"type": "SSD", "dev_path": "/dev/sda", "capacity_1024": -1, "used_size": "x"}
+    entry = {
+        "type": "SSD",
+        "dev_path": "/dev/sda",
+        "capacity_1024": -1,
+        "capacity_1000": True,
+        "used_size": "x",
+    }
     disk = parse_disk_list({"disks": [entry]}).disk
     assert disk is not None
-    assert (disk.size_mib, disk.used_mib, MIB) == (None, None, 1 << 20)
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib, MIB) == (None, None, None, 1 << 20)
 
 
 @pytest.mark.parametrize(
