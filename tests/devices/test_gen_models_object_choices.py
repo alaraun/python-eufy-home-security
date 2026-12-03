@@ -221,3 +221,23 @@ def test_a_member_read_needs_one_member_that_holds_each_value() -> None:
     text = [_sample(v, json.dumps({"model": v}), json.dumps({"model": v})) for v in (0, 1)]
     assert codec.member_read("enum", text) is not None
     assert codec.member_read("range", text) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "ok"),
+    [
+        ({"video_type": 2, "restore": 1, "extra": 0}, True),  # every member, as sent
+        (json.dumps({"video_type": 2, "restore": 1}), True),  # the same as JSON text
+        ({"video_type": 3, "restore": 1}, False),  # every member present, one value differs
+        ({"video_type": 2}, False),  # a member missing
+    ],
+)
+def test_an_object_choice_must_read_back_every_member_s_value(answer: Any, ok: bool) -> None:
+    sent = {"video_type": 2, "restore": 1}
+    wire = {"view": ((2, sent),)}
+    samples = [codec.ReadSample(2, 2700, "2", answer)]
+    if ok:
+        gen_models.check_object_choices(PN, "view", "rw", samples, wire)
+        return
+    with pytest.raises(gen_models.GeneratorError, match="the read of choice 2 gives"):
+        gen_models.check_object_choices(PN, "view", "rw", samples, wire)
