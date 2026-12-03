@@ -793,6 +793,96 @@ async def test_a_malformed_update_time_reads_as_undated(
     assert entry["params"] == [old if kept else new]
 
 
+_JSON_VALUES = [None, True, 0, 1.5, "6000", [6000], {"a": 1}, 10**400, float("nan"), float("inf")]
+_KEPT = {"param_type": 6000, "param_value": "4", "update_time": 5.0}
+
+
+@pytest.mark.parametrize(
+    "value", _JSON_VALUES, ids=lambda v: "huge-int" if v == 10**400 else repr(v)
+)
+@pytest.mark.parametrize(
+    "slot", ["device_sn", "param_type", "update_time", "kept_param_type", "kept_update_time"]
+)
+async def test_no_json_value_raises_out_of_a_fetched_lists_merge(slot: str, value: object) -> None:
+    """Whatever JSON value a fetched entry or a stored kept parameter carries in the fields
+    the merge reads, the fetch stores the list and the cache reads it back."""
+    lock_sn = "T85L0P2000000001"
+    kept = _KEPT | ({"param_type": value} if slot == "kept_param_type" else {})
+    kept |= {"update_time": value} if slot == "kept_update_time" else {}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [kept]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    param: dict[str, Any] = {"param_type": 6000, "param_value": "3", "update_time": 9.0}
+    if slot in ("param_type", "update_time"):
+        param[slot] = value
+    entry: dict[str, Any] = {"device_sn": lock_sn, "device_type": 201, "params": [param]}
+    if slot == "device_sn":
+        entry["device_sn"] = value
+    cache.set_devices([entry])
+    (stored,) = cache.cached_devices() or []
+    assert stored["device_type"] == 201
+
+
+@pytest.mark.parametrize("serial", [[1], {"a": 1}, None, 5], ids=repr)
+async def test_an_entry_whose_serial_is_no_text_is_stored_as_it_came(serial: object) -> None:
+    """As the cache always stored it: the entry is kept (``CloudDevice`` reads its serial as
+    text), and it takes no kept parameters."""
+    store = MemoryStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": "T85L0P2000000001", "device_type": 201}])
+    assert cache.set_device_param("T85L0P2000000001", 6000, "4", 1.0)
+    cache.set_devices([{"device_sn": serial, "device_type": 201}])
+    assert cache.cached_devices() == [{"device_sn": serial, "device_type": 201}]
+
+
+@pytest.mark.parametrize(
+    ("kept_at", "fetched_at", "kept"),
+    [
+        pytest.param(float("nan"), 1.0, False, id="nan-kept-is-undated"),
+        pytest.param(float("inf"), 1.0, False, id="infinite-kept-is-undated"),
+        pytest.param(5.0, 10**400, True, id="overflowing-fetched-is-undated"),
+        pytest.param(5.0, float("nan"), True, id="nan-fetched-is-undated"),
+    ],
+)
+async def test_a_non_finite_update_time_reads_as_undated(
+    kept_at: object, fetched_at: object, kept: bool
+) -> None:
+    lock_sn = "T85L0P2000000001"
+    old = _KEPT | {"update_time": kept_at}
+    store = MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [old]}],
+        }
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    new = {"param_type": 6000, "param_value": "3", "update_time": fetched_at}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [new]}])
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"][0]["param_value"] == ("4" if kept else "3")
+
+
+@pytest.mark.parametrize(
+    "at", [float("nan"), float("inf"), 10**400], ids=["nan", "inf", "huge-int"]
+)
+async def test_a_stored_stamp_that_is_no_finite_time_reads_as_none(at: object) -> None:
+    store = MemoryStore(
+        {"version": CACHE_VERSION, "account": "user@example.com", "replaced": {"at": at}}
+    )
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    assert cache.replaced_at is None
+
+
 async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -> None:
     """A parameter the client keeps for a cached device (a lock's state) is stored with its
     entry (only the parameter fields), survives a reload, reads as one of the entry's

@@ -19,6 +19,7 @@ import asyncio
 import copy
 import json
 import logging
+import math
 import os
 import secrets
 import tempfile
@@ -638,14 +639,17 @@ class SessionCache:
         each replaced by the list's own of that id when that one is at least as new
         (:func:`_newer_kept`), so every fetch path keeps them."""
         before = {
-            e.get("device_sn"): e[KEPT_PARAMS_KEY]
+            serial: e[KEPT_PARAMS_KEY]
             for e in self._doc.get("devices") or ()
-            if isinstance(e, dict) and isinstance(e.get(KEPT_PARAMS_KEY), list)
+            if isinstance(e, dict)
+            and isinstance(serial := e.get("device_sn"), str)
+            and isinstance(e.get(KEPT_PARAMS_KEY), list)
         }
         entries = _device_entries(raw_devices)
         raws: list[Any] = list(raw_devices)  # _device_entries skips a non-mapping entry
         for entry, raw in zip(entries, (e for e in raws if isinstance(e, dict)), strict=True):
-            kept = before.get(entry.get("device_sn"))
+            serial = entry.get("device_sn")
+            kept = before.get(serial) if isinstance(serial, str) else None
             if kept:
                 entry[KEPT_PARAMS_KEY] = _newer_kept(kept, raw.get("params"))
         self._doc["devices"] = entries
@@ -915,15 +919,16 @@ def _newer_kept(kept: list[Any], params: object) -> list[dict[str, Any]]:
     both undated; an undated one never replaces a dated one. A time is dated when it is
     epoch seconds as :func:`_epoch_or_none` reads them (a number, not a bool)."""
     fetched = {
-        p.get("param_type"): p
+        param_id: p
         for p in (params if isinstance(params, list) else ())
-        if isinstance(p, dict)
+        if isinstance(p, dict) and (param_id := _param_id(p.get("param_type"))) is not None
     }
     result = []
     for param in kept:
         if not isinstance(param, dict):
             continue
-        new = fetched.get(param.get("param_type"))
+        param_id = _param_id(param.get("param_type"))
+        new = None if param_id is None else fetched.get(param_id)
         old_at = _epoch_or_none(param.get("update_time"))
         new_at = None if new is None else _epoch_or_none(new.get("update_time"))
         newer = (
@@ -946,19 +951,30 @@ def _with_kept_params(entry: dict[str, Any]) -> dict[str, Any]:
     kept = copy.pop(KEPT_PARAMS_KEY, None)
     if not isinstance(kept, list) or not kept:
         return copy
-    ids = {p.get("param_type") for p in kept if isinstance(p, dict)}
+    ids = {_param_id(p.get("param_type")) for p in kept if isinstance(p, dict)} - {None}
     own = [p for p in copy.get("params") or () if isinstance(p, dict)]
-    copy["params"] = [p for p in own if p.get("param_type") not in ids] + [
+    copy["params"] = [p for p in own if _param_id(p.get("param_type")) not in ids] + [
         dict(p) for p in kept if isinstance(p, dict)
     ]
     return copy
 
 
 def _epoch_or_none(value: object) -> float | None:
-    """A stored epoch-seconds stamp, or None when absent or malformed."""
+    """A stored epoch-seconds stamp, or None when absent or malformed: no number, a bool, or
+    a number that is no finite float (NaN, an infinity, an integer beyond float range)."""
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
-    return float(value)
+    try:
+        stamp = float(value)
+    except OverflowError:
+        return None
+    return stamp if math.isfinite(stamp) else None
+
+
+def _param_id(value: object) -> int | None:
+    """A parameter's ``param_type`` when it is an integer (not a bool), else None: the only
+    ids the merge of kept parameters keys or looks up."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _present(value: object) -> bool:
