@@ -313,7 +313,8 @@ the integration is the device list:
   refresh that changed nothing emits nothing, and the list a station is built from emits
   nothing either. `firmware` names the devices kept in the list, and the station itself,
   whose record lists another main or second firmware (`main_sw_version`,
-  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`, below)
+  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`,
+  below), which runs while the client runs a station or keeps a lock no station serves,
   applies its list to the built stations the same way, so a paired device added, removed,
   moved or updated to new firmware arrives within the interval without a discovery; a
   station that appears in or leaves the list waits for the next `async_discover()`. The
@@ -326,12 +327,12 @@ the integration is the device list:
   lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
   station, `served_by` `mqtt`; a device of a remote station) whose record lists another
   firmware emits `DevicesChanged` with its own serial as `station_sn` and in `firmware`,
-  from a discovery and from the cloud-state refresh alike (not for a device another
-  account serves or one of a station the inclusion leaves out): reload on it the same way;
-  its `lock_control` answers from that record. A discovery after the first that built a
-  station, or whose list no longer names a built one, emits `StationsChanged(added,
-  removed, source)` (station serials, each removal once): reload on it too. A removed
-  station stays in `eufy.stations` until the client is rebuilt.
+  after the stations' own events, from a discovery and from the cloud-state refresh (not
+  for a device another account serves or one of a station the inclusion leaves out):
+  reload on it the same way; its `lock_control` answers from that record. A discovery
+  after the first that built a station, or whose list no longer names a built one, emits
+  `StationsChanged(added, removed, source)` (station serials, each removal once): reload
+  on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh
