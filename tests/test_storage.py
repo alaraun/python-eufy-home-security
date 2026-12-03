@@ -690,6 +690,41 @@ async def test_stored_devices_hold_only_what_the_library_reads() -> None:
     assert cache.cached_devices() == [slim_on_demand, slim_hub]
 
 
+async def test_a_kept_parameter_rides_on_its_cached_entry_until_the_next_list() -> None:
+    """A parameter the client keeps for a cached device (a lock's state) is stored with its
+    entry (only the parameter fields), survives a reload, reads as one of the entry's
+    parameters (replacing the list's own of that id) and goes with the next fetched list."""
+    lock_sn = "T85L0P2000000001"
+    store = MemoryStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    assert not cache.set_device_param(lock_sn, 6000, "4", 1.0)  # no cached list yet
+    cache.set_devices(
+        [{"device_sn": lock_sn, "device_type": 201, "params": [{"param_type": 6000}]}]
+    )
+    assert cache.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
+    assert cache.set_device_param(lock_sn, 6000, "4", 1700000000.0)
+    assert not cache.set_device_param(lock_sn, 6000, "4", 1700000000.0)  # unchanged
+    assert not cache.set_device_param("T85L0P2000000002", 6000, "4", None)  # not listed
+    assert cache.set_device_param(lock_sn, 6000, "3", None)
+    assert cache.set_device_param(lock_sn, 1912, "4", 2.0)
+    await cache.async_save()
+    reloaded = SessionCache(store, "user@example.com")
+    await reloaded.async_load()
+    assert reloaded.cached_devices() == [
+        {
+            "device_sn": lock_sn,
+            "device_type": 201,
+            "params": [
+                {"param_type": 6000, "param_value": "3"},
+                {"param_type": 1912, "param_value": "4", "update_time": 2.0},
+            ],
+        }
+    ]
+    reloaded.set_devices([{"device_sn": lock_sn, "device_type": 201}])
+    assert reloaded.cached_devices() == [{"device_sn": lock_sn, "device_type": 201}]
+
+
 @pytest.mark.parametrize(
     ("err", "reason"),
     [

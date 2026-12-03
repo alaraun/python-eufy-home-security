@@ -789,9 +789,10 @@ def lock_state_param(value: str, at: float) -> dict[str, Any]:
 
 
 async def test_a_station_less_lock_reads_its_state_after_a_warm_start() -> None:
-    """A warm start lists a lock no station serves from the cache, which keeps no lock
-    state: the start fetches the device list once for it, and the loop refreshes it on the
-    interval as it does a station's copy."""
+    """A warm start lists a lock no station serves from a cache that keeps no lock state
+    (as an older version wrote it, and as ``warm_store`` writes it): the start fetches the
+    device list once for it, and the loop refreshes it on the interval as it does a
+    station's copy."""
     lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
     cloud = FakeCloud(devices=[lock])
     eufy = build_eufy_security(
@@ -819,9 +820,65 @@ async def test_a_station_less_lock_reads_its_state_after_a_warm_start() -> None:
         await eufy.async_close()
 
 
-async def test_a_station_less_lock_with_a_reading_waits_for_the_interval() -> None:
-    """A lock no station serves that already has its state starts the loop without a
-    fetch at start."""
+async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start() -> None:
+    """The cached list keeps the lock-state parameter of a lock no station serves as its
+    last reading taken (the fetched copy, a push), as the eufy app writes each status into
+    its device record: a warm start reads it before any fetch, the start fetch replaces it,
+    and a push after the start is what the next warm start reads."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[lock])
+    store = MemoryStore()
+
+    def client() -> EufySecurity:
+        return build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+
+    first = client()
+    await first.async_discover(refresh=True)
+    await first.async_close()
+    second = client()
+    try:
+        cloud.calls.clear()
+        await second.async_discover()
+        assert second.device_list_source == "cache"
+        reading = second.lock_state(WIFI_LOCK_SN)
+        assert reading is not None
+        assert (reading.state, reading.source, reading.raw, reading.observed_at) == (
+            LockState.LOCKED,
+            LockStateSource.CLOUD,
+            "4",
+            1_700_000_000.0,
+        )
+        assert "devices" not in cloud.calls
+        lock["params"] = [lock_state_param("3", 1_700_000_100.0)]
+        await second.async_start(push=False)
+        assert cloud.calls.count("devices") == 1
+        reading = second.lock_state(WIFI_LOCK_SN)
+        assert reading is not None
+        assert (reading.state, reading.observed_at) == (LockState.UNLOCKED, 1_700_000_100.0)
+        second._on_push(replace(unlock_push(WIFI_LOCK_SN), event_type=262))  # locked by hand
+        pushed = second.lock_state(WIFI_LOCK_SN)
+        assert pushed is not None
+        assert pushed.source is LockStateSource.PUSH
+    finally:
+        await second.async_close()
+    third = client()
+    try:
+        await third.async_discover()
+        kept = third.lock_state(WIFI_LOCK_SN)
+        assert kept is not None
+        assert (kept.state, kept.source, kept.raw, kept.observed_at) == (
+            LockState.LOCKED,
+            LockStateSource.CLOUD,
+            "4",
+            pushed.observed_at,
+        )
+    finally:
+        await third.async_close()
+
+
+async def test_a_station_less_lock_of_a_fetched_list_waits_for_the_interval() -> None:
+    """A lock no station serves whose state came from a list fetched now starts the loop
+    without a fetch at start."""
     lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
     cloud = FakeCloud(devices=[lock])
     eufy = build_eufy_security(

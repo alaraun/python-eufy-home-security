@@ -29,7 +29,7 @@ from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate
 from .cloud.status import CloudStatus, DeviceListSource
-from .devices.locks import LockReading, LockState
+from .devices.locks import STATE_CODES, LockReading, LockState
 from .devices.model_settings import (
     Setting,
     bundled_codes,
@@ -57,6 +57,7 @@ from .events import (
     GuardModeChanged,
     GuardModeOrigin,
     GuardModeTracker,
+    LockStateChanged,
     MqttConnectionChanged,
     PushChanged,
     PushPictureSource,
@@ -537,6 +538,9 @@ class EufySecurity:
         self._mqtt_unwatch: Callable[[], None] | None = None
         # The lock state of listed locks no built station serves.
         self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
+        self._bus.subscribe(self._on_listed_lock_state)
+        self._kept_unsaved = False
+        """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
         # Built stations the last discovery's list did not name (reported once each).
         self._unlisted: frozenset[str] = frozenset()
         self._discovered = False
@@ -856,6 +860,7 @@ class EufySecurity:
             self._unsubs.append(station.subscribe(self._on_station_event))
         await self._forget_link_paths({d.device_sn for d in candidates})
         self._listed_locks.refresh()
+        await self._save_kept_lock_states()
         self._report_stations_changed(first, built, candidates)
         return list(self.stations.values())
 
@@ -1576,15 +1581,42 @@ class EufySecurity:
             if not self._served_elsewhere(d) and not self._is_left_out(d)
         ]
 
-    def _copy_locks(self) -> list[str]:
-        """The serials of the listed locks whose state the client reads from the device
-        list's copy (:meth:`_listed_lock_devices` whose model names a lock-state
-        parameter): a lock no station of this client serves."""
+    def _copy_locks(self) -> list[CloudDevice]:
+        """The listed locks whose state the client reads from the device list's copy
+        (:meth:`_listed_lock_devices` whose model names a lock-state parameter): a lock no
+        station of this client serves."""
         return [
-            d.device_sn
-            for d in self._listed_lock_devices()
-            if self._listed_locks.param_of(d) is not None
+            d for d in self._listed_lock_devices() if self._listed_locks.param_of(d) is not None
         ]
+
+    def _on_listed_lock_state(self, event: Event) -> None:
+        if isinstance(event, LockStateChanged) and event.station_sn is None:
+            self._keep_lock_states()
+
+    def _keep_lock_states(self) -> None:
+        """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached
+        device list as its lock-state parameter (its code and time), as the eufy app writes
+        each status it receives into the lock's record: a warm start reads it at once, and
+        the next fetched list replaces it. In the store with the next save
+        (:meth:`_save_kept_lock_states`, :meth:`async_close`)."""
+        if not self.cache.loaded:
+            return
+        for device in self._copy_locks():
+            param = self._listed_locks.param_of(device)
+            reading = self._listed_locks.taken(device.device_sn)
+            code = None if reading is None else STATE_CODES.get(reading.state)
+            if param is None or code is None or reading is None:
+                continue
+            if self.cache.set_device_param(device.device_sn, param, str(code), reading.observed_at):
+                self._kept_unsaved = True
+
+    async def _save_kept_lock_states(self) -> None:
+        """:meth:`_keep_lock_states`, saved: after a fetched list, which the cache keeps
+        without them."""
+        self._keep_lock_states()
+        if self._kept_unsaved:
+            self._kept_unsaved = False
+            await self.cache.async_save()
 
     def _is_left_out(self, device: CloudDevice) -> bool:
         """Whether ``device``'s station (or itself) is one the inclusion leaves out."""
@@ -1982,6 +2014,7 @@ class EufySecurity:
         paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
         self.listed_devices = MappingProxyType({**kept, **fresh, **paired})
         self._listed_locks.refresh()  # the locks no station serves read the fresh copy
+        await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news
 
@@ -1993,10 +2026,11 @@ class EufySecurity:
         reached on demand its whole state, and such a lock its lock state; the loop
         refreshes that copy every ``cloud_state_refresh`` seconds. An on-demand station
         without any state yet (a cold cache), a station without a cloud copy (a list
-        cached without station parameters), or such a lock without a state (the cached
-        list keeps none for it), is fetched before this returns, so a first
-        ``async_update()`` or ``lock_state()`` finds state instead of waking the device or
-        reading None; otherwise the cached snapshot serves until the first interval ends.
+        cached without station parameters), or such a lock while the list is not one
+        fetched now (:attr:`device_list_source`: its state is the cached one, or none), is
+        fetched before this returns, as the eufy app refreshes its list when it starts, so a
+        first ``async_update()`` or ``lock_state()`` finds a fresh state instead of waking
+        the device; otherwise the cached snapshot serves until the first interval ends.
         """
         if self._cloud_state_task is not None and not self._cloud_state_task.done():
             return
@@ -2005,8 +2039,8 @@ class EufySecurity:
             return
         on_demand = [s for s in self.stations.values() if s.connects_on_demand]
         no_copy = [s for s in self.stations.values() if not s.has_cloud_copy]
-        unread = [sn for sn in locks if self._listed_locks.reading(sn) is None]
-        if no_copy or unread or any(s.state is None for s in on_demand):
+        cached_locks = bool(locks) and self.device_list_source != "fetched"
+        if no_copy or cached_locks or any(s.state is None for s in on_demand):
             await self._refresh_cloud_state_logged()
         self._cloud_state_task = asyncio.get_running_loop().create_task(
             self._refresh_cloud_state_every(), name="eufy-cloud-state"

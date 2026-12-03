@@ -174,7 +174,7 @@ provides where it lives.
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
-| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`. The member's e-mail and phone, MAC addresses and the rest never reach the store | only on `async_discover(refresh=True)`; an entry stored with more fields is reduced on load |
+| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`). The member's e-mail and phone, MAC addresses and the rest never reach the store | on `async_discover(refresh=True)` and the cloud-state refresh, a lock's kept state also when it changes; an entry stored with more fields is reduced on load |
 | `push` | FCM credentials, the registered token, recent push ids and guard-mode times | on push start; delivery state written at most 30 s after it changes, and on close |
 | `refresh_attempts` | when the owner id (account-wide) and each station's cipher key were last force-fetched | with those fetches |
 | `throttle` | hold-off end times (requests, logins) and recent login attempts | when the cloud throttles, and on every login |
@@ -458,10 +458,12 @@ A normal HA restart performs no login and no device fetch: `async_login()` and
 station identities and cipher keys. The same holds during a eufy cloud outage or a
 throttle: every entity is built and local control works. Only the FCM push needs the
 cloud to be answering when it starts; `async_start()` logs that failure instead of
-raising, so call it again later to retry the push. One exception: the cached list keeps
-no lock state for a lock no station of the client serves (a Wi-Fi lock), so
-`async_start(p2p=True)` fetches the device list once when such a lock has no reading yet,
-as the eufy app refreshes its list when it starts (see [§ Locks](#locks)).
+raising, so call it again later to retry the push. One exception: for a lock no station
+of the client serves (a Wi-Fi lock) the cached list keeps its last state (the last
+reading taken: the fetched copy, a push, its MQTT status report), so `lock_state` reads
+it at once, and `async_start(p2p=True)` fetches the device list once before it returns to
+replace it, as the eufy app shows its kept record and refreshes its list when it starts
+(see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -1955,12 +1957,17 @@ serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_sta
 the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
 reports, with `LockStateChanged.station_sn` None (none for a lock another account serves:
 `served_by` `other_account` below, nor for a lock paired to a station the inclusion leaves
-out). The cached device list keeps no lock state for such a lock: after a warm start
-`eufy.lock_state` is None until `async_start(p2p=True)`, which fetches the list once
-before it returns when such a lock has no reading, then refreshes it every
-`cloud_state_refresh` seconds as it does a station's copy (also on an account without
-any station); an account without such a lock fetches nothing more at start. A lock that
-is its own station takes its MQTT status reports into its station's reading.
+out). The cached device list keeps such a lock's last reading taken as its lock-state
+parameter (the fetched copy, or the newer push or MQTT status report written into it, as
+the eufy app writes each status into its record), so after a warm start `eufy.lock_state`
+reads it at once: `source` `cloud`, `observed_at` the value's time, and
+`eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
+fetches the list once before it returns while it is not one fetched now, which replaces
+that state unless the kept one is newer, then refreshes it every `cloud_state_refresh`
+seconds as it does a station's copy (also on an account without any station); an account
+without such a lock fetches nothing more at start. A cache written by an older version
+keeps no state for the lock: `lock_state` is None until that fetch. A lock that is its own
+station takes its MQTT status reports into its station's reading.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`

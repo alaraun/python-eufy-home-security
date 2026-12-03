@@ -174,6 +174,10 @@ class LockStates:
         move = self._moving.get(device_sn)
         return move.reading if move is not None else self._readings.get(device_sn)
 
+    def taken(self, device_sn: str) -> LockReading | None:
+        """The lock's last report taken, without a command's locking or unlocking."""
+        return self._readings.get(device_sn)
+
     def settled(self, device_sn: str, state: LockState) -> bool:
         """Whether the lock's reading is ``state`` and no report taken may be newer than it:
         a lock command for ``state`` then has nothing to do. False while the reading is a

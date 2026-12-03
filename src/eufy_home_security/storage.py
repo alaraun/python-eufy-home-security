@@ -38,7 +38,7 @@ from .cloud.const import (
     REGIONS,
     region_from_mega_domain,
 )
-from .cloud.models import REGION_KEY, CloudDevice, device_cache_entry
+from .cloud.models import CACHED_PARAM_FIELDS, REGION_KEY, CloudDevice, device_cache_entry
 from .devices.types import connects_on_demand
 from .exceptions import StorageError
 from .p2p._json import parse_json
@@ -97,6 +97,8 @@ INSTALL_IDS_KEY: Final = "install_ids"
 _MIGRATED_VERSIONS: Final = (1,)
 # Top-level section of the session-replaced latch.
 _REPLACED = "replaced"
+# Per cached device entry: the parameters the client keeps (SessionCache.set_device_param).
+KEPT_PARAMS_KEY: Final = "kept_params"
 # Per-station key of the last link path, and the values it is read as.
 _LINK_PATH = "link_path"
 # Per-station flag beside it: that link needed a punch because the LAN reply was blocked.
@@ -623,7 +625,7 @@ class SessionCache:
         value = self._doc.get("devices")
         if not isinstance(value, list):
             return None
-        return [dict(entry) for entry in value if isinstance(entry, dict)]
+        return [_with_kept_params(entry) for entry in value if isinstance(entry, dict)]
 
     def set_devices(self, raw_devices: list[dict[str, Any]]) -> None:
         """Store the ``get_devs_list`` entries, each reduced to what the library reads
@@ -634,6 +636,32 @@ class SessionCache:
         whose state comes from it between sessions; a paired device reports its own over
         P2P."""
         self._doc["devices"] = _device_entries(raw_devices)
+
+    def set_device_param(
+        self, device_sn: str, param_id: int, value: str, updated_at: float | None
+    ) -> bool:
+        """Keep one parameter of the cached entry of ``device_sn`` (``param_type``,
+        ``param_value`` and ``update_time`` only), replacing the one of that id it keeps:
+        the client's newest reading of a value the cached entry does not carry otherwise (a
+        lock no station serves, its lock state). :meth:`cached_devices` reads it as one of
+        the entry's ``params``; the next :meth:`set_devices` (a fetched list) drops it.
+        Returns whether it changed anything: False also without a cached entry for
+        ``device_sn``."""
+        entries = self._doc.get("devices")
+        listed = entries if isinstance(entries, list) else []
+        entry = next(
+            (e for e in listed if isinstance(e, dict) and e.get("device_sn") == device_sn), None
+        )
+        if entry is None:
+            return False
+        param: dict[str, Any] = {"param_type": param_id, "param_value": value}
+        if updated_at is not None:
+            param["update_time"] = updated_at
+        kept = [p for p in entry.get(KEPT_PARAMS_KEY) or () if isinstance(p, dict)]
+        if param in kept:
+            return False
+        entry[KEPT_PARAMS_KEY] = [p for p in kept if p.get("param_type") != param_id] + [param]
+        return True
 
     def station_serials(self) -> list[str]:
         """The serials the cache holds per-station state for, sorted."""
@@ -847,8 +875,31 @@ def _device_entries(raw_devices: list[Any]) -> list[dict[str, Any]]:
         serial = entry.get("device_sn")
         on_demand = isinstance(serial, str) and connects_on_demand(serial)
         keep = on_demand or CloudDevice.from_api(entry).is_station
-        entries.append(device_cache_entry(entry, keep_params=keep))
+        slim = device_cache_entry(entry, keep_params=keep)
+        kept = entry.get(KEPT_PARAMS_KEY)
+        if isinstance(kept, list) and kept:
+            slim[KEPT_PARAMS_KEY] = [
+                {key: param[key] for key in CACHED_PARAM_FIELDS if key in param}
+                for param in kept
+                if isinstance(param, dict)
+            ]
+        entries.append(slim)
     return entries
+
+
+def _with_kept_params(entry: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a cached entry with its kept parameters (:meth:`SessionCache.set_device_param`)
+    among its ``params``, each replacing the entry's own of that id."""
+    copy = dict(entry)
+    kept = copy.pop(KEPT_PARAMS_KEY, None)
+    if not isinstance(kept, list) or not kept:
+        return copy
+    ids = {p.get("param_type") for p in kept if isinstance(p, dict)}
+    own = [p for p in copy.get("params") or () if isinstance(p, dict)]
+    copy["params"] = [p for p in own if p.get("param_type") not in ids] + [
+        dict(p) for p in kept if isinstance(p, dict)
+    ]
+    return copy
 
 
 def _epoch_or_none(value: object) -> float | None:
