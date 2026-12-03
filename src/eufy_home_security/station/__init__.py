@@ -3235,7 +3235,9 @@ class Station:
         session, and past the session budget it raises
         :class:`~..exceptions.LiveStreamLimitError`; a standalone camera with its stream
         open raises :class:`~..exceptions.CommunicationError`. With ``wait`` it waits for
-        a stream to end instead.
+        a stream to end instead. On a station whose session carries no media (a WebRTC
+        station link, :attr:`~..p2p.session.StationSession.carries_media`) both forms raise
+        :class:`~..exceptions.UnsupportedError` before anything is sent.
         """
         ch = self._media_channel(device_sn, channel)
         if recording is not None:
@@ -3261,7 +3263,9 @@ class Station:
         are in, so this station's session is neither flooded nor stalled (see
         :meth:`~..p2p.session.StationSession.async_trigger_frame`). ``trailing_frames``
         appends up to that many following P-frames. ``keyframe_number`` chooses
-        the 1-based keyframe, falling back to the last one in a shorter recording.
+        the 1-based keyframe, falling back to the last one in a shorter recording. Raises
+        :class:`~..exceptions.UnsupportedError` before anything is sent on a station whose
+        session carries no media (:attr:`~..p2p.session.StationSession.carries_media`).
         """
         return await self.session.async_trigger_frame(
             path,
@@ -3282,8 +3286,9 @@ class Station:
 
         The camera is the event's ``device_sn`` when it is paired here, else its
         ``channel``. Raises :class:`~..exceptions.UnsupportedError`, before anything is
-        sent, when the event has no ``video_path``, names another station, or names
-        no camera this station can address.
+        sent, when the event has no ``video_path``, names another station, names no
+        camera this station can address, or the station's session carries no media (a
+        WebRTC station link).
         """
         if event.video_path is None:
             raise UnsupportedError("the event carries no recording (video_path)")
@@ -4580,8 +4585,9 @@ class Station:
         :attr:`~..p2p.clip.MediaClip.complete` says whether everything arrived.
 
         Raises :class:`~..exceptions.UnsupportedError`, before anything is sent, for a
-        record without a valid recording path, of a device not paired here, or on a
-        standalone device; :class:`~..exceptions.LiveStreamLimitError` past the session
+        record without a valid recording path, of a device not paired here, on a
+        standalone device, or on a station whose session carries no media (a WebRTC
+        station link); :class:`~..exceptions.LiveStreamLimitError` past the session
         budget (with ``wait``, after waiting for a stream to end); otherwise what the
         playback raises.
         """

@@ -706,7 +706,7 @@ field one record gains later is not lost.
 | `StorageMedium` (MiB unless noted) | `hdd_info` (`DiskInfo`) | `emmc_info` (`EmmcInfo`) |
 |---|---|---|
 | `size_mib` / `size_gib` | `disk_size_1024` — the app's total | `disk_size` |
-| `nominal_size_mib` | `disk_size` | `disk_nominal` |
+| `nominal_size_mib` (the station's decimal MB, 10^6 bytes, despite the name) | `disk_size` | `disk_nominal` |
 | `used_mib` / `used_gib` | `system_size + system_size_data + video_used` — the app's "used" | `disk_used` |
 | `system_mib` | `system_size + system_size_data` | `system_size` |
 | `free_mib` / `free_gib` | `size_mib - used_mib` | same |
@@ -740,9 +740,11 @@ A T8040's handler asks the disk list (`APP_CMD_GET_DISK_INFO`) instead of the re
 with no disk named, as the app's storage screen asks it:
 
 ```json
-{"cmd": 1350, "mChannel": 255, "payload": {"cmd": 1307,
- "payload": {"cmd": 11020, "version": 0, "body": {}, "transaction": "<request id>"}}}
+{"account_id": "<owner>", "cmd": 1307, "mChannel": 255, "mValue3": 0,
+ "payload": {"cmd": 11020, "version": 0, "body": {}, "transaction": "<request id>"}}
 ```
+
+in a 1350 frame to the station (header channel 255), as the record's query above.
 
 The answer is a `0x0547` `{"cmd": 1307, "payload": {"cmd": 11020, "code": 0, "body":
 {"disks": [...]}}}`, `body` an object or a JSON string. Each `disks` entry describes one
@@ -751,12 +753,17 @@ medium with its sizes in **bytes** (`dev_name`, `dev_path`, `serial`, `model`, `
 `sys_data_size`, `video_data_size`, `temperature`, `label`, `health`, `status`, ...).
 `station.async_get_storage()` on a T8040 sends it (the session's `async_get_disk_list()`)
 and returns the same `StorageInfo`, sizes turned into MiB (rounded down): the entry whose
-`type` is `EMMC` is `emmc`, the first other entry `disk`.
+`type` is `EMMC` is `emmc`, the first other entry `disk`. `disks: []` is a station without
+media (both None); a body without a `disks` list raises `ProtocolError`. The app's
+storage screen shows that first disk when the station works in its single-disk mode;
+with several disks it adds them up per work mode (a sum, the smaller of a mirror, a
+security / photo split), read with a separate storage-mode query the library does not
+send, so a station with several disks reports its first disk only.
 
 | `StorageMedium` field | from a `disks` entry |
 |---|---|
 | `model`, `path`, `label`, `serial` | `model`, `dev_path`, `label`, `serial` |
-| `size_mib`, `nominal_size_mib` | `capacity_1024`, `capacity_1000` |
+| `size_mib`, `nominal_size_mib` | `capacity_1024` (MiB), `capacity_1000` (decimal MB, as the record's `disk_size`) |
 | `used_mib`, `system_mib`, `recordings_used_mib` | `used_size`, `sys_data_size`, `video_data_size` |
 | `temperature_c` | `temperature` |
 

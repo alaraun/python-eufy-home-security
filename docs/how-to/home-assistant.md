@@ -1292,7 +1292,8 @@ A closed session (`async_close`) never reconnects on its own — build a new
       ([protocol/commands.md](../protocol/commands.md#disk-list-1307--11020-declared-app)):
       per medium the sizes, `recordings_used_gib`, `temperature_c`, model and path;
       `wear_percent`, `healthy`, `formatting` and the record-level figures read None
-      there, so the "skip a figure that reads None" rule above covers it.
+      there, so the "skip a figure that reads None" rule above covers it. With several
+      disks it reports the first one.
     - On a **standalone camera** (a T8170, a T817L), `async_get_storage()` reads the
       camera's own medium (its built-in eMMC or its SD card) through its own query and
       returns a `StorageInfo` with only `storage.emmc` set (no `disk`); it **wakes a
@@ -2111,8 +2112,9 @@ previous image on any failure. Never serve `video/hevc` or `video/h264` as the c
 image.
 
 **Other rules:**
-- **Offer what `station.image_sources(device_sn)` lists.** Behind a station it is all
-  three; a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
+- **Offer what `station.image_sources(device_sn)` lists.** Behind a station reached
+  over P2P it is all three, behind a station served over WebRTC `THUMBNAIL` alone (its
+  link carries no media); a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
   (its newest event still, through the event-count query) and `LIVE`, and
   `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
   per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
