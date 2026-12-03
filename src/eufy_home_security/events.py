@@ -173,9 +173,10 @@ _PIR_MOTION_PUSH_EVIDENCE: Final = Evidence(
 PUSH_KIND_EVIDENCE: Final = Evidence(
     Support.DECLARED,
     "eufy app notification text of a msg_type 1 push",
-    "a named person, a fetch id or 3106/3107 decide the kind; not seen on hardware",
+    "a named person, a fetch id or 3106/3107 decide the kind; on the short form, neither "
+    "and no catalogued event_type is motion; not seen on hardware",
 )
-"""How :attr:`SecurityEvent.detection` is known when ``fetch_id`` or ``person_name`` decide it."""
+"""How :attr:`SecurityEvent.detection` is known when the ``msg_type`` 1 rule decides it."""
 
 #: ``fetch_id`` values that name a kind rather than a face (the app's vehicle and pet).
 FETCH_ID_VEHICLE: Final = "3107"
@@ -615,6 +616,7 @@ class PushFieldReader:
                 payload_text(inner.get("person_name")) or payload_text(inner.get("nick_name"))
             ),
             "push_count": coerce_int(inner.get("push_count")),
+            "short_form": "a" in inner,
             "alarm_type": coerce_int(inner.get("type")) if alarm else None,
             "alarm_delay": coerce_int(inner.get("alarm_delay")),
             "mode": coerce_int(inner.get("mode")),
@@ -711,6 +713,7 @@ class SecurityEvent:
     ``frame_cipher`` is the cipher of the P2P frame that carried the event, or None
     when it did not come over P2P (a cloud push); ``session_ecb`` is True for an ECB
     frame under an RSA session's key rather than the static key; see :attr:`authenticated`.
+    ``short_form`` is True when the payload names its ``msg_type`` by the short key ``a``.
 
     Untrusted fields are checked before they are lifted: media paths must be
     station paths (:func:`is_station_media_path`), event times plausible and not
@@ -763,6 +766,7 @@ class SecurityEvent:
     fetch_id: str | None = None
     frame_cipher: FrameCipher | None = None
     session_ecb: bool = False
+    short_form: bool = False
     push_count: int | None = None
     alarm_type: int | None = None
     alarm_delay: int | None = None
@@ -838,8 +842,11 @@ class SecurityEvent:
         3107 → VEHICLE; ``fetch_id`` ``3106`` or 3106 → PET; any other ``fetch_id``
         (a face) → PERSON, or the ``event_type`` when that already names a person
         (3102, 3111, 3112). Without either the ``event_type`` stands: a 3102 push without
-        a face id stays PERSON. Graded :data:`PUSH_KIND_EVIDENCE`; see
-        :attr:`detection_evidence`.
+        a face id stays PERSON; with no ``event_type`` the eufy app names (absent or
+        uncatalogued) a short-form push (``short_form``) is MOTION, unless its
+        ``fetch_id`` was rejected (``rejected_fields``): a malformed face id is no empty
+        one. A long-key push without a kind names none. Graded :data:`PUSH_KIND_EVIDENCE`;
+        see :attr:`detection_evidence`.
 
         A ``msg_type`` 14 (MOTION_SENSOR) push is MOTION whatever its ``e`` and
         ``event_type`` say, as the eufy app shows it. A doorbell press (3103) stays
@@ -854,6 +861,8 @@ class SecurityEvent:
         if self.person_name is not None:
             return DetectionType.IDENTITY_PERSON
         if self.fetch_id is None:
+            if wire is None and self.short_form and "fetch_id" not in self.rejected_fields:
+                return DetectionType.MOTION
             return wire
         if FETCH_ID_VEHICLE in (self.fetch_id, str(self.event_type)):
             return DetectionType.VEHICLE
@@ -864,9 +873,9 @@ class SecurityEvent:
     @property
     def detection_evidence(self) -> Evidence | None:
         """How :attr:`detection` is known: declared from the eufy app on a ``msg_type`` 14
-        push; :data:`PUSH_KIND_EVIDENCE` when ``fetch_id`` or ``person_name`` changed it
-        from the ``event_type``; else the value's own :attr:`DetectionType.evidence`; None
-        without a detection."""
+        push; :data:`PUSH_KIND_EVIDENCE` when the ``msg_type`` 1 rule (``fetch_id``,
+        ``person_name``, or neither: motion) changed it from the ``event_type``; else the
+        value's own :attr:`DetectionType.evidence`; None without a detection."""
         detection = self.detection
         if detection is None:
             return None

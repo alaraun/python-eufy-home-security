@@ -42,6 +42,7 @@ from .devices.model_settings import (
 from .devices.quick_response import QuickResponse
 from .devices.support import Evidence, Support
 from .devices.td import parse_thing_description, td_version
+from .devices.types import DeviceKind
 from .devices.webrtc import app_webrtc_only, route_device
 from .diagnostics import AccountReport, async_account_report
 from .events import (
@@ -2150,6 +2151,7 @@ class EufySecurity:
         self._bus.emit(event)
 
     def _on_push(self, event: SecurityEvent) -> None:
+        event = self._push_device(event)
         device = self.listed_devices.get(event.device_sn) if event.device_sn else None
         claimed = device is not None and device.device_sn in self._claimed_locks
         if (event.station_sn in self._not_served and not claimed) or (
@@ -2160,6 +2162,23 @@ class EufySecurity:
             _LOGGER.debug("dropping a push for a device this account does not serve")
             return
         self._deliver(event)
+
+    def _push_device(self, event: SecurityEvent) -> SecurityEvent:
+        """``event`` with its station serial as the device when it names no device and the
+        station is a listed standalone camera (its own station), as the eufy app reads
+        such a camera's pushes; else ``event`` unchanged."""
+        if event.device_sn is not None or event.station_sn is None:
+            return event
+        listed = self.listed_devices.get(event.station_sn)
+        if listed is None or not listed.is_standalone:
+            return event
+        model = listed.model
+        if model is None or model.kind is not DeviceKind.CAMERA:
+            return event
+        _LOGGER.debug(
+            "push names no device: read as standalone camera %s", redact_serial(event.station_sn)
+        )
+        return replace(event, device_sn=event.station_sn)
 
     def _deliver(self, event: SecurityEvent) -> None:
         """Emit a security event from either channel, then the guard-mode change it carries.

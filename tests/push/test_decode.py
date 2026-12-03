@@ -107,15 +107,19 @@ def test_short_keys_decode_to_the_same_event() -> None:
         ({"a": 1, "event_type": 3101, "f": "Alice", "i": "1a2b3c"}, DetectionType.IDENTITY_PERSON),
         ({"a": 1, "event_type": 3101, "i": ""}, DetectionType.MOTION),
         ({"a": 1, "event_type": 3102}, DetectionType.PERSON),  # a pushed 3102 without a face
+        ({"a": 1, "c": 0, "k": 18, "n": "Front"}, DetectionType.MOTION),  # no kind on the wire
+        ({"a": 1, "f": "", "i": ""}, DetectionType.MOTION),
+        ({"a": 1, "f": "Alice"}, DetectionType.IDENTITY_PERSON),
     ],
 )
 def test_a_short_key_security_push_lifts_its_face_id_and_kind(
     inner: dict[str, Any], detection: DetectionType
 ) -> None:
     event = decode_push(_message({"s": SYNTHETIC.camera_sn, "t": 1789130460, **inner}))
+    assert event.short_form
     assert event.fetch_id == (inner.get("i") or None)
     assert event.detection is detection
-    assert event.event_type == inner["event_type"]
+    assert event.event_type == inner.get("event_type")
 
 
 def test_a_malformed_fetch_id_or_session_id_is_rejected() -> None:
@@ -125,6 +129,29 @@ def test_a_malformed_fetch_id_or_session_id_is_rejected() -> None:
     assert (event.fetch_id, event.session_id) == (None, None)
     assert {"fetch_id", "session_id"} <= event.rejected_fields
     assert event.detection is DetectionType.MOTION
+    # A rejected face id is no empty one: without a catalogued kind the push names none.
+    assert decode_push(_message({"a": 1, "i": "not hex"})).detection is None
+    # Any other rejected field leaves the motion default alone.
+    other = decode_push(_message({"a": 1, "session_id": "has space"}))
+    assert other.rejected_fields == {"session_id"}
+    assert other.detection is DetectionType.MOTION
+
+
+@pytest.mark.parametrize(
+    ("inner", "outer"),
+    [
+        ({"msg_type": 1, "device_sn": SYNTHETIC.camera_sn}, {}),
+        ({"device_sn": SYNTHETIC.camera_sn}, {"msg_type": "1"}),
+    ],
+    ids=["long-key", "outer-msg-type"],
+)
+def test_a_security_push_without_the_short_form_gets_no_motion_default(
+    inner: dict[str, Any], outer: dict[str, str]
+) -> None:
+    event = decode_push(_message(inner, **outer))
+    assert event.msg_type == 1
+    assert not event.short_form
+    assert event.detection is None
 
 
 def test_url_safe_alphabet_and_trailing_nul_tolerated() -> None:

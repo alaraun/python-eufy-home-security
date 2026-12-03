@@ -495,4 +495,6 @@ def test_unknown_codes_degrade_rather_than_raise() -> None:
     ev = _decode({"msg_type": 99, "event_type": 9999})
     assert ev.message_type is None
     assert ev.detection is None
+    # A long-key security push names no kind without one; the motion default is short-form.
+    assert _decode({"msg_type": 1}).detection is None
     assert ev.scope is EventScope.DEVICE
