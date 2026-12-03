@@ -664,8 +664,10 @@ parameter (1912 behind a station, 6000 for a lock that is its own station; the `
 block of its settings file), from a dump, a parameter notify or the device list's copy. A
 lock no station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a
 station this client does not run) has the same reading, kept by the client from the
-device list's copy, its pushes and its MQTT status reports. Every source feeds one reading
-per lock, and the newest report wins, with the guard mode's bounds:
+device list's copy, its pushes and its MQTT status reports. The cached device list keeps
+no copy for it, so the client fetches the list once at start while such a lock has no
+reading, then on the cloud-state interval. Every source feeds one reading per lock, and
+the newest report wins, with the guard mode's bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older
