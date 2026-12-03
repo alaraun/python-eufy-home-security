@@ -1401,6 +1401,38 @@ JSON). Those values reach the app through the cloud device list.
 Their ids (1157–1159, 1235, 1254, 1256, 1278) are SET commands. Never send one as
 an empty "read": the station may take it as a write.
 
+## Device ping (1152) **[declared: app]**
+
+A station can ping the client with a frame of type 1152 (`GET_DEVICE_PING`, 8 bytes) on the
+notify channel: DRW channel 2 over P2P, a NOTIFY message over the WebRTC link. The eufy app
+answers every such ping, for every model, with its own 1152 in the ECB channel + value form
+([Frame forms](#frame-forms)): header channel 0, body `u32 0, u32 0, char[128] owner id`,
+queued behind its other commands; the station's result comes back as a 1152 frame on
+channel 0. A T8420 pings about every 25 s and closes the session one interval after its third
+unanswered ping **[observed in a user's log]** ([p2p-transport.md § Keepalive and
+liveness](p2p-transport.md#keepalive-and-liveness)). Whether a station answers the 1152 with
+a result at all is not known. Not verified on hardware: none of the stations the library is
+tested on sends 1152.
+
+The library answers the same way, on the link the ping came on:
+
+- Through the command lock, as any command, so the answer's result binds to it and never
+  to another command's. A command in progress delays the answer by at most its own
+  timeout; an answer without a result holds the lock for the command timeout (6 s).
+- At most one answer in flight: pings that arrive before an answer goes out share it, and a
+  ping that arrives after it gets one more answer, once the first one ends.
+- It never connects. A link that goes (a teardown, a loss, `async_close`) ends an answer in
+  flight or owed. For an on-demand station the answers are not use: the idle close still
+  closes a session the station keeps pinging.
+- A failure (no result, a refusal, a link gone before the send) is not raised: it is counted
+  and logged at DEBUG, once per 5 minutes per error class (`device ping answer failed:
+  CommandNotAppliedError: …`).
+- `SessionStats.device_pings_received` counts the pings, `device_pings_answered` the
+  answers taken with result 0, `device_ping_answers_failed` the failed ones.
+
+A 1152 frame on the request channel is the result of the client's answer and is never taken
+as a ping. A 1152 sent as a command object (above) is not served.
+
 ## The 1700 wrapper: a standalone device's commands **[verified]**
 
 A standalone device takes many commands inside XZYH type `0x06A4` (1700

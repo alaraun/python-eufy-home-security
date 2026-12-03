@@ -108,6 +108,10 @@ async def test_warm_start_needs_no_cloud() -> None:
   answers the 1700 recipes: `preset_points` (the 6034 answer), `preset_gotos`,
   `doorbell_payloads`, `bare_stops` and `pings` record what arrived, and
   `live_ends_unpinged_after` ends a live stream that gets no ping, as the camera does.
+  `device_ping_every` has the fake ping each session with 1152 that often, as a T8420 does,
+  and close one that leaves `device_ping_close_after` (3) pings in a row unanswered;
+  `device_ping_reply_code` is the result it sends for the client's answer (None: none), and
+  `device_pings_sent`, `device_ping_replies` and `device_ping_closes` count what happened.
   A garage-door camera fake (a T8452 or T8453 serial) moves its doors when `garage_moves`
   is set: a door command changes the door-state bits (param 7500) and reports them in a
   7500 notify after `garage_report_delay` seconds; with `garage_moves` off the command

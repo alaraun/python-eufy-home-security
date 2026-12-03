@@ -426,8 +426,9 @@ supervisor) is the same as over P2P; only the link differs:
   `SessionStats.connects_by_path` counts its connects under `webrtc`.
 
 The station's parameter dump is asked after link-up, as over P2P; the session waits for
-no unasked frame. The station link is declared from the eufy app and not verified on
-hardware.
+no unasked frame. A device ping (a 1152 NOTIFY) is answered with the client's 1152 scalar,
+as over P2P ([commands.md § Device ping](commands.md#device-ping-1152-declared-app)). The
+station link is declared from the eufy app and not verified on hardware.
 
 ## Open
 

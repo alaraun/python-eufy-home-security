@@ -392,6 +392,14 @@ Both are framed by the magic `ba ab ba ab` **[verified on captures]**:
 - **The station answers ALIVE whether or not the encrypted session above still
   works** **[verified]**. Traffic at this layer proves the UDP path, never the
   session. Use an application-level probe ([events.md](events.md)).
+- **Device ping (1152)** **[declared]** (eufy app; not verified on hardware). A station can
+  also ping the client above this layer: a frame of type 1152 (`0x0480`, 8 bytes) on the
+  notify channel, which the eufy app answers, every one, with its own 1152
+  ([commands.md § Device ping](commands.md#device-ping-1152-declared-app)). A T8420 sends
+  one on DRW channel 2 about every 25 s from the session's start and ends a session that
+  leaves three in a row unanswered with `CLOSE`, one interval after the third (about 75 s),
+  whatever `ALIVE` does **[observed in a user's log: T8420]**. The library answers each
+  ping the same way. Which other stations send it is not known; a HomeBase 3 sends none.
 
 ## DRW
 
@@ -472,6 +480,7 @@ changes the reply **[verified]**.
 | `0x044F` | 1103 | PARAM_NOTIFY | both | client: GCM parameter query. Station: parameter dump / change push (JSON). |
 | `0x0473` | 1139 | DEV_STATUS / PING | both | the app's empty keepalive: about every 20 s to a HomeBase 3, which answers with 8 zero bytes under GCM ([commands.md](commands.md)); every 3 s to a T8170, which needs it while streaming ([media.md](media.md#standalone-device-open-17001000-stop-bare-1004-ping-1139-verified)) |
 | `0x047F` | 1151 | ALARM_MODE_NOTIFY | station | the guard mode in force after any change, under either cipher: GCM (byte 0 `0x08`) body = u64le mode; ECB (byte 0 `0x01`) body = a 16-byte block whose first u32le is the mode ([commands.md](commands.md#arming-1224-verified)) |
+| `0x0480` | 1152 | DEVICE_PING (app enum GET_DEVICE_PING) | both | station: the device ping on the notify channel, 8 bytes; client: its answer, the ECB channel + value scalar with channel 0 and value 0, whose result comes back on channel 0 ([commands.md](commands.md#device-ping-1152-declared-app)) |
 | `0x0402` | 1026 | RECORD_PLAY_CTRL | station | first body byte 2: a recording playback ended; GCM-tagged `02 00 00 00 00` in clear, or one block under the static key ([media.md](media.md#recording-playback-1025-and-download-1024-verified)) |
 | `0x0408` | 1032 | WIFI_STRENGTH (app enum WIFI_CONFIG) | station | camera RSSI while streaming |
 | `0x04B1`, `0x04B2` | 1201, 1202 | SET_TONE_FILE, SET_DEVS_TONE_FILE | station | alarm tone / device siren, `[event_type, seconds]`, GCM ([events.md](events.md#alarm-over-p2p)). Client `0x04B2` = stop the alarm |
