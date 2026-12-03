@@ -281,7 +281,7 @@ class StorageMedium:
     path: str | None = None
     """The block device (``disk_path``, e.g. ``/dev/sda``)."""
     size_mib: int | None = None
-    """The real size: the app's total."""
+    """The app's total."""
     nominal_size_mib: int | None = None
     """The advertised size: the label size in GB x 1024 (MiB), 512000 for a 500 GB disk.
     The ``1307`` record's ``disk_size`` (``disk_nominal`` for the eMMC) as it comes; the
@@ -813,18 +813,15 @@ def disk_list_record(obj: Mapping[str, Any]) -> StorageRecord | None:
     :data:`STORAGE_GET_DISK_INFO`), or None when it is not one.
 
     ``payload`` and its ``body`` may each arrive as an object or as a JSON string; a
-    ``body`` that is neither is None. Without a ``body`` (absent, null, empty) the
-    payload itself is the body, as the app reads ``resp.body || resp``. The result code
-    is read as for :func:`storage_record`.
+    ``body`` that is neither (absent, null, empty) is None. The result code is read as
+    for :func:`storage_record`.
     """
     if json_int(obj.get("cmd")) != CMD_STORAGE:
         return None
     payload = _json_object(obj.get("payload"))
     if payload is None or json_int(payload.get("cmd")) != STORAGE_GET_DISK_INFO:
         return None
-    raw = payload.get("body")
-    body = payload if raw is None or raw is False or raw in ("", 0) else _json_object(raw)
-    return StorageRecord(result_code(payload), body)
+    return StorageRecord(result_code(payload), _json_object(payload.get("body")))
 
 
 def _json_object(value: object) -> Mapping[str, Any] | None:

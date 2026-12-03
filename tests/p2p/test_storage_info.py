@@ -134,7 +134,7 @@ def test_a_disk_list_record_is_no_disk_info_record() -> None:
 @pytest.mark.parametrize(
     ("payload", "code", "body"),
     [
-        ({"cmd": 11020, "code": 5}, 5, {"cmd": 11020, "code": 5}),
+        ({"cmd": 11020, "code": 5}, 5, None),
         ({"cmd": 11020, "mIntRet": -3, "body": "{}"}, -3, {}),
         ({"cmd": 11020, "body": "not json"}, 0, None),
     ],
@@ -208,6 +208,13 @@ def test_the_nominal_size_reads_alike_on_the_record_and_the_disk_list() -> None:
     assert record.disk is not None
     assert listed.disk is not None
     assert record.disk.nominal_size_mib == listed.disk.nominal_size_mib == 512000
+
+
+def test_the_nominal_size_of_a_byte_exact_label_is_bytes_x_1024_over_10_to_9() -> None:
+    """``capacity_1000`` that is not a whole GB: x 1024, then / 10**9, rounded down."""
+    disk = parse_disk_list({"disks": [{"type": "SSD", "capacity_1000": 500107862016}]}).disk
+    assert disk is not None
+    assert disk.nominal_size_mib == 500107862016 * 1024 // 10**9 == 512110
 
 
 def test_a_4_tb_disk_keeps_its_size() -> None:
@@ -312,33 +319,43 @@ def test_a_legacy_bodys_figures_read_as_the_app_reads_them(
     assert (emmc.size_mib, emmc.used_mib, emmc.work_status) == (size, used, status)
 
 
+def test_a_null_disk_list_with_a_total_is_the_older_form() -> None:
+    emmc = parse_disk_list({"disks": None, "totalSpace": 2048}).emmc
+    assert emmc is not None
+    assert emmc.size_mib == 2048
+
+
+def test_an_oversized_legacy_figure_is_no_size() -> None:
+    """The older form's figures take the bound every size takes (1 << 40 MiB)."""
+    with pytest.raises(ProtocolError, match="disks"):
+        parse_disk_list({"totalSpace": 2**41})
+    emmc = parse_disk_list({"totalSpace": 100, "videoSpace": 2**41, "sysSpace": 2**40}).emmc
+    assert emmc is not None
+    assert (emmc.recordings_used_mib, emmc.system_mib) == (None, 2**40)
+
+
 def test_a_disk_list_wins_over_legacy_figures() -> None:
     info = parse_disk_list({"disks": [], "totalSpace": 16000})
     assert (info.disk, info.emmc) == (None, None)
 
 
 @pytest.mark.parametrize(
-    "payload",
-    [
-        {"cmd": 11020, "code": 0, "disks": [{"type": "EMMC", "capacity_1024": 2**30}]},
-        {"cmd": 11020, "code": 0, "body": "", "disks": [{"type": "EMMC", "capacity_1024": 2**30}]},
-        {"cmd": 11020, "code": 0, "body": None, "totalSpace": 1024},
-    ],
-    ids=["no-body", "empty-text-body", "null-body-legacy"],
+    "body",
+    [None, "", 0, False, "absent"],
+    ids=["null", "empty-text", "zero", "false", "absent"],
 )
-def test_a_reply_without_a_body_is_read_from_its_payload(payload: dict[str, Any]) -> None:
-    """As the app reads ``resp.body || resp``: no body (or an empty one) means the payload
-    carries the figures itself."""
+def test_a_reply_without_a_body_has_none_even_with_figures_in_its_payload(body: object) -> None:
+    """Figures carried beside the body are not read: the record has no body."""
+    payload: dict[str, Any] = {"cmd": 11020, "code": 0, "totalSpace": 1024}
+    if body != "absent":
+        payload["body"] = body
     record = disk_list_record({"cmd": 1307, "payload": payload})
     assert record is not None
-    assert record.body == payload
-    emmc = parse_disk_list(record.body).emmc
-    assert emmc is not None
-    assert emmc.size_mib == 1024
+    assert record.body is None
 
 
 def test_an_empty_object_body_is_the_body() -> None:
-    """``{}`` is an object, so it is the body (as in the app), and it lists nothing."""
+    """``{}`` is an object, so it is the body, and it lists nothing."""
     record = disk_list_record({"cmd": 1307, "payload": {"cmd": 11020, "body": {}, "totalSpace": 9}})
     assert record is not None
     assert record.body == {}

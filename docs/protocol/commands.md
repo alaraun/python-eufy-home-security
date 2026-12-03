@@ -753,17 +753,17 @@ medium with its sizes in **bytes** (`dev_name`, `dev_path`, `serial`, `model`, `
 `sys_data_size`, `video_data_size`, `temperature`, `label`, `health`, `status`, ...).
 `station.async_get_storage()` on a T8040 sends it (the session's `async_get_disk_list()`)
 and returns the same `StorageInfo`, sizes turned into MiB (rounded down): the entry whose
-`type` is `EMMC` is `emmc`, the first other entry `disk`. `disks: []` is a station without
-media (both None). A reply without a `body` (absent, null or empty) carries its figures in
-the payload itself, as the app reads it. An older firmware answers without a `disks` list:
+`type` is `EMMC` is `emmc`, the first other entry `disk`. `disks: []` is a station
+without media (both None); a reply without a `body` raises `ProtocolError` (the app shows
+no disk then). An older firmware answers without a `disks` list (or with it null):
 `{"totalSpace", "freeSpace", "videoSpace", "sysSpace", "status"}`, sizes in MiB (a number
-or a numeric text); a positive `totalSpace` is read as the app maps it, one eMMC with
-`size_mib` = `totalSpace`, `used_mib` = `totalSpace − freeSpace` (never below 0),
-`recordings_used_mib` = `videoSpace`, `system_mib` = `sysSpace` and `work_status` =
-`status` (the raw code; the app shows 0 as normal, 1, 4 and 22 as an error).
-Any other body raises `ProtocolError`, where the app shows no disk. The app's
-storage screen shows that first disk when the station works in its single-disk mode;
-with several disks it adds them up per work mode (a sum, the smaller of a mirror, a
+or a numeric text, at most 2^40 like every size); a positive `totalSpace` is read as the
+app maps it, one eMMC with `size_mib` = `totalSpace`, `used_mib` = `totalSpace −
+freeSpace` (never below 0), `recordings_used_mib` = `videoSpace`, `system_mib` =
+`sysSpace` and `work_status` = `status` (the raw code; the app shows 0 as normal, 1, 4
+and 22 as an error). Any other body raises `ProtocolError`, where the app shows no disk.
+The app's storage screen shows that first disk when the station works in its single-disk
+mode; with several disks it adds them up per work mode (a sum, the smaller of a mirror, a
 security / photo split), read with a separate storage-mode query the library does not
 send, so a station with several disks reports its first disk only.
 
