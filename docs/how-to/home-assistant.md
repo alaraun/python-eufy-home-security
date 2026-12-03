@@ -306,16 +306,32 @@ the integration is the device list:
   stations, stations served elsewhere, remote stations, paired and skipped devices.
   `eufy.unserved_devices` names the ones no built station serves, with what serves each
   ([Locks](#locks)).
-- A refresh adds new stations and updates the stations already built: each station's
-  own record (`station.device`, firmware included) and its paired devices. When a
-  station's devices change it emits `DevicesChanged(station_sn, added,
-  removed, moved)` (serials): reload the entry on it, and never diff device lists in the
-  integration. A refresh that changed nothing emits nothing. The hourly cloud-state
-  refresh (`async_refresh_cloud_state()`, below) applies its list to the built stations
-  the same way, so a paired device added, removed or moved arrives within the interval
-  without a discovery; a station that appears in or leaves the list waits for the next
-  `async_discover()`. A discovery after the first
-  that built a station, or whose list no longer names a built one, emits
+- A refresh adds new stations and updates the stations already built: each station's own
+  record (`station.device`, firmware included) and its paired devices. When a station's
+  devices change it emits `DevicesChanged(station_sn, added, removed, moved, firmware)`
+  (serials): reload the entry on it, and never diff device lists in the integration. A
+  refresh that changed nothing emits nothing, and the list a station is built from emits
+  nothing either. `firmware` names the devices kept in the list, and the station itself,
+  whose record lists another main or second firmware (`main_sw_version`,
+  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`,
+  below), which runs while the client runs a station or keeps a lock no station serves,
+  applies its list to the built stations the same way, so a paired device added, removed,
+  moved or updated to new firmware arrives within the interval without a discovery; a
+  station that appears in or leaves the list waits for the next `async_discover()`. The
+  firmware-dependent calls answer from these records, so re-read them on a
+  `DevicesChanged` with `firmware` (a reload does): `live_support`,
+  `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
+  `quick_response_support`, `quick_response_list_support`, `config_support`,
+  `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
+  `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
+  lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
+  station, `served_by` `mqtt`; a device of a remote station) whose record lists another
+  firmware emits `DevicesChanged` with its own serial as `station_sn` and in `firmware`,
+  after the stations' own events, from a discovery and, while that refresh runs, from the
+  cloud-state refresh (not for a device another account serves or one of a station the
+  inclusion leaves out; an account with only remote stations gets it from a discovery):
+  reload on it the same way; its `lock_control` answers from that record. A discovery
+  after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
@@ -1466,9 +1482,10 @@ values): `station.setting_in_use(key, device_sn)` is True for the member in use,
 for the others and None when the library cannot tell yet (no device list or state for
 the device, or an input it lacks such as the account's country). Enable by default the
 member in use and register the others disabled; on None, fall back to the primary. Ask
-again after a firmware update or a state change (`StationStateChanged`): the answer can
-change; leave alone an entity the user changed. A key not in `settings_for(device_sn)`
-raises `UnsupportedError`, as `setting()` does. The firmware it compares is the device
+again after a firmware update (`DevicesChanged` with `firmware`) or a state change
+(`StationStateChanged`): the answer can change; leave alone an entity the user changed.
+A key not in `settings_for(device_sn)` raises `UnsupportedError`, as `setting()` does.
+The firmware it compares is the device
 list's, the country the one the library logs in with (which can differ from the
 account's registered country), and a HomeBase 2-generation station's firmware is
 compared as listed: see [models-schema.md § Variants](../reference/models-schema.md#variants)
@@ -1864,17 +1881,20 @@ state. Whether this client can also lock and unlock it is per unit:
 `eufy.lock_control(device_sn)` answers from the lock's command route, firmware and cloud
 record, without a session or network, with `writable`, `path` (`station` or `mqtt`),
 `reason` (a text for the UI when not writable) and `guest`. A lock whose route is its
-station's session is writable only while this client runs that station. A lock on the
-MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
+station's session is writable only while this client runs that station. A lock on the MQTT
+path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
 [protocol/mqtt.md](../protocol/mqtt.md#which-devices)); `writable` does not follow the
-account's connection, so it holds while the account starts or after a failed start, and
-a command then raises `CommunicationError`. A lock paired to a station the inclusion
-leaves out is writable on neither path. Give the `lock` entity lock and unlock where
-`writable`, and make it read-only otherwise. The account's connections are reported after
-`eufy.use_mqtt(account)` as `MqttConnectionChanged(connected, device_sns)`, once per change
-of one login scope's connection, naming exactly the locks whose connection changed (up:
-those the scope serves now; down: those its last up named); a lock of another scope is not
-named. None is emitted for the state the account already has when handed over, so read
+account's connection, so it holds while the account starts or after a failed start, and a
+command then raises `CommunicationError`. A lock paired to a station the inclusion leaves
+out is writable on neither path. Give the `lock` entity lock and unlock where `writable`,
+and make it read-only otherwise. The answer follows the lock's firmware: re-read it after
+a `DevicesChanged` whose `firmware` names the lock (a lock no built station serves gets
+one keyed by its own serial, see [Refreshing on purpose](#refreshing-on-purpose)). The
+account's connections are reported after `eufy.use_mqtt(account)` as
+`MqttConnectionChanged(connected, device_sns)`, once per change of one login scope's
+connection, naming exactly the locks whose connection changed (up: those the scope serves
+now; down: those its last up named); a lock of another scope is not named. None is emitted
+for the state the account already has when handed over, so read
 `account.client_for(sn).connected` then. Availability of an MQTT lock can follow it: set
 the serials in `device_sns` to `connected`, and leave the other locks as they are. Adding
 or removing a lock of a scope reconnects that scope with a new certificate (its locks
@@ -3311,8 +3331,10 @@ device not paired here, a model without the action (cameras, older wired doorbel
 doorbell whose conditions name other stations or a newer station firmware than this one (a
 T8210 on its own gets none; behind a HomeBase 3 only from 3.8.2.8), a doorbell whose
 handler sends no play (the eufy app sends nothing either), or a device the eufy app reaches
-over WebRTC. A station firmware update can change the answer: re-read it after
-`DevicesChanged`.
+over WebRTC. A firmware update of the doorbell or its station can change the answer:
+re-read it after a `DevicesChanged` whose `firmware` names either (see
+[Refreshing on purpose](#refreshing-on-purpose) for when a list brings it and the other
+calls to re-read).
 `quick_response_list_support` is `UNKNOWN` also for a doorbell that holds no list (it
 plays by id only): offer no list there.
 

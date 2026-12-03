@@ -29,6 +29,7 @@ from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY, CloudCode
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
 from eufy_home_security.cloud.status import DeviceListSource, LoginNeed
 from eufy_home_security.devices.capabilities import Capability
+from eufy_home_security.devices.lock_routes import LockForm
 from eufy_home_security.devices.locks import LockReading, LockState, LockStateSource
 from eufy_home_security.devices.model_settings import (
     BATTERY_PROPERTY,
@@ -387,9 +388,10 @@ async def test_refresh_updates_the_stations_already_built() -> None:
 
 async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices() -> None:
     """The cloud-state refresh applies the fetched list to each built station as discovery
-    does: a paired device added, removed or moved emits ``DevicesChanged``, a changed record
-    is taken, an unchanged list emits nothing; one fetch each, the return value counts the
-    stations' values only. A station that leaves the list stays listed until discovery."""
+    does: a paired device added, removed, moved or on another firmware emits
+    ``DevicesChanged``, a changed record is taken, an unchanged list emits nothing; one
+    fetch each, the return value counts the stations' values only. A station that leaves the
+    list stays listed until discovery."""
     cloud = two_stations()
     cloud.devices[0]["parent_sn"] = SYNTHETIC.station_sn  # a station that names itself
     events: list[Event] = []
@@ -410,7 +412,11 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         cloud.devices.append(new)
         assert await eufy.async_refresh_cloud_state() == 0
         assert changes() == [
-            DevicesChanged(station_sn=SYNTHETIC.station_sn, added=(NEW_CAMERA_SN,))
+            DevicesChanged(
+                station_sn=SYNTHETIC.station_sn,
+                added=(NEW_CAMERA_SN,),
+                firmware=(SYNTHETIC.camera_sn,),
+            )
         ]
         record = next(d for d in home.sub_devices if d.device_sn == SYNTHETIC.camera_sn)
         assert (record.name, record.main_sw_version) == ("Porch", "2.0.0.0")
@@ -490,8 +496,10 @@ async def test_a_refresh_takes_the_stations_new_firmware_into_its_routing(refres
     hub = station_device() | {"main_sw_version": "3.8.0.0"}
     camera = camera_device(camera_sn) | {"device_new_pn": "T8L60"}
     cloud = FakeCloud(devices=[hub, camera])
+    events: list[Event] = []
     async with aiohttp.ClientSession() as http:
         eufy = account(http, cloud)
+        eufy.subscribe(events.append)
         (home,) = await eufy.async_discover()
         assert not home.app_uses_webrtc(camera_sn)
         assert home.ptz_support(camera_sn, Capability.PTZ_CONTROL).support is Support.DECLARED
@@ -501,12 +509,35 @@ async def test_a_refresh_takes_the_stations_new_firmware_into_its_routing(refres
         else:
             await eufy.async_refresh_cloud_state()
         await eufy.async_close()
+    assert [e for e in events if isinstance(e, DevicesChanged)] == [
+        DevicesChanged(station_sn=SYNTHETIC.station_sn, firmware=(SYNTHETIC.station_sn,))
+    ]
     assert home.device.main_sw_version == "3.8.8.0"
     assert home.app_uses_webrtc(camera_sn)
     control = home.ptz_support(camera_sn, Capability.PTZ_CONTROL)
     assert control.support is Support.UNKNOWN
     assert "over WebRTC" in control.source
     assert home.live_support(camera_sn).support is Support.UNKNOWN
+
+
+async def test_a_discovery_reports_a_paired_devices_new_firmware() -> None:
+    """A discovery whose list carries another firmware for a paired device emits
+    ``DevicesChanged`` naming it; the first discovery and a list without changes emit none."""
+    camera = camera_device()
+    cloud = FakeCloud(devices=[station_device(), camera])
+    events: list[Event] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        eufy.subscribe(events.append)
+        (home,) = await eufy.async_discover()
+        await eufy.async_discover(refresh=True)
+        camera["main_sw_version"] = "9.9.9.9"
+        await eufy.async_discover(refresh=True)
+        await eufy.async_close()
+    assert [e for e in events if isinstance(e, DevicesChanged)] == [
+        DevicesChanged(station_sn=SYNTHETIC.station_sn, firmware=(SYNTHETIC.camera_sn,))
+    ]
+    assert home.sub_device(SYNTHETIC.camera_sn).main_sw_version == "9.9.9.9"
 
 
 async def test_a_discovery_names_its_list_and_the_stations_it_added_or_lost() -> None:
@@ -1247,6 +1278,187 @@ async def test_a_warm_start_without_a_station_or_station_less_lock_fetches_nothi
         assert "devices" not in cloud.calls
     finally:
         await eufy.async_close()
+
+
+ORPHAN_LOCK_SN = "T8502P2000000007"  # paired to a station not on the list: P2P form, no path
+
+
+@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
+async def test_a_new_firmware_of_a_device_no_station_serves_emits_devices_changed(
+    refresh: str,
+) -> None:
+    """A fetched list that changes the firmware of a listed device no built station serves
+    emits ``DevicesChanged`` keyed by the device's own serial, once the list is applied (its
+    lock control reads the new record); the first discovery and an unchanged list emit
+    none, and a lock its station serves is reported by the station only."""
+    mqtt_lock = wifi_lock(WIFI_LOCK_SN, main_sw_version="1.0.0.0")
+    paired_lock = wifi_lock(SHARED_LOCK_SN, station_sn=SYNTHETIC.station_sn)
+    orphan = {
+        "device_sn": ORPHAN_LOCK_SN,
+        "device_type": 52,
+        "parent_sn": "T8030P9999999999",
+        "device_name": "Back",
+        "main_sw_version": "2.1.0.0",
+        "sec_sw_version": "0.3.0.0",
+    }
+    cloud = FakeCloud(devices=[station_device(), camera_device(), mqtt_lock, paired_lock, orphan])
+    seen: list[tuple[DevicesChanged, str | None, LockForm | None]] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+
+        def on_event(event: Event) -> None:
+            if isinstance(event, DevicesChanged) and event.station_sn != SYNTHETIC.station_sn:
+                listed = eufy.listed_devices[event.station_sn]
+                seen.append((event, listed.main_sw_version, eufy.lock_control(ORPHAN_LOCK_SN).form))
+
+        eufy.subscribe(on_event)
+        await eufy.async_discover(refresh=True)
+        await eufy.async_discover(refresh=True)
+        assert eufy.lock_control(ORPHAN_LOCK_SN).form is LockForm.P2P_1940
+        mqtt_lock["main_sw_version"] = "1.1.0.0"
+        orphan["main_sw_version"] = "2.2.0.0"
+        paired_lock["main_sw_version"] = "9.9.9.9"
+        if refresh == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_refresh_cloud_state()
+        await eufy.async_close()
+    assert seen == [
+        (
+            DevicesChanged(station_sn=WIFI_LOCK_SN, firmware=(WIFI_LOCK_SN,)),
+            "1.1.0.0",
+            LockForm.P2P_1940_HKDF,
+        ),
+        (
+            DevicesChanged(station_sn=ORPHAN_LOCK_SN, firmware=(ORPHAN_LOCK_SN,)),
+            "2.2.0.0",
+            LockForm.P2P_1940_HKDF,
+        ),
+    ]
+
+
+async def test_a_new_firmware_of_a_device_another_account_or_none_serves_emits_nothing() -> None:
+    """A device another account serves, or one of a station the inclusion leaves out,
+    gets no ``DevicesChanged`` for its firmware; a lock of a remote station and one served
+    over MQTT do, for a main or a second firmware."""
+    claims = StationClaims()
+    claims.claim(
+        MEMBER_EMAIL,
+        [CloudDevice(device_sn=OTHER_STATION_SN, device_type=18, name="Garage")],
+        [
+            CloudDevice(
+                device_sn=SHARED_LOCK_SN, device_type=201, name="Door", station_sn=OTHER_STATION_SN
+            )
+        ],
+    )
+    locks = [
+        wifi_lock(REMOTE_LOCK_SN, station_sn=SYNTHETIC.station_sn),
+        wifi_lock(SHARED_LOCK_SN, station_sn=OTHER_STATION_SN),
+        wifi_lock(SHED_LOCK_SN, station_sn=SHED_SN),
+        wifi_lock(WIFI_LOCK_SN),
+    ]
+    devices = [
+        station_device(),
+        station_device(OTHER_STATION_SN, name="Garage"),
+        station_device(SHED_SN, name="Shed"),
+        *locks,
+    ]
+    events: list[Event] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            FakeCloud(devices=devices),
+            claims=claims,
+            stations={SYNTHETIC.station_sn: Reach.REMOTE, OTHER_STATION_SN: Reach.LOCAL},
+        )
+        eufy.subscribe(events.append)
+        await eufy.async_discover(refresh=True)
+        assert {sn: by for sn, by in served_by(eufy).items() if "T85L0" in sn} == {
+            REMOTE_LOCK_SN: "mqtt",
+            SHARED_LOCK_SN: "other_account",
+            SHED_LOCK_SN: "none",
+            WIFI_LOCK_SN: "mqtt",
+        }
+        for lock in locks[1:]:
+            lock["main_sw_version"] = "1.1.0.0"
+        locks[0]["sec_sw_version"] = "0.4.0.0"  # the second firmware counts too
+        await eufy.async_discover(refresh=True)
+        await eufy.async_close()
+    assert [e for e in events if isinstance(e, DevicesChanged)] == [
+        DevicesChanged(station_sn=REMOTE_LOCK_SN, firmware=(REMOTE_LOCK_SN,)),
+        DevicesChanged(station_sn=WIFI_LOCK_SN, firmware=(WIFI_LOCK_SN,)),
+    ]
+
+
+@pytest.mark.parametrize("case", ["beside_a_station", "alone", "moved_to_the_station"])
+async def test_a_cloud_state_refresh_reports_a_station_less_locks_new_firmware_once(
+    case: str,
+) -> None:
+    """A cloud-state refresh whose list gives a lock no built station serves another firmware
+    emits ``DevicesChanged`` keyed by the lock's serial once, after the stations' own events
+    and with the new record and lock state applied; also on an account without a station.
+    A lock the same list pairs to the built station is reported by the station only."""
+    lock = wifi_lock(
+        WIFI_LOCK_SN, main_sw_version="1.0.0.0", params=[lock_state_param("4", 1_700_000_000.0)]
+    )
+    camera = camera_device()
+    devices = [lock] if case == "alone" else [station_device(), camera, lock]
+    cloud = FakeCloud(devices=devices)
+    seen: list[tuple[DevicesChanged, str | None, LockState | None]] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+
+        def on_event(event: Event) -> None:
+            if isinstance(event, DevicesChanged):
+                reading = eufy.lock_state(WIFI_LOCK_SN)
+                firmware = eufy.listed_devices[WIFI_LOCK_SN].main_sw_version
+                seen.append((event, firmware, None if reading is None else reading.state))
+
+        await eufy.async_discover(refresh=True)
+        eufy.subscribe(on_event)
+        camera["main_sw_version"] = "9.9.9.9"
+        lock["main_sw_version"] = "1.1.0.0"
+        lock["params"] = [lock_state_param("3", 1_700_000_100.0)]
+        if case == "moved_to_the_station":
+            lock["parent_sn"] = SYNTHETIC.station_sn
+        await eufy.async_refresh_cloud_state()
+        await eufy.async_refresh_cloud_state()  # the same list again: nothing
+        await eufy.async_close()
+    station = DevicesChanged(station_sn=SYNTHETIC.station_sn, firmware=(SYNTHETIC.camera_sn,))
+    own = (
+        DevicesChanged(station_sn=WIFI_LOCK_SN, firmware=(WIFI_LOCK_SN,)),
+        "1.1.0.0",
+        LockState.UNLOCKED,
+    )
+    expected = {
+        "beside_a_station": [(station, "1.1.0.0", LockState.LOCKED), own],
+        "alone": [own],
+        "moved_to_the_station": [
+            (replace(station, added=(WIFI_LOCK_SN,)), "1.1.0.0", None),
+        ],
+    }[case]
+    assert seen == expected
+
+
+async def test_a_discovery_that_builds_a_locks_new_station_reports_no_firmware_of_its_own() -> None:
+    """A lock listed without a station that the next discovery's list pairs to a station it
+    builds (with another firmware) is that station's device from then on: the station is
+    built from that list, so nothing reports the lock's firmware."""
+    lock = wifi_lock(WIFI_LOCK_SN, main_sw_version="1.0.0.0")
+    cloud = FakeCloud(devices=[lock])
+    events: list[Event] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        await eufy.async_discover(refresh=True)
+        eufy.subscribe(events.append)
+        cloud.devices.insert(0, station_device())
+        lock |= {"parent_sn": SYNTHETIC.station_sn, "main_sw_version": "1.1.0.0"}
+        await eufy.async_discover(refresh=True)
+        assert eufy.station_for(WIFI_LOCK_SN) is eufy.stations[SYNTHETIC.station_sn]
+        await eufy.async_close()
+    assert [type(e) for e in events if isinstance(e, DevicesChanged | StationsChanged)] == [
+        StationsChanged
+    ]
 
 
 @pytest.mark.parametrize(

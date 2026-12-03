@@ -50,6 +50,7 @@ from .events import (
     CloudProblem,
     ConnectionChanged,
     CredentialsRefreshed,
+    DevicesChanged,
     Event,
     EventBus,
     EventCallback,
@@ -791,7 +792,9 @@ class EufySecurity:
         the list in :attr:`listed_devices`, and how the list was obtained in
         :attr:`device_list_source`. A discovery after the first emits
         :class:`~.events.StationsChanged` when it built a station or the list no longer
-        names a built one.
+        names a built one, and :class:`~.events.DevicesChanged` for a built station whose
+        paired devices or firmware changed and for a listed device no built station serves
+        whose firmware changed (:meth:`_apply_listed`).
         """
         await self._ensure_cache_loaded()
         devices = await self.cloud.async_get_devices(refresh=refresh, rescan_regions=rescan_regions)
@@ -799,6 +802,7 @@ class EufySecurity:
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
         self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        before = self.listed_devices
         self._set_listed_devices({d.device_sn: d for d in devices})
         self._closed = False
         mqtt_locks = await _mqtt_locks(devices)
@@ -863,7 +867,7 @@ class EufySecurity:
             self.stations[serial] = station
             self._unsubs.append(station.subscribe(self._on_station_event))
         await self._forget_link_paths({d.device_sn for d in candidates})
-        self._listed_locks.refresh()
+        self._apply_listed(before)
         await self._save_kept_lock_states()
         self._report_stations_changed(first, built, candidates)
         return list(self.stations.values())
@@ -1577,6 +1581,19 @@ class EufySecurity:
     def _listed_device(self, device_sn: str) -> CloudDevice | None:
         return self.listed_devices.get(device_sn)
 
+    def _apply_listed(self, before: Mapping[str, CloudDevice]) -> None:
+        """Take a new :attr:`listed_devices` (``before``: the one it replaced) for the
+        devices no built station serves: the locks among them read their state from the new
+        copy, and each of :meth:`_listed_lock_devices` whose record lists another firmware
+        than in ``before`` emits :class:`~.events.DevicesChanged` keyed by its own serial
+        (a device a built station serves reports through that station)."""
+        self._listed_locks.refresh()
+        for device in self._listed_lock_devices():
+            old = before.get(device.device_sn)
+            if old is not None and old.firmware_versions != device.firmware_versions:
+                serial = device.device_sn
+                self._bus.emit(DevicesChanged(station_sn=serial, firmware=(serial,)))
+
     def _unserved_devices(self) -> list[CloudDevice]:
         """The listed devices no built station serves (:meth:`station_for` finds none)."""
         return [d for d in self.listed_devices.values() if self.station_for(d.device_sn) is None]
@@ -1987,16 +2004,18 @@ class EufySecurity:
         self._cloud_succeeded()
 
     async def async_refresh_cloud_state(self) -> int:
-        """Fetch the device list and apply it to each built station as
-        :meth:`async_discover` does: its paired devices (:meth:`Station.update_sub_devices`:
-        a device added, removed or moved emits :class:`~.events.DevicesChanged`, a changed
+        """Fetch the device list and apply it to each built station as :meth:`async_discover`
+        does: its paired devices (:meth:`Station.update_sub_devices`: a device added, removed,
+        moved or listing another firmware emits :class:`~.events.DevicesChanged`, a changed
         record is taken) and its own entry (:meth:`Station.apply_cloud_device`: an on-demand
-        station's state, every station's cloud copy of its settings). The entries of
-        :attr:`listed_devices` it names are replaced by the fresh ones (a lock no station
-        serves reads its state from there), a built station's new paired devices are added
-        and those that left its list dropped; a station that appears in or leaves the list
-        waits for the next :meth:`async_discover`. Returns how many station values were
-        news; wakes no station and fetches nothing without a station or such a lock
+        station's state, every station's cloud copy of its settings; another firmware emits
+        :class:`~.events.DevicesChanged` too). The entries of :attr:`listed_devices` it names
+        are replaced by the fresh ones (a lock no station serves reads its state from there), a
+        built station's new paired devices are added and those that left its list dropped; a
+        station that appears in or leaves the list waits for the next :meth:`async_discover`.
+        Then a device no built station serves whose firmware changed emits
+        :class:`~.events.DevicesChanged` (:meth:`_apply_listed`). Returns how many station
+        values were news; wakes no station and fetches nothing without a station or such a lock
         (:meth:`_copy_locks`).
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
@@ -2031,7 +2050,7 @@ class EufySecurity:
         paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
         self._set_listed_devices({**kept, **fresh, **paired})  # before any DevicesChanged
         news = self._apply_to_built_stations(candidates, children)
-        self._listed_locks.refresh()  # the locks no station serves read the fresh copy
+        self._apply_listed(listed)  # after the stations' DevicesChanged
         await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news
