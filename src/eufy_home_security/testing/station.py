@@ -1610,8 +1610,8 @@ class FakeStation:
         newest first, at most ``count``, older than the ``start_time`` cursor
         (``YYYYMMDDHHMMSS``; or up to it, :attr:`local_events_up_to_cursor`) when it
         is not ``"0"`` (with :attr:`local_events_by_device`, only the rows of the devices
-        ``device_info`` names). The reply's shape is unobserved on hardware: it is shaped
-        like a 10011 page naming the verb."""
+        ``device_info`` names). The reply is shaped like a 10011 page naming the verb, the
+        shape a HomeBase 2 answers in (verification log)."""
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
         day = str(query.get("start_date", ""))

@@ -2157,13 +2157,15 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
 A "refresh image" button per camera calls `async_camera_image(device_sn, <the chosen
 HD or thumbnail source>)` and never `LIVE` unless the live option is on. A press costs
 one history listing per day back to the camera's newest recording, then one still fetch
-or one playback. On a station listing with verb 10017 (a HomeBase 2 and every station
-outside the HomeBase 3 family) each day's query names the camera, so the station sends
-only that camera's rows: on a HomeBase 2 a two-day scan took 3 pages / 5.5 s this way
+or one playback; on a standalone camera a thumbnail press is its event-count query and
+one still fetch instead, with no history listing. On a station listing with verb 10017
+(a HomeBase 2 and every other station outside the HomeBase 3 family, standalone cameras
+excluded) each day's query names the camera, so the station sends only that camera's
+rows: measured on a HomeBase 2, where a two-day scan took 3 pages / 5.5 s this way
 against 11 pages / 13.5 s station-wide ([hardware
-verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011)).
-On the HomeBase 3 family (10011) the query carries no camera and pages every camera's
-rows of the day.
+verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011)),
+and declared from the app for the other stations. On the HomeBase 3 family (10011) the
+query carries no camera and pages every camera's rows of the day.
 
 **Decoding a keyframe to JPEG stays in the integration** (Home Assistant ships ffmpeg;
 the library has no native dependencies). Pipe `data` into ffmpeg with the image's codec
