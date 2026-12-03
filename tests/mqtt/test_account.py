@@ -396,6 +396,30 @@ async def test_a_scope_that_never_came_up_reports_nothing_when_dropped(
     assert seen == [(True, (LOCK_SN,))]
 
 
+async def test_each_failing_connection_listener_is_throttled_on_its_own(
+    rig: Rig, account: EufyMqttAccount, caplog: pytest.LogCaptureFixture
+) -> None:
+    def first(_up: bool, _sns: tuple[str, ...]) -> None:
+        raise RuntimeError("first")
+
+    def second(_up: bool, _sns: tuple[str, ...]) -> None:
+        raise RuntimeError("second")
+
+    seen: list[bool] = []
+    account.add_connection_listener(first)
+    account.add_connection_listener(second)
+    account.add_connection_listener(lambda up, _sns: seen.append(up))
+    with caplog.at_level(logging.ERROR, logger=account_module.__name__):
+        await account.async_start([EU_LOCK])
+        await account.async_wait_connected(5)
+        rig.broker.drop_connections()
+        await until(lambda: len(seen) == 3)
+    assert [r.getMessage() for r in caplog.records if r.name == account_module.__name__] == [
+        f"MQTT connection listener {first!r} failed",
+        f"MQTT connection listener {second!r} failed",
+    ]
+
+
 async def test_a_failing_connection_listener_is_logged_once_and_the_rest_still_run(
     rig: Rig, account: EufyMqttAccount, caplog: pytest.LogCaptureFixture
 ) -> None:
