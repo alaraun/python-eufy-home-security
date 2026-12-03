@@ -296,6 +296,24 @@ async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_
     )
 
 
+async def test_a_station_link_without_media_offers_no_live_image_whatever_the_live_open(
+    client: Callable[..., EufySecurity], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``LIVE`` needs media: on a link that carries none it is not offered even where
+    the device's live open would be sent."""
+    eufy = client(rtc=True)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        station = eufy.stations[RTC_STATION_SN]
+        monkeypatch.setattr(station, "_live_refusal", lambda _device_sn: None)
+        sources = station.image_sources(RTC_CAMERA_SN)
+    finally:
+        await eufy.async_close()
+
+    assert sources == (ImageSource.THUMBNAIL,)
+
+
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00"])
 async def test_a_webrtc_station_answers_its_storage_query(
     fake: FakeRtcStation, client: Callable[..., EufySecurity], prefix: str

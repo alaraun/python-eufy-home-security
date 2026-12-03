@@ -265,25 +265,41 @@ async def test_a_session_without_a_p2p_link_answers_not_applicable() -> None:
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("call", "what"),
     [
-        pytest.param(lambda s: s.async_open_live(0), id="live"),
-        pytest.param(lambda s: s.async_open_recording("/x.zxvideo", 0), id="recording"),
+        pytest.param(lambda s: s.async_open_live(0), "live video", id="live"),
         pytest.param(
-            lambda s: s.async_download_recording("/x.zxvideo", 0, lambda _f: None), id="download"
+            lambda s: s.async_open_recording("/x.zxvideo", 0), "a recording", id="recording"
         ),
-        pytest.param(lambda s: s.async_play_recording("/x.zxvideo", 0, lambda _f: None), id="play"),
-        pytest.param(lambda s: s.async_trigger_frame("/x.zxvideo", 0), id="trigger-frame"),
+        pytest.param(
+            lambda s: s.async_download_recording("/x.zxvideo", 0, lambda _f: None),
+            "a recording download",
+            id="download",
+        ),
+        pytest.param(
+            lambda s: s.async_play_recording("/x.zxvideo", 0, lambda _f: None),
+            "a recording's playback",
+            id="play",
+        ),
+        pytest.param(
+            lambda s: s.async_trigger_frame("/x.zxvideo", 0),
+            "a recording's frame",
+            id="trigger-frame",
+        ),
     ],
 )
 async def test_a_p2p_only_request_is_refused_before_anything_is_sent(
-    call: Callable[[StationSession], Awaitable[object]],
+    call: Callable[[StationSession], Awaitable[object]], what: str
 ) -> None:
+    """The link carries no media: each media request is refused by that rule, naming
+    itself, before anything is sent."""
     session, link = _linked_session()
 
-    with pytest.raises(UnsupportedError, match="WebRTC"):
+    with pytest.raises(UnsupportedError) as raised:
         await call(session)
 
+    assert not session.carries_media
+    assert str(raised.value) == f"{what} is not sent over this station's WebRTC link"
     assert link.sent == []
     assert link.generation == 0  # refused before the link was even brought up
 
