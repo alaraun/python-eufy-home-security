@@ -19,8 +19,8 @@ GARAGE_SN = "T8453P2000000001"
 CLOSED_BOTH = "10"  # door 1 closed (2), door 2 closed (8)
 
 
-def _fake(serial: str) -> FakeStation:
-    fake = FakeStation(serial=serial)
+def _fake(serial: str, product_code: str | None = None) -> FakeStation:
+    fake = FakeStation(serial=serial, product_code=product_code)
     fake.static_key = static_key(serial, fake.did)
     return fake
 
@@ -74,16 +74,21 @@ async def test_a_door_command_while_the_doors_hold_still_is_dropped(
 
 
 @pytest.mark.parametrize(
-    ("serial", "answered"),
-    [(GARAGE_SN, True), (SYNTHETIC.station_sn, False)],
-    ids=["garage-door camera", "homebase"],
+    ("serial", "product_code", "answered"),
+    [
+        (GARAGE_SN, None, True),
+        (SYNTHETIC.station_sn, None, False),
+        (SYNTHETIC.station_sn, "T8453", True),
+        (GARAGE_SN, "T8160", False),
+    ],
+    ids=["garage-door camera", "homebase", "listed as a garage camera", "listed as a camera"],
 )
 async def test_a_garage_door_camera_answers_the_storage_query_by_default(
-    serial: str, answered: bool
+    serial: str, product_code: str | None, answered: bool
 ) -> None:
-    """``sd_info`` left at None: a garage-door camera answers ``SDINFO_EX`` with a
-    synthetic half-full medium, every other model ignores it."""
-    fake = _fake(serial)
+    """``sd_info`` left at None: a garage-door camera (by its product code) answers
+    ``SDINFO_EX`` with a synthetic half-full medium, every other model ignores it."""
+    fake = _fake(serial, product_code)
     await fake.start()
     session = _session(fake)
     try:

@@ -36,6 +36,7 @@ from eufy_home_security.devices.capabilities import (
     PTZ_ACTIONS,
     Capability,
     DeviceProfile,
+    profile_for_serial,
 )
 from eufy_home_security.devices.live_open import NVR_OPENS, LiveOpen, has_live_open, live_open
 from eufy_home_security.devices.live_view import (
@@ -144,6 +145,7 @@ from eufy_home_security.testing.station import (
     synthetic_hub_storage,
     v1_still,
 )
+from tests.loop_io import model_data_on_loop
 from tests.test_station_config import _cloud_entry, mode_list
 
 STATION = CloudDevice(
@@ -5726,6 +5728,23 @@ async def test_a_zoom_report_on_another_channel_is_ignored(
     assert [e.zoom for e in events if isinstance(e, ZoomChanged)] == [3.0]
 
 
+async def test_zoom_and_the_profile_follow_the_product_code(fake: FakeStation) -> None:
+    """A T8172 serial the cloud lists as a T8160 (no zoom) is graded as a T8160: its
+    profile has no zoom and its zoom reports are not taken."""
+    station = await _standalone(fake, "T8172P2000054321", raw={"device_new_pn": "T8160"})
+    try:
+        by_serial, profile = profile_for_serial(station.serial), station.profile
+        assert by_serial is not None
+        assert profile is not None
+        assert by_serial.support(Capability.PTZ_ZOOM) is Support.DECLARED
+        assert profile.support(Capability.PTZ_ZOOM) is Support.UNKNOWN
+        fake.send_zoom_report(3)
+        await station.async_update()  # answered after the report
+        assert station.zoom(station.serial) is None
+    finally:
+        await station.async_close()
+
+
 @pytest.mark.parametrize("zoom", [0.5, 0, 12.5, math.nan, math.inf])
 async def test_set_zoom_out_of_range_sends_nothing(
     standalone_station: Station, fake: FakeStation, zoom: float
@@ -6861,6 +6880,26 @@ async def test_a_grouping_loaded_after_the_first_state_emits_a_new_state(fake: F
     finally:
         await station.async_close()
     assert [s.storage_ok for s in _snapshots(events)] == [False]
+
+
+async def test_loading_the_settings_loads_every_paired_device_s_model_data(
+    station: Station,
+) -> None:
+    """A paired device listed under another product code than its serial's: after
+    :meth:`Station.async_load_settings` its paths read no package data on the loop, for its
+    own code and for its serial's (what a caller without the code grades)."""
+    camera = dataclasses.replace(CAMERA, raw={"device_new_pn": "T8160C"})
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    with model_data_on_loop() as reads:
+        await hub.async_load_settings()
+        for sn in (hub.serial, camera.device_sn):
+            hub.settings_for(sn)
+            hub.lights_for(sn)
+            hub.live_support(sn)
+        assert hub.profile is not None
+        profile_for_serial(camera.device_sn)
+    assert reads.on_loop == [], reads.stacks
+    assert {"models/T8160C.json", "models/T8160.json"} <= set(reads.off_loop)
 
 
 async def test_a_model_without_a_grouping_groups_with_the_library_table(

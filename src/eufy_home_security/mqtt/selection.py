@@ -58,7 +58,7 @@ def supports_mqtt(product_code: str | None) -> bool:
 def topic_product_code(device: CloudDevice) -> str | None:
     """The product code of ``device`` as its MQTT topics name it: the entry's
     ``device_new_pn``, else the product its serial names."""
-    return model_settings.product_code_of(device.raw.get("device_new_pn"), device.device_sn)
+    return device.product_code
 
 
 def topic_code(device: CloudDevice) -> str:

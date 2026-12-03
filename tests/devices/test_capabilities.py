@@ -84,6 +84,30 @@ def test_profile_for_serial(station_sn: str) -> None:
     assert camera.support(Capability.CLOUD_EVENTS) is Support.DECLARED
 
 
+def test_a_profile_is_graded_for_the_product_code_given() -> None:
+    """A T8172 serial grades zoom from its own code; given the code of a product without
+    zoom (any case), it is graded for that one."""
+    own = profile_for_serial("T8172P0000000000")
+    other = profile_for_serial("T8172P0000000000", "t8160")
+    assert own is not None
+    assert other is not None
+    assert own.support(Capability.PTZ_ZOOM) is Support.DECLARED
+    assert other.support(Capability.PTZ_ZOOM) is Support.UNKNOWN
+    assert profile_for_serial("T8172P0000000000", None) is own
+
+
+@pytest.mark.parametrize(("given", "graded_as"), [("t8160c", "T8160C"), ("", None), ("!!", None)])
+def test_a_product_code_is_canonical_before_it_grades(given: str, graded_as: str | None) -> None:
+    """A code in another case grades as its canonical form; an empty or malformed one names
+    no code, and the serial's own code grades."""
+    serial = "T8172P0000000000"
+    profile = profile_for_serial(serial, given)
+    expected = profile_for_serial(serial, graded_as)
+    assert profile is not None
+    assert expected is not None
+    assert profile.capabilities == expected.capabilities
+
+
 def test_motion_sensor_profile_is_declared_from_dumps() -> None:
     profile = profile_for_serial("T8910P0000000000")
     assert profile is PROFILES["T8910"]

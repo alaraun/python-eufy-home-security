@@ -6,8 +6,13 @@ identifier, with its domain, labels and the write and read codecs of the vendor 
 :meth:`Setting.decode` turns a station parameter value back into the public value. The
 file format and the placeholder forms are in docs/reference/models-schema.md.
 
-:func:`settings_of` reads package data on the first call for a product code and memoises
-the result: call it off the event loop (``asyncio.to_thread``) the first time.
+:func:`settings_of` and the other readers of a model's file read package data on the first
+call for a product code and memoise the result: call them off the event loop
+(``asyncio.to_thread``) the first time. :func:`load_device_data` loads everything the
+event-loop paths read for a device list: the client runs it in a worker thread at discovery
+and at every refresh of the list, a station in :meth:`~..station.Station.async_load_settings`.
+After that, a listed device's paths read no disk on the loop, for its product code and for
+the code its serial alone names; any other code is a first read.
 """
 
 from __future__ import annotations
@@ -54,7 +59,7 @@ from .settings import (
     SettingDef,
     SettingUnit,
 )
-from .timezones import TIMEZONE_DOMAIN, decode_zone, encode_zone, zone_ids
+from .timezones import TIMEZONE_DOMAIN, decode_zone, encode_zone, time_zones, zone_ids
 from .types import DeviceKind, connects_on_demand, model_for_serial, serial_product_code
 
 __all__ = [
@@ -87,6 +92,7 @@ __all__ = [
     "decode_object",
     "derived_form",
     "json_frame_text",
+    "load_device_data",
     "members_read",
     "mode_table_settings",
     "object_slot",
@@ -1603,6 +1609,23 @@ def product_code_of(device_new_pn: object, serial: str) -> str | None:
         return code
     model = model_for_serial(serial)
     return model.model if model is not None else None
+
+
+def load_device_data(devices: Iterable[tuple[str | None, str]]) -> None:
+    """Load the bundled data the event-loop paths read for ``devices``, given as
+    ``(product code, serial)`` pairs: the time-zone table, and per device the file of its
+    product code and of the code its serial alone names (what
+    :func:`~.capabilities.profile_for_serial` reads without a product code), the index with
+    the first. Blocking (package data): a worker thread only. A malformed file is left for
+    its reader to raise.
+    """
+    with contextlib.suppress(ModelDataError):
+        time_zones()
+    for product_code, serial in devices:
+        for code in {product_code, product_code_of(None, serial)}:
+            if code is not None:
+                with contextlib.suppress(ModelDataError):
+                    settings_of(code)
 
 
 def declares_battery(serial: str, settings: Iterable[Setting]) -> bool | None:

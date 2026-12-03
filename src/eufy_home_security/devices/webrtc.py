@@ -32,7 +32,6 @@ from typing import TYPE_CHECKING, Final
 from ..p2p._json import parse_json
 from ._webrtc_routing_data import ROUTE_PROPERTIES
 from .conditions import Condition, ConditionUnit, Groups, choices, passes, variant_rest
-from .model_settings import product_code_of
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
@@ -95,7 +94,7 @@ def route_device(device: CloudDevice) -> RouteDevice:
     """``device`` (a cloud device-list entry) as the routing rule reads it."""
     return RouteDevice(
         serial=device.device_sn,
-        product_code=product_code_of(device.raw.get("device_new_pn"), device.device_sn),
+        product_code=device.product_code,
         station_serial=device.station_sn,
         firmware=device.main_sw_version,
     )

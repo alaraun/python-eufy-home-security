@@ -28,6 +28,7 @@ from eufy_home_security.devices.model_settings import (
     arms_by_scalar,
     bundled_codes,
     declares_battery,
+    load_device_data,
     mode_table_settings,
     product_code_of,
     reached_on_demand,
@@ -40,6 +41,8 @@ from eufy_home_security.devices.settings import Scope, SettingUnit, mode_table_s
 from eufy_home_security.devices.types import model_for_serial
 from eufy_home_security.exceptions import ModelDataError, UnsupportedError
 from eufy_home_security.p2p.mode_actions import ACTION_FLAGS, MODE_DELAY_CHOICES
+from eufy_home_security.testing import SYNTHETIC
+from tests.loop_io import model_data_on_loop
 
 CHILD = WriteContext(
     standalone=False, channel=3, device_sn="T0000CHILDSN0001", station_sn="T0000STATION0001"
@@ -227,6 +230,34 @@ def test_without_a_cloud_code_the_serial_names_the_product(serial: str, code: st
 
 def test_the_cloud_code_wins_over_the_serial() -> None:
     assert product_code_of("t8410", "T8410X5000000001") == "T8410"
+
+
+def test_load_device_data_loads_what_the_loop_reads_for_a_device_list() -> None:
+    """The index, the zone table, and per device its product code's file and its serial's
+    own: each once."""
+    with model_data_on_loop() as reads:
+        load_device_data(
+            [
+                ("T8160C", SYNTHETIC.camera_sn),
+                (None, SYNTHETIC.station_sn),
+                ("T8030", SYNTHETIC.station_sn),
+                (None, "T0000X0000000001"),  # names no product
+            ]
+        )
+    assert sorted(reads.off_loop) == [
+        "models/INDEX.json",
+        "models/T8030.json",
+        "models/T8160.json",
+        "models/T8160C.json",
+        "timezones.json",
+    ]
+
+
+def test_load_device_data_leaves_a_malformed_file_to_its_reader(data_root: Path) -> None:
+    (data_root / "T0001.json").write_text("{", encoding="utf-8")
+    load_device_data([("T0001", SYNTHETIC.camera_sn)])
+    with pytest.raises(ModelDataError, match="T0001"):
+        settings_of("T0001")
 
 
 @pytest.mark.parametrize(
