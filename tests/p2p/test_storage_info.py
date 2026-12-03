@@ -9,6 +9,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from eufy_home_security.exceptions import ProtocolError
 from eufy_home_security.p2p.storage_info import (
     CMD_HUB_STORAGE,
     CMD_SD_INFO,
@@ -143,7 +144,7 @@ def test_a_disk_list_gives_the_emmc_and_the_disk_in_mib() -> None:
     assert (emmc.path, emmc.size_mib, emmc.nominal_size_mib, emmc.used_mib) == (
         "/dev/mmcblk0",
         16000,
-        15258,
+        16000,
         3000,
     )
     assert (emmc.system_mib, emmc.recordings_used_mib, emmc.free_mib) == (5000, 100, 13000)
@@ -151,7 +152,7 @@ def test_a_disk_list_gives_the_emmc_and_the_disk_in_mib() -> None:
         "/dev/sda",
         "ExampleSSD256GB",
         238475,
-        244140,
+        256000,
     )
     assert (disk.used_mib, disk.system_mib, disk.recordings_used_mib, disk.temperature_c) == (
         14500,
@@ -182,15 +183,52 @@ def test_a_disk_list_leaves_what_it_does_not_carry_unknown() -> None:
         assert (medium.data_partition_mib, medium.swap_mib) == (None, None)
 
 
+def test_the_nominal_size_reads_alike_on_the_record_and_the_disk_list() -> None:
+    """``nominal_size_mib`` is the station's decimal-MB figure on both forms: the
+    record's ``disk_size`` and the disk list's ``capacity_1000`` in 10**6 bytes."""
+    record = parse_storage_info(synthetic_storage_body()).disk
+    listed = parse_disk_list(synthetic_disk_list_body()).disk
+    assert record is not None
+    assert listed is not None
+    assert record.nominal_size_mib == listed.nominal_size_mib == 256000
+
+
+def test_a_4_tb_disk_keeps_its_size() -> None:
+    """A disk of several TB, in the shape of the app's own sample: sizes in bytes."""
+    entry = {
+        "dev_path": "/dev/sdb",
+        "model": "ST4000",
+        "type": "HDD_CMR",
+        "capacity_1024": 4000787030016,
+        "capacity_1000": 4000000000000,
+        "used_size": 2000393515008,
+        "video_data_size": 1800354163507,
+        "temperature": 37,
+    }
+    disk = parse_disk_list({"disks": [entry]}).disk
+    assert disk is not None
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib) == (3815447, 4000000, 1907723)
+    assert (disk.size_gib, disk.recordings_used_mib) == (3726.02, 1716951)
+
+
+@pytest.mark.parametrize("body", [{}, {"disks": "x"}, {"disks": {"type": "SSD"}}])
+def test_a_disk_list_without_its_list_raises(body: dict[str, Any]) -> None:
+    with pytest.raises(ProtocolError, match="disks"):
+        parse_disk_list(body)
+
+
+def test_an_empty_disk_list_is_a_station_without_media() -> None:
+    info = parse_disk_list({"disks": []})
+    assert (info.disk, info.emmc, info.external) == (None, None, None)
+
+
 @pytest.mark.parametrize(
     ("body", "has_disk", "has_emmc"),
     [
-        ({}, False, False),
-        ({"disks": "x"}, False, False),
         ({"disks": [1, None, {"type": "EMMC"}]}, False, True),
         ({"disks": [{"type": "SSD", "dev_path": "/dev/sdb"}, {"type": "HDD"}]}, True, False),
     ],
-    ids=["no-disks", "disks-not-a-list", "entries-not-objects", "two-disks"],
+    ids=["entries-not-objects", "two-disks"],
 )
 def test_a_disk_list_of_odd_shape_never_raises(
     body: dict[str, Any], has_disk: bool, has_emmc: bool

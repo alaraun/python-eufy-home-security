@@ -60,6 +60,8 @@ HUB_STORAGE_FIRMWARE: Final = "3.3.7.7"
 MIB_PER_GIB: Final = 1024
 #: Bytes per MiB (the disk list's sizes are bytes).
 MIB: Final = 1 << 20
+#: Bytes per decimal MB, the unit of a station's nominal disk size.
+MB: Final = 10**6
 _MAX_MIB: Final = 1 << 40
 """Sizes above this (a zettabyte) are garbage, not a disk."""
 _TEMPERATURE_RANGE: Final = (-40, 150)
@@ -281,7 +283,9 @@ class StorageMedium:
     size_mib: int | None = None
     """The real size: the app's total."""
     nominal_size_mib: int | None = None
-    """The advertised size."""
+    """The advertised size, in the station's **decimal MB** (10**6 bytes) despite the
+    name: the ``1307`` record's ``disk_size`` (512000 for a 512 GB disk) or ``disk_nominal``
+    as it comes, and the disk list's ``capacity_1000`` bytes / 10**6."""
     used_mib: int | None = None
     """What counts as used; see the subclasses for its source."""
     system_mib: int | None = None
@@ -539,14 +543,19 @@ def parse_storage_info(body: Mapping[str, Any]) -> StorageInfo:
 DISK_TYPE_EMMC: Final = "EMMC"
 
 
-def _bytes_mib(obj: Mapping[str, Any], key: str) -> int | None:
-    """A size in bytes as whole MiB (rounded down); None when absent or not a size."""
+def _bytes_in(obj: Mapping[str, Any], key: str, unit: int) -> int | None:
+    """A size in bytes as whole ``unit`` (rounded down); None when absent or not a size."""
     value = obj.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if not math.isfinite(value) or not 0 <= value <= _MAX_MIB * MIB:
         return None
-    return int(value // MIB)
+    return int(value // unit)
+
+
+def _bytes_mib(obj: Mapping[str, Any], key: str) -> int | None:
+    """A size in bytes as whole MiB (rounded down); None when absent or not a size."""
+    return _bytes_in(obj, key, MIB)
 
 
 def _list_medium[M: StorageMedium](cls: type[M], entry: Mapping[str, Any]) -> M:
@@ -555,7 +564,7 @@ def _list_medium[M: StorageMedium](cls: type[M], entry: Mapping[str, Any]) -> M:
         model=_text(entry, "model"),
         path=_text(entry, "dev_path"),
         size_mib=_bytes_mib(entry, "capacity_1024"),
-        nominal_size_mib=_bytes_mib(entry, "capacity_1000"),
+        nominal_size_mib=_bytes_in(entry, "capacity_1000", MB),
         used_mib=_bytes_mib(entry, "used_size"),
         system_mib=_bytes_mib(entry, "sys_data_size"),
         recordings_used_mib=_bytes_mib(entry, "video_data_size"),
@@ -566,14 +575,16 @@ def _list_medium[M: StorageMedium](cls: type[M], entry: Mapping[str, Any]) -> M:
 
 
 def parse_disk_list(body: Mapping[str, Any]) -> StorageInfo:
-    """A :class:`StorageInfo` from a disk-list reply's ``body`` (``1307`` / ``11020``);
-    never raises on odd content.
+    """A :class:`StorageInfo` from a disk-list reply's ``body`` (``1307`` / ``11020``).
 
     ``body.disks`` lists the media, each size in bytes (turned into MiB): the entry whose
     ``type`` is ``"EMMC"`` becomes :attr:`StorageInfo.emmc`, the first other entry
-    :attr:`StorageInfo.disk`, as the app's storage screen reads them. Per medium it fills
+    :attr:`StorageInfo.disk`, the disk the app's storage screen shows for a station in
+    its single-disk mode. An empty list is a station without media (both None); a body
+    without a ``disks`` list raises :class:`~..exceptions.ProtocolError`. An entry that
+    is not an object is skipped, and an odd field reads None. Per medium it fills
     ``model``, ``path`` (``dev_path``), ``size_mib`` (``capacity_1024``),
-    ``nominal_size_mib`` (``capacity_1000``), ``used_mib`` (``used_size``),
+    ``nominal_size_mib`` (``capacity_1000`` in decimal MB), ``used_mib`` (``used_size``),
     ``system_mib`` (``sys_data_size``), ``recordings_used_mib`` (``video_data_size``),
     ``temperature_c``, ``label`` and ``serial``. The reply has no counterpart for the
     other fields, which stay None: the record-level figures, ``external`` (a second
@@ -583,7 +594,9 @@ def parse_disk_list(body: Mapping[str, Any]) -> StorageInfo:
     figures and the status group.
     """
     disks = body.get("disks")
-    entries = [d for d in disks if isinstance(d, Mapping)] if isinstance(disks, list) else []
+    if not isinstance(disks, list):
+        raise ProtocolError("the disk list carries no disks list")
+    entries = [d for d in disks if isinstance(d, Mapping)]
     emmc = next((d for d in entries if d.get("type") == DISK_TYPE_EMMC), None)
     disk = next((d for d in entries if d.get("type") != DISK_TYPE_EMMC), None)
     return StorageInfo(
