@@ -16,7 +16,7 @@ Loggers follow the module path, so one subsystem can be turned up on its own:
 | `eufy_home_security.p2p.xzyh` | duplicate and out-of-order chunks (sampled) |
 | `eufy_home_security.p2p.broadcast` | a shared live stream's subscribers falling behind, resolution changes, resize grace |
 | `eufy_home_security.p2p.encoder` | a video frame dropped before muxing because it does not start with a start code (WARNING, once per 5 minutes per stream) |
-| `eufy_home_security.p2p.session` (and its submodules) | handshake steps and keys, every request (label, resends, reply time), command-lock waits, parameter changes, guard mode, camera pushes and their record binding, still fetches, trigger frames, media streams (see [Tracing a detection](#tracing-a-detection)), a recipe's notify naming another channel than the one asked, skipped (`recipe get_quickresponse_list_p2p: skipped a notify for channel 2 (asked 1)`) |
+| `eufy_home_security.p2p.session` (and its submodules) | handshake steps and keys, every request (label, resends, reply time), command-lock waits, parameter changes, guard mode, camera pushes and their record binding, still fetches, trigger frames, media streams (see [Tracing a detection](#tracing-a-detection)), a recipe's notify naming another channel than the one asked, skipped (`recipe get_quickresponse_list_p2p: skipped a notify for channel 2 (asked 1)`), a failed answer to a station's device ping (once per 5 minutes per error class) |
 | `eufy_home_security.devices.td` | thing-description properties skipped or units dropped while reading a cloud TD |
 | `eufy_home_security.station` (and its submodules) | event thumbnail source and history lookup outcome; a cloud `device_channel` outside −1 to 255, taken as none for the commands to that station (`station.base`, WARNING once per device and value per 5 minutes); lock commands (`station.lock_control`): a skipped answer to another request, an unreadable status report, a resend after a sequence report; lock state (`station.locks`): a push dropped as older than the lock's state, a push of another state dated no later than the lock's last report (both times and sources: their order is unknown, the next command is sent; once per lock per 5 minutes); quick responses (`station.quick_response`): a list the eufy app would show as empty, read as no responses (WARNING once per device per 5 minutes) |
 | `eufy_home_security.events` | de-duplication drops and enrichments, stale guard and alarm pushes |
@@ -239,6 +239,12 @@ logger:
   ([regenerate-models.md](regenerate-models.md)).
 - `parameter probe unanswered in Ns; re-establishing` is the liveness check doing its
   job: the link was up but the encrypted session was not.
+- `rx frame 0x0480 ch2` about every 25 s is a station's device ping (a T8420's); the client
+  answers them with `tx ECB scalar cmd 1152 value 0 ch0`. `device ping answer taken without
+  a result` is an answer the station acknowledged without a result, `device ping answer
+  failed: <error class>: …` one it refused or the link took down (`p2p.session`, DEBUG, once
+  per 5 minutes per error class); `stats()` counts pings, answers and failures
+  ([commands.md § Device ping](../protocol/commands.md#device-ping-1152-declared-app)).
 - `Unexpected message ID "<n>" in on_subscribe callback` (ERROR with a `KeyError`
   traceback, from `aiomqtt`'s `mqtt` logger; `on_unsubscribe` likewise) right after an
   MQTT client stop or reconnect is harmless: the client stopped waiting for a SUBSCRIBE

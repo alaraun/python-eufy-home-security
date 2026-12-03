@@ -27,7 +27,8 @@ reads the device list (which gives the station serial, P2P DID, LAN address and 
 separate security realm. That happens once and is cached. Everything after it is
 local. The client finds the station on the LAN with a PPPP `LAN_SEARCH` (or, when
 the LAN does not reach it, through its rendezvous servers, which name the addresses to
-punch), punches a UDP session, and keeps it up with `ALIVE`. Application data travels as **DRW**
+punch), punches a UDP session, and keeps it up with `ALIVE` (and, for a station that pings the
+client, by answering its 1152). Application data travels as **DRW**
 chunks on numbered channels. Reassembled in order, each channel is a byte stream of
 **XZYH** frames. The first frame exchange (**CONN_INIT**) is wrapped under a static
 key derived from the serial and DID. It carries an ECIES blob that unwraps, with the

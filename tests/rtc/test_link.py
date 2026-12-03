@@ -923,6 +923,23 @@ async def test_an_empty_scalar_acknowledgement_is_success(
     assert fake.station.ecb_received == [(1235, 255, 4)]
 
 
+async def test_a_device_ping_is_answered_on_the_data_channel(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A 1152 NOTIFY from the station gets the client's 1152 scalar back, as over P2P:
+    header channel 0, body ``[0][0][account]``, its acknowledgement read as the result."""
+    session = make()
+    await session.async_get_params()
+
+    fake.station.send_frame(FrameType.DEVICE_PING, bytes(8), cipher=FrameCipher.ECB, channel=2)
+    await _wait_until(lambda: session.stats().device_pings_answered == 1)
+
+    assert [c for c in fake.commands if c[0] == FrameType.DEVICE_PING] == [
+        (FrameType.DEVICE_PING, 0, struct.pack("<II", 0, 0) + ACCOUNT_FIELD)
+    ]
+    assert session.stats().device_pings_received == 1
+
+
 async def test_a_scalar_acknowledgement_code_is_its_result(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:

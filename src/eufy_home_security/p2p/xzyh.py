@@ -64,6 +64,9 @@ class FrameType(IntEnum):
     The app sends it every 3 s to a standalone device and about every 20 s to a HomeBase 3.
     """
     ALARM_MODE_NOTIFY = 0x047F
+    DEVICE_PING = 0x0480
+    """1152 ``GET_DEVICE_PING``: on the notify channel the station's ping, which the client
+    answers with its own 1152 scalar; on the request channel the result of that answer."""
     ALARM_DELAY_NOTIFY = 0x048C
     """1164 ``GET_DELAY_ALARM``: the station's alarm delay (see :mod:`.alarm`)."""
     ALARM_TONE_NOTIFY = 0x04B1

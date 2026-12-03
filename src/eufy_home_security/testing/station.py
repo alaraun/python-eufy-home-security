@@ -828,6 +828,15 @@ class FakeStation:
     live_ends_unpinged_after: float | None = None
     """End a live stream when no 1139 ping arrived for this many seconds (a T8170: about
     10 s); None streams until stopped."""
+    device_ping_every: float | None = None
+    """Send each session a 1152 device ping (8 zero bytes on the notify channel) this often
+    (seconds), the first with its CONN_INIT answer, as a T8420 does about every 25 s; None
+    sends none."""
+    device_ping_close_after: int = 3
+    """CLOSE a session at its next ping once this many pings in a row went unanswered (no
+    client 1152 since), as a T8420 does after three."""
+    device_ping_reply_code: int | None = 0
+    """The result code sent for the client's 1152 answer; None takes it without a result."""
     live_keyframe_sizes: list[tuple[int, int]] = field(default_factory=list)
     """``(width, height)`` of a live stream's n-th keyframe, the frames after it keeping
     its size; past the list its last entry. Empty: every frame is 3840x2160. A T8170's
@@ -920,6 +929,12 @@ class FakeStation:
         self.client_encryptions: set[int] = set()
         """Encryption types of the client's frames an RSA session took under its key."""
         self._last_ping = 0.0
+        self.device_pings_sent = 0
+        """1152 device pings sent (:attr:`device_ping_every`), every session together."""
+        self.device_ping_replies = 0
+        """The client's 1152 answers taken."""
+        self.device_ping_closes = 0
+        """Sessions CLOSEd for unanswered device pings (:attr:`device_ping_close_after`)."""
 
     @property
     def ecc_private_key_hex(self) -> str:
@@ -1017,6 +1032,8 @@ class FakeStation:
 
     def stop(self) -> None:
         self._stop_media()
+        for peer in self._peers.values():
+            peer.stop_device_pings()
         for t in (self._discovery, self._session):
             if t is not None:
                 t.close()
@@ -1108,6 +1125,7 @@ class FakeStation:
             self.conn_inits += 1
             if self.answer_conn_init:
                 self._answer_conn_init()
+                self._start_device_pings()
         elif subheader[0] == FrameCipher.GCM and not self.rsa_session:
             self._on_session_frame(ftype, subheader, gcm_decrypt_command(self.session_key, payload))
         elif (
@@ -1145,6 +1163,37 @@ class FakeStation:
         self.send_frame(
             FrameType.CONN_INIT, body, cipher=subheader[0], channel=2, subheader=subheader
         )
+
+    def _start_device_pings(self) -> None:
+        """Start pinging the session being handled (:attr:`device_ping_every`)."""
+        peer = _CURRENT_PEER.get()
+        if self.device_ping_every is None or peer is None:
+            return
+        peer.stop_device_pings()
+        peer.pings_unanswered = 0
+        peer.pinger = asyncio.get_running_loop().create_task(
+            self._ping_device(peer, self.device_ping_every)
+        )
+
+    async def _ping_device(self, peer: _Peer, every: float) -> None:
+        """Send ``peer`` a 1152 every ``every`` seconds; CLOSE it once
+        :attr:`device_ping_close_after` pings in a row went unanswered."""
+        while True:
+            if peer.pings_unanswered >= self.device_ping_close_after:
+                self.device_ping_closes += 1
+                peer.pinger = None
+                self.send_close()
+                return
+            peer.pings_unanswered += 1
+            self.device_pings_sent += 1
+            self.send_frame(
+                FrameType.DEVICE_PING,
+                bytes(8),
+                cipher=FrameCipher.ECB,
+                channel=2,
+                subheader=bytes([FrameCipher.ECB, 0, 0, FRAME_PLAIN, 0, 0]),
+            )
+            await asyncio.sleep(every)
 
     def _on_session_frame(self, ftype: int, subheader: bytes, plain: bytes) -> None:  # noqa: C901
         """A client frame under the session's cipher (GCM, or an RSA session's ECB)."""
@@ -1834,12 +1883,19 @@ class FakeStation:
             if answer is None:
                 return
             code = answer
+        elif ftype == FrameType.DEVICE_PING:
+            self.device_ping_replies += 1
+            if (peer := _CURRENT_PEER.get()) is not None:
+                peer.pings_unanswered = 0
+            if self.device_ping_reply_code is None:
+                return
+            code = code or self.device_ping_reply_code
         elif self.ecb_apply_late and code == 0:
             self._late_writes.append((channel, ftype, value))
             return  # taken, never answered: the session reports it as not acted on
         if code == 0 and ftype == 1224:
             self._arm(value)
-        elif code == 0 and self.apply_settings:
+        elif code == 0 and self.apply_settings and ftype != FrameType.DEVICE_PING:
             self.params.setdefault(channel, {})[ftype] = str(value)
         result = struct.pack("<i", code) + b"\x00" * 12
         if self.scalar_state_frames and (count := ALARM_FRAME_VALUES.get(ftype)) is not None:
@@ -2319,6 +2375,7 @@ class FakeStation:
     def _drop(self, peer: _Peer) -> None:
         """Forget one session and stop what it was streaming."""
         peer.stop_media()
+        peer.stop_device_pings()
         if self._peers.get(peer.addr) is peer:
             del self._peers[peer.addr]
 
@@ -2334,6 +2391,10 @@ class _Peer:
     live_camera: int | None = None
     """The channel :attr:`live` streams."""
     recordings: set[asyncio.Task[None]] = field(default_factory=set)
+    pinger: asyncio.Task[None] | None = None
+    """The 1152 pings sent to this session (:attr:`FakeStation.device_ping_every`)."""
+    pings_unanswered: int = 0
+    """Pings sent since the client's last 1152."""
 
     @property
     def live_streaming(self) -> bool:
@@ -2353,6 +2414,11 @@ class _Peer:
         for task in self.recordings:
             task.cancel()
         self.recordings.clear()
+
+    def stop_device_pings(self) -> None:
+        if self.pinger is not None:
+            self.pinger.cancel()
+            self.pinger = None
 
 
 _CURRENT_PEER: ContextVar[_Peer | None] = ContextVar("fake_station_peer", default=None)
