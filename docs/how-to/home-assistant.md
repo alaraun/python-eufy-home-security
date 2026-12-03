@@ -1768,9 +1768,9 @@ No `source` is given: a manual alarm from this library and from the eufy app sen
 same request and are reported by the same frame. `alarm_test` is True only for a change
 that comes from an accessory's alarm test this library sent (its receipts or its
 expiry): show such an on state as "alarm test running" (an attribute, an icon), not as
-"siren sounding". The last event's `alarm_test` is always the current one: keep it from
-each event (an event with `on` unchanged and `alarm_test` False is a station alarm taking
-the test over).
+"siren sounding". While the station is open the last event's `alarm_test` is the
+current one: keep it from each event (an event with `on` unchanged and `alarm_test` False
+is a station alarm taking the test over).
 
 A HomeBase's own serial is its station siren: it offers sound only where the app's
 choices all send the request of `async_trigger_alarm` (refused where that is); choices

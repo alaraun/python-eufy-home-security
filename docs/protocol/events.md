@@ -357,9 +357,9 @@ it follows the command the model's handler sends for it
   took the request. An off frame `(0, 0)` that ends the test, and every frame-driven
   change, carry False. An on frame during the test takes the state over: it stays on and
   is announced once more, with `alarm_test` False and the frame's `event_type` (the one
-  event that does not change `device_alarm_on`), so the last event's `alarm_test` is
-  always the current one. A test started while a frame holds the state on changes
-  nothing and emits nothing.
+  event that does not change `device_alarm_on`), so while the station is open the last
+  event's `alarm_test` is the current one (its close clears the state without an event).
+  A test started while a frame holds the state on changes nothing and emits nothing.
 
 ### Alarm lifecycle
 

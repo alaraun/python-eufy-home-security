@@ -1187,9 +1187,9 @@ class DeviceAlarmChanged:
     :data:`~.station.ACCESSORY_ALARM_WINDOW_S`). ``alarm_test`` is True when the change
     comes from an accessory's alarm test this library sent (its start's or stop's receipt,
     or the test's expiry), not from a siren frame: on means the short test is running, not
-    that the siren sounds for an alarm; the last event's ``alarm_test`` is the current one.
-    ``at`` is when the library saw the change (UTC, the host clock); it is not part of
-    equality.
+    that the siren sounds for an alarm; while the station is open the last event's
+    ``alarm_test`` is the current one. ``at`` is when the library saw the change (UTC, the
+    host clock); it is not part of equality.
     """
 
     station_sn: str
