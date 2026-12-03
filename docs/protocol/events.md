@@ -668,8 +668,9 @@ device list's copy, its pushes and its MQTT status reports. The cached device li
 its last reading taken as that copy (the eufy app writes each status into its record), and
 the client fetches the list once at start (beside the stations' start) when no list was
 fetched in this run, then on the cloud-state interval. Whether such a lock's broker
-connection is up arrives as `MqttConnectionChanged` ([mqtt.md](mqtt.md#the-client)). Every source feeds one reading per lock, and the newest report wins,
-with the guard mode's bounds:
+connection is up arrives as `MqttConnectionChanged` ([mqtt.md](mqtt.md#the-client)).
+Every source feeds one reading per lock, and the newest report wins, with the guard mode's
+bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older
