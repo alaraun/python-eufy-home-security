@@ -370,6 +370,47 @@ async def test_a_radar_distance_write_is_refused_when_the_fresh_read_lacks_the_d
     assert [r for r in fake.received[sent_before:] if r.get("cmd") == 2705] == []
 
 
+async def test_concurrent_radar_distance_writes_on_one_device_both_land(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """Two angle writes in flight at once: each merges into the zone the other one
+    wrote, so the device ends with both angles set."""
+    fake.object_params.add(2705)
+    fake.params[1][2705] = '{"block_list":[0,0,0,65535,65535],"model":1}'
+    await paired_t8213.async_update()
+    wanted = {
+        "detection_radar_sensitivity_advanced_angle_a": 1,
+        "detection_radar_sensitivity_advanced_angle_c": 5,
+    }
+    keys = tuple(wanted)
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            *(paired_t8213.async_set_setting(k, v, device_sn=_T8213_SN) for k, v in wanted.items())
+        )
+    settings = [paired_t8213.setting(k, device_sn=_T8213_SN) for k in keys]
+    assert [s.decode(fake.params[1][2705]) for s in settings] == [1, 5]
+    assert len([r for r in fake.received if r.get("cmd") == 2705]) == 2
+
+
+async def test_a_radar_mode_write_waits_for_a_distance_write_in_flight(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """A mode switch sent while a distance write merges into the zone lands after it,
+    so the distance write cannot put the old mode back."""
+    fake.object_params.add(2705)
+    fake.params[1][2705] = '{"block_list":[0,0,0,65535,65535],"model":1}'
+    await paired_t8213.async_update()
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            paired_t8213.async_set_setting(
+                "detection_radar_sensitivity_advanced_angle_c", 5, device_sn=_T8213_SN
+            ),
+            paired_t8213.async_set_setting("detection_radar_mode", 0, device_sn=_T8213_SN),
+        )
+    mode = paired_t8213.setting("detection_radar_mode", device_sn=_T8213_SN)
+    assert mode.decode(fake.params[1][2705]) == 0
+
+
 async def test_a_radar_mode_write_sends_the_default_zone_and_reads_the_mode_back(
     paired_t8213: Station, fake: FakeStation
 ) -> None:
@@ -563,6 +604,23 @@ async def test_a_flag_write_moves_one_member(child: Station, fake: FakeStation) 
         await child.async_set_flag("detection_type_set", "9", True, **camera)
     with pytest.raises(UnsupportedError, match="not a writable flags"):
         await child.async_set_flag("power_manager_mode", "1", True, **camera)
+
+
+async def test_concurrent_flag_writes_on_one_mask_both_land(
+    child: Station, fake: FakeStation
+) -> None:
+    """Two members of one mask turned off at once: each write reads the mask the other
+    wrote, so both bits end cleared and the bits no member names stay."""
+    camera: dict[str, Any] = {"device_sn": SYNTHETIC.camera_sn}
+    fake.params[1][1298] = "196623"
+    await child.async_update()
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            child.async_set_flag("detection_type_set", "1", False, **camera),
+            child.async_set_flag("detection_type_set", "3", False, **camera),
+        )
+    setting = child.setting("detection_type_set", **camera)
+    assert setting.decode_flags(fake.params[1][1298])[0] == frozenset({"2"})
 
 
 async def test_the_hubs_own_setting_goes_out_on_255(child: Station, fake: FakeStation) -> None:

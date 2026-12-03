@@ -415,8 +415,12 @@ product code and turns each entry into a `Setting`:
 A setting whose write merges into a stored value (`Setting.stored_params`: a `$zone`
 write's radar zone) is written through `Station.async_set_setting`, which reads those
 parameters fresh and passes the ones the device reports in `WriteContext.params`; one it
-does not report stands for its default, as in the eufy app. `Setting.encode` without them
-starts from the default zone.
+does not report stands for its default, as in the eufy app. When the fresh read does not
+report the device at all, it raises `CommandNotAppliedError` and sends nothing.
+`Setting.encode` without them starts from the default zone. `Station.async_set_setting`
+and `Station.async_set_flag` run writes of one parameter on one device one after the
+other (from the fresh read to the reply), so two in flight never start from the same
+read.
 
 A `bit` setting's `encode` refuses: write it through `Station.async_set_setting`, which
 reads the current mask fresh, moves the one bit (`Setting.mask_with`) and sends the

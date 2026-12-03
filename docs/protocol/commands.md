@@ -366,7 +366,10 @@ settings `detection_radar_mode` (member `model` of 2705), the Standard distance
 `detection_radar_sensitivity_standard` and one setting per angle,
 `detection_radar_sensitivity_advanced_angle_a` … `_h` (each 1-5, applying in its mode;
 [models-schema.md § Member and zone reads](../reference/models-schema.md#member-and-zone-reads)).
-A distance write reads 2705 fresh before it merges.
+A distance write reads 2705 fresh before it merges, and refuses (`CommandNotAppliedError`,
+nothing sent) when the station's answer does not report the device at all. Writes of 2705
+on one device run one after the other (a distance write holds it from its read to the
+reply), so two distance writes or a mode switch in flight cannot lose one.
 
 ### Watch view mode
 

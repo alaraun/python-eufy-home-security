@@ -9,7 +9,15 @@ import ipaddress
 import logging
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -1128,6 +1136,9 @@ class Station:
         a multi-camera open's parameter read counted for (:meth:`_read_lens_params`)."""
         self._lens_read_locks: dict[int, asyncio.Lock] = {}
         """Per channel, held while its parameter read runs, so concurrent opens share it."""
+        self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        """Per (channel, parameter), held by a setting write from its fresh read until
+        its reply (:meth:`_merging`)."""
         self._alarms = StationAlarms(self)
         self._locks = StationLocks(self, self._bus)
         self._garage = StationGarage(self, self._bus)
@@ -2216,14 +2227,15 @@ class Station:
                 setting._mode_table, int(cast(int, public)), ctx.channel
             )
             return CommandOutcome.APPLIED
-        ctx = await self._with_write_params(setting, ctx)
-        if setting.bit is not None:
-            current = await self._current_mask(setting, ctx.channel)
-            wanted = setting.mask_with(current, bool(public))
-            if wanted == current:
-                return CommandOutcome.APPLIED
-            return await self._async_send_write(setting, setting.encode_mask(wanted, ctx), ctx)
-        return await self._async_write(setting, public, ctx)
+        async with self._merging(setting, ctx.channel):
+            ctx = await self._with_write_params(setting, ctx)
+            if setting.bit is not None:
+                current = await self._current_mask(setting, ctx.channel)
+                wanted = setting.mask_with(current, bool(public))
+                if wanted == current:
+                    return CommandOutcome.APPLIED
+                return await self._async_send_write(setting, setting.encode_mask(wanted, ctx), ctx)
+            return await self._async_write(setting, public, ctx)
 
     async def async_set_flag(
         self,
@@ -2249,12 +2261,30 @@ class Station:
         if setting.kind is not SettingKind.FLAGS or not setting.writable:
             raise UnsupportedError(f"{key} is not a writable flags setting")
         setting.with_flag(0, flag, on=on)  # refuses an unknown member before any traffic
-        ctx = await self._with_write_params(setting, ctx)
-        current = await self._current_mask(setting, ctx.channel)
-        wanted = setting.with_flag(current, flag, on=on)
-        if wanted != current:
-            await self._async_write(setting, wanted, ctx)
+        async with self._merging(setting, ctx.channel):
+            ctx = await self._with_write_params(setting, ctx)
+            current = await self._current_mask(setting, ctx.channel)
+            wanted = setting.with_flag(current, flag, on=on)
+            if wanted != current:
+                await self._async_write(setting, wanted, ctx)
         return wanted
+
+    @contextlib.asynccontextmanager
+    async def _merging(self, setting: Setting, channel: int) -> AsyncIterator[None]:
+        """Hold, on ``channel``, the locks of the parameters ``setting``'s write merges
+        into (:attr:`~..devices.model_settings.Setting.stored_params`) and of the one
+        it is read from, until the write's reply: two writes of one parameter (two
+        angles of a radar zone, a mode switch, two bits of a mask) then run one after
+        the other, so neither starts from a read the other is about to overwrite.
+        Writes of other parameters or channels take other locks."""
+        params = set(setting.stored_params)
+        if setting.read_param is not None:
+            params.add(setting.read_param)
+        async with contextlib.AsyncExitStack() as stack:
+            for param in sorted(params):
+                lock = self._merge_locks.setdefault((channel, param), asyncio.Lock())
+                await stack.enter_async_context(lock)
+            yield
 
     async def _with_write_params(self, setting: Setting, ctx: WriteContext) -> WriteContext:
         """``ctx`` with the current values of the parameters ``setting``'s write takes

@@ -1155,8 +1155,11 @@ A closed session (`async_close`) never reconnects on its own — build a new
   … `_h`, enums 1-5 applying in the mode `detection_radar_mode` names) reads that value
   fresh first and changes only its own part, as the app does; a mode switch resets the
   distances to the default zone, so refresh them after one
-  ([commands.md § Radar zone](../protocol/commands.md#radar-zone)). Declared, not tested on
-  hardware.
+  ([commands.md § Radar zone](../protocol/commands.md#radar-zone)). When the station's
+  fresh read does not report the device, the write raises `CommandNotAppliedError` and
+  sends nothing. Writes of one parameter on one device (two angles, a mode switch, two
+  bits of one mask) run one after the other, so an automation may send them at once.
+  Declared, not tested on hardware.
 
   **Per-mode actions** — "sound the siren in Away", "notify in Home" — are bits of a
   per-mode action mask: each camera has `camera_action_away`, `camera_action_home` and
