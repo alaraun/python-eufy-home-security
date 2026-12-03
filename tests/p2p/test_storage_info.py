@@ -134,7 +134,7 @@ def test_a_disk_list_record_is_no_disk_info_record() -> None:
 @pytest.mark.parametrize(
     ("payload", "code", "body"),
     [
-        ({"cmd": 11020, "code": 5}, 5, None),
+        ({"cmd": 11020, "code": 5}, 5, {"cmd": 11020, "code": 5}),
         ({"cmd": 11020, "mIntRet": -3, "body": "{}"}, -3, {}),
         ({"cmd": 11020, "body": "not json"}, 0, None),
     ],
@@ -245,10 +245,103 @@ def test_the_disk_list_sizes_are_the_apps_totals() -> None:
     assert (info.disk.size_mib, info.disk.size_gib) == (476837, 465.66)
 
 
-@pytest.mark.parametrize("body", [{}, {"disks": "x"}, {"disks": {"type": "SSD"}}])
-def test_a_disk_list_without_its_list_raises(body: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"disks": "x"},
+        {"disks": {"type": "SSD"}},
+        {"totalSpace": 0},
+        {"totalSpace": -5},
+        {"totalSpace": True},
+        {"totalSpace": "abc"},
+        {"totalSpace": ""},
+        {"totalSpace": "inf"},
+        {"totalSpace": None},
+    ],
+    ids=[
+        "empty",
+        "disks-text",
+        "disks-object",
+        "legacy-zero",
+        "legacy-negative",
+        "legacy-boolean",
+        "legacy-text",
+        "legacy-empty-text",
+        "legacy-infinite",
+        "legacy-null",
+    ],
+)
+def test_a_disk_list_of_neither_shape_raises(body: dict[str, Any]) -> None:
+    """Neither a ``disks`` list nor a positive legacy ``totalSpace``: the app shows no
+    disk, the library raises."""
     with pytest.raises(ProtocolError, match="disks"):
         parse_disk_list(body)
+
+
+def test_a_legacy_body_is_the_emmc_as_the_app_maps_it() -> None:
+    """A body without ``disks`` but with ``totalSpace`` (MiB) is one eMMC: used is the
+    total less ``freeSpace``, ``videoSpace`` and ``sysSpace`` the recordings and system
+    figures, ``status`` the raw status code."""
+    info = parse_disk_list(
+        {"totalSpace": 16000, "freeSpace": 12000, "videoSpace": 100, "sysSpace": 5000, "status": 0}
+    )
+    emmc = info.emmc
+    assert emmc is not None
+    assert info.disk is None
+    assert (emmc.size_mib, emmc.used_mib, emmc.free_mib) == (16000, 4000, 12000)
+    assert (emmc.recordings_used_mib, emmc.system_mib, emmc.work_status) == (100, 5000, 0)
+    assert (emmc.nominal_size_mib, emmc.path, emmc.model) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("body", "size", "used", "status"),
+    [
+        ({"totalSpace": "16000.7", "freeSpace": "4000"}, 16000, 12000, None),
+        ({"totalSpace": 100}, 100, 100, None),
+        ({"totalSpace": 100, "freeSpace": 250, "status": 22}, 100, 0, 22),
+        ({"totalSpace": 100, "freeSpace": "x", "status": "1"}, 100, 100, 1),
+    ],
+    ids=["numeric-text", "no-free", "free-over-total", "odd-free-and-status"],
+)
+def test_a_legacy_bodys_figures_read_as_the_app_reads_them(
+    body: dict[str, Any], size: int, used: int, status: int | None
+) -> None:
+    emmc = parse_disk_list(body).emmc
+    assert emmc is not None
+    assert (emmc.size_mib, emmc.used_mib, emmc.work_status) == (size, used, status)
+
+
+def test_a_disk_list_wins_over_legacy_figures() -> None:
+    info = parse_disk_list({"disks": [], "totalSpace": 16000})
+    assert (info.disk, info.emmc) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"cmd": 11020, "code": 0, "disks": [{"type": "EMMC", "capacity_1024": 2**30}]},
+        {"cmd": 11020, "code": 0, "body": "", "disks": [{"type": "EMMC", "capacity_1024": 2**30}]},
+        {"cmd": 11020, "code": 0, "body": None, "totalSpace": 1024},
+    ],
+    ids=["no-body", "empty-text-body", "null-body-legacy"],
+)
+def test_a_reply_without_a_body_is_read_from_its_payload(payload: dict[str, Any]) -> None:
+    """As the app reads ``resp.body || resp``: no body (or an empty one) means the payload
+    carries the figures itself."""
+    record = disk_list_record({"cmd": 1307, "payload": payload})
+    assert record is not None
+    assert record.body == payload
+    emmc = parse_disk_list(record.body).emmc
+    assert emmc is not None
+    assert emmc.size_mib == 1024
+
+
+def test_an_empty_object_body_is_the_body() -> None:
+    """``{}`` is an object, so it is the body (as in the app), and it lists nothing."""
+    record = disk_list_record({"cmd": 1307, "payload": {"cmd": 11020, "body": {}, "totalSpace": 9}})
+    assert record is not None
+    assert record.body == {}
 
 
 def test_an_empty_disk_list_is_a_station_without_media() -> None:

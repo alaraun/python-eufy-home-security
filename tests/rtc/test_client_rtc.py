@@ -403,7 +403,7 @@ async def test_a_t8040_disk_list_refused_by_its_code_raises(
         await eufy.async_close()
 
 
-async def test_a_t8040_disk_list_without_a_body_raises(
+async def test_a_t8040_reply_with_neither_a_body_nor_a_disk_list_raises(
     fake: FakeRtcStation, client: Callable[..., EufySecurity]
 ) -> None:
     fake.station.disk_list = None  # the fake stays silent; the reply below has no body
@@ -421,7 +421,7 @@ async def test_a_t8040_disk_list_without_a_body_raises(
         fake.station.send_json(
             FrameType.NOTIFY_PAYLOAD, {"cmd": 1307, "payload": {"cmd": 11020, "code": 0}}
         )
-        with pytest.raises(ProtocolError, match="no body"):
+        with pytest.raises(ProtocolError, match="disks"):
             async with asyncio.timeout(10):
                 await read
     finally:

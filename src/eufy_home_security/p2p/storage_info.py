@@ -599,27 +599,75 @@ def parse_disk_list(body: Mapping[str, Any]) -> StorageInfo:
     station in its single-disk mode. ``size_mib`` is the total that screen shows: a
     disk's ``capacity_1000``, the eMMC's ``capacity_1024`` (the screen divides the bytes
     by 2**30 and labels them GB, so ``size_gib`` is its figure). An empty list is a
-    station without media (both None); a body without a ``disks`` list raises
-    :class:`~..exceptions.ProtocolError`. An entry that is not an object is skipped, and
+    station without media (both None). An entry that is not an object is skipped, and
     an odd field reads None. Per medium it fills ``model``, ``path`` (``dev_path``),
     ``size_mib``, ``nominal_size_mib`` (``capacity_1000`` as GB x 1024), ``used_mib``
-    (``used_size``), ``system_mib`` (``sys_data_size``), ``recordings_used_mib`` (``video_data_size``),
-    ``temperature_c``, ``label`` and ``serial``. The reply has no counterpart for the
-    other fields, which stay None: the record-level figures, ``external`` (a second
-    disk is not reported), and per medium ``disk_type``, ``health``, ``work_status``,
-    ``parted_status`` (its type, health and status are texts), the wear and the station's
-    use percentage, the recordings capacity, the file-system, data-partition and swap
-    figures and the status group.
+    (``used_size``), ``system_mib`` (``sys_data_size``), ``recordings_used_mib``
+    (``video_data_size``), ``temperature_c``, ``label`` and ``serial``. The reply has no
+    counterpart for the other fields, which stay None: the record-level figures,
+    ``external`` (a second disk is not reported), and per medium ``disk_type``,
+    ``health``, ``work_status``, ``parted_status`` (its type, health and status are
+    texts), the wear and the station's use percentage, the recordings capacity, the
+    file-system, data-partition and swap figures and the status group.
+
+    A body without a ``disks`` list but with a positive ``totalSpace`` is the older
+    firmware's form, which the app shows as one eMMC (:func:`_legacy_emmc`). Any other
+    body raises :class:`~..exceptions.ProtocolError` (the app shows no disk then).
     """
     disks = body.get("disks")
     if not isinstance(disks, list):
-        raise ProtocolError("the disk list carries no disks list")
+        emmc = _legacy_emmc(body)
+        if emmc is None:
+            raise ProtocolError("the disk list carries neither a disks list nor a totalSpace")
+        return StorageInfo(emmc=emmc)
     entries = [d for d in disks if isinstance(d, Mapping)]
-    emmc = next((d for d in entries if d.get("type") == DISK_TYPE_EMMC), None)
-    disk = next((d for d in entries if d.get("type") != DISK_TYPE_EMMC), None)
+    emmc_entry = next((d for d in entries if d.get("type") == DISK_TYPE_EMMC), None)
+    disk_entry = next((d for d in entries if d.get("type") != DISK_TYPE_EMMC), None)
     return StorageInfo(
-        disk=None if disk is None else _list_medium(DiskInfo, disk),
-        emmc=None if emmc is None else _list_medium(EmmcInfo, emmc),
+        disk=None if disk_entry is None else _list_medium(DiskInfo, disk_entry),
+        emmc=None if emmc_entry is None else _list_medium(EmmcInfo, emmc_entry),
+    )
+
+
+def _legacy_figure(value: object) -> float | None:
+    """A figure of the older disk-list form: MiB as a number or a numeric text, as the
+    app reads it; None when it is not a finite size."""
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or not 0 <= value <= _MAX_MIB:
+        return None
+    return value
+
+
+def _legacy_mib(value: object) -> int | None:
+    """:func:`_legacy_figure` as whole MiB, after the app's rounding to bytes."""
+    figure = _legacy_figure(value)
+    return None if figure is None else round(figure * MIB) // MIB
+
+
+def _legacy_emmc(body: Mapping[str, Any]) -> EmmcInfo | None:
+    """The eMMC of a disk list in the older firmware's form, as the app maps it: a
+    positive ``totalSpace`` (MiB) is the size, used is the total less ``freeSpace`` (none
+    taken as 0, never below 0), ``videoSpace`` and ``sysSpace`` the recordings and system
+    figures, ``status`` the raw status code (:attr:`StorageMedium.work_status`, ungrouped).
+    None when ``totalSpace`` is not a positive figure."""
+    total = _legacy_figure(body.get("totalSpace"))
+    if total is None or total <= 0:
+        return None
+    total_bytes = round(total * MIB)
+    free = _legacy_figure(body.get("freeSpace"))
+    used_bytes = max(0, total_bytes - (0 if free is None else round(free * MIB)))
+    return EmmcInfo(
+        size_mib=total_bytes // MIB,
+        used_mib=used_bytes // MIB,
+        recordings_used_mib=_legacy_mib(body.get("videoSpace")),
+        system_mib=_legacy_mib(body.get("sysSpace")),
+        work_status=_int(body, "status"),
     )
 
 
@@ -765,15 +813,18 @@ def disk_list_record(obj: Mapping[str, Any]) -> StorageRecord | None:
     :data:`STORAGE_GET_DISK_INFO`), or None when it is not one.
 
     ``payload`` and its ``body`` may each arrive as an object or as a JSON string; a
-    ``body`` that is neither is None. The result code is read as for
-    :func:`storage_record`.
+    ``body`` that is neither is None. Without a ``body`` (absent, null, empty) the
+    payload itself is the body, as the app reads ``resp.body || resp``. The result code
+    is read as for :func:`storage_record`.
     """
     if json_int(obj.get("cmd")) != CMD_STORAGE:
         return None
     payload = _json_object(obj.get("payload"))
     if payload is None or json_int(payload.get("cmd")) != STORAGE_GET_DISK_INFO:
         return None
-    return StorageRecord(result_code(payload), _json_object(payload.get("body")))
+    raw = payload.get("body")
+    body = payload if raw is None or raw is False or raw in ("", 0) else _json_object(raw)
+    return StorageRecord(result_code(payload), body)
 
 
 def _json_object(value: object) -> Mapping[str, Any] | None:
