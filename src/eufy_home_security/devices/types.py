@@ -288,7 +288,7 @@ SERIAL_PRODUCT_CODES: Final[tuple[tuple[str, str | None, str], ...]] = (
 )
 SERIAL_PRODUCT_CODES_EVIDENCE: Final = Evidence(
     Support.DECLARED,
-    "eufy app 6.1.10 serial-to-product rules",
+    f"eufy app {APP_VERSION} serial-to-product rules",
     "applied when the cloud names no product code (device_new_pn)",
 )
 

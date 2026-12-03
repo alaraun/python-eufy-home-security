@@ -116,3 +116,14 @@ def test_no_generator_holds_an_app_build_of_its_own() -> None:
         if builds:
             found[path.name] = builds
     assert found == {}
+
+
+def test_no_hand_written_module_spells_an_app_build() -> None:
+    """A hand-written module names the app build through ``app_models.APP_VERSION``."""
+    generated = set(_generated_modules())
+    found = {
+        path.name: builds
+        for path in sorted(PACKAGE.rglob("*.py"))
+        if path not in generated and (builds := STAMP.findall(path.read_text(encoding="utf-8")))
+    }
+    assert found == {}
