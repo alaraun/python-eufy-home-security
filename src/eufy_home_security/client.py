@@ -795,7 +795,7 @@ class EufySecurity:
         first = not self._discovered
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
-        self.listed_devices = MappingProxyType({d.device_sn: d for d in devices})
+        self._set_listed_devices({d.device_sn: d for d in devices})
         self._closed = False
         mqtt_locks = await _mqtt_locks(devices)
         candidates, children, self.skipped_devices, skipped = _group(
@@ -863,6 +863,12 @@ class EufySecurity:
         await self._save_kept_lock_states()
         self._report_stations_changed(first, built, candidates)
         return list(self.stations.values())
+
+    def _set_listed_devices(self, devices: Mapping[str, CloudDevice]) -> None:
+        """Take ``devices`` as :attr:`listed_devices`: the one place a device list (a
+        discovery's, a cloud-state refresh's) replaces the listed records, before the built
+        stations take theirs."""
+        self.listed_devices = MappingProxyType(dict(devices))
 
     def _apply_to_built_stations(
         self, candidates: Iterable[CloudDevice], children: Mapping[str, Sequence[CloudDevice]]
@@ -1999,11 +2005,10 @@ class EufySecurity:
         self._cloud_succeeded()
         await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
         candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
-        news = self._apply_to_built_stations(candidates, children)
         listed = self.listed_devices
         fetched = {d.device_sn for d in devices}
-        # A device that left a built station's list goes with it; a station itself stays
-        # until the next discovery.
+        # A device that left a built station's list goes with it; a station itself, and a
+        # device no built station holds, stays until the next discovery.
         kept = {
             sn: d
             for sn, d in listed.items()
@@ -2011,7 +2016,8 @@ class EufySecurity:
         }
         fresh = {d.device_sn: d for d in devices if d.device_sn in listed}
         paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
-        self.listed_devices = MappingProxyType({**kept, **fresh, **paired})
+        self._set_listed_devices({**kept, **fresh, **paired})  # before any DevicesChanged
+        news = self._apply_to_built_stations(candidates, children)
         self._listed_locks.refresh()  # the locks no station serves read the fresh copy
         await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)

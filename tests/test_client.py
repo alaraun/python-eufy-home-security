@@ -437,6 +437,36 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         await eufy.async_close()
 
 
+async def test_a_cloud_state_refresh_lists_a_device_before_it_reports_it() -> None:
+    """A ``DevicesChanged`` handler of the refresh finds the added device in
+    ``listed_devices`` (the order discovery keeps); a device the list adds or drops that no
+    built station holds (a lock of its own, say) waits for the next discovery."""
+    cloud = two_stations()
+    gone = wifi_lock(WIFI_LOCK_SN)
+    cloud.devices.append(gone)
+    seen: list[bool] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        await eufy.async_discover()
+
+        def on(event: Event) -> None:
+            if isinstance(event, DevicesChanged):
+                seen.append(NEW_CAMERA_SN in eufy.listed_devices)
+
+        eufy.subscribe(on)
+        cloud.devices.remove(gone)
+        cloud.devices.append(camera_device(NEW_CAMERA_SN, channel=1, name="Back"))
+        cloud.devices.append(wifi_lock(LOST_LOCK_SN))
+        await eufy.async_refresh_cloud_state()
+        assert seen == [True]
+        assert WIFI_LOCK_SN in eufy.listed_devices
+        assert LOST_LOCK_SN not in eufy.listed_devices
+        await eufy.async_discover()
+        assert WIFI_LOCK_SN not in eufy.listed_devices
+        assert LOST_LOCK_SN in eufy.listed_devices
+        await eufy.async_close()
+
+
 async def test_a_cloud_state_refresh_leaves_the_skip_report_to_discovery(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
