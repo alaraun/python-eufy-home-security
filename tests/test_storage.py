@@ -516,7 +516,10 @@ async def test_a_scheduled_save_logs_a_storage_error_once_without_a_traceback(
     await cache.async_load()
     (path / "x").mkdir(parents=True)  # the file's place is taken by a directory
     cache.schedule_save(0)
-    await asyncio.sleep(0.05)
+    save = cache._pending_save
+    assert save is not None
+    async with asyncio.timeout(5):  # the write runs in a worker thread: wait for it
+        await save
     records = [r for r in caplog.records if "session cache not saved" in r.getMessage()]
     assert len(records) == 1
     assert "could not be written" in records[0].getMessage()
