@@ -2,13 +2,13 @@
 
 All commands in this file travel on DRW channel 0 inside an established session
 ([session-crypto.md](session-crypto.md)). Legacy scalar settings use the ECB frame
-described there. Everything else is a **DeviceMsgBean** in a GCM `0x0546` frame.
+described there. Everything else is a **command object** in a GCM `0x0546` frame.
 
 Code: `src/eufy_home_security/p2p/messages.py` (builders, decoders, result codes),
 `p2p/params.py` (dump model), `p2p/session/` (send and confirm),
 `src/eufy_home_security/devices/` (command names, per-model settings).
 
-## DeviceMsgBean
+## Command object
 
 ```json
 {"account_id": "<owner user id>",
@@ -39,15 +39,15 @@ the payload's shape:
 
 | payload | `transaction` | example |
 |---|---|---|
-| an object (the request's parameters) | the payload's last member (one already among the parameters keeps its place and takes the id); none on the bean | `{"account_id": <owner>, "cmd": 1307, "mChannel": 255, "mValue3": 0, "payload": {"cmd": 11001, "version": 0, "mChannel": 255, "transaction": "<ms>"}}` |
+| an object (the request's parameters) | the payload's last member (one already among the parameters keeps its place and takes the id); none on the command object | `{"account_id": <owner>, "cmd": 1307, "mChannel": 255, "mValue3": 0, "payload": {"cmd": 11001, "version": 0, "mChannel": 255, "transaction": "<ms>"}}` |
 | a list (`1308`) | none anywhere | [image fetch](#image-fetch-1308-verified) |
-| a media command, whose request is the bean itself | the bean's last member | [media.md](media.md) |
-| a lock command (1940, 1961 with a plain or a sealed payload, 1930) | none in the app's form; the library sends it as the bean's last member until the app's form is checked on a lock **[library; not tested on a lock]** | [locks.md](locks.md) |
+| a media command, whose request is the command object itself | the command object's last member | [media.md](media.md) |
+| a lock command (1940, 1961 with a plain or a sealed payload, 1930) | none in the app's form; the library sends it as the command object's last member until the app's form is checked on a lock **[library; not tested on a lock]** | [locks.md](locks.md) |
 
 The arm (1224) above comes from the app's mode switch, which carries no `transaction`.
 The station echoes an event-database request's id in its reply. A HomeBase 3 answered
 the storage query (id in the payload) and the image fetch (no id) as it answered them
-with the id at the bean's top level.
+with the id at the command object's top level.
 
 ## What counts as success
 
@@ -400,7 +400,7 @@ link](rtc-signaling.md#station-link)). `p2p.messages` holds the sets.
 | channel + value | `CHANNEL_VALUE_CMDS` (1013 1202 1205 1206) | the device's | `u32 channel, u32 value` (8 bytes, no owner id) |
 | string + int | `STRING_CMDS` (1025 1132 1215 1216 1217 1414) | 255 | `u16 number, 00 00, u8 channel, char[128] text, char[128] owner id` (261 bytes) |
 | JSON text | `JSON_TEXT_CMDS` (1060 1204 1254–1256 1258–1262 1264 1271 1404) | 255; the device's for 1204 and 1271. The library sends the same; the mode table, mode list and schedule writes ([below](#mode-actions-delays-and-schedule-app-writes-verified)) are verified with header channel 0 and **[declared]** (eufy app) with 255 | the JSON document (compact) |
-| 1350 transfer | 1350 with a `subCmd` | as [above](#devicemsgbean) | the command object above |
+| 1350 transfer | 1350 with a `subCmd` | as [above](#command-object) | the command object above |
 | 1700 wrapper | 1700 with a `subCmd` | as [below](#the-1700-wrapper-a-standalone-devices-commands-verified) | `{commandType, data}` |
 
 The integers are little-endian, the strings NUL-terminated within their field. The
@@ -635,7 +635,7 @@ Each station handler of the app builds its own `get_storage_info` request
 | T8024 | none |
 | a standalone device not listed | `1144`; any other station not listed: `1307` |
 
-Versions compare as the app's `compareVersions`: dot-separated parts as numbers, a part
+Versions compare as the eufy app compares them: dot-separated parts as numbers, a part
 that is not a number (`6h`) counting as 0. Sent to a HomeBase 2 or a T8023, the `1307`
 query is refused with receipt −1 and no record **[reporter logs]**. The app's request
 client waits 30 s for a reply and ends the wait at a non-zero receipt; the library's
@@ -742,7 +742,7 @@ A HomeBase 2 from firmware 3.3.7.7 is asked `APP_CMD_GET_HUB_STORAGE_INFO` (5500
  "payload": {"account_id": "<owner user id>", "type": 1, "value": 0}}
 ```
 
-The answer is a `0x0547` (the app parses it as `HbCard`):
+The answer is a `0x0547`:
 `{"cmd": 55000, "hdd_exist": 1, "emmc_status": 0, "usb_status": 0, "payload":
 {"emmc_total", "emmc_free", "hdd_total", "hdd_free"}}`. The sizes are numbers in **MB**
 (the app shows them as MB, or ÷1000 as GB). The app shows a medium whose status is 1 or
@@ -834,7 +834,7 @@ The app formats the sizes as **MB** (base 1000, `< 1000` → "MB", else ÷1000 �
 takes used as `total − free` (this query carries no system-reserve figure). So for the
 eMMC, used% = `(total − free) / total`. **Verified** on a T8170: the
 reply body was `00000000 e41b0000 c41b0000` = `[0, 7140, 7108]` (a ~7.14 GB eMMC, 32 MB
-= 0.4 % used); sent as a plain `1307` `DeviceMsgBean` instead the camera answered receipt
+= 0.4 % used); sent as a plain `1307` command object instead the camera answered receipt
 code −1. The field order is by observation (free never exceeds total, so with status 0
 `[status, total, free]` is the only consistent reading of `[0, 7140, 7108]`). A T817L
 (microSD, no eMMC) answered every query within ~10 ms with `[4, 0, 0]`: status 4, group 2,
@@ -885,7 +885,7 @@ station, so a passive session sees another client's queries.
 ## Mode actions, delays and schedule (app writes) **[verified]**
 
 Captured from the eufy app. These travel as GCM frames whose **frame type
-is the command id** with a JSON body — not as a `DeviceMsgBean` — and each is answered
+is the command id** with a JSON body — not as a command object — and each is answered
 by a receipt (code 0) and no `0x0547`.
 
 **`SET_ALL_ACTION` (1255, frame `0x04E7`)** replaces one mode's whole action table:
@@ -1025,7 +1025,7 @@ the wrong row silently drops it. Selecting the schedule sets param 1224 to 2.
 **Hub speaker volume (1235, frame `0x04D3`)**: 132-byte body `u32le value ‖
 char[128] owner account id`. The app's slider maximum sent 26.
 
-**Hub alarm tone (1281)**: `DeviceMsgBean` `{"type": <n>}`.
+**Hub alarm tone (1281)**: a command object `{"type": <n>}`.
 
 **Stop the alarm (1202, frame `0x04B2`)**: an 8-byte body `u32le 1, u32le 0`. The
 app sends it from the live view it opens on an alarm; the station stops the siren and
@@ -1042,7 +1042,7 @@ Explicit calls, not settings (`Station.async_restart`, `async_trigger_alarm`,
 | action | wire | success |
 |---|---|---|
 | restart | ECB station scalar 1034 (`HUB_REBOOT`), value 0, header channel 255 | the 1034 result frame with code 0; the station then drops the session while it boots |
-| sound the alarm | `DeviceMsgBean` cmd 1201 (`SET_TONE_FILE`), `mChannel` 0, payload `{"time_out": 30, "user_name": <name>}` | a `0x0547` reply naming 1201 with code 0, or an alarm-tone frame (`0x04B1`) after the send showing the siren on |
+| sound the alarm | command object cmd 1201 (`SET_TONE_FILE`), `mChannel` 0, payload `{"time_out": 30, "user_name": <name>}` | a `0x0547` reply naming 1201 with code 0, or an alarm-tone frame (`0x04B1`) after the send showing the siren on |
 | stop the alarm | the same with `"time_out": 0` | as sound, the alarm-tone frame showing the siren ended |
 
 `time_out` is the siren's duration in seconds; the app sounds it for 30
@@ -1072,7 +1072,7 @@ confirmed by the command it was sent with:
 
 | request command | wire | success |
 |---|---|---|
-| 1202 (`SET_DEVS_TONE_FILE`) | `DeviceMsgBean` cmd 1202, `mChannel` = the device's channel, payload `{"channel": <ch>, "type": <t>, "time_out": 30, "user_name": <name>}`; stop: `time_out` 0 (and the handler's stop `type`) | a `0x0547` reply naming 1202 with code 0, or a device-siren frame (`0x04B2`) on that channel after the send reading on for a start, off for a stop ([alarm over P2P](events.md#alarm-over-p2p)) |
+| 1202 (`SET_DEVS_TONE_FILE`) | command object cmd 1202, `mChannel` = the device's channel, payload `{"channel": <ch>, "type": <t>, "time_out": 30, "user_name": <name>}`; stop: `time_out` 0 (and the handler's stop `type`) | a `0x0547` reply naming 1202 with code 0, or a device-siren frame (`0x04B2`) on that channel after the send reading on for a start, off for a stop ([alarm over P2P](events.md#alarm-over-p2p)) |
 | 1201 (`SET_TONE_FILE`) | cmd 1201 with the handler's payload, `mChannel` = the device's channel (0 for a HomeBase's own siren) | a `0x0547` reply naming 1201 with code 0, or an alarm-tone frame on any channel after the send showing the alarm on or ended, as [sound the alarm](#station-actions-verified-t8030-declared-app) |
 | an accessory's 1826 (`SIREN_SENSOR_ALARM_TEST`); stop 1871 (`SIREN_SENSOR_MANUAL_STOP_ALARM`) or 61017 (`DEV_SIREN_STOP_ALARM`) | the command as a 1350 write, `mChannel` and the frame's channel byte = the device's channel, payload = the handler's params (`{}`) plus `transaction`, and no top-level `transaction`: `{"account_id": <owner>, "cmd": 1826, "mChannel": <ch>, "mValue3": 0, "payload": {"transaction": "<ms>"}}` | the app's result for this request: receipt code 0 (`DELIVERED`); a `0x0547` reply naming the command with code 0, or a device-siren frame on that channel in the asked state, arriving before the receipt: `APPLIED` |
 
@@ -1196,7 +1196,7 @@ ignores. Example (Home, 61300, decoded):
  "siren_sensor_action": [{"device_channel": 1, "action": 0}, {"device_channel": 0, "action": 0}]}
 ```
 
-**Cross-camera tracking (1072, 1073).** A write is a 1350 `DeviceMsgBean` on channel
+**Cross-camera tracking (1072, 1073).** A write is a 1350 command object on channel
 255 whose `cmd` is the param and whose `payload` is the whole list (the serials, or the
 `{"value": [...]}` groups); the station stores its base64. The app offers every device
 paired to the station except its sensors, keypads and sirens (serial prefixes T8900,
@@ -1243,7 +1243,7 @@ channel 1 in Away and no recording row appeared in the event database within 150
 The app's handlers have no "record now" identifier for the HomeBase, the T8160
 or the T8170 **[app]**.
 
-**Automation list (1278, `device_linkage_mode`) [verified].** A `DeviceMsgBean` with
+**Automation list (1278, `device_linkage_mode`) [verified].** A command object with
 cmd 1278 on `mChannel` 255 whose payload is the whole rule list as a JSON array. The
 handler frames it as 1350 / sub 1278. A write replaces the whole list, so it must carry
 the existing rules. The station answers with a receipt of 0 and no `0x0547`, and applies
@@ -1312,7 +1312,7 @@ something to move in view. A client cannot fire them.
 
 ## GET commands: not served **[verified]**
 
-The app's `APP_CMD_GET_*` ids sent as a `DeviceMsgBean` with an empty payload, on
+The app's `APP_CMD_GET_*` ids sent as a command object with an empty payload, on
 `mChannel` 255 and 0, all return receipt −108 and nothing else — no `0x0547`
 result and no parameter push (HomeBase 3, fw 3.8.7.4): 1101
 `GET_BATTERY` (handler `BATTERY_VALUE`), 1107 `GET_ARMING_INFO`, 1108 `GET_ARMING_STATUS`, 1126
@@ -1384,7 +1384,7 @@ T8170 and T8160 handlers. A standalone camera's `device_thumbnail_path` is the 1
 event-count query instead.
 
 **Set the default preset** — the slot the camera returns to on its own when idle — is
-**not** a 1700 command but a **1350** `DeviceMsgBean` (`CMD_TRANSFER`, cmd 6242
+**not** a 1700 command but a **1350** command object (`CMD_TRANSFER`, cmd 6242
 `COMMAND_APP_SET_DEFAULT_POSITION`, on channel 0): `payload {"index": <slot>,
 "settingstate": 0}`. The camera answers a receipt only (no result frame); the new
 default shows up as `isdefault` in a following 6034 read. `settingstate` is 1 to confirm
@@ -1394,7 +1394,7 @@ the turn and re-reads 6034 **[verified, T8170]**. The camera then returns to
 that slot by itself after any manual turn, preset capture or tracking, once it goes idle
 (verified: turned to another preset, it was back at the default after a 90 s sleep).
 
-**Picture zoom** is a **1350** `DeviceMsgBean` too (`CMD_TRANSFER`, cmd 6203
+**Picture zoom** is a **1350** command object too (`CMD_TRANSFER`, cmd 6203
 `COMMAND_DUAL_CAMERA_ZOOM`, the handler's `set_picture_zoom`, on the camera's channel, which
 subheader byte 2 names as well): `payload
 {"x": 0, "y": 0, "w": 0, "h": 0, "offset": false, "orgZoom": 0, "dstZoom": <zoom>}`, the

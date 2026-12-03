@@ -2117,7 +2117,7 @@ async def test_mode_action_write_sends_the_whole_table(station: Station, fake: F
         }
     ]
     assert (fake.params[0][1239], fake.params[16][1239]) == ("11", "8")
-    assert fake.received == []  # no DeviceMsgBean: the table is its own frame type
+    assert fake.received == []  # no command object: the table is its own frame type
     assert await station.async_set_mode_action("away", "camera_siren", True, channel=0) == 11
     assert len(fake.mode_tables_received) == 1  # already on: nothing written
 
@@ -3917,7 +3917,7 @@ async def test_a_t8170_live_open_applies_its_handler_variant(
 async def test_a_standalone_product_whose_handler_sends_the_station_open_gets_it(
     fake: FakeStation,
 ) -> None:
-    # The T8213 handler opens live with the 1350/1003 DeviceMsgBean even standalone.
+    # The T8213 handler opens live with the 1350/1003 command object even standalone.
     station = await _standalone(fake, "T8213P2000054321")
     try:
         assert live_open("T8213", ConnectType.SINGLE) is LiveOpen.STATION

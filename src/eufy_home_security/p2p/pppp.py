@@ -167,7 +167,7 @@ def encode_p2p_req_dsk(did_struct: bytes, ip: str, port: int, dsk: str) -> bytes
     )
 
 
-#: The substitution table of the app's ``PPPP_DecodeString``.
+#: The substitution table of the PPPP init-string encoding.
 _INIT_STRING_TABLE = bytes(
     [
         0x49, 0x59, 0x43, 0x3D, 0xB5, 0xBF, 0x6D, 0xA3, 0x47, 0x53, 0x4F, 0x61, 0x65, 0xE3,
@@ -182,12 +182,12 @@ def decode_init_string(encoded: str) -> list[str]:
     """Decode a cloud ``app_conn`` / ``p2p_conn`` string into its list of rendezvous
     hosts (IP addresses or names).
 
-    The cloud device list hides a station's PPPP servers behind this obfuscation.
-    Each server list ends at the first ``:`` and its hosts are comma-separated. The
-    transform mirrors the app's ``PPPP_DecodeString``: for each pair of characters,
+    The cloud device list hides a station's PPPP servers behind this obfuscation. Each server list
+    ends at the first ``:`` and its hosts are comma-separated. The transform is the PPPP init-string
+    decoding, as the eufy app does it: for each pair of characters,
     ``x = ((hi << 4) + lo - 0x451) & 0xFF`` (``hi``/``lo`` the raw byte values), then
-    ``out[i] = x ^ table[i % 54] ^ (0x39 ^ running_xor_of_prior_output)``. Returns the
-    non-empty hosts, in order.
+    ``out[i] = x ^ table[i % 54] ^ (0x39 ^ running_xor_of_prior_output)``. Returns the non-empty
+    hosts, in order.
     """
     body = encoded.split(":", 1)[0]
     out = bytearray()

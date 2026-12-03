@@ -54,7 +54,8 @@ def test_database_command_ids_are_their_reply_frame_types() -> None:
 
 
 def test_device_msg_shape() -> None:
-    """Compact JSON in the bean's member order; without a ``transaction`` none is added."""
+    """Compact JSON in the command object's member order; without a ``transaction`` none is
+    added."""
     raw = messages.device_msg("acct", 1224, {"mode_type": 0}, channel=255, value3=7)
     assert raw == (
         b'{"account_id":"acct","cmd":1224,"mChannel":255,"mValue3":7,"payload":{"mode_type":0}}'
@@ -73,7 +74,7 @@ def _app_bean(
     transaction: str,
 ) -> bytes:
     """The app's request client, written independently: the parameters map gets the
-    request's ``transaction`` put into it, and the bean carries it as ``payload``; a list
+    request's ``transaction`` put into it, and the command object carries it as ``payload``; a list
     of parameters replaces the payload and drops the map."""
     payload: object = params
     if isinstance(params, dict):
@@ -106,8 +107,8 @@ def _app_bean(
 def test_device_msg_puts_the_transaction_where_the_app_does(
     cmd: int, params: dict[str, Any] | list[dict[str, str]], expected_payload: bytes
 ) -> None:
-    """An object payload carries the request's ``transaction`` as its last member (one
-    already there keeps its place), a list payload carries none, and the bean never does."""
+    """An object payload carries the request's ``transaction`` as its last member (one already there
+    keeps its place), a list payload carries none, and the command object never does."""
     raw = messages.device_msg("acct", cmd, params, channel=3, transaction="1700000000000")
     assert raw == (
         b'{"account_id":"acct","cmd":%d,"mChannel":3,"mValue3":0,"payload":%s}'
@@ -117,7 +118,8 @@ def test_device_msg_puts_the_transaction_where_the_app_does(
 
 
 def test_a_media_command_keeps_the_transaction_on_the_bean() -> None:
-    """A media command's bean is its request's own fields: ``transaction`` is its last member."""
+    """A media command's command object is its request's own fields: ``transaction`` is its last
+    member."""
     raw = messages.device_msg("acct", 1003, {"a": 1}, channel=2, transaction="7", media=True)
     assert raw == (
         b'{"account_id":"acct","cmd":1003,"mChannel":2,"mValue3":0,"payload":{"a":1},'

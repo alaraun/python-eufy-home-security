@@ -207,7 +207,7 @@ These RSA handshakes leave the session with nothing beyond the static key:
 | AAD | `"eufy security"` (13 bytes, a constant in the app) | same |
 | nonce | 12 random bytes per frame | chosen by the station |
 | layout | `tag(16) ‖ nonce(12) ‖ seq u32le(4) ‖ ciphertext` | `tag(16) ‖ nonce(12) ‖ ciphertext` |
-| plaintext | DeviceMsgBean JSON, or the 8-byte parameter query | JSON (NUL-padded) |
+| plaintext | command object JSON, or the 8-byte parameter query | JSON (NUL-padded) |
 
 - The **tag comes first**, and the ciphertext has no trailing tag. To use a standard
   AEAD API: `decrypt(nonce, ct ‖ tag, aad)`.
@@ -364,7 +364,7 @@ The body layout depends on which of the app's scalar handlers the command id map
 (`msgType 6`) sends a GCM frame whose **type is the command id**, subheader channel 255,
 and a fixed body: `u32le 0 ‖ u8 channel ‖ char[128] value ‖ char[128] account_id`. The
 reply is a receipt of the same type (code 0, or −104 for a foreign account). The device
-time zone (1215) takes only this form; the handler's `DeviceMsgBean` JSON for 1215 is
+time zone (1215) takes only this form; the handler's command object JSON for 1215 is
 refused (−1). The app routes 1132, 1216 and 1217 the same way; the library sends
 only 1215 this way (`p2p/messages.py` `STRING_CMDS`).
 

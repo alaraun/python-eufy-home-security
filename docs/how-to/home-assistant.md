@@ -815,7 +815,7 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
 |---|---|
 | Home Assistant itself (`async_set_guard_mode`) | yes, verified (HomeBase 3, fw 3.8.7.4) |
 | another P2P client on the LAN (the CLI, another integration) | yes, a separate session saw it (fw 3.8.7.4) |
-| the eufy app | yes, verified (fw 3.8.7.4, app 6.1.00): each app arm and disarm reached the library's sessions within a second |
+| the eufy app | yes, verified (fw 3.8.7.4, eufy app): each app arm and disarm reached the library's sessions within a second |
 | a schedule | yes, verified: each slot boundary reports the **slot's** mode (see below) |
 | the keypad, a key fob | **not verified** |
 

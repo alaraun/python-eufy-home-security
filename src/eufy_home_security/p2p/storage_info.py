@@ -95,7 +95,7 @@ _HOMEBASE_2: Final = "T8010"
 
 
 def compare_versions(a: str, b: str) -> int:
-    """-1, 0 or 1 as the app's ``compareVersions``: dot-separated parts compared as
+    """-1, 0 or 1, as the eufy app compares versions: dot-separated parts compared as
     numbers, a part that is not a number (``"6h"``) or is missing counting as 0."""
     left, right = a.split("."), b.split(".")
     for i in range(max(len(left), len(right))):

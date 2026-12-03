@@ -1077,7 +1077,8 @@ async def test_the_anker_forms_are_confirmed_by_the_state_parameter(
 def _bean_with_transaction(
     sent: lock_control_module._Sent, channel: int, transaction: str
 ) -> bytes:
-    """A lock command's body: the built request on the bean, ``transaction`` its last member."""
+    """A lock command's body: the built request on the command object, ``transaction`` its last
+    member."""
     bean = {
         **(sent.head or {}),
         "account_id": SYNTHETIC.account_id,
@@ -1098,7 +1099,7 @@ def _bean_with_transaction(
 async def test_a_lock_body_keeps_the_transaction_on_the_bean(
     fake: FakeStation, serial: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every P2P lock form is sent with the request's ``transaction`` as the bean's last
+    """Every P2P lock form is sent with the request's ``transaction`` as the command object's last
     member and none inside its payload, byte for byte."""
     built: list[lock_control_module._Sent] = []
     plaintexts: list[bytes] = []

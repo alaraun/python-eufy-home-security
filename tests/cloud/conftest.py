@@ -152,7 +152,7 @@ class FakeMega:
         self.headers: dict[str, list[dict[str, str]]] = {}
         self.dsk_objects: list[dict[str, Any]] | None = None
         # get_rom_version: None → the OTA "up to date" error object (code 20004 in data);
-        # a dict → returned as the RomVersionData.
+        # a dict → returned as the offered version's record.
         self.rom_version_data: dict[str, Any] | None = None
         # app/mqtt/register/iot: the decrypted ``data`` of its answer (None: a bare success).
         self.mqtt_answer: dict[str, Any] | None = None

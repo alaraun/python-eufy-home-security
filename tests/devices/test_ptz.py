@@ -47,7 +47,7 @@ def test_every_listed_action_names_every_connect_type() -> None:
         ("T8425", "set_picture_zoom", ConnectType.HB3, PtzForm.STANDARD),
         # the app reaches a camera behind these stations over WebRTC only
         ("T8425", "ptz_action_control", ConnectType.NVR, None),
-        # a pan/tilt step the handler sends as a 1350 DeviceMsgBean
+        # a pan/tilt step the handler sends as a 1350 command object
         ("T8423", "ptz_action_control", ConnectType.SINGLE, None),
         # declared, but the handler builds no recipe for it
         ("T84A1", "query_preset_positions", ConnectType.SINGLE, None),

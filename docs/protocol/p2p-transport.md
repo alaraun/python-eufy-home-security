@@ -95,8 +95,8 @@ standing link to eufy's cloud while it sleeps and does not answer a `LAN_SEARCH`
 reach it, poke it through its rendezvous servers, exactly as the app does:
 
 1. Decode the servers from the cloud device list's `app_conn` (three IPs for the T8170;
-   `p2p_conn` is the same plus relay host names). The obfuscation is the app's
-   `PPPP_DecodeString` — see `p2p/pppp.py: decode_init_string`.
+   `p2p_conn` is the same plus relay host names). The obfuscation is the PPPP
+   init-string encoding — see `p2p/pppp.py: decode_init_string`.
 2. Fetch the station's **device session key (DSK)** from the cloud ([cloud.md](cloud.md)):
    a 20-character key, valid ~1 h, one per client.
 3. To each server on UDP **32100**: one `HELLO` (`0xF1 0x00`), then a `P2P_REQ_DSK` (`0x26`)
@@ -483,7 +483,7 @@ changes the reply **[verified]**.
 | `0x0515` | 1301 | AUDIO_FRAME | station | media |
 | `0x051A` | 1306 | DB_SYNC | station | event-database reply, "new rows" notice |
 | `0x051C` | 1308 | MEDIA_DOWNLOAD / IMAGE | station | image reply (JSON + base64) |
-| `0x0546` | 1350 | CMD_TRANSFER / SET_PAYLOAD | both | client: GCM DeviceMsgBean. Station: the 132-byte command receipt ([commands.md](commands.md#command-receipt-verified)). |
+| `0x0546` | 1350 | CMD_TRANSFER / SET_PAYLOAD | both | client: GCM command object. Station: the 132-byte command receipt ([commands.md](commands.md#command-receipt-verified)). |
 | `0x0547` | 1351 | NOTIFY_PAYLOAD | station | command results **and** event pushes (`cmd` 2037) |
 | `0x0578` | 1400 | FLOODLIGHT_MANUAL_SWITCH (app enum SET_FLOODLIGHT_MANUAL_SWITCH) | station | a camera's light state, u32 0/1 under GCM, per channel (subheader byte 2): 1 during an alarm **[verified]**, 0 at detections and periodically. Also 16 bytes under the static key right after an ECB 1400 write, reading 0 for on and off in the observed runs (meaning not established); filed into param 1400 until the next dump, as the eufy app files it. On DRW channel 0 the frame type is the result of an ECB 1400 write instead ([session-crypto.md](session-crypto.md#legacy-ecb-scalar-frames-verified)) |
 | `0x083F` | 2111 | BATTERY_STATUS (app enum SUB1G_REP_UNPLUG_POWER_LINE) | station | seen when a session ends; body undecoded **[open]** |

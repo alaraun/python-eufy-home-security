@@ -4,7 +4,7 @@ The station keeps, per paired device and per guard mode, an action bitmask (what
 device does when it triggers in that mode) and an alarm (entry) and a leaving (exit)
 delay. None of them has a write of its own: the app replaces a whole mode at once
 with a GCM frame whose frame type is 1255 and whose body is a JSON table (not a
-``DeviceMsgBean``)::
+command object)::
 
     {
         "account_id": "<owner>",
@@ -18,17 +18,16 @@ with a GCM frame whose frame type is 1255 and whose body is a JSON table (not a
 This module builds that table from the parameter dump with one change applied. It
 does no I/O; ``StationSession.async_set_mode_table`` sends it.
 
-Sources: the eufy app's ``ModeManager``/``ModeActionRequest`` (the body),
-``ArmingManager`` (mode → parameter ids, and how the app derives the channel lists
-from the dump) and ``DeviceParam`` (the bit names). Verified on a HomeBase 3 (fw
-3.8.7.4), by the app's write and the library's write + read-back: each
-``devices[].action`` lands in that device's action parameter and ``delay_time`` in the
-delay of every listed channel.
+Source: the eufy app's mode-action request (the body), its mode → parameter id tables,
+how it derives the channel lists from the dump, and its action bit names (declared).
+Verified on a HomeBase 3 (fw 3.8.7.4), by the app's write and the library's write +
+read-back: each ``devices[].action`` lands in that device's action parameter and
+``delay_time`` in the delay of every listed channel.
 
 **The delays are one value per mode.** A table carries a single ``delay_time`` per
 count-down and a list of the channels it applies to; the station mirrors it into
 each listed channel's parameter. The app reads a list back as "the channels whose
-delay for this mode is non-zero" (``ArmingManager.f``), and so does
+delay for this mode is non-zero", and so does
 :meth:`ModeTable.count_down`. Hence the rule :meth:`ModeTable.with_delay` applies:
 
 - a non-zero delay on one device sets the mode's delay to that value on that device
@@ -71,9 +70,9 @@ MODE_TABLE_MODES: Final[tuple[GuardMode, ...]] = (
     GuardMode.CUSTOM_3,
 )
 """The modes a table can be written for; its ``mode_id`` is the guard-mode code (0, 1,
-3, 4, 5 — ``ArmingManager`` and ``CameraParams.setCurrentGuardType``). The Off mode
-(6) has an action parameter of its own (1177 ``GET_OFF_ACTION``) but no delay ids,
-and the app never arms it, so it is not written."""
+3, 4, 5, as the eufy app numbers them). The Off mode (6) has an action parameter of
+its own (1177 ``GET_OFF_ACTION``) but no delay ids, and the app never arms it, so it
+is not written."""
 
 
 class ModeTableField(StrEnum):
@@ -89,7 +88,7 @@ class ModeTableField(StrEnum):
 
 FIELD_PARAMS: Final[Mapping[ModeTableField, Mapping[GuardMode, int]]] = MappingProxyType(
     {
-        # CameraParams: GET_AWAY_ACTION, GET_HOME_ACTION, GET_CUSTOM1..3_ACTION.
+        # The app's GET_AWAY_ACTION, GET_HOME_ACTION, GET_CUSTOM1..3_ACTION.
         ModeTableField.ACTION: MappingProxyType(
             {
                 GuardMode.AWAY: 1239,
@@ -99,7 +98,7 @@ FIELD_PARAMS: Final[Mapping[ModeTableField, Mapping[GuardMode, int]]] = MappingP
                 GuardMode.CUSTOM_3: 1150,
             }
         ),
-        # ArmingManager.c: ALARM_DELAY_HOME/AWAY/CUSTOM1..3 (note Home before Away).
+        # The app's ALARM_DELAY_HOME/AWAY/CUSTOM1..3 (note Home before Away).
         ModeTableField.ALARM_DELAY: MappingProxyType(
             {
                 GuardMode.HOME: 1166,
@@ -109,7 +108,7 @@ FIELD_PARAMS: Final[Mapping[ModeTableField, Mapping[GuardMode, int]]] = MappingP
                 GuardMode.CUSTOM_3: 1170,
             }
         ),
-        # ArmingManager.d: LEAVING_DELAY_HOME/AWAY/CUSTOM1..3.
+        # The app's LEAVING_DELAY_HOME/AWAY/CUSTOM1..3.
         ModeTableField.LEAVING_DELAY: MappingProxyType(
             {
                 GuardMode.HOME: 1171,
@@ -136,8 +135,8 @@ ACTION_FLAGS: Final[Mapping[str, int]] = MappingProxyType(
     {
         "record": 1,  # BIT_RECORD
         "camera_siren": 2,  # BIT_ALARM: the device's own siren
-        "station_alarm": 4,  # BIT_STATION_ALARM (= BIT_SENSOR_STATION_ALARM)
-        "notification": 8,  # BIT_NOTIFICATION (= BIT_SENSOR_NOTIFICATION)
+        "station_alarm": 4,  # BIT_STATION_ALARM; a sensor's bit has the same value
+        "notification": 8,  # BIT_NOTIFICATION; a sensor's bit has the same value
         "privacy": 16,  # BIT_PRAVACY_ON
         "motion_sensor_respond": 32,  # BIT_MOTION_SENSOR_RESPOND, inverted: set = ignore
         "report_monitor_center": 64,  # BIT_REPORT_MONITOR_CENTER
@@ -145,8 +144,8 @@ ACTION_FLAGS: Final[Mapping[str, int]] = MappingProxyType(
         "privacy_new": 256,  # BIT_PRIVACY_ON_NEW
     }
 )
-"""The action bits, named after the eufy app ``DeviceParam.BIT_*`` constants. Which of them
-apply to a device depends on its type (``ArmingManager.g``);
+"""The action bits, named as the eufy app names them (``BIT_*``). Which of them apply
+to a device depends on its type, as in the eufy app;
 :data:`~..devices.settings.MODE_ACTION_FLAGS` names those per device scope. A flag of
 :data:`MODE_ACTION_INVERTED` is on while its bit is clear (:func:`mode_action_on`)."""
 

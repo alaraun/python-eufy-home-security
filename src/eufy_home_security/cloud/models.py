@@ -444,14 +444,12 @@ SOURCE_KEY: Final = "cloud_source"
 def security_device_entry(data: Mapping[str, Any], *, station: bool) -> dict[str, Any]:
     """A security-realm list entry in the house list's shape, tagged ``"security"``.
 
-    ``station`` marks a ``get_hub_list`` entry (the app's ``QueryStationData``), else a
-    ``get_devs_list`` one (``QueryDeviceData``). A station entry may name itself only in
-    ``station_sn`` and has no parent unless it carries ``parent_sn``; a device entry names
-    its station in ``station_sn``, which becomes ``parent_sn``. The name is
+    ``station`` marks a ``get_hub_list`` entry, else a ``get_devs_list`` one. A station entry may
+    name itself only in ``station_sn`` and has no parent unless it carries ``parent_sn``; a device
+    entry names its station in ``station_sn``, which becomes ``parent_sn``. The name is
     ``device_name``, else ``station_name``. Every other field is kept as it is, so
-    :meth:`CloudDevice.from_api` and :func:`device_cache_entry` read the result like a
-    house-list entry. Seen on one account: a station entry has ``station_sn`` and no
-    ``device_sn``.
+    :meth:`CloudDevice.from_api` and :func:`device_cache_entry` read the result like a house-list
+    entry. Seen on one account: a station entry has ``station_sn`` and no ``device_sn``.
     """
     entry = dict(data)
     serial = _str_or_none(data.get("device_sn"))

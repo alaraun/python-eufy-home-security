@@ -12,7 +12,7 @@ how-to and reference docs.
 | [cloud.md](cloud.md) | eufy_mega login, request signing and body encryption, login challenges, the device list, the station owner's id, the security realm and `get_ciphers`, firmware OTA, error codes, caching and rate limits |
 | [p2p-transport.md](p2p-transport.md) | PPPP datagrams, LAN discovery, punch, keepalive, DRW chunks and ACKs, the XZYH frame header and its subheader |
 | [session-crypto.md](session-crypto.md) | the static serial key, the CONN_INIT and ECIES handshake, AES-GCM command and broadcast frames, how each frame picks its cipher, legacy ECB scalar frames |
-| [commands.md](commands.md) | the DeviceMsgBean envelope, arming and how to confirm it, writing settings, the parameter dump, the event database, image fetch, result codes |
+| [commands.md](commands.md) | the command object, arming and how to confirm it, writing settings, the parameter dump, the event database, image fetch, result codes |
 | [events.md](events.md) | local P2P pushes, parameter-change pushes, guard-mode announcements and ordering, liveness, cloud FCM push, P2P vs cloud |
 | [mqtt.md](mqtt.md) | the eufy security MQTT broker the app uses for its Wi-Fi locks: which devices, the client certificate and its reuse, connecting, topics, the message envelope, the client, lock commands |
 | [media.md](media.md) | still images, live stream open, video/audio frame headers, keyframe decryption, recording download, what is proven |
@@ -47,7 +47,7 @@ e-mail + password
        └─ P2P (UDP, PPPP)       LAN_SEARCH → PUNCH → ALIVE / DRW / DRW_ACK
             └─ XZYH frames      per-channel byte stream of typed records
                  └─ crypto      CONN_INIT (static key + ECIES) → GCM session key
-                      ├─ commands   DeviceMsgBean JSON (0x0546) · legacy ECB scalars
+                      ├─ commands   command object JSON (0x0546) · legacy ECB scalars
                       ├─ events     0x0547 cmd 2037 · 0x044F param dumps · 0x047F guard notify
                       └─ media      ch1 0x0514 / 0x0515, RSA-wrapped AES-128 keyframe prefix
   └─ cloud push (FCM)           Android registration → token on eufy → data messages

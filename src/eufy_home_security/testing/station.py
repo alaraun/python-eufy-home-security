@@ -860,7 +860,7 @@ class FakeStation:
         self.media_keys_offered: list[MediaKeyType] = []
         """The key type each media open offered (by its ``key`` length)."""
         self.live_open_payloads: list[dict[str, Any]] = []
-        """The ``payload`` object of every 1003 received through a ``DeviceMsgBean``."""
+        """The ``payload`` object of every 1003 received through a command object."""
         self.pings = 0
         """App 1139 pings received (empty 0x0473 frames)."""
         self.client_encryptions: set[int] = set()

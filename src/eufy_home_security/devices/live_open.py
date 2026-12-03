@@ -22,7 +22,7 @@ class LiveOpen(StrEnum):
     """A live open the library sends exactly as a product's handler describes it."""
 
     STATION = "station"
-    """1350/1003 ``DeviceMsgBean`` with the plain payload
+    """1350/1003 command object with the plain payload
     (:func:`~.recipes.open_live_stream_station`); to a HomeBase 3 the library sends the
     app's T8030 fields as well, as the app's live player adds them."""
     SINGLE = "single"
@@ -31,7 +31,7 @@ class LiveOpen(StrEnum):
     SINGLE_NO_EXT = "single_no_ext"
     """1700 with sub-command 1000, without ``extValue``."""
     NVR = "nvr"
-    """1350/1003 ``DeviceMsgBean`` with the multi-camera payload that names the view
+    """1350/1003 command object with the multi-camera payload that names the view
     (:func:`~.recipes.open_live_stream_nvr`; the lenses and layout from
     :mod:`.live_view`)."""
     NVR_LENS = "nvr_lens"
@@ -51,7 +51,7 @@ class LiveStop(StrEnum):
     BARE = "bare"
     """A bare 1004 frame whose body is the camera's channel (u32)."""
     STATION = "station"
-    """A 1350 ``DeviceMsgBean`` of cmd 1004 naming the camera's channel."""
+    """A 1350 command object of cmd 1004 naming the camera's channel."""
 
 
 SINGLE_BEHIND: Final = frozenset({ConnectType.HB2, ConnectType.HB3})

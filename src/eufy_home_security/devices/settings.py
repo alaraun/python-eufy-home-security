@@ -227,7 +227,7 @@ def report_value(raw: str | None, view_mode: str | None = None) -> int | None:
     A multi-view camera's quality parameters (a T8170's 2730) report base64 JSON with one
     quality per view, ``{"mode_0": {"quality": q}, "mode_1": {…}, "cur_mode": m}``; the
     value is the quality of the view ``view_mode`` (:data:`VIEW_MODE_PARAM`) selects, as
-    the app's handler reads it (``doLiveStreamingResolutionToUIValue_8170``).
+    the T8170's handler reads it.
     """
     if raw is None:
         return None
