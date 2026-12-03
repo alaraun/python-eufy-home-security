@@ -306,15 +306,23 @@ the integration is the device list:
   stations, stations served elsewhere, remote stations, paired and skipped devices.
   `eufy.unserved_devices` names the ones no built station serves, with what serves each
   ([Locks](#locks)).
-- A refresh adds new stations and updates the stations already built: each station's
-  own record (`station.device`, firmware included) and its paired devices. When a
-  station's devices change it emits `DevicesChanged(station_sn, added,
-  removed, moved)` (serials): reload the entry on it, and never diff device lists in the
-  integration. A refresh that changed nothing emits nothing. The hourly cloud-state
-  refresh (`async_refresh_cloud_state()`, below) applies its list to the built stations
-  the same way, so a paired device added, removed or moved arrives within the interval
-  without a discovery; a station that appears in or leaves the list waits for the next
-  `async_discover()`. A discovery after the first
+- A refresh adds new stations and updates the stations already built: each station's own
+  record (`station.device`, firmware included) and its paired devices. When a station's
+  devices change it emits `DevicesChanged(station_sn, added, removed, moved, firmware)`
+  (serials): reload the entry on it, and never diff device lists in the integration. A
+  refresh that changed nothing emits nothing, and the list a station is built from emits
+  nothing either. `firmware` names the devices kept in the list, and the station itself,
+  whose record lists another main or second firmware (`main_sw_version`,
+  `sec_sw_version`). The hourly cloud-state refresh (`async_refresh_cloud_state()`,
+  below) applies its list to the built stations the same way, so a paired device added,
+  removed, moved or updated to new firmware arrives within the interval without a
+  discovery; a station that appears in or leaves the list waits for the next
+  `async_discover()`. The firmware-dependent calls answer from these records, so re-read
+  them on a `DevicesChanged` with `firmware` (a reload does): `live_support`,
+  `preset_image_support`, `ptz_support`, `ptz_action_support`, `quick_response_support`,
+  `quick_response_list_support`, `config_support`, `setting_in_use`, `app_uses_webrtc`,
+  `lock_control`, and a paired device's `settings_for` / `has_setting` / `lights_for`
+  (its per-mode settings follow the station's firmware). A discovery after the first
   that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
@@ -1466,9 +1474,10 @@ values): `station.setting_in_use(key, device_sn)` is True for the member in use,
 for the others and None when the library cannot tell yet (no device list or state for
 the device, or an input it lacks such as the account's country). Enable by default the
 member in use and register the others disabled; on None, fall back to the primary. Ask
-again after a firmware update or a state change (`StationStateChanged`): the answer can
-change; leave alone an entity the user changed. A key not in `settings_for(device_sn)`
-raises `UnsupportedError`, as `setting()` does. The firmware it compares is the device
+again after a firmware update (`DevicesChanged` with `firmware`) or a state change
+(`StationStateChanged`): the answer can change; leave alone an entity the user changed.
+A key not in `settings_for(device_sn)` raises `UnsupportedError`, as `setting()` does.
+The firmware it compares is the device
 list's, the country the one the library logs in with (which can differ from the
 account's registered country), and a HomeBase 2-generation station's firmware is
 compared as listed: see [models-schema.md § Variants](../reference/models-schema.md#variants)
@@ -3311,8 +3320,10 @@ device not paired here, a model without the action (cameras, older wired doorbel
 doorbell whose conditions name other stations or a newer station firmware than this one (a
 T8210 on its own gets none; behind a HomeBase 3 only from 3.8.2.8), a doorbell whose
 handler sends no play (the eufy app sends nothing either), or a device the eufy app reaches
-over WebRTC. A station firmware update can change the answer: re-read it after
-`DevicesChanged`.
+over WebRTC. A firmware update of the doorbell or its station can change the answer:
+re-read it after a `DevicesChanged` whose `firmware` names either (see
+[Refreshing on purpose](#refreshing-on-purpose) for when a list brings it and the other
+calls to re-read).
 `quick_response_list_support` is `UNKNOWN` also for a doorbell that holds no list (it
 plays by id only): offer no list there.
 
