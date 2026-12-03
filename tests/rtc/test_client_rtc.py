@@ -17,12 +17,12 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.station_config_support import StationFeature
 from eufy_home_security.devices.support import Support
 from eufy_home_security.events import ConnectionChanged, Event, SecurityEvent
-from eufy_home_security.exceptions import UnsupportedError
+from eufy_home_security.exceptions import DeviceTimeoutError, UnsupportedError
 from eufy_home_security.images import ImageSource
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p.session import CommandOutcome
-from eufy_home_security.p2p.storage_info import parse_storage_info
+from eufy_home_security.p2p.storage_info import parse_disk_list, parse_storage_info
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.link import RtcLink
@@ -339,6 +339,61 @@ async def test_a_webrtc_station_answers_its_storage_query(
     assert info == parse_storage_info(fake.station.storage)
     sent = [json.loads(p.rstrip(b"\0")) for t, _, p in fake.commands if t == 1350]
     assert [(o["cmd"], o["payload"]["cmd"]) for o in sent if o["cmd"] == 1307] == [(1307, 11001)]
+
+
+T8040_SN = "T8040" + RTC_STATION_SN[5:]
+
+
+def _t8040_client(fake: FakeRtcStation, client: Callable[..., EufySecurity]) -> EufySecurity:
+    fake.serial = fake.station.serial = T8040_SN
+    station = station_device(T8040_SN, name="Pro") | {
+        "p2p_license": LICENSE,
+        "signaling_servers": ["127.0.0.1"],
+        "webrtc_sdk_version": "1.0",
+    }
+    return client(
+        FakeCloud(devices=[station], owner_ids={T8040_SN: SYNTHETIC.account_id}), rtc=True
+    )
+
+
+async def test_a_t8040_answers_the_disk_list_query_the_app_sends_it(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    """The storage query of a T8040 is the disk list (1350 / 1307 / 11020, body ``{}``,
+    the request's transaction), and its reply is the station's storage record."""
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        async with asyncio.timeout(10):
+            info = await eufy.stations[T8040_SN].async_get_storage(timeout=5.0)
+    finally:
+        await eufy.async_close()
+
+    assert fake.station.disk_list is not None
+    assert info == parse_disk_list(fake.station.disk_list)
+    assert info.disk is not None
+    sent = [json.loads(p.rstrip(b"\0")) for t, _, p in fake.commands if t == 1350]
+    queries = [o for o in sent if o["cmd"] == 1307]
+    assert [list(o["payload"]) for o in queries] == [["cmd", "version", "body", "transaction"]]
+    payload = queries[0]["payload"]
+    assert (payload["cmd"], payload["version"], payload["body"]) == (11020, 0, {})
+    assert payload["transaction"].isdigit()
+
+
+async def test_a_t8040_that_does_not_answer_ends_the_read_with_a_timeout(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    fake.station.disk_list = None  # the station answers nothing
+    eufy = _t8040_client(fake, client)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        with pytest.raises(DeviceTimeoutError):
+            async with asyncio.timeout(10):
+                await eufy.stations[T8040_SN].async_get_storage(timeout=0.5)
+    finally:
+        await eufy.async_close()
 
 
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])

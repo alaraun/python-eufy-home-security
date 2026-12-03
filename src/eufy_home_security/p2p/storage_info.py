@@ -8,6 +8,10 @@ The eufy app asks each station model its own storage query (:func:`storage_query
   (``move_disk_info``) and the built-in eMMC (``emmc_info``), every size in **MiB**. The
   station also pushes the record unasked (when a format finishes, and as the answer to
   another client's query), so :func:`storage_record` recognises it wherever it arrives.
+- ``1307`` / ``11020`` (:attr:`StorageQuery.DISK_LIST`): ``{"cmd": 1307, "payload":
+  {"cmd": 11020, "version": 0, "body": {}, "transaction"}}``, answered with a ``0x0547``
+  whose ``payload`` carries ``code`` and a ``body`` (an object or a JSON string) listing
+  the station's media in ``disks``, every size in **bytes** (:func:`parse_disk_list`).
 - ``55000`` (:attr:`StorageQuery.HUB_STORAGE`, a HomeBase 2 from firmware 3.3.7.7):
   ``{"cmd": 55000, "payload": {"account_id", "type": 1, "value": 0}}``, answered with a
   ``0x0547`` ``{"cmd": 55000, "hdd_exist", "emmc_status", "usb_status", "payload":
@@ -40,6 +44,8 @@ from ._json import json_int, loads_json
 CMD_STORAGE: Final = 1307
 #: Verb: read the storage record.
 STORAGE_QUERY_INFO: Final = 11001
+#: Verb: read the disk list (``APP_CMD_GET_DISK_INFO``).
+STORAGE_GET_DISK_INFO: Final = 11020
 #: Verb: format a disk (destructive; the library never sends it).
 STORAGE_FORMAT: Final = 11003
 #: The local-medium query (``SDINFO_EX``, ``GET_SD_INFO_EXT``): a bare command frame of
@@ -52,6 +58,8 @@ CMD_HUB_STORAGE: Final = 55000
 HUB_STORAGE_FIRMWARE: Final = "3.3.7.7"
 
 MIB_PER_GIB: Final = 1024
+#: Bytes per MiB (the disk list's sizes are bytes).
+MIB: Final = 1 << 20
 _MAX_MIB: Final = 1 << 40
 """Sizes above this (a zettabyte) are garbage, not a disk."""
 _TEMPERATURE_RANGE: Final = (-40, 150)
@@ -66,6 +74,8 @@ class StorageQuery(StrEnum):
 
     DISK_INFO = "disk_info"
     """``1307`` / ``11001``: the HomeBase 3 family's storage record."""
+    DISK_LIST = "disk_list"
+    """``1307`` / ``11020``: the station's disk list (:func:`parse_disk_list`)."""
     HUB_STORAGE = "hub_storage"
     """``55000``: a HomeBase 2 from firmware :data:`HUB_STORAGE_FIRMWARE`."""
     SD_INFO = "sd_info"
@@ -80,6 +90,8 @@ STORAGE_QUERY_BY_MODEL: Final[Mapping[str, StorageQuery]] = MappingProxyType(
         "T8025": StorageQuery.DISK_INFO,
         "T9000": StorageQuery.DISK_INFO,
         "T8N00": StorageQuery.DISK_INFO,
+        "T7000": StorageQuery.DISK_INFO,
+        "T8040": StorageQuery.DISK_LIST,
         "T8001": StorageQuery.SD_INFO,
         "T8002": StorageQuery.SD_INFO,
         "T8020": StorageQuery.SD_INFO,
@@ -136,6 +148,12 @@ def storage_query(serial: str, firmware: str | None, *, standalone: bool) -> Sto
 def storage_query_payload() -> dict[str, int]:
     """The ``payload`` of a ``1307`` storage read, as the app's handlers send it."""
     return {"cmd": STORAGE_QUERY_INFO, "version": 0, "mChannel": 255}
+
+
+def disk_list_query_payload() -> dict[str, Any]:
+    """The ``payload`` of a ``1307`` disk-list read with no disk named, as the app's
+    handler sends it (the request's ``transaction`` follows as its last member)."""
+    return {"cmd": STORAGE_GET_DISK_INFO, "version": 0, "body": {}}
 
 
 def hub_storage_query_payload(account_id: str) -> dict[str, Any]:
@@ -517,6 +535,63 @@ def parse_storage_info(body: Mapping[str, Any]) -> StorageInfo:
     )
 
 
+#: The disk list's ``type`` of the built-in eMMC.
+DISK_TYPE_EMMC: Final = "EMMC"
+
+
+def _bytes_mib(obj: Mapping[str, Any], key: str) -> int | None:
+    """A size in bytes as whole MiB (rounded down); None when absent or not a size."""
+    value = obj.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or not 0 <= value <= _MAX_MIB * MIB:
+        return None
+    return int(value // MIB)
+
+
+def _list_medium[M: StorageMedium](cls: type[M], entry: Mapping[str, Any]) -> M:
+    """One ``disks`` entry of a disk list as ``cls``; see :func:`parse_disk_list`."""
+    return cls(
+        model=_text(entry, "model"),
+        path=_text(entry, "dev_path"),
+        size_mib=_bytes_mib(entry, "capacity_1024"),
+        nominal_size_mib=_bytes_mib(entry, "capacity_1000"),
+        used_mib=_bytes_mib(entry, "used_size"),
+        system_mib=_bytes_mib(entry, "sys_data_size"),
+        recordings_used_mib=_bytes_mib(entry, "video_data_size"),
+        temperature_c=_int(entry, "temperature", *_TEMPERATURE_RANGE),
+        label=_text(entry, "label"),
+        serial=_text(entry, "serial"),
+    )
+
+
+def parse_disk_list(body: Mapping[str, Any]) -> StorageInfo:
+    """A :class:`StorageInfo` from a disk-list reply's ``body`` (``1307`` / ``11020``);
+    never raises on odd content.
+
+    ``body.disks`` lists the media, each size in bytes (turned into MiB): the entry whose
+    ``type`` is ``"EMMC"`` becomes :attr:`StorageInfo.emmc`, the first other entry
+    :attr:`StorageInfo.disk`, as the app's storage screen reads them. Per medium it fills
+    ``model``, ``path`` (``dev_path``), ``size_mib`` (``capacity_1024``),
+    ``nominal_size_mib`` (``capacity_1000``), ``used_mib`` (``used_size``),
+    ``system_mib`` (``sys_data_size``), ``recordings_used_mib`` (``video_data_size``),
+    ``temperature_c``, ``label`` and ``serial``. The reply has no counterpart for the
+    other fields, which stay None: the record-level figures, ``external`` (a second
+    disk is not reported), and per medium ``disk_type``, ``health``, ``work_status``,
+    ``parted_status`` (its type, health and status are texts), the wear and the station's
+    use percentage, the recordings capacity, the file-system, data-partition and swap
+    figures and the status group.
+    """
+    disks = body.get("disks")
+    entries = [d for d in disks if isinstance(d, Mapping)] if isinstance(disks, list) else []
+    emmc = next((d for d in entries if d.get("type") == DISK_TYPE_EMMC), None)
+    disk = next((d for d in entries if d.get("type") != DISK_TYPE_EMMC), None)
+    return StorageInfo(
+        disk=None if disk is None else _list_medium(DiskInfo, disk),
+        emmc=None if emmc is None else _list_medium(EmmcInfo, emmc),
+    )
+
+
 #: The ``SDINFO_EX`` (1144) response payload: three little-endian ``int32``.
 SD_INFO_LEN: Final = 12
 
@@ -652,3 +727,29 @@ def storage_record(obj: Mapping[str, Any]) -> StorageRecord | None:
     if not isinstance(payload, Mapping) or json_int(payload.get("cmd")) != STORAGE_QUERY_INFO:
         return None
     return StorageRecord(result_code(payload), _object(payload, "body"))
+
+
+def disk_list_record(obj: Mapping[str, Any]) -> StorageRecord | None:
+    """The disk-list reply in a ``0x0547`` JSON object (``1307`` whose ``payload.cmd`` is
+    :data:`STORAGE_GET_DISK_INFO`), or None when it is not one.
+
+    ``payload`` and its ``body`` may each arrive as an object or as a JSON string; a
+    ``body`` that is neither is None. The result code is read as for
+    :func:`storage_record`.
+    """
+    if json_int(obj.get("cmd")) != CMD_STORAGE:
+        return None
+    payload = _json_object(obj.get("payload"))
+    if payload is None or json_int(payload.get("cmd")) != STORAGE_GET_DISK_INFO:
+        return None
+    return StorageRecord(result_code(payload), _json_object(payload.get("body")))
+
+
+def _json_object(value: object) -> Mapping[str, Any] | None:
+    """``value`` as an object: as it is, or parsed from a JSON string; else None."""
+    if isinstance(value, str):
+        try:
+            value = loads_json(value)
+        except ProtocolError:
+            return None
+    return value if isinstance(value, Mapping) else None

@@ -158,7 +158,10 @@ from ..storage_info import (
     CMD_SD_INFO,
     CMD_STORAGE,
     StorageInfo,
+    disk_list_query_payload,
+    disk_list_record,
     hub_storage_query_payload,
+    parse_disk_list,
     parse_hub_storage,
     parse_sd_card_info,
     parse_storage_info,
@@ -2154,6 +2157,28 @@ class StationSession:
 
         return await self._read_storage(
             CMD_STORAGE, lambda _account: storage_query_payload(), parse, timeout, "storage"
+        )
+
+    async def async_get_disk_list(self, *, timeout: float | None = None) -> StorageInfo:
+        """Read the station's disk list (``1307`` / ``11020``), the storage query the app
+        sends a HomeBase 4 class station (:func:`~..storage_info.storage_query`).
+
+        **[declared: app]**, not verified on hardware: the request names no disk (body
+        ``{}``) and the reply's ``body.disks`` becomes a :class:`StorageInfo`
+        (:func:`~..storage_info.parse_disk_list`). Read-only; errors, timeout and the kept
+        :attr:`storage` as for :meth:`async_get_storage`.
+        """
+
+        def parse(obj: Mapping[str, Any]) -> StorageInfo | None:
+            if (record := disk_list_record(obj)) is None:
+                return None
+            _raise_for_code(CMD_STORAGE, record.code)
+            if record.body is None:
+                raise ProtocolError("the disk list carries no body")
+            return parse_disk_list(record.body)
+
+        return await self._read_storage(
+            CMD_STORAGE, lambda _account: disk_list_query_payload(), parse, timeout, "disk list"
         )
 
     async def async_get_hub_storage(self, *, timeout: float | None = None) -> StorageInfo:

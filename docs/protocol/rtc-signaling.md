@@ -381,12 +381,12 @@ supervisor) is the same as over P2P; only the link differs:
   data channel, route 0, sealed as the connection's commands are; the result and the mode
   come back as over P2P. The 1224 station scalar (`scalar=True`) goes as **scalar
   settings** above says.
-- **storage** (T9000, T8N00, T7000): declared (eufy app), not verified on hardware. The
-  query goes as over P2P (the 1350 payload with sub-command 1307 and the 11001 query,
-  header channel 255) on the data channel; the record comes back as a NOTIFY `0x0547`
-  JSON frame on the state channel, as over P2P. The eufy app asks a T8040 a different
-  disk-info query (11020), which the library does not implement: it sends the T8040 the
-  11001 query, whose answer is not known.
+- **storage** (T9000, T8N00, T7000, T8040): declared (eufy app), not verified on
+  hardware. The query goes as over P2P on the data channel, header channel 255: the 1350
+  payload with sub-command 1307 and the 11001 query, and on a T8040 the 11020 disk list
+  the eufy app asks it ([commands.md § Disk
+  list](commands.md#disk-list-1307--11020-declared-app)); the answer comes back as a
+  NOTIFY `0x0547` JSON frame on the state channel, as over P2P.
 - **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
   app writes it on both links: a 1350 command to the station itself names the session's
   `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every

@@ -3965,7 +3965,9 @@ class Station:
 
         Read-only (the app's HDD screen). The query is the one the eufy app sends this
         model (:func:`~..p2p.storage_info.storage_query`, by serial and the listed
-        firmware): the ``1307`` record on the HomeBase 3 family, ``55000`` on a HomeBase 2
+        firmware): the ``1307`` record on the HomeBase 3 family, the ``1307`` / ``11020``
+        disk list on a HomeBase 4 class station (declared, its unknown fields None,
+        :func:`~..p2p.storage_info.parse_disk_list`), ``55000`` on a HomeBase 2
         from firmware 3.3.7.7, and ``SDINFO_EX`` (``1144``) on a standalone camera, an
         older HomeBase 2 and the small HomeBases, which sets
         :attr:`~..p2p.storage_info.StorageInfo.emmc` alone (the device's SD card or eMMC;
@@ -3985,6 +3987,8 @@ class Station:
             )
         if query is StorageQuery.HUB_STORAGE:
             return await self.session.async_get_hub_storage(timeout=timeout)
+        if query is StorageQuery.DISK_LIST:
+            return await self.session.async_get_disk_list(timeout=timeout)
         if query is StorageQuery.NONE:
             raise CommandUnsupportedError(
                 CMD_STORAGE, RECEIPT_NOT_HANDLED, "the eufy app asks this station no storage query"

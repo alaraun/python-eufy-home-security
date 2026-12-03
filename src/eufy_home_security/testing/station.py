@@ -415,6 +415,51 @@ def synthetic_storage_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, An
     }
 
 
+def synthetic_disk_list_body(*, label: str = SYNTHETIC.disk_label) -> dict[str, Any]:
+    """A disk-list reply ``body`` (``1307`` / ``11020``) with synthetic figures in bytes:
+    a 16000 MiB eMMC and the internal 256 GB SSD of :func:`synthetic_storage_body` (the
+    same used figure, 14.16 GiB)."""
+    mib = 1 << 20
+    return {
+        "disks": [
+            {
+                "dev_name": "mmcblk0",
+                "dev_path": "/dev/mmcblk0",
+                "type": "EMMC",
+                "capacity_1024": 16000 * mib,
+                "capacity_1000": 16_000_000_000,
+                "used_size": 3000 * mib,
+                "available_size": 13000 * mib,
+                "sys_data_size": 5000 * mib,
+                "video_data_size": 100 * mib,
+                "health": "normal",
+                "status": "normal",
+            },
+            {
+                "dev_name": "sda",
+                "dev_path": "/dev/sda",
+                "serial": SYNTHETIC.disk_serial,
+                "model": "ExampleSSD256GB",
+                "vendor": "Example",
+                "type": "SSD",
+                "bus_type": "sata",
+                "slot_id": 1,
+                "capacity_1024": 238475 * mib,
+                "capacity_1000": 256_000_000_000,
+                "used_size": 14500 * mib,
+                "available_size": 223975 * mib,
+                "sys_data_size": 13000 * mib,
+                "video_data_size": 1500 * mib,
+                "temperature": 38,
+                "label": label,
+                "health": "normal",
+                "status": "normal",
+                "fs_type": "ext4",
+            },
+        ]
+    }
+
+
 def _record_id(row: dict[str, Any]) -> int | None:
     value = row.get("record_id")
     return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -581,6 +626,9 @@ class FakeStation:
     ignored)."""
     sd_info_queries: int = 0
     """``SDINFO_EX`` frames received."""
+    disk_list: dict[str, Any] | None = field(default_factory=synthetic_disk_list_body)
+    """The ``body`` a disk-list query (``1307`` / ``11020``) is answered with, in the
+    app's reply shape (``payload: {cmd, code, body, transaction}``); None: no answer."""
     storage_reply_code: int = 0
     """``mIntRet`` of the storage reply (non-zero: the body is left out)."""
     storage_reply_cipher: int = FrameCipher.ECB
@@ -1372,8 +1420,22 @@ class FakeStation:
                 cipher=FrameCipher.ECB,
             )
         elif cmd == 1307:
-            if (obj.get("payload") or {}).get("cmd") == 11001:
+            inner = obj.get("payload") or {}
+            if inner.get("cmd") == 11001:
                 self.send_storage(cipher=self.storage_reply_cipher)
+            elif inner.get("cmd") == 11020 and self.disk_list is not None:
+                self.send_json(
+                    FrameType.NOTIFY_PAYLOAD,
+                    {
+                        "cmd": 1307,
+                        "payload": {
+                            "cmd": 11020,
+                            "code": 0,
+                            "body": self.disk_list,
+                            "transaction": inner.get("transaction"),
+                        },
+                    },
+                )
         elif cmd == 55000:
             if self.hub_storage is not None:
                 self.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 55000, **self.hub_storage})

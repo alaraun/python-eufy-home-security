@@ -1288,6 +1288,11 @@ A closed session (`async_close`) never reconnects on its own — build a new
       `emmc_used_percent`. Keep `serial` and `label` out of state and attributes: they
       identify the drive, and the label changes on every format.
     - an external disk (`storage.external`) only when it is not None.
+    - On a **T8040** (served over WebRTC) the record comes from its disk list
+      ([protocol/commands.md](../protocol/commands.md#disk-list-1307--11020-declared-app)):
+      per medium the sizes, `recordings_used_gib`, `temperature_c`, model and path;
+      `wear_percent`, `healthy`, `formatting` and the record-level figures read None
+      there, so the "skip a figure that reads None" rule above covers it.
     - On a **standalone camera** (a T8170, a T817L), `async_get_storage()` reads the
       camera's own medium (its built-in eMMC or its SD card) through its own query and
       returns a `StorageInfo` with only `storage.emmc` set (no `disk`); it **wakes a
@@ -4040,13 +4045,15 @@ the snapshot trigger raise `UnsupportedError` before anything is sent, as does a
 its model's data grades unknown. `station.image_sources(device_sn)` lists `THUMBNAIL`
 alone for its cameras (the history and the station's still ride the data channel), so a
 refresh source picked from it never lands on a refused one. `async_get_storage()` sends
-the 1307 storage query as over P2P and returns the station's record. A setting whose
-write is a scalar (ECB-form) command, of the station or a paired device, goes as its
-body inside the link's seal, as the eufy app sends it. Its guard mode is declared (eufy
-app): the arm goes as the 1350 payload with 1224 over the data channel. The link is
-declared from the eufy app and not verified on hardware: offer it as an experimental
-option, off by default. Without the opt-in or the extra the station is in
-`skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed). With
-the opt-in, `async_station_choices` lists it after the LAN probe but never punches it
-through the P2P rendezvous servers (it has no P2P path). Its loggers are under
-`eufy_home_security.rtc`.
+the storage query the eufy app sends the model (the 1307 record, on a T8040 the 11020
+disk list, whose `StorageInfo` leaves the fields that reply lacks None: [commands.md §
+Disk list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
+station's record. A setting whose write is a scalar (ECB-form) command, of the station
+or a paired device, goes as its body inside the link's seal, as the eufy app sends it.
+Its guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over
+the data channel. The link is declared from the eufy app and not verified on hardware:
+offer it as an experimental option, off by default. Without the opt-in or the extra the
+station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
+needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
+punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
+under `eufy_home_security.rtc`.

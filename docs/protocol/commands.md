@@ -629,7 +629,8 @@ Each station handler of the app builds its own `get_storage_info` request
 
 | station | query |
 |---|---|
-| T8030 (HomeBase 3), T8025, T9000, T8N00 | `1307` / `11001` (this section) |
+| T8030 (HomeBase 3), T8025, T9000, T8N00, T7000 | `1307` / `11001` (this section) |
+| T8040 | `1307` / `11020`, the disk list ([below](#disk-list-1307--11020-declared-app)) |
 | T8010 (HomeBase 2), listed `main_sw_version` ≥ 3.3.7.7 | `55000` ([below](#homebase-2-storage-55000-declared-app)) |
 | T8010 on older firmware, T8001, T8002, T8020, T8023 | `1144` ([below](#a-devices-sd-card-or-emmc-1144-get_sd_info_ext-verified)) |
 | T8024 | none |
@@ -732,6 +733,43 @@ and the rest still parses; `used_mib` is None when one of its terms is. **No dis
 `external` is None unless `move_disk_info` names a path or a size. That rule follows
 the record's shape; a station without an internal disk, and any external disk, have
 not been seen.
+
+### Disk list (1307 / 11020) **[declared: app]**
+
+A T8040's handler asks the disk list (`APP_CMD_GET_DISK_INFO`) instead of the record;
+with no disk named, as the app's storage screen asks it:
+
+```json
+{"cmd": 1350, "mChannel": 255, "payload": {"cmd": 1307,
+ "payload": {"cmd": 11020, "version": 0, "body": {}, "transaction": "<request id>"}}}
+```
+
+The answer is a `0x0547` `{"cmd": 1307, "payload": {"cmd": 11020, "code": 0, "body":
+{"disks": [...]}}}`, `body` an object or a JSON string. Each `disks` entry describes one
+medium with its sizes in **bytes** (`dev_name`, `dev_path`, `serial`, `model`, `type`,
+`bus_type`, `capacity_1024`, `capacity_1000`, `used_size`, `available_size`,
+`sys_data_size`, `video_data_size`, `temperature`, `label`, `health`, `status`, ...).
+`station.async_get_storage()` on a T8040 sends it (the session's `async_get_disk_list()`)
+and returns the same `StorageInfo`, sizes turned into MiB (rounded down): the entry whose
+`type` is `EMMC` is `emmc`, the first other entry `disk`.
+
+| `StorageMedium` field | from a `disks` entry |
+|---|---|
+| `model`, `path`, `label`, `serial` | `model`, `dev_path`, `label`, `serial` |
+| `size_mib`, `nominal_size_mib` | `capacity_1024`, `capacity_1000` |
+| `used_mib`, `system_mib`, `recordings_used_mib` | `used_size`, `sys_data_size`, `video_data_size` |
+| `temperature_c` | `temperature` |
+
+Unknown (None) on this form, as the reply has no counterpart: the record-level
+`storage_days`, `storage_events`, `continuous_video_hours`, `format_transaction`,
+`format_error`, `body_version` and `external` (a second disk is not reported), and per
+medium `disk_type`, `health`, `work_status` and `parted_status` (the entry's type,
+health and status are texts the library does not grade), `wear_percent`,
+`station_used_percent`, `recordings_capacity_mib`, `filesystem_used_mib`,
+`data_partition_mib`, `swap_mib` and `status_group`; so `healthy`, `formatting` and
+`ready` read None. A non-zero `code` raises `CommandRejectedError`, a reply without a
+`body` `ProtocolError`, silence `DeviceTimeoutError` after `STORAGE_TIMEOUT`, as for the
+record. Not verified on hardware.
 
 ### HomeBase 2 storage (55000) **[declared: app]**
 
