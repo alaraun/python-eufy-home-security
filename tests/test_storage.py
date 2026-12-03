@@ -724,6 +724,28 @@ def lock_param(param_id: int, value: str, at: float | None) -> dict[str, Any]:
     )
 
 
+@pytest.mark.parametrize(
+    "fetched",
+    [
+        pytest.param({}, id="no-params"),
+        pytest.param({"params": []}, id="empty-params"),
+        pytest.param({"params": [lock_param(1912, "3", 9.0)]}, id="other-params-only"),
+    ],
+)
+async def test_a_fetched_entry_without_the_kept_parameter_keeps_it(
+    fetched: dict[str, Any],
+) -> None:
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201}])
+    assert cache.set_device_param(lock_sn, 6000, "4", 1.0)
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201} | fetched])
+    assert cache.cached_devices() == [
+        {"device_sn": lock_sn, "device_type": 201, "params": [lock_param(6000, "4", 1.0)]}
+    ]
+
+
 async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -> None:
     """A parameter the client keeps for a cached device (a lock's state) is stored with its
     entry (only the parameter fields), survives a reload, reads as one of the entry's
