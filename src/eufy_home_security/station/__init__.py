@@ -1729,6 +1729,7 @@ class Station:
         new = {d.device_sn: d for d in sub_devices}
         self.sub_devices = tuple(sub_devices)
         self.session.expect_channels = self.channels
+        self._alarms.recheck_managed_bindings()
         kept = new.keys() & old.keys()
         event = DevicesChanged(
             station_sn=self.serial,
@@ -1758,6 +1759,7 @@ class Station:
             self._garage.on_param(event)
         # Preserve activity baselines on idle closes; reset PTZ on any disconnect.
         if isinstance(event, ConnectionChanged) and not event.connected:
+            self._alarms.recheck_managed_bindings()
             if event.cause is not DisconnectCause.IDLE:
                 self._activity.reopen()
             for device_sn in list(self._ptz.zooms):
@@ -1786,7 +1788,10 @@ class Station:
         """Close the session; forget the device-siren states and cancel their expiry and
         the held garage doors' and locks' expiry."""
         try:
-            await self.session.async_close()
+            try:
+                await self._alarms.close_managed_alarms()
+            finally:
+                await self.session.async_close()
         finally:
             await self._activity.close()
             self._garage.close()

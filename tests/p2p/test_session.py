@@ -6972,3 +6972,260 @@ async def test_station_family_selects_recording_route_even_for_zxvideo(
     finally:
         await session.async_close()
         fake.stop()
+
+
+async def test_guarded_alarm_uses_existing_connection(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+    receipts: list[bool] = []
+    guards: list[bool] = []
+
+    async def forbidden_connect() -> None:
+        raise AssertionError("guarded alarm attempted to connect")
+
+    def before_send() -> None:
+        guards.append(session._op_lock.locked())
+
+    try:
+        await session.async_connect()
+        generation = session.link_generation
+        monkeypatch.setattr(session, "async_connect", forbidden_connect)
+
+        outcome = await session.async_send_alarm(
+            1826,
+            {},
+            channel=3,
+            on=True,
+            receipt_result=True,
+            expected_link_generation=generation,
+            before_send=before_send,
+            on_receipt=lambda: receipts.append(True),
+        )
+
+        assert outcome is CommandOutcome.DELIVERED
+        assert guards == [True]
+        assert receipts == [True]
+        assert session.link_generation == generation
+        assert [o["cmd"] for o in station.received] == [1826]
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_refuses_disconnected_session(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+
+    async def forbidden_connect() -> None:
+        raise AssertionError("guarded alarm attempted to connect")
+
+    monkeypatch.setattr(session, "async_connect", forbidden_connect)
+
+    try:
+        with pytest.raises(StationUnreachableError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                expected_link_generation=session.link_generation,
+            )
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_refuses_old_generation(station: FakeStation) -> None:
+    session = make_session(station, Provider(station))
+
+    try:
+        await session.async_connect()
+
+        with pytest.raises(StationUnreachableError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                expected_link_generation=session.link_generation + 1,
+            )
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_checks_stop_under_command_lock(
+    station: FakeStation,
+) -> None:
+    session = make_session(station, Provider(station))
+    stopped = False
+
+    def before_send() -> None:
+        assert session._op_lock.locked()
+        if stopped:
+            raise RuntimeError("synthetic stop requested")
+
+    try:
+        await session.async_connect()
+
+        async with session._op_lock:
+            task = asyncio.create_task(
+                session.async_send_alarm(
+                    1826,
+                    {},
+                    channel=3,
+                    on=True,
+                    receipt_result=True,
+                    expected_link_generation=session.link_generation,
+                    before_send=before_send,
+                )
+            )
+
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert station.received == []
+            stopped = True
+
+        with pytest.raises(RuntimeError, match="stop requested"):
+            await task
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_rechecks_generation_under_lock(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+
+    try:
+        await session.async_connect()
+        generation = session.link_generation
+
+        with monkeypatch.context() as patch:
+            async with session._op_lock:
+                task = asyncio.create_task(
+                    session.async_send_alarm(
+                        1826,
+                        {},
+                        channel=3,
+                        on=True,
+                        receipt_result=True,
+                        expected_link_generation=generation,
+                    )
+                )
+
+                await asyncio.sleep(0)
+                assert not task.done()
+
+                patch.setattr(
+                    StationSession,
+                    "link_generation",
+                    property(lambda _: generation + 1),
+                )
+
+            with pytest.raises(StationUnreachableError):
+                await task
+
+        assert station.received == []
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_does_not_resend_unanswered_command(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+    station.unanswered_commands.add(1826)
+
+    monkeypatch.setattr(session_module, "COMMAND_RESEND_AFTER", 0.05)
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+
+    try:
+        await session.async_connect()
+
+        monkeypatch.setattr(type(session._link), "acked", lambda *_: False)
+
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                timeout=0.2,
+                expected_link_generation=session.link_generation,
+            )
+
+        assert [o["cmd"] for o in station.received] == [1826]
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_preserves_rejection_receipt(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.8)
+    station.unhandled_commands.add(1826)
+    station.rejection_delay = 0.3
+
+    try:
+        await session.async_connect()
+
+        with pytest.raises(CommandUnsupportedError):
+            await session.async_send_alarm(
+                1826,
+                {},
+                channel=3,
+                on=True,
+                receipt_result=True,
+                timeout=0.1,
+                expected_link_generation=session.link_generation,
+            )
+
+        assert [o["cmd"] for o in station.received] == [1826]
+    finally:
+        await session.async_close()
+
+
+async def test_guarded_alarm_does_not_take_state_frame_as_receipt(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make_session(station, Provider(station))
+    station.unanswered_commands.add(1871)
+
+    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+
+    try:
+        await session.async_connect()
+
+        task = asyncio.create_task(
+            session.async_send_alarm(
+                1871,
+                {},
+                channel=3,
+                on=False,
+                receipt_result=True,
+                timeout=0.2,
+                expected_link_generation=session.link_generation,
+            )
+        )
+
+        await wait_until(lambda: bool(station.received))
+
+        station.send_alarm_frame(1202, 0, 0, channel=3)
+
+        with pytest.raises(CommandNotAppliedError):
+            await task
+
+        assert [o["cmd"] for o in station.received] == [1871]
+    finally:
+        await session.async_close()

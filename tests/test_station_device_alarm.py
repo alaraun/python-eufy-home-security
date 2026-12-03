@@ -23,7 +23,9 @@ from eufy_home_security.exceptions import (
     AccountRejectedError,
     CommandNotAppliedError,
     CommandRejectedError,
+    DeviceBusyError,
     DeviceTimeoutError,
+    StationUnreachableError,
     UnsupportedError,
 )
 from eufy_home_security.p2p import session as session_module
@@ -1558,3 +1560,701 @@ async def test_a_failing_expiry_is_logged_with_the_siren_off(
         station._alarms._expire_siren(CHANNEL)
     assert station._alarms.sirens[CHANNEL] is False
     assert "siren expiry on channel 3 failed" in caplog.text
+
+
+async def test_managed_alarm_bridge_uses_generated_native_requests(
+    siren: Station, fake: FakeStation
+) -> None:
+    await siren.session.async_connect()
+
+    operation = siren._alarms._new_managed_alarm(
+        CAMERA.device_sn,
+        duration=0.1,
+    )
+
+    async with asyncio.timeout(3):
+        await operation.run()
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert fake.received_header_channels == [CHANNEL, CHANNEL]
+    assert _accessory_bodies(fake, 1826) == [_accessory_alarm(1826)]
+    assert _accessory_bodies(fake, 1871) == [_accessory_alarm(1871)]
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+    assert not siren._alarms.alarm_tests
+    assert not siren._alarms.siren_expiry
+
+
+async def test_managed_alarm_bridge_preserves_native_state_but_ignores_off_for_schedule(
+    siren: Station, fake: FakeStation
+) -> None:
+    await siren.session.async_connect()
+
+    operation = siren._alarms._new_managed_alarm(
+        CAMERA.device_sn,
+        duration=10.0,
+    )
+
+    task = asyncio.create_task(operation.run())
+
+    try:
+        async with asyncio.timeout(8):
+            await _until(lambda: siren.device_alarm_on(CAMERA.device_sn) is True)
+
+            await _frames(siren, fake, (SIREN, 0, 0, CHANNEL))
+
+            assert siren.device_alarm_on(CAMERA.device_sn) is False
+            assert not task.done()
+
+            while len(fake.received) < 2:
+                await asyncio.sleep(0.01)
+
+            assert [obj["cmd"] for obj in fake.received] == [1826, 1826]
+    finally:
+        operation.request_stop()
+        await asyncio.wait_for(task, 3)
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1826, 1871]
+    assert siren.device_alarm_on(CAMERA.device_sn) is False
+
+
+async def test_managed_alarm_bridge_refuses_camera_and_homebase(
+    station: Station, fake: FakeStation
+) -> None:
+    for device_sn in (CAMERA.device_sn, HB3.device_sn):
+        with pytest.raises(UnsupportedError, match="accessory alarm test"):
+            station._alarms._new_managed_alarm(device_sn)
+
+    assert fake.received == []
+
+
+async def test_managed_alarm_bridge_requires_existing_connection(
+    siren: Station, fake: FakeStation
+) -> None:
+    with pytest.raises(StationUnreachableError, match="existing connection"):
+        siren._alarms._new_managed_alarm(CAMERA.device_sn)
+
+    assert fake.received == []
+    assert not siren.session.connected
+
+
+async def test_managed_alarm_bridge_refuses_ambiguous_binding(
+    fake: FakeStation,
+) -> None:
+    other = dataclasses.replace(
+        CAMERA,
+        device_sn=SYNTHETIC.camera_sn[:-1] + "1",
+    )
+    assert other.device_sn != CAMERA.device_sn
+
+    station = _station(fake, [_camera("T8970"), other])
+
+    try:
+        await station.session.async_connect()
+
+        with pytest.raises(UnsupportedError, match="unambiguous"):
+            station._alarms._new_managed_alarm(CAMERA.device_sn)
+
+        assert fake.received == []
+    finally:
+        await station.async_close()
+
+
+async def test_managed_alarm_bridge_rechecks_binding_under_lock(
+    siren: Station, fake: FakeStation
+) -> None:
+    await siren.session.async_connect()
+
+    operation = siren._alarms._new_managed_alarm(
+        CAMERA.device_sn,
+        duration=10.0,
+    )
+
+    async with siren.session._op_lock:
+        task = asyncio.create_task(operation.run())
+        await asyncio.sleep(0)
+
+        assert not task.done()
+        assert fake.received == []
+
+        siren.update_sub_devices(
+            [
+                dataclasses.replace(_camera("T8970"), channel=CHANNEL + 1),
+            ]
+        )
+
+    await asyncio.wait_for(task, 3)
+
+    assert fake.received == []
+
+
+async def test_managed_alarm_bridge_does_not_apply_receipt_to_moved_device(
+    siren: Station, fake: FakeStation
+) -> None:
+    await siren.session.async_connect()
+    fake.unanswered_commands.add(1826)
+
+    operation = siren._alarms._new_managed_alarm(
+        CAMERA.device_sn,
+        duration=10.0,
+        timeout=2.0,
+    )
+
+    task = asyncio.create_task(operation.run())
+
+    try:
+        async with asyncio.timeout(3):
+            while not fake.received:
+                await asyncio.sleep(0.01)
+
+            siren.update_sub_devices(
+                [
+                    dataclasses.replace(_camera("T8970"), channel=CHANNEL + 1),
+                ]
+            )
+
+            fake.send_receipt(
+                FrameType.CMD_TRANSFER,
+                0,
+                dev_type=CHANNEL,
+            )
+    finally:
+        operation.request_stop()
+        await asyncio.wait_for(task, 3)
+
+    assert [obj["cmd"] for obj in fake.received] == [1826]
+    assert CHANNEL not in siren._alarms.sirens
+    assert not siren._alarms.alarm_tests
+    assert siren.device_alarm_on(CAMERA.device_sn) is None
+
+
+async def test_managed_alarm_owner_duplicate_requests_share_operation(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    first = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+        assert alarms.managed_alarm_running(sn)
+
+        duplicate = asyncio.create_task(alarms.run_managed_alarm(sn, duration=30.0))
+        await asyncio.sleep(0)
+
+        assert len(alarms._managed) == 1
+        assert not duplicate.done()
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+
+        assert await alarms.stop_managed_alarm(sn) is True
+        await asyncio.gather(first, duplicate)
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await first
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_owner_cancelled_waiter_does_not_cancel_receipt(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+    fake.unanswered_commands.add(1826)
+
+    caller = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0, timeout=2.0))
+
+    try:
+        await _until(lambda: bool(fake.received))
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        assert alarms.managed_alarm_running(sn)
+
+        stopping = asyncio.create_task(alarms.stop_managed_alarm(sn))
+        await asyncio.sleep(0)
+
+        assert not stopping.done()
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+
+        fake.send_receipt(
+            FrameType.CMD_TRANSFER,
+            0,
+            dev_type=CHANNEL,
+        )
+
+        assert await asyncio.wait_for(stopping, 3) is True
+    finally:
+        await alarms.stop_managed_alarm(sn)
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_owner_duplicate_stop_shares_cleanup(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+    fake.unanswered_commands.add(1871)
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0, timeout=2.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        first = asyncio.create_task(alarms.stop_managed_alarm(sn))
+        await _until(lambda: len(fake.received) == 2)
+
+        second = asyncio.create_task(alarms.stop_managed_alarm(sn))
+        await asyncio.sleep(0)
+
+        assert alarms.managed_alarm_running(sn)
+        assert not first.done()
+        assert not second.done()
+        assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+        fake.send_receipt(
+            FrameType.CMD_TRANSFER,
+            0,
+            dev_type=CHANNEL,
+        )
+
+        results = await asyncio.wait_for(
+            asyncio.gather(first, second),
+            3,
+        )
+
+        assert results[0] is True
+        assert results[1] is True
+        await running
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_owner_state_is_independent_of_native_off(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+        await _frames(siren, fake, (SIREN, 0, 0, CHANNEL))
+
+        assert siren.device_alarm_on(sn) is False
+        assert alarms.managed_alarm_running(sn)
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert not alarms.managed_alarm_running(sn)
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+
+async def test_managed_alarm_owner_releases_failed_operation(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+    fake.refused_commands[1826] = -1
+
+    with pytest.raises(CommandRejectedError):
+        await alarms.run_managed_alarm(sn, duration=0.1)
+
+    assert not alarms.managed_alarm_running(sn)
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+    fake.refused_commands.pop(1826)
+
+    await alarms.run_managed_alarm(sn, duration=0.1)
+
+    assert not alarms.managed_alarm_running(sn)
+    assert [obj["cmd"] for obj in fake.received] == [
+        1826,
+        1871,
+        1826,
+        1871,
+    ]
+
+
+async def test_managed_alarm_owner_idle_stop_sends_nothing(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+
+    assert not alarms.managed_alarm_running(sn)
+    assert await alarms.stop_managed_alarm(sn) is False
+    assert fake.received == []
+    assert not siren.session.connected
+
+
+async def test_managed_alarm_lifecycle_move_and_return_is_permanent(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    original = _camera("T8970")
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        # Both changes happen before the scheduler can run again.
+        siren.update_sub_devices(
+            [
+                dataclasses.replace(original, channel=CHANNEL + 1),
+            ]
+        )
+        siren.update_sub_devices([original])
+
+        await asyncio.wait_for(asyncio.shield(running), 2)
+
+        assert not alarms.managed_alarm_running(sn)
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+
+async def test_managed_alarm_lifecycle_firmware_change_invalidates(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        siren.update_sub_devices(
+            [
+                dataclasses.replace(
+                    _camera("T8970"),
+                    main_sw_version="9.8.7.6",
+                ),
+            ]
+        )
+
+        await asyncio.wait_for(asyncio.shield(running), 2)
+
+        assert not alarms.managed_alarm_running(sn)
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+
+async def test_managed_alarm_lifecycle_unrelated_device_change_keeps_operation(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        other = dataclasses.replace(
+            CAMERA,
+            device_sn=SYNTHETIC.camera_sn[:-1] + "1",
+            channel=CHANNEL + 1,
+        )
+
+        siren.update_sub_devices([_camera("T8970"), other])
+        await asyncio.sleep(0)
+
+        assert alarms.managed_alarm_running(sn)
+        assert not running.done()
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+
+async def test_managed_alarm_lifecycle_disconnect_ends_operation(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        # Closing the transport directly simulates the link becoming
+        # unavailable without the Station's managed shutdown drain.
+        await siren.session.async_close()
+
+        await asyncio.wait_for(asyncio.shield(running), 5)
+
+        assert not alarms.managed_alarm_running(sn)
+        assert not siren.session.connected
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+
+async def test_managed_alarm_lifecycle_station_close_drains_cleanup(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    fake.unanswered_commands.add(1871)
+
+    def link_connected() -> bool:
+        return siren.session.connected
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0, timeout=2.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        closing = asyncio.create_task(siren.async_close())
+
+        try:
+            await _until(lambda: len(fake.received) == 2)
+
+            assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+            assert link_connected()
+            assert not closing.done()
+            assert alarms.managed_alarm_running(sn)
+
+            with pytest.raises(StationUnreachableError, match="closing"):
+                await alarms.run_managed_alarm(sn)
+
+        finally:
+            fake.send_receipt(
+                FrameType.CMD_TRANSFER,
+                0,
+                dev_type=CHANNEL,
+            )
+            await asyncio.wait_for(asyncio.shield(closing), 3)
+
+        await running
+
+        assert not link_connected()
+        assert not alarms.managed_alarm_running(sn)
+        assert not siren._alarms.siren_expiry
+
+        with pytest.raises(StationUnreachableError, match="closing"):
+            await alarms.run_managed_alarm(sn)
+
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+
+async def test_managed_alarm_coordination_native_start_busy_and_stop_shared(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        with pytest.raises(DeviceBusyError, match="managed sound"):
+            await siren.async_trigger_device_alarm(sn)
+
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+
+        outcome = await siren.async_stop_device_alarm(sn)
+
+        assert outcome is CommandOutcome.DELIVERED
+        await running
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_coordination_native_request_blocks_managed_start(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+    fake.unanswered_commands.add(1826)
+
+    native = asyncio.create_task(siren.async_trigger_device_alarm(sn, timeout=2.0))
+
+    try:
+        await _until(lambda: bool(fake.received))
+
+        with pytest.raises(DeviceBusyError, match="native alarm request"):
+            await alarms.run_managed_alarm(sn, duration=0.1)
+
+        assert not alarms.managed_alarm_running(sn)
+        assert [obj["cmd"] for obj in fake.received] == [1826]
+    finally:
+        fake.send_receipt(
+            FrameType.CMD_TRANSFER,
+            0,
+            dev_type=CHANNEL,
+        )
+        await asyncio.wait_for(native, 3)
+
+    assert native.result() is CommandOutcome.DELIVERED
+    assert not alarms._native_alarm_calls
+
+    await siren.async_stop_device_alarm(sn)
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+
+async def test_managed_alarm_coordination_native_stop_before_first_start(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await asyncio.sleep(0)
+
+        assert alarms.managed_alarm_running(sn)
+        assert fake.received == []
+
+        outcome = await siren.async_stop_device_alarm(sn)
+
+        assert outcome is CommandOutcome.DELIVERED
+        await running
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1871]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_coordination_concurrent_native_stops_share_outcome(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+    fake.unanswered_commands.add(1871)
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0, timeout=2.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        first = asyncio.create_task(siren.async_stop_device_alarm(sn))
+        await _until(lambda: len(fake.received) == 2)
+
+        second = asyncio.create_task(siren.async_stop_device_alarm(sn))
+        await asyncio.sleep(0)
+
+        assert not first.done()
+        assert not second.done()
+        assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+
+        fake.send_receipt(
+            FrameType.CMD_TRANSFER,
+            0,
+            dev_type=CHANNEL,
+        )
+
+        results = await asyncio.wait_for(asyncio.gather(first, second), 3)
+
+        assert results[0] is CommandOutcome.DELIVERED
+        assert results[1] is CommandOutcome.DELIVERED
+        await running
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_coordination_native_stop_refuses_obsolete_binding(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    try:
+        await _until(lambda: siren.device_alarm_on(sn) is True)
+
+        siren.update_sub_devices(
+            [
+                dataclasses.replace(_camera("T8970"), channel=CHANNEL + 1),
+            ]
+        )
+
+        with pytest.raises(StationUnreachableError, match="without a confirmed"):
+            await siren.async_stop_device_alarm(sn)
+
+        await running
+    finally:
+        await alarms.stop_managed_alarm(sn)
+        await running
+
+    assert [obj["cmd"] for obj in fake.received] == [1826]
+    assert not alarms.managed_alarm_running(sn)
+
+
+async def test_managed_alarm_coordination_native_stop_propagates_rejection(
+    siren: Station, fake: FakeStation
+) -> None:
+    sn = CAMERA.device_sn
+    alarms = siren._alarms
+    await siren.session.async_connect()
+    fake.refused_commands[1871] = -1
+
+    running = asyncio.create_task(alarms.run_managed_alarm(sn, duration=10.0))
+
+    await _until(lambda: siren.device_alarm_on(sn) is True)
+
+    with pytest.raises(CommandRejectedError) as stopped:
+        await siren.async_stop_device_alarm(sn)
+
+    with pytest.raises(CommandRejectedError) as completed:
+        await running
+
+    assert stopped.value.command == 1871
+    assert completed.value.command == 1871
+    assert [obj["cmd"] for obj in fake.received] == [1826, 1871]
+    assert not alarms.managed_alarm_running(sn)

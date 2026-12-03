@@ -1421,6 +1421,32 @@ class StationSession:
         receipt = self._decode_receipt(inbound.channel, inbound.frame)
         return None if receipt is None else receipt[0]
 
+    def _require_command_generation(self, generation: int | None) -> None:
+        """Refuse a guarded command on a closed, lost or replaced connection."""
+        if generation is not None:
+            self._raise_if_closed()
+            if not self.connected or self.link_generation != generation:
+                raise StationUnreachableError("command connection is no longer current")
+
+    async def _prepare_command_connection(
+        self,
+        expected_link_generation: int | None,
+        *,
+        receipt_result: bool,
+        confirm: Callable[[], asyncio.Future[Any]] | None,
+        before_send: Callable[[], None] | None,
+    ) -> None:
+        """Connect normally, or validate a guarded request on its original link."""
+        if before_send is not None and expected_link_generation is None:
+            raise ValueError("before_send requires a connection generation")
+
+        if expected_link_generation is None:
+            await self.async_connect()
+        else:
+            if not receipt_result or confirm is not None:
+                raise ValueError("guarded commands require receipt_result without confirm")
+            self._require_command_generation(expected_link_generation)
+
     async def async_send_command(
         self,
         command: int,
@@ -1434,6 +1460,8 @@ class StationSession:
         transaction_on_bean: bool = False,
         receipt_result: bool = False,
         on_receipt: Callable[[], None] | None = None,
+        expected_link_generation: int | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> CommandOutcome:
         """Send a GCM command object and report how far it got.
 
@@ -1478,9 +1506,22 @@ class StationSession:
         ends the wait, before the caller resumes, so it also runs when the call is cancelled after
         the station took the request; an error it raises is logged and the receipt still ends the
         wait.
+
+        A guarded command supplies ``expected_link_generation`` and optionally
+        ``before_send``. It uses only that open connection, checks the generation
+        under the command lock, and calls the guard immediately before sending.
+        It is not resent. The normal receipt wait is retained, including the
+        wait for a late rejection. Guarded commands require ``receipt_result``
+        without a frame-based ``confirm``.
         """
+        await self._prepare_command_connection(
+            expected_link_generation,
+            receipt_result=receipt_result,
+            confirm=confirm,
+            before_send=before_send,
+        )
+
         timeout = _or(timeout, COMMAND_TIMEOUT)
-        await self.async_connect()
         creds = self._require_creds()
         target = self._command_channel if channel == STATION_CHANNEL else channel
         body = device_msg(
@@ -1526,6 +1567,7 @@ class StationSession:
             return True
 
         async with self._op("command"):
+            self._require_command_generation(expected_link_generation)
             _LOGGER.debug(
                 "%s: cmd %d ch%d value3=%d / %s",
                 self._log_name,
@@ -1545,6 +1587,8 @@ class StationSession:
                 if confirm is not None:
                     confirmed = confirm()
                     confirmed.add_done_callback(settle)
+                if before_send is not None:
+                    before_send()
                 indices = [self._send_secure(body, dev_type=target)]
                 started = time.monotonic()
                 clock, label = _StallClock(), f"cmd {command}"
@@ -1556,7 +1600,8 @@ class StationSession:
                     event=receipt,
                 )
                 if (
-                    self._resends_commands()
+                    expected_link_generation is None
+                    and self._resends_commands()
                     and not waiter.future.done()
                     and not receipt.is_set()
                     and not self._link.acked(indices)
@@ -1759,6 +1804,8 @@ class StationSession:
         timeout: float | None = None,
         receipt_result: bool = False,
         on_receipt: Callable[[], None] | None = None,
+        expected_link_generation: int | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> CommandOutcome:
         """Start (``on``) or stop an alarm: ``command`` with ``payload`` on ``channel``; a
         payload value equal to :data:`~..devices.device_alarm.USER_NAME_SLOT` is the
@@ -1780,7 +1827,31 @@ class StationSession:
         ``receipt_result`` and ``on_receipt`` are passed on to :meth:`async_send_command`; with
         ``receipt_result`` its ``DELIVERED`` (receipt code 0, the app's result for this request)
         returns at once, without waiting for the frame.
+
+        Supplying ``expected_link_generation`` selects the guarded receipt
+        path for a managed alarm request: no reconnect, no resend, and no
+        completion from an intervening alarm state frame.
         """
+        if before_send is not None and expected_link_generation is None:
+            raise ValueError("before_send requires a connection generation")
+
+        if expected_link_generation is not None:
+            if not receipt_result:
+                raise ValueError("guarded alarms require receipt_result")
+            self._require_command_generation(expected_link_generation)
+            creds = self._require_creds()
+            body = {k: creds.user_name if v == USER_NAME_SLOT else v for k, v in payload.items()}
+            return await self.async_send_command(
+                command,
+                channel=channel,
+                payload=body,
+                timeout=timeout,
+                receipt_result=True,
+                on_receipt=on_receipt,
+                expected_link_generation=expected_link_generation,
+                before_send=before_send,
+            )
+
         await self.async_connect()
         creds = self._require_creds()
         body = {k: creds.user_name if v == USER_NAME_SLOT else v for k, v in payload.items()}
