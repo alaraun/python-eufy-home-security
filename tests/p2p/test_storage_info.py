@@ -10,6 +10,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from eufy_home_security.exceptions import ProtocolError
+from eufy_home_security.p2p.messages import device_msg
 from eufy_home_security.p2p.storage_info import (
     CMD_HUB_STORAGE,
     CMD_SD_INFO,
@@ -88,6 +89,19 @@ def test_the_disk_list_query_is_the_apps() -> None:
     assert STORAGE_GET_DISK_INFO == 11020
     assert disk_list_query_payload() == {"cmd": 11020, "version": 0, "body": {}}
     assert list(disk_list_query_payload()) == ["cmd", "version", "body"]
+
+
+def test_the_disk_list_query_goes_on_the_wire_in_the_apps_form() -> None:
+    """The command object the app's request client builds from the handler's params:
+    the station channel, the params as the payload, the request id as their last
+    member (a vector built independently from the app's handler)."""
+    wire = device_msg(
+        "ACC", CMD_STORAGE, disk_list_query_payload(), channel=255, transaction="1700000000000"
+    )
+    assert wire == (
+        b'{"account_id":"ACC","cmd":1307,"mChannel":255,"mValue3":0,'
+        b'"payload":{"cmd":11020,"version":0,"body":{},"transaction":"1700000000000"}}'
+    )
 
 
 @pytest.mark.parametrize("as_text", [False, True], ids=["object", "json-text"])
