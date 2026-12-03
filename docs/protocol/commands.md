@@ -1417,16 +1417,19 @@ tested on sends 1152.
 The library answers the same way, on the link the ping came on:
 
 - Through the command lock, as any command, so the answer's result binds to it and never
-  to another command's. A command in progress delays the answer by at most its own
-  timeout; an answer without a result holds the lock for the command timeout (6 s).
+  to another command's. The commands queued before it delay the answer, each by at most its
+  own timeout; an answer without a result holds the lock for the command timeout (6 s).
 - At most one answer in flight: pings that arrive before an answer goes out share it, and a
   ping that arrives after it gets one more answer, once the first one ends.
-- It never connects. A link that goes (a teardown, a loss, `async_close`) ends an answer in
+- It never connects. A ping that comes during the handshake (with the CONN_INIT answer,
+  while the credentials load) is answered once the session is up, and dropped when that
+  connect fails. A link that goes (a teardown, a loss, `async_close`) ends an answer in
   flight or owed. For an on-demand station the answers are not use: the idle close still
   closes a session the station keeps pinging.
 - A failure (no result, a refusal, a link gone before the send) is not raised: it is counted
-  and logged at DEBUG, once per 5 minutes per error class (`device ping answer failed:
-  CommandNotAppliedError: …`).
+  and logged at DEBUG, once per 5 minutes per error class (`device ping answer taken without
+  a result` for an answer the station acknowledged without a result, `device ping answer
+  failed: <error class>: …` for the others).
 - `SessionStats.device_pings_received` counts the pings, `device_pings_answered` the
   answers taken with result 0, `device_ping_answers_failed` the failed ones.
 

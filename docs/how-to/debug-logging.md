@@ -240,9 +240,10 @@ logger:
 - `parameter probe unanswered in Ns; re-establishing` is the liveness check doing its
   job: the link was up but the encrypted session was not.
 - `rx frame 0x0480 ch2` about every 25 s is a station's device ping (a T8420's); the client
-  answers each with `tx ECB scalar cmd 1152 value 0 ch0`. `device ping answer failed:
-  <error class>: …` (`p2p.session`, DEBUG, once per 5 minutes per error class) is an answer
-  without a result or one the link took down; `stats()` counts pings, answers and failures
+  answers them with `tx ECB scalar cmd 1152 value 0 ch0`. `device ping answer taken without
+  a result` is an answer the station acknowledged without a result, `device ping answer
+  failed: <error class>: …` one it refused or the link took down (`p2p.session`, DEBUG, once
+  per 5 minutes per error class); `stats()` counts pings, answers and failures
   ([commands.md § Device ping](../protocol/commands.md#device-ping-1152-declared-app)).
 - `Unexpected message ID "<n>" in on_subscribe callback` (ERROR with a `KeyError`
   traceback, from `aiomqtt`'s `mqtt` logger; `on_unsubscribe` likewise) right after an

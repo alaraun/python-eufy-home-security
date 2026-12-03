@@ -988,7 +988,7 @@ loop keeps the session (measured on a HomeBase 3 for holds up to 25 s; the threa
 60 s without the loop), and a keepalive check that ends 2 s or more late logs `the event loop
 was held` at DEBUG ([p2p-transport.md](../protocol/p2p-transport.md#keepalive-and-liveness)).
 A station that pings the client (frame 1152, a T8420) closes a session that leaves three pings
-unanswered; the library answers each as the eufy app does, and `stats()` carries
+unanswered; the library answers them as the eufy app does, and `stats()` carries
 `device_pings_received`, `device_pings_answered` and `device_ping_answers_failed`
 ([commands.md § Device ping](../protocol/commands.md#device-ping-1152-declared-app)).
 `link_silent` is 15 s without a
