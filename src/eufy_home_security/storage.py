@@ -657,13 +657,13 @@ class SessionCache:
     def set_device_param(
         self, device_sn: str, param_id: int, value: str, updated_at: float | None
     ) -> bool:
-        """Keep one parameter of the cached entry of ``device_sn`` (``param_type``,
-        ``param_value`` and ``update_time`` only), replacing the one of that id it keeps:
-        the client's newest reading of a value the cached entry does not carry otherwise (a
-        lock no station serves, its lock state). :meth:`cached_devices` reads it as one of
-        the entry's ``params``; a fetched list (:meth:`set_devices`) keeps it while the
-        device is listed, replaced by the list's own when that is at least as new. Returns whether it changed anything: False also without a cached entry for
-        ``device_sn``."""
+        """Keep one parameter of the cached entry of ``device_sn`` (``param_type``, ``param_value``
+        and ``update_time`` only), replacing the one of that id it keeps: the client's newest
+        reading of a value the cached entry does not carry otherwise (a lock no station serves, its
+        lock state). :meth:`cached_devices` reads it as one of the entry's ``params``; a fetched
+        list (:meth:`set_devices`) keeps it while the device is listed, replaced by the list's own
+        when that is at least as new. Returns whether it changed anything: False also without a
+        cached entry for ``device_sn``."""
         entries = self._doc.get("devices")
         listed = entries if isinstance(entries, list) else []
         entry = next(

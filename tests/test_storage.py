@@ -852,6 +852,41 @@ async def test_an_own_parameter_with_no_integer_id_stays_beside_a_kept_one() -> 
     assert entry["params"] == [odd, lock_param(1101, "90", 5.0)]
 
 
+def _kept_store(serial: str, kept: list[dict[str, object]], device_type: int = 201) -> MemoryStore:
+    return MemoryStore(
+        {
+            "version": CACHE_VERSION,
+            "account": "user@example.com",
+            "devices": [{"device_sn": serial, "device_type": device_type, "kept_params": kept}],
+        }
+    )
+
+
+async def test_a_kept_parameter_with_no_integer_id_hides_no_own_one() -> None:
+    """A kept parameter whose id is no integer replaces nothing: an own parameter without
+    an integer id stays in the cached view."""
+    solo = "T8170P2000012345"
+    odd_kept = {"param_type": [1], "param_value": "x", "update_time": 5.0}
+    cache = SessionCache(_kept_store(solo, [_KEPT, odd_kept], 48), "user@example.com")
+    await cache.async_load()
+    own = {"param_type": "x", "param_value": "y"}
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": [own]}])
+    (entry,) = cache.cached_devices() or []
+    assert own in entry["params"]
+
+
+async def test_a_digit_text_parameter_id_is_no_parameter_id() -> None:
+    """A fetched parameter whose id is digit text does not count as the kept integer id,
+    however new it is."""
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(_kept_store(lock_sn, [_KEPT]), "user@example.com")
+    await cache.async_load()
+    fetched = {"param_type": "6000", "param_value": "3", "update_time": 9.0}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [fetched]}])
+    (entry,) = cache.cached_devices() or []
+    assert _KEPT in entry["params"]
+
+
 async def test_a_bool_parameter_id_is_no_parameter_id() -> None:
     lock_sn = "T85L0P2000000001"
     cache = SessionCache(MemoryStore(), "user@example.com")

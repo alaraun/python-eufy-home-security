@@ -1604,13 +1604,13 @@ class EufySecurity:
             self._keep_lock_states()
 
     def _keep_lock_states(self) -> None:
-        """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached
-        device list as its lock-state parameter (its code and time), as the eufy app writes
-        each status it receives into the lock's record: a warm start reads it at once. Every
-        fetched list keeps it, the newer of it and the list's copy
-        (:meth:`~.storage.SessionCache.set_devices`). A listed device that is no longer such
-        a lock (paired to a built station now, served by another account, or left out by the
-        inclusion, itself or with the station it is paired to) has its kept state dropped. In the store with the next save (the next fetch,
+        """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached device
+        list as its lock-state parameter (its code and time), as the eufy app writes each status it
+        receives into the lock's record: a warm start reads it at once. Every fetched list keeps it,
+        the newer of it and the list's copy (:meth:`~.storage.SessionCache.set_devices`). A listed
+        device that is no longer such a lock (paired to a built station now, served by another
+        account, or left out by the inclusion, itself or with the station it is paired to) has its
+        kept state dropped. In the store with the next save (the next fetch,
         :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
         locks = self._copy_locks()
         kept = {d.device_sn for d in locks}
