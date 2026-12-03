@@ -801,7 +801,15 @@ _KEPT = {"param_type": 6000, "param_value": "4", "update_time": 5.0}
     "value", _JSON_VALUES, ids=lambda v: "huge-int" if v == 10**400 else repr(v)
 )
 @pytest.mark.parametrize(
-    "slot", ["device_sn", "param_type", "update_time", "kept_param_type", "kept_update_time"]
+    "slot",
+    [
+        "device_sn",
+        "param_type",
+        "update_time",
+        "kept_param_type",
+        "kept_update_time",
+        "stored_device_sn",
+    ],
 )
 async def test_no_json_value_raises_out_of_a_fetched_lists_merge(slot: str, value: object) -> None:
     """Whatever JSON value a fetched entry or a stored kept parameter carries in the fields
@@ -809,11 +817,12 @@ async def test_no_json_value_raises_out_of_a_fetched_lists_merge(slot: str, valu
     lock_sn = "T85L0P2000000001"
     kept = _KEPT | ({"param_type": value} if slot == "kept_param_type" else {})
     kept |= {"update_time": value} if slot == "kept_update_time" else {}
+    stored = value if slot == "stored_device_sn" else lock_sn
     store = MemoryStore(
         {
             "version": CACHE_VERSION,
             "account": "user@example.com",
-            "devices": [{"device_sn": lock_sn, "device_type": 201, "kept_params": [kept]}],
+            "devices": [{"device_sn": stored, "device_type": 201, "kept_params": [kept]}],
         }
     )
     cache = SessionCache(store, "user@example.com")
@@ -825,8 +834,34 @@ async def test_no_json_value_raises_out_of_a_fetched_lists_merge(slot: str, valu
     if slot == "device_sn":
         entry["device_sn"] = value
     cache.set_devices([entry])
-    (stored,) = cache.cached_devices() or []
-    assert stored["device_type"] == 201
+    (listed,) = cache.cached_devices() or []
+    assert listed["device_type"] == 201
+
+
+async def test_an_own_parameter_with_no_integer_id_stays_beside_a_kept_one() -> None:
+    """An on-demand device's own parameter snapshot keeps a parameter whose id is no
+    integer as it came; a kept parameter replaces only its own id."""
+    solo = "T8170P2000012345"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    odd = {"param_type": [1101], "param_value": "x"}
+    own = [odd, lock_param(1101, "87", 1.0)]
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": own}])
+    assert cache.set_device_param(solo, 1101, "90", 5.0)
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [odd, lock_param(1101, "90", 5.0)]
+
+
+async def test_a_bool_parameter_id_is_no_parameter_id() -> None:
+    lock_sn = "T85L0P2000000001"
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201}])
+    assert cache.set_device_param(lock_sn, 1, "4", 1.0)
+    fetched = {"param_type": True, "param_value": "3", "update_time": 9.0}
+    cache.set_devices([{"device_sn": lock_sn, "device_type": 201, "params": [fetched]}])
+    (entry,) = cache.cached_devices() or []
+    assert entry["params"] == [lock_param(1, "4", 1.0)]
 
 
 @pytest.mark.parametrize("serial", [[1], {"a": 1}, None, 5], ids=repr)
