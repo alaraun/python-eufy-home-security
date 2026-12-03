@@ -341,9 +341,10 @@ it follows the command the model's handler sends for it
   channel is confirmed by the same reading (`AlarmFrame.state`).
 - A 1201 device follows `Station.alarming`, which has no countdown: it stays on until
   the next `AlarmChanged`.
-- One event per transition; before its first report a device counts as off, so the
-  `[0, 0]` frames of an arm or disarm emit nothing. A change of the station's alarm
-  emits one event per 1201 device of that station.
+- One event per transition, plus the takeover of a running alarm test below; before its
+  first report a device counts as off, so the `[0, 0]` frames of an arm or disarm emit
+  nothing. A change of the station's alarm emits one event per 1201 device of that
+  station.
 - `alarm` is the choice whose start request sends the reported event type (10, 22, 23
   … per model), None for any other type (25: a detection's siren) and when off.
 - The frames do not say which client sounded a manual alarm (the library and the app
@@ -354,8 +355,11 @@ it follows the command the model's handler sends for it
   a `0x0547` reply that answers the start or stop before its receipt counts as that
   receipt. The receipt sets the state even when the call is cancelled after the station
   took the request. An off frame `(0, 0)` that ends the test, and every frame-driven
-  change, carry False; an on frame during the test takes the state over without an
-  event.
+  change, carry False. An on frame during the test takes the state over: it stays on and
+  is announced once more, with `alarm_test` False and the frame's `event_type` (the one
+  event that does not change `device_alarm_on`), so the last event's `alarm_test` is
+  always the current one. A test started while a frame holds the state on changes
+  nothing and emits nothing.
 
 ### Alarm lifecycle
 
