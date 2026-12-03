@@ -2260,14 +2260,21 @@ class Station:
         """``ctx`` with the current values of the parameters ``setting``'s write takes
         (:attr:`~..devices.model_settings.Setting.write_params`): from the session's
         parameters, else from a fresh read. Raises :class:`CommandNotAppliedError` when
-        the device does not report one, since the handler would send null in its place."""
+        the device does not report one, since the handler would send null in its place.
+        A parameter the write merges into
+        (:attr:`~..devices.model_settings.Setting.stored_params`) comes from a fresh read
+        only, so that the merge keeps what the device holds now; one the device does not
+        report is left out (the write starts from its default)."""
         needed = setting.write_params
-        if not needed:
+        stored = setting.stored_params
+        if not needed and not stored:
             return ctx
         block = self.session.merged_params().devices.get(ctx.channel, {})
-        if not needed <= block.keys():
+        fresh: Mapping[int, str] = {}
+        if stored or not needed <= block.keys():
             dump = await self.session.async_get_params(expect_channels=(ctx.channel,))
-            block = {**block, **dump.devices.get(ctx.channel, {})}
+            fresh = dump.devices.get(ctx.channel, {})
+            block = {**block, **fresh}
         missing = sorted(needed - block.keys())
         if missing:
             raise CommandNotAppliedError(
@@ -2275,7 +2282,9 @@ class Station:
                 f"{setting.key}: the write takes parameter {missing[0]}, which the device "
                 f"on channel {ctx.channel} does not report; refusing to send it without",
             )
-        return replace(ctx, params={p: block[p] for p in needed})
+        params = {p: block[p] for p in needed}
+        params.update({p: fresh[p] for p in stored if p in fresh})
+        return replace(ctx, params=params)
 
     async def _current_mask(self, setting: Setting, channel: int) -> int:
         """The mask ``setting``'s parameter holds now, from a fresh read; raises

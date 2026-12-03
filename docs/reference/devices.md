@@ -8212,7 +8212,7 @@ rw 26 / ro 54
 
 ### Settings of T8213 Video Doorbell Dual S330
 
-rw 35 / ro 73
+rw 46 / ro 70
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8231,9 +8231,17 @@ rw 35 / ro 73
 | `detection_loitering_detection_length` | enum | 0, 1, 2, 3, 4, 5 | - | yes | select | 0=15 s, 1=20 s, 2=25 s, 3=30 s, 4=45 s, 5=60 s |
 | `detection_loitering_detection_range` | enum | 0, 1, 2, 3, 4 | - | yes | select | 0=Within 2 ft, 1=Within 4 ft, 2=Within 6 ft, 3=Within 8 ft, 4=Within 10 ft |
 | `detection_loitering_detection_switch` | bool | - | - | yes | switch | - |
-| `detection_radar_mode` | string | - | - | no | - | - |
+| `detection_radar_mode` | enum | 0, 1 | - | yes | select | 0=Standard, 1=Advanced |
 | `detection_radar_sensitivity_advanced` | string | - | - | no | - | - |
-| `detection_radar_sensitivity_standard` | string | - | - | no | - | - |
+| `detection_radar_sensitivity_advanced_angle_a` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_b` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_c` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_d` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_e` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_f` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_g` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_advanced_angle_h` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
+| `detection_radar_sensitivity_standard` | enum | 1, 2, 3, 4, 5 | - | yes | select | 1=1, 2=2, 3=3, 4=4, 5=5 |
 | `detection_type_set` | enum | 5, 6 | - | yes | select | 5=Human Only, 6=All Motions |
 | `detection_type_set__v1` | flags | any of 0, 1, 2, 3, 4 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle, 3=Pet, 4=All Other Motions |
 | `detection_type_set__v2` | flags | any of 0, 1, 2, 3, 4, 7 | - | yes | toggles | 0=Human Recognition, 1=Human Detection, 2=Vehicle Detection, 3=Pet Detection, 4=All Other Motions, 7=Vehicle Recognition |
@@ -8321,13 +8329,13 @@ rw 35 / ro 73
 | `video_quality_hdr_switch` | bool | - | - | yes | switch | - |
 | `video_quality_streaming_smart_displays` | enum | 0, 1 | - | yes | select | 0=Smartphone first, 1=Smart display first |
 | `video_watch_view_mode` | enum | 5, 9 | - | no | - | 5=Main camera, lower right, 9=Second camera, lower right |
-| `watch_view_mode` | string | - | - | no | - | - |
+| `watch_view_mode` | enum | 2, 3, 4, 5, 12, 14 | - | yes | select | 12=Split-view mode, 14=Mirror Mode, 2=Picture-in-picture, top left, 3=Picture-in-picture, top right, 4=Picture-in-picture, bottom left, 5=Picture-in-picture, bottom right |
 | `watermark_set` | bool | - | - | yes | switch | - |
 | `working_days` | other | - | - | no | - | - |
 
 ### Settings of T8214 Video Doorbell E340
 
-rw 49 / ro 110
+rw 50 / ro 109
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8487,13 +8495,13 @@ rw 49 / ro 110
 | `video_quality_hdr_switch` | bool | - | - | yes | switch | - |
 | `video_quality_streaming_smart_displays` | enum | 0, 1 | - | yes | select | 0=Smartphone first, 1=Smart display first |
 | `video_watch_view_mode` | enum | 2, 3, 4, 5, 12 | - | no | - | 12=Split view, 2=Upper left, 3=Upper right, 4=Lower left, 5=Lower right |
-| `watch_view_mode` | string | - | - | no | - | - |
+| `watch_view_mode` | enum | 2, 3, 4, 5, 12 | - | yes | select | 12=Enjoy Mode, 2=PIP Mode, top left, 3=PIP Mode, top right, 4=PIP Mode, bottom left, 5=PIP Mode, bottom right |
 | `watermark_set` | bool | - | - | yes | switch | - |
 | `working_days` | other | - | - | no | - | - |
 
 ### Settings of T8214C
 
-rw 49 / ro 103
+rw 50 / ro 102
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -8646,7 +8654,7 @@ rw 49 / ro 103
 | `video_quality_hdr_switch` | bool | - | - | yes | switch | - |
 | `video_quality_streaming_smart_displays` | enum | 0, 1 | - | yes | select | 0=Smartphone first, 1=Smart display first |
 | `video_watch_view_mode` | enum | 2, 3, 4, 5, 12 | - | no | - | 12=Split view, 2=Upper left, 3=Upper right, 4=Lower left, 5=Lower right |
-| `watch_view_mode` | string | - | - | no | - | - |
+| `watch_view_mode` | enum | 2, 3, 4, 5, 12 | - | yes | select | 12=Enjoy Mode, 2=PIP Mode, top left, 3=PIP Mode, top right, 4=PIP Mode, bottom left, 5=PIP Mode, bottom right |
 | `watermark_set` | bool | - | - | yes | switch | - |
 | `working_days` | other | - | - | no | - | - |
 
@@ -8839,7 +8847,7 @@ rw 54 / ro 126
 
 ### Settings of T8217 Video doorbell C45
 
-rw 48 / ro 116
+rw 49 / ro 115
 
 | key | kind | values or range | unit | writable | control | labels |
 |---|---|---|---|---|---|---|
@@ -9004,7 +9012,7 @@ rw 48 / ro 116
 | `video_quality_streaming_smart_displays` | enum | 0, 1 | - | yes | select | 0=Smartphone first, 1=Smart display first |
 | `video_quality_when_recoding_clips` | enum | 0, 1 | - | no | - | 0=Recording quality, 1=Streaming quality |
 | `video_watch_view_mode` | enum | 2, 3, 4, 5, 12 | - | no | - | 12=Split view, 2=Upper left, 3=Upper right, 4=Lower left, 5=Lower right |
-| `watch_view_mode` | string | - | - | no | - | - |
+| `watch_view_mode` | enum | 2, 3, 4, 5, 12 | - | yes | select | 12=Enjoy Mode, 2=PIP Mode, top left, 3=PIP Mode, top right, 4=PIP Mode, bottom left, 5=PIP Mode, bottom right |
 | `watermark_set` | enum | 0, 1, 3 | - | yes | select | 0=Off, 1=Time, 3=Logo |
 | `working_days` | range | 10..120 step 1 | - | no | - | - |
 

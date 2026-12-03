@@ -3801,13 +3801,43 @@
    ]
   },
   "watch_view_mode": {
-   "access": "ro",
-   "kind": "string",
-   "note": "handler ignores the value",
-   "read": null,
+   "access": "rw",
+   "control": "select",
+   "kind": "enum",
+   "labels": {
+    "12": "Enjoy Mode",
+    "2": "PIP Mode, top left",
+    "3": "PIP Mode, top right",
+    "4": "PIP Mode, bottom left",
+    "5": "PIP Mode, bottom right"
+   },
+   "read": {
+    "map": null,
+    "param": 6243
+   },
    "role": "setting",
    "section": "picture",
-   "shown": "page"
+   "shown": "page",
+   "values": [
+    2,
+    3,
+    4,
+    5,
+    12
+   ],
+   "write": {
+    "cmd": 1350,
+    "subCmd": 6243,
+    "params": {
+     "video_type": "$v",
+     "restore": 1
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6243,
+     "paramValue": "$v:str"
+    }
+   }
   },
   "watermark_set": {
    "access": "rw",

@@ -55,6 +55,7 @@ from eufy_home_security.devices.model_settings import (
     sort_settings,
 )
 from eufy_home_security.devices.ptz import ptz_form
+from eufy_home_security.devices.radar_zones import encode_rows
 from eufy_home_security.devices.recipes import (
     MAX_PRESET_SLOTS,
     PARENT_CONNECT_TYPES,
@@ -305,6 +306,77 @@ async def test_a_write_takes_the_view_mode_the_device_reports(
     last = fake.received[-1]
     assert (last["cmd"], last["mChannel"]) == (2731, 1)
     assert request_params(last) == {"quality": 3, "mode": 12, "primary_view": 0}
+
+
+_T8213_SN = "T8213P0000000000"
+
+
+@pytest.fixture
+async def paired_t8213(fake: FakeStation) -> AsyncIterator[Station]:
+    """A T8030 with a T8213 paired on channel 1; settings writes answered."""
+    st = await _child_station(fake, dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN))
+    yield st
+    await st.async_close()
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ('{"block_list":[65535,65535,65535,65535,65535],"model":1}', (0, 0, 0, 0, 0, 0, 0, 0)),
+        (None, (3, 3, 3, 3, 3, 3, 3, 3)),  # unreported: the default zone
+    ],
+    ids=["stored", "default"],
+)
+async def test_a_radar_distance_write_merges_into_the_zone_the_device_reports_now(
+    paired_t8213: Station, fake: FakeStation, stored: str | None, sent: tuple[int, ...]
+) -> None:
+    """An angle's distance is the zone the device reports at the write, that angle
+    changed: read fresh, so a zone the session holds from before does not count."""
+    fake.apply_settings = False  # only the library's own cache update can show the value
+    fake.params[1][2705] = '{"block_list":[0,0,0,0,0],"model":0}'
+    await paired_t8213.async_update()
+    if stored is None:
+        fake.params[1].pop(2705)
+    else:
+        fake.params[1][2705] = stored
+    key = "detection_radar_sensitivity_advanced_angle_c"
+    await paired_t8213.async_set_setting(key, 2, device_sn=_T8213_SN)
+    last = fake.received[-1]
+    assert (last["cmd"], last["mChannel"]) == (2705, 1)
+    distances = list(sent)
+    distances[2] = 2
+    mode = 0 if stored is None else 1
+    assert request_params(last) == {"block_list": list(encode_rows(distances)), "model": mode}
+    setting = paired_t8213.setting(key, device_sn=_T8213_SN)
+    assert setting.decode(_cached(paired_t8213, 1, 2705)) == 2
+
+
+async def test_a_radar_mode_write_sends_the_default_zone_and_reads_the_mode_back(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """A mode switch sends the default zone with the new mode, as the app's mode dialog
+    does, and the mode is read from that zone (2705), not from the loitering distance."""
+    fake.apply_settings = False
+    fake.params[1][2707] = "1"
+    await paired_t8213.async_set_setting("detection_radar_mode", 1, device_sn=_T8213_SN)
+    last = fake.received[-1]
+    assert (last["cmd"], request_params(last)) == (
+        2705,
+        {"block_list": [0, 0, 0, 65535, 65535], "model": 1},
+    )
+    setting = paired_t8213.setting("detection_radar_mode", device_sn=_T8213_SN)
+    assert setting.read_param == 2705
+    assert setting.decode(_cached(paired_t8213, 1, 2705)) == 1
+
+
+async def test_a_watch_view_write_sends_the_view_object(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    fake.apply_settings = False
+    await paired_t8213.async_set_setting("watch_view_mode", 14, device_sn=_T8213_SN)
+    last = fake.received[-1]
+    assert (last["cmd"], request_params(last)) == (2700, {"video_type": 14, "restore": 1})
+    assert _cached(paired_t8213, 1, 2700) == "14"
 
 
 async def test_a_snooze_write_is_the_json_text_frame_on_the_device_s_channel(

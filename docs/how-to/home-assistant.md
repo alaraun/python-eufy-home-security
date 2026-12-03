@@ -1150,6 +1150,14 @@ A closed session (`async_close`) never reconnects on its own — build a new
   address a setting with `device_sn=station.serial` (or no target): the library renders
   it for the camera's own channel.
 
+  A write that merges into a value the device stores (a radar doorbell's zone: the T8213
+  `detection_radar_sensitivity_standard` and `detection_radar_sensitivity_advanced_angle_a`
+  … `_h`, enums 1-5 applying in the mode `detection_radar_mode` names) reads that value
+  fresh first and changes only its own part, as the app does; a mode switch resets the
+  distances to the default zone, so refresh them after one
+  ([commands.md § Radar zone](../protocol/commands.md#radar-zone)). Declared, not tested on
+  hardware.
+
   **Per-mode actions** — "sound the siren in Away", "notify in Home" — are bits of a
   per-mode action mask: each camera has `camera_action_away`, `camera_action_home` and
   `camera_action_custom_1`…`_3`, each doorbell `doorbell_action_<mode>`, each sensor
