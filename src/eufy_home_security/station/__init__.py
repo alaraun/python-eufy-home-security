@@ -1080,11 +1080,6 @@ def _cloud_value(
     return _CloudValue(value, updated_at, now)
 
 
-def _firmware(device: CloudDevice) -> tuple[str | None, str | None]:
-    """The main and second firmware a device-list record lists for ``device``."""
-    return device.main_sw_version, device.sec_sw_version
-
-
 class Station:
     """A HomeBase and its paired devices, reached over local P2P."""
 
@@ -1740,7 +1735,9 @@ class Station:
             added=tuple(sorted(new.keys() - old.keys())),
             removed=tuple(sorted(old.keys() - new.keys())),
             moved=tuple(sorted(sn for sn in kept if new[sn].channel != old[sn].channel)),
-            firmware=tuple(sorted(sn for sn in kept if _firmware(new[sn]) != _firmware(old[sn]))),
+            firmware=tuple(
+                sorted(sn for sn in kept if new[sn].firmware_versions != old[sn].firmware_versions)
+            ),
         )
         self._refresh_doors()
         if event == DevicesChanged(station_sn=self.serial):
@@ -1969,7 +1966,7 @@ class Station:
         if device.main_sw_version != old.main_sw_version:
             # A paired device's per-mode settings follow config_support's firmware gate.
             self._settings_memo.clear()
-        refirmed = _firmware(device) != _firmware(old)
+        refirmed = device.firmware_versions != old.firmware_versions
         now = time.time()
         params = {} if self.connects_on_demand else {p.param_id: p for p in device.cloud_params}
         cloud = {

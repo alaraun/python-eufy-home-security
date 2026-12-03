@@ -29,6 +29,7 @@ from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY, CloudCode
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite
 from eufy_home_security.cloud.status import DeviceListSource, LoginNeed
 from eufy_home_security.devices.capabilities import Capability
+from eufy_home_security.devices.lock_routes import LockForm
 from eufy_home_security.devices.locks import LockReading, LockState, LockStateSource
 from eufy_home_security.devices.model_settings import (
     BATTERY_PROPERTY,
@@ -1277,6 +1278,116 @@ async def test_a_warm_start_without_a_station_or_station_less_lock_fetches_nothi
         assert "devices" not in cloud.calls
     finally:
         await eufy.async_close()
+
+
+ORPHAN_LOCK_SN = "T8502P2000000007"  # paired to a station not on the list: P2P form, no path
+
+
+@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
+async def test_a_new_firmware_of_a_device_no_station_serves_emits_devices_changed(
+    refresh: str,
+) -> None:
+    """A fetched list that changes the firmware of a listed device no built station serves
+    emits ``DevicesChanged`` keyed by the device's own serial, once the list is applied (its
+    lock control reads the new record); the first discovery and an unchanged list emit
+    none, and a lock its station serves is reported by the station only."""
+    mqtt_lock = wifi_lock(WIFI_LOCK_SN, main_sw_version="1.0.0.0")
+    paired_lock = wifi_lock(SHARED_LOCK_SN, station_sn=SYNTHETIC.station_sn)
+    orphan = {
+        "device_sn": ORPHAN_LOCK_SN,
+        "device_type": 52,
+        "parent_sn": "T8030P9999999999",
+        "device_name": "Back",
+        "main_sw_version": "2.1.0.0",
+        "sec_sw_version": "0.3.0.0",
+    }
+    cloud = FakeCloud(devices=[station_device(), camera_device(), mqtt_lock, paired_lock, orphan])
+    seen: list[tuple[DevicesChanged, str | None, LockForm | None]] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+
+        def on_event(event: Event) -> None:
+            if isinstance(event, DevicesChanged) and event.station_sn != SYNTHETIC.station_sn:
+                listed = eufy.listed_devices[event.station_sn]
+                seen.append((event, listed.main_sw_version, eufy.lock_control(ORPHAN_LOCK_SN).form))
+
+        eufy.subscribe(on_event)
+        await eufy.async_discover(refresh=True)
+        await eufy.async_discover(refresh=True)
+        assert eufy.lock_control(ORPHAN_LOCK_SN).form is LockForm.P2P_1940
+        mqtt_lock["main_sw_version"] = "1.1.0.0"
+        orphan["main_sw_version"] = "2.2.0.0"
+        paired_lock["main_sw_version"] = "9.9.9.9"
+        if refresh == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_refresh_cloud_state()
+        await eufy.async_close()
+    assert seen == [
+        (
+            DevicesChanged(station_sn=WIFI_LOCK_SN, firmware=(WIFI_LOCK_SN,)),
+            "1.1.0.0",
+            LockForm.P2P_1940_HKDF,
+        ),
+        (
+            DevicesChanged(station_sn=ORPHAN_LOCK_SN, firmware=(ORPHAN_LOCK_SN,)),
+            "2.2.0.0",
+            LockForm.P2P_1940_HKDF,
+        ),
+    ]
+
+
+async def test_a_new_firmware_of_a_device_another_account_or_none_serves_emits_nothing() -> None:
+    """A device another account serves, or one of a station the inclusion leaves out,
+    gets no ``DevicesChanged`` for its firmware; a lock of a remote station and one served
+    over MQTT do, for a main or a second firmware."""
+    claims = StationClaims()
+    claims.claim(
+        MEMBER_EMAIL,
+        [CloudDevice(device_sn=OTHER_STATION_SN, device_type=18, name="Garage")],
+        [
+            CloudDevice(
+                device_sn=SHARED_LOCK_SN, device_type=201, name="Door", station_sn=OTHER_STATION_SN
+            )
+        ],
+    )
+    locks = [
+        wifi_lock(REMOTE_LOCK_SN, station_sn=SYNTHETIC.station_sn),
+        wifi_lock(SHARED_LOCK_SN, station_sn=OTHER_STATION_SN),
+        wifi_lock(SHED_LOCK_SN, station_sn=SHED_SN),
+        wifi_lock(WIFI_LOCK_SN),
+    ]
+    devices = [
+        station_device(),
+        station_device(OTHER_STATION_SN, name="Garage"),
+        station_device(SHED_SN, name="Shed"),
+        *locks,
+    ]
+    events: list[Event] = []
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            FakeCloud(devices=devices),
+            claims=claims,
+            stations={SYNTHETIC.station_sn: Reach.REMOTE, OTHER_STATION_SN: Reach.LOCAL},
+        )
+        eufy.subscribe(events.append)
+        await eufy.async_discover(refresh=True)
+        assert {sn: by for sn, by in served_by(eufy).items() if "T85L0" in sn} == {
+            REMOTE_LOCK_SN: "mqtt",
+            SHARED_LOCK_SN: "other_account",
+            SHED_LOCK_SN: "none",
+            WIFI_LOCK_SN: "mqtt",
+        }
+        for lock in locks[1:]:
+            lock["main_sw_version"] = "1.1.0.0"
+        locks[0]["sec_sw_version"] = "0.4.0.0"  # the second firmware counts too
+        await eufy.async_discover(refresh=True)
+        await eufy.async_close()
+    assert [e for e in events if isinstance(e, DevicesChanged)] == [
+        DevicesChanged(station_sn=REMOTE_LOCK_SN, firmware=(REMOTE_LOCK_SN,)),
+        DevicesChanged(station_sn=WIFI_LOCK_SN, firmware=(WIFI_LOCK_SN,)),
+    ]
 
 
 @pytest.mark.parametrize(

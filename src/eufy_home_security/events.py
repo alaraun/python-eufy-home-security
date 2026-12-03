@@ -1393,7 +1393,7 @@ class AccountMismatch:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DevicesChanged:
     """A cloud device list changed the devices paired to a station already built, or the
-    firmware of one of them or of the station.
+    firmware of one of them, of the station, or of a listed device no built station serves.
 
     Emitted when a list applied to a built station changed something; never for the list the
     station is built from. A discovery (:meth:`~.client.EufySecurity.async_discover`) and
@@ -1402,10 +1402,14 @@ class DevicesChanged:
     ``added`` and ``removed`` against the previous list, ``moved`` for a serial whose
     channel changed, ``firmware`` for a device kept in the list, or the station itself,
     whose record lists another main or second firmware (``main_sw_version``,
-    ``sec_sw_version``). A consumer that keys entities by serial reloads on this event
-    rather than diffing the lists itself; the firmware-dependent support calls
-    (``live_support``, ``ptz_support``, ``quick_response_support``, ``config_support``,
-    ``setting_in_use`` …) can answer differently after it.
+    ``sec_sw_version``). A listed device no built station serves (a lock without a station,
+    say; not one another account serves or one of a station the inclusion leaves out) whose
+    record lists another firmware emits it with its own serial as ``station_sn`` and in
+    ``firmware``, from either call, after the stations' events. A consumer that keys
+    entities by serial reloads on this event rather than diffing the lists itself; the
+    firmware-dependent support calls (``live_support``, ``ptz_support``,
+    ``quick_response_support``, ``config_support``, ``setting_in_use``, ``lock_control`` …)
+    can answer differently after it.
     """
 
     station_sn: str

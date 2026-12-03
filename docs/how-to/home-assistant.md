@@ -323,10 +323,15 @@ the integration is the device list:
   `quick_response_support`, `quick_response_list_support`, `config_support`,
   `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
   `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
-  lamps, `lights_for`, do not). A discovery after the first that built a station, or whose
-  list no longer names a built one, emits `StationsChanged(added, removed, source)`
-  (station serials, each removal once): reload on it too. A removed station stays in
-  `eufy.stations` until the client is rebuilt.
+  lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
+  station, `served_by` `mqtt`; a device of a remote station) whose record lists another
+  firmware emits `DevicesChanged` with its own serial as `station_sn` and in `firmware`,
+  from a discovery and from the cloud-state refresh alike (not for a device another
+  account serves or one of a station the inclusion leaves out): reload on it the same way;
+  its `lock_control` answers from that record. A discovery after the first that built a
+  station, or whose list no longer names a built one, emits `StationsChanged(added,
+  removed, source)` (station serials, each removal once): reload on it too. A removed
+  station stays in `eufy.stations` until the client is rebuilt.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh
@@ -1874,17 +1879,20 @@ state. Whether this client can also lock and unlock it is per unit:
 `eufy.lock_control(device_sn)` answers from the lock's command route, firmware and cloud
 record, without a session or network, with `writable`, `path` (`station` or `mqtt`),
 `reason` (a text for the UI when not writable) and `guest`. A lock whose route is its
-station's session is writable only while this client runs that station. A lock on the
-MQTT path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
+station's session is writable only while this client runs that station. A lock on the MQTT
+path is writable exactly when `EufyMqttAccount` connects it (one rule for both,
 [protocol/mqtt.md](../protocol/mqtt.md#which-devices)); `writable` does not follow the
-account's connection, so it holds while the account starts or after a failed start, and
-a command then raises `CommunicationError`. A lock paired to a station the inclusion
-leaves out is writable on neither path. Give the `lock` entity lock and unlock where
-`writable`, and make it read-only otherwise. The account's connections are reported after
-`eufy.use_mqtt(account)` as `MqttConnectionChanged(connected, device_sns)`, once per change
-of one login scope's connection, naming exactly the locks whose connection changed (up:
-those the scope serves now; down: those its last up named); a lock of another scope is not
-named. None is emitted for the state the account already has when handed over, so read
+account's connection, so it holds while the account starts or after a failed start, and a
+command then raises `CommunicationError`. A lock paired to a station the inclusion leaves
+out is writable on neither path. Give the `lock` entity lock and unlock where `writable`,
+and make it read-only otherwise. The answer follows the lock's firmware: re-read it after
+a `DevicesChanged` whose `firmware` names the lock (a lock no built station serves gets
+one keyed by its own serial, see [Refreshing on purpose](#refreshing-on-purpose)). The
+account's connections are reported after `eufy.use_mqtt(account)` as
+`MqttConnectionChanged(connected, device_sns)`, once per change of one login scope's
+connection, naming exactly the locks whose connection changed (up: those the scope serves
+now; down: those its last up named); a lock of another scope is not named. None is emitted
+for the state the account already has when handed over, so read
 `account.client_for(sn).connected` then. Availability of an MQTT lock can follow it: set
 the serials in `device_sns` to `connected`, and leave the other locks as they are. Adding
 or removing a lock of a scope reconnects that scope with a new certificate (its locks

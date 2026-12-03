@@ -273,6 +273,12 @@ class CloudDevice:
         }
 
     @property
+    def firmware_versions(self) -> tuple[str | None, str | None]:
+        """The main and second firmware the record lists (``main_sw_version``,
+        ``sec_sw_version``): what :class:`~..events.DevicesChanged` ``firmware`` compares."""
+        return self.main_sw_version, self.sec_sw_version
+
+    @property
     def model(self) -> DeviceModel | None:
         """The catalogued model of this device's serial; ``None`` when the catalog does
         not know the prefix (:data:`~..devices.types.MODELS`)."""
