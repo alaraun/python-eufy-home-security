@@ -601,6 +601,9 @@ class FakeStation:
     local_events_up_to_cursor: bool = False
     """A 10017 page lists the rows up to its ``start_time`` cursor, not only those
     before it (which reading the station follows is unobserved on hardware)."""
+    local_events_by_device: bool = False
+    """A 10017 page lists only the rows of the devices its ``device_info`` names, as a
+    HomeBase 2 answers (verification log); off, it ignores the field."""
     event_summaries: dict[str, dict[str, Any]] = field(default_factory=dict)
     """The event-count (10013) item ``payload`` by device serial, as the T8170 answers:
     ``{"event_count": 11, "crop_hb3_path": "…_snapshot.jpg", "crop_cloud_path": ""}``."""
@@ -1606,14 +1609,22 @@ class FakeStation:
         their ``start_time`` when the ``record_id`` carries no day, as on a HomeBase 2),
         newest first, at most ``count``, older than the ``start_time`` cursor
         (``YYYYMMDDHHMMSS``; or up to it, :attr:`local_events_up_to_cursor`) when it
-        is not ``"0"``. Unobserved on hardware: the
-        reply is shaped like a 10011 page naming the verb."""
+        is not ``"0"`` (with :attr:`local_events_by_device`, only the rows of the devices
+        ``device_info`` names). The reply's shape is unobserved on hardware: it is shaped
+        like a 10011 page naming the verb."""
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
         day = str(query.get("start_date", ""))
         cursor = str(query.get("start_time") or "0")
+        devices = query.get("device_info") if self.local_events_by_device else None
+        named = {d.get("device_sn") for d in devices or () if isinstance(d, dict)}
         rows = sorted(
-            (row for row in self._history_rows() if _local_event_day(row) in (None, day)),
+            (
+                row
+                for row in self._history_rows()
+                if _local_event_day(row) in (None, day)
+                and (not named or row.get("device_sn") in named)
+            ),
             key=lambda row: _record_id(row) or 0,
             reverse=True,
         )
