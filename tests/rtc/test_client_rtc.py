@@ -20,6 +20,7 @@ from eufy_home_security.exceptions import UnsupportedError
 from eufy_home_security.models import GuardMode
 from eufy_home_security.network import LanPath
 from eufy_home_security.p2p.session import CommandOutcome
+from eufy_home_security.p2p.storage_info import parse_storage_info
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.link import RtcLink
@@ -239,6 +240,33 @@ async def test_a_scalar_setting_is_written_over_webrtc_and_reads_back(  # noqa: 
     assert [(t, h) for t, h, _ in fake.commands if t == command] == [(command, channel)]
     assert fake.station.ecb_received == [(command, channel, wire)]
     assert dump.devices[channel][command] == str(wire)
+
+
+@pytest.mark.parametrize("prefix", ["T9000", "T8N00"])
+async def test_a_webrtc_station_answers_its_storage_query(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity], prefix: str
+) -> None:
+    """The storage query goes over the data channel in the P2P form (1350 / 1307 /
+    11001) and the station's record, clear JSON inside the link's seal, answers it."""
+    serial = prefix + RTC_STATION_SN[len(prefix) :]
+    fake.serial = fake.station.serial = serial
+    station = station_device(serial, name="Pro") | {
+        "p2p_license": LICENSE,
+        "signaling_servers": ["127.0.0.1"],
+        "webrtc_sdk_version": "1.0",
+    }
+    eufy = client(FakeCloud(devices=[station], owner_ids={serial: SYNTHETIC.account_id}), rtc=True)
+    try:
+        await eufy.async_login()
+        await eufy.async_discover()
+        async with asyncio.timeout(10):
+            info = await eufy.stations[serial].async_get_storage(timeout=5.0)
+    finally:
+        await eufy.async_close()
+
+    assert info == parse_storage_info(fake.station.storage)
+    sent = [json.loads(p.rstrip(b"\0")) for t, _, p in fake.commands if t == 1350]
+    assert [(o["cmd"], o["payload"]["cmd"]) for o in sent if o["cmd"] == 1307] == [(1307, 11001)]
 
 
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])

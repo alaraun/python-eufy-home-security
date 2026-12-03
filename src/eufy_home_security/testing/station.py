@@ -585,7 +585,8 @@ class FakeStation:
     """``mIntRet`` of the storage reply (non-zero: the body is left out)."""
     storage_reply_cipher: int = FrameCipher.ECB
     """The cipher of the answer to a storage query: ECB, as the live station answered
-    on a fresh session (a pushed record, :meth:`send_storage`, is GCM by default)."""
+    on a fresh session (a pushed record, :meth:`send_storage`, is GCM by default). On a
+    WebRTC fake an ECB body goes in clear inside the link's seal."""
     received: list[dict[str, Any]] = field(default_factory=list)
     received_header_channels: list[int] = field(default_factory=list)
     """The subheader channel (byte 2) of each command in :attr:`received`, in step."""
@@ -1932,7 +1933,7 @@ class FakeStation:
         encryption type 0."""
         self.send_frame(
             0x0517,
-            ecb_encrypt(self.static_key, bytes(16)),
+            self._static_ecb(bytes(16)),
             cipher=FrameCipher.ECB,
             channel=2,
             subheader=bytes([FrameCipher.ECB, 0, 0xFF, FRAME_STATIC_ECB, 0, 0]),
@@ -1966,7 +1967,7 @@ class FakeStation:
         body = struct.pack("<IB", value, 0)
         cipher = self.playback_end_cipher if cipher is None else cipher
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, body.ljust(16, b"\0"))
+            body = self._static_ecb(body.ljust(16, b"\0"))
             subheader = bytes([cipher, 0, 0xFF, FRAME_STATIC_ECB, 0, 0])
         else:
             subheader = bytes([cipher, 0, 0xFF, cipher, 0, 0])
@@ -2088,10 +2089,7 @@ class FakeStation:
     ) -> None:
         """A JSON frame on DRW ``channel``, about ``device_channel`` (subheader byte 2)."""
         plain = json.dumps(obj).encode() + b"\x00\x00"
-        if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, plain)
-        else:
-            body = self._seal(plain)
+        body = self._static_ecb(plain) if cipher == FrameCipher.ECB else self._seal(plain)
         subheader = bytes([cipher, 0, device_channel, cipher, 0, 0])
         self.send_frame(
             ftype, body, cipher=cipher, channel=channel, subheader=subheader, sealed=True
@@ -2158,7 +2156,7 @@ class FakeStation:
     def send_alarm_mode(self, mode: int, *, cipher: int = FrameCipher.GCM) -> None:
         """A guard-mode report (0x047F): GCM u64-LE, or ECB with the mode as the first u32."""
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, struct.pack("<I", mode) + bytes(12))
+            body = self._static_ecb(struct.pack("<I", mode) + bytes(12))
         else:
             body = self._seal(struct.pack("<Q", mode))
         self.send_frame(FrameType.ALARM_MODE_NOTIFY, body, cipher=cipher, channel=2)
@@ -2176,7 +2174,7 @@ class FakeStation:
         (``drw_channel``: another one)."""
         plain = struct.pack(f"<{len(values)}I", *values)
         if cipher == FrameCipher.ECB:
-            body = ecb_encrypt(self.static_key, plain)
+            body = self._static_ecb(plain)
             subheader = bytes([cipher, 0, channel, FRAME_STATIC_ECB, 0, 0])
         else:
             body = self._seal(plain)
@@ -2184,6 +2182,10 @@ class FakeStation:
         self.send_frame(
             ftype, body, cipher=cipher, channel=drw_channel, subheader=subheader, sealed=True
         )
+
+    def _static_ecb(self, plain: bytes) -> bytes:
+        """A body the station sends under the static key (an ECB-tagged state frame)."""
+        return ecb_encrypt(self.static_key, plain)
 
     def _seal(self, plain: bytes) -> bytes:
         """A body under the session's cipher: GCM, or an RSA session's AES-128-ECB."""
