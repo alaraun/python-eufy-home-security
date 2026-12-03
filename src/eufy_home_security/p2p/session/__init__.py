@@ -1161,13 +1161,13 @@ class StationSession:
                 await self._supervisor
             self._supervisor = None
         self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
-        if (answer := self._device_ping_task) is not None:
-            self._device_ping_task = None
-            await asyncio.wait((answer,))  # cancelled by the teardown
+        answer, self._device_ping_task = self._device_ping_task, None  # cancelled by the teardown
         for extra in list(self._budget.extra_live):
             extra._budget.end_extra_live()
         self._budget.notify_capacity()
         await self._link.close()
+        if answer is not None:
+            await asyncio.wait((answer,))
 
     # ── requests ─────────────────────────────────────────────────────────────
 
@@ -3431,11 +3431,19 @@ class StationSession:
         """Send the client's 1152 (channel 0, value 0) while a ping is owed, one at a time
         through the command lock, so its result binds to it alone.
 
-        The owed mark clears as an answer goes out: pings that arrived before share that
-        answer, a ping after it gets one more. A failure is counted and logged (throttled),
-        never raised. The task ends with the link (:meth:`_drop_device_ping_answer`).
+        A ping that comes during the handshake (with the CONN_INIT answer, while the
+        credentials load) stays owed until the connect ends: answered once the session is
+        up, dropped when the connect failed. The owed mark clears as an answer goes out:
+        pings that arrived before share that answer, a ping after it gets one more. A
+        failure is counted and logged (throttled), never raised. The task ends with the link
+        (:meth:`_drop_device_ping_answer`).
         """
         while self._device_ping_owed:
+            if self._connect_lock.locked():
+                async with self._connect_lock:
+                    pass
+                if not self.connected:
+                    return
             try:
                 async with self._op("device ping answer", use=False):
                     self._device_ping_owed = False
@@ -3444,7 +3452,11 @@ class StationSession:
                     )
             except Exception as err:
                 self._health.device_ping_failures += 1
-                if self._throttle.should_log(("device-ping-answer", type(err))):
+                if not self._throttle.should_log(("device-ping-answer", type(err))):
+                    continue
+                if isinstance(err, CommandNotAppliedError):  # its text names the account
+                    _LOGGER.debug("%s: device ping answer taken without a result", self._log_name)
+                else:
                     _LOGGER.debug(
                         "%s: device ping answer failed: %s: %s",
                         self._log_name,

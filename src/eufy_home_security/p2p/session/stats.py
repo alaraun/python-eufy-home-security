@@ -185,7 +185,7 @@ class SessionStats:
     it came only in clear or under a key anyone can derive (the fixed key, a static-key
     session), None before any state."""
     device_pings_received: int = 0
-    """Device pings (1152) the station sent on the notify channel. The client answers each
+    """Device pings (1152) the station sent on the notify channel. The client answers them
     with its own 1152, as the eufy app does; a station that pings (a T8420) closes a session
     that leaves three in a row unanswered."""
     device_pings_answered: int = 0

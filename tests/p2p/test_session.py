@@ -4707,6 +4707,34 @@ async def test_on_demand_session_closes_idle_and_reconnects(
         await session.async_close()
 
 
+async def test_an_on_demand_op_longer_than_the_idle_close_keeps_the_link(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command that runs longer than ``idle_close`` counts as use until it ends: the idle
+    check right after it leaves the link up."""
+    monkeypatch.setattr(transport_module, "KEEPALIVE_INTERVAL", 0.05)
+    monkeypatch.setattr(session_module, "_IDLE_CHECK_EVERY", 0.05)
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.8)  # the read holds the lock 0.8 s
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        Provider(station),
+        host="127.0.0.1",
+        port=station.discovery_port,
+        on_demand=True,
+        idle_close=0.5,
+    )
+    try:
+        await session.async_start()
+        started = asyncio.get_running_loop().time()
+        await session.async_get_params()  # no channels expected: waits out the settle
+        assert asyncio.get_running_loop().time() - started >= 0.8
+        await asyncio.sleep(0.15)  # three idle checks
+        assert session.connected
+        await wait_until(lambda: not session.connected)  # and it closes once idle
+    finally:
+        await session.async_close()
+
+
 async def test_note_guard_mode_on_demand(station: FakeStation) -> None:
     provider = Provider(station)
     session = StationSession(

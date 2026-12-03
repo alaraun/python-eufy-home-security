@@ -6,17 +6,21 @@ import asyncio
 import gc
 import logging
 import struct
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import pytest
 
 import eufy_home_security.p2p.session as session_module
 from eufy_home_security.events import ConnectionChanged, DisconnectCause, Event
-from eufy_home_security.exceptions import CommandNotAppliedError, StationUnreachableError
+from eufy_home_security.exceptions import (
+    CloudError,
+    CommandNotAppliedError,
+    StationUnreachableError,
+)
 from eufy_home_security.p2p import transport as transport_module
 from eufy_home_security.p2p.crypto import FRAME_PLAIN
-from eufy_home_security.p2p.session import StationSession
+from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.p2p.xzyh import FrameCipher, FrameType
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import FakeStation
@@ -65,6 +69,117 @@ def _ping(station: FakeStation, *, channel: int = 2, ftype: int = FrameType.DEVI
 
 def _replies(station: FakeStation) -> list[tuple[int, int, int]]:
     return [r for r in station.ecb_received if r[0] == FrameType.DEVICE_PING]
+
+
+class _HeldProvider:
+    """A credential provider whose load waits while :attr:`hold` is clear (a cloud call during
+    the handshake), then raises :attr:`fail` or returns the wrapped provider's credentials."""
+
+    def __init__(self, inner: Callable[..., Awaitable[P2PCredentials]]) -> None:
+        self.inner = inner
+        self.hold = asyncio.Event()
+        self.hold.set()
+        self.loading = asyncio.Event()
+        self.fail: Exception | None = None
+
+    async def __call__(self, **kwargs: Any) -> P2PCredentials:
+        self.loading.set()
+        await self.hold.wait()
+        if self.fail is not None:
+            raise self.fail
+        return await self.inner(**kwargs)
+
+
+def _held_gcm(station: FakeStation) -> tuple[StationSession, _HeldProvider]:
+    held = _HeldProvider(Provider(station))
+    session = StationSession(
+        SYNTHETIC.station_sn, held, host="127.0.0.1", port=station.discovery_port
+    )
+    return session, held
+
+
+def _held_static_key(station: FakeStation) -> tuple[StationSession, _HeldProvider]:
+    station.static_key_session = True
+    station.cipher_id = 1
+    held = _HeldProvider(RsaProvider(station, rsa_key=False))
+    return make_rsa_session(station, held), held
+
+
+def _held_rsa(station: FakeStation) -> tuple[StationSession, _HeldProvider]:
+    held = _HeldProvider(RsaProvider(station))
+    return make_rsa_session(station, held), held
+
+
+HELD_SESSIONS = [
+    pytest.param(_held_gcm, id="gcm"),
+    pytest.param(_held_static_key, id="static-key"),
+    pytest.param(_held_rsa, id="rsa"),
+]
+
+
+async def _connect_held(session: StationSession, held: _HeldProvider) -> asyncio.Task[None]:
+    """Start a connect and return it once its credential load waits on :attr:`hold`."""
+    held.hold.clear()
+    held.loading.clear()
+    connecting = asyncio.create_task(session.async_connect())
+    async with asyncio.timeout(3):
+        await held.loading.wait()
+    return connecting
+
+
+@pytest.mark.parametrize("make", HELD_SESSIONS)
+async def test_a_ping_during_the_handshake_is_answered_once_the_session_is_up(
+    station: FakeStation, make: Callable[[FakeStation], tuple[StationSession, _HeldProvider]]
+) -> None:
+    """The ping that comes with the CONN_INIT answer, while the credentials still load, is
+    owed until the session is up and answered then, on the first connect and on a
+    reconnect (where the previous connection's credentials are still at hand)."""
+    station.device_ping_every = 30.0  # one ping per connect, with its CONN_INIT answer
+    session, held = make(station)
+    try:
+        for n in (1, 2):
+            connecting = await _connect_held(session, held)
+            await wait_until(lambda n=n: session.stats().device_pings_received == n)
+            await asyncio.sleep(0.1)
+            assert station.device_ping_replies == n - 1, "answered during the handshake"
+            held.hold.set()
+            await connecting
+            await wait_until(lambda n=n: session.stats().device_pings_answered == n)
+            assert station.device_ping_replies == n
+            if n == 1:
+                station.send_close()
+                await wait_until(lambda: not session.connected)
+        stats = session.stats()
+    finally:
+        held.hold.set()
+        await session.async_close()
+    assert stats.device_ping_answers_failed == 0
+    assert station.conn_inits >= 2
+
+
+async def test_a_ping_during_a_failed_handshake_is_dropped(station: FakeStation) -> None:
+    """A connect that fails after the ping came drops the owed answer: nothing is sent,
+    nothing counted as failed, no task left."""
+    station.device_ping_every = 30.0
+    session, held = _held_gcm(station)
+    seen, restore = _loop_errors()
+    try:
+        connecting = await _connect_held(session, held)
+        await wait_until(lambda: session.stats().device_pings_received == 1)
+        held.fail = CloudError("the cloud is down")
+        held.hold.set()
+        with pytest.raises(CloudError):
+            await connecting
+        await asyncio.sleep(0.2)
+        gc.collect()
+        stats = session.stats()
+        assert not [t for t in asyncio.all_tasks() if "device-ping" in t.get_name()]
+    finally:
+        restore()
+        await session.async_close()
+    assert seen == []
+    assert station.device_ping_replies == 0
+    assert (stats.device_pings_answered, stats.device_ping_answers_failed) == (0, 0)
 
 
 @pytest.mark.parametrize("make", SESSIONS)
@@ -193,7 +308,8 @@ async def test_a_ping_after_the_answer_went_out_gets_one_more(
 ) -> None:
     """A ping that arrives while the answer waits for its result is answered once more
     after it; any number of them share that one answer. An answer without a result is
-    counted as failed and logged once per throttle window, never raised."""
+    counted as failed and logged once per throttle window, never raised, without the
+    generic no-result text's hint at the account."""
     monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.4)
     caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.session")
     station.device_ping_reply_code = None
@@ -213,9 +329,10 @@ async def test_a_ping_after_the_answer_went_out_gets_one_more(
         await session.async_close()
     assert station.device_ping_replies == 2
     assert (stats.device_pings_received, stats.device_pings_answered) == (4, 0)
-    failed = [r for r in caplog.records if "device ping answer failed" in r.getMessage()]
-    assert len(failed) == 1
-    assert "CommandNotAppliedError" in failed[0].getMessage()
+    failed = [r for r in caplog.records if "device ping answer" in r.getMessage()]
+    assert [r.getMessage() for r in failed] == [
+        f"{session._log_name}: device ping answer taken without a result"
+    ]
 
 
 def _loop_errors() -> tuple[list[dict[str, Any]], Callable[[], None]]:
