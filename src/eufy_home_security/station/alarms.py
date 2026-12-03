@@ -94,6 +94,11 @@ class StationAlarms:
         alarms = self._device_alarms_of(device_sn)
         return None if alarms is None else alarms.default
 
+    def device_alarm_test(self, device_sn: str) -> bool:
+        """See :meth:`Station.device_alarm_test`."""
+        alarms = self._device_alarms_of(device_sn)
+        return alarms is not None and alarms.alarm_test
+
     def _device_alarms_of(self, device_sn: str) -> DeviceAlarms | None:
         if all(
             d.device_sn != device_sn for d in (self._station.device, *self._station.sub_devices)
