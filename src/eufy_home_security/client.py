@@ -541,6 +541,9 @@ class EufySecurity:
         self._bus.subscribe(self._on_listed_lock_state)
         self._kept_unsaved = False
         """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
+        self._list_fetched = False
+        """A device list was fetched whole in this run (a discovery's, a cloud-state
+        refresh's), so the listed locks' copies are not only the cached ones."""
         # Built stations the last discovery's list did not name (reported once each).
         self._unlisted: frozenset[str] = frozenset()
         self._discovered = False
@@ -795,6 +798,7 @@ class EufySecurity:
         first = not self._discovered
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
+        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
         self._set_listed_devices({d.device_sn: d for d in devices})
         self._closed = False
         mqtt_locks = await _mqtt_locks(devices)
@@ -1990,7 +1994,8 @@ class EufySecurity:
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
         station or such a lock, and once at start when a station has no cloud copy yet or
-        such a lock no state, as the eufy app refreshes its device list when it starts. A
+        no list was fetched in this run for such a lock (see :meth:`_start_cloud_state`), as
+        the eufy app refreshes its device list when it starts. A
         cloud failure is raised here, and in that loop reported as a
         :class:`~.events.CloudProblem` and retried at the next interval.
         """
@@ -2004,6 +2009,7 @@ class EufySecurity:
             raise
         self._cloud_succeeded()
         await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
+        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
         candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
         listed = self.listed_devices
         fetched = {d.device_sn for d in devices}
@@ -2030,12 +2036,13 @@ class EufySecurity:
         Every station takes the settings its dump lacks from the device list, a station
         reached on demand its whole state, and such a lock its lock state; the loop
         refreshes that copy every ``cloud_state_refresh`` seconds. An on-demand station
-        without any state yet (a cold cache), a station without a cloud copy (a list
-        cached without station parameters), or such a lock while the list is not one
-        fetched now (:attr:`device_list_source`: its state is the cached one, or none), is
-        fetched before this returns, as the eufy app refreshes its list when it starts, so a
-        first ``async_update()`` or ``lock_state()`` finds a fresh state instead of waking
-        the device; otherwise the cached snapshot serves until the first interval ends.
+        without any state yet (a cold cache), or a station without a cloud copy (a list
+        cached without station parameters), is fetched before this returns, so a first
+        ``async_update()`` finds state instead of waking the device. Such a lock whose list
+        was not fetched in this run (its state is the cached one, or none) is fetched by the
+        loop's first round at once, as the eufy app refreshes its list when it starts,
+        beside the stations' start: its kept state serves meanwhile. Otherwise the cached
+        snapshot serves until the first interval ends.
         """
         if self._cloud_state_task is not None and not self._cloud_state_task.done():
             return
@@ -2044,14 +2051,17 @@ class EufySecurity:
             return
         on_demand = [s for s in self.stations.values() if s.connects_on_demand]
         no_copy = [s for s in self.stations.values() if not s.has_cloud_copy]
-        cached_locks = bool(locks) and self.device_list_source != "fetched"
-        if no_copy or cached_locks or any(s.state is None for s in on_demand):
+        fetch_first = bool(locks) and not self._list_fetched
+        if no_copy or any(s.state is None for s in on_demand):
             await self._refresh_cloud_state_logged()
+            fetch_first = False
         self._cloud_state_task = asyncio.get_running_loop().create_task(
-            self._refresh_cloud_state_every(), name="eufy-cloud-state"
+            self._refresh_cloud_state_every(first=fetch_first), name="eufy-cloud-state"
         )
 
-    async def _refresh_cloud_state_every(self) -> None:
+    async def _refresh_cloud_state_every(self, *, first: bool = False) -> None:
+        if first:
+            await self._refresh_cloud_state_logged()
         while True:
             await asyncio.sleep(self._cloud_state_refresh)
             await self._refresh_cloud_state_logged()

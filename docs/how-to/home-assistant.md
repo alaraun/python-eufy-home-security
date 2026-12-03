@@ -461,9 +461,10 @@ cloud to be answering when it starts; `async_start()` logs that failure instead 
 raising, so call it again later to retry the push. One exception: for a lock no station
 of the client serves (a Wi-Fi lock) the cached list keeps its last state (the last
 reading taken: the fetched copy, a push, its MQTT status report), so `lock_state` reads
-it at once, and `async_start(p2p=True)` fetches the device list once before it returns to
-replace it, as the eufy app shows its kept record and refreshes its list when it starts
-(see [§ Locks](#locks)).
+it at once, and `async_start(p2p=True)` starts one device-list fetch to replace it, as
+the eufy app shows its kept record and refreshes its list when it starts. That fetch runs
+beside the stations' start, not before it: a slow or unanswering cloud delays no station
+and does not hold up `async_start()` (see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -1962,8 +1963,9 @@ parameter (the fetched copy, or the newer push or MQTT status report written int
 the eufy app writes each status into its record), so after a warm start `eufy.lock_state`
 reads it at once: `source` `cloud`, `observed_at` the value's time, and
 `eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
-fetches the list once before it returns while it is not one fetched now, which replaces
-that state unless the kept one is newer, then refreshes it every `cloud_state_refresh`
+starts one fetch of the list beside the stations' start (not awaited) when no list was
+fetched in this run, and the fetched copy replaces that state unless the kept one is newer;
+the loop then refreshes it every `cloud_state_refresh`
 seconds as it does a station's copy (also on an account without any station); an account
 without such a lock fetches nothing more at start. A cache written by an older version
 keeps no state for the lock: `lock_state` is None until that fetch. A lock that is its own
@@ -3976,8 +3978,9 @@ throttle, claims and inclusion — to a `FakeCloud` and loopback `FakeStation`s,
 can prove what a boundary mock cannot:
 
 - **A warm restart makes no cloud call:** build with `warm_store(...)` and assert
-  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()` (one
-  `"devices"` call when the list holds a lock no station serves: its state).
+  `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()` (when
+  the list holds a lock no station serves, `async_start()` starts one list fetch beside it,
+  its `"devices"` and `"houses"` calls: wait for them before asserting).
 - **A first setup:** start from `MemoryStore()` instead.
 - **Repair flows:** set `cloud.login_error = LoginLimitedError(retry_after=…)`; the
   hold-off is recorded, so `async_cloud_status()` agrees with the error.

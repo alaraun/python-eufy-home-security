@@ -666,8 +666,8 @@ lock no station of the client serves (a Wi-Fi lock without a P2P id, a lock behi
 station this client does not run) has the same reading, kept by the client from the
 device list's copy, its pushes and its MQTT status reports. The cached device list keeps
 its last reading taken as that copy (the eufy app writes each status into its record), and
-the client fetches the list once at start while it is the cached one, then on the
-cloud-state interval. Every source feeds one reading per lock, and the newest report wins,
+the client fetches the list once at start (beside the stations' start) when no list was
+fetched in this run, then on the cloud-state interval. Every source feeds one reading per lock, and the newest report wins,
 with the guard mode's bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more

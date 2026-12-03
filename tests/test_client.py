@@ -848,7 +848,10 @@ async def test_a_station_less_lock_reads_its_state_after_a_warm_start() -> None:
         assert eufy.lock_state(WIFI_LOCK_SN) is None
         assert "devices" not in cloud.calls
         await eufy.async_start(push=False)
-        assert cloud.calls.count("devices") == 1  # at start, not after the interval
+        async with asyncio.timeout(5):  # at start (beside it), not after the interval
+            while eufy.lock_state(WIFI_LOCK_SN) is None:
+                await asyncio.sleep(0.01)
+        assert cloud.calls.count("devices") == 1
         reading = eufy.lock_state(WIFI_LOCK_SN)
         assert reading is not None
         assert (reading.state, reading.source) == (LockState.LOCKED, LockStateSource.CLOUD)
@@ -892,6 +895,9 @@ async def test_a_station_less_locks_last_state_is_kept_for_the_next_warm_start()
         assert "devices" not in cloud.calls
         lock["params"] = [lock_state_param("3", 1_700_000_100.0)]
         await second.async_start(push=False)
+        async with asyncio.timeout(5):
+            while "devices" not in cloud.calls or second.lock_state(WIFI_LOCK_SN) == reading:
+                await asyncio.sleep(0.01)
         assert cloud.calls.count("devices") == 1
         reading = second.lock_state(WIFI_LOCK_SN)
         assert reading is not None
@@ -1017,6 +1023,90 @@ async def test_a_station_less_locks_repeated_state_stays_kept_after_a_fetch(refr
         assert store.data is not None
         (entry,) = store.data["devices"]
         assert entry["kept_params"] == [lock_state_param("4", 1_700_000_000.0)]
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_hanging_lock_fetch_does_not_delay_a_stations_start() -> None:
+    """With a station and a lock no station serves, the lock's start fetch runs beside the
+    station's start (the loop's first tick): a cloud that does not answer delays neither the
+    start nor the station; a close during the fetch leaves no task."""
+    fake = FakeStation()
+    await fake.start()
+    cloud = FakeCloud.for_stations(fake)
+    cloud.devices.append(wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)]))
+    try:
+        eufy = build_eufy_security(
+            email=SYNTHETIC.email,
+            store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+            cloud=cloud,
+            stations={fake.serial: fake},
+        )
+        await eufy.async_discover()
+        assert eufy.stations[fake.serial].has_cloud_copy
+        fetching, never = asyncio.Event(), asyncio.Event()
+        listed = eufy.cloud.async_get_devices
+
+        async def hanging(**kwargs: Any) -> list[CloudDevice]:
+            if kwargs.get("refresh"):
+                fetching.set()
+                await never.wait()
+            return await listed(**kwargs)
+
+        setattr(eufy.cloud, "async_get_devices", hanging)  # noqa: B010
+        async with asyncio.timeout(10):
+            assert await eufy.async_start(push=False) == {}
+            await fetching.wait()
+        assert eufy.stations[fake.serial].connected
+        await eufy.async_close()
+        assert [t for t in asyncio.all_tasks() if t.get_name() == "eufy-cloud-state"] == []
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize("source", ["fallback", "unsent"])
+async def test_a_lock_listed_from_a_list_not_fetched_whole_is_fetched_at_start(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
+    cloud = FakeCloud(devices=[lock])
+    eufy = build_eufy_security(email=SYNTHETIC.email, store=MemoryStore(), cloud=cloud)
+    listed = eufy.cloud.async_get_devices
+
+    async def partial(**kwargs: Any) -> list[CloudDevice]:
+        devices = await listed(**kwargs)
+        eufy.cloud.device_list_source = source  # type: ignore[assignment]
+        return devices
+
+    try:
+        monkeypatch.setattr(eufy.cloud, "async_get_devices", partial)
+        await eufy.async_discover(refresh=True)
+        monkeypatch.undo()
+        cloud.calls.clear()
+        await eufy.async_start(push=False)
+        async with asyncio.timeout(5):
+            while "devices" not in cloud.calls:
+                await asyncio.sleep(0.01)
+    finally:
+        await eufy.async_close()
+
+
+async def test_a_lock_of_a_list_fetched_in_this_run_is_not_fetched_again_at_start() -> None:
+    """A list fetched in this run needs no start fetch, also after a later discovery read
+    the cached list."""
+    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
+    cloud = FakeCloud(devices=[lock])
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=MemoryStore(), cloud=cloud, cloud_state_refresh=60
+    )
+    try:
+        await eufy.async_discover(refresh=True)
+        await eufy.async_discover()
+        assert eufy.device_list_source == "cache"
+        cloud.calls.clear()
+        await eufy.async_start(push=False)
+        await asyncio.sleep(0.1)
+        assert "devices" not in cloud.calls
     finally:
         await eufy.async_close()
 
