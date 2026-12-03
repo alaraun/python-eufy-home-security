@@ -165,7 +165,7 @@ def test_a_disk_list_gives_the_emmc_and_the_disk_in_mib() -> None:
     assert (disk.path, disk.model, disk.size_mib, disk.nominal_size_mib) == (
         "/dev/sda",
         "ExampleSSD256GB",
-        238475,
+        238418,
         256000,
     )
     assert (disk.used_mib, disk.system_mib, disk.recordings_used_mib, disk.temperature_c) == (
@@ -224,8 +224,25 @@ def test_a_4_tb_disk_keeps_its_size() -> None:
     }
     disk = parse_disk_list({"disks": [entry]}).disk
     assert disk is not None
-    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib) == (3815447, 4096000, 1907723)
-    assert (disk.size_gib, disk.recordings_used_mib) == (3726.02, 1716951)
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib) == (3814697, 4096000, 1907723)
+    assert (disk.size_gib, disk.recordings_used_mib) == (3725.29, 1716951)
+
+
+def test_the_disk_list_sizes_are_the_apps_totals() -> None:
+    """The total the app shows: a disk's ``capacity_1000`` (its single-disk view), the
+    eMMC's ``capacity_1024`` (its local card), each in bytes."""
+    info = parse_disk_list(
+        {
+            "disks": [
+                {"type": "EMMC", "capacity_1024": 15 * 2**30, "capacity_1000": 16 * 10**9},
+                {"type": "SSD", "capacity_1024": 476940 * 2**20, "capacity_1000": 500 * 10**9},
+            ]
+        }
+    )
+    assert info.emmc is not None
+    assert info.disk is not None
+    assert (info.emmc.size_mib, info.emmc.size_gib) == (15360, 15.0)
+    assert (info.disk.size_mib, info.disk.size_gib) == (476837, 465.66)
 
 
 @pytest.mark.parametrize("body", [{}, {"disks": "x"}, {"disks": {"type": "SSD"}}])
@@ -261,13 +278,14 @@ def test_a_disk_list_size_that_is_no_byte_count_is_unknown() -> None:
     entry = {
         "type": "SSD",
         "dev_path": "/dev/sda",
-        "capacity_1024": -1,
-        "capacity_1000": True,
-        "used_size": "x",
+        "capacity_1000": -1,
+        "used_size": True,
+        "sys_data_size": "x",
     }
     disk = parse_disk_list({"disks": [entry]}).disk
     assert disk is not None
-    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib, MIB) == (None, None, None, 1 << 20)
+    assert (disk.size_mib, disk.nominal_size_mib, disk.used_mib, disk.system_mib) == (None,) * 4
+    assert MIB == 1 << 20
 
 
 @pytest.mark.parametrize(

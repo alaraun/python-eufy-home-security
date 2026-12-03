@@ -763,7 +763,7 @@ send, so a station with several disks reports its first disk only.
 | `StorageMedium` field | from a `disks` entry |
 |---|---|
 | `model`, `path`, `label`, `serial` | `model`, `dev_path`, `label`, `serial` |
-| `size_mib` | `capacity_1024` (bytes / 2^20) |
+| `size_mib` | the total the app's storage screen shows, bytes / 2^20: a disk's `capacity_1000` (its single-disk view), the eMMC's `capacity_1024` (its local card); the screen divides by 2^30 and labels it GB, so `size_gib` is its figure |
 | `nominal_size_mib` | `capacity_1000` (the label size in bytes) x 1024 / 10^9: the label size in GB x 1024, as the record's `disk_size` (500e9 → 512000) |
 | `used_mib`, `system_mib`, `recordings_used_mib` | `used_size`, `sys_data_size`, `video_data_size` |
 | `temperature_c` | `temperature` |

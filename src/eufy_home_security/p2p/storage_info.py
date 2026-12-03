@@ -566,12 +566,20 @@ def _label_mib(obj: Mapping[str, Any], key: str) -> int | None:
     return None if value is None else int(value * 1024 // GB)
 
 
+#: The ``disks`` field each medium's total comes from, as the app's storage screen
+#: shows it: a disk's single-disk view reads ``capacity_1000``, the eMMC's local card
+#: ``capacity_1024`` (both in bytes).
+_TOTAL_KEY: Final[Mapping[type[StorageMedium], str]] = MappingProxyType(
+    {DiskInfo: "capacity_1000", EmmcInfo: "capacity_1024"}
+)
+
+
 def _list_medium[M: StorageMedium](cls: type[M], entry: Mapping[str, Any]) -> M:
     """One ``disks`` entry of a disk list as ``cls``; see :func:`parse_disk_list`."""
     return cls(
         model=_text(entry, "model"),
         path=_text(entry, "dev_path"),
-        size_mib=_bytes_mib(entry, "capacity_1024"),
+        size_mib=_bytes_mib(entry, _TOTAL_KEY[cls]),
         nominal_size_mib=_label_mib(entry, "capacity_1000"),
         used_mib=_bytes_mib(entry, "used_size"),
         system_mib=_bytes_mib(entry, "sys_data_size"),
@@ -585,15 +593,17 @@ def _list_medium[M: StorageMedium](cls: type[M], entry: Mapping[str, Any]) -> M:
 def parse_disk_list(body: Mapping[str, Any]) -> StorageInfo:
     """A :class:`StorageInfo` from a disk-list reply's ``body`` (``1307`` / ``11020``).
 
-    ``body.disks`` lists the media, each size in bytes (turned into MiB): the entry whose
-    ``type`` is ``"EMMC"`` becomes :attr:`StorageInfo.emmc`, the first other entry
-    :attr:`StorageInfo.disk`, the disk the app's storage screen shows for a station in
-    its single-disk mode. An empty list is a station without media (both None); a body
-    without a ``disks`` list raises :class:`~..exceptions.ProtocolError`. An entry that
-    is not an object is skipped, and an odd field reads None. Per medium it fills
-    ``model``, ``path`` (``dev_path``), ``size_mib`` (``capacity_1024``),
-    ``nominal_size_mib`` (``capacity_1000`` as GB x 1024), ``used_mib`` (``used_size``),
-    ``system_mib`` (``sys_data_size``), ``recordings_used_mib`` (``video_data_size``),
+    ``body.disks`` lists the media, each size in bytes (turned into MiB, rounded down):
+    the entry whose ``type`` is ``"EMMC"`` becomes :attr:`StorageInfo.emmc`, the first
+    other entry :attr:`StorageInfo.disk`, the disk the app's storage screen shows for a
+    station in its single-disk mode. ``size_mib`` is the total that screen shows: a
+    disk's ``capacity_1000``, the eMMC's ``capacity_1024`` (the screen divides the bytes
+    by 2**30 and labels them GB, so ``size_gib`` is its figure). An empty list is a
+    station without media (both None); a body without a ``disks`` list raises
+    :class:`~..exceptions.ProtocolError`. An entry that is not an object is skipped, and
+    an odd field reads None. Per medium it fills ``model``, ``path`` (``dev_path``),
+    ``size_mib``, ``nominal_size_mib`` (``capacity_1000`` as GB x 1024), ``used_mib``
+    (``used_size``), ``system_mib`` (``sys_data_size``), ``recordings_used_mib`` (``video_data_size``),
     ``temperature_c``, ``label`` and ``serial``. The reply has no counterpart for the
     other fields, which stay None: the record-level figures, ``external`` (a second
     disk is not reported), and per medium ``disk_type``, ``health``, ``work_status``,
