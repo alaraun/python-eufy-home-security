@@ -279,12 +279,12 @@ async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_
         station = eufy.stations[RTC_STATION_SN]
         sources = station.image_sources(RTC_CAMERA_SN)
         sent = len(fake.commands)
-        with pytest.raises(UnsupportedError, match="WebRTC"):
+        with pytest.raises(UnsupportedError, match="needs media") as on_demand:
             await station.async_camera_image(RTC_CAMERA_SN, ImageSource.TRIGGER_FRAME)
         fake.station.push_camera_event(3102)
         await _wait_until(lambda: any(isinstance(e, SecurityEvent) for e in events))
         event = next(e for e in events if isinstance(e, SecurityEvent))
-        with pytest.raises(UnsupportedError, match="WebRTC"):
+        with pytest.raises(UnsupportedError, match="needs media") as for_event:
             await station.async_event_image(event, ImageSource.TRIGGER_FRAME)
         refused_sent = fake.commands[sent:]
         async with asyncio.timeout(10):
@@ -293,6 +293,8 @@ async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_
         await eufy.async_close()
 
     assert sources == (ImageSource.THUMBNAIL,)
+    # the station's own refusal (it names the camera), not the session's
+    assert (on_demand.value.device_sn, for_event.value.device_sn) == (RTC_CAMERA_SN,) * 2
     assert refused_sent == []
     assert (image.source, image.data, image.record_id) == (
         ImageSource.THUMBNAIL,

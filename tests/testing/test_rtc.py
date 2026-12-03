@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from eufy_home_security.p2p.xzyh import FrameCipher, FrameType
 from eufy_home_security.rtc import codec
 from eufy_home_security.rtc.codec import BodyType, CallBody, Header, MessageBody, MessageType
 from eufy_home_security.rtc.sdp import SdpInfo
@@ -17,6 +18,7 @@ from eufy_home_security.testing.rtc import (
     DEVICE_INFO,
     LICENSE,
     FakeRtcServer,
+    FakeRtcStation,
     rtc_config,
     server_key,
 )
@@ -121,3 +123,28 @@ def test_a_refused_packet_is_not_acted_on() -> None:
     fake.datagram_received(_packet(MessageType.CALL, _call(), mode=codec.WORK_PROTOCOL), ADDR)
     assert len(fake.refused) == 1
     assert fake._calls == []
+
+
+def test_the_webrtc_fakes_static_key_bodies_go_in_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every body the P2P fake sends under the static key (an ECB-tagged state frame) is
+    clear on the WebRTC fake: the link holds no static key."""
+    fake = FakeRtcStation(serial=SYNTHETIC.station_sn)
+    sent: list[tuple[int, bytes]] = []
+    monkeypatch.setattr(
+        fake, "send_station_frame", lambda ftype, payload, _sub, _ch: sent.append((ftype, payload))
+    )
+    station = fake.station
+    station.send_alarm_mode(1, cipher=FrameCipher.ECB)
+    station.send_alarm_frame(0x04B1, 7, channel=0, cipher=FrameCipher.ECB)
+    station.send_playback_end(cipher=FrameCipher.ECB)
+    station.send_download_finish()
+    station.send_json(FrameType.NOTIFY_PAYLOAD, {"cmd": 1}, cipher=FrameCipher.ECB)
+
+    ended = station.playback_end_frame(cipher=FrameCipher.GCM).payload  # the clear body
+    assert [s for s in sent if s[0] != FrameType.DOWNLOAD_FINISH] == [
+        (FrameType.ALARM_MODE_NOTIFY, (1).to_bytes(4, "little") + bytes(12)),
+        (0x04B1, (7).to_bytes(4, "little")),
+        (FrameType.RECORD_PLAY_CTRL, ended.ljust(16, b"\0")),
+        (0x0517, bytes(16)),
+        (FrameType.NOTIFY_PAYLOAD, b'{"cmd": 1}\x00\x00'),
+    ]
