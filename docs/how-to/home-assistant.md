@@ -1861,6 +1861,44 @@ stop. Offer the station's stop for it: `async_stop_alarm()` (the station siren e
 `turn_off`), the camera's own `async_stop_device_alarm(camera_sn)` for a camera's alarm,
 or a mode change ([commands.md § Device siren](../protocol/commands.md#device-siren-declared-app)).
 
+**Managed alarm (opt-in).** For an accessory whose alarm is the short test
+(`device_alarm_test(sn)` True), the library can repeat that test for a bounded time:
+
+| call | does | raises |
+|---|---|---|
+| `async_start_managed_alarm(device_sn, duration, *, interval=3.0)` | sends the alarm test's start every `interval` s from the first (by the clock) while `duration` s run, then its stop once at the end; returns `ManagedAlarm(device_sn, duration, interval, started_at, ends_at)` once the first start was taken (**alarm-affecting**) | `ValueError` for `duration` outside (0, 180] s or `interval` outside [1.5, 10] s; `UnsupportedError` where `device_alarm_test(sn)` is False; `ManagedAlarmActiveError` while one runs on the station (any device); when it ended before its first start was taken (no event then): the first start's or the session's error (after one stop was tried), or `ManagedAlarmEndedError` (`reason` `stopped`, `duration` or `closed`) |
+| `async_stop_managed_alarm(device_sn)` | ends it: no further start, the stop once; returns the stop's outcome, None when none of that device runs (nothing sent) | the stop's error (the managed alarm has ended anyway); `StationUnreachableError` when `async_close` ended it before that stop's result |
+| `managed_alarm` | the running one (`ManagedAlarm`), None when none runs; no I/O | — |
+
+**The sound stays intermittent.** Each test sounds a few seconds and a start during a
+running test does not make it continuous: a user reported audible gaps at every spacing
+from 1.5 to 6 s on a T8970 behind a HomeBase 2, every start and stop taken by the station,
+the 3 s default as the compromise (reported by a user, not verified by us). Offer it as an
+opt-in option of the accessory's siren entity, never as its default `turn_on`: an option
+"repeat the alarm test" with a duration (`turn_on`'s `duration` when the option is set,
+else a configured default, at most 180 s), and say in its description that the sound is
+intermittent and that it is the app's alarm test repeated, not a sustained alarm.
+
+One runs per station at a time, its requests sent one at a time by one task, and it never
+changes the security mode. `duration` is a hard bound: no start is sent after it, a start
+still waiting for its result then is given up, and the stop follows at the end; a start
+slower than `interval` makes the run skip the start times it ran past instead of sending
+them late. It ends after `duration`, on `async_stop_managed_alarm` or on the device's own
+`async_stop_device_alarm` (the entity's `turn_off` ends it with the one stop), when a
+start fails or the session goes down (one stop tried; nothing is resent or resumed after a
+reconnect), when the start call is cancelled before it returns, and on `async_close` (no
+stop sent). The stop tried after the session went down is sent like any request, so the
+session may reconnect to send it: a reconnect right after a `FAILED` end is that stop, not
+a resumed alarm. `ManagedAlarmChanged(station_sn, device_sn, on, reason, error, at)`
+announces it on (after the first start was taken) and off once, after its final stop, with
+`reason` `ManagedAlarmEnd.DURATION`, `STOPPED`, `FAILED` or `CLOSED` and `error` the error
+that ended it (a start's, the session's) or the final stop's. One that ends before its
+first start was taken is announced neither on nor off: the start call raises instead. It
+is apart from `DeviceAlarmChanged`, which keeps reporting each test (on and off within the
+run): show the entity's `is_on` from `managed_alarm` while one runs for its device, else
+from `device_alarm_on`, and surface `FAILED` (a repair issue or a log line with the
+error).
+
 A camera's on/off switch is the setting `camera_on_off` (bool, `True` = on) on every
 model whose handler writes it; write it with `async_set_setting("camera_on_off", on,
 device_sn=…)`. The command and its polarity come from the model's file.
@@ -3766,6 +3804,8 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `StillNotWrittenError` (a `RecordNotFoundError`; `offset`) | the device has not written the event's row or still yet: keep what is shown and ask once more later (about 20 s). A plain `RecordNotFoundError` is final for that event: no retry |
 | `RecordingCursorError` (a `ValueError`) | `async_list_recordings_page` got a `cursor` that does not check out for that station and camera, or one that no longer parses (garbled, another version); nothing was sent. Answer "invalid format" and let the client start again from the first page; never retry the same cursor |
 | `RecordingRefError` (a `ValueError`) | `async_history_record_by_ref` got a `ref` that does not check out for that station (and `device_sn`), or one that no longer parses; nothing was sent. Answer "not found" and let the client list again; never retry the same ref. A plain `RecordNotFoundError` from that call means the station no longer lists the row (on a station paged by start time, or that a full page of rows of its own start second hides it): answer "not found", let the client list again, and do not retry the same ref |
+| `ManagedAlarmActiveError` (`device_sn` of the running one) | `async_start_managed_alarm` while a managed alarm runs on the station; nothing was sent. `raise HomeAssistantError` naming the running device |
+| `ManagedAlarmEndedError` (`reason`) | the managed alarm ended before its first start was taken: `stopped` (a stop of the device, its stop sent), `duration` (the duration ran out during that start) or `closed` (the station closed); none runs and no `ManagedAlarmChanged` came. Leave the entity off; not an error for the user who pressed stop |
 | `CaptureStoppedError` | a live capture's `stop` was set before its first keyframe: nothing was recorded, nothing to store. Not an error for the user who pressed stop |
 | `ConfigChangedError` (`config`, `expected`) | a write's `expect_revision` is stale: the station's configuration changed elsewhere and nothing was sent. Show `err.config` and let the user redo the edit; not an outage |
 | `DoorStateUnknownError` (an `UnsupportedError`) | a garage door's state is unknown, so open and close were refused; nothing was sent. `raise HomeAssistantError` and offer the operate action (`operate=True`) separately |

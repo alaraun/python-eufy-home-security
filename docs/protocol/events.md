@@ -367,6 +367,22 @@ it follows the command the model's handler sends for it
   event's `alarm_test` is the current one (its close clears the state without an event).
   A test started while a frame holds the state on changes nothing and emits nothing.
 
+### Managed alarm
+
+`ManagedAlarmChanged(station_sn, device_sn, on, reason, error, at)` reports the library's
+managed alarm (`Station.async_start_managed_alarm`, [commands.md § Device
+siren](commands.md#device-siren-declared-app)): on once its first alarm test start was
+taken, off once when it ended, after its final stop was sent or tried. One that ends before
+its first start was taken emits neither: its start call raises instead. `reason`
+(`ManagedAlarmEnd`) is `duration` (its time ran out), `stopped` (`async_stop_managed_alarm`,
+the device's own `async_stop_device_alarm`, or the start call cancelled after the on event),
+`failed` (a start failed or the session went down) or `closed` (`Station.async_close`, no
+stop sent); None when on. `error` is the error that ended it (a start's, the session's) or
+the final stop's (`StationUnreachableError` when the station closed before that stop's
+result), None without one. It comes from the library, not from a frame, and is apart from
+`DeviceAlarmChanged`, which reports each alarm test of the run as it starts and ends.
+`Station.managed_alarm` holds the running one (None when none runs).
+
 ### Alarm lifecycle
 
 `AlarmChanged(station_sn, alarming, channel, event_type, duration_s, stop_source,
