@@ -2209,7 +2209,8 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
   and the camera stays asleep. The library decodes the eufy-obfuscated V1/V2 pictures
   itself; `VideoEncryptedPictureError` (an `UnsupportedError`) means the account's
   Video Encryption protects the picture, which no client but the eufy app can show:
-  keep the previous image. See [events.md](../protocol/events.md#push-pictures).
+  keep the previous image (the station's thumbnail calls raise the same error, see
+  below). See [events.md](../protocol/events.md#push-pictures).
 - **`LIVE` shows the camera asked for** on a station with several cameras (the live
   open names the channel in its subheader). A live stream
   whose frames come from another camera raises `ProtocolError` rather than returning
@@ -2288,9 +2289,14 @@ image.
   applies. `TRIGGER_FRAME` of a standalone event raises `UnsupportedError` before
   anything is sent: the camera did not play its own recording (verification log,
   *T8170 recording playback*).
-- A thumbnail that is still not a JPEG (V2 or V8, or a V1 still that did not decode)
-  raises `UnsupportedError` from both calls; the lower-level `async_fetch_still`
-  returns it labelled instead.
+- A thumbnail the account's Video Encryption protects (a V8 still) raises
+  `VideoEncryptedPictureError`, an `UnsupportedError`, from both calls: no client but
+  the eufy app can show it. Keep the previous image, tell the user that the eufy app's
+  Video Encryption (Local Advanced Encryption) protects the camera's event pictures,
+  and offer the live image. Any other thumbnail that is still not a JPEG (a V1 or V2
+  still that did not decode, unknown bytes) raises a plain `UnsupportedError`. The
+  lower-level `async_fetch_still` and `async_event_thumbnail` return the still labelled
+  instead (`still.format is StillFormat.V8`).
 - `StillNotWrittenError` from a detection's thumbnail right after the push is normal: in
   one sample the event's history row was missing 3.8 s after the trigger and present
   (with its `thumb_path`) 42 s after. Show the trigger frame meanwhile, and retry the thumbnail

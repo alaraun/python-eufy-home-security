@@ -683,6 +683,8 @@ class VideoEncryptedPictureError(UnsupportedError):
 
     Its key is wrapped to the Video Encryption key the eufy app keeps on the phone, which
     the library does not have: the picture cannot be decoded here (declared, eufy app).
+    Raised for a push picture and for a station's thumbnail (an event's, a camera's
+    newest); ``Station.async_fetch_still`` returns such a still labelled ``StillFormat.V8``.
     """
 
 
