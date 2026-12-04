@@ -162,7 +162,7 @@ Request and reply shapes: [commands.md](commands.md). Paths come from an event p
 | `ff d8` | plain JPEG | none | — | as is |
 | `eufysecurity` | V1 | AES-128-ECB over the first 256 bytes | first 16 chars of the check code `p2p.media.pic_check_code(sn, p2p_did, code)` | decoded **[verified]** |
 | `v2_eufysecurity` | V2 | AES-256-GCM over the first 256 bytes, AAD `eufy security` | the full 32-char check code as ASCII | decoded **[declared]** |
-| `v8_eufysecurity` | V8 | AES-256-GCM over the whole body | a per-image key wrapped to the account's Video Encryption key, which only the eufy app holds | `VideoEncryptedPictureError` |
+| `v8_eufysecurity` | V8 | AES-256-GCM over the whole body | a per-image key wrapped to the account's Video Encryption key, which only the eufy app holds | `VideoEncryptedPictureError` (push pictures and the station's thumbnail calls) |
 
 `p2p.media.decode_still(data, dids)` is the one dispatch: V1 and V2 decoded, V8
 refused, any other bytes returned as they are. `dids` maps the serial in the header to
@@ -231,7 +231,8 @@ refused, and neither of the two (`needs_media`) where the session's link carries
 (`StationSession.carries_media`: False on a WebRTC station link).
 
 - `Station.async_event_image(event, source)` → `CameraImage`: the thumbnail
-  (`async_event_thumbnail`, JPEG only: an obfuscated still raises `UnsupportedError`),
+  (`async_event_thumbnail`, JPEG only: an obfuscated still raises `UnsupportedError`,
+  `VideoEncryptedPictureError` for a V8 still),
   the trigger frame (`async_event_trigger_frame`, HEVC), or a live keyframe of the
   event's camera (HEVC). The camera is the event's paired `device_sn`, else its paired
   `channel`.
@@ -245,7 +246,9 @@ refused, and neither of the two (`needs_media`) where the session's link carries
   row's `start_time`) identify the event. No such row in `days` days raises
   `RecordNotFoundError`, whose message counts the rows read,
   the camera's and why the camera's were skipped (a DEBUG line adds the devices, path
-  shapes and fields; see `docs/how-to/debug-logging.md`). `LIVE` takes a live keyframe.
+  shapes and fields; see `docs/how-to/debug-logging.md`). A thumbnail that is not a
+  plain JPEG raises `UnsupportedError` (`VideoEncryptedPictureError` for a V8 still, as
+  `async_event_image`). `LIVE` takes a live keyframe.
 
 - The content must be strict URL-safe base64 (padding optional, ASCII whitespace
   ignored), non-empty and at most 1 MiB decoded, or the fetch raises `ProtocolError`.

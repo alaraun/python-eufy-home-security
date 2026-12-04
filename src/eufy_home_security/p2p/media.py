@@ -1260,6 +1260,10 @@ class StillFormat(StrEnum):
 
 
 _JPEG_MAGIC = b"\xff\xd8"
+
+VIDEO_ENCRYPTED_REASON: Final = "is protected by Video Encryption: its key is not available here"
+"""Why a V8 still cannot be shown; follows the picture's name in a
+:class:`~..exceptions.VideoEncryptedPictureError` message."""
 #: Longest magic first: ``v2_eufysecurity`` must not be read as V1's ``eufysecurity``.
 _OBFUSCATED_STILLS = tuple(
     sorted((StillFormat.V1, StillFormat.V2, StillFormat.V8), key=len, reverse=True)
@@ -1417,9 +1421,7 @@ def decode_still(data: bytes, dids: Callable[[str], Iterable[str]]) -> bytes:
     """
     fmt = classify_still(data)
     if fmt is StillFormat.V8:
-        raise VideoEncryptedPictureError(
-            "the picture is protected by Video Encryption: its key is not available here"
-        )
+        raise VideoEncryptedPictureError(f"the picture {VIDEO_ENCRYPTED_REASON}")
     decoder = _STILL_DECODERS.get(fmt)
     if decoder is None:
         return data

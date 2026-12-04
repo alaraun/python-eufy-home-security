@@ -103,6 +103,7 @@ from eufy_home_security.exceptions import (
     StationUnreachableError,
     StillNotWrittenError,
     UnsupportedError,
+    VideoEncryptedPictureError,
 )
 from eufy_home_security.images import HEVC_CONTENT_TYPE, JPEG_CONTENT_TYPE, CameraImage, ImageSource
 from eufy_home_security.models import STATION_CHANNEL, GuardMode, ValueSource
@@ -2647,18 +2648,34 @@ async def test_async_event_image_thumbnail_returns_jpeg(
     assert image.record_id == 20260916 * HISTORY_RECORD_COUNTER + 42
 
 
-async def test_async_event_image_thumbnail_rejects_obfuscated_stills(
-    station: Station, fake: FakeStation
+_V8_STILL = b"v8_eufysecurity" + bytes(64)
+_UNKNOWN_STILL = b"GIF89a" + bytes(64)
+
+
+def _assert_still_refusal(err: UnsupportedError, data: bytes) -> None:
+    """A V8 still names Video Encryption; any other non-JPEG keeps the plain refusal."""
+    if data == _V8_STILL:
+        assert isinstance(err, VideoEncryptedPictureError)
+        assert "protected by Video Encryption" in str(err)
+    else:
+        assert not isinstance(err, VideoEncryptedPictureError)
+        assert "not a JPEG (unknown)" in str(err)
+
+
+@pytest.mark.parametrize("data", [_V8_STILL, _UNKNOWN_STILL], ids=["v8", "unknown"])
+async def test_async_event_image_thumbnail_rejects_non_jpeg_stills(
+    station: Station, fake: FakeStation, data: bytes
 ) -> None:
-    fake.images["/zx/push.jpg"] = b"v8_eufysecurity" + b"\x00" * 8
+    fake.images["/zx/push.jpg"] = data
     event = SecurityEvent(
         source=EventSource.P2P,
         station_sn=SYNTHETIC.station_sn,
         device_sn=SYNTHETIC.camera_sn,
         thumb_path="/zx/push.jpg",
     )
-    with pytest.raises(UnsupportedError, match="not a JPEG"):
+    with pytest.raises(UnsupportedError) as info:
         await station.async_event_image(event, source=ImageSource.THUMBNAIL)
+    _assert_still_refusal(info.value, data)
 
 
 async def test_async_event_image_trigger_frame_returns_hevc_keyframe(
@@ -2964,6 +2981,24 @@ async def test_async_camera_image_thumbnail_returns_newest_thumbnail(
     assert image.content_type == JPEG_CONTENT_TYPE
     assert image.record_id == today_int * HISTORY_RECORD_COUNTER + 43
     assert image.recorded_at == "2026-09-16 12:03:00"  # hygiene: ok
+
+
+@pytest.mark.parametrize("data", [_V8_STILL, _UNKNOWN_STILL], ids=["v8", "unknown"])
+async def test_async_camera_image_thumbnail_rejects_non_jpeg_stills(
+    station: Station, fake: FakeStation, data: bytes
+) -> None:
+    today_int = int(datetime.now().astimezone().date().strftime("%Y%m%d"))
+    fake.images["/zx/wanted.jpg"] = data
+    fake.rows = [
+        {
+            "record_id": today_int * HISTORY_RECORD_COUNTER + 43,
+            "device_sn": SYNTHETIC.camera_sn,
+            "thumb_path": "/zx/wanted.jpg",
+        },
+    ]
+    with pytest.raises(UnsupportedError) as info:
+        await station.async_camera_image(SYNTHETIC.camera_sn, source=ImageSource.THUMBNAIL)
+    _assert_still_refusal(info.value, data)
 
 
 async def test_async_camera_image_searches_history_day_by_day(
@@ -6590,11 +6625,16 @@ async def test_standalone_async_camera_image_thumbnail(
 
 
 async def test_standalone_async_camera_image_thumbnail_no_event(
-    standalone_station: Station, fake: FakeStation
+    standalone_station: Station,
 ) -> None:
     with pytest.raises(RecordNotFoundError):
         await standalone_station.async_camera_image("T8170P2000054321", ImageSource.THUMBNAIL)
 
+
+@pytest.mark.parametrize("data", [_V8_STILL, _UNKNOWN_STILL], ids=["v8", "unknown"])
+async def test_standalone_async_camera_image_thumbnail_rejects_non_jpeg_stills(
+    standalone_station: Station, fake: FakeStation, data: bytes
+) -> None:
     path = "/media/mmcblk0p1/Camera00/event/202609/20260917/20260917223859_snapshot.jpg"
     fake.event_summaries = {
         "T8170P2000054321": {
@@ -6603,9 +6643,10 @@ async def test_standalone_async_camera_image_thumbnail_no_event(
             "crop_cloud_path": "",
         }
     }
-    fake.images[path] = b"v8_eufysecurity\x00\x01" + bytes(400)
-    with pytest.raises(UnsupportedError, match="not a JPEG"):
+    fake.images[path] = data
+    with pytest.raises(UnsupportedError) as info:
         await standalone_station.async_camera_image("T8170P2000054321", ImageSource.THUMBNAIL)
+    _assert_still_refusal(info.value, data)
 
 
 def _standalone_detection(at: datetime) -> SecurityEvent:
