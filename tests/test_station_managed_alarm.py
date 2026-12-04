@@ -62,6 +62,9 @@ OTHER_SN = SN[:-1] + "1"
 MIN_INTERVAL_S = station_module.MANAGED_ALARM_MIN_INTERVAL_S
 INTERVAL = 0.1
 """The spacing the tests run at (:func:`short_bounds` lowers the minimum)."""
+# One start, then the final stop: a duration under the interval, wide enough that the first
+# start's round trip on a loaded worker still lands inside it.
+ONE_START_DURATION, ONE_START_INTERVAL = 3 * INTERVAL, 4 * INTERVAL
 
 
 @pytest.fixture(autouse=True)
@@ -370,7 +373,7 @@ async def test_a_stop_during_the_final_stop_waits_for_it(siren: Station, fake: F
     events = _changes(siren)
     fake.alarm_test_end = None  # no off frame to confirm the stop
     fake.unanswered_commands = {1871}
-    await siren.async_start_managed_alarm(SN, 0.5 * INTERVAL, interval=INTERVAL)
+    await siren.async_start_managed_alarm(SN, ONE_START_DURATION, interval=ONE_START_INTERVAL)
     await _until(lambda: 1871 in _cmds(fake))
     with pytest.raises(CommandNotAppliedError):
         await siren.async_stop_managed_alarm(SN)
@@ -381,7 +384,7 @@ async def test_a_stop_during_the_final_stop_waits_for_it(siren: Station, fake: F
 async def test_closing_during_the_final_stop_gives_it_up(siren: Station, fake: FakeStation) -> None:
     fake.alarm_test_end = None
     fake.unanswered_commands = {1871}
-    await siren.async_start_managed_alarm(SN, 0.5 * INTERVAL, interval=INTERVAL)
+    await siren.async_start_managed_alarm(SN, ONE_START_DURATION, interval=ONE_START_INTERVAL)
     await _until(lambda: 1871 in _cmds(fake))
     async with asyncio.timeout(0.2):  # the stop's own wait is 0.3 s
         await siren.async_close()
