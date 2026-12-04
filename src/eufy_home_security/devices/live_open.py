@@ -25,6 +25,8 @@ class LiveOpen(StrEnum):
     """1350/1003 command object with the plain payload
     (:func:`~.recipes.open_live_stream_station`); to a HomeBase 3 the library sends the
     app's T8030 fields as well, as the app's live player adds them."""
+    STATION_V5 = "station_v5"
+    """:attr:`STATION` whose command object carries ``mValue5`` 5 instead of 0."""
     SINGLE = "single"
     """1700 with sub-command 1000 and ``extValue`` (:func:`~.recipes.open_live_stream_single`).
     Behind a station it goes on the station's session with the camera's channel."""
@@ -42,6 +44,11 @@ class LiveOpen(StrEnum):
 
 NVR_OPENS: Final = frozenset({LiveOpen.NVR, LiveOpen.NVR_LENS})
 """The multi-camera opens."""
+
+STATION_OPENS: Final[Mapping[LiveOpen, int]] = MappingProxyType(
+    {LiveOpen.STATION: 0, LiveOpen.STATION_V5: 5}
+)
+"""The 1350/1003 plain-payload opens and the ``mValue5`` each sends."""
 
 
 class LiveStop(StrEnum):
@@ -118,13 +125,13 @@ def library_live_open(
     eufy app streams the device over WebRTC (``over_webrtc``, from
     :func:`~.webrtc.app_uses_webrtc`), else the handler's (:func:`live_open`) where the
     library can send it there. On its own session (``SINGLE``) every :class:`LiveOpen`;
-    behind a station :attr:`LiveOpen.STATION`, and a 1700 or multi-camera open behind a
+    behind a station the :data:`STATION_OPENS`, and a 1700 or multi-camera open behind a
     :data:`SINGLE_BEHIND` station when the library sends the handler's stop there
     (:func:`live_stop`). None otherwise."""
     if over_webrtc:
         return None
     mode = live_open(product_code, connect)
-    if connect is ConnectType.SINGLE or mode is LiveOpen.STATION:
+    if connect is ConnectType.SINGLE or mode in STATION_OPENS:
         return mode
     if mode is None or connect not in SINGLE_BEHIND or live_stop(product_code, connect) is None:
         return None

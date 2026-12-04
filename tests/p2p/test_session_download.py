@@ -85,6 +85,8 @@ async def test_a_recording_downloads_whole_on_an_extra_session_closed_after(
         assert clip.keyframes >= 2
         assert clip.content_type == CLIP_CONTENT_TYPE
         assert (clip.complete, clip.end_frame) == (True, None), "a 1025 playback here"
+        (command,) = station.recording_commands
+        assert (command["cmd"], command["mValue5"]) == (1025, 0)
         await _until(lambda: station.sessions == 1)
         stats = session.stats()
         assert (stats.recording_downloads, stats.recording_plays) == (1, 0)

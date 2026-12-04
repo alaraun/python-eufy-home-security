@@ -2903,7 +2903,8 @@ class StationSession:
         passes it). A standalone device (:attr:`standalone`) gets a 1700 frame with
         sub-command 1000 (:attr:`~...devices.live_open.LiveOpen.SINGLE`, the default, or
         without ``extValue``), or the station open below
-        (:attr:`~...devices.live_open.LiveOpen.STATION`), and a bare 1004 stop.
+        (:data:`~...devices.live_open.STATION_OPENS`, with their ``mValue5``), and a bare
+        1004 stop.
         A HomeBase 3's camera gets the app's T8030 1003 in a command object and a
         1004 command object naming the channel; a camera behind any other station
         (a HomeBase 2) the camera handlers' 1003 without the T8030 fields

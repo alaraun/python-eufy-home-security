@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ..._logging import LogThrottle
-from ...devices.live_open import NVR_OPENS, LiveOpen, LiveStop
+from ...devices.live_open import NVR_OPENS, STATION_OPENS, LiveOpen, LiveStop
 from ...devices.live_view import LensView, LiveView, player_input
 from ...devices.live_view import live_view as live_view_of
 from ...devices.recipes import (
@@ -175,12 +175,15 @@ class MediaSlot:
                 return recipe.cmd, recipe.plaintext()
 
         else:
+            value5 = STATION_OPENS[live_open or LiveOpen.STATION]
 
             def open_frame(account_id: str, key_hex: str) -> tuple[int, bytes]:
                 payload = start_realtime_media_payload(
                     account_id, channel, key_hex, homebase3=homebase3
                 )
-                body = self.media_msg(account_id, CMD_START_REALTIME_MEDIA, channel, payload)
+                body = self.media_msg(
+                    account_id, CMD_START_REALTIME_MEDIA, channel, payload, value5=value5
+                )
                 return FrameType.CMD_TRANSFER, body
 
         def stop_frame(account_id: str) -> tuple[int, bytes]:
@@ -467,7 +470,14 @@ class MediaSlot:
         return min(quiet_at, deadline) - now
 
     @staticmethod
-    def media_msg(account_id: str, command: int, channel: int, payload: Mapping[str, Any]) -> bytes:
+    def media_msg(
+        account_id: str,
+        command: int,
+        channel: int,
+        payload: Mapping[str, Any],
+        *,
+        value5: int = 0,
+    ) -> bytes:
         return device_msg(
             account_id,
             command,
@@ -476,6 +486,7 @@ class MediaSlot:
             value3=command,
             transaction=str(int(time.time() * 1000)),
             media=True,
+            value5=value5,
         )
 
     def detach(self, stream: MediaStream) -> None:

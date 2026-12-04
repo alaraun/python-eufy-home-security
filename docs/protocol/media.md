@@ -285,6 +285,9 @@ Sent as a GCM command object on DRW channel 0, with the XZYH subheader
  "transaction": "<epoch ms>"}
 ```
 
+- `mValue5` is 0, or 5 for a product whose handler sends 5 there (`station_v5` in
+  [Which open a device gets](#which-open-a-device-gets-declared)); the rest of the open
+  is the same **[declared: eufy app]**.
 - **The station picks the camera from the subheader, not the JSON
   [verified].** Byte 2 names the camera's channel, as on every command the app sends
   (it copies `mChannel` there; byte 4 is `0x0a` on the live open only). With byte 2 = 0,
@@ -366,24 +369,25 @@ handlers (104 products with a live open):
 | 1700/1000 with `extValue` (`single`) | 5 products | — / 2 |
 | 1700/1000 without `extValue` (`single_no_ext`) | 68 | 23 / 24 |
 | 1350/1003 command object, plain payload (`station`) | 1 | 69 / 66 |
+| the same with `mValue5` 5 (`station_v5`) | 1 | 1 / 1 |
 | 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 9 / 9 |
-| another open (bare 1003 `cryptoKey`, version-dependent) | 25 | 3 / 3 |
+| another open (bare 1003 `cryptoKey`, version-dependent) | 24 | 2 / 2 |
 
 Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
 with fields the library does not build, or flag the request `webRtc`; the app streams
 every device there over WebRTC in any case.
 
 The library sends the recorded open: on the device's own session every one; behind a
-station `station`, and a 1700 or multi-camera open behind a HomeBase 2 or 3 where the
-handler's stop is one the library sends (1700:
+station `station` and `station_v5`, and a 1700 or multi-camera open behind a HomeBase 2
+or 3 where the handler's stop is one the library sends (1700:
 [below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session);
 multi-camera: [below](#multi-camera-open-13501003-with-the-view)). A device the eufy app
 streams over WebRTC ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)) gets none,
 whatever its open and whatever its model's grade (a T8170 verified at firmware 3.3.5.4 is
-routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` before anything
-is sent, and `Station.live_support` grades the device `UNKNOWN` with the same reason:
-grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`) and
-`Station.preset_image_support`. A product the table does not list gets the defaults:
+routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` before
+anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
+reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`)
+and `Station.preset_image_support`. A product the table does not list gets the defaults:
 `single` standalone, `station` behind a station.
 
 ### WebRTC or P2P **[declared: eufy app]**

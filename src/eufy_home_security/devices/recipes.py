@@ -263,12 +263,15 @@ def open_live_stream_single(
     )
 
 
-def open_live_stream_station(*, channel: int, account_id: str, key_hex: str) -> Recipe:
+def open_live_stream_station(
+    *, channel: int, account_id: str, key_hex: str, m_value5: int = 0
+) -> Recipe:
     """Open live video on a camera behind a station other than a HomeBase 3
     (``openLiveStream1350``, every camera handler's recipe for a HomeBase 2).
 
     A command object of cmd 1003 whose payload (:func:`station_live_payload`)
-    carries no T8030 fields.
+    carries no T8030 fields; ``m_value5`` is its ``mValue5``
+    (:data:`~.live_open.STATION_OPENS`).
     """
     return Recipe(
         identifier="open_live_stream",
@@ -282,7 +285,7 @@ def open_live_stream_station(*, channel: int, account_id: str, key_hex: str) -> 
                 "account_id": account_id,
                 "mValue3": int(SubCommand.START_LIVE_STREAM),
                 "mValueStrSub": account_id,
-                "mValue5": 0,
+                "mValue5": m_value5,
                 "payload": station_live_payload(account_id, key_hex),
             }
         ),

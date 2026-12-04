@@ -253,6 +253,7 @@ def device_msg(
     value3: int = 0,
     transaction: str | None = None,
     media: bool = False,
+    value5: int = 0,
     head: Mapping[str, Any] | None = None,
     transaction_on_bean: bool = False,
 ) -> bytes:
@@ -261,7 +262,7 @@ def device_msg(
     ``payload`` is an object for nearly every command, but a list for the image
     download (cmd 1308 takes ``[{"file": path}]``) and a string for a lock's sealed
     request. ``media`` adds the fields the app sends on media commands only:
-    ``mValueStrSub`` (the account id) and ``mValue5``. ``head`` holds fields written
+    ``mValueStrSub`` (the account id) and ``mValue5`` (``value5``). ``head`` holds fields written
     before ``account_id`` (a lock command's wrapped ``key``).
 
     ``transaction`` goes where the app's request client puts it (docs/protocol/commands.md): an
@@ -285,7 +286,7 @@ def device_msg(
     }
     if media:
         obj["mValueStrSub"] = account_id
-        obj["mValue5"] = 0
+        obj["mValue5"] = value5
     if transaction is not None:
         obj["transaction"] = transaction
     return json.dumps(obj, separators=(",", ":")).encode()
