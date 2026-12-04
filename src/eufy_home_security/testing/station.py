@@ -938,6 +938,12 @@ class FakeStation:
         """The key type each media open offered (by its ``key`` length)."""
         self.live_open_payloads: list[dict[str, Any]] = []
         """The ``payload`` object of every 1003 received through a command object."""
+        self.live_open_commands: list[dict[str, Any]] = []
+        """Every 1003 command object received, without its ``payload``."""
+        self.recording_commands: list[dict[str, Any]] = []
+        """Every recording open (1024 / 1025) command object received, without its ``payload``."""
+        self.stop_commands: list[dict[str, Any]] = []
+        """Every 1004 stop received through a command object, without its ``payload``."""
         self.pings = 0
         """App 1139 pings received (empty 0x0473 frames)."""
         self.client_encryptions: set[int] = set()
@@ -1517,10 +1523,14 @@ class FakeStation:
             if cmd == 1003:
                 self.live_opens.append(camera)
                 self.live_open_payloads.append(dict(obj["payload"]))
+                self.live_open_commands.append({k: v for k, v in obj.items() if k != "payload"})
+            else:
+                self.recording_commands.append({k: v for k, v in obj.items() if k != "payload"})
             self._start_media(
                 obj["payload"]["key"], live=cmd == 1003, camera=camera, download=cmd == 1024
             )
         elif cmd == 1004:
+            self.stop_commands.append({k: v for k, v in obj.items() if k != "payload"})
             self._stop_live()
         elif cmd == 1306:
             inner = obj.get("payload") or {}

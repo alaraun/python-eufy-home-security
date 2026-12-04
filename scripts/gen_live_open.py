@@ -30,7 +30,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from eufy_home_security.devices.live_open import NVR_OPENS, LiveOpen, LiveStop
+from eufy_home_security.devices.live_open import NVR_OPENS, STATION_OPENS, LiveOpen, LiveStop
 from eufy_home_security.devices.live_view import Lens, LensView, live_view, player_input
 from eufy_home_security.devices.model_settings import product_code_of
 from eufy_home_security.devices.recipes import (
@@ -106,9 +106,12 @@ def contexts() -> dict[ConnectType, str | None]:
 
 def _library_recipes(channel: int) -> dict[LiveOpen, dict[str, Any]]:
     built = {
-        LiveOpen.STATION: open_live_stream_station(
-            channel=channel, account_id=ACCOUNT, key_hex=KEY
-        ),
+        **{
+            mode: open_live_stream_station(
+                channel=channel, account_id=ACCOUNT, key_hex=KEY, m_value5=value5
+            )
+            for mode, value5 in STATION_OPENS.items()
+        },
         LiveOpen.SINGLE: open_live_stream_single(channel=channel, account_id=ACCOUNT, key_hex=KEY),
         LiveOpen.SINGLE_NO_EXT: open_live_stream_single(
             channel=channel, account_id=ACCOUNT, key_hex=KEY, ext_value=False

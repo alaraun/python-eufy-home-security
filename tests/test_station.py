@@ -4198,6 +4198,46 @@ async def test_a_standalone_product_whose_handler_sends_the_station_open_gets_it
         await station.async_close()
 
 
+@pytest.mark.parametrize(
+    ("serial", "mode", "value5"),
+    [("T8420P2000054321", LiveOpen.STATION_V5, 5), ("T8213P2000054321", LiveOpen.STATION, 0)],
+)
+async def test_a_standalone_station_open_sends_its_handlers_mvalue5(
+    fake: FakeStation, serial: str, mode: LiveOpen, value5: int
+) -> None:
+    station = await _standalone(fake, serial)
+    try:
+        assert live_open(serial[:5], ConnectType.SINGLE) is mode
+        assert station.live_support(serial).support is Support.DECLARED
+        assert ImageSource.LIVE in station.image_sources(serial)
+        async with await station.async_open_live(serial) as stream:
+            await anext(aiter(stream))
+        (command,) = fake.live_open_commands
+        assert (command["cmd"], command["mValue3"], command["mValue5"]) == (1003, 1003, value5)
+        assert command["mValueStrSub"] == SYNTHETIC.account_id
+    finally:
+        await station.async_close()
+
+
+async def test_a_camera_whose_handler_sends_mvalue5_gets_it_behind_a_homebase(
+    station: Station, fake: FakeStation
+) -> None:
+    camera = dataclasses.replace(CAMERA, device_sn="T8420P2000067890")
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    assert hub.live_support(camera.device_sn).support is Support.DECLARED
+    assert ImageSource.LIVE in hub.image_sources(camera.device_sn)
+    async with await hub.async_open_live(camera.device_sn) as stream:
+        await anext(aiter(stream))
+    (command,) = fake.live_open_commands
+    assert command["mValue5"] == 5
+    assert fake.live_open_payloads[0]["chn_list"]  # the HomeBase 3 fields as for STATION
+    async with asyncio.timeout(3):
+        while not fake.stop_commands:
+            await asyncio.sleep(0.02)
+    (stop,) = fake.stop_commands
+    assert (stop["cmd"], stop["mValue5"]) == (1004, 0), "the handler's close carries no mValue5"
+
+
 async def test_a_camera_whose_handler_open_is_not_implemented_is_refused_before_sending(
     station: Station, fake: FakeStation
 ) -> None:

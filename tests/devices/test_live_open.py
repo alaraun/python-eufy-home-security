@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 from eufy_home_security.devices import live_open
 from eufy_home_security.devices.live_open import (
     NVR_OPENS,
+    STATION_OPENS,
     LiveOpen,
     LiveStop,
     has_live_open,
@@ -44,6 +47,10 @@ def test_every_product_lists_every_connect_type() -> None:
         ("T8160", ConnectType.HB3, LiveOpen.STATION),
         # a standalone product whose handler sends the station open
         ("T8213", ConnectType.SINGLE, LiveOpen.STATION),
+        # the station open with mValue5 5, standalone and behind a station
+        ("T8420", ConnectType.SINGLE, LiveOpen.STATION_V5),
+        ("T8420", ConnectType.HB2, LiveOpen.STATION_V5),
+        ("T8420", ConnectType.HB3, LiveOpen.STATION_V5),
         # a Wi-Fi camera whose handler keeps its 1700 open behind a station
         ("T8400", ConnectType.HB2, LiveOpen.SINGLE_NO_EXT),
         # the multi-camera open; behind a HomeBase 3 the form naming the moving lens
@@ -68,6 +75,14 @@ def test_the_library_sends_a_1700_open_on_its_own_session_and_behind_a_homebase(
     assert library_live_open("T8600", ConnectType.HB3, over_webrtc=False) is LiveOpen.SINGLE_NO_EXT
     assert library_live_open("T8113", ConnectType.HB2, over_webrtc=False) is LiveOpen.STATION
     assert library_live_open("T8213", ConnectType.SINGLE, over_webrtc=False) is LiveOpen.STATION
+
+
+@pytest.mark.parametrize("connect", [ConnectType.SINGLE, ConnectType.HB2, ConnectType.HB3])
+def test_the_library_sends_the_station_open_with_mvalue5_wherever_the_station_open(
+    connect: ConnectType,
+) -> None:
+    assert library_live_open("T8420", connect, over_webrtc=False) is LiveOpen.STATION_V5
+    assert STATION_OPENS == {LiveOpen.STATION: 0, LiveOpen.STATION_V5: 5}
 
 
 def test_the_library_sends_the_multi_camera_open_behind_a_homebase() -> None:
@@ -143,6 +158,30 @@ def test_an_unlisted_product_has_no_recorded_open() -> None:
     assert has_live_open("t8172")
     assert live_open.live_open("T9999", ConnectType.SINGLE) is None
     assert live_open.app_version()
+
+
+def _generator() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "gen_live_open", ROOT / "scripts" / "gen_live_open.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("value5", "mode"), [(0, LiveOpen.STATION), (5, LiveOpen.STATION_V5), (4, None)]
+)
+def test_the_generator_tells_the_station_opens_apart_by_mvalue5(
+    value5: int, mode: LiveOpen | None
+) -> None:
+    gen = _generator()
+    library = gen._library_recipes(3)
+    handler = {**library[LiveOpen.STATION], "params": {**library[LiveOpen.STATION]["params"]}}
+    handler["params"]["mValue5"] = value5
+    assert gen.classify(handler, library) is mode
 
 
 @pytest.mark.needs_node

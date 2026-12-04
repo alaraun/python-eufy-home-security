@@ -356,10 +356,11 @@ def test_the_video_locks_ring_and_a_plain_lock_and_a_camera_do_not() -> None:
 
 
 def test_generated_grades_follow_the_serials_product_code() -> None:
-    # serial rule: a T8420 serial with 6 at index 6 is product T8420X, which streams live
+    # serial rule: a T8420 serial with 6 at index 6 is product T8420X, graded by its own handler
     t8420 = profile_for_serial("T8420P0000000000")
     assert t8420 is not None
-    assert t8420.support(Capability.LIVE_STREAM) is Support.UNKNOWN
+    assert t8420.support(Capability.LIVE_STREAM) is Support.DECLARED
+    assert "T8420 handler" in t8420.capabilities[Capability.LIVE_STREAM].source
     profile = profile_for_serial("T8420P6000000000")
     assert profile is not None
     assert profile.support(Capability.LIVE_STREAM) is Support.DECLARED
