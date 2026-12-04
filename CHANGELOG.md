@@ -4,6 +4,21 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.24](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.23...v0.4.24) (2026-12-04)
+
+
+### Features
+
+* **devices:** live view for the T8420 Floodlight Cam ([issue 249](https://github.com/alaraun/homeassistant-eufy-home-security/issues/249)) ([#286](https://github.com/alaraun/python-eufy-home-security/issues/286)) ([a05e799](https://github.com/alaraun/python-eufy-home-security/commit/a05e79916f55d8e56d97b90e53be41348c1bc9ee))
+* **station:** opt-in managed alarm that repeats an accessory's alarm test for a bounded time and ends with one stop (`Station.async_start_managed_alarm`, `async_stop_managed_alarm`, `managed_alarm`, `ManagedAlarmChanged`), reported by [@screamerbg](https://github.com/screamerbg) ([PR 255](https://github.com/alaraun/python-eufy-home-security/pull/255)) ([#282](https://github.com/alaraun/python-eufy-home-security/issues/282)) ([efe53c8](https://github.com/alaraun/python-eufy-home-security/commit/efe53c86ef9cb4356b1c3f335263efe7509bf4a4))
+
+
+### Bug Fixes
+
+* **p2p:** fail a connect typed when its link goes during the handshake ([#288](https://github.com/alaraun/python-eufy-home-security/issues/288)) ([f086ed2](https://github.com/alaraun/python-eufy-home-security/commit/f086ed29e5d95b914df7d4a4b683f08624c2f400))
+* **station:** name Video Encryption when an event thumbnail cannot be shown ([issue 250](https://github.com/alaraun/homeassistant-eufy-home-security/issues/250)) ([#285](https://github.com/alaraun/python-eufy-home-security/issues/285)) ([46f3ebc](https://github.com/alaraun/python-eufy-home-security/commit/46f3ebc0da75a9aacf354b81ab4f2c7e40f2fa33))
+* **station:** refuse a PIN-key recording's trigger frame before sending ([issue 250](https://github.com/alaraun/homeassistant-eufy-home-security/issues/250)) ([#289](https://github.com/alaraun/python-eufy-home-security/issues/289)) ([f6969d5](https://github.com/alaraun/python-eufy-home-security/commit/f6969d54ebe5597402ac413c5e21bd1a73bf168c))
+
 ## [0.4.23](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.22...v0.4.23) (2026-12-03)
 
 
