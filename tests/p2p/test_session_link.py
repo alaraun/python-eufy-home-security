@@ -32,6 +32,7 @@ from eufy_home_security.p2p.pppp import MsgType, encode_packet
 from eufy_home_security.p2p.session import (
     CommandIdentity,
     CommandOutcome,
+    MemoryKeyRefreshLatch,
     P2PCredentials,
     StationSession,
 )
@@ -47,6 +48,7 @@ from eufy_home_security.p2p.session.link import (
 from eufy_home_security.p2p.transport import SilentLinkError, Wake
 from eufy_home_security.p2p.xzyh import Frame, FrameCipher, FrameType
 from eufy_home_security.testing import SYNTHETIC, FakeStation
+from tests.p2p.test_session_device_ping import HELD_SESSIONS, _connect_held, _HeldProvider
 
 IDENTITY = CommandIdentity(SYNTHETIC.account_id, "user")
 
@@ -527,4 +529,93 @@ async def test_a_lost_transports_wrong_port_drops_stay_counted(station: FakeStat
         assert session.stats().wrong_port_drops == 1
     finally:
         other.close()
+        await session.async_close()
+
+
+@pytest.mark.parametrize("end", ["close", "lost"])
+@pytest.mark.parametrize("make", HELD_SESSIONS)
+async def test_a_link_gone_during_the_credential_load_fails_the_connect_typed(
+    station: FakeStation,
+    make: Callable[[FakeStation], tuple[StationSession, _HeldProvider]],
+    end: str,
+) -> None:
+    """A link closed or lost while the handshake loads the credentials fails that connect
+    with StationUnreachableError and brings no session up; after a loss the next connect
+    succeeds."""
+    session, held = make(station)
+    seen: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+    try:
+        connecting = await _connect_held(session, held)
+        if end == "close":
+            await session.async_close()
+        else:  # the transport closes itself, then reports the loss
+            transport = session._p2p._transport
+            assert transport is not None
+            transport._report_lost(SilentLinkError("no datagram from the station for 15s"))
+        held.hold.set()
+        async with asyncio.timeout(3):
+            with pytest.raises(StationUnreachableError, match="during the session handshake"):
+                await connecting
+        assert not session.connected
+        if end == "lost":  # a closed session stays closed
+            async with asyncio.timeout(5):
+                await session.async_connect()
+            assert session.connected
+    finally:
+        held.hold.set()
+        loop.set_exception_handler(None)
+        await session.async_close()
+    assert seen == []
+
+
+class _HeldLatch(MemoryKeyRefreshLatch):
+    """A key-refresh latch whose accept waits while :attr:`hold` is clear (a disk save)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hold = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def async_accepted(self) -> None:
+        self.entered.set()
+        await self.hold.wait()
+        await super().async_accepted()
+
+
+async def test_a_link_lost_while_the_key_is_recorded_fails_the_connect_typed(
+    station: FakeStation,
+) -> None:
+    """A link lost after the handshake, while the accepted key is still being recorded,
+    fails that connect with StationUnreachableError; the next connect succeeds."""
+
+    async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
+
+    latch = _HeldLatch()
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        provider,
+        host="127.0.0.1",
+        port=station.discovery_port,
+        key_refresh=latch,
+    )
+    try:
+        connecting = asyncio.create_task(session.async_connect())
+        async with asyncio.timeout(3):
+            await latch.entered.wait()
+        transport = session._p2p._transport
+        assert transport is not None
+        transport._report_lost(SilentLinkError("no datagram from the station for 15s"))
+        latch.hold.set()
+        async with asyncio.timeout(3):
+            with pytest.raises(StationUnreachableError, match="went down during the connect"):
+                await connecting
+        assert not session.connected
+        async with asyncio.timeout(5):
+            await session.async_connect()
+        assert session.connected
+    finally:
+        latch.hold.set()
         await session.async_close()

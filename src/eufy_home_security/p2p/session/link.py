@@ -623,6 +623,10 @@ class P2PLink:
         except BaseException:
             self._session._teardown("handshake interrupted")
             raise
+        if self._transport is not transport:
+            # Closed or lost while the credentials loaded: the teardown already ran and
+            # failed the waiters; this connect has no link to bring up.
+            raise StationUnreachableError("the link closed during the session handshake")
         if conn_init.rsa:
             self._keys.aes_key = session_key
         else:
@@ -637,7 +641,7 @@ class P2PLink:
             Secret(session_key),
             " (the static key)" if self._session.static_key_session else "",
         )
-        peer = self._transport.peer
+        peer = transport.peer
         _LOGGER.info(
             "%s: P2P session established via %s (%s)",
             self._log_name,

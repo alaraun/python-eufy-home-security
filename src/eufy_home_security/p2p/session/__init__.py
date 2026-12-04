@@ -1135,6 +1135,8 @@ class StationSession:
             if self._closed:  # closed while the handshake ran
                 self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
                 self._raise_if_closed()
+            if not self._link.connected:  # lost after the handshake (the key's record)
+                raise StationUnreachableError("the link went down during the connect")
             if isinstance(self._last_error, _KEY_FAILURES):
                 self._last_error = None  # the station took the key
                 if self.on_demand:
