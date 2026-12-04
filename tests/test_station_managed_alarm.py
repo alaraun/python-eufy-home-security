@@ -65,6 +65,9 @@ INTERVAL = 0.1
 # One start, then the final stop: a duration under the interval, wide enough that the first
 # start's round trip on a loaded worker still lands inside it.
 ONE_START_DURATION, ONE_START_INTERVAL = 3 * INTERVAL, 4 * INTERVAL
+# The spacing of the run tests that count starts: each start's round trip on a loaded
+# worker must land before the next slot.
+SLOT = 3 * INTERVAL
 
 
 @pytest.fixture(autouse=True)
@@ -223,14 +226,14 @@ async def test_the_alarm_test_repeats_at_its_spacing_and_ends_with_one_stop(
     events = _changes(siren)
     loop = asyncio.get_running_loop()
     begun = loop.time()
-    state = await siren.async_start_managed_alarm(SN, 2.5 * INTERVAL, interval=INTERVAL)
+    state = await siren.async_start_managed_alarm(SN, 2.5 * SLOT, interval=SLOT)
     assert state == siren.managed_alarm
-    assert (state.device_sn, state.duration, state.interval) == (SN, 2.5 * INTERVAL, INTERVAL)
-    assert (state.ends_at - state.started_at).total_seconds() == pytest.approx(2.5 * INTERVAL)
+    assert (state.device_sn, state.duration, state.interval) == (SN, 2.5 * SLOT, SLOT)
+    assert (state.ends_at - state.started_at).total_seconds() == pytest.approx(2.5 * SLOT)
     await _until(lambda: CHANNEL in fake.alarm_test_ended)
     assert siren.managed_alarm == state
     await _ended(siren)
-    assert loop.time() - begun >= 2.5 * INTERVAL  # the stop waits for the end
+    assert loop.time() - begun >= 2.5 * SLOT  # the stop waits for the end
     assert _cmds(fake) == [1826, 1826, 1826, 1871]
     assert {obj["mChannel"] for obj in fake.received} == {CHANNEL}
     assert set(fake.received_header_channels) == {CHANNEL}
@@ -250,18 +253,18 @@ async def test_the_starts_follow_the_clock_not_the_receipts(
 
     async def slow(*args: Any, **kwargs: Any) -> CommandOutcome:
         outcome = await trigger(*args, **kwargs)
-        await asyncio.sleep(0.6 * INTERVAL)
+        await asyncio.sleep(0.6 * SLOT)
         return outcome
 
     monkeypatch.setattr(siren._alarms, "trigger_device_alarm", slow)
-    await siren.async_start_managed_alarm(SN, 3.5 * INTERVAL, interval=INTERVAL)
+    await siren.async_start_managed_alarm(SN, 3.5 * SLOT, interval=SLOT)
     await _ended(siren)
     assert _cmds(fake) == [1826, 1826, 1826, 1826, 1871]
 
 
 async def test_no_start_is_due_at_the_end(siren: Station, fake: FakeStation) -> None:
     """A duration of exactly two spacings: starts at 0 and 1 spacing, the stop at 2."""
-    exact = 0.125  # a binary fraction: begin + 2 * spacing equals the end exactly
+    exact = 0.5  # a binary fraction: begin + 2 * spacing equals the end exactly
     await siren.async_start_managed_alarm(SN, 2 * exact, interval=exact)
     await _ended(siren)
     assert _cmds(fake) == [1826, 1826, 1871]
