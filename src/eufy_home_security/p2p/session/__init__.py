@@ -2734,6 +2734,7 @@ class StationSession:
         trailing_frames: int = 0,
         keyframe_number: int = 1,
         first_frame_timeout: float | None = None,
+        e2e_key: E2EKey | None = None,
     ) -> bytes:
         """A selected recording keyframe as Annex-B in the camera's codec
         (:func:`~..media.picture_codec`).
@@ -2761,6 +2762,11 @@ class StationSession:
         * runs at most one at a time per station (calls queue), and is always closed.
           It counts in :attr:`max_sessions`, so live streams never take its place.
 
+        ``e2e_key`` is the end-to-end key the recording's history row names, as for
+        :meth:`async_open_recording`: a cloud cipher's key is fetched before the short-lived
+        session connects; the user's PIN key raises :class:`PinProtectedKeyError` before
+        anything is sent.
+
         Raises what the recording's open raises (see :meth:`async_open_recording`),
         and :class:`DeviceTimeoutError` when the recording ends before a keyframe.
         """
@@ -2771,6 +2777,7 @@ class StationSession:
             trailing_frames=trailing_frames,
             keyframe_number=keyframe_number,
             first_frame_timeout=first_frame_timeout,
+            e2e_key=e2e_key,
         )
 
     def _short_lived_session(self) -> StationSession:

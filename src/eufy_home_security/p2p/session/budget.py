@@ -176,13 +176,16 @@ class SessionBudget:
         trailing_frames: int = 0,
         keyframe_number: int = 1,
         first_frame_timeout: float | None = None,
+        e2e_key: E2EKey | None = None,
     ) -> bytes:
         """See :meth:`StationSession.async_trigger_frame`."""
         if trailing_frames < 0:
             raise ValueError("trailing_frames must not be negative")
         if keyframe_number < 1:
             raise ValueError("keyframe_number must be at least 1")
+        recording_is_native(self._session.serial, path)
         self._session._raise_if_closed()
+        await self._session._e2e_ready(e2e_key)
         parts: list[bytes] = []
         async with self.trigger_frame_lock:
             short = self._session._short_lived_session()

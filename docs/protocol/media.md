@@ -870,7 +870,8 @@ record names one of two key types (`E2EKeyType`):
   end-to-end key) and its low byte the key id (`HistoryRecord.cipher_id`,
   `HistoryRecord.e2e_key`, `E2EKey.from_cipher_id`). As the app's player does, a
   recording played or downloaded from its row (`Station.async_play_recording`,
-  `async_download_recording`; the session methods' `e2e_key`) has the key before
+  `async_download_recording`, and the trigger frame `Station.async_camera_image` plays
+  from its row; the session methods' `e2e_key`) has the key before
   anything is sent: a cloud cipher's key is fetched first, so no record waits for it; the
   PIN key is refused (`PinProtectedKeyError`). A cloud failure during that fetch raises
   `CommunicationError` naming the cipher (the cloud's error chained; a `CloudError` is

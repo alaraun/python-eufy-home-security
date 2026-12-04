@@ -179,6 +179,7 @@ from ..models import (
     SOLAR_SOURCES,
     STATION_CHANNEL,
     SUBSYSTEM_FIRMWARE_PARAMS,
+    E2EKey,
     GuardMode,
     ValueSource,
 )
@@ -3333,6 +3334,7 @@ class Station:
         trailing_frames: int = 0,
         keyframe_number: int = 1,
         first_frame_timeout: float | None = None,
+        e2e_key: E2EKey | None = None,
     ) -> bytes:
         """A recording's selected keyframe as Annex-B, by path, in the
         camera's codec (:func:`~..p2p.media.picture_codec` tells which).
@@ -3344,6 +3346,9 @@ class Station:
         the 1-based keyframe, falling back to the last one in a shorter recording. Raises
         :class:`~..exceptions.UnsupportedError` before anything is sent on a station whose
         session carries no media (:attr:`~..p2p.session.StationSession.carries_media`).
+        ``e2e_key`` is the key the recording's history row names
+        (:attr:`~..events.HistoryRecord.e2e_key`): the user's PIN key raises
+        :class:`~..exceptions.PinProtectedKeyError` before anything is sent.
         """
         return await self.session.async_trigger_frame(
             path,
@@ -3351,6 +3356,7 @@ class Station:
             trailing_frames=trailing_frames,
             keyframe_number=keyframe_number,
             first_frame_timeout=first_frame_timeout,
+            e2e_key=e2e_key,
         )
 
     async def async_event_trigger_frame(
@@ -3598,7 +3604,10 @@ class Station:
                 recorded_at=row.start_time,
             )
         data = await self.async_trigger_frame(
-            cast(str, row.storage_path), channel=channel, keyframe_number=keyframe_number
+            cast(str, row.storage_path),
+            channel=channel,
+            keyframe_number=keyframe_number,
+            e2e_key=row.e2e_key,
         )
         return CameraImage.keyframe(
             source=source,

@@ -2675,8 +2675,10 @@ the cipher: answer it as any unreachable cloud (`HomeAssistantError`, or 503 fro
 view) and let the user try again; the next call fetches the key again. Under the user's PIN-protected key they raise
 `PinProtectedKeyError` (an `EndToEndEncryptedError`, an `UnsupportedError`): before
 anything is sent when the row's `HistoryRecord.e2e_key` names it, else at the first
-record; the library neither asks for nor stores a PIN, so offer no retry. See
-[media.md](../protocol/media.md#end-to-end-encrypted-recordings-app).
+record; the library neither asks for nor stores a PIN, so offer no retry. The
+`TRIGGER_FRAME` image of `async_camera_image` raises it the same way, before anything is
+sent (a recording opened by path alone, `async_event_image`'s, fails at its first record).
+See [media.md](../protocol/media.md#end-to-end-encrypted-recordings-app).
 
 `MediaClip`: `video_frames`, `audio_frames`, `keyframes`, `bytes_written`,
 `duration_s` (by the camera's clock), `width`/`height` (the last frame's), `resizes`,
