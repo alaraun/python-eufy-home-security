@@ -694,20 +694,45 @@ async def test_a_recording_opened_with_its_cloud_cipher_key_has_the_key_before_t
     assert counts == [e2e_hb2.recording_frames] * 2
 
 
+@pytest.mark.parametrize("call", ["async_open_recording", "async_trigger_frame"])
 async def test_a_recording_named_under_the_pin_key_is_refused_before_connecting(
-    e2e_hb2: FakeStation,
+    e2e_hb2: FakeStation, call: str
 ) -> None:
     keys = _Keys()
     session = _session(e2e_hb2, keys)
     try:
         with pytest.raises(PinProtectedKeyError, match=r"key id 10\)"):
-            await session.async_open_recording(
-                NATIVE_CLIP, CAMERA, e2e_key=E2EKey(E2EKeyType.PIN, 10)
-            )
+            await getattr(session, call)(NATIVE_CLIP, CAMERA, e2e_key=E2EKey(E2EKeyType.PIN, 10))
     finally:
         await session.async_close()
     assert e2e_hb2.sessions == 0
     assert keys.asked == []
+
+
+async def test_a_trigger_frame_has_its_cloud_cipher_key_before_its_session_opens(
+    e2e_hb2: FakeStation,
+) -> None:
+    """With ``e2e_key`` the trigger frame fetches the cloud cipher's key before its
+    short-lived session connects, so the recording's records wait for no key."""
+    sessions_at_fetch: list[int] = []
+
+    class Keys(_Keys):
+        async def __call__(self, key_id: int) -> str | None:
+            sessions_at_fetch.append(e2e_hb2.sessions)
+            return await super().__call__(key_id)
+
+    keys = Keys()
+    session = _session(e2e_hb2, keys)
+    try:
+        async with asyncio.timeout(10):
+            frame = await session.async_trigger_frame(
+                NATIVE_CLIP, CAMERA, e2e_key=E2EKey(E2EKeyType.CIPHER, 7)
+            )
+    finally:
+        await session.async_close()
+    assert frame
+    assert sessions_at_fetch == [0]
+    assert keys.asked == [7]
 
 
 @pytest.mark.parametrize(
@@ -724,6 +749,9 @@ async def test_a_recording_named_under_the_pin_key_is_refused_before_connecting(
         ("dat", "async_open_recording", UnsupportedError),
         ("dat", "async_download_recording", UnsupportedError),
         ("dat", "async_play_recording", UnsupportedError),
+        ("closed", "async_trigger_frame", StationUnreachableError),
+        ("path", "async_trigger_frame", UnsupportedError),
+        ("dat", "async_trigger_frame", UnsupportedError),
     ],
 )
 async def test_a_recording_refused_before_its_open_fetches_no_cloud_key(
@@ -751,7 +779,9 @@ async def test_a_recording_refused_before_its_open_fetches_no_cloud_key(
     async def write(_chunk: bytes) -> None:
         raise AssertionError("nothing is written")
 
-    args: tuple[object, ...] = (path, CAMERA) if "open" in call else (path, CAMERA, write)
+    args: tuple[object, ...] = (
+        (path, CAMERA) if "open" in call or "trigger" in call else (path, CAMERA, write)
+    )
     try:
         with pytest.raises(error) as err:
             await getattr(session, call)(*args, e2e_key=E2EKey(E2EKeyType.CIPHER, 7))

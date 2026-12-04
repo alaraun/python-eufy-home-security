@@ -97,6 +97,7 @@ from eufy_home_security.exceptions import (
     DeviceBusyError,
     DeviceTimeoutError,
     LiveStreamLimitError,
+    PinProtectedKeyError,
     PresetSlotsFullError,
     PtzActionUnsupportedError,
     RecordNotFoundError,
@@ -2784,6 +2785,29 @@ async def test_async_camera_image_trigger_frame_plays_newest_recording(
     assert len(opens) == 1
     assert opens[0]["mChannel"] == 0
     assert "wanted.zxvideo" in str(opens[0]["payload"])
+
+
+async def test_a_trigger_frame_of_a_pin_key_recording_is_refused_before_anything_is_sent(
+    station: Station, fake: FakeStation
+) -> None:
+    """The newest recording's history row names the user's PIN key (the app's Video
+    Encryption): the trigger frame raises PinProtectedKeyError and opens nothing."""
+    now = datetime.now().astimezone()
+    fake.rows = [
+        {
+            "record_id": int(now.strftime("%Y%m%d")) * HISTORY_RECORD_COUNTER + 1,
+            "device_sn": SYNTHETIC.camera_sn,
+            "storage_path": "/zx/pin.zxvideo",
+            "start_time": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "cipher_id": (4 << 24) | 10,
+        }
+    ]
+    await station.session.async_connect()  # the history read's session
+    sessions = fake.sessions
+    with pytest.raises(PinProtectedKeyError, match=r"key id 10\)"):
+        await station.async_camera_image(SYNTHETIC.camera_sn, source=ImageSource.TRIGGER_FRAME)
+    assert [o for o in fake.received if o["cmd"] == 1025] == []
+    assert fake.sessions == sessions
 
 
 async def test_async_camera_image_passes_numbered_keyframe_to_station_session(
