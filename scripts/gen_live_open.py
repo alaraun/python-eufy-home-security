@@ -39,6 +39,7 @@ from eufy_home_security.devices.recipes import (
     ConnectType,
     RecipeCommand,
     close_live_stream,
+    open_live_stream_bare,
     open_live_stream_nvr,
     open_live_stream_single,
     open_live_stream_station,
@@ -116,6 +117,7 @@ def _library_recipes(channel: int) -> dict[LiveOpen, dict[str, Any]]:
         LiveOpen.SINGLE_NO_EXT: open_live_stream_single(
             channel=channel, account_id=ACCOUNT, key_hex=KEY, ext_value=False
         ),
+        LiveOpen.BARE: open_live_stream_bare(key_hex=KEY),
         **_nvr_recipes(channel, PLAYER_INPUT),
     }
     return {mode: recipe.as_handler_dict() for mode, recipe in built.items()}

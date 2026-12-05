@@ -47,6 +47,8 @@ def test_every_product_lists_every_connect_type() -> None:
         ("T8160", ConnectType.HB3, LiveOpen.STATION),
         # a standalone product whose handler sends the station open
         ("T8213", ConnectType.SINGLE, LiveOpen.STATION),
+        # a standalone doorbell whose handler sends bare 1003 with cryptoKey
+        ("T8203", ConnectType.SINGLE, LiveOpen.BARE),
         # the station open with mValue5 5, standalone and behind a station
         ("T8420", ConnectType.SINGLE, LiveOpen.STATION_V5),
         ("T8420", ConnectType.HB2, LiveOpen.STATION_V5),
@@ -75,6 +77,7 @@ def test_the_library_sends_a_1700_open_on_its_own_session_and_behind_a_homebase(
     assert library_live_open("T8600", ConnectType.HB3, over_webrtc=False) is LiveOpen.SINGLE_NO_EXT
     assert library_live_open("T8113", ConnectType.HB2, over_webrtc=False) is LiveOpen.STATION
     assert library_live_open("T8213", ConnectType.SINGLE, over_webrtc=False) is LiveOpen.STATION
+    assert library_live_open("T8203", ConnectType.SINGLE, over_webrtc=False) is LiveOpen.BARE
 
 
 @pytest.mark.parametrize("connect", [ConnectType.SINGLE, ConnectType.HB2, ConnectType.HB3])
@@ -182,6 +185,13 @@ def test_the_generator_tells_the_station_opens_apart_by_mvalue5(
     handler = {**library[LiveOpen.STATION], "params": {**library[LiveOpen.STATION]["params"]}}
     handler["params"]["mValue5"] = value5
     assert gen.classify(handler, library) is mode
+
+
+def test_the_generator_classifies_bare_1003_crypto_key() -> None:
+    gen = _generator()
+    library = gen._library_recipes(0)
+    handler = {"cmd": 1003, "params": {"cryptoKey": gen.KEY}}
+    assert gen.classify(handler, library) is LiveOpen.BARE
 
 
 @pytest.mark.needs_node

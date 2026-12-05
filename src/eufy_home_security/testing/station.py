@@ -132,6 +132,7 @@ _SESSION_FRAME_TYPES = frozenset(
         *(STRING_CMDS - {CMD_RECORD_VIEW}),
         *_JSON_FRAMES,
         FrameType.DOORBELL_PAYLOAD,
+        FrameType.START_REALTIME_MEDIA,
         FrameType.STOP_REALTIME_MEDIA,
         CMD_SD_INFO,
         FrameType.CMD_TRANSFER,
@@ -930,6 +931,8 @@ class FakeStation:
         """Each default-preset write (1350 / 6242) received, as (index, settingstate)."""
         self.zoom_writes: list[float] = []
         """The ``dstZoom`` of every picture-zoom write (1350 / 6203) received."""
+        self.bare_live_opens: list[tuple[int, int, str]] = []
+        """Each bare 1003 live open received, as (subheader channel, body channel, key_hex)."""
         self.bare_stops = 0
         """Bare 1004 stops received (a standalone device's live stop)."""
         self.bare_stop_frames: list[tuple[int, bytes]] = []
@@ -1271,6 +1274,15 @@ class FakeStation:
             self.send_receipt(FrameType.DOORBELL_PAYLOAD, code)
             if code == RECEIPT_TAKEN:
                 self._on_doorbell_payload(obj, subheader)
+        elif ftype == FrameType.START_REALTIME_MEDIA:
+            if len(plain) < 4:
+                return
+            body_channel = struct.unpack("<I", plain[:4])[0]
+            key_hex = plain[4:].rstrip(b"\x00").decode("ascii", errors="replace")
+            self.bare_live_opens.append((subheader[2], body_channel, key_hex))
+            self.send_receipt(FrameType.START_REALTIME_MEDIA, RECEIPT_TAKEN)
+            self.live_opens.append(subheader[2])
+            self._start_media(key_hex, live=True, camera=subheader[2])
         elif ftype == FrameType.STOP_REALTIME_MEDIA:
             self.bare_stops += 1
             self.bare_stop_frames.append((subheader[2], plain))
