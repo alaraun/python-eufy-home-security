@@ -34,6 +34,8 @@ from ..p2p.xzyh import FrameType
 class RecipeCommand(IntEnum):
     """The outer command of a recipe: which executor path sends it (the XZYH frame type)."""
 
+    START_LIVE_STREAM = FrameType.START_REALTIME_MEDIA
+    """Sent bare: channel u32le followed by the RSA stream key modulus (ASCII hex)."""
     STOP_LIVE_STREAM = FrameType.STOP_REALTIME_MEDIA
     """Sent bare: an XZYH frame of this type with four zero bytes."""
     SET_PAYLOAD = FrameType.CMD_TRANSFER
@@ -178,6 +180,10 @@ class Recipe:
             if self.params is not None:
                 body["data"] = dict(self.params)
             return json.dumps(body, separators=(",", ":")).encode()
+        if self.cmd == RecipeCommand.START_LIVE_STREAM and self.params is not None:
+            crypto_key = self.params.get("cryptoKey")
+            if isinstance(crypto_key, str):
+                return struct.pack("<I", channel) + crypto_key.encode("ascii")
         if self.cmd == RecipeCommand.STOP_LIVE_STREAM and self.params is None:
             return struct.pack("<I", channel)
         raise UnsupportedError(f"recipe {self.identifier} (cmd {self.cmd}) has no direct encoding")
@@ -217,6 +223,20 @@ an error result back to the handler's JS to interpret)."""
 
 LIVE_OPEN_TIMEOUT: Final = 15.0
 """The handler's timeout for a live open (15000 ms)."""
+
+
+def open_live_stream_bare(*, key_hex: str) -> Recipe:
+    """Open live video with a bare 1003 frame carrying ``cryptoKey``
+    (:attr:`~.live_open.LiveOpen.BARE`).
+
+    ``key_hex`` is the RSA-1024 modulus of the stream key (256 ASCII hex chars).
+    Verified on a standalone T8203 Video Doorbell Dual (Wired).
+    """
+    return Recipe(
+        identifier="open_live_stream",
+        cmd=RecipeCommand.START_LIVE_STREAM,
+        params=MappingProxyType({"cryptoKey": key_hex}),
+    )
 
 
 def open_live_stream_single(

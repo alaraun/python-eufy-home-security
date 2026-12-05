@@ -4373,6 +4373,29 @@ async def test_a_camera_whose_handler_sends_mvalue5_gets_it_behind_a_homebase(
     assert "mValue5" not in stop, "the handler's close carries no mValue5"
 
 
+async def test_a_standalone_bare_1003_device_opens_and_stops_live(
+    fake: FakeStation,
+) -> None:
+    serial = "T8203P1000054321"
+    station = await _standalone(fake, serial)
+    try:
+        assert live_open("T8203", ConnectType.SINGLE) is LiveOpen.BARE
+        assert station.live_support(serial).support is Support.DECLARED
+        assert ImageSource.LIVE in station.image_sources(serial)
+        async with await station.async_open_live(serial) as stream:
+            await anext(aiter(stream))
+        (opened,) = fake.bare_live_opens
+        assert opened[0] == 0
+        assert opened[1] == 0
+        assert len(opened[2]) == 256
+        async with asyncio.timeout(3):
+            while not fake.bare_stops:
+                await asyncio.sleep(0.02)
+        assert fake.bare_stop_frames == [(0, b"\x00\x00\x00\x00")]
+    finally:
+        await station.async_close()
+
+
 async def test_a_camera_whose_handler_open_is_not_implemented_is_refused_before_sending(
     station: Station, fake: FakeStation
 ) -> None:

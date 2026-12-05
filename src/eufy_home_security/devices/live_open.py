@@ -33,6 +33,9 @@ class LiveOpen(StrEnum):
     Behind a station it goes on the station's session with the camera's channel."""
     SINGLE_NO_EXT = "single_no_ext"
     """1700 with sub-command 1000, without ``extValue``."""
+    BARE = "bare"
+    """Bare 1003 frame carrying the channel (u32le) and RSA stream key modulus
+    (:func:`~.recipes.open_live_stream_bare`), stopped with a bare 1004 frame."""
     NVR = "nvr"
     """1350/1003 command object with the multi-camera payload that names the view
     (:func:`~.recipes.open_live_stream_nvr`; the lenses and layout from

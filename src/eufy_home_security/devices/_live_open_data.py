@@ -748,7 +748,7 @@ LIVE_OPEN: Final[dict[str, dict[str, str | None]]] = {
         "T9000": None,
     },
     "T8203": {
-        "SINGLE": None,
+        "SINGLE": "bare",
         "T7000": None,
         "HB1": "station",
         "HB2": "station",
