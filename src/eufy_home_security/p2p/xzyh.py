@@ -53,6 +53,8 @@ _INDEX_WINDOW = 0x8000
 class FrameType(IntEnum):
     """XZYH frame type (== the app's ``CommandType`` for the same concept)."""
 
+    START_REALTIME_MEDIA = 0x03EB
+    """1003 sent bare (channel u32le + RSA modulus hex): opens live video on legacy standalone devices (e.g. T8203)."""
     STOP_REALTIME_MEDIA = 0x03EC
     """1004 sent bare (four zero bytes): stops a standalone device's live stream."""
     CONN_INIT = 0x044C
