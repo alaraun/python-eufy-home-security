@@ -34,10 +34,18 @@ from datetime import UTC, datetime
 from types import TracebackType
 from typing import Literal, Protocol
 
-from ..exceptions import CaptureStoppedError, DeviceTimeoutError
+from ..exceptions import (
+    CaptureStoppedError,
+    DeviceTimeoutError,
+    EufySecurityError,
+    UnsupportedError,
+)
 from .clip import ClipWriter, MediaClip, mux_frames
 from .encoder import SETTLE_STANDALONE, SETTLE_STATION, StreamEncoder
 from .media import MediaFrame, MediaKind
+from .messages import CMD_START_REALTIME_MEDIA
+from .session.media_stream import MediaStream
+from .talkback import Talkback
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -244,6 +252,7 @@ class StreamBroadcast:
         self._encoder = self._new_encoder()
         self._pump: asyncio.Task[None] | None = None
         self._stream: FrameStream | None = None
+        self._talking = False
         self._started = asyncio.Event()
         self._error: Exception | None = None
         self._ended_by_resize = False
@@ -259,6 +268,45 @@ class StreamBroadcast:
     def subscribers(self) -> int:
         """How many readers are attached."""
         return len(self._subscribers)
+
+    @property
+    def talkback_ready(self) -> bool:
+        """Whether a subscribed P2P live view is receiving media."""
+        stream = self._stream
+        return (
+            bool(self._subscribers)
+            and isinstance(stream, MediaStream)
+            and stream.command == CMD_START_REALTIME_MEDIA
+            and stream._has_media
+            and not stream.ended
+        )
+
+    @contextlib.asynccontextmanager
+    async def async_talkback(self) -> AsyncIterator[Talkback]:
+        """Open a speaker on the existing live view and stop it on context exit.
+
+        Check :meth:`~eufy_home_security.station.Station.supports_talkback` for the
+        camera first. This does not open a stream or wake the camera.
+        """
+        stream = self._stream
+        if not isinstance(stream, MediaStream) or not self.talkback_ready:
+            raise UnsupportedError("Open the live view before starting talkback")
+        if self._talking:
+            raise UnsupportedError("Talkback is already in use on this stream")
+        talkback = Talkback(stream)
+        self._talking = True
+        try:
+            try:
+                await talkback._async_start()
+                yield talkback
+            except BaseException:
+                with contextlib.suppress(EufySecurityError):
+                    await talkback._async_stop()
+                raise
+            else:
+                await talkback._async_stop()
+        finally:
+            self._talking = False
 
     @property
     def running(self) -> bool:
