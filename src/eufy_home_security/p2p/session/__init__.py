@@ -104,7 +104,6 @@ from .._json import json_int
 from ..alarm import ALARM_FRAME_VALUES, AlarmFrame, decode_alarm_frame
 from ..clip import ClipWriter, MediaClip, SectionCallback
 from ..crypto import (
-    CONN_INIT_RSA_BLOB_LEN,
     ecb_decrypt,
     frame_encryption,
     gcm_decrypt_broadcast,
@@ -318,13 +317,11 @@ A differing ``file`` is counted in :attr:`StationSession.still_file_mismatches` 
 the reply is ignored (returned when off). A late reply to a timed-out request is
 matched to it by ``file``, or by order when the reply names none, and discarded
 (:data:`STILL_LATE_REPLY_WINDOW`)."""
-CONN_INIT_MIN_LEN = 4 + CONN_INIT_RSA_BLOB_LEN
-"""Smallest CONN_INIT payload that holds a key: the cipher id and the 128-byte RSA
-ciphertext (the ECIES form needs 133, and a HomeBase 3 pads it to 144)."""
 CONN_INIT_MAX_LEN = 4096
 """Largest CONN_INIT payload accepted. A real one is a few hundred bytes; a larger one
 (corrupt, or from whatever won the punch race on the LAN) is dropped before any of the
-handshake's decryption runs on the event loop."""
+handshake's decryption runs on the event loop, its shape logged. A shorter one is read at
+any length, as the eufy app reads it (docs/protocol/session-crypto.md)."""
 
 HISTORY_QUERY_TIMEOUT = 15.0
 """Seconds one station database query (a history page 10011, the event count 10013, an
@@ -1072,6 +1069,7 @@ class StationSession:
             media_slot_channel=self.media_slot_channel,
             conn_init_version=link.conn_init_version,
             cipher_id=link.cipher_id,
+            conn_init_reply=link.conn_init_reply,
             static_key_session=self.static_key_session,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
@@ -3988,7 +3986,6 @@ class StationSession:
             discovery_timeout=DISCOVERY_TIMEOUT,
             discovery_retry_delay=DISCOVERY_RETRY_DELAY,
             handshake_timeout=HANDSHAKE_TIMEOUT,
-            conn_init_min_len=CONN_INIT_MIN_LEN,
             conn_init_max_len=CONN_INIT_MAX_LEN,
             rsa_result_window=RSA_RESULT_WINDOW,
         )

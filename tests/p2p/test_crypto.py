@@ -13,7 +13,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from eufy_home_security.cloud.const import CIPHER_ID_P2P
-from eufy_home_security.exceptions import CipherUnusableError, HandshakeError, ProtocolError
+from eufy_home_security.exceptions import (
+    CipherUnusableError,
+    HandshakeError,
+    ProtocolError,
+    UnsupportedConnInitError,
+)
 from eufy_home_security.p2p import crypto
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.testing import SYNTHETIC
@@ -195,8 +200,20 @@ def test_parse_conn_init_rejects_an_undecryptable_or_short_payload() -> None:
     static = static_key(SYNTHETIC.station_sn, SYNTHETIC.did)
     with pytest.raises(HandshakeError, match="ECB decrypt failed"):
         crypto.parse_conn_init(bytes(32), bytes([1, 0, 0xFF, 1, 0, 0]), static[:15])
-    with pytest.raises(HandshakeError, match="too short"):
-        crypto.parse_conn_init(bytes(3), bytes([1, 0, 0xFF, crypto.FRAME_PLAIN, 0, 0]), static)
+    for encryption in (crypto.FRAME_PLAIN, crypto.FRAME_STATIC_ECB):
+        with pytest.raises(UnsupportedConnInitError, match="3 bytes holds no cipher id") as err:
+            crypto.parse_conn_init(bytes(3), bytes([1, 0, 0xFF, encryption, 0, 0]), static)
+        assert (err.value.length, err.value.version, err.value.encryption) == (3, 1, encryption)
+
+
+def test_parse_conn_init_reads_a_reply_of_any_length_from_its_cipher_id() -> None:
+    """Four bytes hold the cipher id; the body is whatever follows, an empty one included."""
+    static = static_key(SYNTHETIC.station_sn, SYNTHETIC.did)
+    clear = bytes([1, 0, 0xFF, crypto.FRAME_PLAIN, 0, 0])
+    parsed = crypto.parse_conn_init(struct.pack("<I", 40), clear, static)
+    assert (parsed.version, parsed.cipher_id, parsed.body) == (1, 40, b"")
+    parsed = crypto.parse_conn_init(struct.pack("<I", 40) + bytes(32), clear, static)
+    assert (parsed.cipher_id, len(parsed.body), parsed.rsa) == (40, 32, True)
 
 
 def test_session_key_from_conn_init_recovers_the_key() -> None:

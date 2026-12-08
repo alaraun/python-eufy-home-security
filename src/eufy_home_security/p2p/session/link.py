@@ -44,10 +44,13 @@ from ...exceptions import (
     RefreshCooldownError,
     SessionReplacedError,
     StationUnreachableError,
+    UnsupportedConnInitError,
 )
 from ..crypto import (
     CONN_INIT_ECC_VERSION,
+    CONN_INIT_ECIES_LEN,
     CONN_INIT_NO_CIPHER,
+    CONN_INIT_RSA_BLOB_LEN,
     FRAME_PLAIN,
     GCM_SEQ_START,
     ConnInit,
@@ -74,7 +77,7 @@ from ..transport import ConnectPath, PPPPTransport, Wake
 from ..xzyh import Frame, FrameCipher, FrameType, StreamDecoder, encode_frame
 from .core import FrameDecoder, Inbound, Matcher
 from .keys import SessionKeys
-from .stats import HealthCounters
+from .stats import ConnInitShape, HealthCounters
 
 if TYPE_CHECKING:
     from . import CommandIdentity, CredentialProvider, KeyRefreshLatch, P2PCredentials, WakeProvider
@@ -122,6 +125,19 @@ class _CipherMismatchError(HandshakeError):
         super().__init__(f"CONN_INIT names cipher {named}, the key is cipher {held}")
 
 
+def _conn_init_shape(frame: Frame) -> ConnInitShape:
+    """The shape of a CONN_INIT reply: its length, version, encryption type, and the
+    cipher id when it is clear."""
+    payload, subheader = frame.payload, frame.subheader  # a decoded frame's is 6 bytes
+    clear_id = subheader[3] == FRAME_PLAIN and len(payload) >= 4
+    return ConnInitShape(
+        length=len(payload),
+        version=subheader[0],
+        encryption=subheader[3],
+        cipher_id=int.from_bytes(payload[:4], "little") if clear_id else None,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LinkTuning:
     """The ``p2p.session`` constants a :class:`P2PLink` reads, at their values when asked
@@ -131,7 +147,6 @@ class LinkTuning:
     discovery_timeout: float
     discovery_retry_delay: float
     handshake_timeout: float
-    conn_init_min_len: int
     conn_init_max_len: int
     rsa_result_window: float
 
@@ -156,6 +171,7 @@ class LinkStats:
     lan_reply_blocked: bool = False
     conn_init_version: int | None = None
     cipher_id: int | None = None
+    conn_init_reply: ConnInitShape | None = None
 
 
 class StationLink(Protocol):
@@ -337,6 +353,8 @@ class P2PLink:
         self._keys = SessionKeys(self.serial)
         self._conn_init_version: int | None = None
         """The version (subheader byte 0) of the last CONN_INIT reply."""
+        self._conn_init_reply: ConnInitShape | None = None
+        """The shape of the last CONN_INIT reply, a refused one included."""
         self._rsa_keyless_at: tuple[int, float] | None = None
         """(cipher id, monotonic time) of the last RSA handshake left without a key after
         a re-fetch: until ``FORCED_REFRESH_COOLDOWN`` passes, that cipher is not
@@ -381,6 +399,7 @@ class P2PLink:
             lan_reply_blocked=self._lan_reply_blocked,
             conn_init_version=self._conn_init_version,
             cipher_id=self._cipher_id,
+            conn_init_reply=self._conn_init_reply,
         )
 
     async def close(self) -> None:
@@ -390,11 +409,11 @@ class P2PLink:
         """See :meth:`StationLink.connect` and :meth:`StationSession.async_connect`."""
         try:
             creds = await self._establish(None)
-        except CipherUnusableError:
-            # The key cannot be used and the cloud serves the same bytes again;
-            # re-fetching is pointless and would set the stale-key latch. Let it
-            # propagate: the cipher is retried only after a library change or the
-            # cached key being dropped.
+        except (CipherUnusableError, UnsupportedConnInitError):
+            # The key cannot be used and the cloud serves the same bytes again, or the
+            # reply cannot carry a key at all: re-fetching is pointless and would set the
+            # stale-key latch. Let it propagate: the cipher is retried only after a
+            # library change or the cached key being dropped.
             raise
         except HandshakeError as err:
             creds = await self._refetch_rejected_key(err)
@@ -578,12 +597,20 @@ class P2PLink:
         def match(inbound: Inbound) -> Frame | None:
             if inbound.type != FrameType.CONN_INIT:
                 return None
+            shape = self._conn_init_reply = _conn_init_shape(inbound.frame)
             # Bound the payload before the handshake decrypts it (CONN_INIT_MAX_LEN).
-            if (
-                not self._session._link_tuning().conn_init_min_len
-                <= len(inbound.frame.payload)
-                <= self._session._link_tuning().conn_init_max_len
-            ):
+            limit = self._session._link_tuning().conn_init_max_len
+            if shape.length > limit:
+                _LOGGER.debug(
+                    "%s: CONN_INIT reply refused (%d bytes, version %d, encryption %d, "
+                    "cipher %s): longer than %d bytes",
+                    self._log_name,
+                    shape.length,
+                    shape.version,
+                    shape.encryption,
+                    "unread" if shape.cipher_id is None else shape.cipher_id,
+                    limit,
+                )
                 return None
             return inbound.frame
 
@@ -670,8 +697,29 @@ class P2PLink:
             frame_encryption(frame.subheader),
             named,
         )
-        if conn_init.rsa and named == CONN_INIT_NO_CIPHER:
-            # No session key: the app fetches no cipher and keeps the static key.
+        if not conn_init.rsa and len(conn_init.body) < CONN_INIT_ECIES_LEN:
+            raise UnsupportedConnInitError(
+                f"CONN_INIT reply of {len(frame.payload)} bytes (version {conn_init.version}) "
+                f"holds no {CONN_INIT_ECIES_LEN}-byte ECIES key blob",
+                length=len(frame.payload),
+                version=conn_init.version,
+                encryption=frame.subheader[3],
+            )
+        # By the bytes received, not the decrypted body: an ECB reply's zero fill is no key.
+        short = conn_init.rsa and len(frame.payload) - 4 < CONN_INIT_RSA_BLOB_LEN
+        if conn_init.rsa and (named == CONN_INIT_NO_CIPHER or short):
+            # No session key: the app keeps the static key. A key block shorter than one
+            # RSA block never decrypts in the app, whatever cipher it names.
+            if short:
+                _LOGGER.log(
+                    logging.INFO
+                    if self._throttle.should_log(("rsa-short", len(frame.payload)))
+                    else logging.DEBUG,
+                    "%s: the CONN_INIT reply (%d bytes) holds no RSA key block; the "
+                    "session runs under the static key, as in the eufy app",
+                    self._log_name,
+                    len(frame.payload),
+                )
             if creds is None or creds.cipher_id != named:
                 creds = await self._load_credentials(refresh=False)
             self._keys.rsa_keyless = True

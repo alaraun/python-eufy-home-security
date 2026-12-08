@@ -7,6 +7,7 @@ import asyncio
 import dataclasses
 import gc
 import json
+import struct
 import time
 from collections.abc import AsyncIterator, Callable
 from types import MappingProxyType
@@ -34,6 +35,8 @@ from eufy_home_security.lock_commands.actions import LockAction, LockReply, Lock
 from eufy_home_security.lock_commands.control import LockPath
 from eufy_home_security.mqtt.locks import MqttLocks
 from eufy_home_security.p2p import session as session_module
+from eufy_home_security.p2p.crypto import FRAME_PLAIN
+from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.station import Station
 from eufy_home_security.station import lock_control as lock_control_module
@@ -1046,6 +1049,47 @@ async def test_a_route_this_path_cannot_send_is_refused(
     finally:
         await station.async_close()
     assert lock.received == []
+
+
+LOCK_T8506 = "T8506P2000000001"
+
+
+async def test_a_lock_whose_short_handshake_reply_names_no_key_takes_its_1940(
+    fake: FakeStation,
+) -> None:
+    """A lock that is its own station and answers CONN_INIT with a short clear reply (36
+    bytes: a cipher id and 32 bytes, as a T8506 sends) gets its 1940 command on the
+    static-key session that follows, in clear as for any model outside the static-key
+    list."""
+    lock = FakeLock(serial=LOCK_T8506, channel=1, user_id=SYNTHETIC.account_id)
+    fake.serial = LOCK_T8506
+    fake.static_key = static_key(LOCK_T8506, fake.did)
+    fake.conn_init_version = 1
+    fake.static_key_session = True
+    fake.cipher_id = 40
+    fake.conn_init_payload = struct.pack("<I", 40) + bytes(range(32))
+    fake.locks[lock.channel] = lock
+    fake.params.setdefault(lock.channel, {})[1912] = str(lock.state_code)
+
+    async def credentials(
+        *, refresh: bool, cipher_id: int | None = None, **_: bool
+    ) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "Nick", "", cipher_id=cipher_id or 0)
+
+    device = _lock(LOCK_T8506, station_sn=LOCK_T8506, p2p_did=SYNTHETIC.did)
+    station = Station(
+        device,
+        StationSession(LOCK_T8506, credentials, host="127.0.0.1", port=fake.discovery_port),
+        lock_cloud=_Cloud(lock),
+    )
+    try:
+        assert station.lock_control(LOCK_T8506).form is LockForm.P2P_1940
+        assert await station.async_lock(LOCK_T8506) is LockState.LOCKED
+        assert station.session.static_key_session
+    finally:
+        await station.async_close()
+    assert lock.received == [(1940, LockAction.LOCK, int(NOW) + 1)]
+    assert fake.client_encryptions == {FRAME_PLAIN}
 
 
 # ── 1961 and 1930 ────────────────────────────────────────────────────────────

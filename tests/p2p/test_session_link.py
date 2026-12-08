@@ -358,7 +358,6 @@ def test_the_link_reads_the_session_constants_at_their_current_values(
         "DISCOVERY_TIMEOUT": 1.25,
         "DISCOVERY_RETRY_DELAY": 0.125,
         "HANDSHAKE_TIMEOUT": 2.5,
-        "CONN_INIT_MIN_LEN": 11,
         "CONN_INIT_MAX_LEN": 99,
         "RSA_RESULT_WINDOW": 3.5,
     }
@@ -370,7 +369,6 @@ def test_the_link_reads_the_session_constants_at_their_current_values(
         discovery_timeout=1.25,
         discovery_retry_delay=0.125,
         handshake_timeout=2.5,
-        conn_init_min_len=11,
         conn_init_max_len=99,
         rsa_result_window=3.5,
     )

@@ -748,6 +748,10 @@ class FakeStation:
     conn_init_encryption: int = FRAME_PLAIN
     """The RSA CONN_INIT's encryption type (subheader byte 3): 0 clear, the 133 bytes the
     app reads as is; otherwise ECB under the static key, padded to 144."""
+    conn_init_payload: bytes | None = None
+    """The CONN_INIT reply's payload sent as is when set (cipher id included), under
+    :attr:`conn_init_version` and :attr:`conn_init_encryption`; the session that follows is
+    served as :attr:`conn_init_version` and :attr:`static_key_session` say."""
     static_key_session: bool = False
     """An RSA station whose session key is its static key: with :attr:`cipher_id` 0 its
     CONN_INIT carries no wrapped key (a T8200), otherwise it wraps the static key (a
@@ -1192,7 +1196,10 @@ class FakeStation:
         """The CONN_INIT reply: ECIES (version 8, ECB under the static key, encryption
         type 1, as a HomeBase 3 sends it) or RSA (any other version)."""
         cipher_id = struct.pack("<I", self.cipher_id)
-        if not self.rsa_session:
+        if self.conn_init_payload is not None:
+            body = self.conn_init_payload
+            subheader = bytes([self.conn_init_version, 0, 0xFF, self.conn_init_encryption, 0, 0])
+        elif not self.rsa_session:
             blob = ecies_encrypt(self.session_key, self.ecc_private_key.public_key())
             body = ecb_encrypt(self.static_key, cipher_id + blob)
             subheader = bytes([CONN_INIT_ECC_VERSION, 0, 0xFF, FRAME_STATIC_ECB, 0, 0])

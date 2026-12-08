@@ -777,17 +777,18 @@ A `DataUpdateCoordinator[StationState]` per station:
     `ConnectionChanged`. A live snapshot or stream wakes the camera: offer it on demand
     only, never on a timer.
   - Key repairs: a command whose connect fails on the camera's key (a `HandshakeError`
-    such as `KeyRejectedError` or `CipherUnusableError`, or `CipherUnavailableError` /
-    `CipherKeyMissingError`) is reported as for a held station: `Station.last_error`
-    holds it and one `ConnectionChanged(connected=False)` per outage carries its cause
-    (`key_rejected`, `key_unusable`, `credentials_unavailable`). Raise the same repair
-    issues from it as for a held station, and mark nothing unavailable. A repair follows
-    the error: a `KeyRejectedError` or `CipherUnusableError` on the event, a
-    `CipherUnavailableError` or `CipherKeyMissingError` on `last_error`; a plain
-    `HandshakeError` (credentials for another cipher, also after the re-fetch) reports
-    `key_rejected` with no repair. The next handshake that succeeds clears that error
-    and emits `connected=True` (clear the repairs on it). A camera that is asleep or out
-    of reach reports nothing.
+    such as `KeyRejectedError`, `CipherUnusableError` or `UnsupportedConnInitError`, or
+    `CipherUnavailableError` / `CipherKeyMissingError`) is reported as for a held
+    station: `Station.last_error` holds it and one `ConnectionChanged(connected=False)`
+    per outage carries its cause (`key_rejected`, `key_unusable`, `unsupported`,
+    `credentials_unavailable`). Raise the same repair issues from it as for a held
+    station, and mark nothing unavailable. A repair follows the error: a
+    `KeyRejectedError`, `CipherUnusableError` or `UnsupportedConnInitError` on the
+    event, a `CipherUnavailableError` or `CipherKeyMissingError` on `last_error`; a
+    plain `HandshakeError` (credentials for another cipher, also after the re-fetch)
+    reports `key_rejected` with no repair. The next handshake that succeeds clears that
+    error and emits `connected=True` (clear the repairs on it). A camera that is asleep
+    or out of reach reports nothing.
 - **Never call `coordinator.async_set_updated_data(...)` for a push.** In Home Assistant
   2026.8 it cancels and reschedules the poll timer, so steady push traffic postpones the
   guard-mode poll without bound. Setting `data` directly leaves `last_update_success`
@@ -1007,6 +1008,7 @@ same state on demand. Map it:
 | `unreachable`, `probe_unanswered`, `station_closed`, `link_silent` | entities unavailable; the supervisor is already reconnecting. After a grace period, the unreachable repair issue |
 | `key_rejected` | a held station's entities unavailable (an on-demand station: the repair only). The first rejection refreshes the key by itself; an `error` that is a `KeyRejectedError` means that refresh did not help (see the error table) |
 | `key_unusable` | a held station's entities unavailable (an on-demand station: the repair only). The cipher key cannot be used at all (`CipherUnusableError`; `error.reason` `no_ecc_key`: the cloud's record for the cipher of a station on the ECIES handshake has no `ecc_private_key`). A station on the legacy RSA handshake never reports it: when eufy serves no usable RSA key (no record, no `private_key`, or one lowercased), the session runs under the static key, as in the eufy app (`static_key_session`). No re-fetch helps. Raise a repair saying eufy serves no usable key for the station; do not call it a rejected key or suggest a reset. |
+| `unsupported` | a held station's entities unavailable (an on-demand station: the repair only). The station's handshake reply has a form the library does not read (`UnsupportedConnInitError`): no key was fetched, and no key fetch, reset or retry helps. Raise the non-fixable "not supported yet" repair (see the error table); do not call it a rejected key or suggest a reset |
 | `credentials_unavailable` | a held station's entities unavailable (an on-demand station: the repair only). With `error=None` the reason is the `CloudProblem` already emitted; with a `RefreshCooldownError` just wait, no repair |
 | `protocol` | entities unavailable; log it, the supervisor retries |
 | `closed` | the integration's own `async_close`: nothing to do |
@@ -3879,6 +3881,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
 | `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself |
+| `UnsupportedConnInitError` (a `HandshakeError` and an `UnsupportedError`; `length`, `version`, `encryption`) | the station's CONN_INIT reply has a form no key unwraps (fewer than 4 bytes, or an ECIES reply shorter than its key blob); raised at once, no key was fetched; `ConnectionChanged.cause` reads `unsupported`, not `key_rejected`. Not a reauth and not a stale key: raise one non-fixable repair issue saying the station's connection form is not supported yet, naming `length` and `version`; clear it on `ConnectionChanged(connected=True)`. Catch it before `HandshakeError` and `UnsupportedError` |
 | `RefreshCooldownError` (a `RateLimitedError`, `code` 0) | the library's own spacing of key fetches, not a eufy throttle: no repair, just wait |
 | `CipherUnavailableError` (an `EmptyResponseError`; `cipher_id`, `owner_source`, `retry_after`) | the cloud has no key for the cipher a station on the ECIES handshake named, under the owner id asked (a station on the legacy RSA handshake runs under the static key instead, with no error) (`owner_source`: `"member.admin_user_id"` or `"own user id"`). Not a reauth and not an outage of the station: the share or the station's binding needs the owner. Raise one non-fixable repair issue naming the station and `cipher_id`; clear it on `ConnectionChanged(connected=True)`. The library asks the same station and cipher again only after `retry_after` (an hour) or once a refreshed device list names another owner id; until then every attempt raises this without a request. A reload of the entry asks once more |
 | `CipherKeyMissingError` (an `EmptyResponseError`; `cipher_id`, `retry_after`) | the cloud answered records for the cipher a station on the ECIES handshake named, none carrying a key (a station on the legacy RSA handshake runs under the static key instead, with no error). Handle it as `CipherUnavailableError`: one non-fixable repair issue naming the station and `cipher_id`, cleared on `ConnectionChanged(connected=True)`; the same station and cipher are asked again only after `retry_after` (an hour) |
@@ -4168,9 +4171,12 @@ async def async_get_config_entry_diagnostics(hass, entry):
 
 Each station's `stats()` (`SessionStats`) also carries `conn_init_version` (8: ECIES,
 anything else: the legacy RSA handshake) and the `cipher_id` it named, once a CONN_INIT
-reply arrived. `static_key_session` is True on an RSA session whose key is the static key
-(cipher 0, a station that wraps its static key, or a cipher the cloud serves no usable
-RSA key for): it works, but none of its pushes is
+reply arrived, and `conn_init_reply` (`ConnInitShape`: `length`, `version`, `encryption`,
+`cipher_id` of a clear reply), the shape of the last reply, one the session refused
+included. `static_key_session` is True on an RSA session whose key is the static key
+(cipher 0, a reply with fewer than 128 bytes after its cipher id, a station that wraps its
+static key, or a cipher the cloud serves no usable RSA key for): it works, but none of its
+pushes is
 authenticated (see `docs/protocol/session-crypto.md`). `state_frames_by_encryption`
 counts the state frames taken by encryption (`"type2"`, `"type1"`, `"clear"`, `"gcm"`,
 `"ecb"`, …), and `state_authenticated` is False while the station's state came only in
