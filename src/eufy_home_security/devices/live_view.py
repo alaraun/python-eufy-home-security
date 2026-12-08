@@ -190,5 +190,15 @@ def player_input(
     }
 
 
+def rtc_player_input(*, account_id: str, view: LiveView, msg_id: int) -> dict[str, Any]:
+    """The input the app's WebRTC live player hands a camera's handler for a live open:
+    stream type 2, ``extValue`` 1000, the view's fields as the P2P player sends a
+    HomeBase 3, no media key (the call's own keys protect the video), and the station's
+    message id ``msg_id``."""
+    out = player_input(account_id=account_id, key_hex="", view=view, station_fields=True)
+    del out["key"]
+    return out | {"streamType": 2, "msg_id": msg_id}
+
+
 def _compact(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"))
