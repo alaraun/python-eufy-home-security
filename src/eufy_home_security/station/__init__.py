@@ -311,9 +311,10 @@ DEFAULT_PRESET_RESULT_WAIT: Final = 1.0
 """How long the default-preset write (6242) waits for a result after its receipt: a
 T8170 receipts it within 0.1 s and never sends one, so the read-back confirms it."""
 PRESET_STREAM_IDLE_SECONDS: Final = 12.0
-"""A preset image's stream may stay quiet this long: a T8170 can send no frame for more
-than 3 s while turning between distant presets, which the default idle timeout would
-take for the end of the stream."""
+"""A preset image's stream ends after this long without a frame (its ``settle`` when
+longer): long enough for a T8170's turn between distant presets, which can send no frame
+for more than 3 s, and shorter than a live view's ``MEDIA_LIVE_IDLE_TIMEOUT``, since the
+capture holds the camera and its caller waits for the image."""
 PTZ_SETTLE_SECONDS: Final = 1.5
 """How long a one-step pan/tilt (6030) takes to finish: a T8170's view moves for about
 0.7 s, ending about 1.0 s after the send. A step sent 1.0 s after the previous one moves

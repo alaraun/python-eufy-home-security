@@ -2461,7 +2461,7 @@ deserves a retry; `None` after frames flowed is a clean end and deserves nothing
 `CameraWakeError` (a `CommunicationError`, not a `StationUnreachableError`) is a HomeBase
 camera the station could not wake: the station is up, the camera is not reachable. It
 arrives with the station's failure receipt, about 12 s after the open, not after the
-20 s first-frame timeout. Answer the viewer with an error (HTTP 503) rather than an empty
+25 s first-frame timeout. Answer the viewer with an error (HTTP 503) rather than an empty
 200, and do not reopen at once: the session itself refuses further live opens of that
 camera for `WAKE_BACKOFF` (60 s, then 300 s, then 900 s for consecutive failures), each
 refusal a `CameraWakeError` with `retry_after` set and nothing sent, so a dashboard left

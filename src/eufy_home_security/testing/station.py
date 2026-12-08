@@ -828,6 +828,9 @@ class FakeStation:
     recording_pause: tuple[int, float] | None = None
     """``(frames, seconds)``: a recording pauses this long after that many frames, then
     sends the rest (a station stalling mid-download)."""
+    recording_pause_in_frame: bool = False
+    """The :attr:`recording_pause` falls between the first and the second record of the
+    next frame (:attr:`pframe_parts`, :attr:`keyframe_parts`), not before it."""
     recording_stops_after: int | None = None
     """A recording stops after this many frames and sends no end frame (a station giving
     up mid-transfer)."""
@@ -865,6 +868,15 @@ class FakeStation:
     live_ends_unpinged_after: float | None = None
     """End a live stream when no 1139 ping arrived for this many seconds (a T8170: about
     10 s); None streams until stopped."""
+    live_pause: tuple[int, float] | None = None
+    """``(frames, seconds)``: a live stream pauses this long after that many frames, then
+    goes on (a device's quiet gap)."""
+    stop_receipt_delay: float | None = 0.0
+    """Seconds before a live stop's (1004) receipt, bare or in a command object; None
+    sends none. The device is still stopping until the receipt goes out."""
+    live_open_lost_while_stopping: bool = False
+    """A standalone live open (1700/1000) that arrives while a stop's receipt is pending
+    gets its receipt after that one and streams nothing (a device still stopping)."""
     device_ping_every: float | None = None
     """Send each session a 1152 device ping (8 zero bytes on the notify channel) this often
     (seconds), the first with its CONN_INIT answer, as a T8420 does about every 25 s; None
@@ -975,6 +987,13 @@ class FakeStation:
         self.client_encryptions: set[int] = set()
         """Encryption types of the client's frames an RSA session took under its key."""
         self._last_ping = 0.0
+        self.stop_receipts_sent = 0
+        """Live stop (1004) receipts sent."""
+        self.opens_while_stopping = 0
+        """Live opens lost because a stop's receipt was pending
+        (:attr:`live_open_lost_while_stopping`)."""
+        self._stopping = False
+        self._after_stop: list[Callable[[], None]] = []
         self.device_pings_sent = 0
         """1152 device pings sent (:attr:`device_ping_every`), every session together."""
         self.device_ping_replies = 0
@@ -1296,6 +1315,12 @@ class FakeStation:
                     f"a quick response sent in the 1700 wrapper: {obj!r}"
                 )
                 return
+            if kind == 1000 and self._stopping and self.live_open_lost_while_stopping:
+                self.opens_while_stopping += 1
+                self._after_stop.append(
+                    lambda: self.send_receipt(FrameType.DOORBELL_PAYLOAD, RECEIPT_TAKEN)
+                )
+                return
             code = self.doorbell_receipt_code()
             self.send_receipt(FrameType.DOORBELL_PAYLOAD, code)
             if code == RECEIPT_TAKEN:
@@ -1303,7 +1328,7 @@ class FakeStation:
         elif ftype == FrameType.STOP_REALTIME_MEDIA:
             self.bare_stops += 1
             self.bare_stop_frames.append((subheader[2], plain))
-            self.send_receipt(FrameType.STOP_REALTIME_MEDIA, RECEIPT_TAKEN)
+            self._stop_receipt(FrameType.STOP_REALTIME_MEDIA)
             self._stop_live()
         elif ftype == CMD_SD_INFO:
             # The local-medium query: answer with a frame of the same type on
@@ -1352,8 +1377,11 @@ class FakeStation:
                 return
             # Assumed for a foreign account_id too: the receipt is the queue's, and
             # whether the real station sends one then is not known.
-            delay = self.arm_result_delay if obj.get("cmd") == 1224 else 0.0
-            self.send_receipt(FrameType.CMD_TRANSFER, RECEIPT_TAKEN, delay=delay)
+            if obj.get("cmd") == 1004:
+                self._stop_receipt(FrameType.CMD_TRANSFER)
+            else:
+                delay = self.arm_result_delay if obj.get("cmd") == 1224 else 0.0
+                self.send_receipt(FrameType.CMD_TRANSFER, RECEIPT_TAKEN, delay=delay)
             self._on_command(obj, subheader)
 
     def _move_garage_door(self, kind: int, channel: int) -> None:
@@ -2039,6 +2067,23 @@ class FakeStation:
             peer.recordings.add(task)
             task.add_done_callback(peer.recordings.discard)
 
+    def _stop_receipt(self, ftype: int) -> None:
+        """A live stop's receipt after :attr:`stop_receipt_delay`; the device is stopping
+        until it goes out (for ever when the delay is None)."""
+        self._stopping = True
+        if self.stop_receipt_delay is None:
+            return
+
+        def done() -> None:
+            self.stop_receipts_sent += 1
+            self.send_receipt(ftype, RECEIPT_TAKEN)
+            self._stopping = False
+            pending, self._after_stop = self._after_stop, []
+            for action in pending:
+                action()
+
+        asyncio.get_running_loop().call_later(self.stop_receipt_delay, done)
+
     def _stop_live(self) -> None:
         if (peer := _CURRENT_PEER.get()) is not None:
             peer.stop_live()
@@ -2083,8 +2128,15 @@ class FakeStation:
                 self.send_download_finish()  # ahead of frames still to come
             if count is not None and sent == self.recording_stops_after:
                 return  # as a station giving up: no more frames, no end frame
-            if count is not None and self.recording_pause and sent == self.recording_pause[0]:
-                await asyncio.sleep(self.recording_pause[1])
+            pause = (
+                self.recording_pause[1]
+                if count is not None and self.recording_pause and sent == self.recording_pause[0]
+                else None
+            )
+            if pause is not None and not self.recording_pause_in_frame:
+                await asyncio.sleep(pause)
+            if count is None and self.live_pause and sent == self.live_pause[0]:
+                await asyncio.sleep(self.live_pause[1])
             if (
                 count is None
                 and self.live_ends_unpinged_after is not None
@@ -2109,7 +2161,10 @@ class FakeStation:
                     else [MEDIA_H264_KEYFRAME]
                 )
             clock += MEDIA_FRAME_MS
-            for body in keyframes if is_key else frame_parts(pframe, self.pframe_parts):
+            parts = keyframes if is_key else frame_parts(pframe, self.pframe_parts)
+            for n, body in enumerate(parts):
+                if n == 1 and pause is not None and self.recording_pause_in_frame:
+                    await asyncio.sleep(pause)
                 self.send_video(
                     body,
                     keyframe=is_key,

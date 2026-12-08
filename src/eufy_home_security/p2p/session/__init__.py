@@ -261,8 +261,9 @@ RECONNECT_BACKOFF = (5.0, 15.0, 60.0, 300.0)
 _KEY_FAILURES = (HandshakeError, CipherUnavailableError, CipherKeyMissingError)
 """Connect failures about the station's key: the station refused it, it cannot be used, or
 the cloud holds none. An on-demand station reports only these (a sleeping one is normal)."""
-MEDIA_LIVE_FIRST_FRAME_TIMEOUT = 20.0
-"""A battery camera takes about 2 to 2.5 s from the open to its first frame."""
+MEDIA_LIVE_FIRST_FRAME_TIMEOUT = 25.0
+"""A live open that shows no frame within this long has failed, as the eufy app's player
+fails it. A battery camera takes about 2 to 2.5 s from the open to its first frame."""
 WAKE_BACKOFF = (60.0, 300.0, 900.0)
 """Seconds a HomeBase camera's live open is refused after its 1st, 2nd, 3rd and later
 consecutive wake failure (:class:`CameraWakeError`); a stream that starts clears it."""
@@ -276,9 +277,20 @@ MIN_STATION_SESSIONS = 2
 """The smallest budget: the station session and the trigger-frame session (1 live stream)."""
 MEDIA_RECORDING_FIRST_FRAME_TIMEOUT = 10.0
 MEDIA_IDLE_TIMEOUT = 3.0
-"""A live stream or a 1025 playback that sent frames and then stays quiet this long has
-ended. A playback normally ends earlier, on the station's end-of-playback frame; this is
-the fallback (a lost end frame)."""
+"""A 1025 playback that sent frames and then stays quiet this long has ended. A playback
+normally ends earlier, on the station's end-of-playback frame; this is the fallback (a
+lost end frame)."""
+MEDIA_LIVE_WAIT = 3.0
+"""A live stream quiet this long after a frame is waiting for media: its held last frame
+is delivered and the stream stays open, as the eufy app's player shows its loading state
+then and keeps the stream."""
+MEDIA_LIVE_IDLE_TIMEOUT = MEDIA_LIVE_WAIT + 25.0
+"""A live stream that sent frames and then stays quiet this long has ended: the eufy
+app's player fails a live view 25 s after it began waiting (:data:`MEDIA_LIVE_WAIT`)."""
+MEDIA_STOP_RECEIPT_WAIT = 20.0
+"""The longest the session's next command waits for a live stop's (1004) receipt: the eufy
+app sends one command to a device at a time, each after the previous one's result, and
+waits 20 s for a result by default."""
 MEDIA_DOWNLOAD_IDLE_TIMEOUT = 15.0
 """A 1024 download that sent frames and then stays quiet this long has ended without its
 end-of-download frame: the eufy app fails a download after 15 s without progress. A
@@ -2661,6 +2673,7 @@ class StationSession:
             # idle while it is still working.
             if use:
                 self._last_used = time.monotonic()
+                await self._media_slot.stop_settled()
             try:
                 yield
             finally:
@@ -2884,6 +2897,8 @@ class StationSession:
             drain_gap=MEDIA_DRAIN_GAP,
             drain_max=MEDIA_DRAIN_MAX,
             wake_backoff=WAKE_BACKOFF,
+            live_wait=MEDIA_LIVE_WAIT,
+            stop_receipt_wait=MEDIA_STOP_RECEIPT_WAIT,
         )
 
     async def async_open_live(
@@ -2910,7 +2925,11 @@ class StationSession:
         session to free, for at most ``first_frame_timeout``. A standalone device
         keeps one stream: while it is open this raises :class:`CommunicationError`,
         or with ``wait`` waits for it to close. Timeouts default to
-        :data:`MEDIA_LIVE_FIRST_FRAME_TIMEOUT` and :data:`MEDIA_IDLE_TIMEOUT`.
+        :data:`MEDIA_LIVE_FIRST_FRAME_TIMEOUT` and :data:`MEDIA_LIVE_IDLE_TIMEOUT`; a
+        stream quiet for :data:`MEDIA_LIVE_WAIT` delivers its held frame and stays open
+        (:attr:`~.media_stream.MediaStream.stalls`). The stop goes out when the stream
+        closes, and the session's next command waits for its receipt, at most
+        :data:`MEDIA_STOP_RECEIPT_WAIT`.
 
         ``live_open`` is the open the device's handler sends
         (:func:`~...devices.live_open.library_live_open`; :meth:`~...station.Station.async_open_live`
@@ -2944,7 +2963,7 @@ class StationSession:
         return await self._media_slot.open_live(
             channel,
             first_frame_timeout=_or(first_frame_timeout, MEDIA_LIVE_FIRST_FRAME_TIMEOUT),
-            idle_timeout=_or(idle_timeout, MEDIA_IDLE_TIMEOUT),
+            idle_timeout=_or(idle_timeout, MEDIA_LIVE_IDLE_TIMEOUT),
             wait=wait,
             live_open=live_open,
             live_stop=live_stop,
@@ -3374,6 +3393,7 @@ class StationSession:
         receipt = inbound.receipt()
         if receipt is not None:
             self._note_receipt(inbound, receipt)
+            self._media_slot.take_stop_receipt(inbound)
             if receipt in CAMERA_WAKE_CODES and self._media_slot.take_wake_failure(
                 stream, inbound, receipt
             ):
@@ -4068,6 +4088,12 @@ class StationSession:
         """The P2P link's latest RSA result slot (:meth:`~.link.P2PLink._send_request`);
         0 on another link, which has none."""
         return 0 if self._p2p_link is None else self._p2p_link._result_slot
+
+    def _forget_result_due(self, frame_type: int, slot: int) -> None:
+        """Stop awaiting the RSA result of the send under ``slot``
+        (:meth:`~.link.P2PLink.forget_result_due`); nothing on another link."""
+        if self._p2p_link is not None:
+            self._p2p_link.forget_result_due(frame_type, slot)
 
     def _prepare_connect(self) -> None:
         """Before each link connect: end the old connection's requests and media clock."""

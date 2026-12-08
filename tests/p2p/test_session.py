@@ -3607,7 +3607,7 @@ async def test_a_live_stream_ended_by_its_idle_wait_stops_and_frees_the_slot(
     """The idle end with a held frame sends the stop and frees the media slot: the next
     open goes through at once."""
     monkeypatch.setattr(session_mod, "MEDIA_PING_INTERVAL", 9999)
-    monkeypatch.setattr(session_mod, "MEDIA_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_IDLE_TIMEOUT", 0.1)
     station.live_ends_unpinged_after = 0.05
     session = make_session(station, Provider(station))
     try:
@@ -5160,7 +5160,7 @@ async def test_session_live_ends_early(
 ) -> None:
     monkeypatch.setattr(session_mod, "MEDIA_PING_INTERVAL", 9999)
     station.live_ends_unpinged_after = 0.05
-    monkeypatch.setattr(session_mod, "MEDIA_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_IDLE_TIMEOUT", 0.1)
 
     async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
@@ -5189,7 +5189,7 @@ async def test_session_live_keeps_delivering_with_pings(
 ) -> None:
     monkeypatch.setattr(session_mod, "MEDIA_PING_INTERVAL", 0.02)
     station.live_ends_unpinged_after = 0.05
-    monkeypatch.setattr(session_mod, "MEDIA_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_IDLE_TIMEOUT", 0.1)
 
     async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
@@ -6042,6 +6042,32 @@ async def test_an_rsa_send_takes_one_result_and_leaves_notifies_alone(
         inbound = Inbound(0, notify, session)
         assert inbound.receipt() is None
         assert inbound.json() == {"cmd": 1350, "code": 0}
+    finally:
+        await session.async_close()
+
+
+async def test_an_rsa_session_forgets_only_the_send_given_up(station: FakeStation) -> None:
+    """A send whose result is no longer awaited leaves the queue of its frame type: the
+    next results go to the sends before and after it, and other types keep theirs."""
+    session = make_rsa_session(station)
+    try:
+        await session.async_connect()
+        for _ in range(3):
+            _sent(session, FrameType.CMD_TRANSFER)
+        _sent(session, FrameType.STOP_REALTIME_MEDIA)
+        first, given_up, last, other = range(
+            session._p2p._result_slot - 3, session._p2p._result_slot + 1
+        )
+        session._forget_result_due(FrameType.CMD_TRANSFER, given_up)
+        results = [
+            Inbound(0, _result_frame(FRAME_PLAIN, bytes(4), ftype=ftype), session).result_slot()
+            for ftype in (
+                FrameType.CMD_TRANSFER,
+                FrameType.CMD_TRANSFER,
+                FrameType.STOP_REALTIME_MEDIA,
+            )
+        ]
+        assert results == [first, last, other]
     finally:
         await session.async_close()
 

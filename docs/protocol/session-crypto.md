@@ -320,8 +320,10 @@ reads it as the eufy app does:
 
 - The first channel-0 frame of a sent request's type, within 35 s of the send
   (`RSA_RESULT_WINDOW`, the app's longest wait), is that request's result; each send
-  takes one. Frames of another type, on another channel or with no send waiting are
-  decoded as usual.
+  takes one. A live stop whose receipt the session stopped waiting for
+  (`MEDIA_STOP_RECEIPT_WAIT`, [media.md](media.md)) awaits none after that, so the next
+  result of its type goes to the next send. Frames of another type, on another channel
+  or with no send waiting are decoded as usual.
 - A payload of 4 to 132 bytes carries the result: an `int32le` code in **clear** at
   bytes 0..3. Nothing is decrypted: the encryption type (subheader byte 3) and the bytes
   after the code are ignored. A longer or shorter payload is no result.

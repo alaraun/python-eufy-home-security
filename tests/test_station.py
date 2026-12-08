@@ -4151,6 +4151,15 @@ async def test_a_preset_image_stream_may_idle_the_patched_stream_idle(
     assert idles == [0.75]
 
 
+def test_a_preset_image_stream_ends_sooner_than_a_live_view() -> None:
+    """A preset image's stream outlasts the settle and a live view's wait, and ends before
+    a live view's idle end."""
+    idle = station_mod.PRESET_STREAM_IDLE_SECONDS
+    assert idle == 12.0
+    assert idle > station_mod.PRESET_SETTLE_SECONDS
+    assert session_mod.MEDIA_LIVE_WAIT < idle < session_mod.MEDIA_LIVE_IDLE_TIMEOUT
+
+
 async def test_presets_refresh_and_cache(standalone_station: Station, fake: FakeStation) -> None:
 
     cache = SessionCache(MemoryStore(), "test@example.com")
@@ -6529,12 +6538,15 @@ def _p(width: int, height: int) -> MediaFrame:
 
 
 class _EndingStream:
-    """One keyframe; ``closed`` and ``ended`` take the given values once it is delivered."""
+    """One keyframe, taken ``delay`` seconds after the first read and delivered ``held``
+    seconds after that; ``closed`` and ``ended`` take the given values once it is
+    delivered."""
 
-    def __init__(self, *, closed: bool, ended: bool) -> None:
+    def __init__(self, *, closed: bool, ended: bool, delay: float = 0.0, held: float = 0.0) -> None:
         self.closed = self.ended = False
         self._then = (closed, ended)
         self._sent = False
+        self._delay, self._held = delay, held
 
     async def __aenter__(self) -> _EndingStream:
         return self
@@ -6549,34 +6561,64 @@ class _EndingStream:
         if self._sent:
             raise StopAsyncIteration
         self._sent = True
+        await asyncio.sleep(self._delay)
+        frame = dataclasses.replace(_key(b"held", 1280, 720), received_at=time.monotonic())
+        await asyncio.sleep(self._held)
         self.closed, self.ended = self._then
-        return _key(b"held", 1280, 720)
+        return frame
 
 
 @pytest.mark.parametrize(
     ("closed", "ended"),
     [
-        (False, False),
-        (True, False),  # queued before the stream failed: taken, as before the failure
-        (True, True),
+        (False, False),  # delivered at a live stream's wait, the stream still open
+        (True, False),  # queued before the stream failed
+        (True, True),  # delivered by the stream's idle end
     ],
 )
-async def test_a_settled_keyframe_is_not_one_the_stream_end_released(
-    standalone_station: Station, monkeypatch: pytest.MonkeyPatch, *, closed: bool, ended: bool
+@pytest.mark.parametrize("early", [True, False])
+async def test_a_settled_keyframe_is_judged_by_when_it_arrived(
+    standalone_station: Station,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    closed: bool,
+    ended: bool,
+    early: bool,
 ) -> None:
-    """A keyframe read after the stream ended by itself was held until its idle end and
-    may predate the settle deadline: it is not taken."""
+    """A keyframe that arrived before the settle deadline may show the camera still
+    turning: it is not taken, however late it is read. One that arrived after it is
+    taken, also when the stream's end delivered it."""
+    settle = 0.1
 
     async def live(channel: int, **_kwargs: Any) -> _EndingStream:
-        return _EndingStream(closed=closed, ended=ended)
+        if early:  # taken at once, delivered past the deadline
+            return _EndingStream(closed=closed, ended=ended, held=2 * settle)
+        return _EndingStream(closed=closed, ended=ended, delay=2 * settle)
 
     monkeypatch.setattr(standalone_station, "_session_live", live)
-    settled = standalone_station._ptz._settled_keyframe(0, 0.0, wait=False)
-    if ended:
+    settled = standalone_station._ptz._settled_keyframe(0, settle, wait=False)
+    if early:
         with pytest.raises(DeviceTimeoutError, match="before the camera settled"):
             await settled
     else:
         assert await settled == b"held"
+
+
+async def test_a_keyframe_held_across_a_quiet_gap_past_the_settle_is_not_taken(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preset image's keyframe that arrived before the settle deadline and was delivered
+    after it, at the live wait of a quiet gap (the stream still open), is not taken: the
+    keyframe taken is one sent after the gap."""
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_WAIT", 0.6)
+    monkeypatch.setattr(station_mod, "PRESET_STREAM_IDLE_SECONDS", 5.0)
+    fake.live_pause = (1, 1.2)  # the first keyframe, then 1.2 s without media
+    started = time.monotonic()
+    async with asyncio.timeout(5):
+        data = await standalone_station._ptz._settled_keyframe(0, 0.3, wait=False)
+    assert data == MEDIA_KEYFRAME
+    assert time.monotonic() - started >= 1.2, "the keyframe taken came after the gap"
+    assert fake.media_frames_sent > 1
 
 
 async def test_a_held_size_keyframe_waits_out_the_climb() -> None:
