@@ -30,6 +30,7 @@ from ..exceptions import (
 from ._tasks import cancel_and_wait
 from .client import ANSWER_TIMEOUT, Call
 from .codec import CallKind
+from .failover import CallFailover, FailoverSignaling
 from .frame_crypto import MediaCipher
 from .ice import IceAgent
 from .live_media import RtcMediaReceiver
@@ -46,16 +47,10 @@ MEDIA_CANDIDATE: Final = "candidate"
 """The INFO key of a candidate on a media call (both directions)."""
 
 
-class MediaSignaling(Protocol):
+class MediaSignaling(FailoverSignaling, Protocol):
     """What a live call needs of the signaling client (:class:`~.client.SignalingClient`)."""
 
-    async def call(
-        self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
-    ) -> Call: ...
-
     def send_info(self, call: Call, payload: Mapping[str, Any]) -> None: ...
-
-    def hangup(self, call: Call) -> None: ...
 
 
 @dataclass(eq=False)
@@ -145,6 +140,7 @@ async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent) -> None:
 
 async def open_media_call(
     signaling: MediaSignaling,
+    failover: CallFailover,
     *,
     channel: int,
     ice: IceAgent,
@@ -155,7 +151,8 @@ async def open_media_call(
     answer_timeout: float = ANSWER_TIMEOUT,
     ice_timeout: float = ICE_TIMEOUT,
 ) -> MediaCall:
-    """Place the live call for the camera on ``channel`` and connect it.
+    """Place the live call for the camera on ``channel`` through ``failover`` (the
+    station's signaling servers, :meth:`~.failover.CallFailover.call`) and connect it.
 
     ``content_key``/``content_iv`` are the client's own call secrets (16 and 12
     characters); ``encrypted`` says whether the station seals the frames. Raises the
@@ -163,14 +160,24 @@ async def open_media_call(
     :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an
     answer that does not decode, and :class:`~..exceptions.DeviceTimeoutError` when ICE
     does not connect within ``ice_timeout``; the call is then hung up and ``ice`` closed.
+    ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
     """
     info = SdpInfo.generate(
         content_key=content_key, content_iv=content_iv, data_channel=False, rng=rng
     )
-    call = await signaling.call(CallKind.PRIV_MEDIA, channel=channel, sdp_info=info)
+    deadline = asyncio.get_running_loop().time() + answer_timeout
+    placed: list[Call] = []
     relay: asyncio.Task[None] | None = None
     try:
-        answer = CallAnswer.parse(await call.wait_answer(answer_timeout))
+        call = await failover.call(
+            signaling,
+            CallKind.PRIV_MEDIA,
+            channel=channel,
+            sdp_info=info,
+            deadline=deadline,
+            on_call=placed.append,
+        )
+        answer = CallAnswer.parse(await failover.answer(call, deadline))
         cipher = media_cipher(answer, encrypted=encrypted)
         lines = await ice.gather(
             local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
@@ -186,13 +193,14 @@ async def open_media_call(
         except TimeoutError as err:
             raise DeviceTimeoutError("the RTC media call's ICE did not connect in time") from err
     except (EufySecurityError, asyncio.CancelledError):
-        if relay is not None:
-            relay.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await relay
-        with contextlib.suppress(SignalingError, OSError):
-            signaling.hangup(call)
-        await ice.close()
+        try:
+            if relay is not None:
+                await cancel_and_wait(relay)
+        finally:
+            for abandoned in placed:  # hung up once: the failover hung up all but the last
+                with contextlib.suppress(SignalingError, OSError):
+                    signaling.hangup(abandoned)
+            await ice.close()
         raise
     return MediaCall(signaling, call, ice, answer, cipher, relay, info)
 

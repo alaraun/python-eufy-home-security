@@ -18,6 +18,8 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.rtc.client import Call, CallEvent
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
+from eufy_home_security.rtc.config import QuickLogin
+from eufy_home_security.rtc.failover import CallFailover
 from eufy_home_security.rtc.media_call import MediaCall, open_media_call
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import MAX_DEVICE_CANDIDATES
@@ -64,6 +66,8 @@ class StubSignaling:
         call = Call(kind=kind, channel=channel, uuid="FF006x", sub_id=1, request_id=1, private=True)
         for e in self.events:
             call.push(e)
+            call.codes.append(e.header.code)
+            call.answered.set()
         self.call_obj = call
         return call
 
@@ -73,6 +77,18 @@ class StubSignaling:
     def hangup(self, call: Call) -> None:
         call.ended = True
         self.hangups += 1
+
+    discovered: tuple[str, ...] = ()
+
+    @property
+    def server(self) -> str:
+        return "127.0.0.1"
+
+    async def discover(self) -> str:
+        raise AssertionError("one server: no DISCOVER")
+
+    async def switch_server(self, address: str) -> QuickLogin:
+        raise AssertionError("one server: no switch")
 
 
 def offer(info: SdpInfo = DEVICE) -> CallEvent:
@@ -102,6 +118,7 @@ def pair(*, connects: bool = True) -> tuple[DeviceIce, PipeIce]:
 async def open_call(signaling: StubSignaling, ice: DeviceIce, **kwargs: Any) -> MediaCall:
     return await open_media_call(
         signaling,
+        CallFailover("127.0.0.1", log_name="station"),
         channel=3,
         ice=ice,
         content_key="C" * 16,
@@ -227,3 +244,56 @@ async def test_close_is_idempotent() -> None:
     await call.close()
     assert signaling.hangups == 1
     assert call.relay.done()
+
+
+async def test_a_cancel_of_the_closer_during_close_reaches_it() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    call = await open_call(signaling, client)
+    closer = asyncio.get_running_loop().create_task(call.close())
+    await asyncio.sleep(0)  # the closer waits for the relay, whose cancel is pending
+    closer.cancel()
+    await asyncio.wait({closer})
+    assert closer.cancelled()
+    assert (signaling.hangups, client.closed, call.relay.cancelled()) == (1, True, True)
+
+
+class HookedEvents(asyncio.Queue[CallEvent]):
+    """A call's event queue that runs ``on_cancel`` when a read of it is cancelled."""
+
+    on_cancel: Any = None
+
+    async def get(self) -> CallEvent:
+        try:
+            return await super().get()
+        except asyncio.CancelledError:
+            if self.on_cancel is not None:
+                asyncio.get_running_loop().call_soon(self.on_cancel)
+            raise
+
+
+class HookedSignaling(StubSignaling):
+    def __init__(self, *events: CallEvent) -> None:
+        super().__init__(*events)
+        self.hooked = HookedEvents()
+
+    async def call(
+        self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
+    ) -> Call:
+        call = await super().call(kind, channel=channel, sdp_info=sdp_info)
+        while not call.events.empty():
+            self.hooked.put_nowait(call.events.get_nowait())
+        call.events = self.hooked
+        return call
+
+
+async def test_a_cancel_while_a_failed_call_is_cleaned_up_reaches_the_caller() -> None:
+    """ICE does not connect; the caller is cancelled while the relay ends: the cleanup
+    finishes and the caller ends cancelled, not with the timeout."""
+    signaling = HookedSignaling(offer())
+    client, _device = pair(connects=False)
+    opening = asyncio.get_running_loop().create_task(open_call(signaling, client, ice_timeout=0.05))
+    signaling.hooked.on_cancel = opening.cancel
+    await asyncio.wait({opening})
+    assert opening.cancelled()
+    assert (signaling.hangups, client.closed) == (1, True)

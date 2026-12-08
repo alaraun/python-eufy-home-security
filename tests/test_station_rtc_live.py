@@ -7,17 +7,25 @@ import asyncio
 import dataclasses
 import json
 import struct
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
 
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices.live_view import LensView
 from eufy_home_security.devices.support import Support
-from eufy_home_security.exceptions import CommandRejectedError, UnsupportedError
+from eufy_home_security.exceptions import (
+    CommandRejectedError,
+    CommunicationError,
+    UnsupportedError,
+)
+from eufy_home_security.images import ImageSource
 from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.p2p.session import CommandIdentity, StationSession
 from eufy_home_security.p2p.session.media_stream import LiveStream
+from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc.codec import MessageType
 from eufy_home_security.rtc.live_call import RtcLiveOpener
 from eufy_home_security.rtc.live_stream import RtcLiveStream
@@ -70,7 +78,12 @@ async def server(device: FakeLiveDevice) -> AsyncIterator[FakeRtcServer]:
     assert fake.refused == []
 
 
-def hub(server: FakeRtcServer | None, *children: CloudDevice, firmware: str = "3.8.7.4") -> Station:
+def hub(
+    server: FakeRtcServer | None,
+    *children: CloudDevice,
+    firmware: str = "3.8.7.4",
+    media: FakeRtcServer | None = None,
+) -> Station:
     async def credentials(**_: Any) -> Any:
         raise AssertionError("the P2P session is not used")
 
@@ -80,7 +93,7 @@ def hub(server: FakeRtcServer | None, *children: CloudDevice, firmware: str = "3
         else RtcLiveOpener(
             rtc_config(),
             identity,
-            ice_factory=server.ice_factory,
+            ice_factory=(media or server).ice_factory,
             signaling_port=server.port,
             tcp_ports=(server.tcp_port,),
             heartbeat_interval=0,
@@ -169,3 +182,190 @@ def test_outside_the_webrtc_window_the_p2p_grade_is_unchanged(firmware: str) -> 
 async def test_a_preset_is_refused_on_a_live_call(server: FakeRtcServer) -> None:
     with pytest.raises((UnsupportedError, ValueError)):
         await hub(server).async_open_live(DOORBELL.device_sn, preset=1)
+
+
+def rtc_tasks() -> list[asyncio.Task[Any]]:
+    """The running tasks of the library's RTC modules."""
+    return [
+        t
+        for t in asyncio.all_tasks()
+        if "/eufy_home_security/rtc/"
+        in getattr(getattr(t.get_coro(), "cr_code", None), "co_filename", "")
+    ]
+
+
+async def test_closing_the_station_ends_its_live_calls_and_their_signaling(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads = {t.name for t in threading.enumerate()}
+    station = hub(server)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DOORBELL.device_sn)
+        await anext(stream)
+        client = opener._client
+        assert client is not None
+        assert client.logged_in
+        assert rtc_tasks()  # the stream's reader, the signaling client's tasks
+        close = client.close
+
+        async def slow_close() -> None:
+            await asyncio.sleep(0.05)
+            await close()
+
+        monkeypatch.setattr(client, "close", slow_close)
+        await opener.close()
+        assert rtc_tasks() == []  # nothing left the moment the close returns
+        assert (client._main, client._private) == (None, {})
+        await station.async_close()
+    assert stream.closed
+    assert [t for t, _, _ in device.commands] == [1350]  # closed by the client: no live stop
+    assert server_hung_up(server)
+    assert opener._client is None
+    assert rtc_tasks() == []
+    assert {t.name for t in threading.enumerate()} == threads
+    logins = len(server.of_type(MessageType.LOGIN))
+    assert logins
+    with pytest.raises(CommunicationError):
+        await station.async_open_live(DOORBELL.device_sn)
+    await station.async_close()  # idempotent
+    assert len(server.of_type(MessageType.LOGIN)) == logins  # no login after the close
+
+
+async def test_closing_the_station_during_an_open_ends_the_open(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    device.answer_open = False
+    station = hub(server)
+    async with asyncio.timeout(10):
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await device.opened.wait()
+        await station.async_close()
+        with pytest.raises(CommunicationError):
+            await opening
+    assert server_hung_up(server)
+    assert rtc_tasks() == []
+
+
+async def test_a_cancelled_open_leaves_nothing_running(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    device.answer_open = False
+    station = hub(server)
+    async with asyncio.timeout(10):
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await device.opened.wait()
+        opening.cancel()
+        async with asyncio.timeout(1):  # the open under way is cancelled, not waited out
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+        while not server_hung_up(server):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # the released signaling client closes in the background
+    assert rtc_tasks() == []
+    assert station._rtc_live is not None
+    assert station._rtc_live._client is None
+
+
+SECOND = "127.0.0.2"
+
+
+async def test_a_live_call_without_a_100_moves_to_the_next_server(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live CALL takes the signaling-server failover of the data call: its server
+    sends no 100, so the client hangs it up there, logs in on the backup the DISCOVER
+    answer named and places the CALL again."""
+    monkeypatch.setattr(servers_mod, "NOREPLY_WAITS", (0.2, 0.3, 0.4))
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.4)
+    monkeypatch.setattr(servers_mod, "ALIVE_WINDOW", 0.1)
+    monkeypatch.setattr(servers_mod, "SWITCH_GAP", 0.1)
+    server.kind_replies = {6: "silent"}
+    second = await FakeRtcServer(device_info=DEVICE_INFO, live_device=device).start(
+        SECOND, server.port, server.tcp_port
+    )
+    server.saddrs = [SECOND]
+    try:
+        station = hub(server, media=second)
+        async with asyncio.timeout(10):
+            stream = await station.async_open_live(DOORBELL.device_sn)
+            async with stream:
+                frame = await anext(stream)
+            assert station._rtc_live is not None
+            assert station._rtc_live._streams == set()  # a closed stream is let go
+            await station.async_close()
+        assert frame.is_keyframe
+        calls = [
+            [r for r in s.of_type(MessageType.CALL) if not r.header.is_response]
+            for s in (server, second)
+        ]
+        assert [len(c) for c in calls] == [1, 1]
+        assert server.of_type(MessageType.HANGUP)  # the abandoned call, on its own server
+        assert second.of_type(MessageType.LOGIN)
+        assert station._rtc_live is not None
+        pool = station._rtc_live._failover.servers
+        assert (len(pool), pool.failed, pool.tried) == (2, 1, 2)
+        assert pool.rounds == 0  # the second server's 100 starts the waits over
+    finally:
+        await second.close()
+    assert second.refused == []
+
+
+async def test_an_open_that_completes_as_the_opener_closes_returns_no_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An open whose live view came up just as the opener closed closes that view and
+    raises, rather than return it."""
+    opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: None)  # type: ignore[arg-type,return-value]
+    closed: list[bool] = []
+    closing: list[asyncio.Future[None]] = []
+
+    class View:
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    async def open_now(*_: Any) -> Any:
+        closing.append(asyncio.ensure_future(opener.close()))  # runs before the caller resumes
+        return View()
+
+    monkeypatch.setattr(opener, "_open", open_now)
+    with pytest.raises(CommunicationError):
+        await opener.open(channel=3, open_command=lambda _: None, stop_command=None, encrypted=True)  # type: ignore[arg-type,return-value]
+    assert closed == [True]
+    await asyncio.gather(*closing)
+
+
+async def test_each_live_open_names_the_stations_next_message_id(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    station = hub(server)
+    async with asyncio.timeout(10):
+        for _ in range(2):
+            stream = await station.async_open_live(DOORBELL.device_sn)
+            await stream.aclose()
+        await station.async_close()
+    opens = [json.loads(body) for kind, _, body in device.commands if kind == 1350]
+    assert [o["payload"]["msg_id"] for o in opens] == [1, 2]
+
+
+def test_a_live_call_gives_no_live_image(server: FakeRtcServer) -> None:
+    station = hub(server)
+    assert station.live_support(DOORBELL.device_sn).support is Support.DECLARED
+    assert ImageSource.LIVE not in station.image_sources(DOORBELL.device_sn)
+
+
+async def test_the_asked_lens_view_reaches_the_live_calls_open(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """``lens_view`` picks the open's layout on a live call as on P2P (here the moving
+    lens, sensor 1), not always the main one."""
+    station = hub(server)
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DOORBELL.device_sn, lens_view=LensView.SUB)
+        await stream.aclose()
+        await station.async_close()
+    (body,) = [body for kind, _, body in device.commands if kind == 1350]
+    assert json.loads(body)["payload"]["chn_list"] == [
+        {"cameraType": 0, "chn": 3, "index": 0, "sensor": 1}
+    ]

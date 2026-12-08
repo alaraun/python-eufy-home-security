@@ -2392,8 +2392,9 @@ the rule), which the library does not implement, except the live view of a camer
 a HomeBase 3 or T8025 whose handler sends its open and stop on the WebRTC live call: with
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
-`MediaStream`; type hints take `LiveStream`, the protocol both satisfy). Grade and
-refusal are one decision: wherever an open raises
+`MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
+the client's close ends it, no live stop sent). Grade and refusal are one decision:
+wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
 hardware does not override it. The grades read the firmware of the device list last

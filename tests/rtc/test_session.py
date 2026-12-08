@@ -1378,22 +1378,6 @@ def test_a_call_counts_as_accepted_on_the_servers_100_or_the_devices_200(
     assert session_mod._accepted(cast(Any, SimpleNamespace(codes=codes))) is accepted
 
 
-@pytest.mark.parametrize(
-    ("codes", "rounds", "alive"), [([100], 0, True), ([200], 0, False), ([480], 2, False)]
-)
-def test_a_100_shows_the_server_alive_and_a_200_only_restarts_the_wait(
-    codes: list[int], rounds: int, alive: bool
-) -> None:
-    servers = servers_mod.ServerPool()
-    servers.no_trying("192.0.2.1", "198.51.100.1", 0.0)
-    servers.no_trying("192.0.2.1", "198.51.100.1", 10.0)
-    session_mod._note_answer(servers, cast(Any, SimpleNamespace(codes=codes)), 20.0)
-    assert servers.rounds == rounds
-    hold = 20.0 + servers_mod.ALIVE_WINDOW
-    assert (servers.decide_at(20.0) == hold) is alive
-    assert (servers._streak_since is None) is alive
-
-
 def test_answer_codes_past_the_bound_count_as_other() -> None:
     codes: Counter[str] = Counter({str(c): 1 for c in range(session_mod.MAX_ANSWER_CODES - 1)})
     call = SimpleNamespace(codes=[900, 901, 0])

@@ -272,11 +272,13 @@ station link hands it to the station session's `SessionStats.rtc`.
 ### Server failover
 
 The session keeps the login servers it learns, for its life (`rtc/servers.py`
-`ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones;
-a name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
+`ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones; a
+name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
 server of a quick login. It keeps at most 68 (a library bound; the app keeps every one).
-When the data CALL's server sends no **100** in time, the session acts as the eufy app
-does **[app]**:
+When a private CALL's server sends no **100** in time, the client acts as the eufy app
+does for the data call and the live call alike **[app]** (`rtc/failover.py`
+`CallFailover`; a station's live calls keep their own pool, see [Live
+view](#live-view-app)):
 
 - the wait for the 100 is 5 s, then 10 s after one unanswered CALL in a row and 20 s after
   two or more (never more than 20 s, the data channel's connect window); a 100 or the
@@ -356,22 +358,22 @@ first frame. Audio and FEC packets are counted and dropped: the audio framing is
 established. Each kind of drop is counted (`ReceiverStats`).
 
 **The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
-station's logged-in signaling client, its channel the camera's, with a fresh `sdp_info`
-(data-channel flag clear); the device's answer gives its ICE credentials and the content
-key and IV of the in-frame layer (16 and 12 characters, else `ProtocolError`); ICE runs as
-the controlled side, candidates going both ways as INFO `{"candidate": ...}` (at most 16
-of the device's taken), within 20 s or `DeviceTimeoutError`. A refusal, an answer that
-does not decode or ICE that does not connect hangs the call up and closes the connection
-before the error is raised. `MediaCall.stream` is the live view
-(`rtc/live_stream.py` `RtcLiveStream`), with the surface of a P2P live stream: iterate it
-for `MediaFrame`s from the first keyframe on; RTCP packets go to the caller's command
-channel; `aclose` (or leaving `async with`) runs the caller's live stop, then hangs the
-call up and closes the connection, once, a failed stop logged rather than raised. It
-raises `DeviceTimeoutError` when no media arrives within 20 s, `ProtocolError` when media
-arrives but no keyframe decodes in that time, `CommunicationError` when the connection is
-lost or the device hangs up (after the frames already queued), and ends after 10 s
-without a frame; a reader that lets 250 frames pile up loses video to the next keyframe.
-No media has been received from a device yet.
+station's logged-in signaling client (with the [server failover](#server-failover)), its
+channel the camera's, with a fresh `sdp_info` (data-channel flag clear); the device's
+answer gives its ICE credentials and the content key and IV of the in-frame layer (16 and
+12 characters, else `ProtocolError`); ICE runs as the controlled side, candidates going
+both ways as INFO `{"candidate": ...}` (at most 16 of the device's taken), within 20 s or
+`DeviceTimeoutError`. A refusal, an answer that does not decode or ICE that does not
+connect hangs the call up and closes the connection before the error is raised.
+`MediaCall.stream` is the live view (`rtc/live_stream.py` `RtcLiveStream`), with the
+surface of a P2P live stream: iterate it for `MediaFrame`s from the first keyframe on;
+RTCP packets go to the caller's command channel; `aclose` (or leaving `async with`) runs
+the caller's live stop, then hangs the call up and closes the connection, once, a failed
+stop logged rather than raised. It raises `DeviceTimeoutError` when no media arrives
+within 20 s, `ProtocolError` when media arrives but no keyframe decodes in that time,
+`CommunicationError` when the connection is lost or the device hangs up (after the frames
+already queued), and ends after 10 s without a frame; a reader that lets 250 frames pile
+up loses video to the next keyframe. No media has been received from a device yet.
 
 ## Live view **[app]**
 
@@ -383,7 +385,10 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
 
 - **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
   client per station shared by its live calls (quick login while the record is good, else
-  DISCOVER first), closed with the last stream.
+  DISCOVER first), closed with the last stream. The live CALL takes the
+  [server failover](#server-failover) over the servers the station's live calls learnt.
+  Closing the station (or the client) cancels a live open under way, ends the open
+  streams without the live stop (their calls are hung up) and closes the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and
   `close_live_stream`, as run under the WebRTC player's input (stream type 2,
   `extValue` 1000, the view's fields, no media key, the station's message id 1 to 255

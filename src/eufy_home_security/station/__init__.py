@@ -1924,12 +1924,15 @@ class Station:
         await self.session.async_start()
 
     async def async_close(self) -> None:
-        """End a managed alarm (no stop sent), close the session; forget the device-siren
+        """End a managed alarm (no stop sent), close the session and the WebRTC live calls
+        (``rtc_live``: their streams end, its signaling closes); forget the device-siren
         states and cancel their expiry and the held garage doors' and locks' expiry."""
         await self._managed.close()
         try:
             await self.session.async_close()
         finally:
+            if self._rtc_live is not None:
+                await self._rtc_live.close()
             await self._activity.close()
             self._garage.close()
             self._locks.close()
