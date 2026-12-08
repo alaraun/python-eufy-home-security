@@ -26,7 +26,6 @@ GOOD_ENTRY = {"access": "ro", "kind": "bool", "read": None, "section": "other", 
 
 def _clear() -> None:
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 

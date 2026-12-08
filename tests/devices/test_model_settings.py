@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import copy
 import functools
 import json
@@ -44,7 +45,7 @@ from eufy_home_security.devices.types import model_for_serial
 from eufy_home_security.exceptions import ModelDataError, UnsupportedError
 from eufy_home_security.p2p.mode_actions import ACTION_FLAGS, MODE_DELAY_CHOICES
 from eufy_home_security.testing import SYNTHETIC
-from tests.loop_io import model_data_on_loop
+from tests.loop_io import cold_model_caches, model_data_on_loop
 
 CHILD = WriteContext(
     standalone=False, channel=3, device_sn="T0000CHILDSN0001", station_sn="T0000STATION0001"
@@ -1308,7 +1309,6 @@ def data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
     _write_index(tmp_path, ["T0001"])
     yield tmp_path
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 
@@ -1316,7 +1316,6 @@ def _write_index(root: Path, codes: object, schema_version: int = 3) -> None:
     index = {"schema_version": schema_version, "codes": codes}
     (root / "INDEX.json").write_text(json.dumps(index), encoding="utf-8")
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 
@@ -1690,6 +1689,79 @@ def test_a_context_replaces_the_fields_it_names_and_null_removes_one(data_root: 
     assert settings_of("T0001", ConnectType.HB1)["x"].read_param == 6020
     assert settings_of("T0001", ConnectType.SINGLE)["x"].read_param == 6020
     assert settings_of("T0001", standalone=True)["x"].read_param is None
+
+
+@pytest.mark.parametrize(
+    "hb3",
+    [{"kind": "colour"}, {"section": "recording"}],
+    ids=["malformed-entry", "variant-leaves-its-primary-s-section"],
+)
+def test_a_context_only_fault_fails_the_load_in_every_context(
+    data_root: Path, hb3: dict[str, object]
+) -> None:
+    """The load checks every context the file names: a fault only the HomeBase 3 context
+    has (a bad field, a primary moved out of its variant's section) refuses the base too."""
+    _write_model(
+        data_root,
+        {
+            "p": {**GOOD_ENTRY, "contexts": [{"names": ["HB3"], "entry": hb3}]},
+            "v": {**GOOD_ENTRY, "variant_of": "p"},
+        },
+    )
+    with pytest.raises(ModelDataError, match=r"T0001\.json"):
+        settings_of("T0001")
+
+
+CONTEXT_SWEEP_MODEL = "T8410C"  # the bundled model with the most contexts
+
+
+def test_a_model_builds_each_setting_once_per_context_that_changes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold load builds every entry once, plus once per context whose ``contexts`` item
+    changes it; reading any context after the load builds nothing. Each context's settings
+    equal the entry built for that context on its own."""
+    code = CONTEXT_SWEEP_MODEL
+    built: list[str] = []
+    build = model_settings._build
+
+    def counting(code: str, key: str, entry: dict[str, Any]) -> Setting:
+        built.append(key)
+        return build(code, key, entry)
+
+    monkeypatch.setattr(model_settings, "_build", counting)
+    contexts: list[tuple[str | None, dict[str, Any]]] = [
+        (None, {}),
+        ("standalone", {"standalone": True}),
+        *((c.value, {"connect": c}) for c in ConnectType if c is not ConnectType.SINGLE),
+    ]
+    with cold_model_caches():
+        entries = model_settings._load(code).entries
+        expected = {
+            key: 1 + len({n for item in e.get("contexts") or () for n in item["names"]})
+            for key, e in entries.items()
+        }
+        assert sum(expected.values()) > 2 * len(entries)  # the model changes many entries
+        assert collections.Counter(built) == expected
+        resolved = {name: settings_of(code, **kw) for name, kw in contexts}
+        assert collections.Counter(built) == expected
+    for name, settings in resolved.items():
+        assert settings == {
+            key: model_settings._setting(code, key, model_settings._in_context(e, name))
+            for key, e in entries.items()
+        }, name
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [{}, {"standalone": True}, {"connect": ConnectType.HB3}, {"connect": ConnectType.SINGLE}],
+    ids=["base", "standalone", "HB3", "unnamed"],
+)
+def test_a_model_s_settings_are_read_only_in_every_context(kw: dict[str, Any]) -> None:
+    """The kept build of each context is shared by every caller: no caller can change it."""
+    settings = settings_of(CONTEXT_SWEEP_MODEL, **kw)
+    with pytest.raises(TypeError):
+        settings["x"] = next(iter(settings.values()))  # type: ignore[index]
 
 
 @pytest.mark.parametrize(

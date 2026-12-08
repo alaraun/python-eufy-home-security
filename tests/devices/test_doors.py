@@ -225,7 +225,6 @@ def test_a_lock_push_of_another_kind_sets_no_state(event_type: int) -> None:
 
 def _clear() -> None:
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
     capabilities._GENERATED_PROFILES.clear()
 
