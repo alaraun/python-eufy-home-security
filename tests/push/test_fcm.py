@@ -676,6 +676,18 @@ async def test_pushes_for_other_apps_are_dropped() -> None:
     assert events == []
 
 
+async def test_a_baby_care_push_is_delivered() -> None:
+    """A push tagged for the baby-care handler is a device event and reaches the callback."""
+    events: list[SecurityEvent] = []
+    listener = _bare_listener(_throwaway_cache(), events)
+    sn = "T8354" + SYNTHETIC.camera_sn[5:]
+    body = {"device_sn": sn, "msg_type": 18, "event_type": 3105}
+    payload = base64.b64encode(json.dumps(body).encode()).decode()
+    message = {"app_tab": "eufy_care", "type": "86", "span_id": "care", "payload": payload}
+    listener._on_message({**message, "station_sn": sn, "device_sn": sn}, "p", None)
+    assert [(e.device_sn, e.msg_type, e.event_type) for e in events] == [(sn, 18, 3105)]
+
+
 def test_deleted_messages_notice_is_ignored() -> None:
     calls: list[object] = []
     client = _EufyFcmPushClient(

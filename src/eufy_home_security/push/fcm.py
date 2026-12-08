@@ -532,8 +532,8 @@ class PushListener:
     ring persisted in the push section, so a restart does not replay what was already
     delivered. The same occurrence arriving over P2P as well is de-duplicated later,
     by :class:`~..client.EufySecurity`, which also drops a stale guard-mode push
-    (:class:`~..events.GuardModeTracker`). Messages for another eufy app
-    (``app_tab``) are dropped.
+    (:class:`~..events.GuardModeTracker`). Messages the eufy app hands to another
+    product line's handler (``app_tab``: robot vacuums, scales) are dropped.
     """
 
     def __init__(

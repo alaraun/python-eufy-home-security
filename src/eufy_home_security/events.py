@@ -164,6 +164,55 @@ _DETECTION_EVIDENCE: Final[Mapping[DetectionType, Evidence]] = MappingProxyType(
 )
 
 
+class ProductLine(StrEnum):
+    """The eufy product line a cloud push is for: its ``app_tab``, which picks the eufy
+    app's push handler. The three lines send one event body (see ``docs/protocol/events.md``)."""
+
+    SECURITY = "eufy_security"
+    """Security devices; also a push without ``app_tab`` or with an unlisted one."""
+    BABY_CARE = "eufy_care"
+    """Baby cameras, baby monitors and the baby sock."""
+    PET = "eufy_pet"
+    """Pet cameras."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProductLineMeanings:
+    """The codes a product line's pushes use with another meaning than the security one
+    :class:`DetectionType` / :class:`PushMessageType` name, each mapped to that meaning."""
+
+    event_types: Mapping[int, str]
+    msg_types: Mapping[int, str]
+
+
+#: Per product line, the ``event_type`` and ``msg_type`` codes the eufy app reads with
+#: another meaning on that line's pushes (declared, eufy app). On such a push
+#: :attr:`SecurityEvent.detection` / :attr:`SecurityEvent.message_type` are None and
+#: ``event_type`` / ``msg_type`` keep the wire value. Every other code of these lines
+#: either means what the security enums say or is no member of them.
+PRODUCT_LINE_MEANINGS: Final[Mapping[ProductLine, ProductLineMeanings]] = MappingProxyType(
+    {
+        ProductLine.BABY_CARE: ProductLineMeanings(
+            event_types=MappingProxyType(
+                {3107: "baby left the safety zone", 3108: "baby entered the safety zone"}
+            ),
+            msg_types=MappingProxyType({20: "temperature alarm"}),
+        ),
+        ProductLine.PET: ProductLineMeanings(
+            event_types=MappingProxyType(
+                {
+                    3103: "pet moving",
+                    3107: "pet moving",
+                    3111: "pet barking",
+                    3112: "new pet diary entry",
+                }
+            ),
+            msg_types=MappingProxyType({20: "temperature alarm"}),
+        ),
+    }
+)
+
+
 _PIR_MOTION_PUSH_EVIDENCE: Final = Evidence(
     Support.DECLARED,
     "eufy app notification text of a msg_type 14 push",
@@ -285,6 +334,9 @@ DEVICE_STOP: Final = 1
 #: The alarm types that report an alarm off (a tone or siren frame's event type, an
 #: alarm push's ``alarm_type``): 0 ended, 1 stopped by the device, the stop codes.
 ALARM_OFF_TYPES: Final = frozenset({0, DEVICE_STOP, *AlarmStopSource})
+#: The text a cloud alarm push without an inner ``type`` carries when the alarm was
+#: turned off (matched case-sensitively, as the eufy app does on every product line).
+ALARM_OFF_TEXT: Final = "turned off"
 
 
 class ArmingSource(StrEnum):
@@ -772,6 +824,10 @@ class SecurityEvent:
     ``fetch_id`` is a short-key push's ``i``: the hex id of the face the station's AI
     matched (its picture: :meth:`~.client.EufySecurity.async_push_image`), or ``3106`` /
     ``3107`` for a pet / vehicle. With ``person_name`` it decides :attr:`detection`.
+
+    ``product_line`` is the :class:`ProductLine` a cloud push is for (its ``app_tab``);
+    None over P2P. On a baby-care or pet push the codes of
+    :data:`PRODUCT_LINE_MEANINGS` name no :attr:`detection` / :attr:`message_type`.
     """
 
     source: EventSource
@@ -802,6 +858,7 @@ class SecurityEvent:
     mode: int | None = None
     arming_user: int | None = None
     user_name: str | None = None
+    product_line: ProductLine | None = None
     rejected_fields: frozenset[str] = frozenset()
     enriches: bool = field(default=False, compare=False)
     """Delivery metadata (see :class:`EventDeduplicator`); ignored by equality and hashing."""
@@ -857,13 +914,40 @@ class SecurityEvent:
 
     @property
     def message_type(self) -> PushMessageType | None:
-        """``msg_type`` as an enum, or None when unknown."""
+        """``msg_type`` as an enum, or None when unknown or read otherwise on the event's
+        product line (:data:`PRODUCT_LINE_MEANINGS`)."""
+        meanings = self._line_meanings()
+        if meanings is not None and self.msg_type in meanings.msg_types:
+            return None
         return _enum_or_none(PushMessageType, self.msg_type)
+
+    def _line_meanings(self) -> ProductLineMeanings | None:
+        """The codes the event's product line reads otherwise; None for a security push
+        and over P2P."""
+        if self.product_line is None:
+            return None
+        return PRODUCT_LINE_MEANINGS.get(self.product_line)
+
+    @property
+    def product_line_meaning(self) -> str | None:
+        """The eufy app's meaning of a code the event's product line reads otherwise (its
+        ``event_type``, else its ``msg_type``; :data:`PRODUCT_LINE_MEANINGS`), such as
+        ``"baby left the safety zone"``; None for every other event."""
+        meanings = self._line_meanings()
+        if meanings is None:
+            return None
+        if self.event_type is not None and self.event_type in meanings.event_types:
+            return meanings.event_types[self.event_type]
+        if self.msg_type is not None:
+            return meanings.msg_types.get(self.msg_type)
+        return None
 
     @property
     def detection(self) -> DetectionType | None:
         """What was detected, as the eufy app names it; None when unknown.
 
+        None for an ``event_type`` the event's product line reads otherwise (a baby
+        leaving its safety zone, a pet barking: :data:`PRODUCT_LINE_MEANINGS`). Otherwise
         ``event_type`` as an enum, except on a ``msg_type`` 14 (MOTION_SENSOR) push
         (below) and on a ``msg_type`` 1 (SECURITY) push, whose
         kind the app takes from ``person_name`` and ``fetch_id`` first, in order:
@@ -882,6 +966,9 @@ class SecurityEvent:
         DOORBELL_PRESS on any push, as the eufy app's lock and doorbell push paths take a
         press from the ``event_type`` alone.
         """
+        meanings = self._line_meanings()
+        if meanings is not None and self.event_type in meanings.event_types:
+            return None
         if self.msg_type == PushMessageType.MOTION_SENSOR:
             return DetectionType.MOTION
         wire = _enum_or_none(DetectionType, self.event_type)
@@ -949,13 +1036,17 @@ class SecurityEvent:
         stop is reported only when :attr:`authenticated`: an unauthenticated stop is
         None (a forged ECB frame must not clear an alarm), with ``alarm_type`` still set.
         Verified over FCM for triggers (``alarm_type`` 3, 25) and the app's stop (16);
-        the alarm-delay push is declared from the app. For the alarm's state across both
-        channels, use :class:`AlarmChanged`.
+        the alarm-delay push is declared from the app. A cloud ALARM push without
+        ``alarm_type`` is STOPPED when its message text (outer ``content``) contains
+        :data:`ALARM_OFF_TEXT`, as the eufy app reads it (declared). For the alarm's state
+        across both channels, use :class:`AlarmChanged`.
         """
         match self.message_type:
             case PushMessageType.ALARM_DELAY:
                 return AlarmPhase.DELAY
             case PushMessageType.ALARM:
+                if self.alarm_type is None and self._says_turned_off():
+                    return AlarmPhase.STOPPED
                 if self.alarm_type not in ALARM_OFF_TYPES:
                     return AlarmPhase.TRIGGERED
                 if _enum_or_none(AlarmStopSource, self.alarm_type) is None:
@@ -963,6 +1054,11 @@ class SecurityEvent:
                 return AlarmPhase.STOPPED if self.authenticated else None
             case _:
                 return None
+
+    def _says_turned_off(self) -> bool:
+        """Whether a cloud push's message text names the alarm turned off."""
+        content = self.raw.get("content") if self.source is EventSource.CLOUD else None
+        return isinstance(content, str) and ALARM_OFF_TEXT in content
 
     @property
     def arming_source(self) -> ArmingSource | None:
@@ -1146,14 +1242,15 @@ class GuardModeChanged:
 class AlarmChanged:
     """A station's alarm started or ended.
 
-    Emitted on transitions only, per station. Over P2P from the station's alarm-tone
-    frame (``0x04B1``, param 1201): ``[event_type, seconds]`` on the triggering camera's
-    channel starts it, ``[0, 0]`` ends it (the tone timed out, or a disarm), ``[16, 0]``
-    on the station's channel ends it from the app. Over the cloud from an ALARM push
-    (``msg_type`` 10): ``alarm_type`` 3 or 25 starts it, an authenticated 15/16/17
-    ends it. :class:`~.client.EufySecurity` passes both channels through one
-    :class:`AlarmTracker`, so an alarm seen on both is one start and one end, and a
-    change of guard mode to a disarmed mode ends an alarm too.
+    Emitted on transitions only, per station. Over P2P from the station's alarm-tone frame
+    (``0x04B1``, param 1201): ``[event_type, seconds]`` on the triggering camera's channel starts
+    it, ``[0, 0]`` ends it (the tone timed out, or a disarm), ``[16, 0]`` on the station's channel
+    ends it from the app. Over the cloud from an ALARM push (``msg_type`` 10): ``alarm_type`` 3 or
+    25 starts it, an authenticated 15/16/17 ends it; a push without ``alarm_type`` ends it when its
+    message text contains :data:`ALARM_OFF_TEXT` (``stop_source`` None), else starts it.
+    :class:`~.client.EufySecurity` passes both channels through one :class:`AlarmTracker`, so an
+    alarm seen on both is one start and one end, and a change of guard mode to a disarmed mode ends
+    an alarm too.
 
     ``channel`` is the frame's or push's channel (255 = the station), ``event_type``
     the tone's event type or the push's ``alarm_type`` (3 = the HomeBase alarm, 25 =
