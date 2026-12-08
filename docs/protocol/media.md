@@ -404,17 +404,19 @@ handlers (104 products with a live open):
 | 1350/1003 command object, plain payload (`station`) | 1 | 69 / 66 |
 | the same with `mValue5` 5 (`station_v5`) | 1 | 1 / 1 |
 | 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 9 / 9 |
-| another open (bare 1003 `cryptoKey`, version-dependent) | 24 | 2 / 2 |
+| bare 1003 with `cryptoKey` (`bare`) | 13 | 1 / 1 |
+| another open, or one that depends on the firmware version | 11 | 1 / 1 |
 
 Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
 with fields the library does not build, or flag the request `webRtc`; the app streams
 every device there over WebRTC in any case.
 
 The library sends the recorded open: on the device's own session every one; behind a
-station `station` and `station_v5`, and a 1700 or multi-camera open behind a HomeBase 2
-or 3 where the handler's stop is one the library sends (1700:
+station `station` and `station_v5`, and a 1700, bare 1003 or multi-camera open behind a
+HomeBase 2 or 3 where the handler's stop is one the library sends (1700:
 [below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session);
-multi-camera: [below](#multi-camera-open-13501003-with-the-view)). A device the eufy app
+bare 1003: [below](#bare-open-1003-with-the-stream-key-declared); multi-camera:
+[below](#multi-camera-open-13501003-with-the-view)). A device the eufy app
 streams over WebRTC ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)) gets none,
 whatever its open and whatever its model's grade (a T8170 verified at firmware 3.3.5.4 is
 routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` before
@@ -619,6 +621,32 @@ XZYH type **`0x06A4` (1700)**, subheader `08 <ctr> <channel> 08 0a 00`, body
   keyframe of its previous one (minutes old), followed about 0.2 s later by a fresh
   one; without a replay the first keyframes are about 2 s apart. A live snapshot
   therefore prefers a keyframe that follows the first within 0.5 s.
+
+### Bare open: 1003 with the stream key **[declared]**
+
+Where a product's handler opens live view with a bare 1003 carrying `cryptoKey` (the
+`bare` rows above: on its own, e.g. the T8203 doorbell and the T8150 4G camera, and
+behind a HomeBase for the T8530 lock; `devices/_live_open_data.py`), the open is an XZYH
+frame of type **`0x03EB` (1003)** with no JSON, as the eufy app sends it:
+
+- Subheader byte 2 is the channel and byte 4 is `0x0a`, as on the station open above.
+- The body is the channel as `u32le` (0 on the device's own session, the camera's
+  channel behind a station), then the stream key (the 256-character RSA-1024 modulus)
+  and a NUL: 261 bytes. A key of another length (an ECC public key, 128 characters) is
+  left out and the body is the channel alone.
+- The receipt is a `0x03EB` frame on channel 0; a non-zero code fails the open at once
+  (`CommandRejectedError`, `CameraWakeError` for a wake failure).
+- On its own session the device is pinged (1139) as a standalone device below, and the
+  stop is a bare 1004 of four zero bytes. Behind a station the open goes on the
+  station's session, gets no ping, and stops as its handler's `close_live_stream` there
+  (`LIVE_STOP`: a bare 1004 carrying the channel behind a HomeBase 2, the 1350/1004
+  command object behind a HomeBase 3).
+
+On a standalone T8203 (firmware 2.1.0.6) a user reported live view with this open on a
+session with an ECC key (byte 4 `0x0a`, the channel alone as the body), and users
+reported an earlier form with the RSA key (byte 4 0, no NUL); see [hardware
+verification](../reference/hardware-verification.md#reported-by-users). The form with
+the RSA key (261 bytes) has not been reported.
 
 ### Frames
 
@@ -1163,5 +1191,6 @@ fetch of one through the library are not verified.
 | the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
 | any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |
 | standalone live open (1700/1000), bare 1004 stop, 1139 ping keeping it streaming | **[verified]** (T8170) |
+| bare live open (1003 with the stream key), standalone and behind a station | **[declared]**; reported by users on a standalone T8203: the ECC-key form, and an earlier RSA form |
 | video header width, height, stream-relative ms time | **[verified]** (T8170); no wall clock |
 | video header bytes 18..21, audio header bytes 4..5 and 12..15 | **[open]** |

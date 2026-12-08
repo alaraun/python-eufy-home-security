@@ -39,7 +39,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from ..cloud.const import CIPHER_ID_P2P
 from ..devices.capabilities import Capability, profile_for_serial
 from ..devices.quick_response import LIST_SUB_COMMAND, PLAY_COMMAND
-from ..devices.recipes import MAX_PRESET_SLOTS, ConnectType, connect_type
+from ..devices.recipes import BARE_OPEN_KEY_LEN, MAX_PRESET_SLOTS, ConnectType, connect_type
 from ..devices.support import Support
 from ..devices.types import model_for_serial
 from ..models import STATION_CHANNEL, GuardMode
@@ -556,6 +556,16 @@ def _gcm_broadcast(key: bytes, plaintext: bytes) -> bytes:
     return sealed[-16:] + nonce + sealed[:-16]
 
 
+def _ecb_unpadded(body: bytes, *lengths: int) -> bytes:
+    """``body`` cut to the first of ``lengths`` it is zero-padded from to whole AES blocks
+    (an ECB body), else ``body`` as is."""
+    for length in lengths:
+        pad = -length % 16
+        if pad and len(body) == length + pad and not any(body[length:]):
+            return body[:length]
+    return body
+
+
 _LEGACY_PLAY = 1004
 """The ``commandType`` of a quick response in the 1700 wrapper, a form the eufy app's
 current path does not send (refused like every other)."""
@@ -969,8 +979,8 @@ class FakeStation:
         """Each default-preset write (1350 / 6242) received, as (index, settingstate)."""
         self.zoom_writes: list[float] = []
         """The ``dstZoom`` of every picture-zoom write (1350 / 6203) received."""
-        self.bare_live_opens: list[tuple[int, int, str]] = []
-        """Each bare 1003 live open received, as (subheader channel, body channel, key_hex)."""
+        self.bare_live_opens: list[tuple[bytes, bytes]] = []
+        """Each bare 1003 live open received, as (subheader, decrypted body) unchanged."""
         self.bare_stops = 0
         """Bare 1004 stops received (a standalone device's live stop)."""
         self.bare_stop_frames: list[tuple[int, bytes]] = []
@@ -1329,14 +1339,7 @@ class FakeStation:
             if code == RECEIPT_TAKEN:
                 self._on_doorbell_payload(obj, subheader)
         elif ftype == FrameType.START_REALTIME_MEDIA:
-            if len(plain) < 4:
-                return
-            body_channel = struct.unpack("<I", plain[:4])[0]
-            key_hex = plain[4:].rstrip(b"\x00").decode("ascii", errors="replace")
-            self.bare_live_opens.append((subheader[2], body_channel, key_hex))
-            self.send_receipt(FrameType.START_REALTIME_MEDIA, RECEIPT_TAKEN)
-            self.live_opens.append(subheader[2])
-            self._start_media(key_hex, live=True, camera=subheader[2])
+            self._on_bare_live_open(bytes(subheader), bytes(plain))
         elif ftype == FrameType.STOP_REALTIME_MEDIA:
             self.bare_stops += 1
             self.bare_stop_frames.append((subheader[2], plain))
@@ -1412,6 +1415,31 @@ class FakeStation:
         asyncio.get_running_loop().call_later(
             self.garage_report_delay, self.send_json, FrameType.NOTIFY_PAYLOAD, notify
         )
+
+    def _on_bare_live_open(self, subheader: bytes, plain: bytes) -> None:
+        """A bare 1003 live open: the channel (u32le), then a 256-character key and a NUL,
+        or the channel alone, which is taken and streams nothing (no key to protect the
+        stream for). An ECB body's zero padding is dropped first; any other body gets a
+        -108 receipt."""
+        plain = _ecb_unpadded(plain, 4 + BARE_OPEN_KEY_LEN + 1, 4)
+        self.bare_live_opens.append((subheader, plain))
+        self.live_opens.append(subheader[2])
+        if len(plain) == 4:
+            self.send_receipt(FrameType.START_REALTIME_MEDIA, RECEIPT_TAKEN)
+            return
+        if len(plain) != 4 + BARE_OPEN_KEY_LEN + 1 or plain[-1] != 0:
+            self.send_receipt(FrameType.START_REALTIME_MEDIA, RECEIPT_NOT_HANDLED)
+            return
+        if self.live_open_receipt_code != RECEIPT_TAKEN:
+            self.send_receipt(
+                FrameType.START_REALTIME_MEDIA,
+                self.live_open_receipt_code,
+                delay=self.live_open_receipt_delay,
+            )
+            return
+        self.send_receipt(FrameType.START_REALTIME_MEDIA, RECEIPT_TAKEN)
+        key_hex = plain[4:-1].decode("ascii", errors="replace")
+        self._start_media(key_hex, live=True, camera=subheader[2])
 
     def doorbell_receipt_code(self) -> int:
         """The code a 1700 receipt carries; override to reject one. A camera that is

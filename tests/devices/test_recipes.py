@@ -4,6 +4,7 @@ from collections.abc import Mapping
 import pytest
 
 from eufy_home_security.devices.recipes import (
+    BARE_OPEN_KEY_LEN,
     MAX_PRESET_SLOTS,
     PARENT_CONNECT_TYPES,
     ConnectType,
@@ -17,6 +18,7 @@ from eufy_home_security.devices.recipes import (
     connect_type,
     free_preset_slot,
     goto_preset,
+    open_live_stream_bare,
     open_live_stream_nvr,
     parse_preset_positions,
     ptz_rotate,
@@ -54,6 +56,30 @@ def test_recipe_plaintext() -> None:
 
     with pytest.raises(UnsupportedError):
         Recipe(identifier="test", cmd=1350).plaintext()
+
+
+RSA_KEY = "0123456789ABCDEF" * 16
+"""A synthetic 256-character stream key (the length of an RSA-1024 modulus in hex)."""
+
+
+def test_a_bare_live_open_is_the_channel_the_key_and_a_nul() -> None:
+    recipe = open_live_stream_bare(key_hex=RSA_KEY)
+    assert recipe.cmd == RecipeCommand.START_LIVE_STREAM
+    assert int(RecipeCommand.START_LIVE_STREAM) == 1003
+    assert recipe.as_handler_dict() == {"cmd": 1003, "params": {"cryptoKey": RSA_KEY}}
+    assert len(RSA_KEY) == BARE_OPEN_KEY_LEN
+    assert recipe.plaintext() == b"\x00\x00\x00\x00" + RSA_KEY.encode() + b"\x00"
+    body = recipe.plaintext(channel=3)
+    assert body == b"\x03\x00\x00\x00" + RSA_KEY.encode() + b"\x00"
+    assert len(body) == 261
+
+
+@pytest.mark.parametrize(
+    "key", ["AB" * 64, RSA_KEY[:-1], RSA_KEY + "0", ""], ids=["ecc", "short", "long", "empty"]
+)
+def test_a_bare_live_open_leaves_out_a_key_of_another_length(key: str) -> None:
+    # an ECC public key (128 characters) and keys one off the RSA length
+    assert open_live_stream_bare(key_hex=key).plaintext(channel=2) == b"\x02\x00\x00\x00"
 
 
 def test_recipe_answer_cmd() -> None:

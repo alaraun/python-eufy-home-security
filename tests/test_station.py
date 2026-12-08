@@ -65,6 +65,7 @@ from eufy_home_security.devices.model_settings import (
 from eufy_home_security.devices.ptz import ptz_form
 from eufy_home_security.devices.radar_zones import encode_rows
 from eufy_home_security.devices.recipes import (
+    BARE_OPEN_KEY_LEN,
     MAX_PRESET_SLOTS,
     PARENT_CONNECT_TYPES,
     ConnectType,
@@ -124,7 +125,11 @@ from eufy_home_security.p2p.media import (
     StillFormat,
     VideoCodec,
 )
-from eufy_home_security.p2p.messages import HISTORY_RECORD_COUNTER, STANDALONE_RECEIPT_LEN
+from eufy_home_security.p2p.messages import (
+    HISTORY_RECORD_COUNTER,
+    LIVE_OPEN_SUBHEADER_FLAG,
+    STANDALONE_RECEIPT_LEN,
+)
 from eufy_home_security.p2p.params import ParamDump
 from eufy_home_security.p2p.session import (
     CommandOutcome,
@@ -4373,25 +4378,41 @@ async def test_a_camera_whose_handler_sends_mvalue5_gets_it_behind_a_homebase(
     assert "mValue5" not in stop, "the handler's close carries no mValue5"
 
 
+@pytest.mark.parametrize("channel", [0, 3])
 async def test_a_standalone_bare_1003_device_opens_and_stops_live(
-    fake: FakeStation,
+    fake: FakeStation, channel: int
 ) -> None:
     serial = "T8203P1000054321"
-    station = await _standalone(fake, serial)
+    station = await _standalone(fake, serial, channel=channel)
     try:
         assert live_open("T8203", ConnectType.SINGLE) is LiveOpen.BARE
         assert station.live_support(serial).support is Support.DECLARED
         assert ImageSource.LIVE in station.image_sources(serial)
         async with await station.async_open_live(serial) as stream:
             await anext(aiter(stream))
-        (opened,) = fake.bare_live_opens
-        assert opened[0] == 0
-        assert opened[1] == 0
-        assert len(opened[2]) == 256
+        ((subheader, body),) = fake.bare_live_opens
+        assert (subheader[2], subheader[4]) == (channel, LIVE_OPEN_SUBHEADER_FLAG)
+        assert body[:4] == bytes(4)  # channel 0 on its own session, whatever its listed one
+        assert len(body) == 4 + BARE_OPEN_KEY_LEN + 1
+        assert body[-1] == 0
+        assert fake.live_open_payloads == []
         async with asyncio.timeout(3):
             while not fake.bare_stops:
                 await asyncio.sleep(0.02)
-        assert fake.bare_stop_frames == [(0, b"\x00\x00\x00\x00")]
+        assert fake.bare_stop_frames == [(channel, bytes(4))]
+    finally:
+        await station.async_close()
+
+
+async def test_a_standalone_bare_1003_open_is_not_held_by_a_wake_backoff(fake: FakeStation) -> None:
+    # a standalone device is its own station: no station wakes it
+    serial = "T8203P1000054321"
+    station = await _standalone(fake, serial)
+    try:
+        station.session._wake_backoff.failures[0] = (1, time.monotonic() + 60, -204)
+        async with await station.async_open_live(serial) as stream:
+            await anext(aiter(stream))
+        assert len(fake.bare_live_opens) == 1
     finally:
         await station.async_close()
 
@@ -4399,9 +4420,13 @@ async def test_a_standalone_bare_1003_device_opens_and_stops_live(
 async def test_a_camera_whose_handler_open_is_not_implemented_is_refused_before_sending(
     station: Station, fake: FakeStation
 ) -> None:
-    lock = dataclasses.replace(CAMERA, device_sn="T8530P2000067890")
-    hub = Station(station.device, station.session, sub_devices=[lock])
-    with pytest.raises(UnsupportedError, match="T8530 live stream behind a HB3 station"):
+    # the T8530 handler sends its bare open behind a HomeBase 1 too, where the library sends none
+    hb1_sn = "T8001" + SYNTHETIC.station_sn[5:]
+    lock = dataclasses.replace(CAMERA, device_sn="T8530P2000067890", station_sn=hb1_sn)
+    hub_device = dataclasses.replace(station.device, device_sn=hb1_sn)
+    hub = Station(hub_device, station.session, sub_devices=[lock])
+    assert live_open("T8530", ConnectType.HB1) is LiveOpen.BARE
+    with pytest.raises(UnsupportedError, match="T8530 live stream behind a HB1 station"):
         await hub.async_open_live(lock.device_sn)
     assert fake.live_opens == []
     assert hub.live_support(lock.device_sn).support is Support.UNKNOWN

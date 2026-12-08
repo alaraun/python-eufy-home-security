@@ -35,7 +35,8 @@ class RecipeCommand(IntEnum):
     """The outer command of a recipe: which executor path sends it (the XZYH frame type)."""
 
     START_LIVE_STREAM = FrameType.START_REALTIME_MEDIA
-    """Sent bare: channel u32le followed by the RSA stream key modulus (ASCII hex)."""
+    """Sent bare: the channel (u32le), then the stream key and a NUL (see
+    :data:`BARE_OPEN_KEY_LEN`)."""
     STOP_LIVE_STREAM = FrameType.STOP_REALTIME_MEDIA
     """Sent bare: an XZYH frame of this type with four zero bytes."""
     SET_PAYLOAD = FrameType.CMD_TRANSFER
@@ -171,7 +172,10 @@ class Recipe:
 
         A 1700 recipe is ``{"commandType": sub_cmd, "data": params}`` (``data``
         omitted without params); a bare 1004 is the camera's ``channel`` as u32le, as
-        the app sends it (four zero bytes on a standalone device).
+        the app sends it (four zero bytes on a standalone device). A bare 1003 is that
+        ``channel`` followed by ``cryptoKey`` and a NUL when the key has
+        :data:`BARE_OPEN_KEY_LEN` characters, else the ``channel`` alone, as the app sends
+        it.
         Raises :class:`~..exceptions.UnsupportedError` for a recipe shape the library
         does not send this way (1350 recipes go through ``async_send_command``).
         """
@@ -183,7 +187,10 @@ class Recipe:
         if self.cmd == RecipeCommand.START_LIVE_STREAM and self.params is not None:
             crypto_key = self.params.get("cryptoKey")
             if isinstance(crypto_key, str):
-                return struct.pack("<I", channel) + crypto_key.encode("ascii")
+                bare = struct.pack("<I", channel)
+                if len(crypto_key) == BARE_OPEN_KEY_LEN:
+                    bare += crypto_key.encode("ascii") + b"\x00"
+                return bare
         if self.cmd == RecipeCommand.STOP_LIVE_STREAM and self.params is None:
             return struct.pack("<I", channel)
         raise UnsupportedError(f"recipe {self.identifier} (cmd {self.cmd}) has no direct encoding")
@@ -224,13 +231,17 @@ an error result back to the handler's JS to interpret)."""
 LIVE_OPEN_TIMEOUT: Final = 15.0
 """The handler's timeout for a live open (15000 ms)."""
 
+BARE_OPEN_KEY_LEN: Final = 256
+"""The ``cryptoKey`` length a bare 1003 open carries (an RSA-1024 modulus in hex); a key
+of another length (an ECC public key) is left out of the frame, as the app does."""
+
 
 def open_live_stream_bare(*, key_hex: str) -> Recipe:
     """Open live video with a bare 1003 frame carrying ``cryptoKey``
     (:attr:`~.live_open.LiveOpen.BARE`).
 
-    ``key_hex`` is the RSA-1024 modulus of the stream key (256 ASCII hex chars).
-    Verified on a standalone T8203 Video Doorbell Dual (Wired).
+    ``key_hex`` is the stream key the client offers (:meth:`Recipe.plaintext` gives the
+    frame body). Hardware results: ``docs/reference/hardware-verification.md``.
     """
     return Recipe(
         identifier="open_live_stream",

@@ -165,8 +165,8 @@ class MediaSlot:
         nvr = live_open in NVR_OPENS
         if not standalone and live_stop is not None:
             bare_stop = live_stop is LiveStop.BARE
-        if bare or (single and live_open is LiveOpen.SINGLE_NO_EXT):
-            flag = 0  # subheader byte 4 (the stream id) is 0 without extValue / on bare 1003
+        if single and live_open is LiveOpen.SINGLE_NO_EXT:
+            flag = 0  # subheader byte 4 (the stream id) is 0 without extValue
         if nvr:
             view = live_view or live_view_of(channel, (), LensView.MAIN)
 
