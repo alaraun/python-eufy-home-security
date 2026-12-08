@@ -318,3 +318,21 @@ async def test_an_extra_open_failing_before_its_stream_returns_the_extra_session
         await first.aclose()
     finally:
         await session.async_close()
+
+
+async def test_an_extra_session_sends_the_stop_it_was_asked_for(station: FakeStation) -> None:
+    session = _session(station)
+    try:
+        async with await session.async_open_live(0) as first:
+            await _first_keyframe(first)
+            second = await session.async_open_live(
+                1, live_open=LiveOpen.STATION, live_stop=LiveStop.BARE
+            )
+            await _first_keyframe(second)
+            assert session.stats().extra_live_sessions_open == 1
+            await second.aclose()
+            await _until(lambda: station.bare_stops == 1)
+            assert station.bare_stop_frames == [(1, (1).to_bytes(4, "little"))]
+            assert 1004 not in [o.get("cmd") for o in station.received]
+    finally:
+        await session.async_close()

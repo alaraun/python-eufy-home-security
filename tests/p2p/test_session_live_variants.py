@@ -65,6 +65,7 @@ from eufy_home_security.testing.station import (
     ecc_video_record,
     video_record,
 )
+from tests.p2p.test_session import RsaProvider
 
 HB2_SN = "T8010P2000054321"
 """A synthetic HomeBase 2 serial."""
@@ -169,6 +170,80 @@ async def test_a_homebase3_keeps_its_t8030_open_and_1004_message(hb3: FakeStatio
         await stream.aclose()
         await _until(lambda: 1004 in [obj.get("cmd") for obj in hb3.received])
         assert hb3.bare_stops == 0
+    finally:
+        await session.async_close()
+
+
+M8025_SN = "T8025P2000054321"
+"""A synthetic serial of the M8025 station kind."""
+
+
+HANDLER_STOP_KEYS = ["account_id", "cmd", "mChannel", "mValue3", "payload"]
+"""The handler's 1350/1004 command object, in its order: no ``mValueStrSub``, ``mValue5``
+or ``transaction``."""
+
+
+@pytest.mark.parametrize("rsa_session", [False, True], ids=["gcm", "rsa"])
+@pytest.mark.parametrize(
+    ("serial", "mode", "stop"),
+    [
+        (M8025_SN, LiveOpen.STATION, LiveStop.STATION),
+        (M8025_SN, LiveOpen.STATION_V5, LiveStop.STATION),
+        (HB2_SN, LiveOpen.STATION, LiveStop.STATION),
+        (SYNTHETIC.station_sn, LiveOpen.STATION, LiveStop.STATION),
+        (SYNTHETIC.station_sn, LiveOpen.STATION, None),  # no recorded stop
+        (SYNTHETIC.station_sn, LiveOpen.SINGLE_NO_EXT, LiveStop.STATION),
+        (SYNTHETIC.station_sn, LiveOpen.NVR, LiveStop.STATION),
+    ],
+)
+async def test_a_station_stop_is_the_handlers_1350_command_object_on_every_station(
+    serial: str, mode: LiveOpen, stop: LiveStop | None, rsa_session: bool
+) -> None:
+    fake = FakeStation(serial=serial)
+    await fake.start()
+    if rsa_session:
+        fake.conn_init_version = 1
+        session = StationSession(
+            serial, RsaProvider(fake), host="127.0.0.1", port=fake.discovery_port
+        )
+    else:
+        session = _session(fake)
+    try:
+        stream = await session.async_open_live(CAMERA, live_open=mode, live_stop=stop)
+        await _frames(stream, 1)
+        await stream.aclose()
+        await _until(lambda: 1004 in [obj.get("cmd") for obj in fake.received])
+        (sent,) = [o for o in fake.received if o.get("cmd") == 1004]
+        assert sent == {
+            "account_id": SYNTHETIC.account_id,
+            "cmd": 1004,
+            "mChannel": CAMERA,
+            "mValue3": 0,
+            "payload": {"channel": CAMERA},
+        }
+        assert list(sent) == HANDLER_STOP_KEYS
+        assert fake.received_header_channels[fake.received.index(sent)] == CAMERA
+        assert fake.bare_stops == 0
+    finally:
+        await session.async_close()
+        fake.stop()
+
+
+async def test_a_station_open_behind_a_homebase3_stops_bare_when_its_handler_does(
+    hb3: FakeStation,
+) -> None:
+    session = _session(hb3)
+    try:
+        stream = await session.async_open_live(
+            CAMERA, live_open=LiveOpen.STATION, live_stop=LiveStop.BARE
+        )
+        await _frames(stream, 1)
+        (payload,) = hb3.live_open_payloads
+        assert payload["extValue"] == 1000  # the open keeps the HomeBase 3 fields
+        await stream.aclose()
+        await _until(lambda: hb3.bare_stops == 1)
+        assert hb3.bare_stop_frames == [(CAMERA, struct.pack("<I", CAMERA))]
+        assert 1004 not in [obj.get("cmd") for obj in hb3.received]
     finally:
         await session.async_close()
 

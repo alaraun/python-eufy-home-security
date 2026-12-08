@@ -39,7 +39,13 @@ from eufy_home_security.devices.capabilities import (
     DeviceProfile,
     profile_for_serial,
 )
-from eufy_home_security.devices.live_open import NVR_OPENS, LiveOpen, has_live_open, live_open
+from eufy_home_security.devices.live_open import (
+    NVR_OPENS,
+    LiveOpen,
+    LiveStop,
+    has_live_open,
+    live_open,
+)
 from eufy_home_security.devices.live_view import (
     LENS_LIST_PARAM,
     Lens,
@@ -4298,7 +4304,8 @@ async def test_a_camera_whose_handler_sends_mvalue5_gets_it_behind_a_homebase(
         while not fake.stop_commands:
             await asyncio.sleep(0.02)
     (stop,) = fake.stop_commands
-    assert (stop["cmd"], stop["mValue5"]) == (1004, 0), "the handler's close carries no mValue5"
+    assert stop["cmd"] == 1004
+    assert "mValue5" not in stop, "the handler's close carries no mValue5"
 
 
 async def test_a_camera_whose_handler_open_is_not_implemented_is_refused_before_sending(
@@ -4701,6 +4708,22 @@ async def test_a_wifi_camera_behind_a_homebase_3_gets_its_handlers_1700_open_and
     assert fake.bare_stop_frames == ([(3, (3).to_bytes(4, "little"))] if bare_stop else [])
 
 
+async def test_a_camera_with_the_station_open_gets_its_handlers_stop_behind_a_homebase_3(
+    station: Station, fake: FakeStation
+) -> None:
+    camera = dataclasses.replace(CAMERA, device_sn="T8203P2000067890", channel=3)
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    async with await hub.async_open_live(camera.device_sn) as stream:
+        await anext(aiter(stream))
+    assert fake.live_opens == [3]
+    assert fake.doorbell_payloads == []
+    async with asyncio.timeout(3):
+        while not fake.bare_stops:
+            await asyncio.sleep(0.02)
+    assert fake.bare_stop_frames == [(3, (3).to_bytes(4, "little"))]
+    assert 1004 not in [o.get("cmd") for o in fake.received]
+
+
 @pytest.mark.parametrize("firmware", ["3.8.7.4", "3.8.8.0"])
 async def test_a_t8224_behind_a_homebase_3_is_refused_as_the_app_streams_it_over_webrtc(
     station: Station, fake: FakeStation, firmware: str
@@ -4819,6 +4842,33 @@ def _routed_hub(station_code: str, firmware: str, child: str, channel: int = 3) 
         CAMERA, device_sn=child, station_sn=hub_sn, channel=channel, main_sw_version="9.0.0.0"
     )
     return Station(device, hub.session, sub_devices=[camera])
+
+
+@pytest.mark.parametrize(
+    ("hub_code", "child", "stop"),
+    [
+        ("T8025", "T8160P2000067890", LiveStop.STATION),
+        ("T8010", "T8160P2000067890", LiveStop.BARE),
+        ("T8030", "T8203P2000067890", LiveStop.BARE),
+        ("T8025", "T8203P2000067890", LiveStop.BARE),
+    ],
+)
+async def test_a_station_open_gets_the_stop_its_handler_sends_behind_that_station(
+    monkeypatch: pytest.MonkeyPatch, hub_code: str, child: str, stop: LiveStop
+) -> None:
+    hub = _routed_hub(hub_code, "9.0.0.0", child)
+    opened: list[dict[str, Any]] = []
+
+    async def open_live(channel: int, **kwargs: Any) -> Any:
+        opened.append({"channel": channel, **kwargs})
+        raise UnsupportedError("stub")
+
+    monkeypatch.setattr(hub.session, "async_open_live", open_live)
+    with pytest.raises(UnsupportedError):
+        await hub.async_open_live(child)
+    (call,) = opened
+    assert call["live_open"] is LiveOpen.STATION
+    assert call["live_stop"] is stop
 
 
 @pytest.mark.parametrize(

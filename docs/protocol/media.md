@@ -93,12 +93,13 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   later, it is taken for the result of the next send of the stop's frame type, as on a GCM
   session. A GCM receipt names no send, so there a late receipt of an earlier command of
   the stop's frame type (on a HomeBase 3 most commands are 1350s) ends the wait too.
-  Measured: a HomeBase 3 answers its cameras' stops (a 1350 command) within 7-35 ms, a
-  standalone T8170 answers its bare 1004 with a receipt of the same type, and a standalone
-  T8203 doorbell answered its bare 1004 after about 3 s (one sample). Not measured: a
-  HomeBase 2's bare 1004 and the other standalone devices; one that never answers holds
-  the next command the whole 20 s, logged at INFO once per session (`no receipt for the
-  live stop within 20.0s`). Closing a recording sends nothing: no command stops a
+  Measured: a HomeBase 3 answers its cameras' stops, the 1350 command and the bare 1004
+  alike, with a receipt of the same type within 7-35 ms, a standalone T8170 answers its
+  bare 1004 with a receipt of the same type, and a standalone T8203 doorbell answered its
+  bare 1004 after about 3 s (one sample). Not measured: a HomeBase 2's bare 1004, a
+  T8025's stops and the other standalone devices; one that never answers holds the next
+  command the whole 20 s, logged at INFO once per session (`no receipt for the live stop
+  within 20.0s`). Closing a recording sends nothing: no command stops a
   playback, and `STOP_DOWNLOAD_VIDEO` (1051, app enum `DOWNLOAD_CANCEL`) would stall the
   session's command queue (below).
 - **A closed recording keeps flowing.** Channel-1 frames carry no stream id, and
@@ -333,11 +334,17 @@ Sent as a GCM command object on DRW channel 0, with the XZYH subheader
   to a T8030 (see [other stations](#other-stations-homebase-2-open-1003-stop-bare-1004-declared)).
 - The owner `account_id` is required. A shared member's session streams when it
   sends the owner id.
-- **Stop** with 1004, same envelope with `mValue3: 1004`, payload
-  `{"accountId": "<owner user id>", "chn_list": [{"chn": <camera channel>}]}`, subheader
-  byte 2 = the channel. The app stops its live view differently: a bare GCM frame of XZYH
-  type `0x03EC` (1004) whose body is the channel as `u32le`, with the channel in byte 2
-  **[captured, not used]**.
+- **Stop** is the camera handler's `close_live_stream`
+  ([which stop](#which-stop-a-device-gets-declared)), subheader byte 2 = the channel:
+  either a 1350 command object
+  `{"account_id": "<owner user id>", "cmd": 1004, "mChannel": <camera channel>, "mValue3": 0,
+  "payload": {"channel": <camera channel>}}`, without `mValueStrSub`, `mValue5` or
+  `transaction` (`recipes.close_live_stream_station`), or a bare GCM frame of XZYH type
+  `0x03EC` (1004) whose body is the channel as `u32le`. A HomeBase 3 answers both with a
+  receipt of the frame's own type (code 0) within 7–35 ms, and its media ends within about 40 ms of
+  the stop **[verified]**. The station also stops on the media envelope above with `mValue3: 1004`
+  and payload `{"accountId": "<owner user id>", "chn_list": [{"chn": <camera channel>}]}`
+  **[verified, not used]**.
 - Camera wake to first frame took about 1.9–2.5 s on a T8160 (battery camera).
   Opening a live stream costs camera battery.
 - **A camera the station cannot wake: receipt −204 [verified].** The open is not
@@ -371,14 +378,16 @@ command object and subheader as above, with the payload
 - No `extValue`, `stitch_mode`, `audio_chn`, `station_video_type` or `pip_cord`, and an
   empty `chn_list`: the station takes the camera from the subheader.
 - **Stop** is the handler's `close_live_stream`: a bare GCM frame of type `0x03EC`
-  (1004) whose body is the channel as `u32le`, the channel in subheader byte 2.
+  (1004) whose body is the channel as `u32le`, the channel in subheader byte 2; behind a
+  T8025 most handlers send the 1350/1004 command object of a
+  [HomeBase 3](#open-1003-verified) instead ([which stop](#which-stop-a-device-gets-declared)).
 - **The key is RSA.** The app offers its ECC key only when the station's ability
   parameter 1103 is 128 or more; a HomeBase 2 reports −43, so it gets the RSA modulus
   even though it speaks the v8 session handshake. Media arrives on DRW channel 1 as on a
   HomeBase 3, in one of the protections of [media protection](#media-protection-by-subheader-app).
 - The connection is P2P: a T8010's thing description has no WebRTC properties.
-- The library sends this open and stop to every station whose serial is not a T8030's
-  (`StationSession.homebase3`). Not verified on a HomeBase 2.
+- The library sends this open to every station whose serial is not a T8030's
+  (`StationSession.homebase3`), and the handler's stop. Not verified on a HomeBase 2.
 
 ### Which open a device gets **[declared]**
 
@@ -413,6 +422,29 @@ anything is sent, and `Station.live_support` grades the device `UNKNOWN` with th
 reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`)
 and `Station.preset_image_support`. A product the table does not list gets the defaults:
 `single` standalone, `station` behind a station.
+
+### Which stop a device gets **[declared]**
+
+Behind a station the stop is the handler's `close_live_stream` under that station kind,
+which the generator records next to every open there (`LIVE_STOP`,
+`devices.live_open.live_stop`): a 1350 command object of cmd 1004 naming the channel
+(`{account_id, cmd 1004, mChannel, mValue3 0, payload {channel}}`, see
+[open 1003](#open-1003-verified)) or a bare 1004 whose body is the channel. The library
+sends either form as the handler builds it, to every station kind. It depends on the
+handler, not on the open. For the station opens (`station`, `station_v5`):
+
+| station kind | 1350/1004 | bare 1004 |
+|---|---|---|
+| HomeBase 3 (T8030) | 54 products | 13: T6310, T7000, T7100, T8115, T8200, T8201, T8203, T8220, T8221, T8222, T8352, T8354, T8790 |
+| T8025 | 55 | the same 13 |
+| HomeBase 1 and 2, T8020–T8024 | none | every product (69–70) |
+
+The 1700 and multi-camera opens behind a HomeBase 2 or 3 follow the same record
+([below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session)). Where
+the table holds no stop (a product it does not list), a HomeBase 3 gets the 1350/1004
+and every other station the bare 1004. Both forms are verified behind a HomeBase 3 after
+a station open (receipt of the same type within 20 ms, media stopped); no stop is verified
+behind a T8025 or a HomeBase 2.
 
 ### WebRTC or P2P **[declared: eufy app]**
 
@@ -489,8 +521,8 @@ standalone frame below, sent on the **HomeBase's** session:
 - Media arrives on the HomeBase's DRW channel 1, tagged with the camera's channel in
   subheader byte 2, keyed as for any HomeBase child; no 1139 ping is sent.
 - **Stop** is the handler's `close_live_stream` under that station kind, recorded next to
-  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel (the
-  library sends its HomeBase 3 stop above), or a bare 1004 whose body is the channel.
+  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel, or a
+  bare 1004 whose body is the channel.
   Behind a HomeBase 2 every handler sends the bare 1004; behind a HomeBase 3 it depends
   on the product.
 
@@ -546,8 +578,7 @@ the T8180).
 
 Media is one stream on the camera's channel, as for any HomeBase child: the station
 composes the layout. The stop is the handler's (`LIVE_STOP`): behind a HomeBase 3 a 1350
-command object of cmd 1004 (the library sends its HomeBase 3 stop above) or a bare 1004,
-per product; behind a HomeBase 2 a bare 1004.
+command object of cmd 1004 or a bare 1004, per product; behind a HomeBase 2 a bare 1004.
 
 **[verified]** for the body: a HomeBase 3 at 3.8.7.4 took it for its single-lens T8170
 (channel 2) and T8160 (channel 1) in layouts 1, 5 and 7, receipt 0 and video tagged with
@@ -1125,6 +1156,8 @@ fetch of one through the library are not verified.
 | legacy snapshot (1028) | **[open]** |
 | talkback (outbound audio, AUDIO_FRAME from client) | **[app]**, not attempted |
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
+| the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
+| any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |
 | standalone live open (1700/1000), bare 1004 stop, 1139 ping keeping it streaming | **[verified]** (T8170) |
 | video header width, height, stream-relative ms time | **[verified]** (T8170); no wall clock |
 | video header bytes 18..21, audio header bytes 4..5 and 12..15 | **[open]** |

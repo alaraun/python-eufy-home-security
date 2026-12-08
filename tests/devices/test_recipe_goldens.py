@@ -72,7 +72,11 @@ def _ptz_rotate(case: Case) -> Recipe:
 
 BUILDERS: dict[str, Callable[[Case], Recipe]] = {
     "open_live_stream": _open_live_stream,
-    "close_live_stream": lambda case: recipes.close_live_stream(),
+    "close_live_stream": lambda case: (
+        recipes.close_live_stream_station(case["device"]["device_channel"])
+        if case["p2p"]["cmd"] == recipes.RecipeCommand.SET_PAYLOAD
+        else recipes.close_live_stream()
+    ),
     "query_preset_positions": lambda case: recipes.query_preset_positions(
         value=_ptz_form(case) is PtzForm.STANDARD
     ),
@@ -105,11 +109,6 @@ def _is_homebase_live_open(case: Case) -> bool:
     )
 
 
-def _is_homebase3_station_stop(case: Case) -> bool:
-    """The documented deviation: behind a HomeBase 3 the library sends its own 1350/1004."""
-    return bool(case["identifier"] == "close_live_stream" and case["p2p"]["cmd"] == 1350)
-
-
 def _golden_cases() -> Iterator[tuple[str, Case]]:
     for path in GOLDEN_FILES:
         golden = json.loads(path.read_text(encoding="utf-8"))
@@ -121,8 +120,6 @@ def _builder_params() -> Iterator[Any]:
     for product_code, case in _golden_cases():
         identifier = case["identifier"]
         if identifier not in BUILDERS or _is_homebase_live_open(case):
-            continue
-        if _is_homebase3_station_stop(case):
             continue
         yield pytest.param(product_code, case, id=f"{product_code}-{identifier}")
 

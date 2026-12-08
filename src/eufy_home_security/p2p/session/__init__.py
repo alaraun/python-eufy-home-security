@@ -2939,21 +2939,22 @@ class StationSession:
         without ``extValue``), or the station open below
         (:data:`~...devices.live_open.STATION_OPENS`, with their ``mValue5``), and a bare
         1004 stop.
-        A HomeBase 3's camera gets the app's T8030 1003 in a command object and a
-        1004 command object naming the channel; a camera behind any other station
-        (a HomeBase 2) the camera handlers' 1003 without the T8030 fields
-        (:func:`~...devices.recipes.open_live_stream_station`) and a bare 1004 carrying
-        the channel. A 1700 ``live_open`` behind a station goes on this session with the
-        camera's channel in the frame header (subheader byte 4 is 0 without
-        ``extValue``) and gets no 1139 ping; its stop is ``live_stop``
-        (:func:`~...devices.live_open.live_stop`), else the station's stop above. A
-        non-zero receipt to a 1700 open fails the stream at once
-        (:class:`CommandRejectedError`, :class:`CameraWakeError` for a wake failure).
+        A HomeBase 3's camera gets the app's T8030 1003 in a command object; a camera
+        behind any other station (a HomeBase 2) the camera handlers' 1003 without the
+        T8030 fields (:func:`~...devices.recipes.open_live_stream_station`). Behind a
+        station every open's stop is ``live_stop``
+        (:func:`~...devices.live_open.live_stop`): a 1004 command object naming the
+        channel, or a bare 1004 carrying the channel; without one, the former to a
+        HomeBase 3 and the latter elsewhere. A 1700 ``live_open`` behind a station goes
+        on this session with the camera's channel in the frame header (subheader byte 4
+        is 0 without ``extValue``) and gets no 1139 ping. A non-zero receipt to a 1700
+        open fails the stream at once (:class:`CommandRejectedError`,
+        :class:`CameraWakeError` for a wake failure).
 
         A multi-camera ``live_open`` (:data:`~...devices.live_open.NVR_OPENS`) sends the
         handler's 1350/1003 for ``live_view`` (:mod:`~...devices.live_view`; default: the
         fixed lens alone), with the view fields only to a HomeBase 3, as the app's
-        player does; behind a station its stop is ``live_stop``, as for a 1700 open.
+        player does.
 
         ``media_key`` is the key pair the open offers (its ``key`` field): RSA, or ECC,
         which the app offers a device whose param 1103 is 128 or more

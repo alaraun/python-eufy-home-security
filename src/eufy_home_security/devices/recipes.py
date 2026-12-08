@@ -406,8 +406,24 @@ def _json_list(text: Any) -> list[Any]:
 
 
 def close_live_stream() -> Recipe:
-    """Stop live video: a bare 1004 (every connect type's handler recipe)."""
+    """Stop live video: a bare 1004 (a standalone handler's recipe, and some handlers' behind
+    a station)."""
     return Recipe(identifier="close_live_stream", cmd=RecipeCommand.STOP_LIVE_STREAM)
+
+
+def close_live_stream_station(channel: int) -> Recipe:
+    """Stop live video behind a station with a 1350 command object of cmd 1004 naming
+    ``channel`` (the camera's), the form most handlers send behind a HomeBase 3 or a T8025.
+
+    Sent as ``{account_id, cmd 1004, mChannel, mValue3 0, payload {channel}}``, without
+    ``mValueStrSub``, ``mValue5`` or ``transaction``.
+    """
+    return Recipe(
+        identifier="close_live_stream",
+        cmd=RecipeCommand.SET_PAYLOAD,
+        sub_cmd=RecipeCommand.STOP_LIVE_STREAM,  # 1004 as the 1350's sub-command
+        params=MappingProxyType({"channel": channel}),
+    )
 
 
 MIN_ZOOM: Final = 1.0
