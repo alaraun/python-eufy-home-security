@@ -109,6 +109,8 @@ class RtcLiveStream:
                 self._queue(frame)
 
     def _queue(self, frame: MediaFrame) -> None:
+        if self._closed:
+            return
         if self._skipping and not frame.is_keyframe:
             self.dropped += 1
             return
@@ -172,19 +174,20 @@ class RtcLiveStream:
 
     async def aclose(self) -> None:
         """Stop the call and close the connection (idempotent); unread frames are
-        discarded. A stop that fails is logged, not raised."""
+        discarded. The stop runs while the connection is still read (its answer
+        arrives there). A stop that fails is logged, not raised."""
         self._closed = True
         self._frames.clear()
         self._wake.set()
         if self._stopped:
             return
         self._stopped = True
-        self._pump.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._pump
         try:
             await self._stop()
         except EufySecurityError as err:
             _LOGGER.debug("RTC live stop failed: %s", err)
         finally:
-            await self._ice.close()
+            try:
+                await cancel_and_wait(self._pump)
+            finally:
+                await self._ice.close()

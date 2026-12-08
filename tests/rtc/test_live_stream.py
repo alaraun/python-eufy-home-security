@@ -206,3 +206,48 @@ async def test_rtcp_reaches_its_handler() -> None:
         await got.wait()
         await live.aclose()
     assert seen == [packet]
+
+
+async def test_rtcp_alone_is_no_media() -> None:
+    client, device = pair()
+    s = stream(client, Stops(), first=0.3)
+    try:
+        await device.send(RtcpApp(0, 7, b"AZWC", b"\0" * 20).encode())
+        with pytest.raises(DeviceTimeoutError):
+            await anext(s)
+    finally:
+        await s.aclose()
+
+
+async def test_a_stream_whose_stop_closes_the_connection_ends_cleanly() -> None:
+    client, _device = pair()
+
+    async def stop() -> None:
+        await client.close()
+        await asyncio.sleep(0.01)  # the pump sees the closed connection
+
+    s = RtcLiveStream(
+        client, RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None), stop=stop
+    )
+    await asyncio.sleep(0)
+    await s.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await anext(s)
+
+
+async def test_a_cancel_of_the_closer_during_aclose_reaches_it() -> None:
+    client, _device = pair()
+    closer: asyncio.Task[None] | None = None
+
+    async def stop() -> None:
+        assert closer is not None
+        asyncio.get_running_loop().call_soon(closer.cancel)  # lands while the pump ends
+
+    s = RtcLiveStream(
+        client, RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None), stop=stop
+    )
+    await asyncio.sleep(0)
+    closer = asyncio.get_running_loop().create_task(s.aclose())
+    await asyncio.wait({closer})
+    assert client.closed
+    assert closer.cancelled()

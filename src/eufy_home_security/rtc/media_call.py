@@ -68,6 +68,8 @@ class MediaCall:
     answer: CallAnswer
     cipher: MediaCipher | None
     relay: asyncio.Task[None]
+    offer: SdpInfo
+    """The client's own ``sdp_info`` of the CALL (its audio SSRC sends the commands)."""
     _closed: bool = field(default=False, init=False)
 
     def stream(
@@ -192,7 +194,7 @@ async def open_media_call(
             signaling.hangup(call)
         await ice.close()
         raise
-    return MediaCall(signaling, call, ice, answer, cipher, relay)
+    return MediaCall(signaling, call, ice, answer, cipher, relay, info)
 
 
 __all__ = ["MediaCall", "MediaSignaling", "media_cipher", "open_media_call"]
