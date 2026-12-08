@@ -9,9 +9,13 @@ the short keys are mapped onto the long ones rather than choosing a dialect.
 
 Two outer fields decide what is lifted at all:
 
-* ``app_tab`` names the app a message is for. The eufy account's FCM channel also
-  carries ``eufy_home`` (robot vacuum) pushes; :func:`is_security_push` is False for
-  those and the listener drops them. A message without ``app_tab`` is kept.
+* ``app_tab`` names the handler a message is for. The eufy account's FCM channel also
+  carries pushes for other product lines (robot vacuums, eufy Life products such as
+  scales and lights); :func:`is_security_push` is False for those and the listener
+  drops them. Security, baby-care (``eufy_care``) and pet (``eufy_pet``) pushes share
+  one body and are kept, as are a message without ``app_tab`` and an unlisted value
+  (the eufy app's default handler is the security one): :func:`push_product_line`,
+  lifted as ``SecurityEvent.product_line``.
 * ``type`` is the device type; at or above :data:`SERVER_PUSH_MIN_TYPE` it is an
   account-level server push (device removed, invitation, alarm notify) whose
   payload has a different, undocumented shape. Those decode *raw-only*: nothing
@@ -35,6 +39,7 @@ from typing import Any, Final
 from ..events import (
     RECORDING_SUFFIX,
     EventSource,
+    ProductLine,
     PushFieldReader,
     SecurityEvent,
     coerce_int,
@@ -67,8 +72,11 @@ BODY_FIELDS: Final = ("doorbell", "payload")
 #: Outer ``type`` at or above this is an account-level server push (raw-only).
 SERVER_PUSH_MIN_TYPE: Final = 10100
 
-#: The ``app_tab`` of eufy Security pushes; other apps share the FCM channel.
-SECURITY_APP_TAB: Final = "eufy_security"
+#: The ``app_tab`` values the eufy app hands to another product line's handler (robot
+#: vacuums; eufy Life products such as scales and lights). Every other value, and a
+#: message without one, goes to a handler of the device event body read here: security
+#: (the default), baby care or pet.
+OTHER_PRODUCT_APP_TABS: Final = ("eufy_home", "eufy_life")
 
 # Below this an epoch value is seconds (every FCM `event_time` seen and the
 # short-key `t`), at or above it milliseconds.
@@ -145,10 +153,20 @@ def _pic_url(value: object) -> str | None:
     return next((url for item in text.split(",") if (url := coerce_str(item))), None)
 
 
-def is_security_push(data: Mapping[str, Any]) -> bool:
-    """False for a message addressed to another eufy app (``app_tab``)."""
+def push_product_line(data: Mapping[str, Any]) -> ProductLine | None:
+    """The product line whose handler the eufy app hands a message to, by its ``app_tab``:
+    None for one of :data:`OTHER_PRODUCT_APP_TABS`, :attr:`ProductLine.SECURITY` for an
+    absent, empty, unlisted or non-text one."""
     tab = data.get("app_tab")
-    return tab in (None, "", SECURITY_APP_TAB)
+    if tab in OTHER_PRODUCT_APP_TABS:
+        return None
+    return next((line for line in ProductLine if line == tab), ProductLine.SECURITY)
+
+
+def is_security_push(data: Mapping[str, Any]) -> bool:
+    """False for a message whose ``app_tab`` is one of :data:`OTHER_PRODUCT_APP_TABS`;
+    True for every other message, as the eufy app routes them."""
+    return push_product_line(data) is not None
 
 
 def decode_push(data: Mapping[str, Any], *, now_ms: Callable[[], int] = wall_ms) -> SecurityEvent:
@@ -167,15 +185,18 @@ def decode_push(data: Mapping[str, Any], *, now_ms: Callable[[], int] = wall_ms)
     object is the body of :func:`body_field`. Everything else stays
     in ``raw`` (the message as received; :func:`decode_payload` re-derives the inner
     object). A server push (``type`` ≥ :data:`SERVER_PUSH_MIN_TYPE`) lifts only
-    ``push_id``; a push with a ``doorbell`` body is never one.
+    ``push_id`` and ``product_line``; a push with a ``doorbell`` body is never one.
     """
     try:
         push_id = coerce_str(_first(data.get("span_id")))
+        product_line = push_product_line(data)
         field = body_field(data)
         device_type = coerce_int(data.get("type"))
         # A doorbell body makes the push a video doorbell's (device type 5), whatever its type.
         if field != "doorbell" and device_type is not None and device_type >= SERVER_PUSH_MIN_TYPE:
-            return SecurityEvent(source=EventSource.CLOUD, push_id=push_id, raw=data)
+            return SecurityEvent(
+                source=EventSource.CLOUD, push_id=push_id, product_line=product_line, raw=data
+            )
         inner = decode_payload(data[field]) if field is not None else {}
         reader = PushFieldReader(EventSource.CLOUD, now_ms=now_ms)
         common = reader.common(inner)
@@ -199,6 +220,7 @@ def decode_push(data: Mapping[str, Any], *, now_ms: Callable[[], int] = wall_ms)
             pic_url=_pic_url(inner.get("pic_url")),
             video_path=video_path,
             push_id=coerce_str(_first(push_id, inner.get("span_id"))),
+            product_line=product_line,
             rejected_fields=frozenset(reader.rejected),
             raw=data,
             **common,
