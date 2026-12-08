@@ -7,9 +7,12 @@ import base64
 import dataclasses
 import gc
 import importlib.util
+import json
 import logging
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -36,12 +39,14 @@ from eufy_home_security.rtc.session import (
     ConnectStep,
     DataTransport,
     RtcSession,
+    RtcSessionStats,
     candidate_resend_delay,
     client_flag,
     reconnect_delay,
     select_transport,
 )
 from eufy_home_security.rtc.signaling import login_retry_delays
+from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import (
     DEVICE_CANDIDATE,
     DEVICE_INFO,
@@ -1248,3 +1253,119 @@ async def test_on_connection_reports_each_connection_and_loss(
     assert back == (None, True, 2)
     await session.close()
     assert len(seen) == 3  # a close reports nothing
+
+
+# ── connect record ───────────────────────────────────────────────────────────
+
+
+async def test_stats_record_a_connect_that_came_up(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    session = make_session()
+    assert session.stats() == RtcSessionStats()
+    await session.start()
+    await until(lambda: session.stats().remote_candidates)
+    stats = session.stats()
+    assert (stats.connect_attempts, stats.connects) == (1, 1)
+    assert stats.last_steps == ("discover", "login", "call", "answer", "ice", "data_channel")
+    assert stats.answer_codes == {"100": 1, "200": 1}
+    assert stats.local_candidates == {"host": 1}
+    assert stats.remote_candidates == {"host": 1}
+    assert stats.relay_offered is True
+    assert stats.selected_pair == ("host", "host")
+    assert stats.seconds_to_connect is not None
+    assert stats.seconds_to_connect >= 0
+    assert (stats.last_error, stats.last_error_code) == (None, None)
+
+
+@pytest.mark.parametrize(("script", "code"), [("unavailable", 480), ("busy", 486)])
+async def test_stats_record_a_refused_call_by_its_code(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], script: str, code: int
+) -> None:
+    fake.call_reply = script
+    session = make_session()
+    for _ in range(2):
+        with pytest.raises(CallRefusedError):
+            await session.start()
+    stats = session.stats()
+    assert (stats.connect_attempts, stats.connects) == (2, 0)
+    assert stats.last_steps == ("login", "call")  # the second one logs in quick
+    assert stats.answer_codes == {str(code): 2}
+    assert (stats.last_error, stats.last_error_code) == ("CallRefusedError", code)
+    assert stats.seconds_to_connect is None
+
+
+async def test_stats_record_ice_that_never_connects(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 0.3)
+    fake.ice_connects = False
+    session = make_session()
+    with pytest.raises(DeviceTimeoutError):
+        await session.start()
+    stats = session.stats()
+    assert stats.last_steps == ("discover", "login", "call", "answer", "ice")
+    assert stats.answer_codes == {"100": 1, "200": 1}
+    assert stats.local_candidates == {"host": 1}
+    assert stats.remote_candidates == {"host": 1}
+    assert stats.selected_pair is None
+    assert (stats.last_error, stats.last_error_code) == ("DeviceTimeoutError", None)
+
+
+async def test_stats_time_to_connect_is_a_duration(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    session = make_session()
+    await session.start()
+    seconds = session.stats().seconds_to_connect
+    assert seconds is not None
+    assert 0 <= seconds < 30
+
+
+async def test_stats_a_refused_call_offers_no_relay_reading(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.call_reply = "unavailable"
+    session = make_session()
+    with pytest.raises(CallRefusedError):
+        await session.start()
+    assert session.stats().relay_offered is None
+
+
+async def test_stats_without_a_relay_say_so(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.turn = None
+    session = make_session()
+    await session.start()
+    assert session.stats().relay_offered is False
+
+
+async def test_stats_hold_no_address_serial_or_identifier(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    session = make_session()
+    await session.start()
+    await until(lambda: session.stats().remote_candidates)
+    text = json.dumps(dataclasses.asdict(session.stats()))
+    record = session.quick_login
+    assert record is not None
+    for secret in ("127.0.0.1", SYNTHETIC.station_sn, record.contact_id, record.session_key):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    ("codes", "accepted"), [([100], True), ([200], True), ([480], False), ([], False)]
+)
+def test_a_call_counts_as_accepted_on_the_servers_100_or_the_devices_200(
+    codes: list[int], accepted: bool
+) -> None:
+    assert session_mod._accepted(cast(Any, SimpleNamespace(codes=codes))) is accepted
+
+
+def test_answer_codes_past_the_bound_count_as_other() -> None:
+    codes: Counter[str] = Counter({str(c): 1 for c in range(session_mod.MAX_ANSWER_CODES - 1)})
+    call = SimpleNamespace(codes=[900, 901, 0])
+    session_mod._count_codes(codes, cast(Any, call))
+    assert len(codes) == session_mod.MAX_ANSWER_CODES + 1
+    assert (codes["900"], codes["other"], codes["0"]) == (1, 1, 2)

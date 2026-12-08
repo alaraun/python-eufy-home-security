@@ -366,6 +366,20 @@ async def test_a_private_call_gets_trying_then_the_answer_and_acks_every_200(
     assert info.addr == sent.addr
 
 
+async def test_a_calls_answer_codes_stop_at_the_event_bound(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_mod, "MAX_CALL_EVENTS", 3)
+    fake.answer_repeats = 4
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
+    await call.wait_answer(3)
+    await until(lambda: len(fake.of_type(MessageType.ACK)) == 4)
+    assert call.codes == [100, 200, 200]
+
+
 async def test_a_private_info_is_answered_by_echoing_its_attachment(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:

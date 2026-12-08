@@ -395,6 +395,26 @@ async def test_a_failed_first_connect_leaves_nothing_running(
     assert session.connected
 
 
+async def test_the_session_stats_carry_the_rtc_connect_record(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.call_reply = "unavailable"
+    session = make()
+    with pytest.raises(CommunicationError):
+        await session.async_connect()
+    rtc = session.stats().rtc
+    assert rtc is not None
+    assert rtc["answer_codes"] == {"480": 1}
+    assert (rtc["last_error"], rtc["last_error_code"]) == ("CallRefusedError", 480)
+    json.dumps(rtc)  # JSON-safe as the diagnostics dump takes it
+
+    fake.call_reply = "answer"
+    await session.async_connect()
+    rtc = session.stats().rtc
+    assert rtc is not None
+    assert (rtc["connect_attempts"], rtc["connects"]) == (2, 1)
+
+
 @pytest.mark.parametrize("version", [1, 10])
 async def test_an_acknowledgement_is_read_in_clear_whatever_its_version(
     fake: FakeRtcStation, make: Callable[..., StationSession], version: int

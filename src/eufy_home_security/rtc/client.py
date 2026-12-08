@@ -118,6 +118,8 @@ class Call:
     """Set by the first answer to the CALL (100, 200 or an error code)."""
     dropped: int = 0
     """Events dropped because the queue was full."""
+    codes: list[int] = field(default_factory=list)
+    """The code of each answer to the CALL (100, 200, an error code), in arrival order."""
 
     def push(self, event: CallEvent) -> None:
         """Queue ``event``, dropping the oldest when :data:`MAX_CALL_EVENTS` wait."""
@@ -794,6 +796,8 @@ class SignalingClient:
         kind = call_event(header)
         if header.message_type == MessageType.CALL and header.is_response:
             call.answered.set()
+            if len(call.codes) < MAX_CALL_EVENTS:
+                call.codes.append(header.code)
         if kind is CallEventKind.HANGUP:
             call.ended = True
         elif kind is CallEventKind.INFO and not header.is_response:

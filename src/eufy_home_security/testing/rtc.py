@@ -23,7 +23,8 @@ every message (:attr:`FakeRtcServer.device_channels`) and records it
 :class:`~.station.FakeStation` answers the commands it receives (parameter dumps,
 settings, arming, history) over the data channel, sealed under the call's media key.
 
-Scripts: ``call_reply`` (``answer``, ``trying``, ``busy``, ``hangup``, ``silent``) and
+Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
+``hangup``, ``silent``) and
 ``kind_replies`` (the same per CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
 ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
 ``ice_connects`` False, ``ack_candidates``/``ack_only``, ``pbsdp`` (an answer blob),
@@ -114,6 +115,8 @@ TURN: Final = {
 }
 #: The device's one candidate line, as it sends it.
 DEVICE_CANDIDATE: Final = "a=candidate:1 1 UDP 2130706431 127.0.0.1 9 typ host"
+#: The ``call_reply`` scripts that refuse a CALL, and the code each answers.
+CALL_REFUSALS: Final = {"busy": 486, "unavailable": 480}
 #: How often the fake station sends an unacknowledged candidate again.
 CANDIDATE_RESEND: Final = 0.2
 #: The public-key field a string command carries over WebRTC after its P2P body.
@@ -526,8 +529,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         script = self.kind_replies.get(_call_kind(payload), self.call_reply)
         if script == "silent":
             return
-        if script == "busy":
-            reply(header.response(486), call.without_attachment().encode())
+        if script in CALL_REFUSALS:
+            reply(header.response(CALL_REFUSALS[script]), call.without_attachment().encode())
             return
         trying = {"turn": self.turn} if self.turn else {}
         reply(

@@ -253,6 +253,16 @@ of the pair ICE nominated, and each received data-channel message carries its li
 header's length (`LinkMessage.header_len`). `rtc/diagnostics.py` reads them for
 `eufy-security diagnose rtc` ([how-to/diagnose-rtc.md](../how-to/diagnose-rtc.md)).
 
+`stats()` (`RtcSessionStats`) keeps a connect record from the session's creation:
+connects begun and made, the steps the newest connect reached, the data CALLs' answer
+codes (the first 64 answers of each CALL counted by code, at most 16 distinct codes,
+later ones as `other`), the newest connect's candidate types on each side (`host`,
+`srflx`, `prflx`, `relay`, any other as `other`; the device's counted as they arrive,
+also those ICE then rejects), whether its CALL was accepted with a TURN relay (None
+while no 100 or 200 arrived), its selected pair's types, the time the newest successful
+connect took, and the last error's class and code. It holds no address, identifier or
+key. The station link hands it to the station session's `SessionStats.rtc`.
+
 ## Media plane
 
 The app builds a remote SDP from a fixed template for the event path (`sdp.py`

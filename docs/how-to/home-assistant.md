@@ -4295,4 +4295,12 @@ offer it as an experimental option, off by default. Without the opt-in or the ex
 station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
 needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
 punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
-under `eufy_home_security.rtc`.
+under `eufy_home_security.rtc`. For diagnostics, `station.stats().rtc` holds its RTC
+connect record (None on a P2P station): connects begun and made, the steps the newest
+one reached (`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data
+CALL's answer codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first
+64 answers of each CALL, at most 16 distinct codes, later ones as `"other"`), the ICE
+candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
+`relay`, any other as `other`), whether the call was accepted with a TURN relay (None
+while no answer accepted it), the time to connect and the last error's class and code;
+no address, serial, contact id or key. Dump it as it is.

@@ -80,10 +80,18 @@ from .config import (
     signaling_ipv4,
 )
 from .data_channel import DataMsgType, LinkMessage
-from .ice import IceAgent, IceTransport, require_aioice
+from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
 from .media import TurnServer
 from .sdp import SdpInfo, read_pbsdp
-from .session import CallAnswer, ConnectStep, RtcSession, _finish, client_flag, select_transport
+from .session import (
+    CallAnswer,
+    ConnectStep,
+    RtcSession,
+    _finish,
+    client_flag,
+    error_fields,
+    select_transport,
+)
 from .signaling import CallEventKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -120,7 +128,6 @@ MAX_KEY_LEN: Final = 40
 #: An answer key name kept as it is (as are the keys named above); any other shows as
 #: ``<key:len>``.
 _KEY_NAME: Final = re.compile(rf"[a-z_]{{1,{MAX_KEY_LEN}}}")
-_CANDIDATE_TYPE: Final = re.compile(r"\btyp\s+([A-Za-z]+)")
 _SHARED: Final = ipaddress.IPv4Network("100.64.0.0/10")
 #: The close's and the probes' reason when the run's bound ended the close.
 CLOSE_TIMED_OUT: Final = "run timed out while closing"
@@ -419,17 +426,6 @@ def _key_names(value: Mapping[Any, Any]) -> tuple[str, ...]:
     return tuple(sorted(_key_name(k) for k in value))[:MAX_ANSWER_KEYS]
 
 
-def _candidate_type(line: str) -> str:
-    found = _CANDIDATE_TYPE.search(line)
-    return found.group(1).lower() if found else "unknown"
-
-
-def _error_fields(exc: BaseException) -> tuple[str, int | None]:
-    """The class name of ``exc`` and, for a library error, its code; never its text."""
-    code = getattr(exc, "code", None) if isinstance(exc, EufySecurityError) else None
-    return type(exc).__name__, code if isinstance(code, int) else None
-
-
 # ── step 1 and station choice ────────────────────────────────────────────────
 
 
@@ -547,11 +543,8 @@ class _RecordingIce:
 
     async def connect(self, *, remote_ufrag: str, remote_pwd: str) -> None:
         await self._inner.connect(remote_ufrag=remote_ufrag, remote_pwd=remote_pwd)
-        selected = getattr(self._inner, "selected_pair", None)
-        if callable(selected):
-            pair = selected()
-            if isinstance(pair, tuple) and len(pair) == len(("local", "remote")):
-                self._run.selected = (str(pair[0]), str(pair[1]))
+        if (pair := selected_pair_of(self._inner)) is not None:
+            self._run.selected = pair
 
     async def recv(self) -> bytes:
         return await self._inner.recv()
@@ -618,7 +611,7 @@ class _Run:
     def outcome(self, name: str, *, unused: str | None = None) -> StepOutcome:
         if name in self.failures:
             status, exc = self.failures[name]
-            error, code = _error_fields(exc) if exc is not None else (None, None)
+            error, code = error_fields(exc) if exc is not None else (None, None)
             return StepOutcome(status, self._seconds(name), error, code)
         if name in self.ended:
             return StepOutcome(StepStatus.OK, self._seconds(name))
@@ -946,7 +939,7 @@ async def _probe(run: _Run, port: int | None, tcp_ports: tuple[int, ...] | None)
             await client.open()
             await client.login(run.quick_login)
         except Exception as exc:
-            error, code = _error_fields(exc)
+            error, code = error_fields(exc)
             run.probe_login = StepOutcome(StepStatus.FAILED, None, error, code)
             run.secrets.setdefault("errors", {})["probe_login"] = f"{error}: {exc}"
             return
@@ -966,7 +959,7 @@ async def _probe_kind(run: _Run, client: SignalingClient, kind: CallKind) -> Pro
     try:
         call = await client.call(kind, wake=False)
     except Exception as exc:
-        error, code = _error_fields(exc)
+        error, code = error_fields(exc)
         return ProbeReport(int(kind), StepOutcome(StepStatus.FAILED, None, error, code))
     status = StepStatus.OK
     try:
@@ -1014,8 +1007,8 @@ def _report(
         run.secrets["remote_candidates"] = list(run.remote_candidates)
     ice = IceReport(
         outcome=run.outcome("ice"),
-        local_types=dict(Counter(_candidate_type(c) for c in run.local_candidates)),
-        remote_types=dict(Counter(_candidate_type(c) for c in run.remote_candidates)),
+        local_types=dict(Counter(candidate_type(c) for c in run.local_candidates)),
+        remote_types=dict(Counter(candidate_type(c) for c in run.remote_candidates)),
         selected=run.selected,
     )
     channel = run.channel_report or DataChannelReport(outcome=run.outcome("data_channel"))

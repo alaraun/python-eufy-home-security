@@ -14,7 +14,13 @@ import pytest
 
 from eufy_home_security.exceptions import CommunicationError, MissingDependencyError, ProtocolError
 from eufy_home_security.rtc import ice as ice_mod
-from eufy_home_security.rtc.ice import MAX_REMOTE_CANDIDATES, IceAgent, IceTransport, require_aioice
+from eufy_home_security.rtc.ice import (
+    MAX_REMOTE_CANDIDATES,
+    IceAgent,
+    IceTransport,
+    candidate_type,
+    require_aioice,
+)
 
 needs_aioice = pytest.mark.skipif(
     importlib.util.find_spec("aioice") is None, reason="needs the rtc extra"
@@ -206,6 +212,21 @@ async def test_no_pair_is_selected_before_ice_connects(loopback_only: None) -> N
         assert client.selected_pair() is None
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        ("candidate:1 1 UDP 2130706431 192.0.2.1 9 typ host", "host"),
+        ("candidate:2 1 UDP 1694498815 198.51.100.7 9 typ SRFLX raddr 0.0.0.0", "srflx"),
+        ("candidate:3 1 UDP 1862270975 192.0.2.1 9 typ prflx", "prflx"),
+        ("candidate:4 1 UDP 16777215 203.0.113.9 3478 typ relay", "relay"),
+        ("candidate:5 1 UDP 1 192.0.2.1 9 typ someoneslabel", "other"),
+        ("candidate:6 1 UDP 1 192.0.2.1 9", "other"),
+    ],
+)
+def test_a_candidate_type_is_one_of_the_ice_types_or_other(line: str, kind: str) -> None:
+    assert candidate_type(line) == kind
 
 
 @needs_aioice
