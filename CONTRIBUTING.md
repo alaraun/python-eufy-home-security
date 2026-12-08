@@ -85,8 +85,10 @@ release-please run its `credits` job (`scripts/release_credits.py`) adds
 first-time contributors under `### New contributors`; work carried into a maintainer's
 PR (`Co-authored-by:` trailer with the author's GitHub noreply address) is credited from
 that PR's own `by @login in #N` override line, naming the author's closed PR (without
-one, under the maintainer's PR, with a `::warning::`). A newly created release's notes
-get the same credits.
+one, under the maintainer's PR, with a `::warning::`). An outside PR of a type the
+changelog lists whose line names no PR (an override line without `#N`) turns the job
+red; give its override line the `by @login in #N` before the release. A newly created
+release's notes get the same credits.
 
 ## Ground rules
 
