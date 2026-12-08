@@ -674,13 +674,30 @@
    }
   },
   "device_chime_minibase_chime_setting": {
-   "access": "ro",
-   "kind": "string",
-   "note": "handler rejects the probed values",
-   "read": null,
+   "access": "rw",
+   "control": "object",
+   "kind": "object",
+   "read": {
+    "map": null,
+    "param": 6239
+   },
    "role": "setting",
    "section": "doorbell",
-   "shown": "page"
+   "shown": "page",
+   "structured": true,
+   "write": {
+    "cmd": 1350,
+    "subCmd": 6239,
+    "params": {
+     "chimes": "$v.chimes:json",
+     "encrypt_key": "$account_id"
+    },
+    "update": {
+     "needUpdate": true,
+     "cmd": 6239,
+     "paramValue": "$v:b64json"
+    }
+   }
   },
   "device_continuous_recording_switch": {
    "access": "rw",

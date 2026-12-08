@@ -269,9 +269,10 @@ async def test_guard_mode_accepts_names(station: Station, fake: FakeStation) -> 
 CAMERA_CH1 = dataclasses.replace(CAMERA, channel=1)
 
 
-async def _child_station(fake: FakeStation, camera: CloudDevice) -> Station:
+async def _child_station(fake: FakeStation, camera: CloudDevice, *, update: bool = True) -> Station:
     """A T8030 with ``camera`` paired on channel 1 (the fake's camera block moved
-    there); settings writes answered."""
+    there); settings writes answered. ``update=False``: the model data loaded, not yet
+    connected."""
     fake.params[1] = fake.params.pop(0)
     fake.reply_to_settings = True
 
@@ -282,7 +283,10 @@ async def _child_station(fake: FakeStation, camera: CloudDevice) -> Station:
         SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
     )
     st = Station(STATION, session, sub_devices=[camera])
-    await st.async_update()
+    if update:
+        await st.async_update()
+    else:
+        await st.async_load_settings()
     return st
 
 
@@ -513,6 +517,32 @@ async def test_a_snooze_write_is_the_json_text_frame_on_the_device_s_channel(
     assert fake.json_frames_received[-1] == (1271, 1, body)
     assert all(r["cmd"] != 1271 for r in fake.received)
     assert outcome is CommandOutcome.APPLIED
+
+
+async def test_a_1350_write_whose_body_names_the_owner_fills_it_when_sent(
+    fake: FakeStation,
+) -> None:
+    """A generated 1350 body member that takes the owner's id (a doorbell chime list's
+    ``encrypt_key``) is filled when the write is sent, also as the station's first command."""
+    fake.apply_settings = False
+    st = await _child_station(
+        fake, dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN), update=False
+    )
+    try:
+        chime = {
+            "chime_mac": "0200000000a1", "chime_sn": "T8023P0000000001", "enable": 1,
+            "volume": 13, "voice_type": 3, "is_play": 1, "trigger_type": 1,
+        }  # fmt: skip
+        setting = st.setting(model_settings.CHIME_SETTING, device_sn=_T8213_SN)
+        ctx = st._write_context(_T8213_SN, None)
+        wire = model_settings.typed_write(setting, {"chimes": [chime]}, ctx)
+        await st._async_send_write(setting, wire, ctx)
+        last = fake.received[-1]
+        assert (last["cmd"], last["mChannel"]) == (6239, 1)
+        assert request_params(last) == {"chimes": [chime], "encrypt_key": fake.account_id}
+        assert setting.decode(st.session.params.get((1, 6239))) == {"chimes": [chime]}
+    finally:
+        await st.async_close()
 
 
 async def test_a_json_text_write_without_a_receipt_is_delivered_not_applied(

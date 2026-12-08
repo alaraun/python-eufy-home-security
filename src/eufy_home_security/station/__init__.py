@@ -40,6 +40,7 @@ from ..devices.capabilities import (
     own_profile,
     profile_for_serial,
 )
+from ..devices.chimes import MiniBaseChime
 from ..devices.conditions import ConditionUnit
 from ..devices.device_alarm import DeviceAlarm
 from ..devices.garage import GarageAction, GarageDoor, GarageDoorState
@@ -74,6 +75,7 @@ from ..devices.model_settings import (
     WritePath,
     arms_by_scalar,
     battery_level,
+    body_with_account,
     declares_battery,
     json_frame_text,
     load_device_data,
@@ -233,6 +235,7 @@ from ..station_config import ModeInfo, StationConfig, build_station_config, stor
 from .activity import StationActivity
 from .alarms import AlarmWaits, StationAlarms
 from .base import _NOT_PAIRED, ParamReport, command_channel, own_channel
+from .chimes import StationChimes
 from .configuration import ConfigRules, StationConfiguration
 from .garage import StationGarage
 from .history import StationHistory
@@ -1162,6 +1165,7 @@ class Station:
         cloud_refresh: Callable[[], Awaitable[object]] | None = None,
         login_country: Callable[[], str | None] | None = None,
         lock_cloud: LockCloud | None = None,
+        account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
     ) -> None:
         """``listed_settings`` gives the read-only settings listed for a product code
         without a bundled file (the client's model scan); None lists nothing.
@@ -1171,6 +1175,9 @@ class Station:
         ``lock_cloud`` gives lock commands the account's user id, its display name (the
         sender they name) and the locks' public keys (the cloud client); None sends no lock
         command that needs them, and names the session's user as the sender.
+        ``account_devices`` gives the account's listed devices, of every station, which a
+        doorbell's MiniBase Chimes are found among (:meth:`chimes_for`); None searches the
+        station's own records.
 
         The session's :attr:`~..p2p.session.StationSession.command_channel` follows
         ``device`` (:func:`~.base.command_channel`), as on each :meth:`apply_cloud_device`.
@@ -1183,11 +1190,13 @@ class Station:
         self._listed_settings = listed_settings
         self._cloud_refresh = cloud_refresh
         self._login_country = login_country
+        self._account_list = account_devices
         self._log_name = redact_serial(device.device_sn)
         self._bus = EventBus()
         self._activity = StationActivity(self, self._bus.emit)
         self._ptz = StationPtz(self)
         self._quick_response = StationQuickResponse(self)
+        self._chimes = StationChimes(self)
         self._throttle = LogThrottle()
         self._emitted_state: StationState | None = None
         self._configuration = StationConfiguration(self)
@@ -1322,6 +1331,60 @@ class Station:
         if serial == self.serial:
             return lights_from(settings, code, standalone=True)
         return lights_from(settings, code, self._connect_type_of(serial))
+
+    def chimes_for(self, doorbell_sn: str) -> tuple[MiniBaseChime, ...]:
+        """The MiniBase Chimes of the doorbell ``doorbell_sn`` (paired here, or the station
+        itself), as the eufy app's MiniBase Chime screen lists them: one
+        :class:`~..devices.chimes.MiniBaseChime` per chime the account owns, in serial order,
+        with its switch, tone and volume from the doorbell's stored chime list (None before
+        the doorbell reports it). ``()`` for a device without a chime list. Sync and free of
+        I/O: call it again on :class:`~..events.StationStateChanged`, which follows every
+        change of the list (a dump, a notify, a write). Raises ``UnsupportedError`` for a
+        device not paired here.
+        """
+        return self._chimes.chimes_for(doorbell_sn)
+
+    async def async_set_chime_tone(
+        self, doorbell_sn: str, chime_sn: str, tone: int
+    ) -> MiniBaseChime:
+        """Set the ringtone of chime ``chime_sn`` on the doorbell ``doorbell_sn`` to
+        ``tone`` (a key of :data:`~..devices.chimes.CHIME_TONES`); returns its descriptor.
+
+        As the eufy app's chime screen: the doorbell's chime list is read fresh, the chime's
+        entry takes the tone (and plays it when the chime is on), every other entry stays
+        as stored and silent, stored chimes the doorbell no longer lists are kept, and the
+        whole list goes out with the owner's id (1350 sub-command of the list's parameter).
+        Writes to one doorbell's list run one after the other. Success is the doorbell's
+        result, or, when it only takes the command, a read-back showing the chime's written
+        switch, volume and tone; the station's state then holds the list. Raises ``ValueError`` for a tone outside the
+        choices, ``UnsupportedError`` for a doorbell without a chime list, a chime it does not
+        list or one written through its repeater (all before anything is sent), and
+        :class:`~..exceptions.CommandNotAppliedError` when the list cannot be read first or
+        the write does not show. Declared (eufy app), not tested on hardware.
+        """
+        return await self._chimes.async_set_tone(doorbell_sn, chime_sn, tone)
+
+    async def async_set_chime_volume(
+        self, doorbell_sn: str, chime_sn: str, volume: int
+    ) -> MiniBaseChime:
+        """Set chime ``chime_sn``'s volume (its descriptor's ``volume_min`` to
+        ``volume_max``); otherwise as :meth:`async_set_chime_tone`."""
+        return await self._chimes.async_set_volume(doorbell_sn, chime_sn, volume)
+
+    async def async_set_chime_enabled(
+        self, doorbell_sn: str, chime_sn: str, on: bool
+    ) -> MiniBaseChime:
+        """Switch chime ``chime_sn`` on or off for the doorbell's ring; otherwise as
+        :meth:`async_set_chime_tone`. Switching on a chime past the doorbell model's limit
+        of enabled chimes raises :class:`~..exceptions.ChimeLimitError` after the fresh read,
+        before anything is written."""
+        return await self._chimes.async_set_enabled(doorbell_sn, chime_sn, on)
+
+    def _account_devices(self) -> Sequence[CloudDevice]:
+        """The account's listed devices (``account_devices``), else the station's own."""
+        if self._account_list is None:
+            return (self.device, *self.sub_devices)
+        return tuple(self._account_list())
 
     def has_setting(self, key: str, device_sn: str | None = None) -> bool | None:
         """Whether ``key`` is a setting of the station (``None``, or its own serial) or of
@@ -1720,6 +1783,9 @@ class Station:
                 )
                 outcome = (await self.session.async_run_recipe(recipe, channel=target)).outcome
             case WritePath.SUB_1350:
+                if wire.account_members:
+                    await self.session.async_connect()
+                    params = body_with_account(wire, self.session.account_id)
                 outcome = await self.session.async_send_command(
                     wire.cmd, channel=target, payload=params
                 )

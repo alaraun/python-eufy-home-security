@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         StationRefreshStatus,
     )
     from .detection_delivery import DetectionDelivery, DetectionDeliveryReport
+    from .devices.chimes import MiniBaseChime
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import (
         GarageAction,
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
         CallRefusedError,
         CameraWakeError,
         CaptureStoppedError,
+        ChimeLimitError,
         CipherKeyMissingError,
         CipherUnavailableError,
         CipherUnusableError,
@@ -297,6 +299,7 @@ _EXPORTS: dict[str, str] = {
         ("GarageAction", "GarageDoor", "GarageDoorSource", "GarageDoorState"), "devices.garage"
     ),
     **dict.fromkeys(("Light", "LightBrightness", "LightColorTemperature"), "devices.lights"),
+    "MiniBaseChime": "devices.chimes",
     **dict.fromkeys(("LockReading", "LockState", "LockStateSource"), "devices.locks"),
     **dict.fromkeys(
         (
@@ -395,6 +398,7 @@ _EXPORTS: dict[str, str] = {
             "AccountRejectedError",
             "AuthenticationError",
             "CallRefusedError",
+            "ChimeLimitError",
             "CameraWakeError",
             "CaptureStoppedError",
             "CipherKeyMissingError",
@@ -582,6 +586,7 @@ __all__ = [
     "CameraImage",
     "CameraWakeError",
     "CaptureStoppedError",
+    "ChimeLimitError",
     "CipherKeyMissingError",
     "CipherUnavailableError",
     "CipherUnusableError",
@@ -681,6 +686,7 @@ __all__ = [
     "MediaKeyType",
     "MediumState",
     "MemoryStore",
+    "MiniBaseChime",
     "MissingDependencyError",
     "ModeDeviceAction",
     "ModeInUseError",

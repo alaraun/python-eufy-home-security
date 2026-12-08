@@ -969,6 +969,13 @@ class StationSession:
         return self._param_state.add_dump_listener(callback)
 
     @property
+    def account_id(self) -> str:
+        """The station owner's user id the session's commands name. Raises
+        :class:`CommunicationError` before the credentials are loaded (:meth:`async_connect`
+        loads them)."""
+        return self._require_creds().account_id
+
+    @property
     def user_name(self) -> str:
         """The account's name the session's credentials carry (the eufy app sends its
         nickname in a command's ``user_name``). Raises :class:`CommunicationError` before

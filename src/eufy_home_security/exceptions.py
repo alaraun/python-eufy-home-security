@@ -678,6 +678,18 @@ class QuickResponseUnsupportedError(UnsupportedError):
         super().__init__(message, device_sn=device_sn)
 
 
+class ChimeLimitError(UnsupportedError):
+    """The doorbell takes at most ``limit`` MiniBase Chimes switched on, and that many are.
+
+    Raised before anything is written (the doorbell's list is read first), as the eufy app
+    blocks the switch; ``device_sn`` is the chime's. Switch another chime off first.
+    """
+
+    def __init__(self, message: str, *, limit: int, device_sn: str | None = None) -> None:
+        self.limit = limit
+        super().__init__(message, device_sn=device_sn)
+
+
 class VideoEncryptedPictureError(UnsupportedError):
     """A picture is protected by the account's Video Encryption (a ``v8_eufysecurity`` still).
 

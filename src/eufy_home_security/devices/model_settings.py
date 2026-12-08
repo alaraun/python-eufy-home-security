@@ -64,6 +64,7 @@ from .types import DeviceKind, connects_on_demand, model_for_serial, serial_prod
 
 __all__ = [
     "BINARY_MEANINGS",
+    "CHIME_SETTING",
     "DEFAULT_BATTERY_READS",
     "IDENTIFIER",
     "OBJECT_SLOT",
@@ -85,6 +86,7 @@ __all__ = [
     "WritePath",
     "battery_level",
     "battery_reads",
+    "body_with_account",
     "bundled_codes",
     "bundled_td_version",
     "canonical_code",
@@ -101,6 +103,7 @@ __all__ = [
     "sd_status_groups",
     "settings_of",
     "sort_settings",
+    "typed_write",
     "unit_meaning",
 ]
 
@@ -355,8 +358,9 @@ class WireCommand:
     """A rendered write.
 
     ``cmd`` is the id the session sends (``subCmd`` for 1350/1700). ``params`` is the
-    rendered body object (None when the body is not an object); a ``JSON_FRAME`` body's
-    ``account_members`` hold :data:`ACCOUNT_SLOT` until :func:`json_frame_text` fills them.
+    rendered body object (None when the body is not an object); a ``JSON_FRAME`` or
+    ``SUB_1350`` body's ``account_members`` hold :data:`ACCOUNT_SLOT` until
+    :func:`body_with_account` fills them.
     ``value`` is the ECB scalar. ``text`` and ``number`` are a ``STRING`` write's text and
     first word. ``updates`` are the ``(param id, value)`` pairs the app writes to its
     parameter cache after a successful send.
@@ -503,6 +507,8 @@ class Setting:
     """The hand-written mode-table entry a mode-table setting is written through."""
     _variants: tuple[VariantRule, ...] = field(default=(), repr=False)
     """On a group's primary: the ``__v`` properties the app may read in its place."""
+    _owner_members: frozenset[str] = field(default=frozenset(), repr=False)
+    """Body members the write fills with the owner's id: an ``OBJECT`` read leaves them out."""
 
     @property
     def section_info(self) -> SettingSection:
@@ -630,7 +636,10 @@ class Setting:
         if self.domain is not None:
             return _domain_decode(self.domain, raw)
         if self.kind is SettingKind.OBJECT:
-            return decode_object(raw)
+            stored = decode_object(raw)
+            if stored is None or not self._owner_members:
+                return stored
+            return {k: v for k, v in stored.items() if k not in self._owner_members}
         if self.bit is not None or self.kind is SettingKind.FLAGS:
             mask = _mask(raw)
             if mask is None:
@@ -1057,13 +1066,33 @@ def _fill_item(template: Any, item: Mapping[str, Any]) -> Any:
     return template
 
 
+def body_with_account(wire: WireCommand, account_id: str) -> dict[str, Any]:
+    """A write's body object with each of its ``account_members`` filled with
+    ``account_id``; ValueError when the write has no body object."""
+    if wire.params is None:
+        raise ValueError(f"command {wire.cmd} has no body object")
+    return {k: account_id if k in wire.account_members else v for k, v in wire.params.items()}
+
+
+def typed_write(setting: Setting, value: object, ctx: WriteContext) -> WireCommand:
+    """The wire command of a setting written only through its own API (the generic write
+    refuses it and its ``note`` names that API): ``value`` validated and rendered by the
+    setting's generated write for the device ``ctx`` describes. Raises UnsupportedError
+    for any other setting or a write the library does not send, ValueError for a value
+    outside the domain."""
+    if setting.key not in _TYPED_WRITES or setting._write is None:
+        raise UnsupportedError(f"{setting.key} has no API of its own")
+    if (refusal := _first_refusal([setting._write])) is not None:
+        raise UnsupportedError(f"{setting.key} is not writable: {refusal}")
+    return setting._encode_value(setting.validate(value), ctx)
+
+
 def json_frame_text(wire: WireCommand, account_id: str) -> bytes:
     """The body of a ``JSON_FRAME`` write: its params as compact JSON, each of its
     ``account_members`` filled with ``account_id``."""
     if wire.path is not WritePath.JSON_FRAME or wire.params is None:
         raise ValueError(f"command {wire.cmd} is not a JSON-text frame")
-    body = {k: account_id if k in wire.account_members else v for k, v in wire.params.items()}
-    return _compact_json(body).encode("utf-8")
+    return _compact_json(body_with_account(wire, account_id)).encode("utf-8")
 
 
 def decode_object(raw: str) -> JsonObject | None:
@@ -1129,7 +1158,7 @@ def _render(  # noqa: C901
         if slot == "$channel":
             return channel
         if slot == ACCOUNT_SLOT:
-            return slot  # filled when the frame is sent (json_frame_text)
+            return slot  # filled when the write is sent (body_with_account)
         if slot in _SN_SLOTS:
             return serials[slot]
         if m := _PARAM_SLOT.fullmatch(slot):
@@ -1293,6 +1322,14 @@ def _updates(recipe: Mapping[str, Any]) -> tuple[tuple[int, str], ...]:
     return tuple(out)
 
 
+def _account_members(template: Recipe) -> tuple[str, ...]:
+    """The body members a template fills with the owner's id (:data:`ACCOUNT_SLOT`)."""
+    slots = template.get("params")
+    return tuple(
+        k for k, v in (slots.items() if isinstance(slots, Mapping) else ()) if v == ACCOUNT_SLOT
+    )
+
+
 def _classify(template: Recipe, recipe: Mapping[str, Any]) -> WireCommand:
     """The send path of a rendered P2P recipe: 1350 and 1700 by their ``subCmd``, a bare
     command by the frame form the eufy app's send handler gives it (:func:`_frame_form`).
@@ -1304,7 +1341,12 @@ def _classify(template: Recipe, recipe: Mapping[str, Any]) -> WireCommand:
         raise ValueError(f"command {cmd}: the body renders to {params!r}, not an object")
     if cmd == _SUB_1350 and isinstance(sub, int):
         return WireCommand(
-            path=WritePath.SUB_1350, cmd=sub, params=body, value=None, updates=updates
+            path=WritePath.SUB_1350,
+            cmd=sub,
+            params=body,
+            value=None,
+            updates=updates,
+            account_members=_account_members(template),
         )
     if cmd == _RECIPE_1700 and isinstance(sub, int):
         return WireCommand(
@@ -1336,19 +1378,13 @@ def _classify(template: Recipe, recipe: Mapping[str, Any]) -> WireCommand:
                 number=number,
             )
         case WritePath.JSON_FRAME if body is not None:
-            slots = template.get("params")
-            account = tuple(
-                k
-                for k, v in (slots.items() if isinstance(slots, Mapping) else ())
-                if v == ACCOUNT_SLOT
-            )
             return WireCommand(
                 path=WritePath.JSON_FRAME,
                 cmd=cmd,
                 params=body,
                 value=None,
                 updates=updates,
-                account_members=account,
+                account_members=_account_members(template),
             )
         case _:
             raise ValueError(f"no frame the eufy app sends for command {cmd}")
@@ -1435,6 +1471,20 @@ _TRANSPORTS: Final = (
 # Alarm state changes only through the dedicated guard-mode API.
 _GUARD_MODE_KEY: Final = "arming_selected_mode"
 _GUARD_MODE_NOTE: Final = "guard mode: use Station.async_set_guard_mode"
+
+CHIME_SETTING: Final = "device_chime_minibase_chime_setting"
+"""A doorbell's MiniBase Chime list (:mod:`.chimes`)."""
+
+_TYPED_WRITES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        CHIME_SETTING: (
+            "MiniBase Chimes: use Station.async_set_chime_tone, async_set_chime_volume and "
+            "async_set_chime_enabled"
+        )
+    }
+)
+"""Settings written only through an API of their own, with the note naming it; their
+generated write renders through :func:`typed_write`."""
 
 
 def _refusal(template: Recipe, *, domain: bool = False) -> str | None:
@@ -2411,7 +2461,7 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
         if key == _GUARD_MODE_KEY:
             refusal = _GUARD_MODE_NOTE
         else:
-            refusal = _first_refusal(
+            refusal = _TYPED_WRITES.get(key) or _first_refusal(
                 [write, *(table or {}).values()], domain=entry.get("domain") is not None
             )
     if refusal is not None:
@@ -2477,6 +2527,7 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
         _write_params=_template_params([write, *(table or {}).values()]),
         _stored_params=_template_zones([write, *(table or {}).values()]),
         _variants=_variant_rules(entry.get("variants")),
+        _owner_members=frozenset(_account_members(write)) if write is not None else frozenset(),
     )
 
 

@@ -199,10 +199,11 @@ read from another parameter or with other values, fails the model.
 A property whose app screens write a JSON object (the combined light settings
 `motion_activated_light_setting` and `light_ambient_lighting_setting`, a floodlight's
 light schedule `ambient_light_schedule_config` and dusk-to-dawn switch
-`ambient_light_schedule_sunset_to_sunrise`) is driven, besides
-the domain sweep, with the objects the app's screens write for it, whatever the thing
-description's `access_mode` (the generator's `object_writes` input: the screen's starting
-object with the switch on and off, a schedule written, dusk-to-dawn written, a
+`ambient_light_schedule_sunset_to_sunrise`, a doorbell's MiniBase Chime list
+`device_chime_minibase_chime_setting`) is driven, besides the domain sweep, with the
+objects the app's screens write for it, whatever the thing description's `access_mode`
+(the generator's `object_writes` input: the screen's starting object with the switch on
+and off, a schedule written, dusk-to-dawn written, a chime's tone picked, a
 read-modify-write of a read object), in every context on both channels. The value each
 object stands for is the object the recipe stores (the first `update` or `extUpdates`
 value that decodes to a JSON object as above; a plain JSON text only when it holds every
@@ -255,12 +256,19 @@ screens the app draws natively. For each `rw` template, in each context:
 - Otherwise the setting is `ro` with the note `the eufy app sends nothing for this
   write`, its read kept.
 
-A bare JSON-text write's body is the handler's params as JSON text. The handler fills
-some members from the account the app's message names (the snooze's `account_id`); the
-generator drives such a write once more naming an account, and each member that takes
-it becomes `"$account_id"`, in the handler's member order. A native screen's own form
-is sent as the screen builds it, and the other frame forms carry the owner's id outside
-the body (or none), so their templates are left as they are.
+A bare JSON-text write's body is the handler's params as JSON text, and a 1350
+sub-command's body is its params as they are. The handler fills some members from the
+account the app's message names (the snooze's `account_id`, a doorbell chime list's
+`encrypt_key`); the generator drives such a write once more naming an account (an
+`object` setting with the first object the app writes for it), and each member that takes
+it becomes `"$account_id"`, in the handler's member order. An `object` write whose body
+was the whole value (`"$v:json"`) then takes each member of the value as
+`"$v.<member>:json"` beside it, and the library leaves the members that take the owner's
+id out of the setting's read (the device stores them beside the value). A native screen's
+own form is sent as the screen builds it, and the other frame forms carry the owner's id
+outside the body (or none), so their templates are left as they are. The library sends a
+doorbell's chime list only through its per-chime API (`Station.async_set_chime_tone` and
+the like), which renders this template; its generic write refuses the setting.
 
 The run fails when the library's frame-form tables (`p2p.messages`) or its per-command
 value fields (`ECB_VALUE_FIELDS`) differ from the input's.
@@ -327,7 +335,7 @@ Recipe templates are the handler's recipe with the value positions replaced:
 | `{"$jsontext": template}` | The compact JSON text of the rendered template |
 | `{"$each": [list slot, item template]}` | The item template rendered once per object of the list, its `$v` slots reading that object |
 | `{"$or": [slot, constant]}` | The slot's rendering, or the constant when the value lacks the slot's member |
-| `"$account_id"` | The owner's account id, filled when the frame is sent (a JSON-text frame's body) |
+| `"$account_id"` | The owner's account id, filled when the frame is sent (a JSON-text frame's or a 1350 sub-command's body) |
 | `"$v:b64json"`, `"$v.<member>:b64json"` | Base64 of the value's (or member's) compact JSON text: no blanks, members in order, non-ASCII kept, an integral number without a fraction. That is `JSON.stringify`'s text when no key is an integer (JavaScript lists such keys first), every integer lies within ±2^53 and every fraction between 1e-4 and 1e16 in magnitude; other values give the same JSON value spelled differently. In the bundled files this form is only a parameter-cache `update`, so such a difference changes the local copy until the next dump, never what is sent |
 | `{"$zone": {"param": <id>, "angle": <1-8 or null>}}` | The radar zone the device stores in `<id>` (the default zone when it is not reported) with the value as the distance at `angle`, or at every angle for `null`, its mode kept: `{"block_list": [...], "model": m}`. Only as the whole `params`, or inside `$jsontext` for the parameter-cache `update`. The value is 1-5 |
 | `"$param:<id>:int"`, `"$param:<id>:str"` | The device's current value of parameter `<id>`, as an int or as the string. A leaf the handler fills from the device's parameters: null in every sweep (the parameter absent) and that value with the parameter set to two values the file's writes give it. A T8170's 2731 write sends `"mode": "$param:6243:int"` |

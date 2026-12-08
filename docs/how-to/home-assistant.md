@@ -1624,7 +1624,7 @@ is the control to build, decided by the library from the vendor's codec; map it 
 | `box` | `RANGE` (more than 200 steps) | `number`, `NumberMode.BOX` | the number |
 | `toggles` | `FLAGS` | one `switch` per member in `setting.flags`, named `setting.flag_label(member)` | on = `member in setting.decode_flags(raw)[0]`; write with `station.async_set_flag(key, member, on)` |
 | `text` | `STRING` | `text` | the string |
-| `object` | `OBJECT` | none of its own (a service or a related entity's attribute) | `setting.decode(raw)` is the object the device stores (a `dict` with snake_case members, as the model's handler stores it; a schedule's days are a bitmask); write the whole object back with one member changed: `station.async_set_setting(key, {**current, "enable": 1})`. An empty object, or one nested deeper than 32 levels, is refused (`ValueError`). The motion-light and ambient-light objects can carry the house's coordinates (`latitude`, `longtitude`), and a floodlight's dusk-to-dawn object (`ambient_light_schedule_sunset_to_sunrise`: `{enable, lat, lng}` written, `sun_rise` and `sun_set` added on read) is them (`lat`, `lng`): leave those members out of states and attributes (`redact_location(value)`); the logs mask them |
+| `object` | `OBJECT` | none of its own (a service or a related entity's attribute) | `setting.decode(raw)` is the object the device stores (a `dict` with snake_case members, as the model's handler stores it; a schedule's days are a bitmask); write the whole object back with one member changed: `station.async_set_setting(key, {**current, "enable": 1})`. An empty object, or one nested deeper than 32 levels, is refused (`ValueError`). The motion-light and ambient-light objects can carry the house's coordinates (`latitude`, `longtitude`), and a floodlight's dusk-to-dawn object (`ambient_light_schedule_sunset_to_sunrise`: `{enable, lat, lng}` written, `sun_rise` and `sun_set` added on read) is them (`lat`, `lng`): leave those members out of states and attributes (`redact_location(value)`); the logs mask them. A doorbell's MiniBase Chime list (`device_chime_minibase_chime_setting`) is not written this way (`writable` False, its `note` names the chime calls): use [MiniBase Chimes](#minibase-chimes); its read, `{"chimes": [...]}` without the owner id the doorbell stores beside it, names each chime by serial and MAC, which states and attributes should not show |
 
 Follow `control` for durations too: the app draws the clip length and the retrigger
 interval as sliders; `unit` (seconds) still sets the device class. `OTHER` settings have
@@ -2166,6 +2166,48 @@ which runs the motor whichever way it moves the door (offer it as a separate but
 confirm it, never as a plain open). A door without a bound motor raises `UnsupportedError`,
 a second command while one waits on the camera `DeviceBusyError`, a refused command
 `CommandRejectedError`.
+
+### MiniBase Chimes
+
+`station.chimes_for(doorbell_sn)` gives one `MiniBaseChime` per chime the eufy app's
+MiniBase Chime screen lists for the doorbell, `()` for a device without the chime list
+(`device_chime_minibase_chime_setting`: T8213, T8214, T8214C, T8215, T8217, T8223, T8224,
+T8531, T8532, T85M0, T85M1, T85V0). The screen lists the chimes the account owns (it
+searches the whole device list of the account, every station's: serials of the T8023
+MiniBase Chime, T8024 Repeater, T8026 Wi-Fi Doorbell Chime 2 and T8028 eufy Doorbell Chime
+mini; a T8215 leaves out the T8028), in serial order. Each carries:
+
+| field | meaning |
+|---|---|
+| `doorbell_sn`, `chime_sn` | the pair that identifies it: unique id `<doorbell_sn>_<chime_sn>`; neither belongs in a state or attribute |
+| `name`, `product_code` | the chime's device name (entity name `<name> ringtone`), its product |
+| `enabled` | whether the chime rings for this doorbell; None before the doorbell reported its list |
+| `tone`, `tones`, `tone_label` | the ringtone, a key of `tones` (`CHIME_TONES`: 0 Default, 1 Silent, 2 Beacon, 3 Chord, 4 Christmas, 5 Circuit, 6 Clock, 7 Ding, 8 Hillside, 9 Presto); None before the report or for a stored value outside them |
+| `volume`, `volume_min`, `volume_max` | the volume, 1–26 (1–100 on a T8026 or T8028); None before the report |
+| `stored` | whether the doorbell holds an entry for it; without one the values are the screen's starting values (off, tone 0, half the range) |
+| `writable` | False for a T8026 or T8028, which the app writes through its repeater first, a path the library does not send: show it read-only |
+| `evidence` | *declared (eufy app)*, not tested on hardware |
+
+Per chime with `writable`: one `select` (`<name> ringtone`, options the ten labels, a
+translation key per value 0–9) written with `station.async_set_chime_tone(doorbell_sn,
+chime_sn, tone)`; optionally a `number` (slider `volume_min`..`volume_max`,
+`async_set_chime_volume`) and a `switch` (`async_set_chime_enabled`). Each call returns
+the chime's new descriptor. Rebuild the values from `chimes_for` on `StationStateChanged`:
+every change of the list (a dump, a notify, a write) is followed by one. A chime that
+appears or leaves (the account's device list changes) shows in the next `chimes_for`
+after the client's device-list refresh. No serial, MAC or owner id in states or
+attributes.
+
+Each write reads the doorbell's list fresh, changes that one chime as the app's screen
+does (see `docs/protocol/commands.md` § MiniBase Chime list) and writes the whole list;
+writes to one doorbell run one after the other. `ValueError` for a tone or volume outside
+the choices or a switch that is not a bool, `UnsupportedError` for a doorbell without the
+list, a chime it does not list or a repeater chime, all before anything is sent;
+`ChimeLimitError` (`limit`; an `UnsupportedError`) for switching on a chime past the
+doorbell's limit (a T8217 takes 7), checked on the fresh list before anything is written;
+`CommandNotAppliedError` when the list cannot be read first or, for a write the doorbell
+only took, a fresh read does not show the chime's written switch, volume and tone. The
+generic `async_set_setting` refuses the chime list.
 
 ### Camera images
 
@@ -3818,6 +3860,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `ConfigChangedError` (`config`, `expected`) | a write's `expect_revision` is stale: the station's configuration changed elsewhere and nothing was sent. Show `err.config` and let the user redo the edit; not an outage |
 | `DoorStateUnknownError` (an `UnsupportedError`) | a garage door's state is unknown, so open and close were refused; nothing was sent. `raise HomeAssistantError` and offer the operate action (`operate=True`) separately |
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
+| `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it. Not a reauth and not a kick-out: no login was attempted and none helps by itself. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
