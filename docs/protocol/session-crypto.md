@@ -101,7 +101,30 @@ Two subheader bytes of the CONN_INIT reply select its handshake and its encrypti
 | 3 | encryption type | `00`: clear; otherwise AES-128-ECB under the static key over whole blocks |
 
 A HomeBase 3 and a T8170 answer `08 xx FF 01` (144 bytes) **[verified]**. A T8410
-(fw 2.3.2.6) answers version `01` with 133 bytes (one sample; byte 3 not recorded).
+(fw 2.3.2.6) answers version `01` with 133 bytes (one sample; byte 3 not recorded). A
+T8506 (fw 1.2.3.1) answers version `01`, encryption `00`, 36 bytes (reporter logs).
+
+### Reply length **[declared: app]**
+
+The eufy app reads the cipher id from the first 4 bytes at any reply length and bounds
+nothing; what follows decides whether a session key comes out. The library reads it the
+same way:
+
+| reply | app | library |
+|---|---|---|
+| longer than `CONN_INIT_MAX_LEN` (4096 bytes) | read | not taken: its shape is logged at DEBUG (length, version, encryption, the cipher id of a clear reply; no payload bytes) and the handshake waits on until `HANDSHAKE_TIMEOUT` |
+| fewer than 4 bytes | no cipher id | `UnsupportedConnInitError` at once |
+| version 8, fewer than 129 bytes after the cipher id | the ECIES unwrap over a fixed 129 bytes fails: no key | `UnsupportedConnInitError` at once, no credentials loaded, no re-fetch |
+| any other version, fewer than 128 bytes received after the cipher id | the RSA decrypt fails: no key, the static key stays | a [static-key RSA session](#static-key-rsa-sessions-declared-app) |
+
+`UnsupportedConnInitError` is a `HandshakeError` and an `UnsupportedError` carrying the
+reply's `length`, `version` and `encryption`; it is raised without a cipher re-fetch or
+the stale-key latch, since no key makes such a reply unwrap, and a session reports it as
+`DisconnectCause.UNSUPPORTED` (`unsupported`), not as a rejected key. The RSA row counts
+the bytes received (an ECB reply of 130 bytes holds no RSA block, as in the app); the
+version-8 row counts an ECB reply's zero-filled tail as body bytes. Each station's
+`SessionStats.conn_init_reply` (`ConnInitShape`) keeps the shape of the last reply, a
+refused one included.
 
 ### RSA CONN_INIT **[declared: app, legacy]**
 
@@ -170,6 +193,7 @@ These RSA handshakes leave the session with nothing beyond the static key:
 | cipher id ≥ 1, the cipher's RSA `private_key` does not parse | T84A1 (cipher 199, a lowercased key) | the key callback catches the parse error and sets no key | sets no key; `static_key_session` |
 | cipher id ≥ 1, the cloud serves no record for the cipher | T8423 (cipher 1, encryption 0) | the key lookup returns nothing and sets no key | sets no key; `static_key_session` |
 | cipher id ≥ 1, the cipher's record has no `private_key` | none reported | the key lookup returns nothing and sets no key | after one re-fetch, sets no key; `static_key_session` |
+| any cipher id, fewer than 128 bytes after it | T8506 (36 bytes, encryption 0) | the RSA decrypt of the short block fails and sets no key | loads the cipher's credentials (keys optional), no RSA unwrap, no re-fetch; `static_key_session` |
 
 - With no key set the app's sender falls back per model: a serial starting with one of
   `STATIC_KEY_FALLBACK_MODELS` (`T8001`, `T8002`, `T8010`, `T8030`, `T8021`, `T8025`)
@@ -182,8 +206,8 @@ These RSA handshakes leave the session with nothing beyond the static key:
   more than the static key does. `SecurityEvent.authenticated` stays False for their
   pushes, and `session_ecb` is never set.
 - Whether the T84A1 wraps exactly its static key is inferred from the logged key tails
-  (2 bytes, two sessions); the comparison runs on the full key. Neither case is verified
-  on hardware.
+  (2 bytes, two sessions); the comparison runs on the full key. None of these cases is
+  verified on hardware.
 
 ### One session per connection **[verified]**
 

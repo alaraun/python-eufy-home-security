@@ -22,6 +22,22 @@ MEDIA_SHAPE_RECORDS = 12
 """Video records per stream whose shape :class:`SessionStats` keeps (diagnostics)."""
 
 
+@dataclass(frozen=True, slots=True)
+class ConnInitShape:
+    """The shape of a station's CONN_INIT reply, refused ones included; no key bytes.
+
+    ``length`` is the payload's length, ``version`` the subheader's byte 0 (8: ECIES,
+    another value: the RSA handshake), ``encryption`` its byte 3 (0: clear), ``cipher_id``
+    the cipher a clear reply names (None for an encrypted one, or a clear one shorter than
+    the id's 4 bytes).
+    """
+
+    length: int
+    version: int
+    encryption: int
+    cipher_id: int | None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionStats:
     """Health counters of one station session, for diagnostics.
@@ -157,6 +173,9 @@ class SessionStats:
     for the ECIES handshake, any other value for the legacy RSA one; None before a reply."""
     cipher_id: int | None = None
     """The cipher the station named in its last CONN_INIT reply; None before a reply."""
+    conn_init_reply: ConnInitShape | None = None
+    """The shape of the last CONN_INIT reply the station sent, one the session refused
+    (longer than ``CONN_INIT_MAX_LEN``) included; None before a reply."""
     static_key_session: bool = False
     """Whether the current RSA session runs under the static key
     (:attr:`StationSession.static_key_session`)."""

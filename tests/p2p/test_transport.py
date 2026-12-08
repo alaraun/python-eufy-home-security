@@ -151,6 +151,23 @@ def test_the_same_host_from_another_port_is_dropped_after_pinning() -> None:
     assert transport.is_acked(0, sent)
 
 
+@pytest.mark.parametrize(
+    ("msg_type", "name"), [(MsgType.P2P_RDY, "P2P_RDY"), (0x77, "0x77")], ids=["known", "unknown"]
+)
+def test_a_wrong_port_drop_names_the_message_type(
+    caplog: pytest.LogCaptureFixture, msg_type: int, name: str
+) -> None:
+    """The drop's debug line names the PPPP message type (its name, else its hex value)."""
+    caplog.set_level(logging.DEBUG, logger=transport_module.__name__)
+    transport = make_transport()
+    transport._peer = PEER
+    transport.datagram_received(encode_packet(msg_type, b"\x00" * 8), (PEER[0], PEER[1] + 1))
+    lines = [r.getMessage() for r in caplog.records if "dropping a" in r.getMessage()]
+    assert lines == [
+        f"dropping a {name} datagram from {PEER[0]}:{PEER[1] + 1} (session peer port {PEER[1]})"
+    ]
+
+
 def test_acknowledgements_are_bounded_oldest_first_and_cleared_on_resend() -> None:
     transport = make_transport()
     transport._peer = PEER  # no socket: sends go nowhere, the bookkeeping still runs

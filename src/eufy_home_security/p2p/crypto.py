@@ -32,7 +32,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..exceptions import CipherUnusableError, HandshakeError, ProtocolError
+from ..exceptions import (
+    CipherUnusableError,
+    HandshakeError,
+    ProtocolError,
+    UnsupportedConnInitError,
+)
 
 #: Fixed GCM additional-authenticated-data.
 GCM_AAD = b"eufy security"
@@ -279,19 +284,27 @@ def parse_conn_init(payload: bytes, subheader: bytes, static_key: bytes) -> Conn
     """The version, cipher id and key material of a CONN_INIT reply.
 
     Encryption type 0 (subheader byte 3) is clear; any other is AES-128-ECB under the
-    static key over whole blocks, the payload zero-filled to the last one. Raises :class:`HandshakeError` when no cipher id fits.
+    static key over whole blocks, the payload zero-filled to the last one. The reply is read
+    at any length, as the eufy app reads it. Raises :class:`UnsupportedConnInitError` for a
+    payload without a whole cipher id, :class:`HandshakeError` for one that does not decrypt.
     """
     if len(subheader) < 4:
         raise HandshakeError("CONN_INIT reply without a subheader")
-    if frame_encryption(subheader) == FRAME_PLAIN:
+    encryption = subheader[3]
+    if len(payload) < 4:
+        raise UnsupportedConnInitError(
+            f"CONN_INIT reply of {len(payload)} bytes holds no cipher id",
+            length=len(payload),
+            version=subheader[0],
+            encryption=encryption,
+        )
+    if encryption == FRAME_PLAIN:
         plain = payload
     else:
         try:
             plain = ecb_decrypt(static_key, payload + bytes(-len(payload) % 16))
         except ProtocolError as exc:
             raise HandshakeError(f"CONN_INIT ECB decrypt failed: {exc}") from exc
-    if len(plain) < 4:
-        raise HandshakeError("CONN_INIT payload too short for a cipher id")
     return ConnInit(subheader[0], struct.unpack_from("<I", plain, 0)[0], plain[4:])
 
 

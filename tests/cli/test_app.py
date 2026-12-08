@@ -32,6 +32,7 @@ from eufy_home_security.exceptions import (
     SessionRejectedError,
     SessionReplacedError,
     StationUnreachableError,
+    UnsupportedConnInitError,
     UnsupportedError,
 )
 
@@ -67,6 +68,10 @@ def restore_logging() -> Iterator[None]:
         (CommunicationError("down"), "network error: down"),
         (CipherUnusableError("not a key", cipher_id=98), "station firmware update"),
         (HandshakeError("bad key"), "re-paired"),
+        (
+            UnsupportedConnInitError("3 bytes", length=3, version=1, encryption=0),
+            "does not read yet: 3 bytes. No key fetch or retry changes it",
+        ),
         (ProtocolError("garbled"), "-vv"),
         (UnsupportedError("no"), "not supported: no"),
         (InviteCodeError("wrong code", missing=False), "ask the inviter for the invitation's code"),
