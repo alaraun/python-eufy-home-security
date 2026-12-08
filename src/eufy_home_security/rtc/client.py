@@ -3,7 +3,9 @@
 :class:`SignalingClient` runs the signaling half of a station's WebRTC session:
 
 1. DISCOVER to the station's signaling host (UDP 5062): the answer names the server
-   to log in to (an IPv4 address, or the host itself).
+   to log in to (an IPv4 address, or the host itself) and backup servers
+   (:attr:`SignalingClient.discovered`); :meth:`SignalingClient.switch_server` logs in to
+   another one.
 2. LOGIN: a request with an empty body draws a 401 challenge carrying the server's
    public key; the second request seals a fresh session key with it and proves the
    station identity; the 200 carries the client's contact id. A stored
@@ -177,6 +179,14 @@ class _Endpoint(asyncio.DatagramProtocol):
             self.transport.close()
 
 
+def _is_ipv4(address: str) -> bool:
+    try:
+        ipaddress.IPv4Address(address)
+    except ValueError:
+        return False
+    return True
+
+
 def _ipv4(address: str) -> str:
     """``address`` when it is an IPv4 literal; :class:`~.exceptions.ProtocolError` else
     (a host name would need a DNS lookup on the event loop)."""
@@ -224,6 +234,9 @@ class SignalingClient:
         self.dynamic_id = self._rng.getrandbits(30)
         """The client's ``eufy_client_dynamic_id``, fixed for its lifetime."""
         self._server = _ipv4(config.signaling_host)
+        self.discovered: tuple[str, ...] = ()
+        """The servers the last DISCOVER answer named (the login server first, then its
+        IPv4 backups), for the session's server pool."""
         self._main: _Endpoint | None = None
         self._private: dict[str, _Endpoint] = {}
         self._pending: dict[tuple[int, int], asyncio.Future[tuple[Header, bytes]]] = {}
@@ -460,17 +473,33 @@ class SignalingClient:
                 continue
             if header.code != ResponseCode.OK:
                 raise SignalingError(f"RTC DISCOVER answered {header.code}", code=header.code)
-            self._server = _ipv4(DiscoverAnswer.decode(body).login_address(host))
+            answer = DiscoverAnswer.decode(body)
+            server = _ipv4(answer.login_address(host))
+            if server != self._server:
+                self._close_tcp()  # the old server's late answers are not read
+            self._server = server
+            backups = (a for a in answer.backups if _is_ipv4(a) and a != self._server)
+            self.discovered = (self._server, *dict.fromkeys(backups))
             _LOGGER.debug("%s: RTC signaling server %s", self._log_name, self._server)
             return self._server
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def login(self, record: QuickLogin | None = None) -> QuickLogin:
+    async def switch_server(self, address: str) -> QuickLogin:
+        """Log in to ``address`` (an IPv4 literal) with the key exchange and use it from
+        then on (:attr:`server`); raises as :meth:`login`. The old server's TCP stream
+        is closed, so its late answers are not read."""
+        self._server = _ipv4(address)
+        self._close_tcp()
+        self._session_key = self._contact_id = None
+        return await self.login(full=True)
+
+    async def login(self, record: QuickLogin | None = None, *, full: bool = False) -> QuickLogin:
         """Log in: a quick login with a usable ``record`` (default: the config's), else
-        the key exchange; returns the record a later client can quick-login with.
-        Raises :class:`~.exceptions.SignalingError` when the server refuses the login,
-        :class:`~.exceptions.DeviceTimeoutError` when every attempt goes unanswered."""
-        stored = record or self._config.quick_login
+        (and with ``full``) the key exchange; returns the record a later client can
+        quick-login with. Raises :class:`~.exceptions.SignalingError` when the server
+        refuses the login, :class:`~.exceptions.DeviceTimeoutError` when every attempt
+        goes unanswered."""
+        stored = None if full else record or self._config.quick_login
         loop = asyncio.get_running_loop()
         began = loop.time()
         try:

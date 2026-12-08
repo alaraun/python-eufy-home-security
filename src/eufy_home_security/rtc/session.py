@@ -17,10 +17,12 @@ the eufy app also offers QUIC. The device's answer picks the transport from both
 :meth:`RtcSession.start` connects once and raises the first attempt's error with nothing
 left running. After that the session reconnects by itself: when the signaling socket
 fails, the call is hung up or the data channel stops, it waits 1 s, closes everything,
-waits 0.5 s and connects again, as the eufy app does; a failed reconnect waits 1.5 s
-for its first three failures, then twice the previous wait, at most 64 s (the library's
-back-off). :meth:`RtcSession.close` stops it. A station's
-:class:`~.link.RtcLink` runs one. See ``docs/protocol/rtc-signaling.md`` § Session.
+waits 0.5 s and connects again, as the eufy app does; a failed reconnect waits 1.5 s for
+its first three failures, then twice the previous wait, at most 64 s (the library's
+back-off). :meth:`RtcSession.close` stops it. A station's :class:`~.link.RtcLink` runs
+one. When the data CALL's server sends no 100 in time, the session fails over to another
+signaling server it learnt or sends DISCOVER again (:mod:`.servers`). See
+``docs/protocol/rtc-signaling.md`` § Session.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from .._logging import LogThrottle, redact_serial
 from ..exceptions import (
@@ -54,6 +56,7 @@ from .data_channel import KcpDataChannel
 from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
 from .media import TurnServer
 from .sdp import CONTENT_IV_LEN, CONTENT_KEY_LEN, SdpInfo, read_pbsdp
+from .servers import Decision, ServerPool
 from .signaling import CallEventKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -160,6 +163,12 @@ class RtcSessionStats:
     """The class name of what ended the last connection or failed the last connect."""
     last_error_code: int | None = None
     """That error's code (a refused CALL's answer code), when it carries one."""
+    servers_known: int = 0
+    """Signaling servers the session can log in to (DISCOVER answers and their backups)."""
+    servers_tried: int = 0
+    """Distinct signaling servers a login succeeded on."""
+    servers_failed: int = 0
+    """Distinct signaling servers marked failed (a data CALL they sent no 100 to)."""
 
 
 def reconnect_delay(failures: int) -> float:
@@ -299,6 +308,7 @@ class RtcSession:
         self._codes: Counter[str] = Counter()
         self._newest: _Attempt | None = None
         self._seconds_to_connect: float | None = None
+        self._servers = ServerPool()
         self._warned = LogThrottle()
         self._log_name = redact_serial(config.station_sn)
 
@@ -356,6 +366,9 @@ class RtcSession:
             seconds_to_connect=self._seconds_to_connect,
             last_error=error,
             last_error_code=code,
+            servers_known=len(self._servers),
+            servers_tried=self._servers.tried,
+            servers_failed=self._servers.failed,
         )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -483,6 +496,9 @@ class RtcSession:
         self._notify(self._on_login, record)
 
     def _server_used(self, record: ServerInfo) -> None:
+        if not record.last_fail_timestamp:
+            now = asyncio.get_running_loop().time()
+            self._servers.logged_in(record.ip, now, record.avg_rtt)
         self._notify(self._on_server_info, record)
 
     def _notify(self, callback: Callable[..., None] | None, *args: object) -> None:
@@ -542,6 +558,7 @@ class RtcSession:
         if record is None or not record.usable(self._clock()):
             self._step(attempt, ConnectStep.DISCOVER)
             await signaling.discover()
+            self._add_servers(signaling.discovered)
         self._step(attempt, ConnectStep.LOGIN)
         await signaling.login(record)
         signaling.start_ping()
@@ -555,9 +572,13 @@ class RtcSession:
             rng=self._rng,
         )
         self._step(attempt, ConnectStep.CALL)
-        call = await signaling.call(CallKind.PRIV1, channel=DATA_CALL_CHANNEL, sdp_info=info)
-        attempt.call = call
-        payload = await call.wait_answer(ANSWER_TIMEOUT)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ANSWER_TIMEOUT
+        call = await self._call(attempt, info, deadline)
+        try:
+            payload = await call.wait_answer(max(0.0, deadline - loop.time()))
+        finally:
+            _note_answer(self._servers, call, loop.time())
         self._step(attempt, ConnectStep.ANSWER, call)
         answer = CallAnswer.parse(payload)
         attempt.answer = answer
@@ -584,6 +605,69 @@ class RtcSession:
         self._spawn(attempt, self._watch(attempt, attempt.channel))
         self._seconds_to_connect = round(asyncio.get_running_loop().time() - attempt.began, 3)
         _LOGGER.debug("%s: RTC data channel up", self._log_name)
+
+    def _add_servers(self, addresses: tuple[str, ...]) -> None:
+        for address in addresses:
+            self._servers.add(address)
+
+    async def _call(self, attempt: _Attempt, info: SdpInfo, deadline: float) -> Call:
+        """Place the data CALL. While its server sends no 100, act as the session's
+        :class:`~.servers.ServerPool` decides: keep waiting (no other server), or hang the
+        CALL up and place it anew on another server or after DISCOVER again. Return the
+        call once one is answered or the next decision would fall after ``deadline``;
+        raises :class:`~.exceptions.DeviceTimeoutError` when moving on outlasts it."""
+        signaling = attempt.signaling
+        loop = asyncio.get_running_loop()
+        call = attempt.call = await self._place(signaling, info)
+        sent = loop.time()
+        while True:
+            at = self._servers.decide_at(sent)
+            if at >= deadline:
+                return call
+            try:
+                async with asyncio.timeout_at(at):
+                    await call.answered.wait()
+                return call
+            except TimeoutError:
+                pass
+            failed = signaling.server
+            decision = self._servers.no_trying(failed, self._config.signaling_host, loop.time())
+            _LOGGER.debug(
+                "%s: RTC CALL got no 100 (%d in a row): %s, %d of %d servers failed",
+                self._log_name,
+                self._servers.rounds,
+                decision.value,
+                self._servers.failed,
+                len(self._servers),
+            )
+            if decision is not Decision.NONE:
+                with contextlib.suppress(SignalingError, OSError):
+                    signaling.hangup(call)
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await self._move(attempt, decision)
+                        call = attempt.call = await self._place(signaling, info)
+                except TimeoutError as exc:
+                    raise DeviceTimeoutError("the RTC data CALL got no answer in time") from exc
+            sent = loop.time()
+
+    @staticmethod
+    async def _place(signaling: SignalingClient, info: SdpInfo) -> Call:
+        return await signaling.call(CallKind.PRIV1, channel=DATA_CALL_CHANNEL, sdp_info=info)
+
+    async def _move(self, attempt: _Attempt, decision: Decision) -> None:
+        """Log in where ``decision`` leads: DISCOVER's answer or the pool's next server."""
+        signaling = attempt.signaling
+        if decision is Decision.REDISCOVER:
+            self._step(attempt, ConnectStep.DISCOVER)
+            await signaling.discover()
+            self._add_servers(signaling.discovered)
+            address = signaling.server
+        else:
+            address = cast("str", self._servers.next_server)
+        self._step(attempt, ConnectStep.LOGIN)
+        await signaling.switch_server(address)
+        self._step(attempt, ConnectStep.CALL)
 
     @staticmethod
     def _spawn(attempt: _Attempt, coro: Any) -> None:
@@ -677,6 +761,15 @@ class RtcSession:
         except Exception as exc:  # a failing close must not keep the sockets open
             _LOGGER.debug("%s: RTC ICE close failed: %s", self._log_name, exc)
         await attempt.signaling.close()  # hangs up the call
+
+
+def _note_answer(servers: ServerPool, call: Call, now: float) -> None:
+    """Tell ``servers`` how ``call`` was answered: its server's 100 shows the server alive
+    and restarts the no-reply wait; the device's 200 alone only restarts the wait."""
+    if ResponseCode.TRYING in call.codes:
+        servers.trying(now)
+    elif ResponseCode.OK in call.codes:
+        servers.answered()
 
 
 def _accepted(call: Call) -> bool:

@@ -334,6 +334,77 @@ async def test_the_rediscover_flag_runs_discover_and_a_quick_login(
     assert fake.of_type(MessageType.LOGIN)[0].header.body_type == codec.BodyType.CONTACT
 
 
+async def test_discover_keeps_the_login_server_and_its_ipv4_backups(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    fake.saddrs = ["192.0.2.7", "sig.example.com", "192.0.2.7", "127.0.0.1", "192.0.2.8"]
+    client = make_client()
+    await client.open()
+    await client.discover()
+    assert client.discovered == ("127.0.0.1", "192.0.2.7", "192.0.2.8")
+
+
+async def test_switch_server_logs_in_on_the_other_server(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    other = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
+    try:
+        first = (await logged_in(make_client)).quick_login()
+        assert first is not None
+        client = make_client(config=rtc_config(quick_login=first))
+        await client.open()
+        await client.login()  # quick, on the first server
+        record = await client.switch_server("127.0.0.2")
+        assert client.server == record.server == "127.0.0.2"
+        bodies = [r.header.body_type for r in other.of_type(MessageType.LOGIN)]
+        assert codec.BodyType.KEY_EXCHANGE in bodies  # a full login, not the old record's
+        assert other.sessions[record.contact_id] == record.session_key != first.session_key
+    finally:
+        await other.close()
+
+
+@pytest.mark.parametrize(
+    ("move", "read"), [("switch", False), ("discover", False), ("discover-same", True)]
+)
+async def test_moving_to_another_server_stops_reading_the_old_ones_tcp_stream(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+    move: str,
+    read: bool,
+) -> None:
+    monkeypatch.setattr(client_mod, "CALL_REPLY_TIMEOUT", 0.05)
+    monkeypatch.setattr(client_mod, "WAKE_ATTEMPTS", 1)
+    held: list[tuple[Header, codec.CallBody, str, Any]] = []
+    monkeypatch.setattr(
+        fake,
+        "_call",
+        lambda header, body, item, reply: held.append((header, body, item.via, reply)),
+    )
+    other = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
+    try:
+        client = await logged_in(make_client)
+        call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+        await until(lambda: any(via == "tcp" for _, _, via, _ in held))
+        if move == "switch":
+            await client.switch_server("127.0.0.2")
+        else:
+            fake.server_addr = "127.0.0.2" if move == "discover" else "self"
+            await client.discover()
+        header, late, _, reply = next(h for h in held if h[2] == "tcp")
+        # the old server's late 100, readable with any key (no attachment)
+        reply(
+            header.response(100), codec.CallBody(late.channel, late.uuid, late.contact_id).encode()
+        )
+        if read:
+            await until(call.answered.is_set)
+        else:
+            await asyncio.sleep(0.2)
+            assert not call.answered.is_set()
+    finally:
+        await other.close()
+
+
 def _responses(fake: FakeRtcServer, mtype: int) -> list[Any]:
     return [r for r in fake.of_type(mtype) if r.header.is_response]
 
