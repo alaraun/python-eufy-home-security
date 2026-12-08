@@ -1091,6 +1091,7 @@ class StationSession:
             device_pings_received=self._health.device_pings,
             device_pings_answered=self._health.device_ping_answers,
             device_ping_answers_failed=self._health.device_ping_failures,
+            rtc=link.rtc,
         )
 
     # ── lifecycle ────────────────────────────────────────────────────────────

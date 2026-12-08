@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
@@ -41,6 +42,31 @@ MAX_REMOTE_CANDIDATES: Final = 16
 
 #: aioice's own bound on gathering STUN and TURN candidates, in seconds.
 AIOICE_GATHER_TIMEOUT: Final = 5.0
+
+_CANDIDATE_TYPE: Final = re.compile(r"\btyp\s+([A-Za-z]+)")
+#: The candidate types :func:`candidate_type` names; any other reads ``other``.
+CANDIDATE_TYPES: Final = frozenset({"host", "srflx", "prflx", "relay"})
+
+
+def candidate_type(line: str) -> str:
+    """The ICE type an ICE candidate line names (one of :data:`CANDIDATE_TYPES`, lower
+    case); ``other`` for any other text or none, so the peer's own words never pass."""
+    found = _CANDIDATE_TYPE.search(line)
+    if found and (kind := found.group(1).lower()) in CANDIDATE_TYPES:
+        return kind
+    return "other"
+
+
+def selected_pair_of(agent: object) -> tuple[str, str] | None:
+    """The candidate types of ``agent``'s selected pair, local first, when the agent
+    reports one (:meth:`IceTransport.selected_pair`); None otherwise."""
+    selected = getattr(agent, "selected_pair", None)
+    if not callable(selected):
+        return None
+    pair = selected()
+    if isinstance(pair, tuple) and len(pair) == len(("local", "remote")):
+        return str(pair[0]), str(pair[1])
+    return None
 
 
 def require_aioice() -> Any:

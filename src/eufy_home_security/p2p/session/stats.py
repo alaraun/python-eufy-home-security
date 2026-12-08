@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from ...devices.live_view import LensReport
 from ..media import MediaRecordShape, VideoCodec
@@ -217,6 +218,10 @@ class SessionStats:
     """The lens list of each camera sent a layout (a HomeBase 3's multi-camera open), by
     channel in channel order: count and source (:class:`~...devices.live_view.LensReport`).
     Filled by ``Station.stats()``; empty from the session alone."""
+    rtc: Mapping[str, Any] | None = None
+    """A WebRTC station's connect record (``rtc.session.RtcSessionStats`` as a dict:
+    connects, the steps the newest one reached, answer codes, candidate types, selected
+    pair, time to connect, last error class and code); None on P2P."""
 
 
 class MediaCounters:

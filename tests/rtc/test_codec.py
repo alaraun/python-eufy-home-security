@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import struct
 
@@ -203,6 +204,13 @@ def test_discover_answer_names_the_login_server() -> None:
         DiscoverAnswer.decode(b'{"server_addr": "self"}').login_address("203.0.113.1")
         == "203.0.113.1"
     )
+
+
+def test_discover_answer_takes_the_first_backups_up_to_its_bound() -> None:
+    addrs = [f"198.51.100.{n}" for n in range(codec.MAX_BACKUPS + 2)]
+    answer = DiscoverAnswer.decode(json.dumps({"saddrs": [7, *addrs]}).encode())
+    assert answer.backups == tuple(addrs[: codec.MAX_BACKUPS])
+    assert codec.MAX_BACKUPS == 16
 
 
 def test_json_text_refuses_non_objects() -> None:

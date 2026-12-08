@@ -23,15 +23,18 @@ every message (:attr:`FakeRtcServer.device_channels`) and records it
 :class:`~.station.FakeStation` answers the commands it receives (parameter dumps,
 settings, arming, history) over the data channel, sealed under the call's media key.
 
-Scripts: ``call_reply`` (``answer``, ``trying``, ``busy``, ``hangup``, ``silent``) and
-``kind_replies`` (the same per CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
-``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
-``ice_connects`` False, ``ack_candidates``/``ack_only``, ``pbsdp`` (an answer blob),
-``unasked`` (messages the station sends once its data channel is up, behind the older
-link header with ``device_old_header``), and
-:meth:`~FakeRtcServer.hang_up`, :meth:`~FakeRtcServer.break_link`,
-:meth:`~FakeRtcServer.send_candidate`, :meth:`~FakeRtcServer.send_info` mid-session.
-Synthetic identities only (:data:`~.synthetic.SYNTHETIC`).
+Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
+``hangup``, ``silent``) and ``kind_replies`` (the same per CALL kind), ``answer_extra``,
+``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
+``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``, ``saddrs``
+(the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake on
+another loopback address and the first one's ports to serve one), ``ice_connects``
+False, ``ack_candidates``/``ack_only``, ``pbsdp`` (an answer blob), ``unasked``
+(messages the station sends once its data channel is up, behind the older link header
+with ``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
+:meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
+:meth:`~FakeRtcServer.send_info` mid-session. Synthetic identities only
+(:data:`~.synthetic.SYNTHETIC`).
 """
 
 from __future__ import annotations
@@ -114,6 +117,8 @@ TURN: Final = {
 }
 #: The device's one candidate line, as it sends it.
 DEVICE_CANDIDATE: Final = "a=candidate:1 1 UDP 2130706431 127.0.0.1 9 typ host"
+#: The ``call_reply`` scripts that refuse a CALL, and the code each answers.
+CALL_REFUSALS: Final = {"busy": 486, "unavailable": 480}
 #: How often the fake station sends an unacknowledged candidate again.
 CANDIDATE_RESEND: Final = 0.2
 #: The public-key field a string command carries over WebRTC after its P2P body.
@@ -247,6 +252,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """The candidate numbers acknowledged; None: all."""
     server_addr: str = "self"
     """The DISCOVER answer's ``server_addr``."""
+    saddrs: list[str] = field(default_factory=list)
+    """The DISCOVER answer's backup servers."""
     received: list[Received] = field(default_factory=list)
     sessions: dict[str, str] = field(default_factory=dict)
     """Contact id -> session key of every login."""
@@ -278,13 +285,15 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
-    async def start(self) -> FakeRtcServer:
+    async def start(
+        self, host: str = "127.0.0.1", port: int = 0, tcp_port: int = 0
+    ) -> FakeRtcServer:
+        """Listen on ``host`` (a second server: another loopback address, on the first
+        one's ports, as the client reaches every server on the same ports)."""
         loop = asyncio.get_running_loop()
-        transport, _ = await loop.create_datagram_endpoint(
-            lambda: self, local_addr=("127.0.0.1", 0)
-        )
+        transport, _ = await loop.create_datagram_endpoint(lambda: self, local_addr=(host, port))
         self.port = transport.get_extra_info("sockname")[1]
-        self.tcp = await asyncio.start_server(self._tcp_client, "127.0.0.1", 0)
+        self.tcp = await asyncio.start_server(self._tcp_client, host, tcp_port)
         self.tcp_port = self.tcp.sockets[0].getsockname()[1]
         return self
 
@@ -450,7 +459,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             if self.drop_discovers > 0:
                 self.drop_discovers -= 1
                 return
-            answer = {"server_addr": self.server_addr, "timestamp": 1, "saddrs": []}
+            answer = {"server_addr": self.server_addr, "timestamp": 1, "saddrs": self.saddrs}
             reply(header.response(200, body_type=BodyType.JSON), json.dumps(answer).encode())
         elif mtype == MessageType.LOGIN:
             if self.drop_logins > 0:
@@ -526,8 +535,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         script = self.kind_replies.get(_call_kind(payload), self.call_reply)
         if script == "silent":
             return
-        if script == "busy":
-            reply(header.response(486), call.without_attachment().encode())
+        if script in CALL_REFUSALS:
+            reply(header.response(CALL_REFUSALS[script]), call.without_attachment().encode())
             return
         trying = {"turn": self.turn} if self.turn else {}
         reply(

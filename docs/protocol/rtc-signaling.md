@@ -107,7 +107,8 @@ sequence ([Client](#client)).
 
 1. **DISCOVER** to the signaling host, header only. The 200 carries JSON
    `{"server_addr": "<ip>" | "self", "saddrs": [...], "timestamp": n}`: the server to
-   log in to (`DiscoverAnswer`) **[verified]**.
+   log in to (`DiscoverAnswer`) **[verified]** and backup servers, which the eufy app
+   adds to the servers it fails over to **[app]** ([Server failover](#server-failover)).
 2. **LOGIN**, mode 2, empty body: answered **401** with a body that opens to the
    server's public key. The second LOGIN reuses the 401's packet id with a new counter
    and carries body type 4: the fresh session key sealed for the server, then the
@@ -177,7 +178,10 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   keeps a per-station list of them as the eufy app does (a report replaces the record
   with the same address; beyond 8 per server type the slowest is dropped);
 - sends DISCOVER three times, 4 s apart, before giving up, and uses its answer only when
-  it names an IPv4 address (a name would need a DNS lookup on the event loop);
+  it names an IPv4 address (a name would need a DNS lookup on the event loop); the login
+  server and the answer's IPv4 backups are kept as `discovered`;
+- logs in to another server with the key exchange on the session's request
+  (`switch_server`);
 - answers a packet with the re-discover flag with DISCOVER and a quick login;
 - sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
   sleeping device;
@@ -252,6 +256,53 @@ which step an error belongs to; `IceTransport.selected_pair()` names the candida
 of the pair ICE nominated, and each received data-channel message carries its link
 header's length (`LinkMessage.header_len`). `rtc/diagnostics.py` reads them for
 `eufy-security diagnose rtc` ([how-to/diagnose-rtc.md](../how-to/diagnose-rtc.md)).
+
+`stats()` (`RtcSessionStats`) keeps a connect record from the session's creation:
+connects begun and made, the steps the newest connect reached, the data CALLs' answer
+codes (the first 64 answers of each CALL counted by code, at most 16 distinct codes,
+later ones as `other`), the newest connect's candidate types on each side (`host`,
+`srflx`, `prflx`, `relay`, any other as `other`; the device's counted as they arrive,
+also those ICE then rejects), whether its CALL was accepted with a TURN relay (None
+while no 100 or 200 arrived), its selected pair's types, the time the newest successful
+connect took, and the last error's class and code, and how many signaling servers it
+knows, logged in to and marked failed. It holds no address, identifier or key. The
+station link hands it to the station session's `SessionStats.rtc`.
+
+### Server failover
+
+The session keeps the login servers it learns, for its life (`rtc/servers.py`
+`ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones;
+a name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
+server of a quick login. It keeps at most 68 (a library bound; the app keeps every one).
+When the data CALL's server sends no **100** in time, the session acts as the eufy app
+does **[app]**:
+
+- the wait for the 100 is 5 s, then 10 s after one unanswered CALL in a row and 20 s after
+  two or more (never more than 20 s, the data channel's connect window); a 100 or the
+  device's answer resets it. No decision falls within 8 s of a login or a 100 (the server
+  proved alive) or within 3 s of the last switch;
+- the server is marked failed, also when it is the only one, and the next one chosen from
+  the others: one that has not failed within 60 s before one that has; among those, the
+  higher score (a point per 10 s since its last failure, at most 100, plus a quarter of
+  the login round trip's score: 20 up to 10 ms, falling to 15 at 51-100 ms, 10 at 200 ms,
+  5 at 500 ms, 0 beyond), the one learnt first on a tie; among recent failures, the one
+  that failed longest ago, so with every server failed the session goes round them;
+- the client hangs the unanswered CALL up, logs in to the chosen server with the key
+  exchange and places the CALL again there. After 30 s of failures with no login or 100
+  in between (at most once per 30 s), it sends DISCOVER to the signaling host instead,
+  logs in to its answer and places the CALL there, unless the failed server is the host
+  itself. With one server known, this is the only way on: until then the session keeps
+  waiting on its CALL (the app places it anew), so a station whose DISCOVER answer lists
+  no backups discovers again at its third unanswered wait, about 38 s after the login (8
+  s for the login's alive hold, then 10 and 20 s);
+- the answer timeout (60 s from the first CALL) bounds the whole CALL step, the logins
+  and DISCOVER of a switch included: what is still running then fails the connect with
+  `DeviceTimeoutError`. A switch login the server refuses fails the connect at once; the
+  session reconnects as after any failed connect.
+
+The eufy app's score also weighs when a server was last used and a value of its server
+cache; the session does not, and it does not read back the records it reports to
+`on_server_info`.
 
 ## Media plane
 
@@ -442,4 +493,6 @@ station link is declared from the eufy app and not verified on hardware.
 - the source of the command media key (the answer's `sdp_info` content key is inferred);
 - this client and session against hardware (only a probe client has run the sequence);
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
-  runs did).
+  runs did);
+- server failover against hardware, and the app's server-cache terms of the server score
+  (see [Server failover](#server-failover)).

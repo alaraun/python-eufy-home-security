@@ -16,7 +16,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from ipaddress import IPv4Network
@@ -172,6 +172,8 @@ class LinkStats:
     conn_init_version: int | None = None
     cipher_id: int | None = None
     conn_init_reply: ConnInitShape | None = None
+    rtc: Mapping[str, Any] | None = None
+    """A WebRTC link's connect record (``RtcSessionStats`` as a dict); None on P2P."""
 
 
 class StationLink(Protocol):

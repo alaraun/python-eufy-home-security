@@ -22,6 +22,7 @@ implemented. Declared (eufy app); not verified on hardware. See
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import struct
 from collections.abc import Awaitable, Callable, Sequence
@@ -162,8 +163,8 @@ class RtcLink:
         return True
 
     def stats(self) -> LinkStats:
-        """The P2P counters do not apply: all at their defaults."""
-        return LinkStats()
+        """The RTC session's connect record; the P2P counters stay at their defaults."""
+        return LinkStats(rtc=dataclasses.asdict(self._rtc.stats()))
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
