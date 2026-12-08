@@ -345,14 +345,35 @@ for every frame), no additional data, the 16-byte tag after the ciphertext:
 ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), a
 parameter set opened before depacketizing and a keyframe after; the result is the
 `MediaFrame` a P2P live stream yields. Nothing is delivered before the first keyframe; a
-keyframe that does not open, and an H.265 keyframe without its VPS, SPS and PPS in its
-first 1 KiB, is dropped with every frame after it until the next keyframe (as the eufy
-app's receiver does); a parameter set that does not open is dropped. Timestamps are the
-90 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the first frame. Audio and
-FEC packets are counted and dropped: the audio framing is not established. Each kind of
-drop is counted (`ReceiverStats`). The live call that would carry these datagrams (a
-kind-6 CALL, its ICE connection and the live open on it) is not part of the library yet,
-and no media has been received from a device.
+keyframe whose tag does not verify, and an H.265 keyframe without its VPS, SPS and PPS in
+its first 1 KiB, is dropped with every frame after it until the next keyframe (as the eufy
+app's receiver does); a parameter set that does not open is dropped, and so is a frame
+whose RTP time is not after the last one delivered, unless it is a keyframe: that one is
+delivered 1 ms after the last frame and the clock goes on from it, so a sender whose RTP
+time jumps back (a restart, a new SSRC with a lower base) resumes at its next keyframe.
+Timestamps are the 90 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the
+first frame. Audio and FEC packets are counted and dropped: the audio framing is not
+established. Each kind of drop is counted (`ReceiverStats`).
+
+**The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
+station's logged-in signaling client, its channel the camera's, with a fresh `sdp_info`
+(data-channel flag clear); the device's answer gives its ICE credentials and the content
+key and IV of the in-frame layer (16 and 12 characters, else `ProtocolError`); ICE runs as
+the controlled side, candidates going both ways as INFO `{"candidate": ...}` (at most 16
+of the device's taken), within 20 s or `DeviceTimeoutError`. A refusal, an answer that
+does not decode or ICE that does not connect hangs the call up and closes the connection
+before the error is raised. `MediaCall.stream` is the live view
+(`rtc/live_stream.py` `RtcLiveStream`), with the surface of a P2P live stream: iterate it
+for `MediaFrame`s from the first keyframe on; RTCP packets go to the caller's command
+channel; `aclose` (or leaving `async with`) runs the caller's live stop, then hangs the
+call up and closes the connection, once, a failed stop logged rather than raised. It
+raises `DeviceTimeoutError` when no media arrives within 20 s, `ProtocolError` when media
+arrives but no keyframe decodes in that time, `CommunicationError` when the connection is
+lost or the device hangs up (after the frames already queued), and ends after 10 s
+without a frame; a reader that lets 250 frames pile up loses video to the next keyframe.
+Who places the call and sends the live open on it (the station's `Station.async_open_live`
+for a device the eufy app streams over WebRTC) is not wired yet, and no media has been
+received from a device.
 
 ## Command encryption
 
@@ -515,9 +536,11 @@ station link is declared from the eufy app and not verified on hardware.
 
 ## Open
 
-- the live call (a kind-6 CALL, its ICE connection, the live open on it) and media from a
-  device: SRTP, the in-frame decryption and the receiver are built from the eufy app but
-  have never run against a device;
+- the live call and its media against a device: the kind-6 CALL, ICE, SRTP, the in-frame
+  decryption and the stream are built from the eufy app but have never run against one;
+  the live open on the call and its use by `Station.async_open_live` are not built;
+- which channel number the kind-6 CALL names for a camera behind a station, and whether
+  it carries a `boot_action`;
 - the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
   and body, a notification over the data channel, which stations send their frames
   clear;
