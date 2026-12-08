@@ -13,6 +13,7 @@ import eufy_home_security
 import eufy_home_security.cloud
 import eufy_home_security.p2p.clip
 from eufy_home_security import _lazy
+from eufy_home_security.p2p.session import media_stream
 
 HEAVY = ("aiohttp", "firebase_messaging", "cryptography")
 # The P2P session legitimately needs cryptography, but never the network stack: a
@@ -200,3 +201,9 @@ def test_the_clip_section_types_are_exported_from_the_root() -> None:
     for name in ("ClipSection", "SectionCallback"):
         assert getattr(eufy_home_security, name) is getattr(eufy_home_security.p2p.clip, name)
         assert name in eufy_home_security.__all__
+
+
+def test_the_live_stream_protocol_is_exported_from_the_root() -> None:
+    """``async_open_live``'s return type, for a consumer's type hints."""
+    assert eufy_home_security.LiveStream is media_stream.LiveStream
+    assert "LiveStream" in eufy_home_security.__all__

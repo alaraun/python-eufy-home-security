@@ -2388,8 +2388,12 @@ the station and the firmware as well as the model: a Wi-Fi camera linked to a Ho
 is opened differently from the same camera on its own, the library implements only some
 of those opens, and the app streams some devices over WebRTC from a firmware on (most
 T8170 units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates
-the rule), which the library does not implement. Grade and refusal are one decision:
-wherever an open raises
+the rule), which the library does not implement, except the live view of a camera behind
+a HomeBase 3 or T8025 whose handler sends its open and stop on the WebRTC live call: with
+`EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
+`async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
+`MediaStream`; type hints take `LiveStream`, the protocol both satisfy). Grade and
+refusal are one decision: wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
 hardware does not override it. The grades read the firmware of the device list last

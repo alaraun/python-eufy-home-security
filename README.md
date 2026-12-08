@@ -119,7 +119,11 @@ prompt. Every command is in [the CLI reference](https://github.com/alaraun/pytho
 Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040)? With
 the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its commands, settings,
 guard mode, parameters, history and events over the library's WebRTC link: declared from the eufy
-app, not verified on hardware, no media yet. The read-only `eufy-security diagnose rtc`
+app, not verified on hardware, no media yet. A camera the eufy app streams over WebRTC
+behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on HomeBase 3 firmware 3.7.4.3 to
+4.1.9.999, for example) opens its live view over a WebRTC live call with the same opt-in,
+where the library sends its handler's open and stop there (declared, not verified on
+hardware; `station.live_support` says which). The read-only `eufy-security diagnose rtc`
 helps build its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).
 

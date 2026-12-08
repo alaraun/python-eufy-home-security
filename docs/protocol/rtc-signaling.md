@@ -371,9 +371,49 @@ raises `DeviceTimeoutError` when no media arrives within 20 s, `ProtocolError` w
 arrives but no keyframe decodes in that time, `CommunicationError` when the connection is
 lost or the device hangs up (after the frames already queued), and ends after 10 s
 without a frame; a reader that lets 250 frames pile up loses video to the next keyframe.
-Who places the call and sends the live open on it (the station's `Station.async_open_live`
-for a device the eufy app streams over WebRTC) is not wired yet, and no media has been
-received from a device.
+No media has been received from a device yet.
+
+## Live view **[app]**
+
+A device the eufy app streams over WebRTC behind a P2P station (a HomeBase 3 or T8025
+in its WebRTC firmware window, see [media.md § WebRTC or
+P2P](media.md#webrtc-or-p2p-declared-eufy-app)) is opened by `Station.async_open_live`
+on a live call when the consumer opts in (`EufySecurity(..., rtc=True)` and the `rtc`
+extra; `rtc/live_call.py` `RtcLiveOpener`):
+
+- **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
+  client per station shared by its live calls (quick login while the record is good, else
+  DISCOVER first), closed with the last stream.
+- **Open and stop**: the device's own handler's `open_live_stream` and
+  `close_live_stream`, as run under the WebRTC player's input (stream type 2,
+  `extValue` 1000, the view's fields, no media key, the station's message id 1 to 255
+  then 1). Which products send both on the live call, and in which form the library
+  builds them, is generated data (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`,
+  `LIVE_STOP_RTC`): where the handler routes either over the data channel, or sends a
+  form the library does not build, the device keeps its `UNKNOWN` grade and its refusal.
+- **Command route**: each command is an XZYH frame, subheader `01 00 <channel> 00 00 00`,
+  sealed under the media key of the device's answer ([Command
+  encryption](#command-encryption); a body-less one goes clear), sent as one DATA frame of
+  the [command channel](#command-channel) in an `AZWC`/0 RTCP APP packet with the client's
+  audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers
+  with a DATA frame of its own: an XZYH frame of the command's type whose body starts with
+  the `int32le` result (an empty body 0), read in clear whatever its header says, as the
+  eufy app reads it. Only that answer completes the command: no answer within 15 s (the
+  handler's open timeout) raises `DeviceTimeoutError`, a non-zero result the typed command
+  error (`CommandRejectedError`), and the call is hung up without a stop. A HomeBase 3
+  acknowledges the DATA and answers a live open as DATA **[verified]**; an open that
+  succeeds has not been seen.
+- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
+  P2P `MediaStream` is). Closing it sends the stop on the same route while the
+  connection is still read, waits at most 5 s for its answer (a library bound), then
+  hangs up. The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
+  the firmware, as the app's player decides it.
+
+Not established: the CALL's channel for a camera behind a station (the camera's channel
+is sent), the station message id's first value after an app start, and whether a
+station other than those four seals the frames on its firmware. `wait`, `preset` and the
+media key of `async_open_live` do not apply to a live call (`preset` raises
+`UnsupportedError`), and the live image (`ImageSource.LIVE`) is not taken from it yet.
 
 ## Command encryption
 
@@ -466,8 +506,9 @@ supervisor) is the same as over P2P; only the link differs:
   string command (1132, 1215-1217, 1414) carries a 128-byte public-key field after its P2P
   body, zero-filled; a recording's playback (1025) raises `UnsupportedError`. The other
   route, commands carried in RTCP APP packets on the media call
-  ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
-  implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
+  ([Command channel](#command-channel)), raises `UnsupportedError`: this link places no
+  media call (a live call is opened only for a device behind a P2P station, [Live
+  view](#live-view-app)). Each command is sent once (KCP retransmits); the P2P resend of a command
   with neither a receipt nor an ACK does not apply.
 - **scalar settings** (the four scalar forms of [commands.md § Frame
   forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each

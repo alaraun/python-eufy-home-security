@@ -16,16 +16,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from .._logging import redact_serial
-from ..devices.recipes import LIVE_OPEN_TIMEOUT
-from ..exceptions import SignalingError
+from ..devices.live_open import NVR_OPENS, LiveOpen, LiveStop
+from ..devices.live_view import LiveView, rtc_player_input
+from ..devices.recipes import (
+    LIVE_OPEN_TIMEOUT,
+    close_live_stream,
+    close_live_stream_station,
+    open_live_stream_nvr,
+)
+from ..exceptions import SignalingError, UnsupportedError
+from ..p2p.messages import device_msg
+from ..p2p.session import CommandIdentity
+from ..p2p.xzyh import FrameType
 from .client import SignalingClient
 from .config import QuickLogin, RtcConfig
 from .crypto import RtcSignalingCrypto
@@ -42,6 +53,9 @@ STOP_TIMEOUT: Final = 5.0
 bound; the call is hung up either way)."""
 MAX_MSG_ID: Final = 255
 """The largest message id of a live open; the next one is 1."""
+ENCRYPTING_STATIONS: Final = frozenset({"T8030", "T8025", "T8223", "T8224"})
+"""Station product codes whose live calls carry the in-frame encryption whatever the
+firmware, as the eufy app's player decides it (declared, eufy app)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +64,37 @@ class LiveCommand:
 
     frame_type: int
     body: bytes
+
+
+def rtc_open_command(
+    mode: LiveOpen, channel: int, account_id: str, view: LiveView, msg_id: int
+) -> LiveCommand:
+    """The live open ``mode`` (a multi-camera open, the form the handlers send on a live
+    call) for the camera on ``channel``: the handler's command object built from the
+    WebRTC player's input (:func:`~..devices.live_view.rtc_player_input`), as a 1350
+    frame. Raises :class:`~..exceptions.UnsupportedError` for another open."""
+    if mode not in NVR_OPENS:
+        raise UnsupportedError(f"the {mode.value} live open is not sent on a live call")
+    recipe = open_live_stream_nvr(
+        channel=channel,
+        player=rtc_player_input(account_id=account_id, view=view, msg_id=msg_id),
+        camera_type_from_lens=mode is LiveOpen.NVR_LENS,
+    )
+    body = json.dumps(dict(recipe.params or {}), separators=(",", ":")).encode()
+    return LiveCommand(FrameType.CMD_TRANSFER, body)
+
+
+def rtc_stop_command(stop: LiveStop, channel: int, account_id: str) -> LiveCommand:
+    """The live stop ``stop`` for the camera on ``channel``, as the handler builds it: a
+    bare 1004 naming the channel, or a 1350 command object of cmd 1004 naming it."""
+    if stop is LiveStop.BARE:
+        recipe = close_live_stream()
+        return LiveCommand(recipe.cmd, recipe.plaintext(channel))
+    recipe = close_live_stream_station(channel)
+    body = device_msg(
+        account_id, cast(int, recipe.sub_cmd), dict(recipe.params or {}), channel=channel
+    )
+    return LiveCommand(recipe.cmd, body)
 
 
 async def start_live(
@@ -111,13 +156,16 @@ async def start_live(
 class RtcLiveOpener:
     """Live calls to the cameras behind one station, over the station's WebRTC identity.
 
-    ``ice_factory``, ``signaling_port``, ``tcp_ports``, ``crypto``, ``rng`` and
-    ``heartbeat_interval`` exist for tests. ``on_login`` receives every login record.
+    ``identity`` loads who the station's commands name (its owner's account id goes into
+    the open and stop). ``ice_factory``, ``signaling_port``, ``tcp_ports``, ``crypto``,
+    ``rng`` and ``heartbeat_interval`` exist for tests. ``on_login`` receives every
+    login record.
     """
 
     def __init__(
         self,
         config: RtcConfig,
+        identity: Callable[[], Awaitable[CommandIdentity]],
         *,
         ice_factory: Callable[[], IceAgent] | None = None,
         signaling_port: int | None = None,
@@ -128,6 +176,7 @@ class RtcLiveOpener:
         on_login: Callable[[QuickLogin], None] | None = None,
     ) -> None:
         self._config = config
+        self._identity = identity
         self._ice_factory = ice_factory
         self._port = signaling_port
         self._tcp_ports = tcp_ports
@@ -142,6 +191,11 @@ class RtcLiveOpener:
         self._users = 0
         self._msg_id = 0
         self._log_name = redact_serial(config.station_sn)
+
+    async def account_id(self) -> str:
+        """The station owner's account id the open and stop name (asked on every call;
+        raises what the identity provider raises)."""
+        return (await self._identity()).account_id
 
     def next_msg_id(self) -> int:
         """The next message id of a live open (1 to :data:`MAX_MSG_ID`, then 1)."""
@@ -273,4 +327,11 @@ def _closed(task: asyncio.Task[None]) -> None:
         _LOGGER.debug("closing the RTC live signaling client failed: %r", exc)
 
 
-__all__ = ["LiveCommand", "RtcLiveOpener", "start_live"]
+__all__ = [
+    "ENCRYPTING_STATIONS",
+    "LiveCommand",
+    "RtcLiveOpener",
+    "rtc_open_command",
+    "rtc_stop_command",
+    "start_live",
+]

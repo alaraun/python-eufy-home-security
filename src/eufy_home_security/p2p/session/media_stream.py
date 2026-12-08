@@ -7,9 +7,9 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 
 from ..._logging import LogThrottle, Secret
 from ...exceptions import (
@@ -80,6 +80,39 @@ def wrapped_key(payload: bytes) -> bytes | None:
     body = payload[VIDEO_HEADER_LEN : VIDEO_HEADER_LEN + KEYFRAME_RSA_LEN]
     data_len = int.from_bytes(payload[:4], "little")
     return body if data_len >= KEYFRAME_MIN and len(body) == KEYFRAME_RSA_LEN else None
+
+
+@runtime_checkable
+class LiveStream(Protocol):
+    """A live view, whichever transport carries it: :class:`MediaStream` over P2P,
+    :class:`~...rtc.live_stream.RtcLiveStream` over a WebRTC live call. Iterate it for
+    :class:`~..media.MediaFrame` (codec named, video from a keyframe on), close it with
+    :meth:`aclose` or ``async with``. ``dropped`` counts frames lost to a slow reader,
+    ``skipped`` video frames dropped while waiting for a keyframe."""
+
+    dropped: int
+
+    @property
+    def skipped(self) -> int: ...
+
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def ended(self) -> bool: ...
+
+    @property
+    def end_frame(self) -> bool: ...
+
+    def __aiter__(self) -> AsyncIterator[MediaFrame]: ...
+
+    async def __anext__(self) -> MediaFrame: ...
+
+    async def aclose(self) -> None: ...
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(self, *_exc: object) -> None: ...
 
 
 class MediaStream:

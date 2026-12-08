@@ -92,6 +92,12 @@ class RtcLiveStream:
         """Always False: a live call sends no end frame."""
         return False
 
+    @property
+    def skipped(self) -> int:
+        """Video frames dropped while waiting for a keyframe (before the first one, or
+        after one that did not open)."""
+        return self._receiver.stats.dropped_before_keyframe
+
     async def _read(self) -> None:
         while True:
             try:

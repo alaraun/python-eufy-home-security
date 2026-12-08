@@ -76,6 +76,7 @@ from ..rtc import codec
 from ..rtc.codec import (
     BodyType,
     CallBody,
+    CallKind,
     ContactBody,
     Endpoint,
     Header,
@@ -123,6 +124,8 @@ CALL_REFUSALS: Final = {"busy": 486, "unavailable": 480}
 CANDIDATE_RESEND: Final = 0.2
 #: The public-key field a string command carries over WebRTC after its P2P body.
 STRING_KEY_FIELD_LEN: Final = 128
+#: The CALL kind of a live call.
+LIVE_CALL_KIND: Final = int(CallKind.PRIV_MEDIA)
 
 
 @functools.cache
@@ -271,11 +274,16 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """Packets of the client in a form a station does not take (a header field off)."""
     port: int = 0
     tcp_port: int = 0
+    live_device: Any = None
+    """A :class:`~.rtc_media.FakeLiveDevice` that serves every live call (a kind-6 CALL)
+    once its ICE connects; None: a live call gets the data channel like any other."""
 
     def __post_init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
         self.tcp: asyncio.Server | None = None
         self.client_candidate = asyncio.Event()
+        self.last_call_kind = -1
+        """The kind of the newest CALL received."""
         self._tasks: set[asyncio.Task[None]] = set()
         self._pipes: list[PipeIce] = []
         self._calls: list[tuple[CallBody, Header, tuple[str, int]]] = []
@@ -302,6 +310,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             task.cancel()
         if self._tasks:
             await asyncio.wait(self._tasks)
+        if self.live_device is not None:
+            await self.live_device.close()
         for channel in self.device_channels:
             await channel.close()
         for pipe in self._pipes:
@@ -324,11 +334,21 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         return client
 
     def _attach(self, device: PipeIce) -> None:
+        if self._attach_live(device):
+            return
         channel = KcpDataChannel(
             device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
         )
         self.device_channels.append(channel)
         self._spawn(self._echo(channel))
+
+    def _attach_live(self, device: PipeIce) -> bool:
+        """Hand the device end of a live call to :attr:`live_device`; False for any
+        other call."""
+        if self.live_device is None or self.last_call_kind != LIVE_CALL_KIND:
+            return False
+        self.live_device.attach(device)
+        return True
 
     async def _echo(self, channel: KcpDataChannel) -> None:
         with contextlib.suppress(CommunicationError):
@@ -532,6 +552,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         if isinstance(raw, str):
             self.call_info = SdpInfo.decode(base64.b64decode(raw))
         self._calls.append((call, header, item.addr))
+        self.last_call_kind = _call_kind(payload)
         script = self.kind_replies.get(_call_kind(payload), self.call_reply)
         if script == "silent":
             return
@@ -595,6 +616,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             self.device_acks.add(ack)
             return
         number = payload.get("file_candidate_num")
+        if isinstance(payload.get("candidate"), str):  # a live call's candidate
+            self.client_candidates.append(payload)
+            self.client_candidate.set()
+            return
         if isinstance(number, int) and "file_candidate" in payload:
             self.client_candidates.append(payload)
             self.client_candidate.set()
@@ -694,6 +719,8 @@ class FakeRtcStation(FakeRtcServer):
         return media_key(self.device_info.content_key)
 
     def _attach(self, device: PipeIce) -> None:
+        if self._attach_live(device):
+            return
         channel = KcpDataChannel(
             device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
         )

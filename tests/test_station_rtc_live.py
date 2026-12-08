@@ -1,0 +1,171 @@
+"""A camera the eufy app streams over WebRTC behind a P2P HomeBase 3: live support and the
+live view from ``Station.async_open_live`` over the fake signaling server's live call."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import struct
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+
+from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices.support import Support
+from eufy_home_security.exceptions import CommandRejectedError, UnsupportedError
+from eufy_home_security.p2p.media import VideoCodec
+from eufy_home_security.p2p.session import CommandIdentity, StationSession
+from eufy_home_security.p2p.session.media_stream import LiveStream
+from eufy_home_security.rtc.codec import MessageType
+from eufy_home_security.rtc.live_call import RtcLiveOpener
+from eufy_home_security.rtc.live_stream import RtcLiveStream
+from eufy_home_security.rtc.sdp import SdpInfo
+from eufy_home_security.station import Station
+from eufy_home_security.testing import SYNTHETIC
+from eufy_home_security.testing.rtc import FakeRtcServer, rtc_config
+from eufy_home_security.testing.rtc_media import (
+    MEDIA_IV,
+    MEDIA_KEY,
+    FakeLiveDevice,
+    annex_b,
+    keyframe,
+)
+
+HUB = CloudDevice(
+    device_sn=SYNTHETIC.station_sn,
+    device_type=18,
+    name="Home Base",
+    p2p_did=SYNTHETIC.did,
+    main_sw_version="3.8.7.4",
+)
+DOORBELL = CloudDevice(
+    device_sn="T8215P2000067890", device_type=91, name="Door", station_sn=HUB.device_sn, channel=3
+)
+DEVICE_INFO = SdpInfo(
+    audio_ssrc=0x01020304,
+    video_ssrc=0x05060708,
+    ice_ufrag="dev01",
+    ice_pwd="devpassword0123456789ab",
+    content_key=MEDIA_KEY.decode(),
+    content_iv=MEDIA_IV.decode(),
+)
+
+
+async def identity() -> CommandIdentity:
+    return CommandIdentity(SYNTHETIC.account_id, "user")
+
+
+@pytest.fixture
+async def device() -> FakeLiveDevice:
+    return FakeLiveDevice(VideoCodec.H264)
+
+
+@pytest.fixture
+async def server(device: FakeLiveDevice) -> AsyncIterator[FakeRtcServer]:
+    fake = await FakeRtcServer(device_info=DEVICE_INFO, live_device=device).start()
+    yield fake
+    await fake.close()
+    assert fake.refused == []
+
+
+def hub(server: FakeRtcServer | None, *children: CloudDevice, firmware: str = "3.8.7.4") -> Station:
+    async def credentials(**_: Any) -> Any:
+        raise AssertionError("the P2P session is not used")
+
+    opener = (
+        None
+        if server is None
+        else RtcLiveOpener(
+            rtc_config(),
+            identity,
+            ice_factory=server.ice_factory,
+            signaling_port=server.port,
+            tcp_ports=(server.tcp_port,),
+            heartbeat_interval=0,
+        )
+    )
+    session = StationSession(SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=9)
+    device = dataclasses.replace(HUB, main_sw_version=firmware)
+    return Station(device, session, sub_devices=list(children or (DOORBELL,)), rtc_live=opener)
+
+
+async def test_a_t8215_behind_a_homebase_3_streams_over_its_live_call(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    station = hub(server)
+    evidence = station.live_support(DOORBELL.device_sn)
+    assert evidence.support is Support.DECLARED
+    assert "over WebRTC" in evidence.source
+    assert "nvr open and bare stop" in evidence.source
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DOORBELL.device_sn)
+        assert isinstance(stream, RtcLiveStream)
+        assert isinstance(stream, LiveStream)
+        async with stream:
+            frames = [await anext(stream) for _ in range(3)]
+            assert not device.stopped.is_set()
+        await device.stopped.wait()
+        while not server_hung_up(server):
+            await asyncio.sleep(0.01)
+    assert server.last_call_kind == 6
+    assert frames[0].is_keyframe
+    assert frames[0].data == annex_b(keyframe(VideoCodec.H264, seed=0))
+    assert {f.codec for f in frames} == {VideoCodec.H264}
+    (open_type, open_channel, body), (stop_type, stop_channel, stop) = device.commands
+    assert (open_type, open_channel, stop_type, stop_channel) == (1350, 3, 1004, 3)
+    sent = json.loads(body)
+    assert (sent["cmd"], sent["mChannel"], sent["account_id"]) == (1003, 3, SYNTHETIC.account_id)
+    payload = sent["payload"]
+    assert (payload["streamtype"], payload["extValue"], payload["msg_id"]) == (2, 1000, 1)
+    assert "key" not in payload
+    assert stop == struct.pack("<I", 3)
+    assert device.refused == []
+
+
+def server_hung_up(server: FakeRtcServer) -> bool:
+    return any(r.header.message_type == MessageType.HANGUP for r in server.received)
+
+
+async def test_a_refused_open_raises_and_sends_no_stop(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    device.open_code = -106
+    with pytest.raises(CommandRejectedError):
+        await hub(server).async_open_live(DOORBELL.device_sn)
+    assert [t for t, _, _ in device.commands] == [1350]
+
+
+@pytest.mark.parametrize(
+    ("child", "firmware", "rtc"),
+    [
+        (DOORBELL, "3.8.7.4", False),  # no live-call opener (rtc off or the extra missing)
+        (dataclasses.replace(DOORBELL, device_sn="T8223P2000067890"), "3.8.7.4", True),
+        (dataclasses.replace(DOORBELL, device_sn="T8217P2000067890"), "3.8.7.4", True),
+    ],
+    ids=["no-opener", "data-channel-route", "unbuilt-open"],
+)
+async def test_without_a_live_call_the_open_stays_refused(
+    child: CloudDevice, firmware: str, rtc: bool
+) -> None:
+    station = hub(FakeRtcServer() if rtc else None, child, firmware=firmware)
+    evidence = station.live_support(child.device_sn)
+    assert evidence.support is Support.UNKNOWN
+    assert "over WebRTC, which this library does not implement" in evidence.source
+    with pytest.raises(UnsupportedError):
+        await station.async_open_live(child.device_sn)
+
+
+@pytest.mark.parametrize("firmware", ["3.7.0.0", "4.2.0.0"])
+def test_outside_the_webrtc_window_the_p2p_grade_is_unchanged(firmware: str) -> None:
+    with_rtc = hub(FakeRtcServer(), firmware=firmware)
+    without = hub(None, firmware=firmware)
+    assert not with_rtc.app_uses_webrtc(DOORBELL.device_sn)
+    assert with_rtc.live_support(DOORBELL.device_sn) == without.live_support(DOORBELL.device_sn)
+    assert with_rtc._rtc_route(DOORBELL.device_sn) is None
+
+
+async def test_a_preset_is_refused_on_a_live_call(server: FakeRtcServer) -> None:
+    with pytest.raises((UnsupportedError, ValueError)):
+        await hub(server).async_open_live(DOORBELL.device_sn, preset=1)

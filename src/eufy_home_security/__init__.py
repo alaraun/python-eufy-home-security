@@ -231,6 +231,7 @@ if TYPE_CHECKING:
         STATION_SESSION_LIMIT,
         CommandOutcome,
     )
+    from .p2p.session.media_stream import LiveStream
     from .p2p.session.stats import ConnInitShape, SessionStats
     from .p2p.station_config_codecs import Schedule, ScheduleSlot, Weekday
     from .p2p.storage_info import DiskInfo, EmmcInfo, MediumState, StorageInfo, StorageMedium
@@ -518,6 +519,7 @@ _EXPORTS: dict[str, str] = {
         ),
         "p2p.session",
     ),
+    "LiveStream": "p2p.session.media_stream",
     "SessionStats": "p2p.session.stats",
     "ConnInitShape": "p2p.session.stats",
     **dict.fromkeys(
@@ -690,6 +692,7 @@ __all__ = [
     "Light",
     "LightBrightness",
     "LightColorTemperature",
+    "LiveStream",
     "LiveStreamLimitError",
     "LockNotMovedError",
     "LockReading",
