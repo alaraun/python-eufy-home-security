@@ -179,6 +179,20 @@ uv run python scripts/gen_quick_response.py           # rewrite the table
 uv run python scripts/gen_quick_response.py --check   # compare, write nothing
 ```
 
+The MiniBase Chime table (`devices/_chime_data.py`, read by `devices.chimes`) lists every
+product whose thing description declares the doorbell chime list
+(`device_chime_minibase_chime_setting`) with its limit of enabled chimes, after running
+its handler on sample entries: the entries it sends must be the library's form of each
+(`chimes.handler_entry`), else it stops. The chime screen's rules (ringtones, each chime
+product's volume range and whether the app writes it through its repeater, the chimes a
+doorbell leaves out) come from the private input `app_chime_rules.json` (`--rules`; it sits beside the app labels
+of the inputs table above), extracted from the same app build:
+
+```
+uv run python scripts/gen_chimes.py           # rewrite the table
+uv run python scripts/gen_chimes.py --check   # compare, write nothing
+```
+
 The device-alarm table (`devices/_device_alarm_data.py`: per product whose thing
 description declares `set_alarm_type`, per connect type, the alarm choices the app offers
 and the request its handler sends to start and stop each, read by

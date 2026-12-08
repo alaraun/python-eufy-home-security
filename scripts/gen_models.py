@@ -2273,24 +2273,33 @@ def owner_members(
     screens: Mapping[str, Collection[str | None]],
     context: codec.Context,
     counts: dict[str, int],
+    objects: ObjectRows | None = None,
 ) -> None:
-    """Put the owner's id into each bare JSON-text frame write, whose body is the params as
-    the handler builds them: a member the handler fills from the user id the app's message
-    names becomes ``$account_id``, in the handler's member order. The other runs drive the
-    handler without a user id, so such a member is missing from their templates; the other
-    frame forms carry the account outside the body. A native screen's own form (``screens``,
-    from ``routing.apply``) is sent as the screen builds it and is left as it is."""
+    """Put the owner's id into each write whose body is the params as the handler builds
+    them, a bare JSON-text frame's or a 1350 sub-command's: a member the handler fills from
+    the user id the app's message names becomes ``$account_id``, in the handler's member
+    order. The other runs drive the handler without a user id, so such a member is missing
+    from their templates; the other frame forms carry the account outside the body. An
+    ``object`` setting is driven with the first object the app writes for it (``objects``,
+    :func:`object_sweep`), and its whole-value body (``$v:json``) is spelled member by
+    member to take the owner's member. A native screen's own form (``screens``, from
+    ``routing.apply``) is sent as the screen builds it and is left as it is."""
     domains = {p["identifier"]: codec.domain(p)[1] for p in props}
     asks: list[list[dict[str, Any]]] = []
     requests: list[dict[str, Any]] = []
     for ident, entry in settings.items():
-        templates = _json_text_templates(entry, routes, screens.get(ident, ()))
-        if not templates or not domains.get(ident):
+        templates = _owner_templates(entry, routes, screens.get(ident, ()))
+        rows = (objects or {}).get(ident)
+        if entry.get("kind") == "object":
+            probes = [payload for payload, _ in rows[0]] if rows else []
+        else:
+            probes = list(domains.get(ident) or ())
+        if not templates or not probes:
             continue
         base = {
             "kind": "set",
             "identifier": ident,
-            "payload": domains[ident][0],
+            "payload": probes[0],
             "device": context.device(product_code),
         }
         requests += [base, {**base, "user_id": OWNER_PROBE}]
@@ -2306,6 +2315,8 @@ def owner_members(
             continue
         for template in templates:
             params = template["params"]
+            if params == WHOLE_OBJECT:
+                params = {k: f"$v.{k}:json" for k in plain}
             order = [*named, *(k for k in params if k not in named)]
             template["params"] = {
                 k: ACCOUNT_SLOT if k in owner else params[k]
@@ -2315,11 +2326,16 @@ def owner_members(
         _count(counts, "routing:owner id")
 
 
-def _json_text_templates(
+WHOLE_OBJECT = "$v:json"
+"""An ``object`` write's body that is the whole value."""
+
+
+def _owner_templates(
     entry: Mapping[str, Any], routes: Any, screen: Collection[str | None]
 ) -> list[dict[str, Any]]:
-    """The write templates of a writable setting that go out as a bare JSON-text frame
-    with an object body, except those a native screen sends (``screen``: their
+    """The write templates of a writable setting whose body is the handler's params: a bare
+    JSON-text frame with an object body, or a 1350 sub-command with an object body or an
+    ``object`` value's whole body, except those a native screen sends (``screen``: their
     ``write_table`` keys, None for the ``write``)."""
     if entry.get("access") != "rw":
         return []
@@ -2329,12 +2345,28 @@ def _json_text_templates(
         for key, t in found
         if key not in screen
         and isinstance(t, dict)
-        and "subCmd" not in t
-        and isinstance(t.get("params"), dict)
-        and isinstance(t.get("cmd"), int)
-        and t["cmd"] not in routing.WRAPPERS
-        and routes.forms.get(t["cmd"]) == "json_text"
+        and (_json_text_body(t, routes) or _sub_1350_body(t))
     ]
+
+
+def _json_text_body(template: Mapping[str, Any], routes: Any) -> bool:
+    """A bare JSON-text frame with an object body."""
+    return (
+        "subCmd" not in template
+        and isinstance(template.get("params"), dict)
+        and isinstance(template.get("cmd"), int)
+        and template["cmd"] not in routing.WRAPPERS
+        and routes.forms.get(template["cmd"]) == "json_text"
+    )
+
+
+def _sub_1350_body(template: Mapping[str, Any]) -> bool:
+    """A 1350 sub-command (the wrapper sent as JSON text, ``routing.WRAPPERS``) whose body
+    is an object or an ``object`` value's whole body."""
+    params = template.get("params")
+    return routing.WRAPPERS.get(template.get("cmd")) == "json_text" and (
+        isinstance(params, dict) or params == WHOLE_OBJECT
+    )
 
 
 SPAN_START = "startTime"
@@ -2709,6 +2741,7 @@ def build_context(  # noqa: C901
             screens=screens,
             context=context,
             counts=counts,
+            objects=objects,
         )
     shape_controls(product_code, handler, settings, counts, context, wire=wire)
     joiner.hold_members(product_code, settings, titles, counts)

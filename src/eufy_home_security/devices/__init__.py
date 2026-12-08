@@ -13,6 +13,7 @@ from .capabilities import (
     DeviceProfile,
     profile_for_serial,
 )
+from .chimes import CHIME_TONES, MiniBaseChime, chimes_from
 from .command_types import COMMAND_NAMES, command_name
 from .lights import (
     LAMP_SPECS,
@@ -92,6 +93,7 @@ from .types import (
 
 __all__ = [
     "ALARM_AFFECTING",
+    "CHIME_TONES",
     "COMMAND_NAMES",
     "CROSS_CAMERA_ELIGIBLE_EVIDENCE",
     "CROSS_CAMERA_EXCLUDED_PREFIXES",
@@ -125,6 +127,7 @@ __all__ = [
     "Light",
     "LightBrightness",
     "LightColorTemperature",
+    "MiniBaseChime",
     "ModeTableStorage",
     "PtzAction",
     "Scope",
@@ -140,6 +143,7 @@ __all__ = [
     "Support",
     "WireCommand",
     "WritePath",
+    "chimes_from",
     "command_name",
     "config_support",
     "connects_on_demand",

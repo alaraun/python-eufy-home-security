@@ -414,6 +414,13 @@ class CloudDevice:
         return isinstance(member, Mapping) and bool(member)
 
     @property
+    def mac_address(self) -> str | None:
+        """The device list's ``wifi_mac`` (a chime's MAC, which its doorbell's chime list
+        names); None when the entry has none. Private: keep it out of logs and states."""
+        mac = self.raw.get("wifi_mac")
+        return mac if isinstance(mac, str) else None
+
+    @property
     def account_is_owner(self) -> bool:
         """Whether the logged-in account owns this device rather than being shared it.
 

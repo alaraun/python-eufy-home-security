@@ -438,6 +438,26 @@ tested on hardware unless marked):
   order (`interval` 0 when the entry has none), no `once` list, header channel 255. Each
   member is an integer, as the screen sends it: a digit text or a whole float goes out as
   its number, anything else (a bool, a fraction) is refused before sending.
+- **MiniBase Chime list** (`device_chime_minibase_chime_setting` of T8213, T8214, T8214C,
+  T8215, T8217, T8223, T8224, T8531, T8532, T85M0, T85M1, T85V0; 1350 sub-command 6239):
+  the doorbell's whole list of chime entries beside the owner id,
+  `{"chimes":[{chime_mac, chime_sn, enable, volume, voice_type, is_play,
+  trigger_type}],"encrypt_key":"<owner id>"}`, which the device stores in 6239 (base64 of
+  that JSON). Written only per chime (`Station.async_set_chime_tone`, `_volume`,
+  `_enabled`), as the app's chime screen does after each change of one chime: 6239 is read
+  fresh, the chimes the account owns (by serial: T8023 MiniBase Chime, T8024 Repeater,
+  T8026 Wi-Fi Doorbell Chime 2, T8028 eufy Doorbell Chime mini; a T8215 leaves out the
+  T8028) each keep their stored entry or start as `{enable 0, volume half the range,
+  voice_type 0, is_play 0, trigger_type 1}`, the changed chime takes the change
+  (`voice_type` 0–9, `volume` 1–26, 1–100 on a T8026 or T8028, `enable`; `is_play` = its
+  `enable`), every other entry gets `is_play` 0, stored entries of chimes no longer listed
+  are kept first, and every entry goes out in the handler's form (integers, `trigger_type`
+  1, the order above). A T8026 or T8028 is written to its repeater first, which the
+  library does not send: refused. A T8217 takes at most 7 chimes switched on. When the
+  doorbell answers with a receipt only, the write counts once a fresh 6239 holds an entry
+  for the chime with the written `enable`, `volume` and `voice_type` (in the handler's
+  form; `is_play` is a one-shot the doorbell may clear after playing, and `chime_mac` and
+  `trigger_type` are not compared). The read leaves `encrypt_key` out.
 
 ## Parameter dump **[verified]**
 

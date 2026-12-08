@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import functools
 import json
 import logging
@@ -10,13 +11,14 @@ import operator
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
 from eufy_home_security.devices import model_settings
 from eufy_home_security.devices.model_settings import (
     BATTERY_DEVICE_FLAG,
+    CHIME_SETTING,
     Setting,
     SettingControl,
     SettingKind,
@@ -421,6 +423,92 @@ def test_a_snooze_time_is_written_as_the_app_s_json_text_frame() -> None:
     assert wire.account_members == ("account_id",)
     text = b'{"account_id":"OWNER","snooze_time":1800}'
     assert model_settings.json_frame_text(wire, "OWNER") == text
+
+
+def test_a_1350_body_fills_the_owner_id_where_the_template_names_it() -> None:
+    """A 1350 body member the handler fills from the app's account (a doorbell's chime list
+    ``encrypt_key``) is the owner's id, filled only at send time; the value's own copy of
+    that member is not sent."""
+    template = {
+        "cmd": 1350,
+        "subCmd": 6239,
+        "params": {"chimes": "$v.chimes:json", "encrypt_key": "$account_id"},
+        "update": {"needUpdate": True, "cmd": 6239, "paramValue": "$v:b64json"},
+    }
+    chimes = [{"chime_sn": "T8023P0000000000", "voice_type": 3}]
+    value = {"chimes": chimes, "encrypt_key": "stale"}
+    recipe = model_settings._render(
+        template, value, channel=1, device_sn="T0000CHILDSN0001", station_sn="", params={}
+    )
+    wire = model_settings._classify(template, recipe)
+    assert (wire.path, wire.cmd, wire.account_members) == (
+        WritePath.SUB_1350,
+        6239,
+        ("encrypt_key",),
+    )
+    assert wire.params == {"chimes": chimes, "encrypt_key": model_settings.ACCOUNT_SLOT}
+    assert model_settings.body_with_account(wire, "OWNER") == {
+        "chimes": chimes,
+        "encrypt_key": "OWNER",
+    }
+    assert model_settings.body_with_account(
+        model_settings._classify({"cmd": 1350, "subCmd": 1277, "params": {"night_sion": "$v"}},
+                                 {"cmd": 1350, "subCmd": 1277, "params": {"night_sion": 1}}),
+        "OWNER",
+    ) == {"night_sion": 1}  # fmt: skip
+
+
+_CHIME_ENTRY: dict[str, Any] = {
+    "access": "rw",
+    "control": "object",
+    "kind": "object",
+    "read": {"param": 6239, "map": None},
+    "role": "setting",
+    "section": "doorbell",
+    "structured": True,
+    "write": {
+        "cmd": 1350,
+        "subCmd": 6239,
+        "params": {"chimes": "$v.chimes:json", "encrypt_key": "$account_id"},
+        "update": {"needUpdate": True, "cmd": 6239, "paramValue": "$v:b64json"},
+    },
+}
+
+
+def test_an_object_read_leaves_out_the_members_its_write_fills_with_the_owner_id() -> None:
+    """The doorbell stores the owner id beside its chime list; the value is the list only."""
+    setting = model_settings._build("T8213", "chimes", copy.deepcopy(_CHIME_ENTRY))
+    chimes = [{"chime_sn": "T8023P0000000011", "voice_type": 3}]
+    stored = {"chimes": chimes, "encrypt_key": "OWNER"}
+    raw = base64.b64encode(json.dumps(stored).encode()).decode()
+    assert setting.decode(raw) == {"chimes": chimes}
+    assert setting.decode(json.dumps(stored)) == {"chimes": chimes}
+    other = {**copy.deepcopy(_CHIME_ENTRY), "write": {"cmd": 1350, "subCmd": 6239,
+             "params": {"chimes": "$v.chimes:json", "encrypt_key": "$v.encrypt_key:json"}}}  # fmt: skip
+    assert model_settings._build("T8213", "chimes", other).decode(raw) == stored
+
+
+def test_the_chime_list_is_written_through_the_chime_api_only() -> None:
+    """The generic write refuses the chime list and names the per-chime calls; the chime API
+    renders the generated write all the same."""
+    setting = model_settings._build("T8213", CHIME_SETTING, copy.deepcopy(_CHIME_ENTRY))
+    assert (setting.writable, setting.control) == (False, None)
+    assert "async_set_chime_tone" in (setting.note or "")
+    ctx = model_settings.WriteContext(
+        standalone=False, channel=1, device_sn="T8213P0000000000", station_sn="T8030P0000000000"
+    )
+    with pytest.raises(UnsupportedError):
+        setting.encode({"chimes": []}, ctx)
+    chimes = [{"chime_sn": "T8023P0000000011", "voice_type": 3}]
+    wire = model_settings.typed_write(setting, {"chimes": chimes}, ctx)
+    assert (wire.path, wire.cmd) == (WritePath.SUB_1350, 6239)
+    assert model_settings.body_with_account(wire, "OWNER") == {
+        "chimes": chimes,
+        "encrypt_key": "OWNER",
+    }
+    plain = model_settings._build("T8213", "chimes", copy.deepcopy(_CHIME_ENTRY))
+    with pytest.raises(UnsupportedError):
+        model_settings.typed_write(plain, {"chimes": chimes}, ctx)
 
 
 SCHEDULE_ENTRY = {

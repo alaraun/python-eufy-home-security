@@ -45,7 +45,9 @@ PN = "T9ZZ7"  # a product code named nowhere in the library
 # that carries none. doze (1961) reads its stored end against the clock, so the read depends
 # on the absolute start; nap (1962) reads no 30 min choice from its stored span. glow: 1963,
 # which only a native screen sends, in its own form, though the handler's params name the
-# owner id.
+# owner id. tone: a 1350 body with the owner id beside the value. chimes: an object write on
+# 1350 whose body is the app's list (each entry reshaped) beside the owner id; a scalar
+# payload throws, as the handler reads the list's members.
 HANDLER = """
 function parse(s) { return JSON.parse(s.slice(0, s.lastIndexOf("EOF;"))); }
 const DUR = { "0": 1800, "1": 3600, "-1": 0 };
@@ -75,6 +77,14 @@ module.exports.controlDevice = function (s) {
   } else if (ident === "chirp") {
     p2p = { cmd: 1408, params: { on: v ? 1 : 0 },
             update: { needUpdate: true, cmd: 1408, paramValue: v ? "1" : "0" } };
+  } else if (ident === "tone") {
+    p2p = { cmd: 1350, subCmd: 1964, params: { tone: Number(v), encrypt_key: m.user_id },
+            update: { needUpdate: true, cmd: 1964, paramValue: String(v) } };
+  } else if (ident === "chimes") {
+    const s = { chimes: v.chimes.map((c) => ({ sn: c.sn, tone: Number(c.tone) })),
+                encrypt_key: m.user_id };
+    p2p = { cmd: 1350, subCmd: 1965, params: s,
+            update: { needUpdate: true, cmd: 1965, paramValue: b64(JSON.stringify(s)) } };
   } else if (ident === "ring") {
     p2p = { cmd: 1013, params: { value: Number(v), user: m.user_id },
             update: { needUpdate: true, cmd: 1013, paramValue: String(v) } };
@@ -116,6 +126,11 @@ module.exports.deviceStatus = function (s) {
     if (p.param_type === 1963) out.glow = p.param_value === "1";
     if (p.param_type === 1408) out.chirp = p.param_value === "1";
     if (p.param_type === 1013) out.ring = Number(p.param_value);
+    if (p.param_type === 1964) out.tone = Number(p.param_value);
+    if (p.param_type === 1965) {
+      const t = JSON.parse(Buffer.from(p.param_value, "base64").toString());
+      out.chimes = JSON.stringify(t.chimes);
+    }
   }
   return JSON.stringify({ data: { p2p: out } });
 };
@@ -139,12 +154,21 @@ PROPS = [
     *(_duration_enum(ident) for ident in ("snooze", "pause", "doze", "nap")),
     {"identifier": "chirp", "access_mode": "RW", "data_type": {"type": "bool"}},
     {"identifier": "glow", "access_mode": "RW", "data_type": {"type": "bool"}},
-    {
-        "identifier": "ring",
-        "access_mode": "RW",
-        "data_type": {"type": "int", "specs": {"min": "0", "max": "2", "step": "1"}},
-    },
+    *(
+        {
+            "identifier": ident,
+            "access_mode": "RW",
+            "data_type": {"type": "int", "specs": {"min": "0", "max": "2", "step": "1"}},
+        }
+        for ident in ("ring", "tone")
+    ),
+    {"identifier": "chimes", "access_mode": "RW", "data_type": {"type": "string"}},
 ]
+CHIME_OBJECTS = [
+    {"chimes": [{"sn": "T8023P0000000001", "tone": "3"}]},
+    {"chimes": [{"sn": "T8023P0000000001", "tone": 0}, {"sn": "T8023P0000000002", "tone": "9"}]},
+]
+TITLES = {"object_writes": {"chimes": {"source": "-", "payloads": CHIME_OBJECTS}}}
 
 
 GLOW_SCREEN = {"state": "$v:flag", "account_id": "$account_id"}
@@ -180,7 +204,9 @@ def cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _settings(cache: Path, settings_ui: str) -> dict[str, Any]:
-    doc, _ = gen_models.generate(PN, cache, tree={"settings_ui": settings_ui}, routes=_routes())
+    doc, _ = gen_models.generate(
+        PN, cache, tree={"settings_ui": settings_ui}, titles=TITLES, routes=_routes()
+    )
     return dict(doc["settings"])
 
 
@@ -199,6 +225,42 @@ def test_a_json_text_frame_carries_the_owner_id_the_handler_sets(native: dict[st
     assert list(write["params"]) == ["account_id", "snooze_time"]
     assert write["params"]["account_id"] == model_settings.ACCOUNT_SLOT
     assert "user" not in json.dumps(native["ring"]["write"])
+
+
+def test_a_1350_body_carries_the_owner_id_the_handler_sets(native: dict[str, Any]) -> None:
+    """A 1350 body member that takes the app's user id is the owner-id slot too, in the
+    handler's member order."""
+    write = native["tone"]["write"]
+    assert (write["cmd"], write["subCmd"]) == (1350, 1964)
+    assert list(write["params"]) == ["tone", "encrypt_key"]
+    assert write["params"]["encrypt_key"] == model_settings.ACCOUNT_SLOT
+
+
+def test_an_object_body_beside_the_owner_id_is_written_member_by_member(
+    native: dict[str, Any],
+) -> None:
+    """The app's object written as the handler's body plus the owner id: the body takes
+    the value's members, the owner id its slot, and the stored object reads back."""
+    entry = native["chimes"]
+    assert (entry["kind"], entry["access"], entry["control"]) == ("object", "rw", "object")
+    assert entry["write"] == {
+        "cmd": 1350,
+        "subCmd": 1965,
+        "params": {"chimes": "$v.chimes:json", "encrypt_key": model_settings.ACCOUNT_SLOT},
+        "update": {"needUpdate": True, "cmd": 1965, "paramValue": "$v:b64json"},
+    }
+    assert entry["read"] == {"param": 1965, "map": None}
+    setting = model_settings._build(PN, "chimes", entry)
+    chimes = [{"sn": "T8023P0000000001", "tone": 5}]
+    ctx = model_settings.WriteContext(
+        standalone=False, channel=3, device_sn="T0000CHILDSN0001", station_sn="T0000STATION0001"
+    )
+    wire = setting.encode({"chimes": chimes}, ctx)
+    assert model_settings.body_with_account(wire, "OWNER") == {
+        "chimes": chimes,
+        "encrypt_key": "OWNER",
+    }
+    assert setting.decode(wire.updates[0][1]) == {"chimes": chimes}
 
 
 def test_a_screen_s_json_text_form_keeps_its_own_members(native: dict[str, Any]) -> None:

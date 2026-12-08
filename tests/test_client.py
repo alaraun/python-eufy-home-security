@@ -394,6 +394,21 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         await eufy.async_close()
 
 
+async def test_a_station_finds_a_doorbell_s_chimes_among_the_account_s_listed_devices() -> None:
+    """A built station searches the account's whole device list (another station's devices
+    included), read when asked, so a device a later refresh lists is found too."""
+    cloud = two_stations()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
+        assert {d.device_sn for d in home._account_devices()} == set(eufy.listed_devices)
+        assert len(set(eufy.listed_devices)) > 1 + len(home.sub_devices)
+        cloud.devices.append(camera_device(NEW_CAMERA_SN, channel=1, name="Back"))
+        await eufy.async_refresh_cloud_state()
+        assert NEW_CAMERA_SN in {d.device_sn for d in home._account_devices()}
+        await eufy.async_close()
+
+
 async def test_a_cloud_state_refresh_lists_a_device_before_it_reports_it() -> None:
     """A ``DevicesChanged`` handler of the refresh finds the added device in
     ``listed_devices`` (the order discovery keeps); a device the list adds or drops that no
