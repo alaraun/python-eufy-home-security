@@ -11,12 +11,19 @@ import pytest
 
 from eufy_home_security.exceptions import LiveStreamLimitError, UnsupportedError
 from eufy_home_security.p2p import session as session_module
-from eufy_home_security.p2p.clip import CLIP_CONTENT_TYPE, IncompleteReason, MediaClip
+from eufy_home_security.p2p.clip import CLIP_CONTENT_TYPE, ClipSection, IncompleteReason, MediaClip
+from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.p2p.messages import CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW
 from eufy_home_security.p2p.mpegts import TS_PACKET_LEN
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.station import FakeStation
+from eufy_home_security.testing.station import (
+    MEDIA_FRAME_MS,
+    MEDIA_HEIGHT,
+    MEDIA_SWITCHED_SIZE,
+    MEDIA_WIDTH,
+    FakeStation,
+)
 
 CLIP = "/zx/hdd_data0/Camera00/202610/20261001072414/20261001072414.zxvideo"
 NATIVE_CLIP = "/media/mmcblk0p1/Camera05/20310203112233.dat"
@@ -503,3 +510,40 @@ async def test_a_paced_play_returns_its_session_once_the_station_has_sent_all(
         assert clip.video_frames == 30
     finally:
         await session.async_close()
+
+
+@pytest.mark.parametrize(
+    ("transfer", "kwargs"),
+    [("async_download_recording", {}), ("async_play_recording", {"realtime": False})],
+)
+async def test_a_recording_that_switches_codec_midway_arrives_whole_in_two_sections(
+    station: FakeStation, transfer: str, kwargs: dict[str, object]
+) -> None:
+    """With ``on_section`` the recording goes on past the keyframe of the other codec
+    (H.264 under an HEVC label, at another size): every frame arrives, each section
+    announced first."""
+    station.recording_frames = 16
+    station.recording_codec_switch = 8  # a keyframe (every 4th frame)
+    session = _session(station)
+    seen: list[object] = []
+
+    async def write(chunk: bytes) -> None:
+        seen.append(len(chunk))
+
+    async def on_section(section: ClipSection) -> None:
+        seen.append(section)
+
+    try:
+        await session.async_connect()
+        clip = await getattr(session, transfer)(CLIP, 0, write, on_section=on_section, **kwargs)
+    finally:
+        await session.async_close()
+    assert (clip.video_frames, clip.complete, clip.ended_early) == (16, True, False)
+    assert [(s.codec, s.width, s.height) for s in clip.sections] == [
+        (VideoCodec.HEVC, MEDIA_WIDTH, MEDIA_HEIGHT),
+        (VideoCodec.H264, *MEDIA_SWITCHED_SIZE),
+    ]
+    assert [item for item in seen if isinstance(item, ClipSection)] == list(clip.sections)
+    at = seen.index(clip.sections[1])
+    assert sum(n for n in seen[:at] if isinstance(n, int)) == clip.sections[1].byte_offset
+    assert clip.sections[1].start_s == pytest.approx(8 * MEDIA_FRAME_MS / 1000)

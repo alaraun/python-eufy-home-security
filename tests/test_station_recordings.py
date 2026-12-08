@@ -32,9 +32,15 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.images import ImageSource
 from eufy_home_security.models import E2EKey, E2EKeyType
-from eufy_home_security.p2p.clip import ClipWriter, MediaClip
+from eufy_home_security.p2p.clip import (
+    ClipSection,
+    ClipWriter,
+    IncompleteReason,
+    MediaClip,
+    SectionCallback,
+)
 from eufy_home_security.p2p.did import static_key
-from eufy_home_security.p2p.media import VideoVariant
+from eufy_home_security.p2p.media import VideoCodec, VideoVariant
 from eufy_home_security.p2p.messages import HISTORY_RECORD_COUNTER
 from eufy_home_security.p2p.mpegts import TS_PACKET_LEN
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
@@ -766,6 +772,51 @@ async def test_a_transferred_recording_carries_its_record_and_completeness(
 
 
 @pytest.mark.parametrize("transfer", ["async_download_recording", "async_play_recording"])
+async def test_a_recording_switching_codec_midway_is_whole_with_its_sections_announced(
+    station: Station, fake: FakeStation, today: datetime, transfer: str
+) -> None:
+    """A recording that goes on in H.264 at another size, transferred with ``on_section``:
+    the clip holds every frame the record counts, in two sections, each told to it."""
+    fake.recording_frames = 12
+    fake.recording_codec_switch = 4
+    fake.rows = [_row(today, 7, SYNTHETIC.camera_sn, frame_num=12)]
+    (record,) = await station.async_list_recordings()
+    announced: list[ClipSection] = []
+
+    async def write(_chunk: bytes) -> None:
+        return None
+
+    async def on_section(section: ClipSection) -> None:
+        announced.append(section)
+
+    clip = await getattr(station, transfer)(record, write, on_section=on_section)
+    assert (clip.video_frames, clip.expected_frames, clip.complete) == (12, 12, True)
+    assert [s.codec for s in announced] == [VideoCodec.HEVC, VideoCodec.H264]
+    assert tuple(announced) == clip.sections
+
+
+@pytest.mark.parametrize("transfer", ["async_download_recording", "async_play_recording"])
+async def test_a_recording_switching_codec_without_on_section_is_cut_there(
+    station: Station, fake: FakeStation, today: datetime, transfer: str
+) -> None:
+    """Sections are opt-in: a caller that passes no ``on_section`` gets the clip cut at the
+    keyframe of the other codec, one codec, ``ended_early``."""
+    fake.recording_frames = 12
+    fake.recording_codec_switch = 4
+    fake.rows = [_row(today, 7, SYNTHETIC.camera_sn, frame_num=12)]
+    (record,) = await station.async_list_recordings()
+
+    async def write(_chunk: bytes) -> None:
+        return None
+
+    clip = await getattr(station, transfer)(record, write)
+    assert (clip.video_frames, clip.ended_early, clip.complete) == (4, True, False)
+    assert clip.incomplete_reason is IncompleteReason.ENDED_EARLY
+    assert [s.codec for s in clip.sections] == [VideoCodec.HEVC]
+    assert clip.codec is VideoCodec.HEVC
+
+
+@pytest.mark.parametrize("transfer", ["async_download_recording", "async_play_recording"])
 async def test_a_clip_that_grew_during_its_transfer_is_not_complete(
     station: Station, fake: FakeStation, today: datetime, transfer: str
 ) -> None:
@@ -792,10 +843,18 @@ async def test_a_download_passes_wait_to_the_session(
     waits: list[bool] = []
 
     async def spy(
-        path: str, channel: int, write: ClipWriter, *, wait: bool = True, e2e_key: E2EKey | None
+        path: str,
+        channel: int,
+        write: ClipWriter,
+        *,
+        wait: bool = True,
+        e2e_key: E2EKey | None,
+        on_section: SectionCallback | None,
     ) -> MediaClip:
         waits.append(wait)
-        return await download(path, channel, write, wait=wait, e2e_key=e2e_key)
+        return await download(
+            path, channel, write, wait=wait, e2e_key=e2e_key, on_section=on_section
+        )
 
     async def write(_chunk: bytes) -> None:
         return None
@@ -821,9 +880,18 @@ async def test_a_play_passes_wait_and_realtime_to_the_session(
         wait: bool = True,
         realtime: bool = True,
         e2e_key: E2EKey | None,
+        on_section: SectionCallback | None,
     ) -> MediaClip:
         calls.append((path, channel, wait, realtime))
-        return await play(path, channel, write, wait=wait, realtime=realtime, e2e_key=e2e_key)
+        return await play(
+            path,
+            channel,
+            write,
+            wait=wait,
+            realtime=realtime,
+            e2e_key=e2e_key,
+            on_section=on_section,
+        )
 
     async def write(_chunk: bytes) -> None:
         return None

@@ -2693,7 +2693,7 @@ output; hard-code neither codec anywhere.
 | output | where the codec is | what to do with it |
 |---|---|---|
 | live MPEG-TS (`StreamBroadcast`) | declared in the TS itself | nothing: HLS and go2rtc read it |
-| `MediaClip` (download, capture) | `clip.codec` | MP4 remux: `-tag:v {clip.codec.mp4_tag}` only when it is not None |
+| `MediaClip` (download, capture) | `clip.codec` for a one-section clip, else each section's `codec` (`MediaClip.sections` / `on_section`) | MP4 remux, one per section: `-tag:v {codec.mp4_tag}` only when it is not None |
 | `CameraImage` (trigger frame, live, preset) | `image.codec`, `image.content_type` | JPEG decode: `-f {image.codec}` |
 | `station.async_snapshot`, `async_trigger_frame`, `async_event_trigger_frame` (bytes) | `picture_codec(data)` | as `CameraImage` |
 | `MediaFrame` (a raw `MediaStream`) | `frame.codec` | as the TS muxer does |
@@ -2733,15 +2733,16 @@ record; the library neither asks for nor stores a PIN, so offer no retry. The
 sent (a recording opened by path alone, `async_event_image`'s, fails at its first record).
 See [media.md](../protocol/media.md#end-to-end-encrypted-recordings-app).
 
-`MediaClip`: `video_frames`, `audio_frames`, `keyframes`, `bytes_written`,
-`duration_s` (by the camera's clock), `width`/`height` (the last frame's), `resizes`,
-`codec` (`VideoCodec` the clip carries, None without video; picks the MP4 tag below),
+`MediaClip`: `video_frames`, `audio_frames`, `keyframes`, `bytes_written`, `duration_s`
+(by the camera's clock), `width`/`height` (the last frame's), `resizes`, `codec`
+(`VideoCodec` of the first section, None without video; picks the MP4 tag below),
+`sections` (`ClipSection`s, one per video-codec run with `on_section`; below),
 `started_at` (aware), `device_sn`, `record_id` (downloads), `expected_frames` (the
 record's `frame_num`), `ended_early` (a capture whose stream ended first, or a clip cut
-at a video-codec change), `stopped` (a capture ended by its `stop` event; complete),
-`end_frame` (a 1024 download: whether the station's end-of-download frame ended it; None
-otherwise), `complete`, `incomplete_reason` (`IncompleteReason`, None when complete),
-`content_type`.
+at a video-codec change: a capture, or a recording transferred without `on_section`),
+`stopped` (a capture ended by its `stop` event; complete), `end_frame` (a 1024 download:
+whether the station's end-of-download frame ended it; None otherwise), `complete`,
+`incomplete_reason` (`IncompleteReason`, None when complete), `content_type`.
 
 `complete` is false, with `incomplete_reason`, for a clip cut early (`ended_early`), one
 with fewer video frames than its record's `frame_num` (`missing_frames`), and a download
@@ -2751,6 +2752,23 @@ HomeBase 2) ends on that frame, or after 15 s without data, so a station that pa
 mid-download does not cut the clip short; a HomeBase 3's recordings are played (1025)
 and end on the end-of-playback frame. Store only `complete` clips and download the
 others again later; `ended_early` comes back the same on every try.
+
+**A recording whose video codec changes midway** (recordings of an S4 (T8172) were seen to
+change from HEVC to H.264 midway; stream sizes seen: 2688x3040 HEVC, 960x1080 H.264) is
+cut at the keyframe of the new codec (`ended_early`) unless the caller passes `on_section`
+to `async_play_recording` / `async_download_recording`: then the play and the download go
+on from that keyframe as a new **section**, as the eufy app's player switches its decoder
+there and its download starts a new file. Each section is a transport stream of its own
+(its own PAT/PMT, the PMT version raised by one, continuity counters from 0, the camera's
+clock running on). `on_section` is awaited with a `ClipSection` (`index`, `codec`,
+`width`, `height`, `byte_offset`, `start_s`) before the section's first byte reaches
+`write` (the bytes of the previous section are all written by then), once per section, the
+first included. For a play, start a new demuxer and a new init segment with an
+`EXT-X-DISCONTINUITY` at each section after the first; for a stored clip, write one file
+per section (or split the TS at each `byte_offset`) and remux each with its own section's
+tag (`hvc1` for HEVC only). Every frame of every section counts toward `frame_num`, so
+such a clip is `complete`. The integration gets sections by passing `on_section`; a caller
+that does not keeps the cut.
 
 #### The station's recordings
 
@@ -3012,8 +3030,10 @@ ffmpeg -hide_banner -loglevel error -y -i clip.ts -map 0 -c copy -tag:v hvc1 -mo
 ffmpeg -hide_banner -loglevel error -y -i clip.ts -map 0 -c copy -movflags +faststart -f mp4 clip.mp4
 ```
 
-The camera's frame timing varies (VFR); the MP4 carries it as is. Write to a temporary
-name and rename on success; on a failure keep nothing.
+A clip transferred with `on_section` that holds more than one section is remuxed per
+section, each with its own section's tag (§ Recordings and clips). The camera's frame
+timing varies (VFR); the MP4 carries it as is. Write to a temporary name and rename on
+success; on a failure keep nothing.
 
 **Suggested shape in the integration:**
 

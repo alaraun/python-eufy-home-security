@@ -599,16 +599,25 @@ layer 0, an H.264 SPS or IDR), and falls back to byte 5 when none does
 (`media.picture_codec`); the muxer declares that codec.
 
 A camera can **change codec mid-stream**: a live stream can open with a short picture
-group in one codec and go on in the other, the header byte switching with the picture.
-A transport stream declares its codec once, in its PMT, and consumers do not follow a
-change inside one stream, so a keyframe of another codec than the stream's ends the
-muxed stream there; `StreamBroadcast` starts a new one at that keyframe on the open
-camera stream, kept open for a reconnect only when viewers were attached
-(`ended_by_codec_change`, `docs/how-to/home-assistant.md`). Frames whose header names the
-next codec before its first keyframe are dropped; a keyframe whose NAL units name no codec
-takes its header's codec when that changed. A live capture or a download ends at the
-change (one clip, one codec) and is marked `ended_early`. `SessionStats.media_codec_changes` counts the
-changes as `"hevc->h264"`.
+group in one codec and go on in the other, the header byte switching with the picture. A
+transport stream declares its codec once, in its PMT, and consumers do not follow a change
+inside one stream, so a keyframe of another codec than the stream's ends the muxed stream
+there; `StreamBroadcast` starts a new one at that keyframe on the open camera stream, kept
+open for a reconnect only when viewers were attached (`ended_by_codec_change`,
+`docs/how-to/home-assistant.md`). Frames whose header names the next codec before its
+first keyframe are dropped; a keyframe whose NAL units name no codec takes its header's
+codec when that changed. A live capture ends at the change (one clip, one codec) and is
+marked `ended_early`; so do a stored recording's play and download unless the caller
+passes `on_section`. With it they go on: the keyframe of the new codec starts a new
+**section** of the clip, a transport stream of its own (its own PAT and PMT, the PMT
+version raised by one per section, continuity counters starting again at 0, the same PIDs
+and camera clock), as the eufy app's player switches its decoder at that keyframe and its
+download starts a new file there **[declared: app]**. A reader opens a new demuxer at each
+section. `on_section` gets each `ClipSection` (index, codec, width, height, byte offset,
+start in seconds) before the section's first byte, and `MediaClip.sections` lists them;
+every frame of every section counts toward the record's `frame_num`. Recordings of an S4
+(T8172) were seen to change from HEVC to H.264 midway (stream sizes seen: 2688x3040 HEVC,
+960x1080 H.264). `SessionStats.media_codec_changes` counts the changes as `"hevc->h264"`.
 
 Empty NAL units (a start code followed by another or by the end of the frame) are
 removed before muxing, and a frame left with none is dropped with the video waiting for
