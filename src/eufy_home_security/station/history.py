@@ -13,7 +13,7 @@ from typing import Any, Protocol
 from ..cloud.models import CloudDevice
 from ..events import HistoryRecord, SecurityEvent
 from ..exceptions import EufySecurityError, RecordNotFoundError, UnsupportedError
-from ..p2p.clip import ClipWriter, MediaClip
+from ..p2p.clip import ClipWriter, MediaClip, SectionCallback
 from ..p2p.messages import DB_QUERY_HISTORY, history_query_verb, record_id_day
 from ..p2p.session import StationSession
 from ..recordings import (
@@ -538,22 +538,39 @@ class StationHistory:
         return (current - ended).total_seconds() >= quiet
 
     async def download_recording(
-        self, record: HistoryRecord, write: ClipWriter, *, wait: bool = True
+        self,
+        record: HistoryRecord,
+        write: ClipWriter,
+        *,
+        wait: bool = True,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """See :meth:`Station.async_download_recording`."""
         path, channel = self._recording_of(record)
         clip = await self._station.session.async_download_recording(
-            path, channel, write, wait=wait, e2e_key=record.e2e_key
+            path, channel, write, wait=wait, e2e_key=record.e2e_key, on_section=on_section
         )
         return await self._clip_of(record, clip)
 
     async def play_recording(
-        self, record: HistoryRecord, write: ClipWriter, *, wait: bool = True, realtime: bool = True
+        self,
+        record: HistoryRecord,
+        write: ClipWriter,
+        *,
+        wait: bool = True,
+        realtime: bool = True,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """See :meth:`Station.async_play_recording`."""
         path, channel = self._recording_of(record)
         clip = await self._station.session.async_play_recording(
-            path, channel, write, wait=wait, realtime=realtime, e2e_key=record.e2e_key
+            path,
+            channel,
+            write,
+            wait=wait,
+            realtime=realtime,
+            e2e_key=record.e2e_key,
+            on_section=on_section,
         )
         return await self._clip_of(record, clip)
 

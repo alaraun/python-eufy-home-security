@@ -186,7 +186,7 @@ from ..models import (
     ValueSource,
 )
 from ..network import LanPath, lan_path_for
-from ..p2p.clip import ClipWriter, MediaClip
+from ..p2p.clip import ClipWriter, MediaClip, SectionCallback
 from ..p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
 from ..p2p.media import (
     VIDEO_ENCRYPTED_REASON,
@@ -4832,7 +4832,12 @@ class Station:
         return StationHistory.recording_settled(record, now=now, quiet=quiet)
 
     async def async_download_recording(
-        self, record: HistoryRecord, write: ClipWriter, *, wait: bool = True
+        self,
+        record: HistoryRecord,
+        write: ClipWriter,
+        *,
+        wait: bool = True,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Download a history record's recording as one MPEG-TS clip into ``write``.
 
@@ -4842,6 +4847,14 @@ class Station:
         carries the record's ``started_at``, ``record_id`` and its frame count, so
         :attr:`~..p2p.clip.MediaClip.complete` says whether everything arrived.
 
+        A recording whose video codec changes midway is cut there (``ended_early``)
+        unless ``on_section`` is passed: then the clip goes on as a new section from the
+        keyframe of the other codec, a transport stream of its own, as the app starts a
+        new file there, and ``on_section`` is awaited with each
+        :class:`~..p2p.clip.ClipSection` (codec, size, byte offset) before its first byte
+        reaches ``write``; :attr:`~..p2p.clip.MediaClip.sections` lists them all. Store one
+        file per section (or split the stored clip at each ``byte_offset``).
+
         Raises :class:`~..exceptions.UnsupportedError`, before anything is sent, for a
         record without a valid recording path, of a device not paired here, on a
         standalone device, or on a station whose session carries no media (a WebRTC
@@ -4849,7 +4862,9 @@ class Station:
         budget (with ``wait``, after waiting for a stream to end); otherwise what the
         playback raises.
         """
-        return await self._history.download_recording(record, write, wait=wait)
+        return await self._history.download_recording(
+            record, write, wait=wait, on_section=on_section
+        )
 
     async def async_play_recording(
         self,
@@ -4858,6 +4873,7 @@ class Station:
         *,
         wait: bool = True,
         realtime: bool = True,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Play a history record's recording for a viewer, as MPEG-TS into ``write``.
 
@@ -4870,6 +4886,13 @@ class Station:
         HLS needs it. Cancel the call to stop: the extra session closes and the station
         stops sending. A play never waits for a download of this station.
 
+        With ``on_section`` a video-codec change goes on as a new section, as the app's
+        player switches its decoder there (as for :meth:`async_download_recording`; start
+        a new init segment, an HLS discontinuity, at each section after the first);
+        without it the play ends there.
+
         Raises what :meth:`async_download_recording` raises.
         """
-        return await self._history.play_recording(record, write, wait=wait, realtime=realtime)
+        return await self._history.play_recording(
+            record, write, wait=wait, realtime=realtime, on_section=on_section
+        )

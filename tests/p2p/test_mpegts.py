@@ -37,6 +37,13 @@ def au(body: bytes) -> bytes:
     return b"\x00\x00\x00\x01" + body
 
 
+@pytest.mark.parametrize(("version", "declared"), [(0, 0), (1, 1), (31, 31), (33, 1), (129, 1)])
+def test_the_pmt_carries_its_version_mod_32(version: int, declared: int) -> None:
+    """A clip's later section raises the PMT version; it wraps at 32 (5 bits)."""
+    (pmt,) = packets(TSMuxer(VideoCodec.H264, version=version).pmt())
+    assert pmt[5 + 5] == 0xC1 | (declared << 1), "reserved bits, version, current"
+
+
 def test_pat_and_pmt_are_single_well_formed_packets() -> None:
     mux = TSMuxer()
     pat, pmt = packets(mux.pat()), packets(mux.pmt())

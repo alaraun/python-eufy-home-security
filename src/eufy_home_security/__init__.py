@@ -212,7 +212,14 @@ if TYPE_CHECKING:
         ResizePolicy,
         StreamBroadcast,
     )
-    from .p2p.clip import CLIP_CONTENT_TYPE, ClipWriter, IncompleteReason, MediaClip
+    from .p2p.clip import (
+        CLIP_CONTENT_TYPE,
+        ClipSection,
+        ClipWriter,
+        IncompleteReason,
+        MediaClip,
+        SectionCallback,
+    )
     from .p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
     from .p2p.media import MediaKeyType, Still, StillFormat, VideoCodec, picture_codec
     from .p2p.messages import SOUND_ALARM_SECONDS
@@ -346,7 +353,15 @@ _EXPORTS: dict[str, str] = {
         "p2p.broadcast",
     ),
     **dict.fromkeys(
-        ("CLIP_CONTENT_TYPE", "ClipWriter", "IncompleteReason", "MediaClip"), "p2p.clip"
+        (
+            "CLIP_CONTENT_TYPE",
+            "ClipSection",
+            "ClipWriter",
+            "IncompleteReason",
+            "MediaClip",
+            "SectionCallback",
+        ),
+        "p2p.clip",
     ),
     **dict.fromkeys(("SETTLE_STANDALONE", "SETTLE_STATION"), "p2p.encoder"),
     "SOUND_ALARM_SECONDS": "p2p.messages",
@@ -597,6 +612,7 @@ __all__ = [
     "CipherKeyMissingError",
     "CipherUnavailableError",
     "CipherUnusableError",
+    "ClipSection",
     "ClipWriter",
     "CloudApiError",
     "CloudDevice",
@@ -739,6 +755,7 @@ __all__ = [
     "ResizePolicy",
     "Schedule",
     "ScheduleSlot",
+    "SectionCallback",
     "SecurityEvent",
     "ServedByOtherAccountError",
     "SessionCache",

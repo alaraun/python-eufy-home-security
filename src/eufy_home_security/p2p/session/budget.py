@@ -17,7 +17,7 @@ from ...exceptions import (
     LiveStreamLimitError,
     UnsupportedError,
 )
-from ..clip import ClipWriter, MediaClip, mux_frames
+from ..clip import ClipWriter, MediaClip, SectionCallback, mux_frames
 from ..media import MediaKeyType, MediaKind
 from ..pacing import FramePacer
 from .media_slot import recording_is_native
@@ -248,6 +248,7 @@ class SessionBudget:
         first_frame_timeout: float,
         wait: bool = True,
         e2e_key: E2EKey | None = None,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """See :meth:`StationSession.async_download_recording`."""
         if self._session.standalone:
@@ -264,6 +265,7 @@ class SessionBudget:
                 download=native,
                 first_frame_timeout=first_frame_timeout,
                 wait=wait,
+                on_section=on_section,
             )
 
     async def play_recording(
@@ -276,6 +278,7 @@ class SessionBudget:
         wait: bool = True,
         realtime: bool = True,
         e2e_key: E2EKey | None = None,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """See :meth:`StationSession.async_play_recording`."""
         if self._session.standalone:
@@ -292,6 +295,7 @@ class SessionBudget:
             first_frame_timeout=first_frame_timeout,
             wait=wait,
             realtime=realtime,
+            on_section=on_section,
         )
 
     async def _recording_on_extra(
@@ -305,15 +309,18 @@ class SessionBudget:
         first_frame_timeout: float,
         wait: bool,
         realtime: bool = False,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Mux a stored recording into ``write`` on an extra session, closed after.
 
-        A download writes :data:`~..clip.CLIP_CHUNK_BYTES` chunks. A play writes each
-        frame as it is muxed, read ahead through a :class:`~..pacing.FramePacer` (paced
-        to the stream clock with ``realtime``): per-frame writes would let the stream's
-        queue fill and drop video for a slow writer. The stream ends, and with it the
-        extra session (:meth:`end_extra_live`), once the station has sent the whole
-        recording, while the frames read ahead are still being written.
+        A video-codec change goes on as a new section with ``on_section`` (see
+        :class:`~..clip.ClipSection`) and ends the clip without it. A download writes
+        :data:`~..clip.CLIP_CHUNK_BYTES` chunks. A play writes each frame as it is muxed,
+        read ahead through a :class:`~..pacing.FramePacer` (paced to the stream clock with
+        ``realtime``): per-frame writes would let the stream's queue fill and drop video for
+        a slow writer. The stream ends, and with it the extra session
+        (:meth:`end_extra_live`), once the station has sent the whole recording, while the
+        frames read ahead are still being written.
         """
         extra = cast(BudgetOwner, await self.reserve(first_frame_timeout, wait, slot=False))
         if play:
@@ -332,11 +339,13 @@ class SessionBudget:
                 if play:
                     async with FramePacer(aiter(stream), pace=realtime) as paced:
                         try:
-                            muxer, _ = await mux_frames(paced, write, chunk_bytes=0)
+                            muxer, _ = await mux_frames(
+                                paced, write, chunk_bytes=0, on_section=on_section
+                            )
                         finally:
                             ahead = paced.peak_frames
                 else:
-                    muxer, _ = await mux_frames(aiter(stream), write)
+                    muxer, _ = await mux_frames(aiter(stream), write, on_section=on_section)
             if download:
                 end_frame = stream.end_frame
         finally:

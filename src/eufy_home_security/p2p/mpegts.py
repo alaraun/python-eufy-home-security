@@ -98,7 +98,8 @@ class TSMuxer:
     """Mux Annex-B video frames into MPEG-TS packets.
 
     One instance per stream: it owns the continuity counters and the timestamp state,
-    both of which a decoder checks for gaps.
+    both of which a decoder checks for gaps. ``version`` is the PMT's version number
+    (mod 32); a clip's later section, which declares another codec, raises it.
 
     Not thread-safe and not reentrant; call it from one task.
     """
@@ -113,12 +114,16 @@ class TSMuxer:
         "_pat_cc",
         "_pmt_cc",
         "_previous_pts",
+        "_version",
         "_video_cc",
     )
 
-    def __init__(self, codec: VideoCodec = VideoCodec.HEVC, *, audio: bool = False) -> None:
+    def __init__(
+        self, codec: VideoCodec = VideoCodec.HEVC, *, audio: bool = False, version: int = 0
+    ) -> None:
         self._codec = codec
         self._audio = audio
+        self._version = version % 32
         self._pat_cc = 0
         self._pmt_cc = 0
         self._video_cc = 0
@@ -214,7 +219,7 @@ class TSMuxer:
                     section_length & 0xFF,
                     (_PROGRAM_NUMBER >> 8) & 0xFF,
                     _PROGRAM_NUMBER & 0xFF,
-                    0xC1,  # version 0, current
+                    0xC1 | (self._version << 1),  # version, current
                     0x00,
                     0x00,  # section number, last section number
                     0xE0 | (PCR_PID >> 8),

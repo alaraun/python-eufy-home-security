@@ -102,7 +102,7 @@ from ...models import STATION_CHANNEL, E2EKey, E2EKeyType, GuardMode
 from ...recordings import RecordingRef
 from .._json import json_int
 from ..alarm import ALARM_FRAME_VALUES, AlarmFrame, decode_alarm_frame
-from ..clip import ClipWriter, MediaClip
+from ..clip import ClipWriter, MediaClip, SectionCallback
 from ..crypto import (
     ecb_decrypt,
     frame_encryption,
@@ -2961,6 +2961,7 @@ class StationSession:
         first_frame_timeout: float | None = None,
         wait: bool = True,
         e2e_key: E2EKey | None = None,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Play a stored recording to its end and mux it into one MPEG-TS clip.
 
@@ -2978,7 +2979,11 @@ class StationSession:
         :data:`MEDIA_DOWNLOAD_IDLE_TIMEOUT` without data; the clip's ``end_frame`` says
         which (:attr:`~..clip.MediaClip.incomplete_reason`).
 
-        ``write`` receives the muxed bytes in order (see :mod:`~..clip`). Raises what
+        ``write`` receives the muxed bytes in order (see :mod:`~..clip`). A recording
+        whose video codec changes midway is cut there (``ended_early``) unless
+        ``on_section`` is passed: then it goes on as a new section of the clip, a transport
+        stream of its own, and ``on_section`` is awaited with each section
+        (:class:`~..clip.ClipSection`) before its first byte. Raises what
         :meth:`async_open_recording` raises, and :class:`DeviceTimeoutError` when the
         recording ends before a keyframe; bytes already written stay written. A
         standalone device raises :class:`UnsupportedError` before anything is sent.
@@ -2992,6 +2997,7 @@ class StationSession:
             first_frame_timeout=_or(first_frame_timeout, MEDIA_RECORDING_FIRST_FRAME_TIMEOUT),
             wait=wait,
             e2e_key=e2e_key,
+            on_section=on_section,
         )
 
     async def async_play_recording(
@@ -3004,6 +3010,7 @@ class StationSession:
         wait: bool = True,
         realtime: bool = True,
         e2e_key: E2EKey | None = None,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Play a stored recording for a viewer: MPEG-TS into ``write`` as it arrives.
 
@@ -3018,8 +3025,9 @@ class StationSession:
         sent the whole recording (a station sends faster than realtime), even while
         frames read ahead are still being written. To stop early, cancel the call: the extra session
         closes, which is the only thing that stops a playback. Raises what
-        :meth:`async_download_recording` raises; ``e2e_key`` is as for
-        :meth:`async_open_recording`.
+        :meth:`async_download_recording` raises; ``e2e_key`` and ``on_section`` are as
+        for :meth:`async_download_recording` (with it a codec change goes on as a new
+        section).
         """
         self._require_media("a recording's playback")
         return await self._budget.play_recording(
@@ -3030,6 +3038,7 @@ class StationSession:
             wait=wait,
             realtime=realtime,
             e2e_key=e2e_key,
+            on_section=on_section,
         )
 
     def _send_native_recording(

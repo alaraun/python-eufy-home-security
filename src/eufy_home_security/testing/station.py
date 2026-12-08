@@ -150,6 +150,16 @@ MEDIA_KEYFRAME = b"\x00\x00\x00\x01\x40\x01" + bytes((i * 7) & 0xFF for i in ran
 # Clear HEVC P-frames: a start code + a TRAIL_R NAL header, then the slice.
 MEDIA_PFRAME = b"\x00\x00\x00\x01\x02\x01" + b"P-FRAME!" * 30
 MEDIA_RECORDING_PFRAME = b"\x00\x00\x00\x01\x02\x01" + b"R-FRAME!" * 30
+# Clear H.264: an SPS (nal_ref_idc 1), a PPS and an IDR slice, > 257 bytes; a P slice.
+MEDIA_H264_KEYFRAME = (
+    b"\x00\x00\x00\x01\x27\x4d\x00\x28"
+    + b"\x00\x00\x00\x01\x28\xee\x3c\x80"
+    + b"\x00\x00\x00\x01\x25"
+    + bytes((i * 5) & 0x7F for i in range(380))
+)
+MEDIA_H264_PFRAME = b"\x00\x00\x00\x01\x21\x9a" + b"H-FRAME!" * 30
+MEDIA_SWITCHED_SIZE = (960, 1080)
+"""The picture size of a recording's frames after :attr:`FakeStation.recording_codec_switch`."""
 MEDIA_AUDIO = b"\xff\xf1AAC-FRAME"
 MEDIA_GOP = 4  # a keyframe every this many video frames
 MEDIA_INTERVAL = 0.005
@@ -169,12 +179,19 @@ def media_keyframe(
 
 
 def media_keyframe_parts(
-    public: rsa.RSAPublicKey, aes_key: bytes, parts: int, clear: bytes = MEDIA_KEYFRAME
+    public: rsa.RSAPublicKey,
+    aes_key: bytes,
+    parts: int,
+    clear: bytes = MEDIA_KEYFRAME,
+    *,
+    wrapped: bytes | None = None,
 ) -> list[bytes]:
     """A keyframe split into ``parts`` record bodies as a HomeBase 2 camera sends a large
     one: each part carries the same RSA-wrapped key and marker, then its own first 128
-    bytes under AES-128-ECB and its clear rest."""
-    wrapped = public.encrypt(aes_key, padding.PKCS1v15())
+    bytes under AES-128-ECB and its clear rest. ``wrapped`` reuses a stream's wrap of
+    ``aes_key`` (a stream sends one wrap for all its keyframes)."""
+    if wrapped is None:
+        wrapped = public.encrypt(aes_key, padding.PKCS1v15())
     size = -(-len(clear) // parts)
     bodies = []
     for start in range(0, len(clear), size):
@@ -814,6 +831,11 @@ class FakeStation:
     recording_stops_after: int | None = None
     """A recording stops after this many frames and sends no end frame (a station giving
     up mid-transfer)."""
+    recording_codec_switch: int | None = None
+    """A recording's video goes on in H.264 at :data:`MEDIA_SWITCHED_SIZE` from this many
+    frames on (the next keyframe starts it), its records still labelled HEVC. Recordings of
+    an S4 (T8172) were seen to change from HEVC to H.264 midway (stream sizes seen:
+    2688x3040 HEVC, 960x1080 H.264)."""
     playback_end_cipher: int = FrameCipher.GCM
     """The end-of-playback frame's form: GCM-tagged with the clear 5-byte body, or
     :attr:`FrameCipher.ECB` for one block under the static key (encryption type 1), as a
@@ -2041,8 +2063,9 @@ class FakeStation:
             if self.video_variant is VideoVariant.E2E and self.e2e_cipher_key is not None
             else None
         )
+        stream_key = os.urandom(16)  # one AES key per stream
         keyframes = (
-            media_keyframe_parts(public, os.urandom(16), self.keyframe_parts)
+            media_keyframe_parts(public, stream_key, self.keyframe_parts)
             if public is not None and self.video_variant is VideoVariant.RSA_PREFIX
             else [MEDIA_KEYFRAME]
         )
@@ -2071,6 +2094,20 @@ class FakeStation:
             is_key = sent % MEDIA_GOP == 0
             if is_key and sizes:
                 size = sizes[min(sent // MEDIA_GOP, len(sizes) - 1)]
+            switch = self.recording_codec_switch
+            if count is not None and switch is not None and sent == switch:
+                size, pframe = MEDIA_SWITCHED_SIZE, MEDIA_H264_PFRAME
+                keyframes = (
+                    media_keyframe_parts(
+                        public,
+                        stream_key,
+                        self.keyframe_parts,
+                        MEDIA_H264_KEYFRAME,
+                        wrapped=keyframes[0][: public.key_size // 8],
+                    )
+                    if public is not None and self.video_variant is VideoVariant.RSA_PREFIX
+                    else [MEDIA_H264_KEYFRAME]
+                )
             clock += MEDIA_FRAME_MS
             for body in keyframes if is_key else frame_parts(pframe, self.pframe_parts):
                 self.send_video(
