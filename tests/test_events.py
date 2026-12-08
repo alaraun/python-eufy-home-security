@@ -64,6 +64,7 @@ from eufy_home_security.exceptions import (
     RefreshCooldownError,
     SessionReplacedError,
     StationUnreachableError,
+    UnsupportedConnInitError,
 )
 from eufy_home_security.models import E2EKey, E2EKeyType, FrameCipher, GuardMode
 from eufy_home_security.testing import SYNTHETIC
@@ -97,6 +98,10 @@ def test_push_changed_equality_ignores_the_error() -> None:
         (
             CipherUnusableError("x", cipher_id=40, reason="rsa_unparsable"),
             DisconnectCause.KEY_UNUSABLE,
+        ),
+        (
+            UnsupportedConnInitError("x", length=36, version=8, encryption=0),
+            DisconnectCause.UNSUPPORTED,
         ),
         (RateLimitedError(), DisconnectCause.CREDENTIALS_UNAVAILABLE),
         (RefreshCooldownError(), DisconnectCause.CREDENTIALS_UNAVAILABLE),

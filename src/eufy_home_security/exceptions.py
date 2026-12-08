@@ -552,6 +552,23 @@ class UnsupportedError(EufySecurityError):
     """The device or firmware does not support the requested operation."""
 
 
+class UnsupportedConnInitError(HandshakeError, UnsupportedError):
+    """The station's CONN_INIT reply has a form that cannot carry a session key the
+    library reads: fewer than 4 bytes (no cipher id), or an ECIES (version 8) reply shorter
+    than its key blob.
+
+    Raised at once, without a cipher re-fetch or the stale-key latch: no key can make the
+    reply unwrap. ``length`` is the reply's payload length, ``version`` its subheader byte 0,
+    ``encryption`` its byte 3. See docs/protocol/session-crypto.md.
+    """
+
+    def __init__(self, message: str, *, length: int, version: int, encryption: int) -> None:
+        super().__init__(message)
+        self.length = length
+        self.version = version
+        self.encryption = encryption
+
+
 class ManagedAlarmActiveError(EufySecurityError):
     """A managed alarm already runs on this station; nothing was sent.
 

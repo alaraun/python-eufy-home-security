@@ -97,7 +97,9 @@ async def test_warm_start_needs_no_cloud() -> None:
 - **Station behaviour.** `FakeStation` fields shape it: `params` (the parameter dump),
   `guard_mode`, `schedule_mode` (the slot mode a selected Schedule puts in force),
   `images` (stills by path; a path not in it gets no reply, so the fetch times out, and
-  `image_requests` lists every path asked), `answer_params`, `answer_conn_init`, `params_cipher`, `recording_frames`,
+  `image_requests` lists every path asked), `answer_params`, `answer_conn_init`,
+  `conn_init_payload` (a CONN_INIT reply sent as given, any length), `params_cipher`,
+  `recording_frames`,
   `unhandled_commands` (answered with receipt −108), `playback_end_delay`, `download_end_delay`,
   `download_finish_early`, `recording_pause`, `recording_stops_after`,
   `playback_end_cipher` (`FrameCipher.ECB`: the end frame under the static key, as a

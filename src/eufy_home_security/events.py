@@ -42,6 +42,7 @@ from .exceptions import (
     EufySecurityError,
     HandshakeError,
     RefreshCooldownError,
+    UnsupportedConnInitError,
 )
 from .models import E2EKey, FrameCipher, GuardMode, ValueSource
 from .p2p._json import parse_json
@@ -1407,6 +1408,10 @@ class DisconnectCause(StrEnum):
     The cloud serves the same bytes on every fetch, so the library does not re-fetch it;
     the station is not at fault. Distinct from ``KEY_REJECTED`` (a stale but well-formed
     key)."""
+    UNSUPPORTED = "unsupported"
+    """The station's handshake reply has a form the library does not read
+    (``UnsupportedConnInitError``): no key was fetched, and no key fetch or retry changes
+    it. Distinct from ``KEY_REJECTED`` (a key that did not unwrap)."""
     PROBE_UNANSWERED = "probe_unanswered"
     """The link came up but the parameter probe went unanswered."""
     STATION_CLOSED = "station_closed"
@@ -1433,6 +1438,8 @@ class DisconnectCause(StrEnum):
         """The cause a connection failure maps to; never None (``PROTOCOL`` catches all)."""
         if isinstance(error, CipherUnusableError):
             return cls.KEY_UNUSABLE
+        if isinstance(error, UnsupportedConnInitError):  # a HandshakeError, but no key at fault
+            return cls.UNSUPPORTED
         if isinstance(error, HandshakeError):
             return cls.KEY_REJECTED
         if isinstance(error, CloudError):
