@@ -6,7 +6,8 @@ HomeBase 3 or T8025 in a firmware window (`station.app_uses_webrtc(device_sn)` e
 the app's rule). `eufy_home_security.rtc` holds that path up to a running data channel:
 the signaling wire format and its cryptography, the messages the client sends, the
 private call's `sdp_info`, command encryption, the RTCP APP command channel, the data
-channel's framing over KCP, RTP depacketizing, the asyncio signaling client and
+channel's framing over KCP, RTP depacketizing, SRTP and the in-frame decryption of a
+live call's video ([Media plane](#media-plane)), the asyncio signaling client and
 session that bring a station's data channel up ([Client](#client), [Session](#session)),
 and the station link that runs a station session's commands over that data channel
 ([Station link](#station-link)). These modules carry no public API of their own. A
@@ -318,9 +319,40 @@ Media is RTP H.265 (payload type 97) or H.264 (99), FlexFEC (125), audio on 111 
 H.264 (RFC 6184, single NAL units, STAP-A, FU-A) and H.265 (RFC 7798 without DONL:
 single NAL units, aggregation and fragmentation units) into Annex B access units with a
 keyframe flag; a lost fragment drops its NAL unit, and an access unit whose payloads pass
-4 MiB is dropped whole. No media has been received from a
-device; ICE for a media call, SRTP and the in-frame encryption of parameter sets, IDR
-slices and audio are not part of the library yet.
+4 MiB is dropped whole.
+
+**SRTP** (`rtc/srtp.py`, RFC 3711 `AES_CM_128_HMAC_SHA1_80`) **[app]**: the session keys
+come from the template's master key by the RFC 3711 key derivation (rate 0); a packet's
+payload is AES counter mode, the 10-byte HMAC-SHA1 tag covers the header, the payload and
+the rollover counter. The receiver estimates the rollover counter per SSRC (RFC 3711
+appendix A; at most 16 SSRCs kept) and moves it only for a packet whose tag verifies; a
+packet whose extended index (rollover counter and sequence number) is not above every
+earlier one of its SSRC, a duplicate or a late packet, is dropped as lost. The key is the
+same in every call, so SRTP protects nothing by itself here; the in-frame layer below
+carries the call's own key.
+
+**In-frame encryption** (`rtc/frame_crypto.py`) **[app]**: AES-128-GCM under the content
+key and IV of the device's answer (16 and 12 ASCII bytes used as they are, the IV the same
+for every frame), no additional data, the 16-byte tag after the ciphertext:
+
+| what | scope |
+|---|---|
+| parameter set (H.265 VPS, SPS, PPS; H.264 SPS, PPS), one per RTP payload | the payload from byte 2 to the end; opened only when it can hold a tag (H.265 at least 18 bytes, H.264 more than 18), else taken as it is |
+| keyframe | from two bytes into its first IDR slice (H.265 type 19, H.264 type 5, the latter only at a header offset below 0x3ff) to the end of the access unit, as one message: later slices' start codes lie inside it; a keyframe without such a slice (an H.265 CRA, for example) or shorter than 17 bytes is taken as it is |
+| other video frames | clear |
+
+**Receiving** (`rtc/live_media.py` `RtcMediaReceiver`) **[app]**: per datagram, RTCP is
+ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), a
+parameter set opened before depacketizing and a keyframe after; the result is the
+`MediaFrame` a P2P live stream yields. Nothing is delivered before the first keyframe; a
+keyframe that does not open, and an H.265 keyframe without its VPS, SPS and PPS in its
+first 1 KiB, is dropped with every frame after it until the next keyframe (as the eufy
+app's receiver does); a parameter set that does not open is dropped. Timestamps are the
+90 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the first frame. Audio and
+FEC packets are counted and dropped: the audio framing is not established. Each kind of
+drop is counted (`ReceiverStats`). The live call that would carry these datagrams (a
+kind-6 CALL, its ICE connection and the live open on it) is not part of the library yet,
+and no media has been received from a device.
 
 ## Command encryption
 
@@ -483,8 +515,9 @@ station link is declared from the eufy app and not verified on hardware.
 
 ## Open
 
-- media from a device the station serves over WebRTC (ICE, SDES-SRTP, the in-frame
-  encryption) and a successful live open;
+- the live call (a kind-6 CALL, its ICE connection, the live open on it) and media from a
+  device: SRTP, the in-frame decryption and the receiver are built from the eufy app but
+  have never run against a device;
 - the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
   and body, a notification over the data channel, which stations send their frames
   clear;
