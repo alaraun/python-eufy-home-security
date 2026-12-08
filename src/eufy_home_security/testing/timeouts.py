@@ -38,6 +38,7 @@ SHORT_TIMEOUTS: Final[Mapping[str, tuple[str, Any]]] = {
     "SD_INFO_TIMEOUT": ("p2p.session", 1.0),
     "MEDIA_LIVE_FIRST_FRAME_TIMEOUT": ("p2p.session", 2.0),
     "MEDIA_RECORDING_FIRST_FRAME_TIMEOUT": ("p2p.session", 2.0),
+    "MEDIA_STOP_RECEIPT_WAIT": ("p2p.session", 1.0),
     "READBACK_DELAY": ("station", 0.05),
     "LENS_READ_TIMEOUT": ("station", 0.5),
     "PRESET_STREAM_IDLE_SECONDS": ("station", 1.0),
@@ -56,8 +57,9 @@ SHORT_TIMEOUTS: Final[Mapping[str, tuple[str, Any]]] = {
 
 Left out on purpose: waits whose length is part of what a fake reproduces or a test
 observes (``PARAM_SETTLE``, ``MEDIA_IDLE_TIMEOUT``, ``MEDIA_DOWNLOAD_IDLE_TIMEOUT``,
-``MEDIA_DRAIN_MAX``, the picture-size hold ``SETTLE_STATION``/``SETTLE_STANDALONE``, the
-probe schedule, the reprobe and idle-close delays); set those per test where needed.
+``MEDIA_LIVE_WAIT``, ``MEDIA_LIVE_IDLE_TIMEOUT``, ``MEDIA_DRAIN_MAX``, the picture-size
+hold ``SETTLE_STATION``/``SETTLE_STANDALONE``, the probe schedule, the reprobe and
+idle-close delays); set those per test where needed.
 """
 
 

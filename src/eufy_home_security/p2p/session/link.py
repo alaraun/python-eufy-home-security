@@ -999,6 +999,13 @@ class P2PLink:
             return None
         return due.pop(0)[1]
 
+    def forget_result_due(self, frame_type: int, slot: int) -> None:
+        """Stop awaiting the result of the send under ``slot`` of ``frame_type``: the next
+        result of that type goes to the sends before and after it."""
+        due = self._results_due.get(frame_type)
+        if due:
+            due[:] = [entry for entry in due if entry[1] != slot]
+
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         """The code of a command receipt on the request channel (0) and, on an RSA
         session, the slot of the send it answers; None for any other frame.

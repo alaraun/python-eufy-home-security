@@ -74,12 +74,26 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True, slots=True)
 class MediaWaits:
     """The waits a :class:`MediaSlot` reads, as ``p2p.session`` holds them when asked
-    (``MEDIA_PING_INTERVAL``, ``MEDIA_DRAIN_GAP``, ``MEDIA_DRAIN_MAX``, ``WAKE_BACKOFF``)."""
+    (``MEDIA_PING_INTERVAL``, ``MEDIA_DRAIN_GAP``, ``MEDIA_DRAIN_MAX``, ``WAKE_BACKOFF``,
+    ``MEDIA_LIVE_WAIT``, ``MEDIA_STOP_RECEIPT_WAIT``)."""
 
     ping_interval: float
     drain_gap: float
     drain_max: float
     wake_backoff: tuple[float, ...]
+    live_wait: float
+    stop_receipt_wait: float
+
+
+@dataclass(slots=True)
+class _PendingStop:
+    """A live stop sent and not answered yet: its frame type, its send's result slot on
+    an RSA session (None elsewhere), when it went out and the event its receipt sets."""
+
+    frame_type: int
+    slot: int | None
+    sent_at: float
+    answered: asyncio.Event
 
 
 def recording_is_native(serial: str, path: str) -> bool:
@@ -113,6 +127,10 @@ class MediaSlot:
         self.slot_free = asyncio.Event()
         self.slot_free.set()
         self.pinger: asyncio.Task[None] | None = None
+        self._stop: _PendingStop | None = None
+        """The live stop whose receipt the session's next command waits for."""
+        self._stop_silence_logged = False
+        """Whether a stop without a receipt was logged at INFO (once per session)."""
 
     @property
     def live_channel(self) -> int | None:
@@ -366,6 +384,11 @@ class MediaSlot:
                     stop_body=(None if stop_body is None else lambda: stop_body(creds.account_id)),
                     first_frame_timeout=first_frame_timeout,
                     idle_timeout=idle_timeout,
+                    wait_timeout=(
+                        self._session._media_waits().live_wait
+                        if command == CMD_START_REALTIME_MEDIA
+                        else None
+                    ),
                 )
                 _LOGGER.debug(
                     "%s: opening %s (cmd %d) on channel %d with an %s key",
@@ -498,7 +521,55 @@ class MediaSlot:
             _LOGGER.debug("%s: stopping media (cmd %d)", self._session._log_name, stream.command)
             frame_type, body = stream._stop_body()
             with contextlib.suppress(EufySecurityError):
+                before = self._session._result_slot()
                 self._session._send_secure(body, frame_type=frame_type, dev_type=stream.channel)
+                slot = self._session._result_slot()
+                self._stop = _PendingStop(
+                    frame_type, None if slot == before else slot, time.monotonic(), asyncio.Event()
+                )
+
+    def take_stop_receipt(self, inbound: Inbound) -> None:
+        """Note the receipt of the pending live stop: a receipt of the stop's frame type,
+        on an RSA session the result of the stop's own send."""
+        stop = self._stop
+        if stop is None or inbound.type != stop.frame_type:
+            return
+        if stop.slot is None or inbound.result_slot() == stop.slot:
+            self._stop = None
+            stop.answered.set()
+            _LOGGER.debug(
+                "%s: live stop answered after %.1fs",
+                self._session._log_name,
+                time.monotonic() - stop.sent_at,
+            )
+
+    async def stop_settled(self) -> None:
+        """Wait for the pending live stop's receipt, at most ``MEDIA_STOP_RECEIPT_WAIT``
+        after the stop went out: the next command goes out after it, as the eufy app
+        sends one command to a device at a time. A GCM receipt names no send, so there a
+        late receipt of an earlier command of the stop's frame type also ends the wait.
+        On an RSA session a stop not answered within the wait no longer awaits its result,
+        so the next result of its frame type goes to the next send."""
+        stop = self._stop
+        if stop is None:
+            return
+        remaining = stop.sent_at + self._session._media_waits().stop_receipt_wait - time.monotonic()
+        if remaining > 0:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(remaining):
+                    await stop.answered.wait()
+        if self._stop is stop:
+            self._stop = None
+            if stop.slot is not None:
+                self._session._forget_result_due(stop.frame_type, stop.slot)
+            # INFO once per session: the next command waited the whole wait.
+            first, self._stop_silence_logged = not self._stop_silence_logged, True
+            _LOGGER.log(
+                logging.INFO if first else logging.DEBUG,
+                "%s: no receipt for the live stop within %.1fs; going on",
+                self._session._log_name,
+                time.monotonic() - stop.sent_at,
+            )
 
     def take_reply(self, stream: MediaStream, inbound: Inbound) -> bool:
         """Whether ``inbound`` is the reply to ``stream``'s open (then it is consumed here)."""
@@ -578,6 +649,10 @@ class MediaSlot:
         return True
 
     def fail(self, error: Exception) -> None:
+        """Fail the open stream; a pending live stop is dropped with the link it went on."""
+        stop, self._stop = self._stop, None
+        if stop is not None:
+            stop.answered.set()
         if self.stream is not None:
             self.stream._fail(error)
             self.set_stream(None)
@@ -641,6 +716,10 @@ class SlotOwner(StreamOwner, Protocol):
     async def _e2e_ready(self, key: E2EKey | None) -> None: ...
 
     def _media_waits(self) -> MediaWaits: ...
+
+    def _result_slot(self) -> int: ...
+
+    def _forget_result_due(self, frame_type: int, slot: int) -> None: ...
 
     async def async_connect(self) -> None: ...
 

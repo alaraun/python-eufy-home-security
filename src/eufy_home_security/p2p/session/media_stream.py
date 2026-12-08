@@ -115,7 +115,9 @@ class MediaStream:
     end-of-playback frame (``0x0402`` = 2, after the frames already queued), when a
     download's end-of-download frame (``0x0518``) came and no media followed for the
     session's drain gap, or when it stays quiet for ``idle_timeout`` after a frame (the
-    fallback; the held frame and the frames already queued are delivered first). It
+    fallback; the held frame and the frames already queued are delivered first). With a
+    ``wait_timeout`` (a live stream) a stream quiet that long delivers its held frame and
+    stays open, counted in :attr:`stalls`, until media resumes or ``idle_timeout``. It
     raises when the session is lost, when the station rejects the open, or when no
     keyframe decodes within ``first_frame_timeout``. Closing sends the stop command,
     which only a live stream has.
@@ -131,6 +133,7 @@ class MediaStream:
         stop_body: Callable[[], tuple[int, bytes]] | None,
         first_frame_timeout: float,
         idle_timeout: float,
+        wait_timeout: float | None = None,
     ) -> None:
         self.command = command
         self.channel = channel
@@ -142,11 +145,17 @@ class MediaStream:
         out (not reader lag)."""
         self.other_camera_frames = 0
         """Live frames discarded because they carried another camera's channel."""
+        self.stalls = 0
+        """Times the stream went quiet for ``wait_timeout`` after a frame (a live stream
+        waiting for media), whether media resumed or the stream ended."""
         self._session = session
         self._decoder = decoder
         self._stop_body = stop_body
         self._first_frame_timeout = first_frame_timeout
         self._idle_timeout = idle_timeout
+        self._wait_timeout = wait_timeout
+        self._waiting_since: float | None = None
+        """When the last record before the current wait arrived (None: not waiting)."""
         self._frames: deque[MediaFrame] = deque()
         self._wake = asyncio.Event()
         self._error: Exception | None = None
@@ -249,15 +258,23 @@ class MediaStream:
             if not self._started:
                 remaining = self._opened_at + self._first_frame_timeout - now
             else:
-                remaining = cast(float, self._last_rx) + self._idle_timeout - now
+                last_rx = cast(float, self._last_rx)
+                remaining = last_rx + self._idle_timeout - now
+                if remaining > 0 and self._wait_timeout is not None and self._waiting_since is None:
+                    wait_left = last_rx + self._wait_timeout - now
+                    if wait_left <= 0:
+                        self._wait_for_media(last_rx)
+                        continue
+                    remaining = min(remaining, wait_left)
             if remaining <= 0:
-                if self._held is not None:
+                if self._held is not None or self._waiting_since is not None:
                     # Quiet for the idle wait: nothing more can join the held frame.
                     _LOGGER.debug(
-                        "media (cmd %d ch%d) quiet for %.1fs; delivering its last frame",
+                        "media (cmd %d ch%d) quiet for %.1fs; %s",
                         self.command,
                         self.channel,
                         self._idle_timeout,
+                        "delivering its last frame" if self._held is not None else "ended",
                     )
                     self._finish()
                     continue
@@ -335,17 +352,32 @@ class MediaStream:
         if closing:
             self._session._media_slot.detach(self)
 
+    def _wait_for_media(self, last_rx: float) -> None:
+        """Quiet for ``wait_timeout``: deliver the held frame (nothing joins it after the
+        gap) and keep the stream open until ``idle_timeout``."""
+        self._waiting_since = last_rx
+        self.stalls += 1
+        _LOGGER.debug(
+            "media (cmd %d ch%d) quiet for %.1fs; waiting for media up to %.1fs more",
+            self.command,
+            self.channel,
+            cast(float, self._wait_timeout),
+            self._idle_timeout - cast(float, self._wait_timeout),
+        )
+        self._release_held()
+
     def _log_summary(self) -> None:
         """The stream's end-of-stream line, once: how long it ran and what it lost."""
         _LOGGER.debug(
             "%s: media (cmd %d ch%d) closed after %.1fs; %d frame(s) dropped for a slow "
-            "reader, %d skipped waiting for a keyframe",
+            "reader, %d skipped waiting for a keyframe, %d quiet gap(s)",
             self._session._log_name,
             self.command,
             self.channel,
             time.monotonic() - self._opened_at,
             self.dropped,
             self.skipped,
+            self.stalls,
         )
 
     def _feed(
@@ -408,7 +440,15 @@ class MediaStream:
         ):
             self._other_camera_frame(camera, is_video)
             return "other_camera"
-        self._last_rx = time.monotonic()
+        received_at = self._last_rx = time.monotonic()
+        if self._waiting_since is not None:
+            _LOGGER.debug(
+                "media (cmd %d ch%d) resumed after %.1fs quiet",
+                self.command,
+                self.channel,
+                self._last_rx - self._waiting_since,
+            )
+            self._waiting_since = None
         if self._key_wait is not None:
             self._hold_for_key(frame_type, payload, camera, subheader)
             return "key_pending"
@@ -543,11 +583,14 @@ class MediaStream:
                 )
             self._need_keyframe = False
             self._lagging = False
-            if not self._started and self.command == CMD_START_REALTIME_MEDIA:
-                self._session._wake_backoff.failures.pop(self.channel, None)
+            if not self._started:
+                if self.command == CMD_START_REALTIME_MEDIA:
+                    self._session._wake_backoff.failures.pop(self.channel, None)
+                self._wake.set()  # the reader's deadline was the first-frame timeout
             self._started = True
             if self._wrapped_key is None:
                 self._wrapped_key = wrapped
+        frame = replace(frame, received_at=received_at)
         if (
             frame.kind is MediaKind.AUDIO
             and self._held is not None

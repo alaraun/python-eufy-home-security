@@ -81,13 +81,26 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   - A standalone camera (one camera, 4 sessions in all) and recordings, trigger frames
     aside, keep the one slot: a second open raises `CommunicationError`, or waits.
 - With `wait=True` (on `async_open_live`, `async_open_recording`, `async_snapshot` and
-  `async_preset_image`; `async_camera_image(…, LIVE)` waits unless given `wait=False`)
-  an open that needs the busy slot instead waits for it, for at most
-  `first_frame_timeout`, then drains as below. The
-  wait holds no lock: commands and parameter reads issued meanwhile go out at once.
-  Closing a live stream sends its stop (1004). Closing a recording sends nothing:
-  no command stops a playback, and `STOP_DOWNLOAD_VIDEO` (1051, app enum `DOWNLOAD_CANCEL`) would stall the session's
-  command queue (below).
+  `async_preset_image`; `async_camera_image(…, LIVE)` waits unless given `wait=False`) an
+  open that needs the busy slot instead waits for it, for at most `first_frame_timeout`,
+  then drains as below. The wait holds no lock: commands and parameter reads issued
+  meanwhile go out at once. Closing a live stream sends its stop (1004), and the session's
+  next command (the next open included) goes out only after the stop's receipt, at most
+  20 s after the stop (`MEDIA_STOP_RECEIPT_WAIT`): the eufy app sends one command to a
+  device at a time, each after the previous one's result **[declared: app]**. Device-ping
+  answers do not wait. On an RSA session the receipt is the result of the stop's own send,
+  and a stop not answered within the wait no longer awaits one: if its result still comes
+  later, it is taken for the result of the next send of the stop's frame type, as on a GCM
+  session. A GCM receipt names no send, so there a late receipt of an earlier command of
+  the stop's frame type (on a HomeBase 3 most commands are 1350s) ends the wait too.
+  Measured: a HomeBase 3 answers its cameras' stops (a 1350 command) within 7-35 ms, a
+  standalone T8170 answers its bare 1004 with a receipt of the same type, and a standalone
+  T8203 doorbell answered its bare 1004 after about 3 s (one sample). Not measured: a
+  HomeBase 2's bare 1004 and the other standalone devices; one that never answers holds
+  the next command the whole 20 s, logged at INFO once per session (`no receipt for the
+  live stop within 20.0s`). Closing a recording sends nothing: no command stops a
+  playback, and `STOP_DOWNLOAD_VIDEO` (1051, app enum `DOWNLOAD_CANCEL`) would stall the
+  session's command queue (below).
 - **A closed recording keeps flowing.** Channel-1 frames carry no stream id, and
   nothing but closing the session stops a playback. A recording opened with
   `async_open_recording` and closed early on the station's session therefore still
@@ -119,6 +132,16 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   does not decode, a frame with no NAL unit or a part whose frame already went out skips
   video to the next keyframe, counted in `stream.skipped`
   (`media_frames_skipped_for_keyframe`).
+- **A live stream waits through a quiet gap**, as the eufy app's player does
+  **[declared: app]**: after 3 s without a frame (`MEDIA_LIVE_WAIT`) its held last frame
+  is delivered and the stream stays open (the app shows its loading state then);
+  `stream.stalls` counts such gaps. It ends only after 28 s without a frame
+  (`MEDIA_LIVE_IDLE_TIMEOUT`, the app's 25 s on top of the wait), then like any idle end
+  (`stream.ended`, stop sent). The library sends nothing extra during a gap: the 1139 ping
+  to a standalone device goes on at its own rate. A record without a start code that
+  arrives after the gap cannot join the frame already delivered: video resumes at the next
+  keyframe. A recording (1024, 1025) has no such wait: a pause keeps its held frame, whose
+  later parts still join it, up to its idle timeout (below).
 - A recording ends on the station's **end-of-playback frame** (`0x0402` = 2, GCM-tagged
   or under the static key, below): the frames already queued are delivered, then
   iteration stops. Only a recording
@@ -134,7 +157,8 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   eufy app's limit for a download without progress): a station can pause a download for
   more than 3 s and then send the rest. `MediaStream.end_frame` tells an end frame
   (either kind) from the idle wait.
-- No frame within `first_frame_timeout` (20 s live, 10 s recording) raises
+- No frame within `first_frame_timeout` (25 s live, the eufy app player's limit; 10 s
+  recording) raises
   `CommandNotAppliedError` when the station acknowledged the open, the owner-id
   case, and `DeviceTimeoutError` when it did not. Frames that arrive without a
   keyframe that decodes raise `ProtocolError`. A reply with a non-zero code raises
@@ -722,18 +746,22 @@ encrypted first 128 bytes; a P-frame's later parts are clear and carry no keyfra
 
 The library does the same: every video frame is held until the next decoded video
 record, and a record that does not start with a start code while a frame is held is
-joined to it (shape outcome `continuation`; counted in `media_keyframe_continuations` for
-a keyframe-flagged part, in `media_pframes_without_start_code` for any other). Empty NAL
-units are removed from the joined frame, so a start code at the end of a part that
-another part follows is kept; one at the end of the last part is removed. As in the app, the hold has no time limit and only a video record ends it:
-audio that arrives meanwhile is queued behind the held frame, and records dropped before
-decoding (another camera's on a HomeBase, another stream's keyframe, video skipped while
-waiting for a keyframe) leave it held. A frame no video record follows is delivered when
-the stream ends, by the station's end frame or at the idle timeout, and
-`MediaStream.ended` is True from then on. At the idle timeout the queue is empty, so only
-the held frame and the audio behind it are read after that; at the end frame, the frames
-queued before it too. A reader that times its frames (a pan/tilt preset image waiting
-for the camera to settle) so tells a frame the idle end released.
+joined to it (shape outcome `continuation`; counted in `media_keyframe_continuations`
+for a keyframe-flagged part, in `media_pframes_without_start_code` for any other). Empty
+NAL units are removed from the joined frame, so a start code at the end of a part that
+another part follows is kept; one at the end of the last part is removed. As in the app,
+a video record ends the hold; on a live stream its wait ends it too (`MEDIA_LIVE_WAIT`,
+3 s without a record, see the quiet gap above): the held frame and the audio behind it
+are delivered and the stream stays open. Audio that arrives meanwhile is queued behind
+the held frame, and records dropped before decoding (another camera's on a HomeBase,
+another stream's keyframe, video skipped while waiting for a keyframe) leave it held. A
+frame no video record follows is delivered when the stream ends, by the station's end
+frame or at the idle timeout, and `MediaStream.ended` is True from then on. At the idle
+timeout the queue is empty, so only the held frame and the audio behind it are read
+after that; at the end frame, the frames queued before it too. A frame is so read later
+than it arrived, by up to the live wait or the idle timeout: `MediaFrame.received_at` is
+when the stream took its first record, and a reader that times its frames (a pan/tilt
+preset image waiting for the camera to settle) judges a frame by it.
 
 Where the library differs from the app, it does so to keep every delivered frame decodable:
 

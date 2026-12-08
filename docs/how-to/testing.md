@@ -207,6 +207,7 @@ attempts. A test that meets such a wait on purpose shortens it.
 | reconnect back-off | `p2p.session.RECONNECT_BACKOFF` | 0.1 s |
 | still download, SD info | `p2p.session.STILL_FETCH_TIMEOUT`, `SD_INFO_TIMEOUT` | 1 s |
 | first live / recording frame | `p2p.session.MEDIA_LIVE_FIRST_FRAME_TIMEOUT`, `MEDIA_RECORDING_FIRST_FRAME_TIMEOUT` | 2 s |
+| the next command's wait for a live stop's receipt | `p2p.session.MEDIA_STOP_RECEIPT_WAIT` | 1 s |
 | preset image stream idle, capture start | `station.PRESET_STREAM_IDLE_SECONDS`, `p2p.broadcast.CAPTURE_START_TIMEOUT` | 1 s, 2 s |
 | preset turn, pan/tilt step settle | `station.PRESET_SETTLE_SECONDS`, `PTZ_SETTLE_SECONDS` | 0.05 s each |
 | re-send while the camera moves; default-preset write result | `station.PTZ_BUSY_DELAY`, `DEFAULT_PRESET_RESULT_WAIT` | 0.05 s, 0.1 s |
@@ -215,7 +216,8 @@ attempts. A test that meets such a wait on purpose shortens it.
 | rendezvous probe of `async_station_choices`: per station, all | `client.RENDEZVOUS_PROBE_TIMEOUT`, `RENDEZVOUS_PROBE_BUDGET` | 0.5 s, 2 s |
 
 Not shortened, because a test observes their length: `PARAM_SETTLE` (sub-device blocks
-following a dump), `MEDIA_IDLE_TIMEOUT`, `MEDIA_DOWNLOAD_IDLE_TIMEOUT`, `MEDIA_DRAIN_MAX` (a stopped stream's leftover
+following a dump), `MEDIA_IDLE_TIMEOUT`, `MEDIA_DOWNLOAD_IDLE_TIMEOUT`, `MEDIA_LIVE_WAIT`,
+`MEDIA_LIVE_IDLE_TIMEOUT`, `MEDIA_DRAIN_MAX` (a stopped stream's leftover
 frames), `SETTLE_STATION` and `SETTLE_STANDALONE` (how long a picture size must hold;
 a full-resolution image is bounded by `FULL_RESOLUTION_TIMEOUT`), the probe schedule,
 and the reprobe and idle-close delays. Set them per test. So is
