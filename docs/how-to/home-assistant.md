@@ -959,6 +959,17 @@ push and across reconnects, so the integration never de-duplicates:
   device.product_code).support(Capability.DOORBELL_RING)` is not `Support.UNKNOWN`, not
   by its kind: a video smart lock (kind `LOCK`) rings too, as in the eufy app. A pure
   lookup, the same under every station.
+- **Baby and pet cameras.** Their cloud pushes arrive like a camera's, with
+  `event.product_line` `ProductLine.BABY_CARE` or `ProductLine.PET` (`SECURITY` for
+  security devices, None over P2P): a baby camera's sound or crying is
+  `DetectionType.SOUND` / `CRYING`. A code those lines read otherwise (a baby leaving the
+  safety zone, a pet barking, a temperature alarm) has `event.detection` (or
+  `event.message_type`) None and the wire code in `event_type` (`msg_type`): treat it as
+  no security detection (no person, vehicle or ring); to show it,
+  `event.product_line_meaning` names it (`"baby left the safety zone"`). Over P2P
+  (`product_line` None) such a camera's codes still carry the security meaning (a 3107
+  reads as a vehicle). See **Product lines** under
+  [Payload](../protocol/events.md#payload) in Events.
 - For diagnostics, `eufy.deduplicator.dropped_duplicates` and `dropped_repeats`.
 - For diagnostics, count events by `frame_cipher`, alongside the session's
   `state_frames_by_encryption`.

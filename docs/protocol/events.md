@@ -134,12 +134,32 @@ An attached record that is merely unbound is not a rejection: its fields are Non
 | 5 GSENSOR | 6 BATTERY_LOW | 7 BATTERY_HOT | 8 LIGHT_STATE |
 | 9 ARMING `*` | 10 ALARM | 11 BATTERY_FULL | 12 REPEATER_RSSI_WEAK |
 | 13 UPGRADE | 14 MOTION_SENSOR | 15 BAT_DOORBELL | 16 ALARM_DELAY |
-| 17 HUB_BATT_POWERED | 18 INDOOR `*` (cameras paired to a HomeBase 3) | 19 SMARTLOCK | 20 LOCK |
+| 17 HUB_BATT_POWERED | 18 INDOOR `*` (cameras paired to a HomeBase 3, baby cameras) | 19 SMARTLOCK | 20 LOCK (a temperature alarm on a baby-care or pet push) |
 | 21 BBM_SOCK | 22 DOOR_STATUS | 23 HHD | |
 
 **`event_type`** (detection): 3101 motion, **3102 person** `*`, 3103 doorbell press,
 3104 crying, 3105 sound, 3106 pet, **3107 vehicle** `*`, 3108–3110 dog / lick / poop,
 **3111 identified person** `*`, 3112 stranger.
+
+**Product lines.** A cloud push names its product line in `app_tab`
+(`SecurityEvent.product_line`: `ProductLine.SECURITY`, `BABY_CARE`, `PET`; None over
+P2P). The eufy app reads a few codes differently on baby-care and pet pushes **[app]**:
+
+| product line | code | the app's meaning | security meaning |
+|---|---|---|---|
+| baby care | `event_type` 3107 / 3108 | the baby leaving / entering the safety zone | vehicle / dog |
+| pet | `event_type` 3103, 3107 | the pet moving | doorbell press, vehicle |
+| pet | `event_type` 3111 / 3112 | barking / a new pet diary entry | identified person / stranger |
+| baby care, pet | `msg_type` 20 | a temperature alarm | LOCK |
+
+On such a push `SecurityEvent.detection` (or `message_type`) is None, `event_type`
+(`msg_type`) keeps the wire value and `SecurityEvent.product_line_meaning` names the
+app's meaning (the table is `PRODUCT_LINE_MEANINGS` in `eufy_home_security.events`).
+Every other code of these lines either means the same as on a security push (3101 motion,
+3102 person, 3104 crying, 3105 sound, 3106 pet, and on a pet push 3108–3110 dog / lick /
+poop) or is no member of the enums (temperatures, care areas, the sock's codes): no
+detection, the code raw. Over P2P a baby or pet camera's codes keep the security meaning
+(the frame names no product line).
 
 **Doorbell press.** A 3103 comes from a video doorbell or a video smart lock, with the
 pressed device's own serial as `device_sn`; the eufy app shows both as a ring (ring
@@ -226,7 +246,7 @@ Derived properties, which apply the authentication rule of the frame:
 
 | property | rule | evidence |
 |---|---|---|
-| `alarm_phase` (one push; the alarm's state is [`AlarmChanged`](#alarm-lifecycle)) | msg_type 10 → `triggered`, or `stopped` when `alarm_type` is 15 keypad / 16 app / 17 HomeBase **and** the event is authenticated (an unauthenticated stop is None, `alarm_type` still set), None for `alarm_type` 0 or 1 (the other off types of [alarm over P2P](#alarm-over-p2p): the eufy app reads such a push as neither a start nor a stop); msg_type 16 → `delay` | msg_type 10 **[verified]** over FCM: `alarm_type` 3 and 25 at a trigger, **16 when stopped from the app** (device = the station, channel 255). msg_type 16 not captured (no delay was configured). Over P2P no msg_type 10 push exists: see [Alarm over P2P](#alarm-over-p2p). |
+| `alarm_phase` (one push; the alarm's state is [`AlarmChanged`](#alarm-lifecycle)) | msg_type 10 → `triggered`, or `stopped` when `alarm_type` is 15 keypad / 16 app / 17 HomeBase **and** the event is authenticated (an unauthenticated stop is None, `alarm_type` still set), None for `alarm_type` 0 or 1 (the other off types of [alarm over P2P](#alarm-over-p2p): the eufy app reads such a push as neither a start nor a stop). A cloud msg_type 10 push without `alarm_type` is `stopped` when its message text (outer `content`) contains `turned off` (case-sensitive), else `triggered`, as the eufy app reads it on every product line **[app]**; msg_type 16 → `delay` | msg_type 10 **[verified]** over FCM: `alarm_type` 3 and 25 at a trigger, **16 when stopped from the app** (device = the station, channel 255). msg_type 16 not captured (no delay was configured). Over P2P no msg_type 10 push exists: see [Alarm over P2P](#alarm-over-p2p). |
 | `arming_source` | msg_type 9 and authenticated only: `user` 1 → `keypad`, 5 → `key_fob`, any other code → `app`; None without a `user` | **[app]**. Captured FCM arming pushes: `user` 2 from the app and a P2P client; **`user` 0 with `user_name` "Eufy Security" from a schedule slot** — which the rule above maps to `app` |
 
 The enum members carry this grading in code (`PushMessageType.evidence`,
@@ -398,6 +418,7 @@ the event is emitted:
 | P2P tone frame (above) | applied at once, stamped with the host clock |
 | FCM msg_type 10, `alarm_type` 3 or 25 | starts the alarm (`event_type` = `alarm_type`) |
 | FCM msg_type 10, `alarm_type` 15 / 16 / 17, authenticated | ends it, with `stop_source` |
+| FCM msg_type 10 without `alarm_type` | ends it when its text (`content`) contains `turned off` (`stop_source` None), else starts it |
 | a guard-mode change whose mode in force is disarmed | ends it (`stop_source` None) |
 
 - A push that repeats the state already known emits nothing: the cloud copies of a P2P
@@ -628,12 +649,12 @@ The app uses FCM as its only push transport **[app]**. A headless client registe
 | `payload` | the event body: base64 (URL-safe or standard, padding optional) of NUL-terminated JSON, **not encrypted**; text starting with `{` is read as JSON itself **[app]**. Parsed strictly with bounded nesting; a body that does not decode lifts no event field |
 | `doorbell` | a video doorbell's event body **[app]**: when non-empty it is read instead of `payload`, in the same two encodings. Its fields are strings (`"event_type": "3103"`), read like the payload's |
 | `span_id` | **redelivery key**, lifted as `SecurityEvent.push_id`. The backend redelivers on reconnect and re-registration. The app keeps a 1000-entry ring; the listener keeps its own. It never matches the P2P copy of the same event: see [De-duplication across channels](#de-duplication-across-channels). |
-| `app_tab` | `eufy_security` (`eufy_home` = robot vacuums on the same channel). The listener drops any other value; a message without `app_tab` is kept. |
+| `app_tab` | the handler the eufy app hands the message to **[app]**: `eufy_security` (security), `eufy_care` (baby care: baby cameras, sock) and `eufy_pet` (pet cameras) carry the event body below and are kept; `eufy_home` (robot vacuums) and `eufy_life` (eufy Life products: scales, lights and others) belong to other product lines and are dropped. A message without `app_tab`, or with another value, goes to the security handler, as in the eufy app, and is kept. Lifted as `SecurityEvent.product_line` (see **Product lines** above). |
 | `type` | **device** type, not event type. ≥ 10100 = account-level server push (device removed, invitation, alarm notify). These decode raw-only: no fields are lifted. A message with a `doorbell` body is a video doorbell's push (device type 5) whatever its `type`, never a server push **[app]**. |
 | `event_type` | detection, same 31xx enum as local |
 | `station_sn`, `device_sn` | an empty `device_sn` falls back to the inner `device_sn` (short key `s`); a push naming neither from a standalone camera (its own station) is the camera's: the client sets its `device_sn` to the station serial, as the eufy app does |
 | `event_time`, `push_time`, `server_receive_time` | epoch, **seconds or milliseconds**: multiply by 1000 when < 10¹⁰ (10 digits or fewer). Every captured `event_time` was seconds (10 digits). The time checks above run after this conversion. |
-| `message_id`, `trace_id`, `push_type`, `event_level`, `title`, `content`, `origin`, `push_control` | metadata and pre-rendered text |
+| `message_id`, `trace_id`, `push_type`, `event_level`, `title`, `content`, `origin`, `push_control` | metadata and pre-rendered text; `content` tells the stop of an alarm push without `alarm_type` (see `alarm_phase` under [Station pushes](#station-pushes-arming-and-alarm)) |
 
 **Inner payload.** Newer firmware uses the long names of the local payload. Older
 firmware uses single letters, and **one payload has been seen mixing both**, so map

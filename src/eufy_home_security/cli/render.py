@@ -957,6 +957,8 @@ def decode_data_uri(uri: str) -> tuple[bytes, str]:
 def _event_name(event: SecurityEvent) -> str:
     if event.detection is not None:
         return f"{event.detection.name.lower()} detection"
+    if event.product_line_meaning is not None:
+        return event.product_line_meaning
     if event.message_type is not None:
         return event.message_type.name.lower()
     if event.event_type is not None or event.msg_type is not None:

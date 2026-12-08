@@ -19,9 +19,11 @@ from eufy_home_security.events import (
     GUARD_REPORT_SLACK_SECONDS,
     MEDIA_PATH_MAX,
     MEDIA_PATH_PREFIX,
+    PRODUCT_LINE_MEANINGS,
     PUSH_KIND_EVIDENCE,
     RECORDING_SUFFIX,
     AlarmChanged,
+    AlarmPhase,
     AlarmStopSource,
     AlarmTracker,
     ArmingSource,
@@ -37,6 +39,7 @@ from eufy_home_security.events import (
     GuardModeOrigin,
     GuardModeTracker,
     HistoryRecord,
+    ProductLine,
     PushChanged,
     PushMessageType,
     PushPictureSource,
@@ -1186,3 +1189,168 @@ def test_a_guard_mode_change_is_a_report_unless_named_a_push() -> None:
         station_sn=SYNTHETIC.station_sn, mode=GuardMode.HOME, source=EventSource.P2P
     )
     assert event.origin is GuardModeOrigin.REPORT
+
+
+# ── product lines (the cloud push's app_tab) ──────────────────────────────────
+
+# The eufy app's push codes of each product line, sorted by how the library's security
+# enums name them: the same meaning, another meaning, or no member at all.
+_SAME_EVENT_TYPES: dict[ProductLine, tuple[int, ...]] = {
+    ProductLine.BABY_CARE: (3101, 3102, 3104, 3105, 3106),
+    ProductLine.PET: (3101, 3102, 3104, 3105, 3106, 3108, 3109, 3110),
+}
+_OTHER_EVENT_TYPES: dict[ProductLine, tuple[int, ...]] = {
+    ProductLine.BABY_CARE: (3107, 3108),  # the baby leaving / entering the safety zone
+    ProductLine.PET: (3103, 3107, 3111, 3112),  # pet moving (2), barking, a diary entry
+}
+# Temperatures, care areas, activity, the sock's own codes, feeding area to clean.
+_UNNAMED_EVENT_TYPES = (0, *range(1, 15), 3113, 3298, 3299, 3300, 3601, 3602, 3603)
+_SAME_MSG_TYPES: dict[ProductLine, tuple[int, ...]] = {
+    ProductLine.BABY_CARE: (2, 6, 10, 16, 18, 21),
+    ProductLine.PET: (2, 10, 16, 18),
+}
+_OTHER_MSG_TYPES = (20,)  # a temperature alarm, LOCK on a security push
+_UNNAMED_MSG_TYPES = (26, 100)
+
+
+def _line_push(line: ProductLine | None, **fields: Any) -> SecurityEvent:
+    return SecurityEvent(source=EventSource.CLOUD, product_line=line, **fields)
+
+
+def test_the_product_line_table_holds_exactly_the_codes_read_otherwise() -> None:
+    assert {line: set(m.event_types) for line, m in PRODUCT_LINE_MEANINGS.items()} == {
+        line: set(codes) for line, codes in _OTHER_EVENT_TYPES.items()
+    }
+    assert {line: set(m.msg_types) for line, m in PRODUCT_LINE_MEANINGS.items()} == {
+        line: set(_OTHER_MSG_TYPES) for line in _OTHER_EVENT_TYPES
+    }
+    assert all(
+        meaning for m in PRODUCT_LINE_MEANINGS.values() for meaning in m.event_types.values()
+    )
+    assert not {*_UNNAMED_EVENT_TYPES} & {member.value for member in DetectionType}
+    assert not {*_UNNAMED_MSG_TYPES} & {member.value for member in PushMessageType}
+
+
+@pytest.mark.parametrize(
+    ("line", "code"), [(line, code) for line, codes in _OTHER_EVENT_TYPES.items() for code in codes]
+)
+def test_a_code_another_product_line_reads_otherwise_names_no_detection(
+    line: ProductLine, code: int
+) -> None:
+    """On a baby-care or pet push such an ``event_type`` is no security detection; it
+    stays raw, and the same code on a security push (or over P2P) keeps its meaning."""
+    for msg_type in (PushMessageType.INDOOR, PushMessageType.SECURITY):
+        event = _line_push(line, msg_type=msg_type, event_type=code)
+        assert (event.detection, event.detection_evidence, event.event_type) == (None, None, code)
+    named = _line_push(line, msg_type=PushMessageType.SECURITY, event_type=code, person_name="A")
+    assert named.detection is None  # before the msg_type 1 rule's side fields
+    assert _line_push(line, msg_type=18, event_type=code).product_line_meaning
+    for other in (ProductLine.SECURITY, None):
+        same = _line_push(other, msg_type=18, event_type=code)
+        assert (same.detection, same.product_line_meaning) == (DetectionType(code), None)
+
+
+def test_the_product_line_meaning_names_the_event_type_before_the_msg_type() -> None:
+    pet, care = ProductLine.PET, ProductLine.BABY_CARE
+    assert _line_push(care, msg_type=18, event_type=3107).product_line_meaning == (
+        "baby left the safety zone"
+    )
+    assert _line_push(pet, msg_type=20, event_type=3111).product_line_meaning == "pet barking"
+    assert _line_push(pet, msg_type=20, event_type=3101).product_line_meaning == (
+        "temperature alarm"
+    )
+    assert _line_push(pet, msg_type=20).product_line_meaning == "temperature alarm"
+    for event in (
+        _line_push(care, msg_type=18, event_type=3101),
+        _line_push(care),
+        _line_push(ProductLine.SECURITY, msg_type=20, event_type=3107),
+    ):
+        assert event.product_line_meaning is None
+
+
+@pytest.mark.parametrize(
+    ("line", "code"), [(line, code) for line, codes in _SAME_EVENT_TYPES.items() for code in codes]
+)
+def test_a_code_with_the_security_meaning_keeps_its_detection(line: ProductLine, code: int) -> None:
+    assert _line_push(line, msg_type=18, event_type=code).detection is DetectionType(code)
+
+
+@pytest.mark.parametrize("line", list(_OTHER_EVENT_TYPES))
+def test_a_temperature_alarm_is_no_lock_push_on_another_product_line(line: ProductLine) -> None:
+    for code in _OTHER_MSG_TYPES:
+        event = _line_push(line, msg_type=code)
+        assert (event.message_type, event.msg_type) == (None, code)
+        for other in (ProductLine.SECURITY, None):
+            assert _line_push(other, msg_type=code).message_type is PushMessageType(code)
+    for code in _SAME_MSG_TYPES[line]:
+        assert _line_push(line, msg_type=code).message_type is PushMessageType(code)
+
+
+def _content_alarm(
+    content: object,
+    *,
+    line: ProductLine | None = ProductLine.BABY_CARE,
+    alarm_type: int | None = None,
+    msg_type: int = PushMessageType.ALARM,
+    at_ms: int | None = None,
+) -> SecurityEvent:
+    return SecurityEvent(
+        source=EventSource.CLOUD,
+        station_sn=SYNTHETIC.station_sn,
+        msg_type=msg_type,
+        alarm_type=alarm_type,
+        event_time_ms=at_ms,
+        product_line=line,
+        raw={"content": content},
+    )
+
+
+@pytest.mark.parametrize("line", [*ProductLine, None])
+def test_an_alarm_push_without_a_type_is_stopped_by_its_turned_off_text(
+    line: ProductLine | None,
+) -> None:
+    """Without an inner ``type`` the cloud message's text tells a stop, as the eufy app
+    reads it on every product line: one containing "turned off" (case-sensitive)."""
+    assert _content_alarm("Alarm turned off", line=line).alarm_phase is AlarmPhase.STOPPED
+    for content in ("Alarm triggered", "Alarm Turned Off", None, 5, ["turned off"]):
+        assert _content_alarm(content, line=line).alarm_phase is AlarmPhase.TRIGGERED
+
+
+def test_only_the_whole_turned_off_phrase_stops_an_alarm_push_without_a_type() -> None:
+    """The phrase anywhere in the text stops it; "turned" or "off" alone does not."""
+    stopped = _content_alarm("The siren was turned off from the app")
+    assert stopped.alarm_phase is AlarmPhase.STOPPED
+    for content in ("Alarm turned on", "Siren off"):
+        assert _content_alarm(content).alarm_phase is AlarmPhase.TRIGGERED
+
+
+def test_the_inner_alarm_type_decides_before_the_text() -> None:
+    assert _content_alarm("Alarm turned off", alarm_type=3).alarm_phase is AlarmPhase.TRIGGERED
+    assert _content_alarm("Alarm triggered", alarm_type=16).alarm_phase is AlarmPhase.STOPPED
+    assert _content_alarm("Alarm turned off", alarm_type=0).alarm_phase is None
+    delay = _content_alarm("Alarm turned off", msg_type=PushMessageType.ALARM_DELAY)
+    assert delay.alarm_phase is AlarmPhase.DELAY
+
+
+def test_the_turned_off_text_is_read_on_a_cloud_push_only() -> None:
+    p2p = SecurityEvent(
+        source=EventSource.P2P,
+        station_sn=SYNTHETIC.station_sn,
+        msg_type=PushMessageType.ALARM,
+        frame_cipher=FrameCipher.GCM,
+        raw={"content": "Alarm turned off"},
+    )
+    assert p2p.alarm_phase is AlarmPhase.TRIGGERED
+
+
+def test_a_baby_camera_alarm_ends_on_its_turned_off_push() -> None:
+    clock = _MsClock()
+    alarms = AlarmTracker(now_ms=clock)
+    started = alarms.push(_content_alarm("Alarm triggered", at_ms=_NOW_MS - 1_000))
+    assert started is not None
+    assert started.alarming
+    clock.now += 5_000
+    stopped = alarms.push(_content_alarm("Alarm turned off", at_ms=_NOW_MS))
+    assert stopped is not None
+    assert (stopped.alarming, stopped.stop_source, stopped.event_type) == (False, None, None)
+    assert not alarms.alarming(SYNTHETIC.station_sn)
