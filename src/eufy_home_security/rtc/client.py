@@ -16,7 +16,8 @@
 4. CALL per channel kind (:class:`~.codec.CallKind`): the server answers 100 (with a
    TURN relay), the device 200 with its answer; the client acknowledges every 200 with
    ACK. INFO carries the ICE candidates both ways; an INFO on a private call is answered
-   200 echoing its attachment. HANGUP ends a call.
+   200 echoing its attachment. HANGUP ends a call; a private call ends locally instead
+   (its socket closes, nothing is sent), as the eufy app ends one.
 
 A LOGIN without an answer is sent again after 11-20 s, then at three times the previous
 wait, up to 270 s. A packet with the re-discover flag starts DISCOVER and a re-login. A
@@ -290,7 +291,7 @@ class SignalingClient:
             self._main = await self._open_endpoint("main")
 
     async def close(self) -> None:
-        """Stop the ping, re-login and wake tasks, hang up open calls, close every
+        """Stop the ping, re-login and wake tasks, end open calls (:meth:`hangup`), close every
         socket and fail every pending request. Safe to call more than once."""
         self._closed = True
         tasks = [t for t in (self._ping_task, self._rediscover_task, *self._tasks) if t]
@@ -864,14 +865,19 @@ class SignalingClient:
         )
 
     def hangup(self, call: Call) -> None:
-        """HANGUP ``call`` (once)."""
+        """End ``call`` (once). A private call (:data:`~.codec.PRIVATE_CALL_KINDS`) ends
+        locally, as the eufy app ends one: its socket closes and no HANGUP is sent. Any
+        other kind gets a HANGUP on the main socket."""
         if call.ended:
             return
         call.ended = True
+        if call.private:
+            if (endpoint := self._private.pop(call.uuid, None)) is not None:
+                endpoint.close()
+            return
         self._send(
             self._header(MessageType.HANGUP, body_type=BodyType.CALL, sub_id=call.sub_id),
             CallBody(call.channel, call.uuid, self._contact_id or "").encode(),
-            endpoint=self._private.get(call.uuid) if call.private else None,
         )
 
 

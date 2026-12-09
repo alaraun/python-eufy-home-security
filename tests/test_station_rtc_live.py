@@ -76,6 +76,7 @@ async def server(device: FakeLiveDevice) -> AsyncIterator[FakeRtcServer]:
     yield fake
     await fake.close()
     assert fake.refused == []
+    assert fake.of_type(MessageType.HANGUP) == []  # a private call ends locally
 
 
 def hub(
@@ -120,7 +121,7 @@ async def test_a_t8215_behind_a_homebase_3_streams_over_its_live_call(
             frames = [await anext(stream) for _ in range(3)]
             assert not device.stopped.is_set()
         await device.stopped.wait()
-        while not server_hung_up(server):
+        while not call_ended(server):
             await asyncio.sleep(0.01)
     assert server.last_call_kind == 6
     assert frames[0].is_keyframe
@@ -137,8 +138,11 @@ async def test_a_t8215_behind_a_homebase_3_streams_over_its_live_call(
     assert device.refused == []
 
 
-def server_hung_up(server: FakeRtcServer) -> bool:
-    return any(r.header.message_type == MessageType.HANGUP for r in server.received)
+def call_ended(server: FakeRtcServer) -> bool:
+    """A live CALL reached ``server`` and each one has ended: its socket closed (a
+    private call sends no HANGUP)."""
+    calls = [r for r in server.of_type(MessageType.CALL) if not r.header.is_response]
+    return bool(calls) and server.open_call_ports() == []
 
 
 async def test_a_refused_open_raises_and_sends_no_stop(
@@ -221,7 +225,7 @@ async def test_closing_the_station_ends_its_live_calls_and_their_signaling(
         await station.async_close()
     assert stream.closed
     assert [t for t, _, _ in device.commands] == [1350]  # closed by the client: no live stop
-    assert server_hung_up(server)
+    assert call_ended(server)
     assert opener._client is None
     assert rtc_tasks() == []
     assert {t.name for t in threading.enumerate()} == threads
@@ -244,7 +248,7 @@ async def test_closing_the_station_during_an_open_ends_the_open(
         await station.async_close()
         with pytest.raises(CommunicationError):
             await opening
-    assert server_hung_up(server)
+    assert call_ended(server)
     assert rtc_tasks() == []
 
 
@@ -260,7 +264,7 @@ async def test_a_cancelled_open_leaves_nothing_running(
         async with asyncio.timeout(1):  # the open under way is cancelled, not waited out
             with pytest.raises(asyncio.CancelledError):
                 await opening
-        while not server_hung_up(server):
+        while not call_ended(server):
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)  # the released signaling client closes in the background
     assert rtc_tasks() == []
@@ -301,7 +305,7 @@ async def test_a_live_call_without_a_100_moves_to_the_next_server(
             for s in (server, second)
         ]
         assert [len(c) for c in calls] == [1, 1]
-        assert server.of_type(MessageType.HANGUP)  # the abandoned call, on its own server
+        assert call_ended(server)  # the abandoned call, on its own server
         assert second.of_type(MessageType.LOGIN)
         assert station._rtc_live is not None
         pool = station._rtc_live._failover.servers
@@ -309,6 +313,7 @@ async def test_a_live_call_without_a_100_moves_to_the_next_server(
         assert pool.rounds == 0  # the second server's 100 starts the waits over
     finally:
         await second.close()
+    assert second.of_type(MessageType.HANGUP) == []
     assert second.refused == []
 
 

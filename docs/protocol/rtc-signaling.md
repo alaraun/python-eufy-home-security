@@ -146,7 +146,9 @@ sequence ([Client](#client)).
    `{"file_candidate_ack": n}` and sends its own candidates the same way **[app]**. On a
    media call they travel as `{"candidate": …}` **[verified]**. A device INFO is answered
    200; on a private call the 200 echoes the INFO's attachment **[app]**.
-6. **HANGUP** ends a call.
+6. **HANGUP** ends a call of a kind that is not private. A private call (kinds 5 and 6)
+   ends without one: the client closes the call's own socket and forgets the call, as the
+   eufy app does **[app]**.
 
 | kind | `call_type` | `eufy_p2p_type` | used for |
 |---|---|---|---|
@@ -188,14 +190,16 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   sleeping device;
 - drops datagrams from any address but the signaling host and the login server, and
   keeps at most 64 unread events per call (the oldest dropped);
-- reports the first socket error (`on_lost`); `close` hangs up open calls, closes every
-  socket and fails pending requests with `SignalingError`.
+- reports the first socket error (`on_lost`); `close` ends open calls (as above: a
+  private call without a HANGUP), closes every socket and fails pending requests with
+  `SignalingError`.
 
 Errors: `SignalingError` (`code`: 401 for a refused login), `CallRefusedError` (486 or
 480, `code` None for a hang-up before the answer), `DeviceTimeoutError` for a step that
-gets no answer, `ProtocolError` for an answer that does not decode. The sequence up to
-an ICE-connected data channel is **[verified]** on a HomeBase 3 with a probe client; this
-client has run only against the library's loopback fake (`eufy_home_security.testing.rtc`).
+gets no answer, `ProtocolError` for an answer that does not decode. The sequence up to an
+ICE-connected data channel is **[verified]** on a HomeBase 3 with a probe client; this
+client has run only against the library's loopback fake
+(`eufy_home_security.testing.rtc`).
 
 ## Session
 
@@ -221,10 +225,10 @@ client has run only against the library's loopback fake (`eufy_home_security.tes
 5. the KCP data channel over the ICE connection, framed as the answer's byte 2 says (bit
    0: the 32-byte prefix).
 
-`start` returns once the data channel is up and otherwise raises the attempt's error
-with nothing left running: `MissingDependencyError` without the `rtc` extra (before any
-socket), the client's errors above, `DeviceTimeoutError` when ICE does not connect in 20
-s (also when its checks fail: the device does not signal the end of its candidates, so
+`start` returns once the data channel is up and otherwise raises the attempt's error with
+nothing left running: `MissingDependencyError` without the `rtc` extra (before any
+socket), the client's errors above, `DeviceTimeoutError` when ICE does not connect in 20 s
+(also when its checks fail: the device does not signal the end of its candidates, so
 aioice reports no failure through the session), `CommunicationError` when the session is
 closed during the connect (a direct `IceTransport` caller that signals the end of the
 remote candidates also gets it for failed checks). A signaling socket error or a hang-up
@@ -232,20 +236,27 @@ of the data call during these steps ends them at once with that error (a socket 
 `CommunicationError`). The first `start` gives up with `DeviceTimeoutError` when no
 connection is up within 180 s, all steps and retries together (the library's bound: it
 covers DISCOVER, a refused quick login and the key exchange, gathering, the CALL's wake
-re-sends and TCP connect, the 60 s answer wait and ICE, with a margin; without it a
-quick login against a dead server alone waits 7 to 9 minutes through the LOGIN retries).
-The cleanup after the bound runs outside it: closing a TURN allocation on an unreachable
-TURN server can take 30 s and more. The eufy app has no such bound on its first connect.
-After that the session reconnects by itself when the signaling socket fails, the device
-hangs up the call or the data channel stops: it waits 1 s, closes everything, waits 0.5
-s and connects again, as the eufy app does. A failed reconnect waits 1.5 s for its first
-three failures, then twice the previous wait, at most 64 s (the library's back-off);
-reconnects after a working connection go on until `close`, with no overall bound.
-`close` hangs up and closes every socket and task, the ICE connectivity checks of a
-connect still running included. One leftover is aioice's: with a TURN server in the
-call, a cancel or close while candidates are gathered leaves aioice's TURN allocation
-running until its request times out, or its socket open when the server answers after
-it. Commands go over the channel through the [station link](#station-link).
+re-sends and TCP connect, the 60 s answer wait and ICE, with a margin; without it a quick
+login against a dead server alone waits 7 to 9 minutes through the LOGIN retries). The
+cleanup after the bound runs outside it: closing a TURN allocation on an unreachable TURN
+server can take 30 s and more. The eufy app has no such bound on its first connect. After
+that the session reconnects by itself when the signaling socket fails, the device hangs up
+the call or the data channel stops: it waits 1 s, closes everything, waits 0.5 s and
+connects again, as the eufy app does. A failed reconnect waits 1.5 s for its first three
+failures, then twice the previous wait, at most 64 s (the library's back-off); reconnects
+after a working connection go on until `close`, with no overall bound. The eufy app
+restarts a private call after each disconnect at once, while the station is in use; its
+20-29, 50-59 and 100-109 s waits after repeated disconnects apply to the other call kinds
+only, so the session keeps its own back-off. Before the first connection a station's
+supervisor retries a failed `start` (5, 15, 60, then 300 s); after it the supervisor's
+connect waits for the session's own reconnect (at most 60 s) instead of starting another,
+so the two schedules never add up. Every failed or lost connect ends its data call locally
+(no HANGUP, see [Sequence](#sequence)). `close` ends the data call and closes every socket
+and task, the ICE connectivity checks of a connect still running included. One leftover is
+aioice's: with a TURN server in the call, a cancel or close while candidates are gathered
+leaves aioice's TURN allocation running until its request times out, or its socket open
+when the server answers after it. Commands go over the channel through the [station
+link](#station-link).
 
 `on_connection` reports each connection of the session: None once a data channel is up
 (the first and every reconnect), and the cause when one is lost, before the reconnect
@@ -290,14 +301,14 @@ view](#live-view-app)):
   the login round trip's score: 20 up to 10 ms, falling to 15 at 51-100 ms, 10 at 200 ms,
   5 at 500 ms, 0 beyond), the one learnt first on a tie; among recent failures, the one
   that failed longest ago, so with every server failed the session goes round them;
-- the client hangs the unanswered CALL up, logs in to the chosen server with the key
-  exchange and places the CALL again there. After 30 s of failures with no login or 100
-  in between (at most once per 30 s), it sends DISCOVER to the signaling host instead,
-  logs in to its answer and places the CALL there, unless the failed server is the host
-  itself. With one server known, this is the only way on: until then the session keeps
-  waiting on its CALL (the app places it anew), so a station whose DISCOVER answer lists
-  no backups discovers again at its third unanswered wait, about 38 s after the login (8
-  s for the login's alive hold, then 10 and 20 s);
+- the client ends the unanswered CALL (its socket closed, no HANGUP), logs in to the
+  chosen server with the key exchange and places the CALL again there. After 30 s of
+  failures with no login or 100 in between (at most once per 30 s), it sends DISCOVER to
+  the signaling host instead, logs in to its answer and places the CALL there, unless the
+  failed server is the host itself. With one server known, this is the only way on: until
+  then the session keeps waiting on its CALL (the app places it anew), so a station whose
+  DISCOVER answer lists no backups discovers again at its third unanswered wait, about 38
+  s after the login (8 s for the login's alive hold, then 10 and 20 s);
 - the answer timeout (60 s from the first CALL) bounds the whole CALL step, the logins
   and DISCOVER of a switch included: what is still running then fails the connect with
   `DeviceTimeoutError`. A switch login the server refuses fails the connect at once; the
@@ -388,7 +399,7 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   DISCOVER first), closed with the last stream. The live CALL takes the
   [server failover](#server-failover) over the servers the station's live calls learnt.
   Closing the station (or the client) cancels a live open under way, ends the open
-  streams without the live stop (their calls are hung up) and closes the signaling.
+  streams without the live stop (their calls end) and closes the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and
   `close_live_stream`, as run under the WebRTC player's input (stream type 2,
   `extValue` 1000, the view's fields, no media key, the station's message id 1 to 255
@@ -405,13 +416,13 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   the `int32le` result (an empty body 0), read in clear whatever its header says, as the
   eufy app reads it. Only that answer completes the command: no answer within 15 s (the
   handler's open timeout) raises `DeviceTimeoutError`, a non-zero result the typed command
-  error (`CommandRejectedError`), and the call is hung up without a stop. A HomeBase 3
+  error (`CommandRejectedError`), and the call ends without a stop. A HomeBase 3
   acknowledges the DATA and answers a live open as DATA **[verified]**; an open that
   succeeds has not been seen.
 - **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
   P2P `MediaStream` is). Closing it sends the stop on the same route while the
   connection is still read, waits at most 5 s for its answer (a library bound), then
-  hangs up. The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
+  ends the call (no HANGUP: a private call). The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
   the firmware, as the app's player decides it.
 
 Not established: the CALL's channel for a camera behind a station (the camera's channel

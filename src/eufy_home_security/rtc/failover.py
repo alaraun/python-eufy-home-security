@@ -3,7 +3,7 @@
 :class:`CallFailover` holds a station's :class:`~.servers.ServerPool` and places a CALL of
 any kind (the data call of :class:`~.session.RtcSession`, the live call of
 :class:`~.live_call.RtcLiveOpener`): while the call's server sends no 100 it acts as the
-pool decides (keep waiting, or hang the CALL up and place it anew on another server or
+pool decides (keep waiting, or end the CALL and place it anew on another server or
 after DISCOVER again), and it notes how the call was answered. The eufy app takes this
 step for the data and the media call kinds alike (declared, eufy app). See
 ``docs/protocol/rtc-signaling.md`` § Server failover.

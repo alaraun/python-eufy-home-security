@@ -62,6 +62,7 @@ async def fake() -> AsyncIterator[FakeRtcServer]:
     server = await FakeRtcServer().start()
     yield server
     await server.close()
+    assert server.of_type(MessageType.HANGUP) == []  # a private call ends locally
     assert server.refused == []
 
 
@@ -116,6 +117,12 @@ def own_tasks(fake: FakeRtcServer) -> set[asyncio.Task[Any]]:
         if not task.done() and getattr(coro, "__qualname__", "").startswith(OWN):
             tasks.add(task)
     return tasks
+
+
+def ended_locally(server: FakeRtcServer) -> bool:
+    """A private CALL reached ``server`` and each one has ended: its socket closed (a
+    private call sends no HANGUP)."""
+    return bool(_calls(server)) and server.open_call_ports() == []
 
 
 class SlowToStop(PipeIce):
@@ -539,16 +546,23 @@ async def test_a_refused_login_fails_start(
     assert caught.value.code == 401
 
 
-async def test_ice_that_never_connects_times_out_and_hangs_up(
+async def test_ice_that_never_connects_times_out_and_ends_the_call_locally(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The failed call ends as the eufy app ends one (its socket closes, no HANGUP), and
+    the next start's call is answered."""
     monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 0.2)
     fake.ice_connects = False
     session = make_session()
     with pytest.raises(DeviceTimeoutError):
         await session.start()
-    await until(lambda: fake.of_type(MessageType.HANGUP))
+    await until(lambda: ended_locally(fake))
     assert own_tasks(fake) == set()
+    fake.ice_connects = True
+    await session.start()
+    assert session.connected
+    assert _calls(fake) == 2
+    assert fake.of_type(MessageType.HANGUP) == []
 
 
 async def test_ice_with_wrong_credentials_fails(
@@ -581,7 +595,8 @@ async def test_a_device_choosing_quic_is_refused_when_the_client_offered_it(
     session = make_session()
     with pytest.raises(UnsupportedError):
         await session.start()
-    await until(lambda: fake.of_type(MessageType.HANGUP))
+    await until(lambda: ended_locally(fake))
+    assert fake.of_type(MessageType.HANGUP) == []
 
 
 async def test_a_device_offering_quic_gets_kcp_from_this_client(
@@ -902,8 +917,8 @@ async def test_a_lost_session_waits_before_it_closes(
     await fake.break_link()
     await until(lambda: not session.connected)
     await asyncio.sleep(0.1)
-    assert fake.of_type(MessageType.HANGUP) == []  # still within the wait
-    await until(lambda: fake.of_type(MessageType.HANGUP))
+    assert fake.open_call_ports() != []  # still within the wait
+    await until(lambda: ended_locally(fake))
 
 
 # ── close and cancel ─────────────────────────────────────────────────────────
@@ -918,7 +933,8 @@ async def test_close_stops_everything(
     assert not session.connected
     assert session.data_channel is None
     assert own_tasks(fake) == set()
-    await until(lambda: fake.of_type(MessageType.HANGUP))
+    await until(lambda: ended_locally(fake))
+    assert fake.of_type(MessageType.HANGUP) == []
     await session.close()
 
 
@@ -984,7 +1000,8 @@ async def test_a_cancelled_start_leaves_nothing_running(
     assert own_tasks(fake) == set()
     assert not session.connected
     if step in ("call", "ice"):
-        await until(lambda: fake.of_type(MessageType.HANGUP))
+        await until(lambda: ended_locally(fake))
+    assert fake.of_type(MessageType.HANGUP) == []
 
 
 async def test_a_cancelled_close_still_finishes(
@@ -996,7 +1013,7 @@ async def test_a_cancelled_close_still_finishes(
         async with asyncio.timeout(0):
             await session.close()
     await until(lambda: not own_tasks(fake))
-    await until(lambda: fake.of_type(MessageType.HANGUP))
+    await until(lambda: ended_locally(fake))
 
 
 async def test_a_failing_consumer_callback_is_logged_and_the_session_runs(
@@ -1051,11 +1068,11 @@ async def test_a_reconnect_waits_after_closing_the_lost_link(
     monkeypatch.setattr(session_mod, "REINIT_DELAY", 0.4)
     session = make_session()
     await session.start()
-    fake.received.clear()
+    logins = len(fake.of_type(MessageType.LOGIN))
     await fake.break_link()
-    await until(lambda: fake.of_type(MessageType.HANGUP))
+    await until(lambda: ended_locally(fake))
     await asyncio.sleep(0.2)
-    assert fake.of_type(MessageType.LOGIN) == []  # still within the wait
+    assert len(fake.of_type(MessageType.LOGIN)) == logins  # still within the wait
     await until(lambda: session.link_generation == 2)
 
 
@@ -1409,6 +1426,7 @@ async def second(fake: FakeRtcServer) -> AsyncIterator[FakeRtcServer]:
     yield server
     await server.close()
     assert server.refused == []
+    assert server.of_type(MessageType.HANGUP) == []
 
 
 def _calls(server: FakeRtcServer) -> int:
@@ -1426,7 +1444,8 @@ async def test_a_call_without_a_100_moves_to_the_next_server(
     await session.start()
     assert session.connected
     assert (_calls(fake), _calls(second)) == (1, 1)
-    assert fake.of_type(MessageType.HANGUP)  # the abandoned call, on its own server
+    await until(lambda: ended_locally(fake))  # the abandoned call, on its own server
+    assert fake.of_type(MessageType.HANGUP) == []
     assert second.of_type(MessageType.LOGIN)  # a login of its own on the next server
     stats = session.stats()
     assert stats.last_steps == (
@@ -1475,7 +1494,7 @@ async def test_a_single_server_keeps_its_call(
     with pytest.raises(DeviceTimeoutError):
         await session.start()
     assert _calls(fake) == 1
-    assert len(fake.of_type(MessageType.HANGUP)) <= 1  # only the close hangs it up
+    assert fake.of_type(MessageType.HANGUP) == []
     stats = session.stats()
     assert (stats.servers_known, stats.servers_tried, stats.servers_failed) == (1, 1, 1)
     assert session._servers.rounds == 3  # 0.2 + 0.3 + 0.4 s within the 1 s bound
@@ -1591,7 +1610,8 @@ async def test_a_lone_server_discovers_again_after_the_failure_streak(
     discovers = [r for r in fake.of_type(MessageType.DISCOVER) if not r.header.is_response]
     assert len(discovers) == 2
     assert (_calls(second), _calls(fake)) == (1, 1)  # the lone server's CALL was kept
-    assert second.of_type(MessageType.HANGUP)  # until the session moved on
+    await until(lambda: ended_locally(second))  # kept until the session moved on
+    assert second.of_type(MessageType.HANGUP) == []
     stats = session.stats()
     assert stats.last_steps == (
         "discover",

@@ -518,20 +518,28 @@ async def test_a_call_before_login_is_refused(make_client: Callable[..., Signali
         await client.call(CallKind.PRIV1, sdp_info=INFO)
 
 
-async def test_a_second_calls_info_and_hangup_carry_their_sub_ids(
+async def test_a_second_calls_info_carries_sub_id_1(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
-    """An INFO always carries sub_id 1, a HANGUP its CALL's."""
     client = await logged_in(make_client)
     first = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
     second = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
     await second.wait_answer(3)
     assert (first.sub_id, second.sub_id) == (1, 2)
     client.send_info(second, {"file_candidate_ack": 7})
+    await until(lambda: 7 in fake.device_acks or fake.refused)
+    assert fake.refused == []
+
+
+async def test_a_second_calls_hangup_carries_its_sub_id(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    """A call of a kind that is not private ends with a HANGUP carrying its CALL's sub_id."""
+    client = await logged_in(make_client)
+    await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
+    second = await client.call(CallKind.COMMAND, wake=False)
     client.hangup(second)
-    await until(
-        lambda: (fake.of_type(MessageType.HANGUP) and 7 in fake.device_acks) or fake.refused
-    )
+    await until(lambda: fake.of_type(MessageType.HANGUP) or fake.refused)
     assert fake.refused == []
     assert fake.of_type(MessageType.HANGUP)[0].header.sub_id == 2
 
@@ -540,14 +548,52 @@ async def test_hangup_is_sent_once(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
     client = await logged_in(make_client)
-    call = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
-    await call.wait_answer(3)
+    call = await client.call(CallKind.COMMAND, wake=False)
     client.hangup(call)
     client.hangup(call)
     await client.close()
     await until(lambda: len(fake.of_type(MessageType.HANGUP)) == 1)
     await asyncio.sleep(0.05)
     assert len(fake.of_type(MessageType.HANGUP)) == 1
+
+
+async def test_close_ends_every_open_call(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    """A call of a kind that is not private gets its HANGUP at the close; a private one ends
+    locally."""
+    client = await logged_in(make_client)
+    private = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
+    other = await client.call(CallKind.COMMAND, wake=False)
+    await client.close()
+    assert (private.ended, other.ended) == (True, True)
+    await until(lambda: fake.of_type(MessageType.HANGUP))
+    await asyncio.sleep(0.05)
+    assert [r.header.sub_id for r in fake.of_type(MessageType.HANGUP)] == [other.sub_id]
+
+
+@pytest.mark.parametrize("kind", [CallKind.PRIV1, CallKind.PRIV_MEDIA])
+async def test_a_private_call_ends_locally_and_the_next_one_is_answered(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], kind: CallKind
+) -> None:
+    """A private call ends as the eufy app ends one: its socket closes and no HANGUP is
+    sent; the next call on the same client still gets its answer."""
+    client = await logged_in(make_client)
+    call = await client.call(kind, sdp_info=INFO, wake=False)
+    await call.wait_answer(3)
+    assert len(fake.open_call_ports()) == 1  # the call's own socket, open while it runs
+    client.hangup(call)
+    assert call.ended
+    assert client._private == {}
+    await until(lambda: fake.open_call_ports() == [])
+    after = await client.call(kind, sdp_info=INFO, wake=False)
+    await after.wait_answer(3)
+    assert len(fake.open_call_ports()) == 1
+    await client.close()
+    await until(lambda: fake.open_call_ports() == [])
+    await asyncio.sleep(0.05)
+    assert fake.of_type(MessageType.HANGUP) == []
+    assert fake.refused == []
 
 
 def test_a_full_event_queue_drops_its_oldest_event() -> None:

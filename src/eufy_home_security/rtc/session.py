@@ -420,7 +420,7 @@ class RtcSession:
             raise CommunicationError("RTC session closed while it connected")
 
     async def close(self) -> None:
-        """Stop the session: hang up, close every socket and task. A cancelled close
+        """Stop the session: end the call, close every socket and task. A cancelled close
         still finishes in the background."""
         self._generation += 1
         run, self._run = self._run, None
@@ -693,7 +693,7 @@ class RtcSession:
                 await attempt.ice.close()
         except Exception as exc:  # a failing close must not keep the sockets open
             _LOGGER.debug("%s: RTC ICE close failed: %s", self._log_name, exc)
-        await attempt.signaling.close()  # hangs up the call
+        await attempt.signaling.close()  # ends the call (no HANGUP: a private call)
 
 
 def _accepted(call: Call) -> bool:
