@@ -2961,6 +2961,14 @@ class StationSession:
         open fails the stream at once (:class:`CommandRejectedError`,
         :class:`CameraWakeError` for a wake failure).
 
+        A bare 1003 ``live_open`` (:attr:`~...devices.live_open.LiveOpen.BARE`) sends a
+        1003 frame whose body is the channel (u32le), the stream key and a NUL, or the
+        channel alone for a key of another length than an RSA modulus
+        (:meth:`~...devices.recipes.Recipe.plaintext`). A standalone device gets channel 0
+        and a bare 1004 stop of four zero bytes; behind a station it goes on this session
+        with the camera's channel and stops as ``live_stop`` says. A non-zero receipt
+        fails it at once, as for a 1700 open.
+
         A multi-camera ``live_open`` (:data:`~...devices.live_open.NVR_OPENS`) sends the
         handler's 1350/1003 for ``live_view`` (:mod:`~...devices.live_view`; default: the
         fixed lens alone), with the view fields only to a HomeBase 3, as the app's

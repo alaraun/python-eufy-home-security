@@ -21,6 +21,7 @@ from ...devices.recipes import (
     RecipeCommand,
     close_live_stream,
     close_live_stream_station,
+    open_live_stream_bare,
     open_live_stream_nvr,
     open_live_stream_single,
 )
@@ -153,6 +154,7 @@ class MediaSlot:
     ) -> MediaStream:
         """See :meth:`StationSession.async_open_live`."""
         standalone = self._session.standalone
+        bare = live_open is LiveOpen.BARE
         if standalone:
             single = live_open in (None, LiveOpen.SINGLE, LiveOpen.SINGLE_NO_EXT)
         else:
@@ -180,6 +182,12 @@ class MediaSlot:
                 body = json.dumps(dict(recipe.params or {}), separators=(",", ":"))
                 return FrameType.CMD_TRANSFER, body.encode()
 
+        elif bare:
+
+            def open_frame(account_id: str, key_hex: str) -> tuple[int, bytes]:
+                recipe = open_live_stream_bare(key_hex=key_hex)
+                return recipe.cmd, recipe.plaintext(0 if standalone else channel)
+
         elif single:
 
             def open_frame(account_id: str, key_hex: str) -> tuple[int, bytes]:
@@ -206,8 +214,8 @@ class MediaSlot:
         def stop_frame(account_id: str) -> tuple[int, bytes]:
             if bare_stop:
                 recipe = close_live_stream()
-                # A standalone device's own 1700 stream stops with four zero bytes.
-                body_channel = 0 if standalone and single else channel
+                # A standalone device's own 1700 or bare 1003 stream stops with four zero bytes.
+                body_channel = 0 if standalone and (single or bare) else channel
                 return recipe.cmd, recipe.plaintext(body_channel)
             recipe = close_live_stream_station(channel)
             body = device_msg(
@@ -215,7 +223,7 @@ class MediaSlot:
             )
             return recipe.cmd, body
 
-        if not (standalone and single):
+        if not (standalone and (single or bare)):
             left = self._session.wake_backoff_left(channel)
             if left > 0:
                 raise CameraWakeError(
@@ -229,7 +237,7 @@ class MediaSlot:
             "%s: live open %s (%s%s) on channel %d, subheader flag 0x%02x, %s stop",
             self._session._log_name,
             (live_open or (LiveOpen.SINGLE if single else LiveOpen.STATION)).value,
-            "1700/1000" if single else "1350/1003",
+            "bare 1003" if bare else ("1700/1000" if single else "1350/1003"),
             f", view {view.view.value}" if nvr else "",
             channel,
             flag,
@@ -604,10 +612,10 @@ class MediaSlot:
         )
 
     def take_open_refusal(self, stream: MediaStream | None, inbound: Inbound, code: int) -> bool:
-        """Fail a 1700 live open that has not started on its non-zero receipt."""
+        """Fail a 1700 or bare 1003 live open that has not started on its non-zero receipt."""
         if (
             stream is None
-            or inbound.type != RecipeCommand.DOORBELL_PAYLOAD
+            or inbound.type not in (RecipeCommand.DOORBELL_PAYLOAD, RecipeCommand.START_LIVE_STREAM)
             or not self.answers_live_open(stream, inbound)
         ):
             return False
@@ -618,7 +626,7 @@ class MediaSlot:
             code,
             RECEIPT_CODES.get(code, ""),
         )
-        self.fail(_receipt_error(RecipeCommand.DOORBELL_PAYLOAD, code))
+        self.fail(_receipt_error(inbound.type, code))
         return True
 
     def take_wake_failure(self, stream: MediaStream | None, inbound: Inbound, code: int) -> bool:

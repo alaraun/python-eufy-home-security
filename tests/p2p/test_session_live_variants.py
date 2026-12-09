@@ -13,14 +13,15 @@ import gc
 import logging
 import struct
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from eufy_home_security.devices.live_open import LiveOpen, LiveStop
+from eufy_home_security.devices.live_open import LiveOpen, LiveStop, library_live_open, live_stop
 from eufy_home_security.devices.live_view import Lens, LensView, live_view
+from eufy_home_security.devices.recipes import BARE_OPEN_KEY_LEN, ConnectType, Recipe
 from eufy_home_security.exceptions import (
     CloudApiError,
     CommandNotAppliedError,
@@ -44,6 +45,7 @@ from eufy_home_security.p2p.media import (
 from eufy_home_security.p2p.messages import (
     CMD_RECORD_VIEW,
     DB_QUERY_HISTORY,
+    LIVE_OPEN_SUBHEADER_FLAG,
     history_query_verb,
 )
 from eufy_home_security.p2p.session import E2EKeyProvider, P2PCredentials, StationSession
@@ -65,7 +67,8 @@ from eufy_home_security.testing.station import (
     ecc_video_record,
     video_record,
 )
-from tests.p2p.test_session import RsaProvider
+from tests.p2p.test_session import RsaProvider, make_rsa_session
+from tests.p2p.test_session_device_ping import SESSIONS
 
 HB2_SN = "T8010P2000054321"
 """A synthetic HomeBase 2 serial."""
@@ -410,6 +413,171 @@ async def test_a_1700_open_behind_a_homebase_stops_with_a_bare_1004_when_its_han
     finally:
         await session.async_close()
         fake.stop()
+
+
+@pytest.mark.parametrize(
+    ("serial", "connect", "expected_stop"),
+    [
+        (HB2_SN, ConnectType.HB2, LiveStop.BARE),
+        (SYNTHETIC.station_sn, ConnectType.HB3, LiveStop.STATION),
+    ],
+)
+async def test_a_bare_open_behind_a_station_names_the_camera_and_stops_as_its_handler_does(
+    serial: str, connect: ConnectType, expected_stop: LiveStop
+) -> None:
+    # the T8530 handler sends the bare 1003 behind both stations, and a different stop
+    assert library_live_open("T8530", connect, over_webrtc=False) is LiveOpen.BARE
+    stop = live_stop("T8530", connect)
+    assert stop is expected_stop
+    fake = FakeStation(serial=serial)
+    await fake.start()
+    session = _session(fake)
+    try:
+        stream = await session.async_open_live(CAMERA, live_open=LiveOpen.BARE, live_stop=stop)
+        await _frames(stream, 1)
+        ((subheader, body),) = fake.bare_live_opens
+        assert (subheader[2], subheader[4]) == (CAMERA, LIVE_OPEN_SUBHEADER_FLAG)
+        assert body[:4] == struct.pack("<I", CAMERA)
+        assert len(body) == 4 + BARE_OPEN_KEY_LEN + 1
+        assert body[-1] == 0
+        int(body[4:-1], 16)  # the stream key, in hex
+        assert fake.live_open_payloads == []
+        assert fake.doorbell_payloads == []
+        await stream.aclose()
+        if stop is LiveStop.BARE:
+            await _until(lambda: fake.bare_stops == 1)
+            assert fake.bare_stop_frames == [(CAMERA, struct.pack("<I", CAMERA))]
+            assert 1004 not in [obj.get("cmd") for obj in fake.received]
+        else:
+            await _until(lambda: 1004 in [obj.get("cmd") for obj in fake.received])
+            at = fake.received.index(next(o for o in fake.received if o.get("cmd") == 1004))
+            assert fake.received_header_channels[at] == CAMERA
+            assert fake.bare_stops == 0
+        assert fake.pings == 0  # no 1139 ping on a station's session
+    finally:
+        await session.async_close()
+        fake.stop()
+
+
+@pytest.mark.parametrize(
+    ("serial", "stop"), [(HB2_SN, LiveStop.STATION), (SYNTHETIC.station_sn, LiveStop.BARE)]
+)
+async def test_a_bare_open_behind_a_station_takes_its_stop_from_the_handler(
+    serial: str, stop: LiveStop
+) -> None:
+    # the other stop than each station's own default
+    fake = FakeStation(serial=serial)
+    await fake.start()
+    session = _session(fake)
+    try:
+        stream = await session.async_open_live(CAMERA, live_open=LiveOpen.BARE, live_stop=stop)
+        await _frames(stream, 1)
+        await stream.aclose()
+        if stop is LiveStop.BARE:
+            await _until(lambda: fake.bare_stops == 1)
+            assert 1004 not in [obj.get("cmd") for obj in fake.received]
+        else:
+            await _until(lambda: 1004 in [obj.get("cmd") for obj in fake.received])
+            assert fake.bare_stops == 0
+    finally:
+        await session.async_close()
+        fake.stop()
+
+
+async def test_a_refused_bare_open_fails_at_once(hb2: FakeStation) -> None:
+    hb2.live_open_receipt_code = -1
+    session = _session(hb2)
+    try:
+        stream = await session.async_open_live(
+            CAMERA, live_open=LiveOpen.BARE, live_stop=LiveStop.BARE, first_frame_timeout=30
+        )
+        with pytest.raises(CommandRejectedError) as caught:
+            async with asyncio.timeout(3):  # well before the first-frame timeout
+                await _frames(stream, 1)
+        assert (caught.value.command, caught.value.code) == (1003, -1)
+        assert len(hb2.bare_live_opens) == 1
+        assert session.stats().media_failures_by_type == {"CommandRejectedError": 1}
+    finally:
+        await session.async_close()
+
+
+async def test_a_bare_open_offering_an_ecc_key_sends_the_channel_alone(hb2: FakeStation) -> None:
+    session = _session(hb2)
+    try:
+        stream = await session.async_open_live(
+            CAMERA,
+            live_open=LiveOpen.BARE,
+            live_stop=LiveStop.BARE,
+            media_key=MediaKeyType.ECC,
+            first_frame_timeout=0.5,
+        )
+        with pytest.raises(CommandNotAppliedError):  # the fake streams nothing without a key
+            await _frames(stream, 1)
+        ((subheader, body),) = hb2.bare_live_opens
+        assert subheader[2] == CAMERA
+        assert body == struct.pack("<I", CAMERA)
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize("make", [*SESSIONS, pytest.param(make_rsa_session, id="rsa")])
+@pytest.mark.parametrize(
+    "media_key", [MediaKeyType.RSA, MediaKeyType.ECC], ids=["rsa-media-key", "ecc-media-key"]
+)
+async def test_a_bare_open_arrives_whole_under_every_session_cipher(
+    hb3: FakeStation,
+    make: Callable[[FakeStation], StationSession],
+    media_key: MediaKeyType,
+) -> None:
+    """The station reads the open's body without the ECB zero padding of an RSA session:
+    channel, 256-character key and NUL (261 bytes), or the channel alone."""
+    session = make(hb3)
+    try:
+        stream = await session.async_open_live(
+            CAMERA,
+            live_open=LiveOpen.BARE,
+            live_stop=LiveStop.STATION,
+            media_key=media_key,
+            first_frame_timeout=0.5 if media_key is MediaKeyType.ECC else 5,
+        )
+        if media_key is MediaKeyType.ECC:
+            with pytest.raises(CommandNotAppliedError):  # taken, nothing to stream for
+                await _frames(stream, 1)
+        else:
+            await _frames(stream, 1)
+        ((subheader, body),) = hb3.bare_live_opens
+        assert (subheader[2], subheader[4]) == (CAMERA, LIVE_OPEN_SUBHEADER_FLAG)
+        assert body[:4] == struct.pack("<I", CAMERA)
+        if media_key is MediaKeyType.ECC:
+            assert len(body) == 4
+        else:
+            assert len(body) == 4 + BARE_OPEN_KEY_LEN + 1
+            assert body[-1] == 0
+        await stream.aclose()
+    finally:
+        await session.async_close()
+
+
+async def test_a_bare_open_with_a_non_zero_tail_past_the_nul_is_refused(
+    hb3: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 272 bytes, a whole number of AES blocks, so ECB adds no padding of its own
+    plaintext = Recipe.plaintext
+    tail = b"\x01" + bytes(10)
+    monkeypatch.setattr(Recipe, "plaintext", lambda self, ch=0: plaintext(self, ch) + tail)
+    session = make_rsa_session(hb3)
+    try:
+        stream = await session.async_open_live(
+            CAMERA, live_open=LiveOpen.BARE, live_stop=LiveStop.STATION, first_frame_timeout=30
+        )
+        with pytest.raises(CommandRejectedError) as caught:
+            async with asyncio.timeout(3):
+                await _frames(stream, 1)
+        assert caught.value.command == 1003
+        ((_, body),) = hb3.bare_live_opens
+        assert len(body) == 4 + BARE_OPEN_KEY_LEN + 1 + len(tail)
+    finally:
+        await session.async_close()
 
 
 async def test_a_refused_1700_open_fails_at_once(

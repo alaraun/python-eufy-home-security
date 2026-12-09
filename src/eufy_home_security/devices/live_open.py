@@ -33,6 +33,11 @@ class LiveOpen(StrEnum):
     Behind a station it goes on the station's session with the camera's channel."""
     SINGLE_NO_EXT = "single_no_ext"
     """1700 with sub-command 1000, without ``extValue``."""
+    BARE = "bare"
+    """Bare 1003 frame carrying the channel (u32le) and the stream key
+    (:func:`~.recipes.open_live_stream_bare`). Standalone it stops with a bare 1004 of
+    four zero bytes; behind a station it goes on the station's session with the camera's
+    channel and stops as :class:`LiveStop` records."""
     NVR = "nvr"
     """1350/1003 command object with the multi-camera payload that names the view
     (:func:`~.recipes.open_live_stream_nvr`; the lenses and layout from
@@ -62,8 +67,8 @@ class LiveStop(StrEnum):
 
 
 SINGLE_BEHIND: Final = frozenset({ConnectType.HB2, ConnectType.HB3})
-"""Stations behind which the library sends a 1700 or a multi-camera open: on the
-station's session, with the camera's channel in the frame header."""
+"""Stations behind which the library sends a 1700, bare 1003 or multi-camera open: on
+the station's session, with the camera's channel in the frame header."""
 
 _TABLE: Final[Mapping[str, Mapping[ConnectType, LiveOpen | None]]] = MappingProxyType(
     {
@@ -139,9 +144,9 @@ def library_live_open(
     eufy app streams the device over WebRTC (``over_webrtc``, from
     :func:`~.webrtc.app_uses_webrtc`), else the handler's (:func:`live_open`) where the
     library can send it there. On its own session (``SINGLE``) every :class:`LiveOpen`;
-    behind a station the :data:`STATION_OPENS`, and a 1700 or multi-camera open behind a
-    :data:`SINGLE_BEHIND` station when the library sends the handler's stop there
-    (:func:`live_stop`). None otherwise."""
+    behind a station the :data:`STATION_OPENS`, and a 1700, bare 1003 or multi-camera
+    open behind a :data:`SINGLE_BEHIND` station when the library sends the handler's stop
+    there (:func:`live_stop`). None otherwise."""
     if over_webrtc:
         return None
     mode = live_open(product_code, connect)
