@@ -6,7 +6,8 @@ HomeBase 3 or T8025 in a firmware window (`station.app_uses_webrtc(device_sn)` e
 the app's rule). `eufy_home_security.rtc` holds that path up to a running data channel:
 the signaling wire format and its cryptography, the messages the client sends, the
 private call's `sdp_info`, command encryption, the RTCP APP command channel, the data
-channel's framing over KCP, RTP depacketizing, the asyncio signaling client and
+channel's framing over KCP, RTP depacketizing, SRTP and the in-frame decryption of a
+live call's video ([Media plane](#media-plane)), the asyncio signaling client and
 session that bring a station's data channel up ([Client](#client), [Session](#session)),
 and the station link that runs a station session's commands over that data channel
 ([Station link](#station-link)). These modules carry no public API of their own. A
@@ -271,11 +272,13 @@ station link hands it to the station session's `SessionStats.rtc`.
 ### Server failover
 
 The session keeps the login servers it learns, for its life (`rtc/servers.py`
-`ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones;
-a name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
+`ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones; a
+name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
 server of a quick login. It keeps at most 68 (a library bound; the app keeps every one).
-When the data CALL's server sends no **100** in time, the session acts as the eufy app
-does **[app]**:
+When a private CALL's server sends no **100** in time, the client acts as the eufy app
+does for the data call and the live call alike **[app]** (`rtc/failover.py`
+`CallFailover`; a station's live calls keep their own pool, see [Live
+view](#live-view-app)):
 
 - the wait for the 100 is 5 s, then 10 s after one unanswered CALL in a row and 20 s after
   two or more (never more than 20 s, the data channel's connect window); a 100 or the
@@ -318,9 +321,104 @@ Media is RTP H.265 (payload type 97) or H.264 (99), FlexFEC (125), audio on 111 
 H.264 (RFC 6184, single NAL units, STAP-A, FU-A) and H.265 (RFC 7798 without DONL:
 single NAL units, aggregation and fragmentation units) into Annex B access units with a
 keyframe flag; a lost fragment drops its NAL unit, and an access unit whose payloads pass
-4 MiB is dropped whole. No media has been received from a
-device; ICE for a media call, SRTP and the in-frame encryption of parameter sets, IDR
-slices and audio are not part of the library yet.
+4 MiB is dropped whole.
+
+**SRTP** (`rtc/srtp.py`, RFC 3711 `AES_CM_128_HMAC_SHA1_80`) **[app]**: the session keys
+come from the template's master key by the RFC 3711 key derivation (rate 0); a packet's
+payload is AES counter mode, the 10-byte HMAC-SHA1 tag covers the header, the payload and
+the rollover counter. The receiver estimates the rollover counter per SSRC (RFC 3711
+appendix A; at most 16 SSRCs kept) and moves it only for a packet whose tag verifies; a
+packet whose extended index (rollover counter and sequence number) is not above every
+earlier one of its SSRC, a duplicate or a late packet, is dropped as lost. The key is the
+same in every call, so SRTP protects nothing by itself here; the in-frame layer below
+carries the call's own key.
+
+**In-frame encryption** (`rtc/frame_crypto.py`) **[app]**: AES-128-GCM under the content
+key and IV of the device's answer (16 and 12 ASCII bytes used as they are, the IV the same
+for every frame), no additional data, the 16-byte tag after the ciphertext:
+
+| what | scope |
+|---|---|
+| parameter set (H.265 VPS, SPS, PPS; H.264 SPS, PPS), one per RTP payload | the payload from byte 2 to the end; opened only when it can hold a tag (H.265 at least 18 bytes, H.264 more than 18), else taken as it is |
+| keyframe | from two bytes into its first IDR slice (H.265 type 19, H.264 type 5, the latter only at a header offset below 0x3ff) to the end of the access unit, as one message: later slices' start codes lie inside it; a keyframe without such a slice (an H.265 CRA, for example) or shorter than 17 bytes is taken as it is |
+| other video frames | clear |
+
+**Receiving** (`rtc/live_media.py` `RtcMediaReceiver`) **[app]**: per datagram, RTCP is
+ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), a
+parameter set opened before depacketizing and a keyframe after; the result is the
+`MediaFrame` a P2P live stream yields. Nothing is delivered before the first keyframe; a
+keyframe whose tag does not verify, and an H.265 keyframe without its VPS, SPS and PPS in
+its first 1 KiB, is dropped with every frame after it until the next keyframe (as the eufy
+app's receiver does); a parameter set that does not open is dropped, and so is a frame
+whose RTP time is not after the last one delivered, unless it is a keyframe: that one is
+delivered 1 ms after the last frame and the clock goes on from it, so a sender whose RTP
+time jumps back (a restart, a new SSRC with a lower base) resumes at its next keyframe.
+Timestamps are the 90 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the
+first frame. Audio and FEC packets are counted and dropped: the audio framing is not
+established. Each kind of drop is counted (`ReceiverStats`).
+
+**The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
+station's logged-in signaling client (with the [server failover](#server-failover)), its
+channel the camera's, with a fresh `sdp_info` (data-channel flag clear); the device's
+answer gives its ICE credentials and the content key and IV of the in-frame layer (16 and
+12 characters, else `ProtocolError`); ICE runs as the controlled side, candidates going
+both ways as INFO `{"candidate": ...}` (at most 16 of the device's taken), within 20 s or
+`DeviceTimeoutError`. A refusal, an answer that does not decode or ICE that does not
+connect hangs the call up and closes the connection before the error is raised.
+`MediaCall.stream` is the live view (`rtc/live_stream.py` `RtcLiveStream`), with the
+surface of a P2P live stream: iterate it for `MediaFrame`s from the first keyframe on;
+RTCP packets go to the caller's command channel; `aclose` (or leaving `async with`) runs
+the caller's live stop, then hangs the call up and closes the connection, once, a failed
+stop logged rather than raised. It raises `DeviceTimeoutError` when no media arrives
+within 20 s, `ProtocolError` when media arrives but no keyframe decodes in that time,
+`CommunicationError` when the connection is lost or the device hangs up (after the frames
+already queued), and ends after 10 s without a frame; a reader that lets 250 frames pile
+up loses video to the next keyframe. No media has been received from a device yet.
+
+## Live view **[app]**
+
+A device the eufy app streams over WebRTC behind a P2P station (a HomeBase 3 or T8025
+in its WebRTC firmware window, see [media.md § WebRTC or
+P2P](media.md#webrtc-or-p2p-declared-eufy-app)) is opened by `Station.async_open_live`
+on a live call when the consumer opts in (`EufySecurity(..., rtc=True)` and the `rtc`
+extra; `rtc/live_call.py` `RtcLiveOpener`):
+
+- **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
+  client per station shared by its live calls (quick login while the record is good, else
+  DISCOVER first), closed with the last stream. The live CALL takes the
+  [server failover](#server-failover) over the servers the station's live calls learnt.
+  Closing the station (or the client) cancels a live open under way, ends the open
+  streams without the live stop (their calls are hung up) and closes the signaling.
+- **Open and stop**: the device's own handler's `open_live_stream` and
+  `close_live_stream`, as run under the WebRTC player's input (stream type 2,
+  `extValue` 1000, the view's fields, no media key, the station's message id 1 to 255
+  then 1). Which products send both on the live call, and in which form the library
+  builds them, is generated data (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`,
+  `LIVE_STOP_RTC`): where the handler routes either over the data channel, or sends a
+  form the library does not build, the device keeps its `UNKNOWN` grade and its refusal.
+- **Command route**: each command is an XZYH frame, subheader `01 00 <channel> 00 00 00`,
+  sealed under the media key of the device's answer ([Command
+  encryption](#command-encryption); a body-less one goes clear), sent as one DATA frame of
+  the [command channel](#command-channel) in an `AZWC`/0 RTCP APP packet with the client's
+  audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers
+  with a DATA frame of its own: an XZYH frame of the command's type whose body starts with
+  the `int32le` result (an empty body 0), read in clear whatever its header says, as the
+  eufy app reads it. Only that answer completes the command: no answer within 15 s (the
+  handler's open timeout) raises `DeviceTimeoutError`, a non-zero result the typed command
+  error (`CommandRejectedError`), and the call is hung up without a stop. A HomeBase 3
+  acknowledges the DATA and answers a live open as DATA **[verified]**; an open that
+  succeeds has not been seen.
+- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
+  P2P `MediaStream` is). Closing it sends the stop on the same route while the
+  connection is still read, waits at most 5 s for its answer (a library bound), then
+  hangs up. The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
+  the firmware, as the app's player decides it.
+
+Not established: the CALL's channel for a camera behind a station (the camera's channel
+is sent), the station message id's first value after an app start, and whether a
+station other than those four seals the frames on its firmware. `wait`, `preset` and the
+media key of `async_open_live` do not apply to a live call (`preset` raises
+`UnsupportedError`), and the live image (`ImageSource.LIVE`) is not taken from it yet.
 
 ## Command encryption
 
@@ -413,8 +511,9 @@ supervisor) is the same as over P2P; only the link differs:
   string command (1132, 1215-1217, 1414) carries a 128-byte public-key field after its P2P
   body, zero-filled; a recording's playback (1025) raises `UnsupportedError`. The other
   route, commands carried in RTCP APP packets on the media call
-  ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
-  implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
+  ([Command channel](#command-channel)), raises `UnsupportedError`: this link places no
+  media call (a live call is opened only for a device behind a P2P station, [Live
+  view](#live-view-app)). Each command is sent once (KCP retransmits); the P2P resend of a command
   with neither a receipt nor an ACK does not apply.
 - **scalar settings** (the four scalar forms of [commands.md § Frame
   forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each
@@ -483,8 +582,11 @@ station link is declared from the eufy app and not verified on hardware.
 
 ## Open
 
-- media from a device the station serves over WebRTC (ICE, SDES-SRTP, the in-frame
-  encryption) and a successful live open;
+- the live call and its media against a device: the kind-6 CALL, ICE, SRTP, the in-frame
+  decryption and the stream are built from the eufy app but have never run against one;
+  the live open on the call and its use by `Station.async_open_live` are not built;
+- which channel number the kind-6 CALL names for a camera behind a station, and whether
+  it carries a `boot_action`;
 - the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
   and body, a notification over the data channel, which stations send their frames
   clear;

@@ -48,9 +48,11 @@ from ..devices.lights import Light, lights_from
 from ..devices.live_open import (
     NVR_OPENS,
     LiveOpen,
+    LiveStop,
     has_live_open,
     library_live_open,
     live_stop,
+    rtc_live_open,
 )
 from ..devices.live_open import app_version as live_open_app_version
 from ..devices.live_view import (
@@ -217,7 +219,7 @@ from ..p2p.session import (
     RecipeReply,
     StationSession,
 )
-from ..p2p.session.media_stream import MediaStream
+from ..p2p.session.media_stream import LiveStream, MediaStream
 from ..p2p.session.param_state import ParamOrigin
 from ..p2p.session.stats import SessionStats
 from ..p2p.station_config_codecs import Schedule
@@ -247,6 +249,7 @@ from .ptz import PtzWaits, StationPtz
 from .quick_response import StationQuickResponse
 
 if TYPE_CHECKING:
+    from ..rtc.live_call import LiveCommand, RtcLiveOpener
     from ..storage import SessionCache
 
 _LOGGER = logging.getLogger(__name__)
@@ -1167,6 +1170,7 @@ class Station:
         login_country: Callable[[], str | None] | None = None,
         lock_cloud: LockCloud | None = None,
         account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
+        rtc_live: RtcLiveOpener | None = None,
     ) -> None:
         """``listed_settings`` gives the read-only settings listed for a product code
         without a bundled file (the client's model scan); None lists nothing.
@@ -1179,6 +1183,8 @@ class Station:
         ``account_devices`` gives the account's listed devices, of every station, which a
         doorbell's MiniBase Chimes are found among (:meth:`chimes_for`); None searches the
         station's own records.
+        ``rtc_live`` opens the WebRTC live call of a device the eufy app streams that way
+        (:meth:`async_open_live`); None opens none.
 
         The session's :attr:`~..p2p.session.StationSession.command_channel` follows
         ``device`` (:func:`~.base.command_channel`), as on each :meth:`apply_cloud_device`.
@@ -1192,6 +1198,7 @@ class Station:
         self._cloud_refresh = cloud_refresh
         self._login_country = login_country
         self._account_list = account_devices
+        self._rtc_live = rtc_live
         self._log_name = redact_serial(device.device_sn)
         self._bus = EventBus()
         self._activity = StationActivity(self, self._bus.emit)
@@ -1917,12 +1924,15 @@ class Station:
         await self.session.async_start()
 
     async def async_close(self) -> None:
-        """End a managed alarm (no stop sent), close the session; forget the device-siren
+        """End a managed alarm (no stop sent), close the session and the WebRTC live calls
+        (``rtc_live``: their streams end, its signaling closes); forget the device-siren
         states and cancel their expiry and the held garage doors' and locks' expiry."""
         await self._managed.close()
         try:
             await self.session.async_close()
         finally:
+            if self._rtc_live is not None:
+                await self._rtc_live.close()
             await self._activity.close()
             self._garage.close()
             self._locks.close()
@@ -2831,7 +2841,7 @@ class Station:
         wait: bool = False,
         lens_view: LensView | None = None,
         **kwargs: Any,
-    ) -> MediaStream:
+    ) -> LiveStream:
         """Open a paired camera's live stream (by serial or channel). Wakes a battery camera.
 
         On a HomeBase, a stream opened while the station session's slot is busy runs on an
@@ -2858,8 +2868,19 @@ class Station:
         lenses (:meth:`lenses`); without it the one the app's live page opens in
         (:func:`~..devices.live_view.default_lens_view`). Only a HomeBase 3 is sent the
         layout, as the app does; other stations and cameras ignore it.
+
+        A device the eufy app streams over WebRTC behind this (P2P) station opens on a
+        WebRTC live call where the library sends its handler's open and stop there
+        (:meth:`live_support`; needs ``EufySecurity(..., rtc=True)`` and the ``rtc``
+        extra). That stream is a :class:`~..rtc.live_stream.RtcLiveStream`, iterated and
+        closed like a P2P :class:`~..p2p.session.media_stream.MediaStream` (both are a
+        :class:`~..p2p.session.media_stream.LiveStream`); ``wait`` and the media key do
+        not apply to it, and ``preset`` raises :class:`~..exceptions.UnsupportedError`.
         """
         ch = self._media_channel(device_sn, channel)
+        device = self._device_on_channel(ch)
+        if device is not None and preset is None and self._rtc_route(device.device_sn):
+            return await self._rtc_open(device, ch, lens_view)
         if preset is not None:
             if device_sn is None:
                 raise ValueError("preset needs device_sn")
@@ -3031,11 +3052,61 @@ class Station:
             "on its own" if connect is ConnectType.SINGLE else f"behind a {connect.value} station"
         )
 
-    def _live_refusal(self, device_sn: str) -> str | None:
+    def _rtc_route(self, device_sn: str) -> tuple[LiveOpen, LiveStop] | None:
+        """The open and stop the library sends ``device_sn`` on a WebRTC live call: where
+        the eufy app streams it over WebRTC behind this station (:meth:`app_uses_webrtc`,
+        not on its own) and its handler sends both on the live call's command route
+        (:func:`~..devices.live_open.rtc_live_open`), given a live-call opener
+        (``rtc_live``). None otherwise."""
+        if self._rtc_live is None or not self.app_uses_webrtc(device_sn):
+            return None
+        connect = self._connect_type_of(device_sn)
+        if connect is ConnectType.SINGLE:
+            return None
+        return rtc_live_open(self._product_code(device_sn), connect)
+
+    async def _rtc_open(
+        self, device: CloudDevice, channel: int, lens_view: LensView | None
+    ) -> LiveStream:
+        """The live view of ``device`` on a WebRTC live call (:meth:`_rtc_route`)."""
+        from ..rtc.live_call import (  # noqa: PLC0415 - the rtc package, on use only
+            ENCRYPTING_STATIONS,
+            rtc_open_command,
+            rtc_stop_command,
+        )
+
+        opener, route = self._rtc_live, self._rtc_route(device.device_sn)
+        if opener is None or route is None:
+            raise UnsupportedError("no WebRTC live call for this device")
+        mode, stop = route
+        account_id = await opener.account_id()
+        view = live_view(channel, (), lens_view or LensView.MAIN)
+        _LOGGER.debug(
+            "%s: live open %s on a WebRTC live call, channel %d, %s stop",
+            self._log_name,
+            mode.value,
+            channel,
+            stop.value,
+        )
+
+        def open_command(msg_id: int) -> LiveCommand:
+            return rtc_open_command(mode, channel, account_id, view, msg_id)
+
+        return await opener.open(
+            channel=channel,
+            open_command=open_command,
+            stop_command=rtc_stop_command(stop, channel, account_id),
+            encrypted=self.serial[:5] in ENCRYPTING_STATIONS,
+        )
+
+    def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:
         """Why the library sends ``device_sn`` no live open on this station, or None when
-        it sends one: the eufy app streams the device over WebRTC, or the device's handler
-        opens it there in a way the library does not implement. The one decision behind
-        :meth:`live_support`'s ``UNKNOWN`` and every refused live open."""
+        it sends one: the eufy app streams the device over WebRTC (unless ``rtc`` and the
+        library opens a WebRTC live call for it, :meth:`_rtc_route`), or the device's
+        handler opens it there in a way the library does not implement. The one decision
+        behind :meth:`live_support`'s ``UNKNOWN`` and every refused live open."""
+        if rtc and self._rtc_route(device_sn) is not None:
+            return None
         routed = self._over_webrtc(device_sn, "streams")
         if routed is not None:
             return routed
@@ -3058,8 +3129,10 @@ class Station:
 
         ``UNKNOWN`` with the reason for a device not paired here, and wherever the library
         refuses the open: where the eufy app streams the device over WebRTC
-        (:meth:`app_uses_webrtc`), or the device's handler opens it there in a way the
-        library does not implement. Otherwise
+        (:meth:`app_uses_webrtc`) and the library opens no WebRTC live call for it, or the
+        device's handler opens it there in a way the library does not implement.
+        ``DECLARED`` where the library opens the WebRTC live call (:meth:`_rtc_route`;
+        the live image is not taken from it). Otherwise
         :attr:`~..devices.support.Support.VERIFIED` from the model's profile; else
         ``DECLARED`` when the library sends the open the device's handler sends under
         this station (:func:`~..devices.live_open.library_live_open`, generated from the
@@ -3068,9 +3141,18 @@ class Station:
         """
         if not self._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
-        refusal = self._live_refusal(device_sn)
+        refusal = self._live_refusal(device_sn, rtc=True)
         if refusal is not None:
             return Evidence(Support.UNKNOWN, refusal)
+        if (route := self._rtc_route(device_sn)) is not None:
+            code = self._product_code(device_sn)
+            return Evidence(
+                Support.DECLARED,
+                f"the eufy app streams a {code} {self._where(device_sn)} over WebRTC; its "
+                f"handler's open and stop on the live call are the library's "
+                f"{route[0].value} open and {route[1].value} stop "
+                f"(eufy app {live_open_app_version()})",
+            )
         profile = own_profile(device_sn)
         listed = None if profile is None else profile.capabilities.get(Capability.LIVE_STREAM)
         if listed is not None and listed.support is Support.VERIFIED:

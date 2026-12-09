@@ -1,0 +1,199 @@
+"""A live view over an RTC media call, with the surface of a P2P live stream.
+
+:class:`RtcLiveStream` reads one live call's ICE connection, hands RTCP packets to the
+call's command channel and the rest to an :class:`~.live_media.RtcMediaReceiver`, and is
+iterated for :class:`~..p2p.media.MediaFrame` like
+:class:`~..p2p.session.media_stream.MediaStream`: video from the first keyframe on, closed
+with :meth:`aclose` (or ``async with``), which stops the call (the caller's ``stop``: the
+handler's live stop, then the hang-up) and closes the connection. Iteration ends when the
+stream is closed or stays quiet for ``idle_timeout`` after a frame; it raises
+:class:`~..exceptions.DeviceTimeoutError` when no media arrives within
+``first_frame_timeout``, :class:`~..exceptions.ProtocolError` when media arrives but no
+keyframe decodes in that time, and :class:`~..exceptions.CommunicationError` when the
+connection is lost (after the frames already queued). A reader that lets ``queue_frames``
+pile up loses video up to the next keyframe (:attr:`dropped`). Declared (eufy app); not
+run against a device yet.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from typing import Final
+
+from ..exceptions import CommunicationError, DeviceTimeoutError, EufySecurityError, ProtocolError
+from ..p2p.media import MediaFrame
+from ._tasks import cancel_and_wait
+from .ice import IceAgent
+from .live_media import RtcMediaReceiver
+from .media import is_rtcp
+
+_LOGGER = logging.getLogger(__name__)
+
+FIRST_FRAME_TIMEOUT: Final = 20.0
+"""How long the first keyframe may take (the eufy app's wait for a live command)."""
+IDLE_TIMEOUT: Final = 10.0
+"""A stream quiet this long after a frame has ended (library choice)."""
+QUEUE_FRAMES: Final = 250
+"""Frames held for a slow reader before video is dropped to the next keyframe."""
+
+
+class RtcLiveStream:
+    """One open live view on an RTC media call (create it inside the running loop)."""
+
+    def __init__(
+        self,
+        ice: IceAgent,
+        receiver: RtcMediaReceiver,
+        *,
+        stop: Callable[[], Awaitable[None]],
+        on_rtcp: Callable[[bytes], None] | None = None,
+        first_frame_timeout: float = FIRST_FRAME_TIMEOUT,
+        idle_timeout: float = IDLE_TIMEOUT,
+        queue_frames: int = QUEUE_FRAMES,
+    ) -> None:
+        self._ice = ice
+        self._receiver = receiver
+        self._stop = stop
+        self._on_rtcp = on_rtcp
+        self._first_frame_timeout = first_frame_timeout
+        self._idle_timeout = idle_timeout
+        self._queue_frames = queue_frames
+        self._frames: deque[MediaFrame] = deque()
+        self._wake = asyncio.Event()
+        self._opened_at = time.monotonic()
+        self._last_frame: float | None = None
+        self._received = False
+        self._skipping = False
+        self._error: EufySecurityError | None = None
+        self._closed = False
+        self._ended = False
+        self._stopped = False
+        self.dropped = 0
+        """Video frames dropped because the reader fell behind."""
+        self._pump = asyncio.get_running_loop().create_task(self._read())
+
+    @property
+    def closed(self) -> bool:
+        """Whether the stream ended, failed or was closed; queued frames are still read."""
+        return self._closed
+
+    @property
+    def ended(self) -> bool:
+        """Whether the stream ended by itself (quiet for ``idle_timeout``)."""
+        return self._ended
+
+    @property
+    def end_frame(self) -> bool:
+        """Always False: a live call sends no end frame."""
+        return False
+
+    @property
+    def skipped(self) -> int:
+        """Video frames dropped while waiting for a keyframe (before the first one, or
+        after one that did not open)."""
+        return self._receiver.stats.dropped_before_keyframe
+
+    async def _read(self) -> None:
+        while True:
+            try:
+                datagram = await self._ice.recv()
+            except CommunicationError:
+                if not self._closed:
+                    self._fail(CommunicationError("RTC media connection lost"))
+                return
+            if is_rtcp(datagram):
+                if self._on_rtcp is not None:
+                    self._on_rtcp(datagram)
+                continue
+            self._received = True
+            for frame in self._receiver.feed(datagram):
+                self._queue(frame)
+
+    def _queue(self, frame: MediaFrame) -> None:
+        if self._closed:
+            return
+        if self._skipping and not frame.is_keyframe:
+            self.dropped += 1
+            return
+        if len(self._frames) >= self._queue_frames:
+            self.dropped += 1
+            self._skipping = True
+            return
+        self._skipping = False
+        self._frames.append(frame)
+        self._last_frame = time.monotonic()
+        self._wake.set()
+
+    def _fail(self, error: EufySecurityError) -> None:
+        self._error = error
+        self._closed = True
+        self._wake.set()
+
+    def __aiter__(self) -> RtcLiveStream:
+        return self
+
+    async def __anext__(self) -> MediaFrame:
+        while True:
+            if self._frames:
+                return self._frames.popleft()
+            if self._error is not None:
+                error, self._error = self._error, None
+                await self.aclose()
+                raise error
+            if self._closed:
+                raise StopAsyncIteration
+            now = time.monotonic()
+            if self._last_frame is None:
+                remaining = self._opened_at + self._first_frame_timeout - now
+            else:
+                remaining = self._last_frame + self._idle_timeout - now
+            if remaining <= 0:
+                await self._timed_out()
+                continue
+            self._wake.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), remaining)
+
+    async def _timed_out(self) -> None:
+        if self._last_frame is not None:
+            self._ended = True
+            await self.aclose()
+            return
+        if self._received:
+            error: EufySecurityError = ProtocolError(
+                f"RTC media arrived, but no keyframe decoded within {self._first_frame_timeout:g}s"
+            )
+        else:
+            error = DeviceTimeoutError(f"no RTC media within {self._first_frame_timeout:g}s")
+        self._fail(error)
+
+    async def __aenter__(self) -> RtcLiveStream:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Stop the call and close the connection (idempotent); unread frames are
+        discarded. The stop runs while the connection is still read (its answer
+        arrives there). A stop that fails is logged, not raised."""
+        self._closed = True
+        self._frames.clear()
+        self._wake.set()
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            await self._stop()
+        except EufySecurityError as err:
+            _LOGGER.debug("RTC live stop failed: %s", err)
+        finally:
+            try:
+                await cancel_and_wait(self._pump)
+            finally:
+                await self._ice.close()

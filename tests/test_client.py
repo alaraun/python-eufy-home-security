@@ -6057,3 +6057,85 @@ async def test_quick_response_queries_answer_a_device_no_station_serves() -> Non
     )
     assert "thing description declares no" in answers[2][0].source
     assert cached is None
+
+
+@pytest.mark.parametrize(
+    ("rtc", "extra", "inputs", "opener"),
+    [
+        (True, True, True, True),
+        (False, True, True, False),
+        (True, False, True, False),
+        (True, True, False, False),
+    ],
+    ids=["rtc", "rtc-off", "extra-missing", "inputs-missing"],
+)
+async def test_a_p2p_station_gets_a_live_call_opener_only_with_rtc(
+    monkeypatch: pytest.MonkeyPatch, rtc: bool, extra: bool, inputs: bool, opener: bool
+) -> None:
+    """A P2P HomeBase 3 opens the WebRTC live calls of the devices the eufy app streams
+    that way only with ``rtc`` True, the ``rtc`` extra and the station's WebRTC inputs."""
+    from eufy_home_security.rtc.live_call import RtcLiveOpener  # noqa: PLC0415
+
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: extra)
+    station = station_device() | (RTC_INPUTS if inputs else {})
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station]), rtc=rtc)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[SYNTHETIC.station_sn]._rtc_live
+        finally:
+            await eufy.async_close()
+    assert isinstance(built, RtcLiveOpener) is opener
+    if isinstance(built, RtcLiveOpener):
+        assert built._closed  # the client's close closes it with the station
+
+
+async def test_a_webrtc_only_station_gets_no_live_call_opener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station the eufy app reaches only over WebRTC is served by its RTC link; it gets
+    no live-call opener even with ``rtc`` True, the extra and its WebRTC inputs."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    station = station_device(WEBRTC_STATION_SN, name="Pro") | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[WEBRTC_STATION_SN]
+        finally:
+            await eufy.async_close()
+    assert built._rtc_live is None
+
+
+async def test_the_live_call_opener_takes_the_clients_rtc_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client's private RTC seams (ICE, signaling ports, command-channel heartbeat)
+    reach a P2P station's live-call opener."""
+    from eufy_home_security.rtc.live_call import RtcLiveOpener  # noqa: PLC0415
+
+    def ice() -> Any:
+        raise AssertionError("no live call is opened")
+
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    options = {
+        "ice_factory": ice,
+        "signaling_port": 4242,
+        "tcp_ports": (4243,),
+        "heartbeat_interval": 0.5,
+    }
+    station = station_device() | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station]), rtc=True, _rtc_options=options)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[SYNTHETIC.station_sn]._rtc_live
+        finally:
+            await eufy.async_close()
+    assert isinstance(built, RtcLiveOpener)
+    assert (built._ice_factory, built._port, built._tcp_ports, built._heartbeat) == (
+        ice,
+        4242,
+        (4243,),
+        0.5,
+    )

@@ -420,7 +420,11 @@ whatever its open and whatever its model's grade (a T8170 verified at firmware 3
 routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` before
 anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
 reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`)
-and `Station.preset_image_support`. A product the table does not list gets the defaults:
+and `Station.preset_image_support`. The exception is a device behind a P2P station
+whose handler sends its open and stop on the WebRTC live call, with the consumer's
+opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live view opens there
+(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)); its live
+image still does not. A product the table does not list gets the defaults:
 `single` standalone, `station` behind a station.
 
 ### Which stop a device gets **[declared]**

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from ..cloud.api import EufyCloudApi
     from ..devices.model_settings import Setting, Value
     from ..mqtt.account import EufyMqttAccount
-    from ..p2p.session.media_stream import MediaStream
+    from ..p2p.session.media_stream import LiveStream
     from ..station import Station
 
 LOGIN_CHALLENGE_ROUNDS = 3
@@ -691,7 +691,7 @@ def _append(path: Path, data: bytes) -> None:
         fh.write(data)
 
 
-async def _save_stream(stream: MediaStream, prefix: Path, *, seconds: float | None) -> None:
+async def _save_stream(stream: LiveStream, prefix: Path, *, seconds: float | None) -> None:
     """Write a stream to ``PREFIX.hevc`` or ``PREFIX.h264`` (by the codec of its first video
     frame) and ``PREFIX.aac``; ``seconds`` counts from the first frame.
 

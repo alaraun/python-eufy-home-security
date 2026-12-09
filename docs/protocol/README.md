@@ -17,7 +17,7 @@ how-to and reference docs.
 | [mqtt.md](mqtt.md) | the eufy security MQTT broker the app uses for its Wi-Fi locks: which devices, the client certificate and its reuse, connecting, topics, the message envelope, the client, lock commands |
 | [media.md](media.md) | still images, live stream open, video/audio frame headers, keyframe decryption, recording download, what is proven |
 | [locks.md](locks.md) | lock and unlock command forms per lock family (1940 cm2 frame with a time or HKDF key, 1961 JSON with an ECIES-wrapped key or plain, 1930 cm frame with an ECIES or ECDH key), which form a lock takes, how its answer is read, how a command is sent and confirmed by the lock's state; declared, not tested on hardware |
-| [rtc-signaling.md](rtc-signaling.md) | the eufy app's WebRTC path up to the data channel and the station link over it (opt-in, `rtc` extra): signaling packets, DISCOVER, LOGIN, CALL, INFO and their cryptography, `sdp_info`, the signaling client and the session to ICE (the `rtc` extra) and its read-only diagnostics report, command encryption, the RTCP APP command channel, the data channel over KCP, the station link, RTP depacketizing |
+| [rtc-signaling.md](rtc-signaling.md) | the eufy app's WebRTC path up to the data channel and the station link over it (opt-in, `rtc` extra): signaling packets, DISCOVER, LOGIN, CALL, INFO and their cryptography, `sdp_info`, the signaling client and the session to ICE (the `rtc` extra) and its read-only diagnostics report, command encryption, the RTCP APP command channel, the data channel over KCP, the station link, RTP depacketizing, SRTP and the in-frame decryption of live video |
 
 ## The layers
 
