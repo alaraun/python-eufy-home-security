@@ -159,6 +159,8 @@ class Received:
     addr: tuple[str, int]
     via: str = "udp"
     payload: dict[str, Any] | None = None
+    at: float = field(default_factory=time.monotonic)
+    """When it arrived (``time.monotonic``, the clock of asyncio's default event loop)."""
 
 
 class PipeIce:

@@ -187,7 +187,8 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   (`switch_server`);
 - answers a packet with the re-discover flag with DISCOVER and a quick login;
 - sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
-  sleeping device;
+  sleeping device; the connection stays open until the next resend, the end of the
+  private call it answers for, or `close`;
 - drops datagrams from any address but the signaling host and the login server, and
   keeps at most 64 unread events per call (the oldest dropped);
 - reports the first socket error (`on_lost`); `close` ends open calls (as above: a
@@ -240,22 +241,38 @@ re-sends and TCP connect, the 60 s answer wait and ICE, with a margin; without i
 login against a dead server alone waits 7 to 9 minutes through the LOGIN retries). The
 cleanup after the bound runs outside it: closing a TURN allocation on an unreachable TURN
 server can take 30 s and more. The eufy app has no such bound on its first connect. After
-that the session reconnects by itself when the signaling socket fails, the device hangs up
-the call or the data channel stops: it waits 1 s, closes everything, waits 0.5 s and
-connects again, as the eufy app does. A failed reconnect waits 1.5 s for its first three
-failures, then twice the previous wait, at most 64 s (the library's back-off); reconnects
-after a working connection go on until `close`, with no overall bound. The eufy app
-restarts a private call after each disconnect at once, while the station is in use; its
-20-29, 50-59 and 100-109 s waits after repeated disconnects apply to the other call kinds
-only, so the session keeps its own back-off. Before the first connection a station's
-supervisor retries a failed `start` (5, 15, 60, then 300 s); after it the supervisor's
-connect waits for the session's own reconnect (at most 60 s) instead of starting another,
-so the two schedules never add up. Every failed or lost connect ends its data call locally
-(no HANGUP, see [Sequence](#sequence)). `close` ends the data call and closes every socket
-and task, the ICE connectivity checks of a connect still running included. One leftover is
-aioice's: with a TURN server in the call, a cancel or close while candidates are gathered
-leaves aioice's TURN allocation running until its request times out, or its socket open
-when the server answers after it. Commands go over the channel through the [station
+that the session restarts the data call by itself, as the eufy app restarts a private call
+**[app]**: a call that fails or is lost (no answer, ICE not up in time, the data channel
+or ICE gone, the device's hang-up) ends locally, and the next CALL goes out on the same
+login 0.4 s later (two of the app's 0.2 s channel checks), with no growth and no end. A
+call refused with another code than 480 (486, busy) ends at once, and the next CALL goes
+out 20 s after the refused one (the data channel's connect window). A CALL refused with
+480 logs the client in again before the next CALL: at once, on the same socket and server,
+unless the last re-login began less than 9 s before. A skipped or failed re-login
+(refused, or unanswered within 9 s) is followed, 9 s after it, by a reset: a new socket
+and a key-exchange login at the same server, repeated every 9 s until one succeeds, so a
+station that refuses every CALL with 480 gets about one CALL per 9 s. When the signaling
+socket fails while the data channel is up, the session waits 1 s, closes everything, waits
+0.5 s and signs in again (DISCOVER or a quick login, then LOGIN), as the eufy app does. A
+failed sign-in, a signaling socket error during a connect, a station that picks QUIC and
+an unreadable answer wait 1.5 s for their first three failures, then twice the previous
+wait, at most 64 s (the library's back-off, which restarted CALLs do not advance); a reset
+that cannot open its socket drops the login, and the session signs in again 1.5 s later.
+Reconnects after a working connection go on until `close`, with no overall bound. The eufy
+app restarts its private calls only while the station is in use; the session's link is
+wanted as long as it runs, so it restarts until `close`, also when every call fails at
+once: a station that hangs up each CALL before its answer, or a local socket error at ICE
+or at the call's own socket, gets a new CALL every 0.4 s for as long as it lasts. The
+app's 20-29, 50-59 and 100-109 s waits after repeated disconnects apply to the other call
+kinds only. Before the first connection a station's supervisor retries a failed `start`
+(5, 15, 60, then 300 s); after it the supervisor's connect waits for the session's own
+reconnect (at most 60 s) instead of starting another, so the two schedules never add up.
+Every failed or lost connect ends its data call locally (no HANGUP, see
+[Sequence](#sequence)). `close` ends the data call and closes every socket and task, the
+ICE connectivity checks of a connect still running included. One leftover is aioice's:
+with a TURN server in the call, a cancel or close while candidates are gathered leaves
+aioice's TURN allocation running until its request times out, or its socket open when the
+server answers after it. Commands go over the channel through the [station
 link](#station-link).
 
 `on_connection` reports each connection of the session: None once a data channel is up
@@ -312,7 +329,7 @@ view](#live-view-app)):
 - the answer timeout (60 s from the first CALL) bounds the whole CALL step, the logins
   and DISCOVER of a switch included: what is still running then fails the connect with
   `DeviceTimeoutError`. A switch login the server refuses fails the connect at once; the
-  session reconnects as after any failed connect.
+  session signs in again on its back-off (see [Session](#session)).
 
 The eufy app's score also weighs when a server was last used and a value of its server
 cache; the session does not, and it does not read back the records it reports to
