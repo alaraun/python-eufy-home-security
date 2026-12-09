@@ -31,11 +31,9 @@ def data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
         json.dumps({"schema_version": 3, "codes": ["T0001"]}), encoding="utf-8"
     )
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
     yield tmp_path
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 
@@ -44,7 +42,6 @@ def _load(root: Path, settings: Mapping[str, Mapping[str, object]]) -> dict[str,
     doc = {"schema_version": 3, "product_code": "T0001", "settings": entries}
     (root / "T0001.json").write_text(json.dumps(doc), encoding="utf-8")
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     return dict(settings_of("T0001"))
 
 

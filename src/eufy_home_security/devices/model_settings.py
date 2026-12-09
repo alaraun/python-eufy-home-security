@@ -1982,6 +1982,10 @@ class _Model:
     sd_status: SdStatusGroups | None = None
     lock: LockStateRead | None = None
     garage: GarageParams | None = None
+    contexts: Mapping[str | None, Mapping[str, Setting]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    """The checked settings of the base (None) and of each context the file names."""
 
 
 _NO_MODEL: Final = _Model(MappingProxyType({}), None)
@@ -2001,8 +2005,7 @@ def _load(code: str) -> _Model:
         raise ModelDataError(f"{name}: {err}") from err
     try:
         entries = _entries(code, data)
-        for context in (None, *_context_names(entries)):
-            _parse(code, entries, context)
+        contexts = _contexts(code, entries)
         battery = _battery_of(data.get("battery", []))
         sd_status = (
             None if "sd_status_groups" not in data else _sd_status_of(data["sd_status_groups"])
@@ -2012,8 +2015,27 @@ def _load(code: str) -> _Model:
     except (KeyError, TypeError, ValueError) as err:
         raise ModelDataError(f"{name}: {err}") from err
     return _Model(
-        MappingProxyType(entries), _source_version(data), battery, sd_status, lock, garage
+        MappingProxyType(entries),
+        _source_version(data),
+        battery,
+        sd_status,
+        lock,
+        garage,
+        MappingProxyType(contexts),
     )
+
+
+def _contexts(
+    code: str, entries: Mapping[str, Mapping[str, Any]]
+) -> dict[str | None, Mapping[str, Setting]]:
+    """The checked settings of the base (None) and of each context the entries name. An
+    entry no ``contexts`` item changes in a context is the base's setting there."""
+    names = _context_names(entries)
+    base = _parse(code, entries, None)
+    contexts: dict[str | None, Mapping[str, Setting]] = {None: MappingProxyType(base)}
+    for context in names:
+        contexts[context] = MappingProxyType(_parse(code, entries, context, base))
+    return contexts
 
 
 def _param_id(raw: object, what: str) -> int:
@@ -2100,14 +2122,13 @@ def _battery_of(items: object) -> tuple[BatteryRead, ...]:
     return tuple(reads)
 
 
-@functools.cache
 def _resolved(code: str, context: str | None) -> Mapping[str, Setting]:
-    """The settings of ``code`` in ``context`` (None: the base); the file was checked
-    in every context it names when it was loaded."""
-    entries = _load(code).entries
-    if not entries:
+    """The settings of ``code`` in ``context`` (None: the base), as checked and built
+    when the file was loaded; a context the file does not name reads the base."""
+    model = _load(code)
+    if not model.entries:
         return MappingProxyType({})
-    return MappingProxyType(_parse(code, entries, context))
+    return model.contexts.get(context, model.contexts[None])
 
 
 def _source_version(data: Mapping[str, Any]) -> int | None:
@@ -2148,6 +2169,11 @@ def _context_names(entries: Mapping[str, Mapping[str, Any]]) -> set[str]:
     return names
 
 
+def _changes(entry: Mapping[str, Any], context: str | None) -> bool:
+    """Whether a ``contexts`` item of ``entry`` names ``context``."""
+    return any(context in item["names"] for item in entry.get("contexts") or ())
+
+
 def _in_context(entry: Mapping[str, Any], context: str | None) -> dict[str, Any]:
     """``entry`` with the fields its ``contexts`` item for ``context`` changes; a null
     field there is absent in that context."""
@@ -2165,9 +2191,19 @@ def _in_context(entry: Mapping[str, Any], context: str | None) -> dict[str, Any]
 
 
 def _parse(
-    code: str, entries: Mapping[str, Mapping[str, Any]], context: str | None
+    code: str,
+    entries: Mapping[str, Mapping[str, Any]],
+    context: str | None,
+    base: Mapping[str, Setting] | None = None,
 ) -> dict[str, Setting]:
-    settings = {key: _setting(code, key, _in_context(e, context)) for key, e in entries.items()}
+    """The checked settings of ``entries`` in ``context``; with ``base`` (the base
+    context's settings), an entry the context does not change is taken from it."""
+    settings = {
+        key: base[key]
+        if base is not None and not _changes(e, context)
+        else _setting(code, key, _in_context(e, context))
+        for key, e in entries.items()
+    }
     for key, setting in settings.items():
         if setting.variant_of is None:
             continue
