@@ -7265,7 +7265,7 @@ def malformed_t8115(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
     index["codes"] = ["T8115"]
     (tmp_path / "INDEX.json").write_text(json.dumps(index), encoding="utf-8")
     asked: list[str | None] = []
-    caches = (model_settings._load, model_settings._resolved, model_settings.bundled_codes)
+    caches = (model_settings._load, model_settings.bundled_codes)
 
     def lookup(code: str | None) -> SdStatusGroups | None:
         asked.append(code)

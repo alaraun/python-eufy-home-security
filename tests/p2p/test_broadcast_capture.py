@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 
@@ -15,6 +16,7 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.p2p import broadcast as broadcast_module
 from eufy_home_security.p2p.broadcast import StreamBroadcast
+from eufy_home_security.p2p.clip import mux_frames
 from eufy_home_security.p2p.media import MediaFrame, MediaKind, VideoCodec
 from eufy_home_security.p2p.mpegts import TS_PACKET_LEN
 
@@ -288,16 +290,28 @@ async def test_a_capture_carries_a_resize_at_the_next_keyframe() -> None:
     await broadcast.aclose()
 
 
+@pytest.fixture
+def frame_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each muxed frame reaches the capture's sink at once: a written byte marks a started
+    clip."""
+    monkeypatch.setattr(
+        broadcast_module, "mux_frames", functools.partial(mux_frames, chunk_bytes=0)
+    )
+
+
+@pytest.mark.usefixtures("frame_writes")
 async def test_closing_the_broadcast_ends_a_running_capture() -> None:
     _, open_stream = _opener(FakeStream(camera(1), hold=True))
     broadcast = StreamBroadcast(open_stream, name="test")  # type: ignore[arg-type]
-    capture = asyncio.create_task(broadcast.async_capture(60.0, Sink()))
-    await asyncio.sleep(0.1)
+    sink = Sink()
+    capture = asyncio.create_task(broadcast.async_capture(60.0, sink))
+    await _until(lambda: bool(sink.chunks))
     await broadcast.aclose()
     clip = await asyncio.wait_for(capture, 3)
     assert clip.ended_early
 
 
+@pytest.mark.usefixtures("frame_writes")
 async def test_a_stopped_capture_returns_what_it_wrote_as_complete() -> None:
     stream = FakeStream(camera(20), hold=True, pace=0.002)
     _, open_stream = _opener(stream)
@@ -305,7 +319,7 @@ async def test_a_stopped_capture_returns_what_it_wrote_as_complete() -> None:
     stop = asyncio.Event()
     sink = Sink()
     capture = asyncio.create_task(broadcast.async_capture(60.0, sink, stop=stop))
-    await asyncio.sleep(0.2)
+    await _until(lambda: len(sink.chunks) > 10)  # frames past the first keyframe
     stop.set()
     clip = await asyncio.wait_for(capture, 3)
     assert clip.stopped
@@ -318,6 +332,7 @@ async def test_a_stopped_capture_returns_what_it_wrote_as_complete() -> None:
     assert stream.closed, "the stopped capture was the last holder"
 
 
+@pytest.mark.usefixtures("frame_writes")
 async def test_a_stopped_capture_leaves_a_viewer_and_another_capture_running() -> None:
     stream = FakeStream(camera(20), hold=True, pace=0.002)
     opened, open_stream = _opener(stream)
@@ -326,9 +341,10 @@ async def test_a_stopped_capture_leaves_a_viewer_and_another_capture_running() -
     try:
         await asyncio.wait_for(anext(viewer), 3)
         stop = asyncio.Event()
-        stopped = asyncio.create_task(broadcast.async_capture(60.0, Sink(), stop=stop))
-        other = asyncio.create_task(broadcast.async_capture(60.0, Sink()))
-        await asyncio.sleep(0.1)
+        stopped_sink, other_sink = Sink(), Sink()
+        stopped = asyncio.create_task(broadcast.async_capture(60.0, stopped_sink, stop=stop))
+        other = asyncio.create_task(broadcast.async_capture(60.0, other_sink))
+        await _until(lambda: bool(stopped_sink.chunks and other_sink.chunks))
         stop.set()
         assert (await asyncio.wait_for(stopped, 3)).stopped
         assert broadcast.running
@@ -339,6 +355,44 @@ async def test_a_stopped_capture_leaves_a_viewer_and_another_capture_running() -
         await viewer.aclose()
         await broadcast.aclose()
     assert (await asyncio.wait_for(other, 3)).ended_early
+
+
+class HeldSink(Sink):
+    """Holds every write after the first until :attr:`release` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def __call__(self, chunk: bytes) -> None:
+        self.chunks.append(chunk)
+        if len(self.chunks) > 1:
+            await self.release.wait()
+
+
+@pytest.mark.usefixtures("frame_writes")
+async def test_frames_queued_when_a_capture_stops_are_not_written() -> None:
+    """A stop ends the capture at once: frames that queued behind a slow write are dropped,
+    not written after the stop."""
+    stream = FakeStream(camera(20), hold=True, pace=0.002)
+    _, open_stream = _opener(stream)
+    broadcast = StreamBroadcast(open_stream, name="test")  # type: ignore[arg-type]
+    stop = asyncio.Event()
+    sink = HeldSink()
+    capture = asyncio.create_task(broadcast.async_capture(60.0, sink, stop=stop))
+    try:
+        await _until(lambda: len(sink.chunks) == 2)  # the second write is held
+        held_at = stream.sent
+        await _until(lambda: stream.sent > held_at + 20)  # frames queued behind it
+        stop.set()
+        await asyncio.sleep(0)
+        sink.release.set()
+        clip = await asyncio.wait_for(capture, 3)
+    finally:
+        await broadcast.aclose()
+    assert clip.stopped
+    assert len(sink.chunks) == 2
+    assert clip.bytes_written == len(sink.data)
 
 
 async def test_a_stop_before_the_first_keyframe_raises_capture_stopped() -> None:

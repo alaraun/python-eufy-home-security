@@ -26,7 +26,6 @@ GROUPS = {"codes": {"0": 0, "4": 2, "-5": 3}, "default": 1, "from": "answer"}
 
 def _clear() -> None:
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 
