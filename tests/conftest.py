@@ -99,7 +99,6 @@ DOOR_BLOCKS: dict[str, dict[str, Any]] = {
 
 def _clear_model_memos() -> None:
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
     capabilities._GENERATED_PROFILES.clear()
 
