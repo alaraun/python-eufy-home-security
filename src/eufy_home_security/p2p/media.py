@@ -1168,11 +1168,6 @@ def start_realtime_media_payload(
     }
 
 
-def stop_realtime_media_payload(account_id: str, channel: int) -> dict[str, Any]:
-    """The CMD_STOP_REALTIME_MEDIA (1004) payload object."""
-    return {"accountId": account_id, "chn_list": [{"chn": channel}]}
-
-
 def _video_by_path_payload(path: str, key_hex: str) -> dict[str, Any]:
     """Shared shape for the by-path video commands: ``{filepath, key}`` where ``key``
     is the client's RSA modulus. Frames come back on the media channel like live video."""

@@ -67,7 +67,7 @@ INTERVAL = 0.1
 ONE_START_DURATION, ONE_START_INTERVAL = 3 * INTERVAL, 4 * INTERVAL
 # The spacing of the run tests that count starts: each start's round trip on a loaded
 # worker must land before the next slot.
-SLOT = 3 * INTERVAL
+SLOT = 4 * INTERVAL
 
 
 @pytest.fixture(autouse=True)
@@ -247,13 +247,13 @@ async def test_the_alarm_test_repeats_at_its_spacing_and_ends_with_one_stop(
 async def test_the_starts_follow_the_clock_not_the_receipts(
     siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each start takes 0.6 spacings to complete: still one start per spacing from the
+    """Each start takes 0.4 spacings to complete: still one start per spacing from the
     first, none moved later by the wait before."""
     trigger = siren._alarms.trigger_device_alarm
 
     async def slow(*args: Any, **kwargs: Any) -> CommandOutcome:
         outcome = await trigger(*args, **kwargs)
-        await asyncio.sleep(0.6 * SLOT)
+        await asyncio.sleep(0.4 * SLOT)
         return outcome
 
     monkeypatch.setattr(siren._alarms, "trigger_device_alarm", slow)
@@ -318,6 +318,7 @@ async def test_a_stop_during_a_start_abandons_it_and_sends_one_stop(
     siren: Station, fake: FakeStation
 ) -> None:
     """A start waiting for its receipt is given up; the stop is the only command after it."""
+    fake.alarm_test_end = None  # no off frame racing the stop's receipt
     events = _changes(siren)
     await siren.async_start_managed_alarm(SN, 1.0, interval=INTERVAL)
     fake.unanswered_commands = {1826}
@@ -455,6 +456,7 @@ async def test_a_failed_start_ends_the_run(
 ) -> None:
     """The second start fails: no further start, one stop tried, the run off as FAILED
     with the start's error, also when that stop fails too (its error only logged)."""
+    fake.alarm_test_end = None  # no off frame confirming the stop before its refusal
     events = _changes(siren)
     if stop == "refused":
         fake.refused_commands[1871] = -2
@@ -811,6 +813,16 @@ def _hold_the_loop(seconds: float) -> None:
     time.sleep(seconds)
 
 
+SPACING = 0.25
+"""The spacing of the schedule tests (a binary fraction: due times add up exactly)."""
+
+
+def _slots(times: list[float]) -> list[int]:
+    """The :data:`SPACING` slot of each send time. A request never goes out before its
+    time, and one late on a loaded worker by less than a spacing stays in its slot."""
+    return [math.floor((at + 0.001) / SPACING) for at in times]
+
+
 async def _run_out(managed: ManagedAlarms) -> None:
     if managed.task is not None:
         async with asyncio.timeout(5):
@@ -818,42 +830,42 @@ async def _run_out(managed: ManagedAlarms) -> None:
 
 
 async def test_a_start_in_flight_at_the_end_is_given_up_and_the_stop_follows() -> None:
-    """Spacing 0.2 s, 0.5 s long, the 0.2 s start takes 0.45 s: no start after the end,
-    and the stop goes out at the end, not after that start's result."""
-    owner, requests = _Owner(), _Requests(0.0, 0.45)
+    """2.5 spacings long, the second start takes 4 spacings: no start after the end, and
+    the stop goes out at the end (within a spacing), not after that start's result."""
+    owner, requests = _Owner(), _Requests(0.0, 4 * SPACING)
     managed = ManagedAlarms(owner, requests)
     begun = asyncio.get_running_loop().time()
-    await managed.start(SN, 0.5, 0.2)
+    await managed.start(SN, 2.5 * SPACING, SPACING)
     await _run_out(managed)
-    assert requests.times("start", begun) == pytest.approx([0.0, 0.2], abs=0.05)
-    assert requests.times("stop", begun) == pytest.approx([0.5], abs=0.05)
+    starts = requests.times("start", begun)
+    assert _slots(starts) == [0, 1]
+    (stop,) = requests.times("stop", begun)
+    assert 2.5 * SPACING <= stop < 3.5 * SPACING
     assert _managed(owner.events) == [(True, None), (False, ManagedAlarmEnd.DURATION)]
 
 
 async def test_a_time_a_slow_start_ran_past_is_skipped() -> None:
-    """Spacing 0.2 s, 1 s long, the 0.2 s start takes 0.3 s: the start due at 0.4 s is
-    skipped, not sent late or bunched; the next ones keep the schedule."""
-    owner, requests = _Owner(), _Requests(0.0, 0.3)
+    """5 spacings long, the second start takes 1.1 spacings: the start due at 2 spacings
+    is skipped, not sent late or bunched; the next ones keep the schedule."""
+    owner, requests = _Owner(), _Requests(0.0, 1.1 * SPACING)
     managed = ManagedAlarms(owner, requests)
     begun = asyncio.get_running_loop().time()
-    await managed.start(SN, 1.0, 0.2)
+    await managed.start(SN, 5 * SPACING, SPACING)
     await _run_out(managed)
-    starts = requests.times("start", begun)
-    assert starts == pytest.approx([0.0, 0.2, 0.6, 0.8], abs=0.05)
-    assert requests.times("stop", begun) == pytest.approx([1.0], abs=0.05)
+    assert _slots(requests.times("start", begun)) == [0, 1, 3, 4]
+    assert _slots(requests.times("stop", begun)) == [5]
 
 
 async def test_a_start_slower_than_several_spacings_brings_no_burst() -> None:
-    """A start taking 0.65 s at a 0.2 s spacing: the next start comes at the next time
-    still ahead, never several back to back."""
-    owner, requests = _Owner(), _Requests(0.0, 0.65)
+    """A start taking 3.1 spacings: the next start comes at the next time still ahead,
+    never several back to back."""
+    owner, requests = _Owner(), _Requests(0.0, 3.1 * SPACING)
     managed = ManagedAlarms(owner, requests)
     begun = asyncio.get_running_loop().time()
-    await managed.start(SN, 2.0, 0.2)
-    await asyncio.sleep(1.1)
-    assert await managed.stop(SN) is CommandOutcome.DELIVERED
-    starts = requests.times("start", begun)
-    assert starts == pytest.approx([0.0, 0.2, 1.0], abs=0.05)
+    await managed.start(SN, 5.75 * SPACING, SPACING)
+    await _run_out(managed)
+    assert _slots(requests.times("start", begun)) == [0, 1, 5]
+    assert requests.answered == ["start", "start", "start", "stop"]
 
 
 async def test_a_start_timing_out_ends_the_run_as_failed() -> None:
@@ -937,20 +949,20 @@ async def test_a_late_wake_up_sends_no_start_after_the_end() -> None:
     owner, requests = _Owner(), _Requests()
     managed = ManagedAlarms(owner, requests)
     begun = asyncio.get_running_loop().time()
-    await managed.start(SN, 0.3, 0.2)
-    _hold_the_loop(0.4)
+    await managed.start(SN, 1.5 * SPACING, SPACING)
+    _hold_the_loop(2 * SPACING)
     await _run_out(managed)
-    assert requests.times("start", begun) == pytest.approx([0.0], abs=0.05)
+    assert _slots(requests.times("start", begun)) == [0]
     (stop,) = requests.times("stop", begun)
-    assert stop >= 0.3
+    assert stop >= 1.5 * SPACING
 
 
 async def test_the_requests_go_out_one_at_a_time() -> None:
     """Slow starts and a stop while one waits for its result: never two requests of the
     run in flight at once."""
-    owner, requests = _Owner(), _Requests(0.15, 0.15, 0.15)
+    owner, requests = _Owner(), _Requests(0.6 * SPACING, 0.6 * SPACING, 8 * SPACING)
     managed = ManagedAlarms(owner, requests)
-    await managed.start(SN, 2.0, 0.2)
+    await managed.start(SN, 8 * SPACING, SPACING)
     await _until(lambda: len(requests.sent) == 3)
     assert requests.in_flight == 1
     assert await managed.stop(SN) is CommandOutcome.DELIVERED

@@ -2,8 +2,8 @@
 
 ``_live_open_data.py`` is written by ``scripts/gen_live_open.py`` from the product
 handlers the eufy app runs: for each product and connect type, the library's open whose
-recipe equals the handler's, or none; and where that open is a 1700 or multi-camera open
-behind a station, the stop the handler sends. A product the table does not list (no cached
+recipe equals the handler's, or none; and behind a station, the stop the handler sends
+after that open. A product the table does not list (no cached
 handler, or no ``open_live_stream`` action) has no recorded open. Pure lookups: no I/O.
 """
 
@@ -52,8 +52,7 @@ STATION_OPENS: Final[Mapping[LiveOpen, int]] = MappingProxyType(
 
 
 class LiveStop(StrEnum):
-    """The stop a product's handler sends after its 1700 or multi-camera open behind a
-    station."""
+    """The stop a product's handler sends after its open behind a station."""
 
     BARE = "bare"
     """A bare 1004 frame whose body is the camera's channel (u32)."""
@@ -110,9 +109,9 @@ def live_open(product_code: str | None, connect: ConnectType) -> LiveOpen | None
 
 
 def live_stop(product_code: str | None, connect: ConnectType) -> LiveStop | None:
-    """The stop the handler of ``product_code`` sends after its 1700 or multi-camera open
-    behind a ``connect`` station; None where it sends neither there, or a stop the
-    library does not implement."""
+    """The stop the handler of ``product_code`` sends after its open behind a
+    ``connect`` station; None where it sends no open there, or a stop the library does
+    not implement."""
     if product_code is None:
         return None
     return _STOPS.get(product_code.upper(), {}).get(connect)

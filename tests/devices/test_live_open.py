@@ -12,7 +12,6 @@ import pytest
 
 from eufy_home_security.devices import live_open
 from eufy_home_security.devices.live_open import (
-    NVR_OPENS,
     STATION_OPENS,
     LiveOpen,
     LiveStop,
@@ -132,7 +131,12 @@ def test_no_open_where_the_app_streams_over_webrtc(code: str, connect: ConnectTy
         ("T8172", ConnectType.HB3, LiveStop.STATION),
         ("T8172", ConnectType.HB2, LiveStop.BARE),
         ("T8215", ConnectType.HB3, LiveStop.BARE),
-        ("T8160", ConnectType.HB3, None),  # the station open: no stop recorded
+        ("T8160", ConnectType.HB3, LiveStop.STATION),  # the station open
+        ("T8160", ConnectType.M8025, LiveStop.STATION),
+        ("T8160", ConnectType.HB2, LiveStop.BARE),
+        ("T8203", ConnectType.HB3, LiveStop.BARE),
+        ("T8203", ConnectType.M8025, LiveStop.BARE),
+        ("T8420", ConnectType.M8025, LiveStop.STATION),  # station_v5
         ("T8400", ConnectType.SINGLE, None),
         (None, ConnectType.HB3, None),
     ],
@@ -143,13 +147,16 @@ def test_the_handlers_stop_after_its_open_behind_a_station(
     assert live_stop(code, connect) is stop
 
 
-def test_a_stop_is_recorded_only_for_a_1700_or_multi_camera_open_behind_a_station() -> None:
-    assert live_open._STOPS
-    recorded = {LiveOpen.SINGLE, LiveOpen.SINGLE_NO_EXT, *NVR_OPENS}
-    for code, stops in live_open._STOPS.items():
-        for connect in stops:
-            assert connect is not ConnectType.SINGLE, code
-            assert live_open.live_open(code, connect) in recorded
+def test_a_stop_is_recorded_for_every_open_behind_a_station() -> None:
+    opens = {
+        (code, connect)
+        for code, modes in live_open._TABLE.items()
+        for connect, mode in modes.items()
+        if connect is not ConnectType.SINGLE and mode is not None
+    }
+    stops = {(code, connect) for code, row in live_open._STOPS.items() for connect in row}
+    assert opens
+    assert stops == opens
 
 
 def test_an_unlisted_product_has_no_recorded_open() -> None:
