@@ -7,7 +7,7 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 
@@ -193,6 +193,9 @@ class MediaStream:
         self._wake = asyncio.Event()
         self._error: Exception | None = None
         self._closed = False
+        self._kept_open = 0
+        """Open :meth:`keep_open` scopes: while above 0 the session does not reclaim the
+        stream."""
         self._ended = False
         self._end_frame = False
         self._opened_at = time.monotonic()
@@ -348,6 +351,20 @@ class MediaStream:
     async def __aenter__(self) -> MediaStream:
         return self
 
+    @contextlib.contextmanager
+    def keep_open(self) -> Iterator[None]:
+        """Keep the stream open while its reader does something else for a bounded time.
+
+        Within the scope the session does not reclaim the stream as unread (:meth:`_expired`),
+        so no stop goes out under a command the reader sends meanwhile. Frames past the queue's
+        bound are still dropped. The reader closes the stream itself.
+        """
+        self._kept_open += 1
+        try:
+            yield
+        finally:
+            self._kept_open -= 1
+
     def _expired(self, now: float) -> bool:
         """Whether this stream should be released even though nobody is reading it.
 
@@ -355,9 +372,10 @@ class MediaStream:
         :meth:`__anext__`, so a stream nobody iterates never notices them — that covers
         a station that went quiet. A station that keeps sending is the other case: the
         queue fills, every frame is dropped, and the deadlines never fire because
-        frames keep arriving. Both mean the slot is held for nothing.
+        frames keep arriving. Both mean the slot is held for nothing. A stream inside
+        :meth:`keep_open` is never expired.
         """
-        if self._closed:
+        if self._closed or self._kept_open:
             return False
         if len(self._frames) >= self._queue_bound and self.dropped:
             return True

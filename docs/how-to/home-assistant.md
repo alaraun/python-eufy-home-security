@@ -3202,7 +3202,13 @@ have, or an empty one, stays a plain `UnsupportedError`.
 **Build entities from the cached slots, never by waking the camera to look.** The
 slots are kept in the session cache, so they are there after a restart; the library
 re-reads them whenever the camera is awake anyway (any live or preset image) and emits
-`PresetsChanged(station_sn, device_sn, presets)` when they differ. So:
+`PresetsChanged(station_sn, device_sn, presets)` when they differ. The re-read goes out on
+the image's own stream before it closes, so it adds no wait for that stream's stop
+(`MEDIA_STOP_RECEIPT_WAIT`); the stream is kept open meanwhile (`MediaStream.keep_open()`),
+so the session does not reclaim it as unread while the read waits out busy answers. The read takes
+up to `PTZ_BUSY_ATTEMPTS x COMMAND_TIMEOUT + (PTZ_BUSY_ATTEMPTS - 1) x PTZ_BUSY_DELAY` (33 s;
+15 s when each busy answer comes at once) on top of the image. Its failure is logged at
+DEBUG and the image is returned. So:
 
 - at setup, create per enabled slot a **button** "Capture preset *n*" and an **image**
   entity showing that preset's last capture (`image` platform, `image_last_updated` =
@@ -3446,7 +3452,8 @@ preset and switch presets while it runs:
   a running view.
 - **`FakeStation.gotos_while_streaming`** records, per go-to, whether a live stream of
   that channel was open, so "switching while watching does not end the view" is testable
-  without private state.
+  without private state; **`preset_queries_while_streaming`** does the same per slot
+  read (6034).
 
 #### Zoom
 
@@ -4186,7 +4193,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
   `media_video_codecs`, `media_codec_overrides`, `media_first_records`,
   `media_rejected_keyframe` and `media_failures_by_channel` (which camera channel's
   opens failed, by error class); for "the picture freezes", at
-  `media_frames_skipped_for_keyframe` against `media_frames_dropped_for_reader`
+  `media_frames_skipped_for_keyframe` against `media_frames_dropped_for_reader` (which
+  also counts frames dropped during a busy preset re-read on an image's stream)
   and `media_codec_changes` (see `docs/protocol/media.md`). For "events stopped", compare
   `seconds_since_last_event` with `seconds_since_last_probe` and look at
   `state_frames_by_encryption`, `dropped_undecodable` and `wrong_port_drops`; for a flapping
