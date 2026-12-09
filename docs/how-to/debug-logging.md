@@ -132,13 +132,17 @@ The description comes from, in order:
 2. The parameters the library reads into device state (battery, signal, online
    status, guard modes, firmware, names, storage use and status, last PIR event,
    charging source, solar input, battery temperature, the power-manager counters,
-   per-mode siren actions, a sensor's low-battery flag and PIR sensitivity).
+   per-mode siren actions, a sensor's low-battery flag and PIR sensitivity). A battery
+   parameter reads as `battery (battery level)` in % only on a device whose model reads
+   its level from it (`SubDeviceState.battery`); elsewhere 1101 is `battery (battery
+   value)` without a unit (a siren's, a keypad's or a station's raw value).
 3. The app's name for the id, marked `?`: a lead from the app, not an established
    meaning.
 4. `unknown`.
 
-`eufy_home_security.devices.param_info.param_info(param_id, channel, scope)` gives
-the same description to a consumer.
+`eufy_home_security.devices.param_info.param_info(param_id, channel, scope, battery)`
+gives the same description to a consumer (`battery`: the device's
+`devices.model_settings.battery_reads`).
 
 ## Tracing a detection
 

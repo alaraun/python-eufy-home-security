@@ -191,6 +191,8 @@ from .wake import WakeBackoff
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
+    from ...devices.model_settings import BatteryRead
+
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("p2p")
 """Full decoded payloads (paths, serials, names): off unless wire logging is enabled."""
@@ -609,6 +611,9 @@ class StationSession:
         self.channel_scopes: dict[int, Scope] = {}
         """Each channel's device scope, set by the owning station once it knows the
         kinds; only log lines use it, to name a parameter precisely."""
+        self.channel_battery_reads: dict[int, tuple[BatteryRead, ...]] = {}
+        """The parameters each channel's device gives its battery level in, set by the
+        owning station; only log lines use it, to show such a value in %."""
         self._storage: StorageInfo | None = None
         self._last_probe = 0.0
         """When a parameter read last succeeded (the probe schedule's only clock)."""
@@ -2654,7 +2659,12 @@ class StationSession:
 
     def _param(self, param_id: int, channel: int) -> ParamInfo:
         """What ``param_id`` means on ``channel``, for a log line."""
-        return param_info(param_id, channel, self.channel_scopes.get(channel))
+        return param_info(
+            param_id,
+            channel,
+            self.channel_scopes.get(channel),
+            battery=self.channel_battery_reads.get(channel, ()),
+        )
 
     @contextlib.asynccontextmanager
     async def _op(self, label: str, *, use: bool = True) -> AsyncIterator[None]:

@@ -33,6 +33,7 @@ from ..detection_delivery import (
     DetectionDeliveryReport,
     detection_delivery,
 )
+from ..devices.battery_voltage import battery_voltage, battery_voltage_raw, battery_voltage_scale
 from ..devices.capabilities import (
     Capability,
     DeviceProfile,
@@ -68,6 +69,7 @@ from ..devices.live_view import (
 from ..devices.locks import LockReading, LockState
 from ..devices.model_settings import (
     PARENTLESS_ONLY,
+    BatteryRead,
     SdStatusGroups,
     Setting,
     SettingKind,
@@ -76,7 +78,7 @@ from ..devices.model_settings import (
     WriteContext,
     WritePath,
     arms_by_scalar,
-    battery_level,
+    battery_reads,
     body_with_account,
     declares_battery,
     json_frame_text,
@@ -526,6 +528,15 @@ class SubDeviceState:
     only the modes the block reports."""
     low_battery: bool | None = None
     """A sensor's or siren's low-battery flag (param 1601, handler ``sensor_is_low_power``)."""
+    battery_voltage: float | None = None
+    """Battery voltage in V, for a model with a recorded conversion of its raw battery
+    value (:meth:`Station.battery_voltage_support`, graded *reported*: the T8970 siren's
+    1101); None for every other model, without the param, and for a raw value outside
+    the conversion's window (:mod:`~..devices.battery_voltage`)."""
+    battery_voltage_raw: int | None = None
+    """The raw value :attr:`battery_voltage` is read from, also when it lies outside the
+    window; None where :attr:`battery_voltage` has no conversion or the value is no
+    unsigned integer."""
     upgrading: bool | None = None
     """Whether a firmware update is being installed (param 1134, the flag the eufy app's
     device card shows as upgrading); None when the block omits it."""
@@ -1637,14 +1648,33 @@ class Station:
 
         return declares_battery(serial, settings())
 
-    def _battery_level(self, serial: str | None, params: Mapping[int, str]) -> int | None:
-        """The block's battery level, None where the model's settings (bundled or listed)
-        declare no :data:`~..devices.model_settings.BATTERY_PROPERTY`."""
+    def battery_voltage_support(self, device_sn: str) -> Evidence:
+        """How :attr:`SubDeviceState.battery_voltage` of ``device_sn`` is known: the
+        recorded conversion's grade (*reported* for the T8970 siren, from a user's
+        multimeter readings; the eufy app shows no voltage), else ``UNKNOWN`` with the
+        reason (the field stays None), also for a device not paired here. Build a voltage
+        sensor only where it is not ``UNKNOWN``. Sync, no I/O.
+        """
+        if not self._is_paired(device_sn):
+            return Evidence(Support.UNKNOWN, _NOT_PAIRED)
+        code = self._product_code(device_sn)
+        scale = battery_voltage_scale(code)
+        if scale is None:
+            return Evidence(
+                Support.UNKNOWN,
+                f"no battery voltage conversion recorded for {code or 'this model'}",
+            )
+        return scale.evidence
+
+    def _battery_reads(self, serial: str | None) -> tuple[BatteryRead, ...]:
+        """The parameters the block of ``serial`` gives its battery level in
+        (:func:`~..devices.model_settings.battery_reads`); none where the model's settings
+        (bundled or listed) declare no :data:`~..devices.model_settings.BATTERY_PROPERTY`."""
         if serial is None:
-            return battery_level(None, params)
+            return battery_reads(None)
         if declares_battery(serial, self._settings_of(serial)) is False:
-            return None
-        return battery_level(self._product_code(serial), params)
+            return ()
+        return battery_reads(self._product_code(serial))
 
     def _settings_of(self, serial: str) -> tuple[Setting, ...]:
         """:meth:`settings_for` of ``serial``, paired or not (a dump can name a device
@@ -2185,6 +2215,7 @@ class Station:
         stored = stored_device_params(setting_params, product_code, blocks)
         dump_firmware = _text_or_none(dump.meta.get("main_sw_version"))
         devices = {}
+        reads: dict[int, tuple[BatteryRead, ...]] = {}
         for channel, params in blocks.items():
             cloud = cloud_by_channel.get(channel)
             serial: str | None
@@ -2194,6 +2225,8 @@ class Station:
             else:
                 serial, source = None, None
             model = model_for_serial(serial) if serial else None
+            code = self._product_code(serial) if serial else None
+            reads[channel] = self._battery_reads(serial)
             wifi_rssi = _int_or_none(params.get(PARAM_WIFI_RSSI))
             sub1g_rssi = _int_or_none(params.get(PARAM_SUB1G_RSSI))
             status = _int_or_none(params.get(PARAM_DEV_STATUS))
@@ -2203,7 +2236,7 @@ class Station:
                 serial_source=source,
                 kind=model.kind if model else kind_from_params(params),
                 name=params.get(PARAM_DEVICE_NAME) or (cloud.name if cloud else None),
-                battery=self._battery_level(serial, params),
+                battery=BatteryRead.first_level(reads[channel], params),
                 wifi_rssi=wifi_rssi,
                 sub1g_rssi=None if wifi_rssi is not None and sub1g_rssi == 0 else sub1g_rssi,
                 firmware=(dump_firmware if serial == self.serial else None)
@@ -2224,16 +2257,20 @@ class Station:
                     if (action := _count_or_none(params.get(pid))) is not None
                 },
                 low_battery=_flag_or_none(params.get(PARAM_SENSOR_LOW_BATTERY)),
+                battery_voltage=battery_voltage(code, params),
+                battery_voltage_raw=battery_voltage_raw(code, params),
                 upgrading=_flag_or_none(params.get(PARAM_DEV_UPGRADE)),
                 pir_sensitivity_raw=_count_or_none(params.get(PARAM_SENSOR_PIR_SENSITIVITY)),
                 params=dict(params),
                 stored_mode_params=stored.get(channel, {}),
                 settings=self._settings_by_key(serial) if serial else {},
             )
-        # Log lines on the session name a parameter by the device kind on its channel.
+        # Log lines on the session name a parameter by the device kind on its channel, and
+        # show a battery value as a level only where the device's model reads one from it.
         self.session.channel_scopes.update(
             {ch: scope_for_kind(d.kind) for ch, d in devices.items() if d.kind is not None}
         )
+        self.session.channel_battery_reads.update(reads)
         guard_mode, active_mode = _station_modes(
             dump, setting_params, {pid: c.value for pid, c in self._cloud.items()}
         )

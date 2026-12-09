@@ -5,6 +5,7 @@ from collections.abc import Iterator
 import pytest
 
 from eufy_home_security._logging import set_secret_logging
+from eufy_home_security.devices.model_settings import BatteryRead
 from eufy_home_security.devices.param_info import param_info
 from eufy_home_security.devices.settings import Scope
 from eufy_home_security.models import PARAM_DEVICE_NAME, STATION_CHANNEL
@@ -83,16 +84,16 @@ def _secrets_restored() -> Iterator[None]:
             "guard_mode (selected guard mode)",
             "guard_mode (selected guard mode) = disarmed",
         ),
-        # battery
+        # battery, without the device's battery reads: no unit
         (
             1101,
             0,
             None,
             50,
             60,
-            "battery (battery level): 50 % → 60 %",
-            "battery (battery level)",
-            "battery (battery level) = 60 %",
+            "battery (battery value): 50 → 60",
+            "battery (battery value)",
+            "battery (battery value) = 60",
         ),
         # online with an offline code
         (
@@ -237,3 +238,20 @@ def test_a_param_the_library_reports_elsewhere_is_named_by_its_field(
 
 def test_a_station_param_outside_the_mode_tables_has_the_apps_name() -> None:
     assert param_info(1235, STATION_CHANNEL).label == "SET_HUB_SPK_VOLUME?"
+
+
+def test_a_parameter_the_device_reads_its_battery_level_from_is_a_level_in_percent() -> None:
+    """Through the read's levels: a value it reads as no level is shown raw."""
+    info = param_info(1101, 0, battery=(BatteryRead(6001), BatteryRead(1101, {"0": None})))
+    assert info.change("50", "60") == "battery (battery level): 50 % → 60 %"
+    assert info.describe("0") == "battery (battery level) = 0 (no level)"
+    assert param_info(1101, 0, battery=(BatteryRead(6001),)).describe("50") == (
+        "battery (battery value) = 50"
+    )
+
+
+def test_a_battery_level_log_line_goes_through_the_level_map_and_any_read_param() -> None:
+    """A raw value the map reads as another level, and a level read from another param."""
+    reads = (BatteryRead(6001), BatteryRead(1101, {"150": 100}))
+    assert param_info(1101, 0, battery=reads).describe("150") == "battery (battery level) = 100 %"
+    assert param_info(6001, 0, battery=reads).describe("40") == "battery (battery level) = 40 %"

@@ -1491,6 +1491,71 @@ def test_a_model_declaring_no_battery_value_reports_no_level_but_its_low_battery
     assert (device.serial, device.battery, device.low_battery) == (_SIREN_SN, None, True)
 
 
+def test_a_siren_s_1101_reads_as_its_battery_voltage_with_the_raw_value_kept() -> None:
+    """The T8970's reported conversion (2.56 V + 10 mV per unit); no level all the same."""
+    siren = _sub(_SIREN_SN, 0, 5)
+    device = _state_of({5: {1101: "62", 1601: "0"}}, sub_devices=(siren,)).devices[5]
+    assert (device.battery_voltage, device.battery_voltage_raw) == (3.18, 62)
+    assert (device.battery, device.params[1101]) == (None, "62")
+
+
+def test_a_siren_s_out_of_window_1101_gives_no_voltage_but_its_raw_value() -> None:
+    siren = _sub(_SIREN_SN, 0, 5)
+    device = _state_of({5: {1101: "1"}}, sub_devices=(siren,)).devices[5]
+    assert (device.battery_voltage, device.battery_voltage_raw) == (None, 1)
+
+
+def test_a_device_without_a_reported_scale_has_no_battery_voltage() -> None:
+    """A keypad's 1101 is raw too, but nobody measured it; a camera's is a level."""
+    keypad = _sub("T8960P0000000006", 0, 6)
+    state = _state_of({6: {1101: "62"}, 0: {1101: "62", 1400: "0"}}, sub_devices=(keypad,))
+    for device in state.devices.values():
+        assert (device.battery_voltage, device.battery_voltage_raw) == (None, None)
+
+
+def test_battery_voltage_support_follows_the_reported_scales() -> None:
+    hub = _hub_with(_sub(_SIREN_SN, 0, 5), CAMERA)
+    reported = hub.battery_voltage_support(_SIREN_SN)
+    assert reported.support is Support.REPORTED
+    assert "#284" in reported.source
+    for serial in (SYNTHETIC.camera_sn, "T8960P0000000006", SYNTHETIC.station_sn):
+        evidence = hub.battery_voltage_support(serial)
+        assert evidence.support is Support.UNKNOWN
+        assert evidence.source
+
+
+def test_log_lines_show_1101_in_percent_only_where_the_model_reads_a_level_from_it() -> None:
+    """A level for a block the library reads one from; a raw siren value has no unit."""
+    base = _unconnected_station(host=None, local_ip=None, local_port=0)
+    hub = Station(base.device, base.session, sub_devices=(_sub(_SIREN_SN, 0, 5),))
+    state = hub._state(_dump_of({0: {1101: "87"}, 5: {1101: "62"}}))
+    assert (state.devices[0].battery, state.devices[5].battery) == (87, None)
+    assert hub.session._param(1101, 0).describe("87") == "battery (battery level) = 87 %"
+    assert hub.session._param(1101, 5).describe("62") == "battery (battery value) = 62"
+
+
+def test_battery_voltage_support_is_unknown_for_a_siren_not_paired_here() -> None:
+    evidence = _hub_with(CAMERA).battery_voltage_support(_SIREN_SN)
+    assert evidence.support is Support.UNKNOWN
+    assert "not paired" in evidence.source
+
+
+@pytest.mark.parametrize(
+    ("serial", "product_code", "volts", "grade"),
+    [
+        ("T8960P0000000006", "T8970", 3.18, Support.REPORTED),
+        (_SIREN_SN, "T8960", None, Support.UNKNOWN),
+    ],
+)
+def test_the_battery_voltage_follows_the_cloud_s_product_code_not_the_serial(
+    serial: str, product_code: str, volts: float | None, grade: Support
+) -> None:
+    device = dataclasses.replace(_sub(serial, 0, 5), raw={"device_new_pn": product_code})
+    state = _state_of({5: {1101: "62"}}, sub_devices=(device,))
+    assert state.devices[5].battery_voltage == volts
+    assert _hub_with(device).battery_voltage_support(serial).support is grade
+
+
 @pytest.mark.parametrize(("raw", "upgrading"), [("0", False), ("1", True), ("", None)])
 def test_the_upgrade_flag_of_a_device_and_of_its_station(raw: str, upgrading: bool | None) -> None:
     state = _state_of({0: {1400: "0", 1134: raw}, 255: {1133: raw}})
@@ -5825,7 +5890,7 @@ def test_the_grade_sweeps_span_every_product_and_every_grade() -> None:
             station, serial = _placed(code, parent)
             grades.update(station.ptz_support(serial, c).support for c in PTZ_ACTIONS)
             grades.update(station.ptz_action_support(serial, a).support for a in PtzAction)
-    assert grades == set(Support)
+    assert grades == set(Support) - {Support.REPORTED}  # no pan/tilt grade rests on a report
 
 
 def test_a_verified_model_behind_a_station_the_library_cannot_reach_it_through_is_unknown() -> None:

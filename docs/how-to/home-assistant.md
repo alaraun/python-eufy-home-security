@@ -1441,6 +1441,20 @@ A closed session (`async_close`) never reconnects on its own — build a new
     battery binary sensor beside `battery` (or alone, where `has_battery` is False). It
     does not follow `has_battery`. `pir_sensitivity_raw` (1609) is raw; the
     handler names only 0-2, so do not expose it as the sensitivity setting.
+  - `battery_voltage` (V, two decimals) where `station.battery_voltage_support(device_sn)`
+    is not `Support.UNKNOWN`: the T8970 siren's raw battery value (1101) read as 2.56 V +
+    0.01 V per unit, graded *reported* (a user's multimeter readings on two sirens behind
+    a HomeBase 2, [§ Reported by
+    users](../reference/hardware-verification.md#reported-by-users)); the eufy app shows
+    no voltage and no level for it. None outside 2.6-3.4 V and without the param;
+    `battery_voltage_raw` keeps the raw value in either case. The window's lower end
+    leaves out the encoding's floor (raw 0-3, 2.56-2.59 V), where a cell at or below 2.56
+    V cannot be expressed: a raw value below 4 means a cell below 2.6 V. When the
+    low-battery flag (1601) sets is not measured. Rechargeable Li-ion cells (3.6-4.2 V)
+    read above the window. A diagnostic sensor (device class voltage, unit V, state class
+    measurement) with `battery_voltage_raw` as an attribute, beside `low_battery`, never a
+    Battery level sensor; say in its description that the conversion is a user's
+    measurement. Every other model keeps both None.
   - `upgrading` (`SubDeviceState` param 1134; `StationState` 1133, or 1134 on a
     standalone device): True while a firmware update is being installed, the flag the
     eufy app's device card shows as upgrading (*declared*). The `update` entity's

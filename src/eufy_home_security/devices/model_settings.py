@@ -1810,6 +1810,16 @@ class BatteryRead:
             return None
         return level if level >= 0 else None
 
+    @staticmethod
+    def first_level(reads: Iterable[BatteryRead], params: Mapping[int, str | None]) -> int | None:
+        """The level of the first of ``reads`` that ``params`` report; None when they
+        report none of them, or the first reported is no level."""
+        for read in reads:
+            raw = params.get(read.param)
+            if raw is not None:
+                return read.level(raw)
+        return None
+
 
 DEFAULT_BATTERY_READS: Final = (BatteryRead(PARAM_BATTERY),)
 """The battery read of a model without a file, or whose file declares a level and names
@@ -1837,11 +1847,7 @@ def battery_level(product_code: str | None, params: Mapping[int, str | None]) ->
     as the eufy app reads it: the first of :func:`battery_reads` the device reports,
     through its levels. None when it reports none, or no level, and for a model whose
     file declares no :data:`BATTERY_PROPERTY`."""
-    for read in battery_reads(product_code):
-        raw = params.get(read.param)
-        if raw is not None:
-            return read.level(raw)
-    return None
+    return BatteryRead.first_level(battery_reads(product_code), params)
 
 
 class SdStatusSource(StrEnum):

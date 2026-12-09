@@ -6,6 +6,7 @@ Support legend (models, capabilities and guard modes):
 
 - **verified**: proven on real hardware (a live capture, or a live write plus read-back)
 - **declared**: present in the app's own code or enums, not yet proven on hardware
+- **reported**: reported by a user from their own hardware, not reproduced here
 - **unknown**: seen but not understood, or known not to work
 
 ## Models
@@ -467,6 +468,14 @@ Lock state (`lock`: the lock-state parameter, behind a station and per other con
 | T85P0 | FamiLock E34 | lock | 1912 (standalone 6000) |
 | T85P1 | FamiLock E35 | lock | 1912 (standalone 6000) |
 | T85V0 | FamiLock S3 Max | lock | 1912 (standalone 6000) |
+
+## Battery voltage
+
+Models whose raw battery value reads as a voltage (`SubDeviceState.battery_voltage`, `Station.battery_voltage_support`). The eufy app shows no voltage for them; a raw value whose result lies outside the window gives none.
+
+| model | param | voltage | window | support | source |
+|---|---|---|---|---|---|
+| T8970 | 1101 | 2.56 V + 0.01 V per unit | 2.6..3.4 V | reported | multimeter readings against param 1101 on two T8970 sirens fw 2.0.6.2 behind a HomeBase 2 (T8010) fw 3.4.2.6h with CR123A lithium cells, four points within 8 mV (issue #284) (the eufy app reads 1101 as a raw value and shows no voltage; the window 2.6-3.4 V is the library's) |
 
 ## Station configuration
 

@@ -179,6 +179,7 @@ hardware.
 |---|---|---|
 | *verified* | proven on hardware — a live capture, or a write plus read-back | offer it |
 | *declared* | present in the app's own code or enums, unproven here | offer a control only behind an explicit opt-in |
+| *reported* | a user's result on their own hardware ([§ Reported by users](hardware-verification.md#reported-by-users)), not reproduced here and declared nowhere in the app's code | show a read-only value as a diagnostic; say where it comes from |
 | *unknown* | seen but not understood, or known not to work | never offer a control; a read-only value may be shown, off by default |
 
 A *verified* entry must have a row in
