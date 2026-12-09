@@ -1632,6 +1632,39 @@ async def test_an_abandoned_media_stream_is_reclaimed(station: FakeStation) -> N
         await session.async_close()
 
 
+async def test_a_stream_kept_open_is_not_reclaimed_until_its_scope_ends(
+    station: FakeStation,
+) -> None:
+    """A reader that keeps its stream open (a command sent meanwhile) keeps the slot while
+    the queue is full or past the deadlines; the scope ends with its block, also on a raise."""
+    session = make_session(station, Provider(station))
+    try:
+        stream = await session.async_open_live(0, first_frame_timeout=3.0, idle_timeout=0.3)
+        await anext(stream)
+        async with asyncio.timeout(8):
+            while not stream._expired(time.monotonic()):
+                await asyncio.sleep(0.05)
+        with stream.keep_open():
+            with stream.keep_open():
+                pass
+            assert not stream._expired(time.monotonic()), "the outer scope still keeps it"
+            session._media_slot.close_abandoned()
+            assert session._media_slot.stream is stream, "kept open: not reclaimed"
+        with stream.keep_open():
+            stream._frames.clear()  # the deadline path: queue not full, deadline long past
+            assert not stream._expired(time.monotonic() + 1000), "kept open: past its deadline"
+        async with asyncio.timeout(8):
+            while not stream._expired(time.monotonic()):
+                await asyncio.sleep(0.05)
+        with pytest.raises(RuntimeError), stream.keep_open():
+            raise RuntimeError
+        assert stream._expired(time.monotonic()), "the scope ended with its block"
+        session._media_slot.close_abandoned()
+        assert session._media_slot.stream is None
+    finally:
+        await session.async_close()
+
+
 async def test_the_supervisor_reclaims_an_abandoned_media_stream(
     station: FakeStation,
 ) -> None:

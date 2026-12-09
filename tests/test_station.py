@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -6221,6 +6222,37 @@ async def test_goto_preset_keeps_a_running_live_stream(
     assert fake.live_opens == [0]
 
 
+async def test_streaming_recorders_name_the_channel_that_streams(fake: FakeStation) -> None:
+    """On a HomeBase, a preset read and a go-to of one camera while another camera streams
+    are recorded as not streaming; the same on the streaming camera are recorded as
+    streaming."""
+    fake.params[2] = dict(fake.params.get(0, {}))
+    fake.relayed_channels = {2}
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
+    )
+    st = Station(STATION, session, sub_devices=[CAMERA, PAIRED_PTZ])
+    try:
+        await st.async_update()
+        async with asyncio.timeout(10):
+            for streaming in (CAMERA, PAIRED_PTZ):
+                stream = await st.async_open_live(streaming.device_sn)
+                async with stream:
+                    await anext(aiter(stream))
+                    await st.async_refresh_presets(PAIRED_PTZ.device_sn)
+                    await st.async_goto_preset(PAIRED_PTZ.device_sn, 2, settle=0)
+    finally:
+        await st.async_close()
+
+    assert fake.live_opens == [0, 2]
+    assert fake.preset_queries_while_streaming == [False, True]
+    assert fake.gotos_while_streaming == [False, True]
+
+
 async def test_goto_preset_and_live_open_at_a_preset_unsupported(
     station: Station, fake: FakeStation
 ) -> None:
@@ -6717,6 +6749,9 @@ class _EndingStream:
     async def __aexit__(self, *_exc: object) -> None:
         return None
 
+    def keep_open(self) -> contextlib.nullcontext[None]:
+        return contextlib.nullcontext()
+
     def __aiter__(self) -> _EndingStream:
         return self
 
@@ -6759,7 +6794,7 @@ async def test_a_settled_keyframe_is_judged_by_when_it_arrived(
         return _EndingStream(closed=closed, ended=ended, delay=2 * settle)
 
     monkeypatch.setattr(standalone_station, "_session_live", live)
-    settled = standalone_station._ptz._settled_keyframe(0, settle, wait=False)
+    settled = standalone_station._ptz._settled_keyframe("T8170P2000054321", 0, settle, wait=False)
     if early:
         with pytest.raises(DeviceTimeoutError, match="before the camera settled"):
             await settled
@@ -6778,7 +6813,9 @@ async def test_a_keyframe_held_across_a_quiet_gap_past_the_settle_is_not_taken(
     fake.live_pause = (1, 1.2)  # the first keyframe, then 1.2 s without media
     started = time.monotonic()
     async with asyncio.timeout(5):
-        data = await standalone_station._ptz._settled_keyframe(0, 0.3, wait=False)
+        data = await standalone_station._ptz._settled_keyframe(
+            "T8170P2000054321", 0, 0.3, wait=False
+        )
     assert data == MEDIA_KEYFRAME
     assert time.monotonic() - started >= 1.2, "the keyframe taken came after the gap"
     assert fake.media_frames_sent > 1

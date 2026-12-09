@@ -967,6 +967,9 @@ class FakeStation:
         self.gotos_while_streaming: list[bool] = []
         """Per go-to-preset, in step with :attr:`preset_gotos`: whether a live stream of
         the channel it named was sending to that session when it arrived."""
+        self.preset_queries_while_streaming: list[bool] = []
+        """Per preset-slot query (1700 / 6034): whether a live stream of the channel it
+        named was sending to that session when it arrived."""
         self.pan_tilts: list[int] = []
         """The ``rotate_type`` of every pan/tilt step (1700 / 6030) received."""
         self.preset_stores: list[int] = []
@@ -1441,6 +1444,11 @@ class FakeStation:
         key_hex = plain[4:-1].decode("ascii", errors="replace")
         self._start_media(key_hex, live=True, camera=subheader[2])
 
+    def _streaming_to(self, channel: int) -> bool:
+        """Whether a live stream of ``channel`` is sending to the current session."""
+        peer = _CURRENT_PEER.get()
+        return peer is not None and peer.live_streaming and peer.live_camera == channel
+
     def doorbell_receipt_code(self) -> int:
         """The code a 1700 receipt carries; override to reject one. A camera that is
         still moving answers 1 (busy), and a rejected command is never acted on."""
@@ -1456,6 +1464,7 @@ class FakeStation:
             if self.garage_moves:
                 self._move_garage_door(int(data["type"]), subheader[2])
         elif command == 6034:
+            self.preset_queries_while_streaming.append(self._streaming_to(subheader[2]))
             self.send_json(
                 FrameType.NOTIFY_PAYLOAD,
                 {"cmd": 6034, "payload": {"points": self.preset_points}},
@@ -1463,10 +1472,7 @@ class FakeStation:
             )
         elif command == 6035:
             self.preset_gotos.append(data["value"])
-            peer = _CURRENT_PEER.get()
-            self.gotos_while_streaming.append(
-                peer is not None and peer.live_streaming and peer.live_camera == subheader[2]
-            )
+            self.gotos_while_streaming.append(self._streaming_to(subheader[2]))
         elif command == 6030:
             self.pan_tilts.append(int(data["rotate_type"]))
         elif command == 6032:

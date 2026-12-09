@@ -99,9 +99,11 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   bare 1004 after about 3 s (one sample). Not measured: a HomeBase 2's bare 1004, a
   T8025's stops and the other standalone devices; one that never answers holds the next
   command the whole 20 s, logged at INFO once per session (`no receipt for the live stop
-  within 20.0s`). Closing a recording sends nothing: no command stops a
-  playback, and `STOP_DOWNLOAD_VIDEO` (1051, app enum `DOWNLOAD_CANCEL`) would stall the
-  session's command queue (below).
+  within 20.0s`). A live or preset image of a pan/tilt camera reads the preset slots
+  (6034) on its stream before closing it, as the eufy app reads them with its live view
+  open, so the image waits for no stop of its own; the next command after it does. Closing
+  a recording sends nothing: no command stops a playback, and `STOP_DOWNLOAD_VIDEO` (1051,
+  app enum `DOWNLOAD_CANCEL`) would stall the session's command queue (below).
 - **A closed recording keeps flowing.** Channel-1 frames carry no stream id, and
   nothing but closing the session stops a playback. A recording opened with
   `async_open_recording` and closed early on the station's session therefore still
@@ -132,7 +134,11 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   counted in `stream.dropped` (`media_frames_dropped_for_reader`). A keyframe that
   does not decode, a frame with no NAL unit or a part whose frame already went out skips
   video to the next keyframe, counted in `stream.skipped`
-  (`media_frames_skipped_for_keyframe`).
+  (`media_frames_skipped_for_keyframe`). A stream nobody reads (full and dropping, or
+  past its deadlines) is reclaimed by the session: slot freed, stop sent. A reader that
+  sends a bounded command before it closes the stream keeps it open meanwhile
+  (`MediaStream.keep_open()`), and such a stream is not reclaimed (frames past the bound
+  are still dropped): a live or preset image reads the preset slots that way.
 - **A live stream waits through a quiet gap**, as the eufy app's player does
   **[declared: app]**: after 3 s without a frame (`MEDIA_LIVE_WAIT`) its held last frame
   is delivered and the stream stays open (the app shows its loading state then);
@@ -927,7 +933,8 @@ reads the record's XZYH subheader, byte 0 the **media version** `v` and byte 3 t
   the stream key; the layout above is `ecb@129`), the stream's `channel`, `gap_ms` and
   `previous_outcome` of the video record before it. `media_frames_skipped_for_keyframe`
   counts the video lost to such rejections (a picture that freezes), apart from
-  `media_frames_dropped_for_reader` (a slow consumer), and
+  `media_frames_dropped_for_reader` (a slow consumer; also frames dropped while a reader
+  that keeps its stream open sends a command, such as a busy preset re-read), and
   `media_pframes_without_start_code` the non-keyframe records without a start code (the
   later parts of a frame sent in several records, joined to it or dropped; an empty
   record counts too; see [frames in parts](#frames-in-parts-app)). No key material is kept. An extra
