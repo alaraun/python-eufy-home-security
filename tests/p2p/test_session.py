@@ -2886,7 +2886,7 @@ async def test_live_stream_starts_at_a_keyframe_and_stops_on_close(
         assert station.live_opens == [channel]
 
         await wait_until(lambda: station.received[-1]["cmd"] == 1004)
-        assert station.received[-1]["payload"]["chn_list"] == [{"chn": channel}]
+        assert station.received[-1]["payload"] == {"channel": channel}
         # closing released the session for the next stream
         async with await session.async_open_live(1 - channel) as again:
             assert (await anext(again)).is_keyframe

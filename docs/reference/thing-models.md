@@ -111,7 +111,7 @@ Generated from the cached TDs and `CASES`; do not edit by hand.
 | T8170 | SINGLE | `ptz_action_control` | `ptz_rotate` | verified |  |
 | T8170 | SINGLE | `set_picture_zoom` | `set_picture_zoom` | verified |  |
 | T8160 | HB3 | `open_live_stream` | — | declared | The library sends its own HomeBase live open, not this recipe. |
-| T8160 | HB3 | `close_live_stream` | `close_live_stream` | declared |  |
+| T8160 | HB3 | `close_live_stream` | `close_live_stream_station` | verified |  |
 | T8113 | HB2 | `open_live_stream` | `open_live_stream_station` | declared |  |
 | T8113 | HB2 | `close_live_stream` | `close_live_stream` | declared |  |
 | T8142 | HB2 | `open_live_stream` | `open_live_stream_station` | declared |  |
@@ -130,7 +130,7 @@ Generated from the cached TDs and `CASES`; do not edit by hand.
 | T8172 | HB3 | `open_live_stream` | `open_live_stream_nvr` | declared | Multi-camera open, layout `sub`. |
 | T8172 | HB3 | `open_live_stream` | `open_live_stream_nvr` | declared | Multi-camera open, layout `stacked`. |
 | T8172 | HB3 | `open_live_stream` | `open_live_stream_nvr` | declared | Multi-camera open, layout `pip`. |
-| T8172 | HB3 | `close_live_stream` | — | declared | 1350/1004 naming the channel; the library sends its HomeBase 3 stop. |
+| T8172 | HB3 | `close_live_stream` | `close_live_stream_station` | declared |  |
 | T8172 | HB2 | `open_live_stream` | `open_live_stream_nvr` | declared | Multi-camera open without the view fields. |
 | T8172 | HB2 | `close_live_stream` | `close_live_stream` | declared |  |
 | T8215 | HB3 | `open_live_stream` | `open_live_stream_nvr` | declared | `camera_type` stays 0 for the moving lens alone. |

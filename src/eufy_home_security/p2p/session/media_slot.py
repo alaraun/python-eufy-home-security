@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from ..._logging import LogThrottle
 from ...devices.live_open import NVR_OPENS, STATION_OPENS, LiveOpen, LiveStop
@@ -20,6 +20,7 @@ from ...devices.live_view import live_view as live_view_of
 from ...devices.recipes import (
     RecipeCommand,
     close_live_stream,
+    close_live_stream_station,
     open_live_stream_nvr,
     open_live_stream_single,
 )
@@ -40,13 +41,11 @@ from ..media import (
     generate_media_rsa_key,
     record_view_payload,
     start_realtime_media_payload,
-    stop_realtime_media_payload,
 )
 from ..messages import (
     CMD_DOWNLOAD_VIDEO,
     CMD_RECORD_VIEW,
     CMD_START_REALTIME_MEDIA,
-    CMD_STOP_REALTIME_MEDIA,
     DB_QUERY_LOCAL_EVENTS,
     ECB_RESULT_CODES,
     LIVE_OPEN_SUBHEADER_FLAG,
@@ -162,7 +161,7 @@ class MediaSlot:
         bare_stop = standalone or not homebase3
         flag = LIVE_OPEN_SUBHEADER_FLAG
         nvr = live_open in NVR_OPENS
-        if (single or nvr) and not standalone and live_stop is not None:
+        if not standalone and live_stop is not None:
             bare_stop = live_stop is LiveStop.BARE
         if single and live_open is LiveOpen.SINGLE_NO_EXT:
             flag = 0  # subheader byte 4 (the stream id) is 0 without extValue
@@ -210,9 +209,11 @@ class MediaSlot:
                 # A standalone device's own 1700 stream stops with four zero bytes.
                 body_channel = 0 if standalone and single else channel
                 return recipe.cmd, recipe.plaintext(body_channel)
-            payload = stop_realtime_media_payload(account_id, channel)
-            body = self.media_msg(account_id, CMD_STOP_REALTIME_MEDIA, channel, payload)
-            return FrameType.CMD_TRANSFER, body
+            recipe = close_live_stream_station(channel)
+            body = device_msg(
+                account_id, cast(int, recipe.sub_cmd), dict(recipe.params or {}), channel=channel
+            )
+            return recipe.cmd, body
 
         if not (standalone and single):
             left = self._session.wake_backoff_left(channel)
