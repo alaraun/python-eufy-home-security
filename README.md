@@ -43,7 +43,8 @@ automatically, so do not add this repository to HACS.
   and cloud device type) is generated from the app's own tables, so a camera is
   recognised as a camera even when nobody has tested it.
 - **Support graded as data**: every model and capability carries *verified* (proven on
-  hardware), *declared* (from the eufy app, not proven) or *unknown*, with its source,
+  hardware), *declared* (from the eufy app, not proven), *reported* (a user's result on
+  their own hardware, not reproduced) or *unknown*, with its source,
   so a consumer can tell what is proven.
 
 - **MQTT transport (optional, `mqtt` extra)**: the client certificate, device selection,

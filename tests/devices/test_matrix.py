@@ -128,3 +128,10 @@ def test_station_configuration_has_a_grid_and_a_table_per_station_model() -> Non
     assert "### Station configuration of T8030" in text
     assert "Mode tables: hb3_tables (away 1158, home 1157" in text
     assert "### Station configuration of T8040" in text
+
+
+def test_the_legend_and_the_battery_voltage_section_carry_the_reported_grade() -> None:
+    text = render_support_matrix()
+    assert "- **reported**: " in text
+    section = text.split("\n## Battery voltage\n", 1)[1].split("\n## ", 1)[0]
+    assert "| T8970 | 1101 | 2.56 V + 0.01 V per unit | 2.6..3.4 V | reported |" in section

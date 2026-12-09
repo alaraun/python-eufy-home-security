@@ -20,11 +20,12 @@ e-mails, IP addresses, device names or captures from your home: describe them. -
 
 <!-- For each capability or setting you grade: what you did and what came back.
 "verified" needs proof on hardware: a write that reads back, or a decoded capture.
-Everything else stays "declared" (from the eufy app) or "unknown". -->
+A read-only value you measured on your own hardware is "reported" until it is
+reproduced. Everything else stays "declared" (from the eufy app) or "unknown". -->
 
 | Capability / setting | Grade | How it was proven |
 |---|---|---|
-| | verified / declared / unknown | e.g. write 3 → read back 3 → restored |
+| | verified / declared / reported / unknown | e.g. write 3 → read back 3 → restored |
 
 <details>
 <summary>Output of <code>eufy-security coverage</code> and <code>status --raw</code> (serials masked)</summary>

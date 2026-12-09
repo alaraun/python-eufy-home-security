@@ -1025,3 +1025,19 @@ def test_device_alarm_changed_renders_and_serialises() -> None:
 def test_an_object_setting_value_shows_as_its_json_text() -> None:
     assert render.setting_value({"enable": 1, "name": "ä"}) == '{"enable": 1, "name": "ä"}'
     assert render.setting_value(True) == "true"
+
+
+def test_status_card_shows_a_battery_voltage_with_two_decimals_as_last_known_when_offline() -> None:
+    siren = SubDeviceState(
+        channel=5,
+        serial=None,
+        name="Hall",
+        battery=None,
+        battery_voltage=3.1,
+        battery_voltage_raw=54,
+        firmware=None,
+        online=False,
+        params={1131: "0", 1101: "54"},
+    )
+    text = render.render_status(_state(devices={5: siren}), name="x", host=None, show_serials=False)
+    assert '  \u2022 ch 5  "Hall"  OFFLINE  last battery 3.10 V' in text

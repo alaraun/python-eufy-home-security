@@ -216,6 +216,26 @@ async def test_status_shows_no_level_for_a_model_declaring_none(
     assert siren in line
     assert "LOW BATTERY" in line
     assert "battery 49%" not in line
+    assert "battery 3.05 V" in line
+
+
+async def test_status_json_carries_a_siren_s_battery_voltage_and_raw_value(
+    fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    StubCloud.paired = [
+        CloudDevice(
+            device_sn="T8970P0000000005",
+            device_type=0,
+            name="Hall",
+            station_sn=SYNTHETIC.station_sn,
+            channel=5,
+        )
+    ]
+    fake.params[5] = {1101: "63"}
+    assert await run(["--host", "127.0.0.1", "status", "--json"], tmp_path) == 0
+    siren = json.loads(capsys.readouterr().out)["devices"]["5"]
+    assert (siren["battery_voltage"], siren["battery_voltage_raw"]) == (3.19, 63)
+    assert siren["battery"] is None
 
 
 async def test_status_received_prints_every_key_of_the_dump(

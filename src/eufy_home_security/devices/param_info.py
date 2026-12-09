@@ -11,11 +11,11 @@ secret logging is on.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from .._logging import Address, Identifier, Payload, json_in_base64
 from ..cloud.models import CAMERA_INFO_PARAM
@@ -56,6 +56,9 @@ from ..p2p.params import ACTIVE_MODE_PARAM, GUARD_MODE_PARAM
 from .command_types import COMMAND_NAMES
 from .settings import MODE_TABLE_SETTINGS, Scope, SettingDef, SettingKind
 
+if TYPE_CHECKING:
+    from .model_settings import BatteryRead
+
 UNKNOWN: Final = "unknown"
 
 
@@ -88,6 +91,14 @@ def _epoch_ms(raw: str) -> str:
     return stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+def _battery_level(read: BatteryRead) -> Callable[[str], str]:
+    def render(raw: str) -> str:
+        level = read.level(raw)
+        return f"{raw} (no level)" if level is None else f"{level} %"
+
+    return render
+
+
 def _identifier(raw: str) -> str:
     return str(Identifier(raw))
 
@@ -108,7 +119,7 @@ class _StateParam:
 #: device field (``CloudDevice.camera_info``).
 STATE_PARAM_INFO: Final[Mapping[int, _StateParam]] = MappingProxyType(
     {
-        PARAM_BATTERY: _StateParam("battery", "battery level", _number("%")),
+        PARAM_BATTERY: _StateParam("battery", "battery value"),
         PARAM_DEV_STATUS: _StateParam("online", "online status", _online),
         PARAM_SUB1G_RSSI: _StateParam("sub1g_rssi", "sub-1 GHz signal", _number("dBm")),
         PARAM_WIFI_RSSI: _StateParam("wifi_rssi", "Wi-Fi signal", _number("dBm")),
@@ -254,11 +265,20 @@ def _first_clause(description: str) -> str:
     return description.removesuffix(", a bitmask").strip()
 
 
-def param_info(param_id: int, channel: int, scope: Scope | None = None) -> ParamInfo:
+def param_info(
+    param_id: int,
+    channel: int,
+    scope: Scope | None = None,
+    battery: Iterable[BatteryRead] = (),
+) -> ParamInfo:
     """Describe ``param_id`` (a parameter or the command of the same number) on ``channel``.
 
     ``scope`` is the device kind's scope when known; otherwise channel 255 is the
-    station and any other channel a sub-device of unknown kind.
+    station and any other channel a sub-device of unknown kind. ``battery`` names the
+    parameters the device on ``channel`` gives its battery level in (its model's
+    :func:`~.model_settings.battery_reads`): such a parameter reads as a ``battery level``
+    in %, while the battery parameter (1101) of any other device is a ``battery value``
+    without a unit (a raw value on a model that declares no level).
     """
 
     def applies(spec: SettingDef) -> bool:
@@ -274,6 +294,9 @@ def param_info(param_id: int, channel: int, scope: Scope | None = None) -> Param
     if specs:
         label = "|".join(spec.key for spec in specs)
         return ParamInfo(param_id, label, specs[0].description, settings=specs)
+    if (read := next((r for r in battery if r.param == param_id), None)) is not None:
+        level = _StateParam("battery", "battery level", _battery_level(read))
+        return ParamInfo(param_id, level.key, level.description, state=level)
     if (state := STATE_PARAM_INFO.get(param_id)) is not None:
         return ParamInfo(param_id, state.key, state.description, state=state)
     if (name := COMMAND_NAMES.get(param_id)) is not None:

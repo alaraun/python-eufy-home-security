@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from ._model_names_data import MODEL_NAMES
+from .battery_voltage import BATTERY_VOLTAGE_SCALES
 from .capabilities import GUARD_MODE_EVIDENCE, PROFILES, Capability
 from .model_settings import (
     Setting,
@@ -32,6 +33,7 @@ from .types import MODELS
 _LEGEND = {
     Support.VERIFIED: "proven on real hardware (a live capture, or a live write plus read-back)",
     Support.DECLARED: "present in the app's own code or enums, not yet proven on hardware",
+    Support.REPORTED: "reported by a user from their own hardware, not reproduced here",
     Support.UNKNOWN: "seen but not understood, or known not to work",
 }
 
@@ -228,6 +230,35 @@ def _doors_section() -> list[str]:
     return out + _table(("model", "name", "capability", "parameters"), rows)
 
 
+def _battery_voltage_section() -> list[str]:
+    """The models whose raw battery value has a recorded voltage conversion."""
+    out = [
+        "",
+        "## Battery voltage",
+        "",
+        "Models whose raw battery value reads as a voltage (`SubDeviceState.battery_voltage`,"
+        " `Station.battery_voltage_support`). The eufy app shows no voltage for them; a raw"
+        " value whose result lies outside the window gives none.",
+        "",
+    ]
+
+    def volts(millivolts: int) -> str:
+        return f"{millivolts / 1000:g}"
+
+    rows = (
+        (
+            code,
+            str(scale.param),
+            f"{volts(scale.offset_mv)} V + {volts(scale.step_mv)} V per unit",
+            f"{volts(scale.min_mv)}..{volts(scale.max_mv)} V",
+            scale.evidence.support,
+            _source(scale.evidence),
+        )
+        for code, scale in sorted(BATTERY_VOLTAGE_SCALES.items())
+    )
+    return out + _table(("model", "param", "voltage", "window", "support", "source"), rows)
+
+
 def render_support_matrix() -> str:
     """The whole support matrix, deterministically ordered."""
     out = [
@@ -309,6 +340,7 @@ def render_support_matrix() -> str:
     )
     out += ["", "Modes not listed carry no recorded evidence."]
     out += _doors_section()
+    out += _battery_voltage_section()
     out += _station_config_section()
     out += [
         "",
