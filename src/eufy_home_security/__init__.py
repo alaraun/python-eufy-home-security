@@ -147,6 +147,7 @@ if TYPE_CHECKING:
         HandshakeError,
         InviteCodeError,
         KeyExchangeRefusedError,
+        KeyRejectedCause,
         KeyRejectedError,
         LiveStreamLimitError,
         LockNotMovedError,
@@ -232,7 +233,7 @@ if TYPE_CHECKING:
         CommandOutcome,
     )
     from .p2p.session.media_stream import LiveStream
-    from .p2p.session.stats import ConnInitShape, SessionStats
+    from .p2p.session.stats import ConnInitShape, KeyProbe, SessionStats
     from .p2p.station_config_codecs import Schedule, ScheduleSlot, Weekday
     from .p2p.storage_info import DiskInfo, EmmcInfo, MediumState, StorageInfo, StorageMedium
     from .recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
@@ -444,6 +445,7 @@ _EXPORTS: dict[str, str] = {
             "HandshakeError",
             "InviteCodeError",
             "KeyExchangeRefusedError",
+            "KeyRejectedCause",
             "KeyRejectedError",
             "LiveStreamLimitError",
             "LoginChallengeError",
@@ -522,6 +524,7 @@ _EXPORTS: dict[str, str] = {
     "LiveStream": "p2p.session.media_stream",
     "SessionStats": "p2p.session.stats",
     "ConnInitShape": "p2p.session.stats",
+    "KeyProbe": "p2p.session.stats",
     **dict.fromkeys(
         ("DiskInfo", "EmmcInfo", "MediumState", "StorageInfo", "StorageMedium"),
         "p2p.storage_info",
@@ -683,6 +686,8 @@ __all__ = [
     "InviteCodeError",
     "JsonFileStore",
     "KeyExchangeRefusedError",
+    "KeyProbe",
+    "KeyRejectedCause",
     "KeyRejectedError",
     "LanPath",
     "Lens",

@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from cryptography.hazmat.primitives.asymmetric import ec
+
 from eufy_home_security import EufySecurity, redact_serial
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.api import _SessionExpiredError
@@ -15,6 +17,8 @@ from eufy_home_security.diagnostics import (
     INVITES,
     SECURITY_DEVICES,
     SECURITY_STATIONS,
+    AccountReport,
+    async_account_report,
     house_source,
 )
 from eufy_home_security.exceptions import (
@@ -23,6 +27,7 @@ from eufy_home_security.exceptions import (
     RateLimitedError,
     SessionReplacedError,
 )
+from eufy_home_security.p2p import crypto
 from eufy_home_security.storage import MemoryStore
 from eufy_home_security.testing import (
     SYNTHETIC,
@@ -175,11 +180,88 @@ async def test_one_cipher_sweep_per_owner_reports_key_state_only() -> None:
         "ecc": "usable",
         **_rsa_check(cloud, 40),
         "named_by": ["T8030***2345"],
+        "opens_rejected_reply_of": [],
     }
     for cipher_id, row in table.items():
         assert {k: row[k] for k in _RSA_FIELDS} == _rsa_check(cloud, cipher_id)
     assert table[13]["ecc"] == "absent"
     assert _by_serial(report, SYNTHETIC.station_sn)["named_cipher_id"] == 40
+
+
+def _wrapped_to_77() -> tuple[FakeCloud, str, crypto.ConnInit]:
+    """The cloud with record 77 among others, 77's key, and a CONN_INIT reply that names
+    cipher 42 and wraps its session key to 77's key."""
+    key77 = ec.generate_private_key(ec.SECP256R1())
+    hex77 = f"{key77.private_numbers().private_value:064x}"
+    cloud = _cloud()
+    cloud.cipher_records[42] = {"ecc_private_key": "cd" * 32}
+    cloud.cipher_records[77] = {"ecc_private_key": hex77}
+    cloud.cipher_records[55] = {"ecc_private_key": "not hex"}  # skipped, not fatal
+    blob = crypto.ecies_encrypt(SYNTHETIC.session_key, key77.public_key())
+    return cloud, hex77, crypto.ConnInit(crypto.CONN_INIT_ECC_VERSION, 42, blob + bytes(11))
+
+
+def _opens_by_table(report: AccountReport) -> list[dict[int, tuple[str, ...]]]:
+    return [{c.cipher_id: c.opens_rejected_reply_of for c in t.ciphers} for t in report.ciphers]
+
+
+async def test_the_sweep_names_the_record_whose_key_opens_a_rejected_reply() -> None:
+    """A station's rejected CONN_INIT reply, named 42 and wrapped to record 77's key: the
+    owner's sweep names 77 for that station by id, with no request beyond the sweep."""
+    cloud, hex77, reply = _wrapped_to_77()
+    eufy = _client(cloud)
+    await eufy.cache.async_load()
+    eufy.cache.set_station_account_id(SYNTHETIC.station_sn, SYNTHETIC.account_id)
+    cloud.calls.clear()
+    cloud.cipher_ids_requested.clear()
+
+    report = await async_account_report(
+        eufy.cloud, eufy.cache, rejected_replies={SYNTHETIC.station_sn: reply}
+    )
+
+    assert cloud.cipher_ids_requested == list(const.CIPHER_ID_SWEEP) * 2
+    own, other = _opens_by_table(report)
+    assert own == {13: (), 40: (), 42: (), 55: (), 77: ("T8030***2345",), 98: ()}
+    assert set(other.values()) == {()}  # another owner's table: not that station's
+    dumped = json.dumps(report.as_dict()) + repr(report)
+    for form in (hex77, hex77[:16], hex77[-16:], reply.body.hex()[:32], SYNTHETIC.station_sn):
+        assert form not in dumped
+
+
+async def test_a_station_without_a_cached_owner_is_checked_against_every_table() -> None:
+    cloud, _hex77, reply = _wrapped_to_77()
+    eufy = _client(cloud)
+    await eufy.cache.async_load()
+    eufy.cache.station(SYNTHETIC.station_sn).pop("account_id", None)
+    assert eufy.cache.station_account_id(SYNTHETIC.station_sn) is None
+
+    report = await async_account_report(
+        eufy.cloud, eufy.cache, rejected_replies={SYNTHETIC.station_sn: reply}
+    )
+
+    tables = _opens_by_table(report)
+    assert len(tables) == 2
+    for table in tables:
+        assert table[77] == ("T8030***2345",)
+
+
+async def test_a_malformed_rejected_reply_does_not_end_the_check() -> None:
+    cloud, _hex77, reply = _wrapped_to_77()
+    eufy = _client(cloud)
+    await eufy.cache.async_load()
+    eufy.cache.set_station_account_id(SYNTHETIC.station_sn, SYNTHETIC.account_id)
+    eufy.cache.set_station_account_id(_HB2_SN, SYNTHETIC.account_id)
+    short = crypto.ConnInit(crypto.CONN_INIT_ECC_VERSION, 42, bytes(crypto.CONN_INIT_ECIES_LEN - 1))
+
+    report = await async_account_report(
+        eufy.cloud,
+        eufy.cache,
+        rejected_replies={_HB2_SN: short, SYNTHETIC.station_sn: reply},
+    )
+
+    own, _other = _opens_by_table(report)
+    assert own[77] == ("T8030***2345",)
+    assert set(own.values()) == {(), ("T8030***2345",)}
 
 
 async def test_the_report_is_json_safe_and_secret_free() -> None:

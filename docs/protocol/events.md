@@ -594,8 +594,10 @@ fw 3.8.7.4), so in practice a push is always the cloud's.
   `ConnectionChanged.error`. A re-fetched cipher key emits `CredentialsRefreshed` when the
   fetch returned the key the station's handshake uses (none for an RSA station left on
   its static key); a
-  key rejected again is `KeyRejectedError` (`cause=KEY_REJECTED`) until the
-  key-refresh latch lifts ([cloud.md](cloud.md)).
+  key rejected again is `ConnectionChanged(cause=KEY_REJECTED)` with
+  `error=KeyRejectedError` (whose own `cause`, a `KeyRejectedCause`, says how the key
+  failed) until the key-refresh latch lifts ([cloud.md](cloud.md)). A later rejection
+  with another `KeyRejectedCause` in the same outage is emitted again.
 - **Diff the first dump after a reconnect against state kept from before.**
   Re-seeding from it would swallow exactly the change that happened while the
   session was down.

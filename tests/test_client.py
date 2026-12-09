@@ -73,6 +73,7 @@ from eufy_home_security.exceptions import (
     EufySecurityError,
     InviteCodeError,
     KeyExchangeRefusedError,
+    KeyRejectedCause,
     KeyRejectedError,
     MqttAccountRequiredError,
     NoCachedSessionError,
@@ -103,6 +104,12 @@ from eufy_home_security.p2p import discovery as discovery_module
 from eufy_home_security.p2p import netif
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p import transport as transport_module
+from eufy_home_security.p2p.crypto import (
+    CONN_INIT_ECC_VERSION,
+    CONN_INIT_ECIES_LEN,
+    ConnInit,
+    conn_init_tag_matches,
+)
 from eufy_home_security.p2p.did import Did
 from eufy_home_security.p2p.discovery import DiscoveredStation
 from eufy_home_security.p2p.media import Still, StillFormat
@@ -2792,6 +2799,64 @@ async def test_a_rejected_key_is_refetched_once_until_the_slow_lane_or_a_release
         await rig.settle()
         assert rig.fetches == 3
         await eufy.async_close()
+
+
+async def test_a_rejected_key_names_the_cached_cipher_that_opens_the_reply(
+    rig: KeyRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with aiohttp.ClientSession() as http:
+        eufy = rig.client(http, MemoryStore())
+        await eufy.async_discover()
+        # Another station's cached key, under another cipher id, is the one the station uses.
+        eufy.cache.set_cipher_key(SYNTHETIC.camera_sn, 77, rig.fake.ecc_private_key_hex)
+        errors = await eufy.async_start(push=False)
+        err = errors[SYNTHETIC.station_sn]
+        assert isinstance(err, KeyRejectedError)
+        assert err.cause is KeyRejectedCause.KEY_UNDER_OTHER_ID
+        assert (err.cipher_id, err.matching_cipher_id) == (rig.fake.cipher_id, 77)
+        assert rig.fetches == 1
+        stats = eufy.stations[SYNTHETIC.station_sn].stats()
+        assert stats.key_probe is not None
+        assert stats.key_probe.matching_cipher_id == 77
+
+        # The account report checks the owner's swept table against the rejected reply.
+        asked: dict[str, Any] = {}
+
+        async def report(*args: Any, **kwargs: Any) -> None:
+            asked.update(kwargs)
+
+        monkeypatch.setattr(client_module, "async_account_report", report)
+        await eufy.async_account_report()
+        (serial, reply), *rest = asked["rejected_replies"].items()
+        assert (serial, rest) == (SYNTHETIC.station_sn, [])
+        assert conn_init_tag_matches(reply, rig.fake.ecc_private_key_hex)
+        await eufy.async_close()
+
+
+async def test_the_account_report_gets_every_stations_rejected_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http)
+        await eufy.async_discover()
+        assert set(eufy.stations) == {SYNTHETIC.station_sn, OTHER_STATION_SN}
+        replies = {
+            serial: ConnInit(CONN_INIT_ECC_VERSION, 40 + n, bytes(CONN_INIT_ECIES_LEN))
+            for n, serial in enumerate(eufy.stations)
+        }
+        for serial, reply in replies.items():
+            link = eufy.stations[serial].session._p2p_link
+            assert link is not None
+            link._rejected_conn_init = reply
+        asked: dict[str, Any] = {}
+
+        async def report(*args: Any, **kwargs: Any) -> None:
+            asked.update(kwargs)
+
+        monkeypatch.setattr(client_module, "async_account_report", report)
+        await eufy.async_account_report()
+        await eufy.async_close()
+    assert asked["rejected_replies"] == replies
 
 
 async def test_an_accepted_key_clears_the_latch(rig: KeyRig) -> None:

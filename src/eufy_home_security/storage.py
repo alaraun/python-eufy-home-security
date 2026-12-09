@@ -513,6 +513,19 @@ class SessionCache:
     def set_cipher_key(self, serial: str, cipher_id: int, ecc_private_key: str) -> None:
         self.station(serial).setdefault("ciphers", {})[str(cipher_id)] = ecc_private_key
 
+    def ecc_cipher_keys(self) -> list[tuple[int, str]]:
+        """Every cached ECC private key of the account, any station, as (cipher id, key)
+        pairs sorted by cipher id, each pair once. Secrets: never log them."""
+        pairs: dict[tuple[int, str], None] = {}
+        for serial in self.station_serials():
+            ciphers = self.station(serial).get("ciphers")
+            if not isinstance(ciphers, dict):
+                continue
+            for cipher_id, key in ciphers.items():
+                if isinstance(key, str) and key and str(cipher_id).isdigit():
+                    pairs[int(cipher_id), key] = None
+        return sorted(pairs)
+
     def rsa_cipher_key(self, serial: str, cipher_id: int) -> str | None:
         """The cached RSA private key (the cloud's ``private_key``) of ``cipher_id`` for
         ``serial``: what a station answering with the RSA CONN_INIT needs."""

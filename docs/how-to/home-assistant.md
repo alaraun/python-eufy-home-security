@@ -417,7 +417,12 @@ them", including devices the library does not serve:
   app's included).
 - `ciphers`: per station owner (`"own"`, `"owner 1"` …), the whole cipher table read in
   one `get_ciphers` request: per cipher id whether the ECC key and the RSA key are
-  usable, the RSA key's letter case and size, and which stations named it.
+  usable, the RSA key's letter case and size, which stations named it, and
+  `opens_rejected_reply_of`: the served stations (redacted) whose last CONN_INIT reply
+  their re-fetched key failed (`KeyRejectedError`; kept after a later successful
+  handshake, until the session is rebuilt) and this record's ECC key opens. That names
+  the record a station wraps its session key to when it is not the one it names (ids
+  only; no request beyond the sweep; the session still uses only the named cipher).
 - Serials redacted; no user id, house id, DID, IP, name, key or parameter value (but
   the camera-info one). Error texts have serials, account ids and e-mail addresses
   redacted.
@@ -3915,7 +3920,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
-| `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself |
+| `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too |
 | `UnsupportedConnInitError` (a `HandshakeError` and an `UnsupportedError`; `length`, `version`, `encryption`) | the station's CONN_INIT reply has a form no key unwraps (fewer than 4 bytes, or an ECIES reply shorter than its key blob); raised at once, no key was fetched; `ConnectionChanged.cause` reads `unsupported`, not `key_rejected`. Not a reauth and not a stale key: raise one non-fixable repair issue saying the station's connection form is not supported yet, naming `length` and `version`; clear it on `ConnectionChanged(connected=True)`. Catch it before `HandshakeError` and `UnsupportedError` |
 | `RefreshCooldownError` (a `RateLimitedError`, `code` 0) | the library's own spacing of key fetches, not a eufy throttle: no repair, just wait |
 | `CipherUnavailableError` (an `EmptyResponseError`; `cipher_id`, `owner_source`, `retry_after`) | the cloud has no key for the cipher a station on the ECIES handshake named, under the owner id asked (a station on the legacy RSA handshake runs under the static key instead, with no error) (`owner_source`: `"member.admin_user_id"` or `"own user id"`). Not a reauth and not an outage of the station: the share or the station's binding needs the owner. Raise one non-fixable repair issue naming the station and `cipher_id`; clear it on `ConnectionChanged(connected=True)`. The library asks the same station and cipher again only after `retry_after` (an hour) or once a refreshed device list names another owner id; until then every attempt raises this without a request. A reload of the entry asks once more |
@@ -4205,20 +4210,20 @@ async def async_get_config_entry_diagnostics(hass, entry):
   punch). Add `eufy.push_running`
   and the deduplicator's counters.
 
-Each station's `stats()` (`SessionStats`) also carries `conn_init_version` (8: ECIES,
-anything else: the legacy RSA handshake) and the `cipher_id` it named, once a CONN_INIT
-reply arrived, and `conn_init_reply` (`ConnInitShape`: `length`, `version`, `encryption`,
-`cipher_id` of a clear reply), the shape of the last reply, one the session refused
-included. `static_key_session` is True on an RSA session whose key is the static key
-(cipher 0, a reply with fewer than 128 bytes after its cipher id, a station that wraps its
-static key, or a cipher the cloud serves no usable RSA key for): it works, but none of its
-pushes is
-authenticated (see `docs/protocol/session-crypto.md`). `state_frames_by_encryption`
-counts the state frames taken by encryption (`"type2"`, `"type1"`, `"clear"`, `"gcm"`,
-`"ecb"`, …), and `state_authenticated` is False while the station's state came only in
-clear or under the static key (an RSA station such as a T8414 sends its state under the
-static key), True once it came under a key only the session holds, None before any.
-Both are information only: state counts under any encryption, as in the eufy app.
+Each station's `stats()` (`SessionStats`) also carries `conn_init_version` (8: ECIES, anything else:
+the legacy RSA handshake) and the `cipher_id` it named, once a CONN_INIT reply arrived, and
+`conn_init_reply` (`ConnInitShape`: `length`, `version`, `encryption`, `cipher_id` of a clear
+reply), the shape of the last reply, one the session refused included, and `key_probe` (`KeyProbe`:
+`cipher_id`, `other_keys_tried`, `matching_cipher_id`, and its `cause`), the last check of the other
+held ECC keys against a reply the re-fetched key failed (None before one; kept after a later
+success). `static_key_session` is True on an RSA session whose key is the static key (cipher 0, a
+reply with fewer than 128 bytes after its cipher id, a station that wraps its static key, or a
+cipher the cloud serves no usable RSA key for): it works, but none of its pushes is authenticated
+(see `docs/protocol/session-crypto.md`). `state_frames_by_encryption` counts the state frames taken
+by encryption (`"type2"`, `"type1"`, `"clear"`, `"gcm"`, `"ecb"`, …), and `state_authenticated` is
+False while the station's state came only in clear or under the static key (an RSA station such as a
+T8414 sends its state under the static key), True once it came under a key only the session holds,
+None before any. Both are information only: state counts under any encryption, as in the eufy app.
 `lens_lists_by_channel` (filled only by `Station.stats()`; empty from the session's own `stats()`) gives, per channel of a camera sent a
 layout (a multi-camera open behind a HomeBase 3), a `LensReport(count, source)`: its lens
 count and where the list came from (`LensSource.STATION`, `CLOUD` or `NONE`); other

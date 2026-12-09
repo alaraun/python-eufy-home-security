@@ -1458,9 +1458,11 @@ class ConnectionChanged:
     ``connected=False`` is emitted when an announced connection ends, and also when a
     first connect or a reconnect fails (on a station reached on demand: only a key
     failure, see :meth:`~.p2p.session.StationSession.async_connect`) — at most once per
-    distinct ``(cause, type(error))`` per outage, an outage lasting until the next
-    ``connected=True``. ``cause`` is None only when connected. ``error`` is the failure
-    (secret-free, like every library error) and is ignored by equality. On sessions
+    distinct ``(cause, type(error))`` per outage (for a
+    :class:`~.exceptions.KeyRejectedError`, per distinct ``error.cause`` too), an outage
+    lasting until the next ``connected=True``. ``cause`` is None only when connected.
+    ``error`` is the failure (secret-free, like every library error) and is ignored by
+    equality. On sessions
     built by :class:`~.client.EufySecurity`, a cloud error that
     :meth:`CloudProblem.covers` is delivered as a :class:`CloudProblem` instead, and
     ``error`` is None.
