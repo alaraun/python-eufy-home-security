@@ -3925,7 +3925,8 @@ class Station:
                     frame = await _held_size_keyframe(stream, held, FULL_RESOLUTION_TIMEOUT)
                 else:
                     frame = await _fresh_keyframe_frame(stream)
-            await self._ptz.refresh_presets_while_awake(device_sn)
+                with stream.keep_open():  # not reclaimed as unread during the read
+                    await self._ptz.refresh_presets_while_awake(device_sn)  # before the stop
             _LOGGER.debug(
                 "%s: live image of %s: %dx%d",
                 self._log_name,

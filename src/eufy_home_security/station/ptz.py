@@ -571,21 +571,25 @@ class StationPtz:
             await self._station.session.async_run_recipe(
                 goto_preset(preset), channel=self._target(device_sn, channel)
             )
-            data = await self._settled_keyframe(channel, settle, wait=wait)
-            await self.refresh_presets_while_awake(device_sn)
+            data = await self._settled_keyframe(device_sn, channel, settle, wait=wait)
             return CameraImage.keyframe(
                 source=ImageSource.LIVE, device_sn=device_sn, data=data, preset=preset
             )
 
         return await self.run_capture(device_sn, preset, capture)
 
-    async def _settled_keyframe(self, channel: int, settle: float, *, wait: bool) -> bytes:
+    async def _settled_keyframe(
+        self, device_sn: str, channel: int, settle: float, *, wait: bool
+    ) -> bytes:
         """The first keyframe of live video that arrives ``settle`` seconds from now.
 
         A keyframe from before then may show the camera still turning, so none is
         returned instead: a stream that ends first raises ``DeviceTimeoutError``. A
         keyframe is judged by when it arrived (``MediaFrame.received_at``), not when it
         is read: one held through a quiet gap or to the stream's end is read later.
+        Once it is taken, the presets of ``device_sn`` are re-read on the running stream
+        (:meth:`refresh_presets_while_awake`), kept open (``MediaStream.keep_open``), before it
+        closes.
         """
         deadline = time.monotonic() + settle
         stream = await self._station._session_live(
@@ -596,6 +600,8 @@ class StationPtz:
         async with stream:
             async for frame in stream:
                 if frame.is_keyframe and frame.received_at >= deadline:
+                    with stream.keep_open():
+                        await self.refresh_presets_while_awake(device_sn)
                     return frame.data
         raise DeviceTimeoutError(f"the stream ended before the camera settled ({settle:g}s)")
 
@@ -658,7 +664,13 @@ class StationPtz:
         return self._require_ptz(device_sn, Capability.PTZ_PRESETS)
 
     async def refresh_presets_while_awake(self, device_sn: str) -> None:
-        """Re-read the presets of a pan/tilt camera that is awake anyway (best effort)."""
+        """Re-read the presets of a pan/tilt camera that is awake anyway (best effort).
+
+        Callers run it while their live stream still runs, as the eufy app reads the slots
+        with its live view open: no live stop is then pending, so the read does not wait
+        for a stop's receipt (``MEDIA_STOP_RECEIPT_WAIT``); the next command after the
+        stream does.
+        """
         if self._station.ptz_support(device_sn, Capability.PTZ_PRESETS).support is Support.UNKNOWN:
             return
         try:
