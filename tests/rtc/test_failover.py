@@ -258,3 +258,26 @@ async def test_a_failed_relogin_without_a_callback_logs_at_debug(
     await relogin_run(["refused"])
     lines = [r for r in caplog.records if "RTC re-login after a 480 failed" in r.getMessage()]
     assert [r.levelno for r in lines] == [logging.DEBUG]
+
+
+@pytest.mark.parametrize("resets", [1, 2])
+async def test_a_bounded_relogin_raises_the_last_resets_failure(
+    short_relogin: None, resets: int
+) -> None:
+    """With ``resets``, a re-login whose logins all fail raises the last reset's failure
+    after that many resets; each failure before it is handed on."""
+    log: list[tuple[float, str, int]] = []
+    outcomes = ["refused"] * resets + ["silent"]
+    clients = [Relogins(log, 0, outcomes)]
+
+    async def renew() -> Relogins:
+        clients.append(Relogins(log, len(clients), outcomes))
+        return clients[-1]
+
+    failed: list[Exception] = []
+    failover = CallFailover("198.51.100.1", log_name="station")
+    async with asyncio.timeout(5):
+        with pytest.raises(DeviceTimeoutError, match="no answer within"):
+            await failover.relogin(clients[0], renew, resets=resets, on_failed=failed.append)
+    assert [n for _, _, n in log] == list(range(resets + 1))  # at once, then each reset
+    assert [type(e) for e in failed] == [SignalingError] * resets

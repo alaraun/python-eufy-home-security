@@ -415,6 +415,22 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   client per station shared by its live calls (quick login while the record is good, else
   DISCOVER first), closed with the last stream. The live CALL takes the
   [server failover](#server-failover) over the servers the station's live calls learnt.
+  A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
+  app hangs up every call of the login on a 480, ends the other open streams on that
+  client with `CommunicationError` (no live stop, also for a stream that already failed
+  unread, whose reader gets its own error; their calls end locally). The data call has its
+  own login and failover and is not ended by a live 480. The client stays open, and the
+  next open first ends any stream opened on it since, then logs it in again at the data
+  call's pace ([Session](#session): at once on the same socket unless the live calls' last
+  re-login began less than 9 s before, else a reset 9 s after it), with one reset at most:
+  a reset that fails (its socket, or its login refused or unanswered within 9 s) raises
+  its failure to that open (`DeviceTimeoutError`, `SignalingError` or `ProtocolError`;
+  `OSError` for the socket) and drops the client, so the open after it signs in. That open
+  waits at most about 18 s for the re-login (9 s, then one login of at most 9 s), and the
+  opens of the station behind it wait for it. With no stream on it and no open for 9 s,
+  the marked client closes; the next open then signs in, still at least 9 s after the last
+  re-login began. The eufy app then restarts the hung-up calls by itself; the library
+  leaves the reopen to the consumer.
   Closing the station (or the client) cancels a live open under way, ends the open
   streams without the live stop (their calls end) and closes the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and

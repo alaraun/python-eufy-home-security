@@ -297,7 +297,7 @@ async def test_a_live_call_without_a_100_moves_to_the_next_server(
             async with stream:
                 frame = await anext(stream)
             assert station._rtc_live is not None
-            assert station._rtc_live._streams == set()  # a closed stream is let go
+            assert station._rtc_live._streams == {}  # a closed stream is let go
             await station.async_close()
         assert frame.is_keyframe
         calls = [

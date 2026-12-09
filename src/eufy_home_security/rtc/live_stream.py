@@ -10,7 +10,8 @@ stream is closed or stays quiet for ``idle_timeout`` after a frame; it raises
 :class:`~..exceptions.DeviceTimeoutError` when no media arrives within
 ``first_frame_timeout``, :class:`~..exceptions.ProtocolError` when media arrives but no
 keyframe decodes in that time, and :class:`~..exceptions.CommunicationError` when the
-connection is lost (after the frames already queued). A reader that lets ``queue_frames``
+connection is lost (after the frames already queued), or the error handed to
+:meth:`~RtcLiveStream.abort`. A reader that lets ``queue_frames``
 pile up loses video up to the next keyframe (:attr:`dropped`). Declared (eufy app); not
 run against a device yet.
 """
@@ -73,6 +74,7 @@ class RtcLiveStream:
         self._closed = False
         self._ended = False
         self._stopped = False
+        self._aborted = False
         self.dropped = 0
         """Video frames dropped because the reader fell behind."""
         self._pump = asyncio.get_running_loop().create_task(self._read())
@@ -86,6 +88,12 @@ class RtcLiveStream:
     def ended(self) -> bool:
         """Whether the stream ended by itself (quiet for ``idle_timeout``)."""
         return self._ended
+
+    @property
+    def aborted(self) -> bool:
+        """Whether :meth:`abort` ended the stream before :meth:`aclose` did (its caller
+        then skips the live stop)."""
+        return self._aborted
 
     @property
     def end_frame(self) -> bool:
@@ -176,6 +184,16 @@ class RtcLiveStream:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    async def abort(self, error: EufySecurityError) -> None:
+        """End the stream with ``error``, which its reader gets next (unread frames are
+        discarded; a stream that already failed keeps its own error), then close it as
+        :meth:`aclose` does; a stream already closed by :meth:`aclose` only closes."""
+        if not self._stopped:
+            self._aborted = True
+        if not self._closed:
+            self._fail(error)
         await self.aclose()
 
     async def aclose(self) -> None:
