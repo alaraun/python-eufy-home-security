@@ -1189,7 +1189,9 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
   type. Three starts occur: a bare 1005 (`START_TALK_BACK`), a 1005 with `{"value": 0}`
   (the T8210 and others, standalone and behind any station) and a 1700 with
   `commandType` 1001 (most products on their own, a few behind a station); the stops are
-  a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. On P2P the app sends
+  a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. The bare 1005 and
+  1006 bodies carry the camera channel as u32le, including starts whose recipe supplies
+  `value`. On P2P the app sends
   the start and opens the speaker once the start succeeds; it closes the speaker before
   the stop. A product whose `sdk_model_config` sets `mediaConfig.skipIntercomCmd` (the
   T8420) gets neither command.

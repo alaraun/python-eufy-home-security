@@ -135,7 +135,7 @@ async def watching(broadcast: StreamBroadcast) -> AsyncIterator[AsyncIterator[by
 @pytest.mark.parametrize(
     ("standalone", "start", "stop"),
     [
-        (False, (1005, 1, bytes(4)), (1006, 1, bytes(4))),
+        (False, (1005, 1, b"\x01\0\0\0"), (1006, 1, b"\x01\0\0\0")),
         (True, (1700, 0, b'{"commandType":1001}'), (1700, 0, b'{"commandType":1002}')),
     ],
     ids=["homebase", "standalone"],
@@ -188,7 +188,9 @@ async def test_uses_the_declared_bare_or_skipped_commands(
         async with broadcast.async_talkback(descriptor) as speaker:
             await speaker.send(b"aac")
             await wait_until(lambda: bool(station.audio_frames))
-        assert station.commands == ([] if skip else [(1005, 1, bytes(4)), (1006, 1, bytes(4))])
+        assert station.commands == (
+            [] if skip else [(1005, 1, b"\x01\0\0\0"), (1006, 1, b"\x01\0\0\0")]
+        )
 
 
 async def test_no_live_video_does_not_wake_the_camera(station: _TalkbackStation) -> None:

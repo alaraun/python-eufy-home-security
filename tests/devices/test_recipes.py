@@ -27,6 +27,7 @@ from eufy_home_security.devices.recipes import (
     set_picture_zoom,
 )
 from eufy_home_security.exceptions import ProtocolError, UnsupportedError
+from eufy_home_security.p2p.xzyh import FrameType
 from tests.json_depth import past_the_bound
 
 
@@ -56,6 +57,24 @@ def test_recipe_plaintext() -> None:
 
     with pytest.raises(UnsupportedError):
         Recipe(identifier="test", cmd=1350).plaintext()
+
+
+@pytest.mark.parametrize(
+    ("command", "params"),
+    [
+        (FrameType.START_TALKBACK, None),
+        (FrameType.START_TALKBACK, {"value": 0}),
+        (FrameType.START_TALKBACK, {"value": 1}),
+        (FrameType.STOP_TALKBACK, None),
+    ],
+    ids=["bare-start", "start-value-0", "start-value-1", "bare-stop"],
+)
+def test_bare_talkback_body_is_the_camera_channel(
+    command: FrameType, params: dict[str, int] | None
+) -> None:
+    recipe = Recipe(identifier="talkback", cmd=command, params=params)
+    assert recipe.plaintext(channel=0) == bytes(4)
+    assert recipe.plaintext(channel=3) == b"\x03\x00\x00\x00"
 
 
 RSA_KEY = "0123456789ABCDEF" * 16
