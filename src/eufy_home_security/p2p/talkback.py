@@ -32,7 +32,7 @@ class TalkbackSpeaker:
         self._interval = audio_format.samples_per_frame / audio_format.sample_rate
         self._send_lock = asyncio.Lock()
         self._throttle = LogThrottle()
-        self._next_frame_at = 0.0
+        self._next_frame_at: float | None = None
         self._sequence = 0
         self._closed = False
 
@@ -63,10 +63,13 @@ class TalkbackSpeaker:
                         self._format.max_frame_bytes,
                     )
                 return
-            loop = asyncio.get_running_loop()
-            remaining = self._next_frame_at - loop.time()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+            now = asyncio.get_running_loop().time()
+            due = self._next_frame_at
+            # Keep the frame clock through late wakeups. Reset when a frame is an interval late.
+            if due is None or now - due >= self._interval:
+                due = now
+            if due > now:
+                await asyncio.sleep(due - now)
             if not self.active:
                 raise UnsupportedError("The talkback stream has ended")
             audio = build_talkback_audio(
@@ -78,7 +81,7 @@ class TalkbackSpeaker:
             subheader = bytes((2, 0, self._stream.channel, 0, 0, 0))
             frame = encode_frame(FrameType.AUDIO_FRAME, audio, subheader)
             self._transport.send_drw(_MEDIA_CHANNEL, frame, owner=self)
-            self._next_frame_at = loop.time() + self._interval
+            self._next_frame_at = due + self._interval
             self._sequence += 1
 
     def close(self) -> None:

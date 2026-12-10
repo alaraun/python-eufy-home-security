@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,7 @@ from eufy_home_security.exceptions import (
     UnsupportedError,
 )
 from eufy_home_security.p2p import session as session_module
+from eufy_home_security.p2p import talkback as talkback_module
 from eufy_home_security.p2p import transport as transport_module
 from eufy_home_security.p2p.broadcast import StreamBroadcast
 from eufy_home_security.p2p.did import static_key
@@ -337,3 +339,45 @@ async def test_an_oversized_access_unit_is_dropped_and_talkback_continues(
     assert [r.levelno for r in caplog.records if "oversized talkback frame" in r.message] == [
         logging.DEBUG
     ]
+
+
+async def test_pacing_keeps_its_clock_through_timer_jitter_and_resyncs_after_a_gap(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Feed an exact 20 ms source and simulate a timer waking 1 ms late."""
+    now = 100.0
+    interval = 0.020
+    lateness = 0.001
+
+    async def sleep_late(seconds: float) -> None:
+        nonlocal now
+        now += seconds + lateness
+        await asyncio.sleep(0)
+
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(
+        talkback_module,
+        "asyncio",
+        SimpleNamespace(Lock=asyncio.Lock, get_running_loop=lambda: clock, sleep=sleep_late),
+    )
+
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        assert talkback.format is not None
+        descriptor = replace(talkback, format=replace(talkback.format, samples_per_frame=320))
+        async with broadcast.async_talkback(descriptor) as speaker:
+            # Begin with 5 ms of startup latency so subsequent frames arrive
+            # before the send timer is due and exercise its late wakeups.
+            first_ready = now - 0.005
+            for frame in range(300):
+                ready_at = first_ready + frame * interval
+                now = max(now, ready_at)
+                await speaker.send(b"aac")
+                await asyncio.sleep(0)
+            assert now - ready_at < interval
+
+            now += 3 * interval
+            await speaker.send(b"aac")
+            resumed_at = now
+            await speaker.send(b"aac")
+            assert now - resumed_at == pytest.approx(interval + lateness)
+            await wait_until(lambda: len(station.audio_frames) == 302)
