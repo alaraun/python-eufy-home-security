@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from eufy_home_security.exceptions import ProtocolError
+from eufy_home_security.rtc import media
 from eufy_home_security.rtc.media import (
     MAX_ACCESS_UNIT,
     START_CODE,
@@ -343,3 +344,202 @@ def test_an_over_bound_frame_ended_by_a_new_timestamp_is_dropped_too() -> None:
     assert dep.push(RtpPacket.parse(rtp(big, seq=1, ts=1000, pt=PayloadType.H265))) == []
     out = dep.push(RtpPacket.parse(rtp(HTRAIL, seq=2, ts=2000, pt=PayloadType.H265, marker=True)))
     assert [unit.data for unit in out] == [START_CODE + HTRAIL]
+
+
+# ── access-unit bounds and a cut (lose) ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("payload", "opens", "key"),
+    [
+        (SPS, True, False),
+        (b"\x09\xf0", True, False),  # access unit delimiter
+        (PPS, False, False),
+        (SLICE, False, False),
+        (IDR, False, True),
+        (_stap_a(SPS, PPS), True, False),
+        (_stap_a(PPS, IDR), False, True),
+        (_fu_a(SPS + b"x" * 20, 8)[0], False, False),  # a fragment opens nothing
+        (_fu_a(IDR, 8)[0], False, True),  # the start bit set
+        (_fu_a(IDR, 8)[-1], False, True),  # the end bit set
+        (b"\x7c\x85", False, True),  # a fragment header, no data
+        (b"\x7c", False, False),
+        (b"", False, False),
+    ],
+    ids=[
+        *("sps", "aud", "pps", "slice", "idr", "stap-sps", "stap-pps-idr", "fu-sps"),
+        *("fu-idr-start", "fu-idr-end", "fu-header-only", "fu-cut", "empty"),
+    ],
+)
+def test_h264_access_unit_openers_and_keyframe_packets(
+    payload: bytes, opens: bool, key: bool
+) -> None:
+    """SPS or AUD first (single NAL unit or first of a STAP-A) opens an access unit; an IDR
+    slice, whole, aggregated or fragmented, makes a keyframe packet."""
+    assert H264Depacketizer.opens_access_unit(payload) is opens
+    assert H264Depacketizer.carries_keyframe(payload) is key
+
+
+@pytest.mark.parametrize(
+    ("payload", "opens", "key"),
+    [
+        (VPS, True, False),
+        (b"\x46\x01\x50", True, False),  # access unit delimiter (35)
+        (HSPS, False, False),
+        (HTRAIL, False, False),
+        (HIDR, False, True),
+        (_ap(VPS, HSPS, HPPS), True, False),
+        (_ap(HPPS, HIDR), False, True),
+        (_fu(VPS + b"x" * 20, 8)[0], False, False),
+        (_fu(HIDR, 8)[0], False, True),
+        (b"\x62\x01\x93", False, True),  # a fragment header, no data
+        (b"\x62\x01", False, False),
+        (b"\x40", False, False),
+    ],
+    ids=[
+        *("vps", "aud", "sps", "trail", "idr", "ap-vps", "ap-pps-idr", "fu-vps"),
+        *("fu-idr-start", "fu-header-only", "fu-cut", "short"),
+    ],
+)
+def test_h265_access_unit_openers_and_keyframe_packets(
+    payload: bytes, opens: bool, key: bool
+) -> None:
+    """VPS or AUD first (single NAL unit or first of an aggregation) opens an access unit;
+    an IRAP slice in any packet form makes a keyframe packet."""
+    assert H265Depacketizer.opens_access_unit(payload) is opens
+    assert H265Depacketizer.carries_keyframe(payload) is key
+
+
+@pytest.mark.parametrize(
+    ("depacketizer", "payload", "begins"),
+    [
+        (H264Depacketizer, SPS, True),
+        (H264Depacketizer, PPS, True),
+        (H264Depacketizer, b"\x06\x05\x01", True),  # SEI
+        (H264Depacketizer, _stap_a(PPS, IDR), True),
+        (H264Depacketizer, _fu_a(IDR, 8)[0], True),  # the start bit set
+        (H264Depacketizer, _fu_a(IDR, 8)[1], False),
+        (H264Depacketizer, _fu_a(IDR, 8)[-1], False),  # the end bit set
+        (H264Depacketizer, b"\x7c", False),  # no fragment header
+        (H265Depacketizer, VPS, True),
+        (H265Depacketizer, b"\x4e\x01\x05", True),  # SEI (39)
+        (H265Depacketizer, _ap(HPPS, HIDR), True),
+        (H265Depacketizer, _fu(HIDR, 8)[0], True),
+        (H265Depacketizer, _fu(HIDR, 8)[1], False),
+        (H265Depacketizer, _fu(HIDR, 8)[-1], False),
+        (H265Depacketizer, b"\x62\x01", False),
+    ],
+    ids=[
+        *("sps", "pps", "sei", "stap", "fu-start", "fu-middle", "fu-end", "fu-cut"),
+        *("h265-vps", "h265-sei", "h265-ap", "h265-fu-start", "h265-fu-middle"),
+        *("h265-fu-end", "h265-fu-cut"),
+    ],
+)
+def test_a_packet_begins_a_nal_unit_unless_it_continues_a_fragment(
+    depacketizer: type[H264Depacketizer | H265Depacketizer], payload: bytes, begins: bool
+) -> None:
+    assert depacketizer.begins_nal_unit(payload) is begins
+
+
+def _h264(payload: bytes, seq: int, ts: int, *, marker: bool = False) -> RtpPacket:
+    return RtpPacket.parse(rtp(payload, seq=seq, ts=ts, marker=marker))
+
+
+def test_after_a_cut_a_frame_whose_first_packet_continues_a_nal_unit_is_dropped() -> None:
+    """The first packet after :meth:`lose` keeps its frame when it begins a NAL unit, of
+    any type (the receiver judges a keyframe's parameter sets); a frame whose first packet
+    is a fragment's middle or end lost its head and is dropped whole."""
+    dep = H264Depacketizer()
+    middle, tail = _fu_a(IDR, 8)[1:]
+    dep.lose()
+    assert dep.push(_h264(middle, 1, 10)) == []
+    assert dep.push(_h264(tail, 2, 10, marker=True)) == []
+    out = dep.push(_h264(SLICE, 3, 20, marker=True))  # the next frame is taken again
+    assert [u.timestamp for u in out] == [20]
+    # Only the cut frame's own packets are dropped: its RTP time again later is taken.
+    assert [u.timestamp for u in dep.push(_h264(SLICE, 4, 10, marker=True))] == [10]
+    dep.lose()
+    out = dep.push(_h264(PPS, 5, 30)) + dep.push(_h264(IDR, 6, 30, marker=True))
+    assert [(u.timestamp, u.data) for u in out] == [(30, START_CODE + PPS + START_CODE + IDR)]
+
+
+def test_a_cut_drops_the_frame_in_progress_and_the_rest_of_it() -> None:
+    dep = H264Depacketizer()
+    head, middle, tail = _fu_a(IDR, 8)
+    assert dep.push(_h264(SPS, 1, 10)) + dep.push(_h264(head, 2, 10)) == []
+    dep.lose()
+    assert dep.push(_h264(middle, 4, 10)) == []
+    assert dep.push(_h264(tail, 5, 10, marker=True)) == []
+    assert [u.timestamp for u in dep.push(_h264(SLICE, 6, 20, marker=True))] == [20]
+
+
+def test_a_cut_counts_each_frame_it_drops_once() -> None:
+    """The frame in progress at :meth:`lose`, and the next packet's frame when that packet
+    continues a NAL unit; the rest of an already counted frame is not counted again."""
+    dep = H264Depacketizer()
+    head, middle, tail = _fu_a(IDR, 8)
+    dep.lose()  # nothing in progress
+    assert dep.cut_frames == 0
+    dep.push(_h264(head, 1, 10))
+    dep.lose()
+    assert dep.cut_frames == 1
+    dep.push(_h264(middle, 3, 10))  # the same frame
+    dep.lose()  # a second gap inside the frame being dropped
+    dep.push(_h264(middle, 5, 10))
+    assert dep.cut_frames == 1
+    dep.push(_h264(tail, 6, 10, marker=True))
+    dep.lose()
+    dep.push(_h264(middle, 8, 20))
+    dep.push(_h264(tail, 9, 20, marker=True))
+    assert dep.cut_frames == 2
+    assert [u.timestamp for u in dep.push(_h264(SLICE, 10, 30, marker=True))] == [30]
+    assert dep.cut_frames == 2
+
+
+def test_a_frame_that_goes_on_from_a_whole_nal_unit_after_a_cut_is_not_counted() -> None:
+    """The frame in progress at :meth:`lose` goes on without its head when the next packet
+    begins a NAL unit at its RTP time; it is not counted as cut (the receiver judges what
+    is left). A frame a cut skips stays counted."""
+    dep = H264Depacketizer()
+    head, middle, _ = _fu_a(IDR, 8)
+    dep.push(_h264(SPS, 1, 10))
+    dep.lose()
+    assert dep.cut_frames == 1
+    assert [(u.timestamp, u.data) for u in dep.push(_h264(IDR, 3, 10, marker=True))] == [
+        (10, START_CODE + IDR)
+    ]
+    assert dep.cut_frames == 0
+    dep.lose()  # nothing in progress
+    dep.push(_h264(middle, 5, 20))  # frame 20 lost its head: skipped
+    assert dep.cut_frames == 1
+    dep.lose()  # a second gap inside the skipped frame
+    assert dep.push(_h264(head, 7, 20)) == []
+    assert dep.cut_frames == 1
+    dep.push(_h264(SPS, 8, 30))
+    dep.lose()
+    assert [u.timestamp for u in dep.push(_h264(SLICE, 10, 40, marker=True))] == [40]
+    assert dep.cut_frames == 2
+
+
+def test_a_cut_ends_a_fragment_in_progress() -> None:
+    """An end fragment after a cut never completes the NAL unit begun before it."""
+    dep = H264Depacketizer()
+    head, *_, tail = _fu_a(IDR, 5)
+    dep.push(_h264(head, 1, 10))
+    dep.lose()
+    out = dep.push(_h264(SPS, 2, 20)) + dep.push(_h264(tail, 3, 20, marker=True))
+    assert [u.data for u in out] == [START_CODE + SPS]
+
+
+@pytest.mark.parametrize("overflowed", [False, True], ids=["large-partial", "overflowed"])
+def test_a_cut_resets_the_size_bound(monkeypatch: pytest.MonkeyPatch, overflowed: bool) -> None:
+    """The frame after a cut counts its own bytes only: a partial frame near the bound, or
+    one already over it, does not drop it."""
+    monkeypatch.setattr(media, "MAX_ACCESS_UNIT", 64)
+    dep = H264Depacketizer()
+    dep.push(_h264(b"\x41" + b"p" * (70 if overflowed else 40), 1, 10))
+    dep.lose()
+    assert dep.cut_frames == (0 if overflowed else 1)  # an overflowed frame was dropped already
+    frame = b"\x09\xf0", b"\x41" + b"q" * 40
+    out = dep.push(_h264(frame[0], 2, 20)) + dep.push(_h264(frame[1], 3, 20, marker=True))
+    assert [u.data for u in out] == [START_CODE + frame[0] + START_CODE + frame[1]]

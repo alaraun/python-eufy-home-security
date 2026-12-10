@@ -14,7 +14,11 @@ from eufy_home_security.testing.rtc_media import (
     VIDEO_SSRC,
     FakeRtcMediaSender,
     annex_b,
+    exp_golomb,
+    h264_idr,
     h264_nal,
+    h264_pps,
+    h264_sps,
     keyframe,
 )
 
@@ -69,3 +73,14 @@ def test_the_slices_after_the_first_idr_ride_inside_its_seal() -> None:
     assert len(payloads) == 3
     opened_idr = AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, payloads[2][2:], None)
     assert payloads[2][:2] + opened_idr == annex_b(nals[2:])[4:]
+
+
+def test_h264_ids_are_exp_golomb_coded_by_hand() -> None:
+    """ue(v): 0 is ``1``, 7 is ``0001000``, 255 is eight zeros and ``100000000``; a stop bit
+    and zero bits fill the last byte."""
+    assert exp_golomb(0, 7, 0) == bytes([0b10001000, 0b11000000])
+    assert exp_golomb(255) == bytes([0b00000000, 0b10000000, 0b01000000])
+    assert h264_sps(1)[:5] == bytes([0x67, 0x42, 0x00, 0x1F, 0b01010000])
+    assert h264_pps(2, 1)[:2] == bytes([0x68, 0b01101010])
+    idr = h264_idr(3, size=10)
+    assert (len(idr), idr[:3]) == (11, bytes([0x65, 0b10001000, 0b00100100]))

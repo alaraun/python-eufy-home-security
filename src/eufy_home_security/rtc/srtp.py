@@ -5,9 +5,9 @@ A call keys SRTP through SDES with the SDP template's constant master key
 the in-frame encryption (:mod:`.frame_crypto`) carries the call's key. Session keys come
 from the RFC 3711 key derivation (key derivation rate 0); the rollover counter is estimated
 per SSRC (RFC 3711 appendix A) and moves only when a packet authenticates;
-:meth:`SrtpContext.receive` also says whether a packet is the newest of its SSRC (a
-duplicate or a late packet is not). Declared (eufy app); no media has been received from a
-device yet.
+:meth:`SrtpContext.receive` also gives a packet's extended index and says whether it is
+the newest of its SSRC (a duplicate or a late packet is not). Declared (eufy app); no
+media has been received from a device yet.
 """
 
 from __future__ import annotations
@@ -105,6 +105,8 @@ class ReceivedPacket(NamedTuple):
     newest: bool
     """Whether its extended index (rollover counter and sequence number) is above every
     earlier packet's of its SSRC: False for a duplicate or a late packet."""
+    extended_index: int
+    """Its extended index: the rollover counter and the sequence number (48 bits)."""
 
 
 class SrtpContext:
@@ -179,7 +181,7 @@ class SrtpContext:
             raise ProtocolError("SRTP packet failed authentication")
         index = roc * _SEQ_MOD + seq
         newest = self._advance(ssrc, roc, seq)
-        return ReceivedPacket(self._crypt(body, header, ssrc, index), newest)
+        return ReceivedPacket(self._crypt(body, header, ssrc, index), newest, index)
 
     def _advance(self, ssrc: int, roc: int, seq: int) -> bool:
         """Record an authenticated packet; returns whether it is its SSRC's newest."""

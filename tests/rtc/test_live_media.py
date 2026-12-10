@@ -10,15 +10,22 @@ from eufy_home_security.p2p.media import MediaFrame, MediaKind, VideoCodec
 from eufy_home_security.rtc.frame_crypto import MediaCipher
 from eufy_home_security.rtc.live_media import PARAMETER_SET_SCAN, RtcMediaReceiver
 from eufy_home_security.rtc.media import PayloadType, RtcpApp
+from eufy_home_security.rtc.reorder import REORDER_WINDOW
 from eufy_home_security.rtc.sdp import SDES_INLINE_KEY
-from eufy_home_security.rtc.srtp import SrtpContext
+from eufy_home_security.rtc.srtp import MAX_SSRCS, SrtpContext
 from eufy_home_security.testing.rtc_media import (
+    FIRST_SLICE,
     MEDIA_IV,
     MEDIA_KEY,
     VIDEO_SSRC,
     FakeRtcMediaSender,
     annex_b,
     delta_frame,
+    exp_golomb,
+    h264_idr,
+    h264_nal,
+    h264_pps,
+    h264_sps,
     hevc_nal,
     keyframe,
 )
@@ -26,24 +33,52 @@ from eufy_home_security.testing.rtc_media import (
 CODECS = [VideoCodec.HEVC, VideoCodec.H264]
 
 
-def receiver(*, key: bytes | None = MEDIA_KEY) -> RtcMediaReceiver:
+class Clock:
+    """A clock that moves only when a test moves it (a reorder gap never times out alone)."""
+
+    def __init__(self) -> None:
+        self.now = 50.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def receiver(*, key: bytes | None = MEDIA_KEY, clock: Clock | None = None) -> RtcMediaReceiver:
     cipher = None if key is None else MediaCipher(key, MEDIA_IV)
-    return RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), cipher)
+    return RtcMediaReceiver(
+        SrtpContext.from_inline(SDES_INLINE_KEY), cipher, clock=clock or Clock()
+    )
 
 
 def feed(rx: RtcMediaReceiver, datagrams: list[bytes]) -> list[MediaFrame]:
     return [frame for d in datagrams for frame in rx.feed(d)]
 
 
+def sei_nal(codec: VideoCodec, body: bytes = b"\x05\x01\x00\x80") -> bytes:
+    """A supplemental enhancement information NAL unit."""
+    return hevc_nal(39, body) if codec is VideoCodec.HEVC else h264_nal(6, body)
+
+
+def aud(codec: VideoCodec) -> bytes:
+    """An access unit delimiter: a frame led by one opens an access unit."""
+    return hevc_nal(35, b"\x50") if codec is VideoCodec.HEVC else h264_nal(9, b"\xf0")
+
+
+@pytest.mark.parametrize("head_lost", [False, True], ids=["whole", "head-lost"])
 @pytest.mark.parametrize("codec", CODECS)
-def test_frames_open_with_their_codec_from_the_first_keyframe(codec: VideoCodec) -> None:
+def test_frames_open_with_their_codec_from_the_first_keyframe(
+    codec: VideoCodec, head_lost: bool
+) -> None:
+    """The frame before the first keyframe is counted as dropped, also when its first
+    packet is missing (the cut drops it before it is a frame)."""
     tx, rx = FakeRtcMediaSender(codec), receiver()
-    before = delta_frame(codec, seed=1)
+    before = tx.access_unit(delta_frame(codec, size=3000, seed=1), 0)
+    assert len(before) > 2
     key = keyframe(codec, size=5000)
     after = delta_frame(codec, seed=2)
     frames = feed(
         rx,
-        tx.access_unit(before, 0) + tx.access_unit(key, 3000) + tx.access_unit(after, 6000),
+        before[head_lost:] + tx.access_unit(key, 3000) + tx.access_unit(after, 6000),
     )
     assert [f.is_keyframe for f in frames] == [True, False]
     assert all(f.kind is MediaKind.VIDEO and f.codec is codec for f in frames)
@@ -95,32 +130,63 @@ def test_a_keyframe_whose_tag_fails_drops_the_frames_until_the_next_keyframe() -
     ]
 
 
-def test_a_parameter_set_that_does_not_open_is_left_out() -> None:
-    codec = VideoCodec.H264
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_parameter_set_that_does_not_open_drops_its_keyframe(codec: VideoCodec) -> None:
     tx, rx = FakeRtcMediaSender(codec), receiver()
     nals = keyframe(codec)
     datagrams = tx.access_unit(nals, 0)
     rtp = bytearray(SrtpContext.from_inline(SDES_INLINE_KEY).unprotect(datagrams[0]))
     rtp[-1] ^= 1
     datagrams[0] = SrtpContext.from_inline(SDES_INLINE_KEY).protect(bytes(rtp))
-    assert [f.data for f in feed(rx, datagrams)] == [annex_b(nals[1:])]
-    assert rx.stats.parameter_sets_failed == 1
+    assert feed(rx, datagrams) == []
+    assert (rx.stats.parameter_sets_failed, rx.stats.keyframes_incomplete) == (1, 1)
 
 
-def test_an_hevc_keyframe_without_all_parameter_sets_is_dropped() -> None:
-    codec = VideoCodec.HEVC
+@pytest.mark.parametrize(("codec", "delivered"), [(VideoCodec.HEVC, 1), (VideoCodec.H264, 2)])
+def test_a_frame_a_loss_cuts_is_counted_when_the_next_parameter_set_fails(
+    codec: VideoCodec, delivered: int
+) -> None:
+    """The frame in progress at a loss is counted as dropped also when the packet after
+    the gap is a parameter set that does not open. The keyframe it belongs to is dropped
+    in H.265; in H.264 the SPS seen before takes its place."""
     tx, rx = FakeRtcMediaSender(codec), receiver()
+    first = tx.access_unit(keyframe(codec, seed=0), 0)
+    cut = tx.access_unit(delta_frame(codec, size=3000, seed=1), 3000)[:-1]
+    key = tx.access_unit(keyframe(codec, seed=2), 6000)
+    rtp = bytearray(SrtpContext.from_inline(SDES_INLINE_KEY).unprotect(key[0]))
+    rtp[-1] ^= 1
+    key[0] = SrtpContext.from_inline(SDES_INLINE_KEY).protect(bytes(rtp))
+    assert len(feed(rx, first + cut + key)) == delivered
+    stats = rx.stats
+    assert (stats.lost, stats.parameter_sets_failed) == (1, 1)
+    assert (stats.keyframes_incomplete, stats.dropped_before_keyframe) == (2 - delivered, 1)
+
+
+@pytest.mark.parametrize(
+    ("codec", "missing"),
+    [(VideoCodec.HEVC, {0}), (VideoCodec.H264, {0, 1}), (VideoCodec.H264, {1})],
+    ids=["hevc-no-vps", "h264-idr-only", "h264-no-pps"],
+)
+def test_a_keyframe_without_all_parameter_sets_is_dropped(
+    codec: VideoCodec, missing: set[int]
+) -> None:
+    """An H.265 keyframe needs its VPS, SPS and PPS in the frame, an H.264 one an SPS and a
+    PPS seen by then: a call's first keyframe without them (parameter sets sent out of
+    band) is dropped once the start hold ends, and the next complete one is delivered."""
+    clock = Clock()
+    tx, rx = FakeRtcMediaSender(codec), receiver(clock=clock)
     nals = keyframe(codec)
-    without_vps = nals[1:]
-    assert feed(rx, tx.access_unit(without_vps, 0)) == []
-    assert rx.stats.keyframes_incomplete == 1
-    assert len(feed(rx, tx.access_unit(nals, 3000))) == 1
+    without = [nal for n, nal in enumerate(nals) if n not in missing]
+    assert feed(rx, tx.access_unit(without, 0)) == []
+    clock.now += REORDER_WINDOW
+    assert [f.data for f in feed(rx, tx.access_unit(nals, 3000))] == [annex_b(nals)]
+    assert (rx.stats.keyframes_incomplete, rx.stats.lost) == (1, 0)
 
 
 def test_hevc_parameter_sets_count_only_in_the_first_kib() -> None:
     codec = VideoCodec.HEVC
-    tx, rx = FakeRtcMediaSender(codec), receiver()
-    sei = hevc_nal(39, b"s" * (PARAMETER_SET_SCAN - 8))
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    sei = sei_nal(codec, b"s" * (PARAMETER_SET_SCAN - 8))
     nals = keyframe(codec)
     late = [nals[0], sei, *nals[1:]]
     assert annex_b(late).index(annex_b(nals[1:2])) + 4 >= PARAMETER_SET_SCAN
@@ -130,11 +196,388 @@ def test_hevc_parameter_sets_count_only_in_the_first_kib() -> None:
     assert [f.data for f in feed(rx, tx.access_unit(early, 3000))] == [annex_b(early)]
 
 
-def test_an_h264_keyframe_needs_no_parameter_set_check() -> None:
+def test_h264_parameter_sets_count_anywhere_before_the_first_slice() -> None:
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    nals = keyframe(codec)
+    late = [sei_nal(codec, b"s" * PARAMETER_SET_SCAN), *nals]
+    assert [f.data for f in feed(rx, tx.access_unit(late, 0))] == [annex_b(late)]
+
+
+def sets_once(
+    codec: VideoCodec, frames: int, *, key: bytes | None = MEDIA_KEY, lose: int | None = None
+) -> tuple[RtcMediaReceiver, list[MediaFrame]]:
+    """``frames`` frames 3000 ticks apart, a keyframe every sixth; only the first keyframe
+    carries parameter sets. Frame ``lose`` loses its last packet."""
+    clock = Clock()
+    tx = FakeRtcMediaSender(codec, key=key)
+    rx = receiver(key=key, clock=clock)
+    sets = len(keyframe(codec)) - 1
+    out = []
+    for n in range(frames):
+        if n % 6:
+            nals = delta_frame(codec, size=3000, seed=n)
+        else:
+            nals = keyframe(codec, size=4000, seed=n)[0 if n == 0 else sets :]
+        unit = tx.access_unit(nals, 3000 * n)
+        out += feed(rx, unit[:-1] if n == lose else unit)
+        clock.now += 1.0  # past the window: a gap is given up at the next packet
+    return rx, out
+
+
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+@pytest.mark.parametrize("lose", [None, 8], ids=["whole", "loss"])
+def test_h264_parameter_sets_sent_once_serve_every_later_keyframe(
+    key: bytes | None, lose: int | None
+) -> None:
+    """An H.264 keyframe without an SPS and a PPS gets the last ones the call sent put in
+    front, also after a loss: every keyframe is delivered whole."""
+    codec = VideoCodec.H264
+    rx, frames = sets_once(codec, 18, key=key, lose=lose)
+    delivered = [n for n in range(18) if lose is None or not lose <= n < 12]
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (n % 6 == 0, 3000 * n // 90) for n in delivered
+    ]
+    keys = [(f.data, n) for f, n in zip(frames, delivered, strict=True) if f.is_keyframe]
+    assert [n for _, n in keys] == [0, 6, 12]
+    for data, n in keys:
+        assert data == annex_b(keyframe(codec, size=4000, seed=n))
+    assert (rx.stats.keyframes_incomplete, rx.stats.lost) == (0, int(lose is not None))
+    assert rx.stats.dropped_before_keyframe == (0 if lose is None else 4)
+
+
+def test_hevc_keyframes_need_their_own_parameter_sets() -> None:
+    """An H.265 keyframe is judged on its own sets: those of an earlier keyframe do not
+    count."""
+    rx, frames = sets_once(VideoCodec.HEVC, 18)
+    assert [f.timestamp_ms for f in frames] == [3000 * n // 90 for n in range(6)]
+    assert (rx.stats.keyframes_incomplete, rx.stats.dropped_before_keyframe) == (2, 10)
+
+
+@pytest.mark.parametrize(
+    ("later", "expected"),
+    [
+        ([5], [7, 8, 5]),
+        ([9, 5], [9, 7, 8, 5]),
+        ([6, 5], [6, 7, 8, 5]),
+        ([-7, 5], [-7, 8, 5]),
+        ([-8, 5], [7, -8, 5]),
+    ],
+    ids=["idr-only", "delimiter-led", "sei-led", "own-sps", "own-pps"],
+)
+def test_remembered_h264_parameter_sets_go_before_the_first_slice(
+    later: list[int], expected: list[int]
+) -> None:
+    """The sets a keyframe lacks go in front of its first slice (an SPS also before its own
+    PPS), after a delimiter or an SEI; a set the keyframe carries is kept and remembered
+    (replacing the one of its id)."""
+    codec = VideoCodec.H264
+    first = keyframe(codec, size=500, seed=1)
+    idr = first[2]
+    nal = {
+        7: first[0],
+        8: first[1],
+        -7: h264_sps(0, b"sps2" + bytes(range(1, 30))),
+        -8: h264_pps(0, 0, b"pps2" + bytes(range(30, 45))),
+        9: aud(codec),
+        6: sei_nal(codec),
+        5: idr,
+    }
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    sent = [
+        tx.access_unit(first, 0),
+        tx.access_unit([nal[k] for k in later], 3000),
+        tx.access_unit([idr], 6000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    remembered = [nal[-7] if -7 in later else first[0], nal[-8] if -8 in later else first[1]]
+    assert [f.data for f in frames] == [
+        annex_b(first),
+        annex_b([nal[k] for k in expected]),
+        annex_b([*remembered, idr]),
+    ]
+
+
+def test_h264_parameter_sets_outside_a_keyframe_are_remembered() -> None:
+    """Sets carried by a frame of their own, or in front of a delta frame, serve the next
+    keyframe; the last one of an id wins."""
+    codec = VideoCodec.H264
+    first = keyframe(codec, size=500, seed=1)
+    sps2 = h264_sps(0, b"sps2" + bytes(range(1, 30)))
+    pps2 = h264_pps(0, 0, b"pps2" + bytes(range(30, 45)))
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    sent = [
+        tx.access_unit(first, 0),
+        tx.access_unit([sps2, *delta_frame(codec)], 3000),
+        tx.access_unit([pps2], 6000),
+        tx.access_unit([first[2]], 9000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert frames[-1].data == annex_b([sps2, pps2, first[2]])
+    assert frames[-1].is_keyframe
+
+
+def test_h264_sets_remembered_behind_the_last_frame_serve_the_restarted_stream() -> None:
+    """Sets that come as their own frame behind the last frame's RTP time (a sender's
+    restart) are remembered although the frame is dropped: the keyframe that restarts the
+    clock gets them, not the sets of before."""
     codec = VideoCodec.H264
     tx, rx = FakeRtcMediaSender(codec), receiver()
-    nals = keyframe(codec)
-    assert [f.data for f in feed(rx, tx.access_unit(nals[2:], 0))] == [annex_b(nals[2:])]
+    before = [tx.access_unit(keyframe(codec, size=500), 0)] + [
+        tx.access_unit(delta_frame(codec, seed=n), 3000 * n) for n in range(1, 4)
+    ]
+    sps2 = h264_sps(0, b"sps2" + bytes(range(1, 30)))
+    pps2 = h264_pps(0, 0, b"pps2" + bytes(range(30, 45)))
+    idr = h264_idr(size=500, seed=5)
+    sent = [*before, tx.access_unit([sps2, pps2], 1500), tx.access_unit([idr], 4500)]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert len(frames) == 5
+    assert frames[-1].is_keyframe
+    assert frames[-1].data == annex_b([sps2, pps2, idr])
+    assert (rx.stats.frames_behind, rx.stats.clock_restarts) == (1, 1)
+
+
+TWO_PPS = [h264_sps(0), h264_pps(0, 0), h264_pps(1, 0)]
+TWO_SPS = [h264_sps(0), h264_sps(1), h264_pps(0, 0), h264_pps(1, 1)]
+
+
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+@pytest.mark.parametrize(
+    ("first", "own", "pps_id", "expected"),
+    [
+        (TWO_PPS, [], 0, [TWO_PPS[0], TWO_PPS[1]]),
+        (TWO_PPS, [], 1, [TWO_PPS[0], TWO_PPS[2]]),
+        (TWO_SPS, [], 0, [TWO_SPS[0], TWO_SPS[2]]),
+        (TWO_SPS, [], 1, [TWO_SPS[1], TWO_SPS[3]]),
+        (TWO_PPS, [TWO_PPS[2]], 0, [TWO_PPS[0], TWO_PPS[2], TWO_PPS[1]]),
+        (TWO_SPS, [TWO_SPS[1]], 0, [TWO_SPS[1], TWO_SPS[0], TWO_SPS[2]]),
+    ],
+    ids=["two-pps-0", "two-pps-1", "two-sps-0", "two-sps-1", "own-pps-1", "own-sps-1"],
+)
+def test_an_h264_keyframe_gets_the_sets_its_first_slice_references(
+    key: bytes | None, first: list[bytes], own: list[bytes], pps_id: int, expected: list[bytes]
+) -> None:
+    """Sets are remembered by id: a keyframe gets the PPS its first slice names and the
+    SPS that PPS names, not the last of each type; a set it carries of another id does not
+    stand in for them (the missing ones go before its first slice, an SPS before any PPS)."""
+    codec = VideoCodec.H264
+    opening = [*first, h264_idr(size=500)]
+    idr = h264_idr(pps_id, size=500, seed=3)
+    tx, rx = FakeRtcMediaSender(codec, key=key), receiver(key=key)
+    sent = [tx.access_unit(opening, 0), tx.access_unit([*own, idr], 3000)]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.data for f in frames] == [annex_b(opening), annex_b([*expected, idr])]
+
+
+@pytest.mark.parametrize(
+    ("sets", "pps_id"),
+    [([], 2), ([h264_pps(3, 4)], 3)],
+    ids=["pps-not-received", "its-sps-not-received"],
+)
+def test_an_h264_keyframe_whose_referenced_sets_were_not_received_is_dropped(
+    sets: list[bytes], pps_id: int
+) -> None:
+    """A keyframe whose slice names a PPS never received, or a PPS whose SPS was never
+    received, is dropped with the frames after it until the next keyframe."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    sent = [
+        tx.access_unit(keyframe(codec, size=500), 0),
+        tx.access_unit([*sets, h264_idr(pps_id, size=500, seed=1)], 3000),
+        tx.access_unit(delta_frame(codec), 6000),
+        tx.access_unit([h264_idr(size=500, seed=2)], 9000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.timestamp_ms for f in frames] == [0, 100]
+    assert (rx.stats.keyframes_incomplete, rx.stats.dropped_before_keyframe) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("sps_id", "pps_id", "kept"),
+    [(31, 255, True), (32, 0, False), (0, 256, False)],
+    ids=["largest", "sps-32", "pps-256"],
+)
+def test_h264_set_ids_are_bounded(sps_id: int, pps_id: int, kept: bool) -> None:
+    """SPS ids run to 31 and PPS ids to 255: a set with a larger id is not remembered."""
+    codec = VideoCodec.H264
+    sps, pps = h264_sps(sps_id), h264_pps(pps_id, sps_id)
+    idr = h264_idr(pps_id, size=500, seed=1)
+    first = keyframe(codec, size=500)
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    sent = [
+        tx.access_unit(first, 0),
+        tx.access_unit([sps, pps], 1500),
+        tx.access_unit([idr], 3000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.data for f in frames] == [
+        annex_b(first),
+        annex_b([sps, pps]),
+        *([annex_b([sps, pps, idr])] if kept else []),
+    ]
+    assert rx.stats.keyframes_incomplete == int(not kept)
+
+
+@pytest.mark.parametrize(
+    "idr",
+    [
+        h264_nal(5, bytes([FIRST_SLICE]) + bytes(40)),
+        h264_nal(5, bytes([FIRST_SLICE, 0x01])),
+    ],
+    ids=["no-stop-bit", "cut-short"],
+)
+def test_an_h264_keyframe_whose_slice_header_does_not_parse_is_dropped(idr: bytes) -> None:
+    """A first slice whose PPS id does not parse names no sets: the keyframe is dropped."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    sent = [
+        tx.access_unit(keyframe(codec, size=500), 0),
+        tx.access_unit([idr], 3000),
+        tx.access_unit([h264_idr(size=500, seed=2)], 6000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.timestamp_ms for f in frames] == [0, 66]
+    assert rx.stats.keyframes_incomplete == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [h264_nal(7, b"\x42\x00\x1f"), h264_nal(7, b"\x42\x00\x1f" + bytes(30)), h264_nal(8, b"")],
+    ids=["sps-without-id", "sps-id-without-stop", "pps-empty"],
+)
+def test_an_h264_set_that_does_not_parse_is_not_remembered(bad: bytes) -> None:
+    """A set whose ids do not parse is passed on but not remembered: the sets of before
+    stay."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    first = keyframe(codec, size=500)
+    idr = h264_idr(size=500, seed=2)
+    sent = [
+        tx.access_unit(first, 0),
+        tx.access_unit([bad, *delta_frame(codec)], 3000),
+        tx.access_unit([idr], 6000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.data for f in frames] == [
+        annex_b(first),
+        annex_b([bad, *delta_frame(codec)]),
+        annex_b([*first[:2], idr]),
+    ]
+
+
+@pytest.mark.parametrize("kind", [7, 8], ids=["sps", "pps"])
+@pytest.mark.parametrize(("size", "kept"), [(1024, True), (1025, False)], ids=["1-kib", "over"])
+def test_an_h264_set_larger_than_the_bound_is_not_remembered(
+    kind: int, size: int, kept: bool
+) -> None:
+    """A set over 1 KiB is passed on but not remembered, like one that does not parse: the
+    sets of before stay."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    first = keyframe(codec, size=500)
+    ids = h264_sps(0, b"") if kind == 7 else h264_pps(0, 0, b"")
+    big = ids + bytes(i % 251 + 1 for i in range(size - len(ids)))
+    idr = h264_idr(size=500, seed=2)
+    sent = [
+        tx.access_unit(first, 0),
+        tx.access_unit([big, *delta_frame(codec)], 3000),
+        tx.access_unit([idr], 6000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert len(big) == size
+    assert frames[1].data == annex_b([big, *delta_frame(codec)])
+    sets = list(first[:2])
+    if kept:
+        sets[kind - 7] = big
+    assert frames[-1].data == annex_b([*sets, idr])
+
+
+def test_an_h264_keyframe_whose_frame_num_runs_past_the_id_bytes_is_delivered() -> None:
+    """Only a slice header's first three values are read: an IDR whose zero ``frame_num``
+    bits run to the end of the bytes ids are read from gets the remembered sets."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    first = keyframe(codec, size=500)
+    # first_mb_in_slice 0, slice_type 7, pps_id 0, 16 zero bits of frame_num, idr_pic_id 0
+    idr = h264_nal(5, bytes([0b1_0001000, 0b1_0000000, 0, 0b01_000000]) + bytes(range(1, 200)))
+    sent = [tx.access_unit(first, 0), tx.access_unit([idr], 3000)]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.data for f in frames] == [annex_b(first), annex_b([*first[:2], idr])]
+
+
+def test_an_h264_id_that_ends_at_the_last_byte_parses() -> None:
+    """A PPS whose ids fill its one byte exactly (no stop bit) is remembered."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    first = keyframe(codec, size=500)
+    sps7, pps = h264_sps(7), h264_nal(8, bytes([0b1_0001000]))  # PPS 0 naming SPS 7
+    idr = h264_idr(size=500, seed=2)
+    sent = [
+        tx.access_unit(first, 0),
+        tx.access_unit([sps7, pps], 3000),
+        tx.access_unit([idr], 6000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert frames[-1].data == annex_b([sps7, pps, idr])
+
+
+def not_first(codec: VideoCodec, size: int) -> bytes:
+    """An IDR slice that does not begin the picture (its first bit after the header clear;
+    in H.264 ``first_mb_in_slice`` 1, naming PPS 0)."""
+    if codec is VideoCodec.H264:
+        header = exp_golomb(1, 7, 0)
+        return h264_nal(5, header + bytes(i % 251 + 1 for i in range(len(header), size)))
+    return hevc_nal(19, bytes([0x40]) + bytes(i % 251 + 1 for i in range(1, size)))
+
+
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_keyframe_whose_first_slice_does_not_begin_the_picture_is_dropped(
+    codec: VideoCodec, key: bytes | None
+) -> None:
+    """A keyframe whose first slice is not the picture's first (H.264
+    ``first_mb_in_slice`` not 0, H.265 ``first_slice_segment_in_pic_flag`` 0) is dropped
+    with the frames after it until the next keyframe."""
+    tx, rx = FakeRtcMediaSender(codec, key=key), receiver(key=key)
+    nals = keyframe(codec, size=500)
+    headless = [*nals[:-1], not_first(codec, 500)]
+    sent = [
+        tx.access_unit(nals, 0),
+        tx.access_unit(headless, 3000),
+        tx.access_unit(delta_frame(codec), 6000),
+        tx.access_unit(nals, 9000),
+    ]
+    frames = feed(rx, [d for unit in sent for d in unit])
+    assert [f.timestamp_ms for f in frames] == [0, 100]
+    assert (rx.stats.keyframes_incomplete, rx.stats.dropped_before_keyframe) == (1, 1)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_keyframe_whose_first_slice_is_lost_behind_a_gap_is_dropped(codec: VideoCodec) -> None:
+    """A two-slice keyframe whose packets up to its second slice are lost (the gap ends
+    a frame, the next packet begins a NAL unit) is not delivered headless."""
+    clock = Clock()
+    tx = FakeRtcMediaSender(codec, key=None)
+    two = [*keyframe(codec, size=3000, seed=2), not_first(codec, 500)]
+    units = [
+        tx.access_unit(keyframe(codec, size=500), 0),
+        tx.access_unit(delta_frame(codec, seed=1), 3000),
+        tx.access_unit(two, 6000),
+        tx.access_unit(delta_frame(codec, seed=3), 9000),
+        tx.access_unit(keyframe(codec, size=500, seed=4), 12000),
+    ]
+    assert len(units[2]) > 3
+    rx = receiver(key=None, clock=clock)
+    frames = []
+    for n, unit in enumerate(units):
+        frames += feed(rx, unit[-1:] if n == 2 else unit)
+        clock.now += 1.0
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (True, 0),
+        (False, 33),
+        (True, 133),
+    ]
+    assert (rx.stats.lost, rx.stats.keyframes_incomplete) == (len(units[2]) - 1, 1)
 
 
 def test_packets_that_do_not_authenticate_or_are_not_video_are_counted_and_dropped() -> None:
@@ -196,7 +639,7 @@ def test_a_keyframe_behind_the_last_frame_restarts_the_clock(
         tx = FakeRtcMediaSender(codec, ssrc=VIDEO_SSRC + 1, sequence=40)
     after = feed(
         rx,
-        tx.access_unit(delta_frame(codec, seed=1), 4_500)
+        tx.access_unit([aud(codec), *delta_frame(codec, seed=1)], 4_500)
         + tx.access_unit(keyframe(codec, seed=1), 9_000)
         + tx.access_unit(delta_frame(codec, seed=2), 12_000),
     )
@@ -225,9 +668,9 @@ def test_a_keyframe_behind_that_does_not_open_leaves_the_clock() -> None:
 
 
 @pytest.mark.parametrize("codec", CODECS)
-def test_duplicate_and_late_packets_are_dropped(codec: VideoCodec) -> None:
-    """A packet no newer than the last of its SSRC is lost, not depacketized again: no
-    frame twice, none behind the last."""
+def test_duplicate_packets_are_dropped_and_reordered_ones_put_back(codec: VideoCodec) -> None:
+    """A packet already taken is not depacketized again; one that arrives after a later
+    packet is put back in place: every frame once, in order."""
     tx = FakeRtcMediaSender(codec)
     units = [tx.access_unit(keyframe(codec), 0)] + [
         tx.access_unit(delta_frame(codec, 500, i), 3000 * (i + 1)) for i in range(4)
@@ -236,8 +679,274 @@ def test_duplicate_and_late_packets_are_dropped(codec: VideoCodec) -> None:
     late, next_ = flat.index(units[2][0]), flat.index(units[3][0])
     wire = [*flat[:late], flat[late - 1], flat[next_], flat[late], flat[late], *flat[next_ + 1 :]]
     rx = receiver()
-    assert [f.timestamp_ms for f in feed(rx, wire)] == [0, 33, 100, 133]
-    assert rx.stats.late == 3
+    assert [f.timestamp_ms for f in feed(rx, wire)] == [0, 33, 66, 100, 133]
+    assert (rx.stats.late, rx.stats.reordered, rx.stats.lost) == (2, 1, 0)
+
+
+def gop(
+    tx: FakeRtcMediaSender, start: int, deltas: int, delta_size: int = 800
+) -> list[list[bytes]]:
+    """A keyframe at frame ``start`` and ``deltas`` frames after it, 3000 ticks apart."""
+    codec = tx.codec
+    return [tx.access_unit(keyframe(codec, size=4000, seed=start), 3000 * start)] + [
+        tx.access_unit(delta_frame(codec, delta_size, start + i), 3000 * (start + i))
+        for i in range(1, deltas + 1)
+    ]
+
+
+@pytest.mark.parametrize("codec", CODECS)
+@pytest.mark.parametrize("shift", [1, 2, 5])
+def test_packets_reordered_on_the_path_give_the_frames_sent(codec: VideoCodec, shift: int) -> None:
+    """Each packet ``shift`` places late (keyframe fragments included): the same frames as
+    the packets in order."""
+    tx = FakeRtcMediaSender(codec)
+    flat = [d for unit in gop(tx, 0, 6) for d in unit]
+    assert len(flat) > 8  # the keyframe is fragmented
+    wire = list(flat)
+    for at in range(1, len(flat) - shift, shift + 2):
+        wire.insert(at + shift, wire.pop(at))
+    assert sorted(wire) == sorted(flat)
+    assert wire != flat
+    rx = receiver()
+    frames = feed(rx, wire)
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [(True, 0)] + [
+        (False, 33 * i + i // 3) for i in range(1, 7)
+    ]
+    assert frames[0].data == annex_b(keyframe(codec, size=4000, seed=0))
+    assert rx.stats.reordered > 0
+    assert (rx.stats.late, rx.stats.lost) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("codec", "cut", "delivered", "incomplete", "dropped"),
+    [
+        *[
+            (codec, cut, [0, 3, 4, 5, 6, 7], 0, 2)  # 1 cut (in progress), 2 waits
+            for codec in CODECS
+            for cut in ("delta-first", "delta-tail")
+        ],
+        (VideoCodec.HEVC, "keyframe-first", [0, 1, 2, 6, 7], 1, 2),  # 3 without its VPS
+        (VideoCodec.HEVC, "keyframe-head", [0, 1, 2, 6, 7], 1, 2),  # 3's rest without sets
+        (VideoCodec.H264, "keyframe-first", list(range(8)), 0, 0),  # SPS remembered
+        (VideoCodec.H264, "keyframe-head", list(range(8)), 0, 0),  # PPS remembered
+        *[(codec, "keyframe-tail", [0, 1, 2, 6, 7], 0, 3) for codec in CODECS],  # 3 cut
+    ],
+)
+def test_a_lost_packet_drops_its_frame_and_waits_for_the_next_keyframe(
+    codec: VideoCodec, cut: str, delivered: list[int], incomplete: int, dropped: int
+) -> None:
+    """A gap not filled within the reorder window loses the frame it cuts and the frames
+    after it up to the next keyframe, which delivers again whole. A keyframe that loses
+    only parameter sets in front of its first slice is delivered when they are remembered
+    (H.264). Each dropped frame is counted once."""
+    clock = Clock()
+    tx = FakeRtcMediaSender(codec)
+    units = gop(tx, 0, 2, 3000) + gop(tx, 3, 2, 3000) + gop(tx, 6, 1, 3000)  # keys: 0, 3, 6
+    assert len(units[1]) > 2
+    lost = {
+        "delta-first": units[1][0],
+        "delta-tail": units[1][-1],
+        "keyframe-first": units[3][0],
+        "keyframe-head": units[3][1],
+        "keyframe-tail": units[3][-1],
+    }
+    rx = receiver(clock=clock)
+    frames = []
+    for unit in units:
+        frames += feed(rx, [d for d in unit if d is not lost[cut]])
+        clock.now += 1.0  # past the window: a gap is given up at the next packet
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (n % 3 == 0, 3000 * n // 90) for n in delivered
+    ]
+    for f, n in zip(frames, delivered, strict=True):
+        if f.is_keyframe:
+            assert f.data == annex_b(keyframe(codec, size=4000, seed=n))
+    stats = rx.stats
+    assert (stats.lost, stats.late, stats.keyframes_incomplete) == (1, 0, incomplete)
+    assert stats.dropped_before_keyframe == dropped
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_the_first_packets_swapped_give_an_intact_first_keyframe(codec: VideoCodec) -> None:
+    """A packet behind the SSRC's first one is taken while the first does not open an
+    access unit: the call's first keyframe is delivered whole, with no wait."""
+    tx = FakeRtcMediaSender(codec)
+    flat = [d for unit in gop(tx, 0, 2) + gop(tx, 3, 1) for d in unit]
+    frames = feed(receiver(), [flat[1], flat[0], *flat[2:]])
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (True, 0),
+        (False, 33),
+        (False, 66),
+        (True, 100),
+        (False, 133),
+    ]
+    assert frames[0].data == annex_b(keyframe(codec, size=4000, seed=0))
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_first_keyframe_without_its_first_packet_is_not_delivered(codec: VideoCodec) -> None:
+    """A call whose first packet never arrives starts at the next complete keyframe; the
+    cut one (no parameter sets in front) is dropped."""
+    tx = FakeRtcMediaSender(codec)
+    flat = [d for unit in gop(tx, 0, 2) + gop(tx, 3, 1) for d in unit]
+    rx = receiver()
+    frames = feed(rx, flat[1:])
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [(True, 0), (False, 33)]
+    assert frames[0].data == annex_b(keyframe(codec, size=4000, seed=3))
+    assert (rx.stats.keyframes_incomplete, rx.stats.late, rx.stats.lost) == (1, 0, 0)
+
+
+def led_keyframe(codec: VideoCodec, lead: str, seed: int) -> list[bytes]:
+    """A keyframe whose first NAL unit is an SEI (``sei``) or its PPS (``pps``)."""
+    nals = keyframe(codec, size=4000, seed=seed)
+    if lead == "sei":
+        return [sei_nal(codec), *nals]
+    return [nals[1], nals[0], *nals[2:]]
+
+
+FRAME_GAP = 1 / 32  # seconds between two frames' arrivals (exact in binary)
+
+
+def live(
+    codec: VideoCodec, lead: str, frames: int, *, lose: int | None = None
+) -> tuple[RtcMediaReceiver, list[MediaFrame]]:
+    """``frames`` frames, a keyframe of ``lead`` every third, arriving ``FRAME_GAP`` apart;
+    frame ``lose`` never arrives."""
+    clock = Clock()
+    tx = FakeRtcMediaSender(codec, key=None)
+    rx = receiver(key=None, clock=clock)
+    out = []
+    for n in range(frames):
+        nals = led_keyframe(codec, lead, n) if n % 3 == 0 else delta_frame(codec, seed=n)
+        unit = tx.access_unit(nals, 3000 * n)
+        if n != lose:
+            out += feed(rx, unit)
+        clock.now += FRAME_GAP
+    return rx, out
+
+
+@pytest.mark.parametrize(
+    ("codec", "lead"),
+    [(VideoCodec.HEVC, "sei"), (VideoCodec.H264, "sei"), (VideoCodec.H264, "pps")],
+)
+def test_a_first_keyframe_led_by_another_nal_unit_is_delivered_after_the_hold(
+    codec: VideoCodec, lead: str
+) -> None:
+    """A keyframe whose first NAL unit opens no access unit ends the start hold at the
+    reorder window and is delivered: the call starts at its first keyframe."""
+    assert FRAME_GAP * 3 < REORDER_WINDOW < FRAME_GAP * 4
+    rx, frames = live(codec, lead, 7)
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (n % 3 == 0, 3000 * n // 90) for n in range(7)
+    ]
+    assert frames[0].data == annex_b(led_keyframe(codec, lead, 0))
+    assert (rx.stats.dropped_before_keyframe, rx.stats.keyframes_incomplete) == (0, 0)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_keyframe_led_by_an_sei_survives_a_loss_before_it(codec: VideoCodec) -> None:
+    """The gap before it is given up at the window; the keyframe begins with a whole NAL
+    unit and carries its parameter sets, so it is delivered."""
+    rx, frames = live(codec, "sei", 11, lose=5)  # frame 10 arrives past the window
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (n % 3 == 0, 3000 * n // 90) for n in (0, 1, 2, 3, 4, 6, 7, 8, 9, 10)
+    ]
+    assert frames[5].data == annex_b(led_keyframe(codec, "sei", 6))
+    assert (rx.stats.lost, rx.stats.dropped_before_keyframe) == (1, 0)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_complete_keyframe_behind_a_gap_is_delivered_at_once(codec: VideoCodec) -> None:
+    """Without waiting the reorder window: the frames behind the lost one are of no use
+    before the keyframe, and the keyframe needs none of them."""
+    tx = FakeRtcMediaSender(codec)
+    units = gop(tx, 0, 2) + gop(tx, 3, 1)
+    rx = receiver()  # the clock stands still: no window passes
+    frames = feed(rx, [d for unit in units for d in unit if d is not units[2][0]])
+    assert [(f.is_keyframe, f.timestamp_ms) for f in frames] == [
+        (True, 0),
+        (False, 33),
+        (True, 100),
+        (False, 133),
+    ]
+    assert frames[2].data == annex_b(keyframe(codec, size=4000, seed=3))
+    assert rx.stats.lost == 1
+
+
+@pytest.mark.parametrize("led", [False, True], ids=["slice-first", "delimiter-first"])
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_lost_packet_is_waited_for_within_the_window(codec: VideoCodec, led: bool) -> None:
+    """A gap that fills before the window ends loses nothing; frames behind it are held,
+    also a complete frame that opens an access unit (only a keyframe goes out at once)."""
+    clock = Clock()
+    tx = FakeRtcMediaSender(codec, key=None)
+    head = [aud(codec)] if led else []
+    units = [tx.access_unit(keyframe(codec), 0)] + [
+        tx.access_unit([*head, *delta_frame(codec, seed=n)], 3000 * n) for n in range(1, 5)
+    ]
+    flat = [d for unit in units for d in unit]
+    rx = receiver(key=None, clock=clock)
+    missing = flat.index(units[3][-1])  # frame 3's slice
+    first = feed(rx, flat[:missing] + flat[missing + 1 :])
+    assert [f.timestamp_ms for f in first] == [0, 33, 66]
+    clock.now += 0.05
+    assert [f.timestamp_ms for f in feed(rx, [flat[missing]])] == [100, 133]
+    assert (rx.stats.lost, rx.stats.reordered) == (0, 1)
+
+
+def test_a_gap_is_given_up_by_the_receivers_clock() -> None:
+    """The window runs on the clock the receiver was given."""
+    clock = Clock()
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
+    units = gop(tx, 0, 4)
+    rx = receiver(key=None, clock=clock)
+    assert len(feed(rx, units[0] + units[1] + units[3])) == 2  # frame 2 missing
+    clock.now += REORDER_WINDOW
+    assert feed(rx, units[4]) == []  # behind the given-up gap: waits for a keyframe
+    assert (rx.stats.lost, rx.stats.dropped_before_keyframe) == (1, 2)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_keyframe_after_a_cut_frame_carries_nothing_of_it(codec: VideoCodec) -> None:
+    clock = Clock()
+    tx = FakeRtcMediaSender(codec)
+    units = [tx.access_unit(keyframe(codec, size=4000, seed=n), 3000 * n) for n in range(3)]
+    units.append(tx.access_unit(delta_frame(codec), 9000))  # its arrival gives the gap up
+    rx = receiver(clock=clock)
+    frames = []
+    for unit in units:
+        frames += feed(rx, [d for d in unit if d is not units[1][-1]])
+        clock.now += 1.0
+    assert [f.data for f in frames] == [
+        annex_b(keyframe(codec, size=4000, seed=0)),
+        annex_b(keyframe(codec, size=4000, seed=2)),
+        annex_b(delta_frame(codec)),
+    ]
+
+
+def test_the_order_is_kept_for_the_most_recent_ssrcs_only() -> None:
+    """At most ``MAX_SSRCS`` video SSRCs are ordered; the least recently used goes first."""
+    codec = VideoCodec.H264
+    senders = [FakeRtcMediaSender(codec, ssrc=VIDEO_SSRC + n) for n in range(MAX_SSRCS + 2)]
+    rx = receiver()
+    for n, tx in enumerate(senders):
+        feed(rx, tx.access_unit(keyframe(codec, seed=n), 3000 * n))
+        feed(rx, senders[0].access_unit(delta_frame(codec, seed=n), 3000 * n + 1))
+        if n == 0:
+            first = rx._order[VIDEO_SSRC]
+    assert len(rx._order) == MAX_SSRCS
+    assert rx._order[VIDEO_SSRC] is first  # used last of all: kept throughout
+    assert VIDEO_SSRC + 1 not in rx._order
+    assert VIDEO_SSRC + MAX_SSRCS + 1 in rx._order
+
+
+def test_audio_packets_are_counted_without_waiting_for_order() -> None:
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    audio = [tx.packet(PayloadType.AUDIO, b"aac", 960 * i, marker=True) for i in range(4)]
+    assert feed(rx, [audio[0], audio[3], audio[2]]) == []
+    assert rx.stats.audio == 3
+    assert (rx.stats.late, rx.stats.reordered, rx.stats.lost) == (0, 0, 0)
 
 
 @pytest.mark.parametrize("codec", CODECS)
@@ -255,7 +964,7 @@ def test_a_keyframe_without_an_idr_w_radl_passes_clear_and_ends_the_wait() -> No
     """A CRA keyframe (no IDR the cipher opens) is delivered as received."""
     codec = VideoCodec.HEVC
     tx, rx = FakeRtcMediaSender(codec), receiver()
-    nals = [*keyframe(codec)[:3], hevc_nal(21, b"cra" * 300)]
+    nals = [*keyframe(codec)[:3], hevc_nal(21, bytes([FIRST_SLICE]) + b"cra" * 300)]
     clear = FakeRtcMediaSender(codec, key=None)
     payloads = [*tx.wire_nals(nals[:3]), nals[3]]  # parameter sets sealed, the CRA clear
     datagrams = [
@@ -279,11 +988,24 @@ def test_large_frames_cross_several_packets_in_both_codecs() -> None:
         assert [f.data for f in feed(rx, datagrams)] == [annex_b(nals)]
 
 
-def test_a_two_slice_keyframe_opens_as_one_unit() -> None:
-    codec = VideoCodec.HEVC
-    tx, rx = FakeRtcMediaSender(codec), receiver()
-    nals = [*keyframe(codec, size=900), hevc_nal(19, b"second slice" * 40)]
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_two_slice_keyframe_is_delivered_whole(codec: VideoCodec, key: bytes | None) -> None:
+    """Sealed, both slices open as one unit; the second slice, which does not begin the
+    picture, is not taken for the first."""
+    tx, rx = FakeRtcMediaSender(codec, key=key), receiver(key=key)
+    nals = [*keyframe(codec, size=900), not_first(codec, 480)]
     assert [f.data for f in feed(rx, tx.access_unit(nals, 0))] == [annex_b(nals)]
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_keyframe_whose_first_slice_is_only_its_header_is_dropped(codec: VideoCodec) -> None:
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    nals = keyframe(codec)
+    bare = [*nals[:-1], nals[-1][: 2 if codec is VideoCodec.HEVC else 1]]
+    assert feed(rx, tx.access_unit(bare, 0)) == []
+    assert rx.stats.keyframes_incomplete == 1
+    assert len(feed(rx, tx.access_unit(nals, 3000))) == 1
 
 
 def test_a_truncated_rtp_payload_after_srtp_is_malformed() -> None:
