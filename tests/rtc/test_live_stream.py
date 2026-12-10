@@ -283,3 +283,120 @@ async def test_a_cancel_of_the_closer_during_aclose_reaches_it() -> None:
     await asyncio.wait({closer})
     assert client.closed
     assert closer.cancelled()
+
+
+async def test_a_keyframe_tap_sees_the_keyframes_from_now_on_beside_the_reader() -> None:
+    """A tap gets the stream's video keyframes that arrive while it is open, and the
+    reader still gets every frame; leaving the tap lets it go."""
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    async with asyncio.timeout(5):
+        live = stream(client, Stops())
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=1), 0))
+        await anext(live)
+        with live.keyframes() as tap:
+            await send(device, tx.access_unit(delta_frame(VideoCodec.H264), 3000))
+            await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=2), 6000))
+            tapped = await anext(tap)
+        assert not live._taps
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=3), 9000))
+        read = [await anext(live) for _ in range(3)]
+        with pytest.raises(StopAsyncIteration):
+            await anext(tap)
+        await live.aclose()
+    assert tapped.data == annex_b(keyframe(VideoCodec.H264, seed=2))
+    assert [f.data for f in read] == [
+        annex_b(delta_frame(VideoCodec.H264)),
+        annex_b(keyframe(VideoCodec.H264, seed=2)),
+        annex_b(keyframe(VideoCodec.H264, seed=3)),
+    ]
+
+
+async def test_a_keyframe_tap_sees_keyframes_the_reader_falls_behind_on() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    async with asyncio.timeout(5):
+        live = stream(client, Stops(), queue=1)
+        with live.keyframes() as tap:
+            await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=1), 0))
+            await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=2), 3000))
+            tapped = [await anext(tap), await anext(tap)]
+        await live.aclose()
+    assert [f.data for f in tapped] == [
+        annex_b(keyframe(VideoCodec.H264, seed=1)),
+        annex_b(keyframe(VideoCodec.H264, seed=2)),
+    ]
+    assert live.dropped == 1
+
+
+@pytest.mark.parametrize("end", ["closed", "lost"])
+async def test_a_keyframe_tap_ends_with_its_stream(end: str) -> None:
+    client, device = pair()
+    live = stream(client, Stops())
+    async with asyncio.timeout(5):
+        with live.keyframes() as tap:
+            waiting = asyncio.ensure_future(anext(tap))
+            await asyncio.sleep(0.01)
+            if end == "closed":
+                await live.aclose()
+            else:
+                await device.close()
+            with pytest.raises(StopAsyncIteration):
+                await waiting
+        await live.aclose()
+
+
+async def test_a_left_keyframe_tap_ends_with_keyframes_still_queued() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops())
+    async with asyncio.timeout(5):
+        with live.keyframes() as tap:
+            await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=1), 0))
+            while not tap._frames:
+                await asyncio.sleep(0.01)
+        with pytest.raises(StopAsyncIteration):
+            await anext(tap)
+        await live.aclose()
+
+
+async def test_a_keyframe_tap_gets_no_keyframe_arriving_after_the_close() -> None:
+    """A keyframe that arrives while the close's live stop runs (the connection is still
+    read) does not reach a tap: iteration ends with the close."""
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    stopping, release = asyncio.Event(), asyncio.Event()
+
+    async def stop() -> None:
+        stopping.set()
+        await release.wait()
+
+    live = RtcLiveStream(
+        client,
+        RtcMediaReceiver(
+            SrtpContext.from_inline(SDES_INLINE_KEY), MediaCipher(MEDIA_KEY, MEDIA_IV)
+        ),
+        stop=stop,
+    )
+    async with asyncio.timeout(5):
+        with live.keyframes() as tap:
+            closing = asyncio.ensure_future(live.aclose())
+            await stopping.wait()
+            await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=1), 0))
+            await asyncio.sleep(0.05)  # the pump reads it while the stop runs
+            with pytest.raises(StopAsyncIteration):
+                await anext(tap)
+        release.set()
+        await closing
+
+
+async def test_a_keyframe_tap_without_a_keyframe_in_time_is_a_timeout() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops())
+    async with asyncio.timeout(2):
+        with live.keyframes(timeout=0.1) as tap:
+            await send(device, tx.access_unit(delta_frame(VideoCodec.H264), 0))
+            with pytest.raises(DeviceTimeoutError, match="no keyframe"):
+                await anext(tap)
+        await live.aclose()

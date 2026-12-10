@@ -12,8 +12,9 @@ stream is closed or stays quiet for ``idle_timeout`` after a frame; it raises
 keyframe decodes in that time, and :class:`~..exceptions.CommunicationError` when the
 connection is lost (after the frames already queued), or the error handed to
 :meth:`~RtcLiveStream.abort`. A reader that lets ``queue_frames``
-pile up loses video up to the next keyframe (:attr:`dropped`). Declared (eufy app); not
-run against a device yet.
+pile up loses video up to the next keyframe (:attr:`dropped`). :meth:`~RtcLiveStream.keyframes`
+taps the video keyframes beside the reader (a live image of an open view). Declared (eufy
+app); not run against a device yet.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from types import TracebackType
 from typing import Final
 
 from ..exceptions import CommunicationError, DeviceTimeoutError, EufySecurityError, ProtocolError
@@ -41,6 +43,64 @@ IDLE_TIMEOUT: Final = 10.0
 """A stream quiet this long after a frame has ended (library choice)."""
 QUEUE_FRAMES: Final = 250
 """Frames held for a slow reader before video is dropped to the next keyframe."""
+TAP_KEYFRAMES: Final = 8
+"""Keyframes a :class:`KeyframeTap` holds for its reader; older ones are dropped."""
+
+
+class KeyframeTap:
+    """The video keyframes of an open :class:`RtcLiveStream` from the tap's start on,
+    beside the stream's own reader (whose frames it leaves alone): a ``with`` block
+    registers it, its end lets it go. Iteration ends when the stream closes or the tap is
+    left, and raises :class:`~..exceptions.DeviceTimeoutError` when no keyframe arrives
+    within ``timeout`` of each wait."""
+
+    def __init__(self, stream: RtcLiveStream, timeout: float) -> None:
+        self._stream = stream
+        self._timeout = timeout
+        self._frames: deque[MediaFrame] = deque(maxlen=TAP_KEYFRAMES)
+        self._wake = asyncio.Event()
+        self._left = False
+
+    def put(self, frame: MediaFrame) -> None:
+        self._frames.append(frame)
+        self._wake.set()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def __enter__(self) -> KeyframeTap:
+        self._stream._taps.add(self)
+        return self
+
+    def __exit__(
+        self,
+        _type: type[BaseException] | None,
+        _value: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        self._left = True
+        self._stream._taps.discard(self)
+
+    def __aiter__(self) -> KeyframeTap:
+        return self
+
+    async def __anext__(self) -> MediaFrame:
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        while True:
+            if self._left:
+                raise StopAsyncIteration
+            if self._frames:
+                return self._frames.popleft()
+            if self._stream.closed:
+                raise StopAsyncIteration
+            self._wake.clear()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._wake.wait()
+            except TimeoutError:
+                raise DeviceTimeoutError(
+                    f"no keyframe on the live call within {self._timeout:g}s"
+                ) from None
 
 
 class RtcLiveStream:
@@ -77,6 +137,7 @@ class RtcLiveStream:
         self._aborted = False
         self.dropped = 0
         """Video frames dropped because the reader fell behind."""
+        self._taps: set[KeyframeTap] = set()
         self._pump = asyncio.get_running_loop().create_task(self._read())
 
     @property
@@ -122,9 +183,17 @@ class RtcLiveStream:
             for frame in self._receiver.feed(datagram):
                 self._queue(frame)
 
+    def keyframes(self, timeout: float = FIRST_FRAME_TIMEOUT) -> KeyframeTap:
+        """A tap on the video keyframes arriving from now on (use it as ``with``), each
+        wait bounded by ``timeout``; see :class:`KeyframeTap`."""
+        return KeyframeTap(self, timeout)
+
     def _queue(self, frame: MediaFrame) -> None:
         if self._closed:
             return
+        if frame.is_keyframe:
+            for tap in self._taps:
+                tap.put(frame)
         if self._skipping and not frame.is_keyframe:
             self.dropped += 1
             return
@@ -141,6 +210,11 @@ class RtcLiveStream:
         self._error = error
         self._closed = True
         self._wake.set()
+        self._wake_taps()
+
+    def _wake_taps(self) -> None:
+        for tap in self._taps:
+            tap.wake()
 
     def __aiter__(self) -> RtcLiveStream:
         return self
@@ -203,6 +277,7 @@ class RtcLiveStream:
         self._closed = True
         self._frames.clear()
         self._wake.set()
+        self._wake_taps()
         if self._stopped:
             return
         self._stopped = True

@@ -2257,7 +2257,7 @@ source raises `UnsupportedError` before anything is sent.
 |---|---|---|---|---|
 | `THUMBNAIL` | the still the station stored with the event (`image/jpeg`) | 640×360 | stays asleep | about 0.4 s |
 | `TRIGGER_FRAME` | the first keyframe of the event's recording (`video/hevc` or `video/h264`) | the recording's resolution: 3840×2160 on a T8160 | stays asleep | about 1–1.5 s, plus the decode |
-| `LIVE` | a keyframe of the live stream now (`video/hevc` or `video/h264`) | 3840×2160 on a T8160 | **wakes a battery camera** | a few seconds (the camera wakes first) |
+| `LIVE` | a keyframe of the live stream now (`video/hevc` or `video/h264`) | 3840×2160 on a T8160; none over a WebRTC live call (declared, see [Which cameras stream](#which-cameras-stream)) | **wakes a battery camera** | a few seconds (the camera wakes first) |
 
 Two calls, each returning a `CameraImage(source, device_sn, data, content_type,
 record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high_resolution`
@@ -2346,7 +2346,7 @@ image.
   `eufysecurity` format, which the library decodes: the integration gets a JPEG.
   `LIVE` is listed only where the library sends the camera a live open: not where the
   open is refused (`live_support` is then `UNKNOWN` with the reason), such as a camera
-  the app streams over WebRTC.
+  the app streams over WebRTC where the library opens no WebRTC live call for it.
 - **A standalone camera's detection** (cloud push only, no path or record):
   `async_event_image(event, THUMBNAIL)` wakes it, reads its newest still and returns it
   only when the still's time lies within `STANDALONE_STILL_WINDOW` (2 s before to 30 s
@@ -2406,39 +2406,44 @@ Ask the station: `station.live_support(device_sn)` returns an `Evidence` whose `
 is `VERIFIED` (proven on hardware), `DECLARED` (the library sends the open the device's
 own handler in the eufy app sends, under this station) or `UNKNOWN` (no open recorded, an
 open the library does not implement, or a device the eufy app streams over WebRTC;
-`source` says which). Offer a stream entity for anything but `UNKNOWN`. It depends on
-the station and the firmware as well as the model: a Wi-Fi camera linked to a HomeBase
-is opened differently from the same camera on its own, the library implements only some
-of those opens, and the app streams some devices over WebRTC from a firmware on (most
-T8170 units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates
-the rule), which the library does not implement, except the live view of a camera behind
-a HomeBase 3 or T8025 whose handler sends its open and stop on the WebRTC live call: with
+`source` says which). Offer a stream entity for anything but `UNKNOWN`. It depends on the
+station and the firmware as well as the model: a Wi-Fi camera linked to a HomeBase is
+opened differently from the same camera on its own, the library implements only some of
+those opens, and the app streams some devices over WebRTC from a firmware on (most T8170
+units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the rule),
+which the library does not implement, except the live view of a camera behind a HomeBase 3
+or T8025 whose handler sends its open and stop on the WebRTC live call: with
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
-the client's close ends it, no live stop sent). A live call the station's signaling
-refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
-other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs
-up every call of that login; the next open logs the signaling in again first, at most
-once per 9 s, so reopen after either error as after a lost connection. That open can take
-up to about 18 s longer (a 9 s wait, then one login of at most 9 s; the station's other
-live opens wait behind it), so a timeout around `async_open_live` leaves room for it; a
-re-login that fails raises its failure to that open (`DeviceTimeoutError`,
+the client's close ends it, no live stop sent). Its live image (`ImageSource.LIVE`,
+declared) is the next keyframe of the newest live view open on that camera (no second
+call), else a fresh keyframe of a live call opened for the image and ended after it, which
+wakes a battery camera as a P2P live image does; that image has no `width` or `height`. A
+live image never places a call beside a live view of that camera: an image asked while a
+view opens takes its keyframe from that view, and a view asked while an image's own call
+runs opens after that call ends (a few seconds; after 180 s at most it raises
+`DeviceTimeoutError`). Two live views of one camera still place two calls. A live call the
+station's signaling refuses with 480 raises `CallRefusedError` (code 480) to its open and
+ends the station's other live-call streams with `CommunicationError` (no live stop), as
+the eufy app hangs up every call of that login; the next open logs the signaling in again
+first, at most once per 9 s, so reopen after either error as after a lost connection. That
+open can take up to about 18 s longer (a 9 s wait, then one login of at most 9 s; the
+station's other live opens wait behind it), so a timeout around `async_open_live` leaves
+room for it; a re-login that fails raises its failure to that open (`DeviceTimeoutError`,
 `SignalingError`, `ProtocolError`, or `OSError` when its socket cannot open), and the next
-open signs in anew. Grade and refusal are one decision:
-wherever an open raises
+open signs in anew. Grade and refusal are one decision: wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
 hardware does not override it. The grades read the firmware of the device list last
 applied: `async_discover()` and the cloud-state refresh (`async_refresh_cloud_state()`,
 also on its timer) take the records of each built station and its paired devices. A
-standalone camera's firmware, or a station's, which decides for
-its paired devices, can move a device onto WebRTC, so read the grades again after
-either; until one runs, the grade and the refusal follow the older firmware together.
-`profile_for_serial(...).support(
-Capability.LIVE_STREAM)` is `DECLARED` when the library sends the handler's open under
-*some* station, so it can say yes for a camera this station cannot stream; prefer
-`live_support`.
+standalone camera's firmware, or a station's, which decides for its paired devices, can
+move a device onto WebRTC, so read the grades again after either; until one runs, the
+grade and the refusal follow the older firmware together.
+`profile_for_serial(...).support( Capability.LIVE_STREAM)` is `DECLARED` when the library
+sends the handler's open under *some* station, so it can say yes for a camera this station
+cannot stream; prefer `live_support`.
 
 A device whose handler sends the multi-camera open (the T8172 camera, the T8215
 doorbell, the T8532 and T85M1 video locks and others) streams one picture. Behind a

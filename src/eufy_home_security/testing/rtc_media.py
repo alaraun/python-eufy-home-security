@@ -190,8 +190,9 @@ class FakeLiveDevice:
     :attr:`refused` and not answered. A live open (1350 with ``cmd`` 1003) is answered
     with ``open_code`` (nothing with ``answer_open`` False: the DATA is acknowledged
     only), then video runs until a live stop (1004, or 1350 with ``cmd`` 1004), which is
-    answered with 0 (nothing with ``answer_stop`` False). Answers are clear XZYH frames
-    of the command's type: ``int32le`` code and 128 zero bytes.
+    answered with 0 (nothing with ``answer_stop`` False); the next open streams again.
+    Answers are clear XZYH frames of the command's type: ``int32le`` code and 128 zero
+    bytes.
     """
 
     codec: VideoCodec = VideoCodec.H264
@@ -298,6 +299,7 @@ class FakeLiveDevice:
         elif sub == STOP_LIVE:
             if self._video is not None:
                 self._video.cancel()
+                self._video = None
             self.stopped.set()
             if self.answer_stop:
                 self._answer(frame.type, channel, 0)

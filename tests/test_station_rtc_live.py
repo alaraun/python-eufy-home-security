@@ -9,17 +9,21 @@ import json
 import struct
 import threading
 import types
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
 
+from eufy_home_security import station as station_mod
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.live_view import LensView
+from eufy_home_security.devices.recipes import LIVE_OPEN_TIMEOUT
 from eufy_home_security.devices.support import Support
 from eufy_home_security.exceptions import (
+    CallRefusedError,
     CommandRejectedError,
     CommunicationError,
+    DeviceTimeoutError,
     UnsupportedError,
 )
 from eufy_home_security.images import ImageSource
@@ -27,20 +31,27 @@ from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.p2p.session import CommandIdentity, StationSession
 from eufy_home_security.p2p.session.media_stream import LiveStream
 from eufy_home_security.rtc import servers as servers_mod
+from eufy_home_security.rtc.client import ANSWER_TIMEOUT
 from eufy_home_security.rtc.codec import MessageType
-from eufy_home_security.rtc.live_call import RtcLiveOpener
-from eufy_home_security.rtc.live_stream import RtcLiveStream
+from eufy_home_security.rtc.failover import RELOGIN_INTERVAL, RELOGIN_WAIT
+from eufy_home_security.rtc.live_call import STOP_TIMEOUT, RtcLiveOpener
+from eufy_home_security.rtc.live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from eufy_home_security.rtc.sdp import SdpInfo
+from eufy_home_security.rtc.session import ICE_TIMEOUT
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.rtc import FakeRtcServer, rtc_config
+from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
 from eufy_home_security.testing.rtc_media import (
+    KEYFRAME_EVERY,
     MEDIA_IV,
     MEDIA_KEY,
     FakeLiveDevice,
+    FakeRtcMediaSender,
     annex_b,
     keyframe,
 )
+from tests.rtc.test_live_stream import Stops, pair, send
+from tests.rtc.test_live_stream import stream as rtc_stream
 
 HUB = CloudDevice(
     device_sn=SYNTHETIC.station_sn,
@@ -173,6 +184,9 @@ async def test_without_a_live_call_the_open_stays_refused(
     assert "over WebRTC, which this library does not implement" in evidence.source
     with pytest.raises(UnsupportedError):
         await station.async_open_live(child.device_sn)
+    assert ImageSource.LIVE not in station.image_sources(child.device_sn)
+    with pytest.raises(UnsupportedError):
+        await station.async_camera_image(child.device_sn, ImageSource.LIVE)
 
 
 @pytest.mark.parametrize("firmware", ["3.7.0.0", "4.2.0.0"])
@@ -355,10 +369,442 @@ async def test_each_live_open_names_the_stations_next_message_id(
     assert [o["payload"]["msg_id"] for o in opens] == [1, 2]
 
 
-def test_a_live_call_gives_no_live_image(server: FakeRtcServer) -> None:
+def live_calls(server: FakeRtcServer) -> int:
+    """The live CALLs ``server`` received."""
+    return len([r for r in server.of_type(MessageType.CALL) if not r.header.is_response])
+
+
+def device_keyframes(device: FakeLiveDevice) -> set[bytes]:
+    """Every keyframe ``device`` sent so far, as a stream delivers it."""
+    return {
+        annex_b(keyframe(device.codec, seed=n))
+        for n in range(0, device.frames_sent + 1, KEYFRAME_EVERY)
+    }
+
+
+async def test_a_live_image_comes_from_its_own_live_call_which_then_ends(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
     station = hub(server)
-    assert station.live_support(DOORBELL.device_sn).support is Support.DECLARED
-    assert ImageSource.LIVE not in station.image_sources(DOORBELL.device_sn)
+    assert ImageSource.LIVE in station.image_sources(DOORBELL.device_sn)
+    async with asyncio.timeout(10):
+        image = await station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        await device.stopped.wait()
+        while not call_ended(server):
+            await asyncio.sleep(0.01)
+        assert station._rtc_live is not None
+        assert station._rtc_live._streams == {}
+        await station.async_close()
+    assert (image.source, image.device_sn) == (ImageSource.LIVE, DOORBELL.device_sn)
+    assert image.codec is VideoCodec.H264
+    assert (image.width, image.height) == (None, None)
+    assert image.data in device_keyframes(device)
+    assert live_calls(server) == 1
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+    assert station._open_lens_view(3) is None
+    assert station._rtc_image_calls == {}
+
+
+async def test_a_live_image_after_the_live_view_closed_opens_its_own_call(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    station = hub(server)
+    async with asyncio.timeout(10):
+        view = await station.async_open_live(DOORBELL.device_sn)
+        await anext(view)
+        await view.aclose()
+        image = await station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        await station.async_close()
+    assert image.data in device_keyframes(device)
+    assert live_calls(server) == 2
+    assert [t for t, _, _ in device.commands] == [1350, 1004, 1350, 1004]
+
+
+async def test_live_images_asked_together_share_one_live_call(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    station = hub(server)
+    async with asyncio.timeout(10):
+        images = await asyncio.gather(
+            *(station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE) for _ in range(2))
+        )
+        await station.async_close()
+    assert images[0] == images[1]
+    assert live_calls(server) == 1
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
+async def test_a_live_image_beside_an_open_live_view_takes_its_keyframe_on_that_call(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    station = hub(server)
+    async with asyncio.timeout(10):
+        view = await station.async_open_live(DOORBELL.device_sn)
+        async with view:
+            first = await anext(view)
+            image = await station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+            assert not view.closed
+            assert [t for t, _, _ in device.commands] == [1350]  # no open, no stop
+            sent = device.frames_sent
+            while device.frames_sent < sent + 2:
+                await asyncio.sleep(0.01)
+            later = [await anext(view) for _ in range(2)]
+        await station.async_close()
+    assert live_calls(server) == 1
+    assert image.data in device_keyframes(device)
+    assert image.data != first.data  # a keyframe that arrived after the image was asked
+    assert (image.width, image.height) == (None, None)
+    assert all(f.codec is VideoCodec.H264 for f in later)
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
+def recorded_view(station: Station, ice: PipeIce) -> RtcLiveStream:
+    """A live view on channel 3 of ``station`` over ``ice``, recorded as if opened there."""
+    view = rtc_stream(ice, Stops())
+    station._record_view(3, next(station._open_order), view, LensView.MAIN)
+    return view
+
+
+async def test_a_live_image_taps_the_newest_open_live_view(server: FakeRtcServer) -> None:
+    station = hub(server)
+    (old_ice, old_peer), (new_ice, new_peer) = pair(), pair()
+    older, newer = recorded_view(station, old_ice), recorded_view(station, new_ice)
+    async with asyncio.timeout(5):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        while not (older._taps or newer._taps):
+            await asyncio.sleep(0.01)
+        for seed, peer in ((1, old_peer), (2, new_peer)):
+            tx = FakeRtcMediaSender(VideoCodec.H264)
+            await send(peer, tx.access_unit(keyframe(VideoCodec.H264, seed=seed), 0))
+        image = await asking
+        for view in (older, newer):
+            await view.aclose()
+        await station.async_close()
+    assert image.data == annex_b(keyframe(VideoCodec.H264, seed=2))
+    assert live_calls(server) == 0
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["closed", "lost"])
+async def test_a_live_view_ending_before_its_keyframe_leaves_the_image_to_its_own_call(
+    server: FakeRtcServer, device: FakeLiveDevice, lost: bool
+) -> None:
+    station = hub(server)
+    ice, _peer = pair()
+    view = recorded_view(station, ice)
+    async with asyncio.timeout(10):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        while not view._taps:
+            await asyncio.sleep(0.01)
+        if lost:  # the station hung up the view's call: the image still places its own
+            view._fail(CommunicationError("the live call ended"))
+        await view.aclose()
+        image = await asking
+        await station.async_close()
+    assert image.data in device_keyframes(device)
+    assert live_calls(server) == 1
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
+@pytest.mark.parametrize("firmware", ["3.7.0.0", "4.2.0.0"])
+async def test_a_p2p_routed_camera_takes_its_live_image_over_p2p_beside_a_live_call_opener(
+    server: FakeRtcServer, firmware: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server, firmware=firmware)
+    opened: list[int] = []
+
+    class OverP2PError(Exception):
+        pass
+
+    async def session_live(channel: int, **_: Any) -> Any:
+        opened.append(channel)
+        raise OverP2PError
+
+    monkeypatch.setattr(station, "_session_live", session_live)
+    assert ImageSource.LIVE in station.image_sources(DOORBELL.device_sn)
+    with pytest.raises(OverP2PError):
+        await station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+    assert opened == [3]
+    assert live_calls(server) == 0
+
+
+def hold_first_open(
+    station: Station, monkeypatch: pytest.MonkeyPatch, *, fail: Exception | None = None
+) -> tuple[asyncio.Event, asyncio.Event, list[int]]:
+    """Hold ``station``'s first live-call open until the returned release event is set,
+    then open it (or raise ``fail``). Returns that event, the event set once the open is
+    held, and the channel of every open asked so far."""
+    opener = station._rtc_live
+    assert opener is not None
+    real_open = opener.open
+    entered, release = asyncio.Event(), asyncio.Event()
+    opens: list[int] = []
+
+    async def held_open(**kwargs: Any) -> Any:
+        opens.append(kwargs["channel"])
+        if len(opens) == 1:
+            entered.set()
+            await release.wait()
+            if fail is not None:
+                raise fail
+        return await real_open(**kwargs)
+
+    monkeypatch.setattr(opener, "open", held_open)
+    return release, entered, opens
+
+
+async def test_a_live_image_asked_while_a_live_view_opens_takes_that_views_call(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    release, entered, opens = hold_first_open(station, monkeypatch)
+    async with asyncio.timeout(10):
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await entered.wait()
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await asyncio.sleep(0.05)
+        assert opens == [3]  # no second call while the view's call opens
+        release.set()
+        view = await opening
+        async with view:
+            image = await asking
+            assert not view.closed
+        await station.async_close()
+    assert image.data in device_keyframes(device)
+    assert live_calls(server) == 1
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
+async def test_a_live_image_waiting_on_a_live_view_that_fails_to_open_takes_its_own_call(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    release, entered, opens = hold_first_open(
+        station, monkeypatch, fail=CommunicationError("no call")
+    )
+    async with asyncio.timeout(10):
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await entered.wait()
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await asyncio.sleep(0.05)
+        assert opens == [3]
+        release.set()
+        with pytest.raises(CommunicationError):
+            await opening
+        image = await asking
+        await station.async_close()
+    assert image.data in device_keyframes(device)
+    assert opens == [3, 3]
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+    assert station._rtc_view_opens == {}
+
+
+async def test_a_live_view_opened_while_a_live_images_own_call_runs_opens_after_it_ends(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    release, entered, opens = hold_first_open(station, monkeypatch)
+    async with asyncio.timeout(10):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await entered.wait()
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await asyncio.sleep(0.05)
+        assert opens == [3]  # the view waits for the image's call
+        release.set()
+        image = await asking
+        view = await opening
+        async with view:
+            await anext(view)
+        await station.async_close()
+    assert image.data in {annex_b(keyframe(VideoCodec.H264, seed=n)) for n in range(251)}
+    assert live_calls(server) == 2
+    assert [t for t, _, _ in device.commands] == [1350, 1004, 1350, 1004]
+
+
+async def test_a_live_view_cancelled_while_it_waits_out_a_live_images_call_is_forgotten(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    release, entered, opens = hold_first_open(station, monkeypatch)
+    async with asyncio.timeout(10):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await entered.wait()
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        while not station._rtc_view_opens:
+            await asyncio.sleep(0.01)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        assert station._rtc_view_opens == {}
+        release.set()
+        await asking
+    async with asyncio.timeout(5):  # a later image waits on no view
+        image = await station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+    await station.async_close()
+    assert image.data in device_keyframes(device)
+    assert opens == [3, 3]
+    assert [t for t, _, _ in device.commands] == [1350, 1004, 1350, 1004]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: CallRefusedError("refused", code=480),
+        lambda: CommunicationError("no call"),
+    ],
+    ids=["refused", "communication"],
+)
+async def test_a_live_images_own_call_failing_lets_the_waiting_live_view_open(
+    server: FakeRtcServer,
+    device: FakeLiveDevice,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Callable[[], CommunicationError],
+) -> None:
+    station = hub(server)
+    failure = error()
+    release, entered, opens = hold_first_open(station, monkeypatch, fail=failure)
+    async with asyncio.timeout(10):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await entered.wait()
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await asyncio.sleep(0.05)
+        assert opens == [3]
+        release.set()
+        with pytest.raises(type(failure)):
+            await asking
+        assert station._rtc_image_calls == {}
+        async with asyncio.timeout(5):
+            view = await opening
+        async with view:
+            await anext(view)
+        await station.async_close()
+    assert opens == [3, 3]
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
+async def test_a_live_view_waits_out_a_live_images_call_for_a_bounded_time(
+    server: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    monkeypatch.setattr(station_mod, "RTC_IMAGE_CALL_WAIT", 0.1)
+    _release, entered, opens = hold_first_open(station, monkeypatch)
+    async with asyncio.timeout(5):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await entered.wait()
+        with pytest.raises(DeviceTimeoutError, match="live image's call") as raised:
+            await station.async_open_live(DOORBELL.device_sn)
+        assert raised.value.device_sn == DOORBELL.device_sn
+        assert station._rtc_view_opens == {}
+        asking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+        await station.async_close()
+    assert opens == [3]
+
+
+async def test_a_live_views_own_open_after_waiting_out_a_live_images_call_is_not_bounded(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    monkeypatch.setattr(station_mod, "RTC_IMAGE_CALL_WAIT", 0.5)
+    monkeypatch.setattr(station_mod, "FRESH_KEYFRAME_WINDOW", 0.01)
+    opener = station._rtc_live
+    assert opener is not None
+    real_open = opener.open
+    loop = asyncio.get_running_loop()
+    image_entered, image_release = asyncio.Event(), asyncio.Event()
+    view_entered, view_release = asyncio.Event(), asyncio.Event()
+    opens: list[int] = []
+
+    async def held_open(**kwargs: Any) -> Any:
+        opens.append(kwargs["channel"])
+        entered, release = (
+            (image_entered, image_release) if len(opens) == 1 else (view_entered, view_release)
+        )
+        entered.set()
+        await release.wait()
+        return await real_open(**kwargs)
+
+    monkeypatch.setattr(opener, "open", held_open)
+    async with asyncio.timeout(5):
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        await image_entered.wait()
+        asked_at = loop.time()
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await asyncio.sleep(0.05)
+        image_release.set()
+        await asking
+        await view_entered.wait()
+        await asyncio.sleep(asked_at + 0.7 - loop.time())  # the view's open outlasts the bound
+        view_release.set()
+        view = await opening
+        async with view:
+            await anext(view)
+        await station.async_close()
+    assert opens == [3, 3]
+    assert [t for t, _, _ in device.commands] == [1350, 1004, 1350, 1004]
+
+
+def test_a_live_view_waits_longer_than_a_live_images_call_can_run() -> None:
+    # The candidate gather has no library bound of its own.
+    call = (
+        ANSWER_TIMEOUT
+        + ICE_TIMEOUT
+        + LIVE_OPEN_TIMEOUT
+        + FIRST_FRAME_TIMEOUT
+        + station_mod.FRESH_KEYFRAME_WINDOW
+        + STOP_TIMEOUT
+        + RELOGIN_INTERVAL
+        + RELOGIN_WAIT
+    )
+    assert 0 < station_mod.RTC_IMAGE_CALL_WAIT - call <= 45
+
+
+async def test_a_live_image_takes_an_open_live_view_while_another_view_still_opens(
+    server: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+    ice, peer = pair()
+    view = recorded_view(station, ice)
+    _release, entered, opens = hold_first_open(station, monkeypatch)
+    async with asyncio.timeout(5):
+        opening = asyncio.ensure_future(station.async_open_live(DOORBELL.device_sn))
+        await entered.wait()
+        asking = asyncio.ensure_future(
+            station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        )
+        async with asyncio.timeout(2):  # at once: not after the held open
+            while not view._taps:
+                await asyncio.sleep(0.01)
+        tx = FakeRtcMediaSender(VideoCodec.H264)
+        await send(peer, tx.access_unit(keyframe(VideoCodec.H264, seed=5), 0))
+        image = await asking
+        assert not opening.done()
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        await view.aclose()
+        await station.async_close()
+    assert image.data == annex_b(keyframe(VideoCodec.H264, seed=5))
+    assert opens == [3]
+    assert live_calls(server) == 0
 
 
 async def test_the_asked_lens_view_reaches_the_live_calls_open(
