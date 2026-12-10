@@ -33,6 +33,7 @@ from eufy_home_security.p2p.pppp import MsgType, decode_drw_ack, decode_packet
 from eufy_home_security.p2p.session import StationSession
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.testing import SYNTHETIC, FakeStation
+from eufy_home_security.testing import station as testing_station
 from tests.p2p.test_session import Provider, wait_until
 
 
@@ -397,4 +398,24 @@ async def test_unsupported_talkback_descriptor_sends_no_commands(
         with pytest.raises(UnsupportedError, match="no supported P2P talkback format"):
             async with broadcast.async_talkback(descriptor):
                 pytest.fail("An unsupported talkback descriptor opened the speaker")
+        assert not station.commands
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [b"\xff\xf9\x20\x40\x01\x3f\xfc\x12\x34", b"\x12\x34\x60\x40\x01\x3f\xfc\x12\x34"],
+    ids=["other-adts-profile", "missing-adts"],
+)
+async def test_live_stream_with_other_audio_does_not_offer_talkback(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch, audio: bytes
+) -> None:
+    monkeypatch.setattr(testing_station, "MEDIA_AUDIO", audio)
+    async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
+        assert await anext(live)
+        assert await anext(live)
+        assert not broadcast.talkback_ready
+
+        with pytest.raises(UnsupportedError, match="Open the live view with AAC-LC audio"):
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("Talkback opened on live audio outside the supported format")
         assert not station.commands
