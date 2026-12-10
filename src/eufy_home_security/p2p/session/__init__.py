@@ -94,6 +94,8 @@ from ...exceptions import (
     EndToEndEncryptedError,
     EufySecurityError,
     HandshakeError,
+    KeyRejectedCause,
+    KeyRejectedError,
     ProtocolError,
     StationUnreachableError,
     UnsupportedError,
@@ -104,6 +106,7 @@ from .._json import json_int
 from ..alarm import ALARM_FRAME_VALUES, AlarmFrame, decode_alarm_frame
 from ..clip import ClipWriter, MediaClip, SectionCallback
 from ..crypto import (
+    ConnInit,
     ecb_decrypt,
     frame_encryption,
     gcm_decrypt_broadcast,
@@ -181,7 +184,7 @@ from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
 from .core import _RECORDING_COMMANDS, Inbound, Matcher, _receipt_error, _rejection
 from .history import HistoryQueries
-from .link import LinkHost, LinkTuning, P2PLink, StationLink
+from .link import HeldKeys, LinkHost, LinkTuning, P2PLink, StationLink
 from .media_slot import MediaSlot, MediaWaits
 from .media_stream import MediaStream
 from .param_state import ParamOrigin, ParamState
@@ -543,6 +546,7 @@ class StationSession:
         lan_reply_blocked: bool = False,
         local_networks: Sequence[IPv4Network] | None = None,
         e2e_keys: E2EKeyProvider | None = None,
+        held_keys: HeldKeys | None = None,
         command_channel: int = STATION_CHANNEL,
         link_factory: Callable[[LinkHost], StationLink] | None = None,
     ) -> None:
@@ -565,6 +569,8 @@ class StationSession:
         # ConnectionChanged carries only their cause.
         # e2e_keys: the cloud cipher keys of end-to-end encrypted recordings (none: such
         # a recording fails naming its cipher).
+        # held_keys: the ECC keys the client already holds for the account, tried against
+        # a CONN_INIT reply the named cipher's key fails the tag check of (reported only).
         # link_factory: builds the link to the station from the session (None: P2P, from
         # the P2P arguments above; another link leaves them unused).
         self.serial = serial.strip()
@@ -621,7 +627,9 @@ class StationSession:
         """Whether ConnectionChanged(connected=True) was emitted for this connection."""
         self._account_mismatch_reported = False
         """Whether AccountMismatch was emitted for this connection."""
-        self._outage_reported: set[tuple[DisconnectCause, type[EufySecurityError] | None]] = set()
+        self._outage_reported: set[
+            tuple[DisconnectCause, type[EufySecurityError] | None, KeyRejectedCause | None]
+        ] = set()
         """The (cause, error type) pairs already reported since the last connected=True."""
         self._last_error: EufySecurityError | None = None
         self._wake_backoff = WakeBackoff()
@@ -674,6 +682,7 @@ class StationSession:
                 connect_path=connect_path,
                 lan_reply_blocked=lan_reply_blocked,
                 local_networks=local_networks,
+                held_keys=held_keys,
                 health=self._health,
                 throttle=self._throttle,
                 log_name=self._log_name,
@@ -714,6 +723,14 @@ class StationSession:
     def video_codec(self, channel: int) -> VideoCodec | None:
         """The codec the latest keyframe picture of ``channel`` showed; None before any."""
         return self._media_counters.codecs_by_channel.get(channel)
+
+    @property
+    def rejected_conn_init(self) -> ConnInit | None:
+        """The last ECIES CONN_INIT reply of the station that the re-fetched key failed the
+        tag check of (public bytes, see :attr:`P2PLink.rejected_conn_init`); None before
+        one and on a link other than P2P. What :meth:`EufySecurity.async_account_report`
+        checks the owner's swept cipher table against."""
+        return None if self._p2p_link is None else self._p2p_link.rejected_conn_init
 
     @property
     def static_key_session(self) -> bool:
@@ -1087,6 +1104,7 @@ class StationSession:
             conn_init_version=link.conn_init_version,
             cipher_id=link.cipher_id,
             conn_init_reply=link.conn_init_reply,
+            key_probe=link.key_probe,
             static_key_session=self.static_key_session,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
@@ -2827,6 +2845,7 @@ class StationSession:
             lan_reply_blocked=p2p._lan_reply_blocked,
             local_networks=p2p._local_networks,
             e2e_keys=self._e2e_keys,
+            held_keys=p2p._held_keys,
             command_channel=self._command_channel,
         )
         short._e2e_cipher_keys = self._e2e_cipher_keys
@@ -3284,7 +3303,12 @@ class StationSession:
             self._last_error_name = type(error).__name__
         # An error the owner delivers as a CloudProblem is not delivered twice.
         shown = None if self._cloud_problems_reported and CloudProblem.covers(error) else error
-        key = (cause, type(shown) if shown is not None else None)
+        # A key rejection with another finding (KeyRejectedCause) is reported again.
+        key = (
+            cause,
+            type(shown) if shown is not None else None,
+            shown.cause if isinstance(shown, KeyRejectedError) else None,
+        )
         if key in self._outage_reported:
             return
         self._outage_reported.add(key)

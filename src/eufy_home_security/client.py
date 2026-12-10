@@ -678,15 +678,27 @@ class EufySecurity:
 
         Read-only and login-free: it asks only regions whose session is held or cached,
         caches nothing and changes no station. ``ciphers`` adds one cipher-table sweep
-        per station owner. A few cloud requests per region: call it when a user asks
-        (a diagnostics download), not on a timer.
+        per station owner, and checks every swept ECC key against the last CONN_INIT reply
+        a station's re-fetched key failed (:attr:`StationSession.rejected_conn_init`: kept
+        after a later successful handshake, until the session is rebuilt), cipher ids only.
+        A few cloud requests per region: call it when a user asks (a diagnostics download),
+        not on a timer.
         """
         await self._ensure_cache_loaded()
         served = (
             frozenset(self.stations) | frozenset(self.remote_stations) if self._discovered else None
         )
+        rejected = {
+            serial: reply
+            for serial, station in self.stations.items()
+            if (reply := station.session.rejected_conn_init) is not None
+        }
         return await async_account_report(
-            self.cloud, self.cache, ciphers=ciphers, served_stations=served
+            self.cloud,
+            self.cache,
+            ciphers=ciphers,
+            served_stations=served,
+            rejected_replies=rejected,
         )
 
     async def async_pending_invites(self) -> list[CloudInvite]:
@@ -926,6 +938,7 @@ class EufySecurity:
             on_demand=on_demand,
             wake_provider=self._wake_provider(device),
             key_refresh=_CachedKeyRefreshLatch(self.cache, serial),
+            held_keys=self.cache.ecc_cipher_keys,
             extra_hosts=extra_search_hosts(device, self._search_host(device)),
             connect_path=self.cache.link_path(serial),
             lan_reply_blocked=self.cache.lan_reply_blocked(serial),

@@ -22,6 +22,7 @@ branch maps onto one decision a caller (Home Assistant, in practice) has to make
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 if TYPE_CHECKING:
@@ -408,13 +409,59 @@ class HandshakeError(ProtocolError):
     """
 
 
+class KeyRejectedCause(StrEnum):
+    """Why a station rejected its cipher key (:attr:`KeyRejectedError.cause`)."""
+
+    KEY_MISMATCH = "key_mismatch"
+    """The reply's ECIES tag check fails under the key fetched for the cipher the station
+    names, the re-fetched key fails too, and no other ECC key the client holds (any
+    station's cache) opens it: the cloud serves a key for that cipher that the station does
+    not use. ``other_keys_tried`` says how many other keys were held."""
+    KEY_UNDER_OTHER_ID = "key_under_other_id"
+    """The reply's ECIES tag check fails under the named cipher's key, and an ECC key the
+    client holds (any station's cache) under another cipher id
+    (:attr:`KeyRejectedError.matching_cipher_id`) passes it. The session does not switch
+    to that key."""
+    EARLIER_KEY_COPY = "earlier_key_copy"
+    """The reply's ECIES tag check fails under the re-fetched key of the named cipher, and
+    an earlier copy of the same cipher's key the client holds (another station's cache)
+    passes it: eufy serves a new key for that cipher and the station still wraps to the
+    earlier one. ``matching_cipher_id`` equals ``cipher_id``. The session does not switch
+    to that key."""
+    UNWRAP_FAILED = "unwrap_failed"
+    """Any other failure to unwrap the session key: an RSA reply, an ECIES reply whose
+    blob does not decode, or one that passes the tag check but carries no 32-byte key."""
+
+
 class KeyRejectedError(HandshakeError):
     """The station rejected a cipher key that was already re-fetched.
 
     No further automatic fetch happens until a handshake succeeds, the slow retry
     window (``KEY_REFRESH_SLOW_RETRY``) passes, or the latch is released with
     ``async_reset_key_refresh``. The password is usually fine: this is not a reauth.
+
+    ``cause`` says how the key failed (:class:`KeyRejectedCause`). After an ECIES tag
+    failure, ``cipher_id`` is the cipher the station named, ``other_keys_tried`` the number
+    of other ECC keys the client holds (any station's cache) that were tried against the
+    same reply (no cloud call), and ``matching_cipher_id`` the cipher id of the one that
+    opens it (None: none). All three are None for :attr:`KeyRejectedCause.UNWRAP_FAILED`.
+    The error holds no key.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: KeyRejectedCause = KeyRejectedCause.UNWRAP_FAILED,
+        cipher_id: int | None = None,
+        matching_cipher_id: int | None = None,
+        other_keys_tried: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.cause = cause
+        self.cipher_id = cipher_id
+        self.matching_cipher_id = matching_cipher_id
+        self.other_keys_tried = other_keys_tried
 
 
 class CipherUnusableError(HandshakeError):

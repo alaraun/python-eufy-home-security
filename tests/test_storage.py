@@ -64,6 +64,31 @@ async def test_cache_scopes_everything_but_openudid_to_the_account() -> None:
     assert other.cipher_key("T8030P2000012345", 40) is None
 
 
+async def test_ecc_cipher_keys_lists_every_stations_keys_once_by_cipher_id() -> None:
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    assert cache.ecc_cipher_keys() == []
+    cache.set_cipher_key(SYNTHETIC.station_sn, 42, "cd" * 32)
+    cache.set_cipher_key(SYNTHETIC.station_sn, 7, "ab" * 32)
+    cache.set_cipher_key(SYNTHETIC.camera_sn, 42, "cd" * 32)  # the same record again
+    cache.set_cipher_key(SYNTHETIC.camera_sn, 9, "ef" * 32)
+    cache.set_rsa_cipher_key(SYNTHETIC.camera_sn, 11, "rsa text")  # no ECC key
+    cache.station(SYNTHETIC.camera_sn)["ciphers"].update({"bad": "aa" * 32, "13": ""})
+    cache.station(SYNTHETIC.homebase2_station_sn)["ciphers"] = ["not", "a", "table"]
+    assert cache.ecc_cipher_keys() == [(7, "ab" * 32), (9, "ef" * 32), (42, "cd" * 32)]
+
+
+async def test_ecc_cipher_keys_come_sorted_by_cipher_id_whatever_the_cache_order() -> None:
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    for cipher_id in range(30, 6, -2):  # 12 ids, descending, over two stations
+        serial = SYNTHETIC.station_sn if cipher_id % 4 else SYNTHETIC.camera_sn
+        cache.set_cipher_key(serial, cipher_id, f"{cipher_id:064x}")
+    ids = [cipher_id for cipher_id, _key in cache.ecc_cipher_keys()]
+    assert len(ids) == 12
+    assert ids == sorted(ids)
+
+
 async def test_refresh_stamps_are_per_kind_and_per_station() -> None:
     cache = SessionCache(MemoryStore(), "user@example.com")
     await cache.async_load()

@@ -533,7 +533,10 @@ instead in both cases
 `EufyCloudApi.async_list_ciphers` reads an owner's whole table this way (default ids
 0–400 in one request, `CIPHER_ID_SWEEP`; it answered the five held records
 **[verified]**) as `CipherRecord`s, uncached; `CipherRecord.check_rsa()` and
-`ecc_state` report whether each key is usable without exposing it.
+`ecc_state` report whether each key is usable without exposing it. The account report
+(`async_account_report`) also checks each swept ECC key against the CONN_INIT reply a
+station's re-fetched key failed, by cipher id only
+([session-crypto.md](session-crypto.md#conn_init-establishing-the-session-key-verified)).
 
 The key belongs to the **cipher id under the owner**, not to the serial **[verified]**:
 asked for ids 0–400 with each serial on one account (a HomeBase 3, a T8170, two T8160

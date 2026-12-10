@@ -90,6 +90,25 @@ session    = PKCS7-unpad(AES-128-CBC-decrypt(aes_key, iv, ct))   # exactly 32 by
 - An HMAC mismatch, or a key that is not 32 bytes, means the cached key of
   that cipher no longer matches the station. Re-fetch it **once**. No other signal
   tells a stale key apart from a dead link.
+- When the re-fetched key fails the tag check too, the library tries the other ECC keys
+  it already holds for the account (the cached keys of every station, at most
+  `KEY_PROBE_LIMIT` = 32, one ECDH each, no cloud call) against the same reply's key blob
+  and reports the cipher id whose key passes the tag check, or none: at DEBUG, in
+  `SessionStats.key_probe` (`KeyProbe`: `cipher_id`, `other_keys_tried`,
+  `matching_cipher_id`, `cause`) and on the `KeyRejectedError` (`cause`
+  `key_under_other_id`; `earlier_key_copy` when another station's earlier copy of the
+  named cipher's key opens it; `key_mismatch` when none does). Cipher ids only, never key
+  bytes. The session does not switch to the matching key: the eufy app looks the key up
+  only under the id the station names and tries no other on a failure **[declared:
+  app]**. A reply that fails for another reason (no curve point, a session key that is
+  not 32 bytes, an RSA reply) is not probed and gives `cause` `unwrap_failed`.
+- The session keeps that rejected reply (public bytes, not in the stats; kept after a
+  later successful handshake, until the session is rebuilt). The account report
+  (`async_account_report`, with its cipher sweep of ids 0–400 per owner) checks every
+  swept ECC key of the station's owner against it and names the matching records
+  (`CipherReport.opens_rejected_reply_of`), with no request beyond the sweep. The sweep
+  is the library's own diagnostic, not a path of the eufy app, which asks only the id
+  the station names on connect.
 
 ### Reply version and encryption type **[declared: app]**
 

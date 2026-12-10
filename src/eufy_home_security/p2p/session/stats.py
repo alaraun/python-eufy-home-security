@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ...devices.live_view import LensReport
+from ...exceptions import KeyRejectedCause
 from ..media import MediaRecordShape, VideoCodec
 
 STAT_KEY_LIMIT = 64
@@ -37,6 +38,34 @@ class ConnInitShape:
     version: int
     encryption: int
     cipher_id: int | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class KeyProbe:
+    """What the session found after a rejected ECIES key: which of the other ECC keys the
+    client holds, if any, opens the station's CONN_INIT reply. Cipher ids only, no key.
+
+    ``cipher_id`` is the cipher the station named, ``other_keys_tried`` the number of other
+    held keys tried (at most ``KEY_PROBE_LIMIT``), ``matching_cipher_id`` the cipher id
+    of the key that passed the reply's tag check (None: none did; equal to ``cipher_id``:
+    an earlier copy of that cipher's key), :attr:`cause` the finding's
+    :class:`~.exceptions.KeyRejectedCause`.
+    """
+
+    cipher_id: int
+    other_keys_tried: int
+    matching_cipher_id: int | None
+
+    @property
+    def cause(self) -> KeyRejectedCause:
+        """The :class:`~.exceptions.KeyRejectedCause` of this finding: a match under the
+        named id is an earlier copy of that cipher's key, one under another id a key filed
+        under that id."""
+        if self.matching_cipher_id is None:
+            return KeyRejectedCause.KEY_MISMATCH
+        if self.matching_cipher_id == self.cipher_id:
+            return KeyRejectedCause.EARLIER_KEY_COPY
+        return KeyRejectedCause.KEY_UNDER_OTHER_ID
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -177,6 +206,10 @@ class SessionStats:
     conn_init_reply: ConnInitShape | None = None
     """The shape of the last CONN_INIT reply the station sent, one the session refused
     (longer than ``CONN_INIT_MAX_LEN``) included; None before a reply."""
+    key_probe: KeyProbe | None = None
+    """The result of the last check of the other held ECC keys against a reply the
+    station's own key failed the tag check of (:class:`KeyProbe`), kept after a later
+    handshake succeeds; None before one."""
     static_key_session: bool = False
     """Whether the current RSA session runs under the static key
     (:attr:`StationSession.static_key_session`)."""

@@ -381,3 +381,19 @@ def test_account_ecc_private_key_is_validated_before_native_media_send() -> None
     for value in ("", "not hex", "0x", "  "):
         with pytest.raises(CipherUnusableError):
             crypto.ecc_private_key_from_hex(value)
+
+
+def test_conn_init_tag_matches_only_the_key_the_blob_was_wrapped_to() -> None:
+    key = ec.generate_private_key(ec.SECP256R1())
+    other = ec.generate_private_key(ec.SECP256R1())
+    blob = crypto.ecies_encrypt(SYNTHETIC.session_key, key.public_key())
+    conn_init = crypto.ConnInit(crypto.CONN_INIT_ECC_VERSION, CIPHER_ID_P2P, blob + bytes(11))
+    assert crypto.conn_init_tag_matches(conn_init, f"{key.private_numbers().private_value:064x}")
+    assert not crypto.conn_init_tag_matches(
+        conn_init, f"{other.private_numbers().private_value:064x}"
+    )
+    with pytest.raises(ProtocolError):
+        crypto.conn_init_tag_matches(conn_init, "not hex")
+    short = crypto.ConnInit(crypto.CONN_INIT_ECC_VERSION, CIPHER_ID_P2P, blob[:-1])
+    with pytest.raises(ProtocolError, match="shorter than its ECIES key blob"):
+        crypto.conn_init_tag_matches(short, f"{key.private_numbers().private_value:064x}")
