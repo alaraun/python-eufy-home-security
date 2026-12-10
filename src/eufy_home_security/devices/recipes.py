@@ -180,6 +180,8 @@ class Recipe:
         ``channel`` followed by ``cryptoKey`` and a NUL when the key has
         :data:`BARE_OPEN_KEY_LEN` characters, else the ``channel`` alone, as the app sends
         it.
+        A bare talkback start or stop carries the camera channel as u32le, as a bare
+        1004 does. This body also applies to a start recipe that carries a value.
         Raises :class:`~..exceptions.UnsupportedError` for a recipe shape the library
         does not send this way (1350 recipes go through ``async_send_command``).
         """
@@ -196,6 +198,8 @@ class Recipe:
                     bare += crypto_key.encode("ascii") + b"\x00"
                 return bare
         if self.cmd == RecipeCommand.STOP_LIVE_STREAM and self.params is None:
+            return struct.pack("<I", channel)
+        if self.cmd in (FrameType.START_TALKBACK, FrameType.STOP_TALKBACK):
             return struct.pack("<I", channel)
         raise UnsupportedError(f"recipe {self.identifier} (cmd {self.cmd}) has no direct encoding")
 

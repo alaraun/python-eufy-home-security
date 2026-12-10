@@ -208,6 +208,7 @@ class _Pending:
     packet: bytes
     sent_at: float
     tries: int = 0
+    owner: object | None = None
 
 
 def _msg_name(msg: int) -> str:
@@ -570,8 +571,8 @@ class PPPPTransport(asyncio.DatagramProtocol):
 
     # ── sending ──────────────────────────────────────────────────────────────
 
-    def send_drw(self, channel: int, data: bytes) -> int:
-        """Send one DRW chunk on ``channel``; returns the index it was sent with."""
+    def send_drw(self, channel: int, data: bytes, *, owner: object | None = None) -> int:
+        """Send a DRW chunk and return its index. An owner can discard its pending retries."""
         if self._peer is None or self._closed:
             raise StationUnreachableError("P2P link is not open")
         index = self._tx_index.get(channel, 0)
@@ -579,10 +580,19 @@ class PPPPTransport(asyncio.DatagramProtocol):
         packet = encode_drw(channel, index, data)
         # After the 16-bit index wraps, an old acknowledgement must not vouch for this chunk.
         self._acked.pop((channel, index), None)
-        self._unacked[(channel, index)] = _Pending(packet, time.monotonic())
+        self._unacked[(channel, index)] = _Pending(packet, time.monotonic(), owner=owner)
         _LOGGER.debug("DRW tx ch%d idx%d (%d bytes)", channel, index, len(data))
         self._sendto(packet, self._peer)
         return index
+
+    def discard_drw(self, owner: object) -> None:
+        """Drop this owner's pending retries without touching other traffic.
+
+        A stopped speaker must not retransmit stale audio on the still-open live link.
+        """
+        for key, pending in list(self._unacked.items()):
+            if pending.owner is not None and pending.owner is owner:
+                del self._unacked[key]
 
     def is_acked(self, channel: int, index: int) -> bool:
         """Whether the station acknowledged chunk ``index`` on ``channel``."""

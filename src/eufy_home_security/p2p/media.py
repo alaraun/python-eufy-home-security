@@ -27,7 +27,7 @@ import struct
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -45,13 +45,18 @@ from ..models import E2EKey, E2EKeyType
 from .crypto import GCM_AAD, ecb_decrypt, ecies_decrypt, gcm_decrypt_broadcast
 from .xzyh import Frame, FrameCipher, FrameType
 
+if TYPE_CHECKING:
+    from ..devices.talkback import TalkbackFormat
+
 #: XZYH frame types carried on the media channel.
 VIDEO_FRAME_TYPE = FrameType.VIDEO_FRAME
 AUDIO_FRAME_TYPE = FrameType.AUDIO_FRAME
 
 #: Media header sizes (the u32le body length plus per-stream flags/timestamps).
 VIDEO_HEADER_LEN = 22
-AUDIO_HEADER_LEN = 16
+_AUDIO_HEADER = struct.Struct("<IHHI4x")
+AUDIO_HEADER_LEN = _AUDIO_HEADER.size
+ADTS_HEADER_LEN = 7
 
 #: Video codec codes carried in the video header's byte 5, matching the read-only
 #: ``support_video_codec`` enum of the thing description (``0:H264, 1:H265``).
@@ -704,18 +709,41 @@ def parse_audio_frame(payload: bytes) -> AudioFrame:
     """
     if len(payload) < AUDIO_HEADER_LEN:
         raise ProtocolError(f"audio frame shorter than its {AUDIO_HEADER_LEN}-byte media header")
-    data_len = struct.unpack_from("<I", payload, 0)[0]
+    data_len, _, counter, timestamp_ms = _AUDIO_HEADER.unpack_from(payload)
     if data_len > len(payload) - AUDIO_HEADER_LEN:
         raise ProtocolError(
             f"audio frame truncated: datalen {data_len}, "
             f"{len(payload) - AUDIO_HEADER_LEN} body bytes present"
         )
-    counter, timestamp_ms = struct.unpack_from("<HI", payload, 6)
     return AudioFrame(
         data=payload[AUDIO_HEADER_LEN : AUDIO_HEADER_LEN + data_len],
         timestamp_ms=timestamp_ms,
         counter=counter,
     )
+
+
+def build_talkback_audio(
+    aac: bytes, audio_format: TalkbackFormat, *, counter: int, timestamp_ms: int
+) -> bytes:
+    """Wrap one raw AAC-LC access unit in ADTS and the P2P audio header."""
+    length = len(aac) + ADTS_HEADER_LEN
+    if not aac or length > audio_format.max_frame_bytes:
+        raise ValueError("Expected one AAC-LC access unit within the talkback frame size limit")
+    # The format supplies sync, MPEG id, profile, sampling rate and the high channel bit.
+    adts = audio_format.adts_prefix + bytes(
+        (
+            ((audio_format.channels & 3) << 6) | (length >> 11),
+            (length >> 3) & 0xFF,
+            ((length & 7) << 5) | 0x1F,
+            0xFC,
+        )
+    )
+    return _AUDIO_HEADER.pack(length, 0, counter, timestamp_ms) + adts + aac
+
+
+def is_aac_lc(data: bytes) -> bool:
+    """Whether the audio starts with an ADTS header for AAC-LC."""
+    return len(data) >= 7 and data[0] == 0xFF and data[1] & 0xF6 == 0xF0 and data[2] >> 6 == 1
 
 
 class MediaKind(StrEnum):

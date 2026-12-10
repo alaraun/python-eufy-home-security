@@ -32,12 +32,21 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from ..exceptions import CaptureStoppedError, DeviceTimeoutError
+from ..exceptions import (
+    CaptureStoppedError,
+    DeviceTimeoutError,
+    UnsupportedError,
+)
 from .clip import ClipWriter, MediaClip, mux_frames
 from .encoder import SETTLE_STANDALONE, SETTLE_STATION, StreamEncoder
 from .media import MediaFrame, MediaKind
+from .session.media_stream import MediaStream
+
+if TYPE_CHECKING:
+    from ..devices.talkback import Talkback
+    from .talkback import TalkbackSpeaker
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -259,6 +268,25 @@ class StreamBroadcast:
     def subscribers(self) -> int:
         """How many readers are attached."""
         return len(self._subscribers)
+
+    @property
+    def talkback_ready(self) -> bool:
+        """Whether a subscribed P2P live view is receiving media."""
+        stream = self._stream
+        return bool(self._subscribers) and isinstance(stream, MediaStream) and stream.talkback_ready
+
+    @contextlib.asynccontextmanager
+    async def async_talkback(self, talkback: Talkback) -> AsyncIterator[TalkbackSpeaker]:
+        """Use the current live view's P2P speaker, guided by Station.talkback.
+
+        Check Station.talkback_support first. Entering a talkback context never
+        wakes a camera or opens a live view.
+        """
+        stream = self._stream
+        if not isinstance(stream, MediaStream) or not self.talkback_ready:
+            raise UnsupportedError("Open the live view with AAC-LC audio before starting talkback")
+        async with stream.async_talkback(talkback) as speaker:
+            yield speaker
 
     @property
     def running(self) -> bool:

@@ -3318,12 +3318,17 @@ class Station:
         spec = talkback_spec(self._product_code(device_sn))
         if spec is None:
             return None
-        return talkback_of(
+        descriptor = talkback_of(
             spec,
             self._condition_unit(device_sn),
             self._connect_type_of(device_sn),
             over_webrtc=self.app_uses_webrtc(device_sn),
         )
+        try:
+            channel = self.channel_for(device_sn)
+        except UnsupportedError:
+            return descriptor
+        return replace(descriptor, target=(self.session.serial, channel))
 
     def talkback_support(self, device_sn: str) -> Evidence:
         """How well talkback to ``device_sn`` is described for the library (:meth:`talkback`).
@@ -3340,35 +3345,38 @@ class Station:
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
         code = self._product_code(device_sn)
         name = code or "this model"
-        spec = talkback_spec(code)
         talk = self.talkback(device_sn)
-        if spec is None or talk is None:
+        if talk is None:
             return Evidence(
                 Support.UNKNOWN, f"the {name} thing description declares no {TALKBACK_ACTION}"
             )
-        if talk.offered is not True:
-            unit = self._condition_unit(device_sn)
+        if talk.supported_p2p_format is None:
+            if talk.offered is not True:
+                unit = self._condition_unit(device_sn)
+                return Evidence(
+                    Support.UNKNOWN,
+                    f"the eufy app offers talkback on a {name} only under its {TALKBACK_ACTION} "
+                    f"conditions ({'cannot tell' if talk.offered is None else 'not met'}: "
+                    f"country {unit.country or 'unknown'})",
+                )
+            routed = self._over_webrtc(device_sn, "talks to")
+            if routed is not None:
+                return Evidence(Support.UNKNOWN, routed)
+            if not talk.skip_command and (talk.start is None or talk.stop is None):
+                return Evidence(
+                    Support.UNKNOWN,
+                    f"the {name} handler starts or stops talkback {self._where(device_sn)} in a "
+                    "way this library does not implement",
+                )
+            if talk.duplex is not TalkbackDuplex.FULL:
+                mode = "an unknown mode" if talk.duplex is None else f"{talk.duplex.value} duplex"
+                return Evidence(
+                    Support.UNKNOWN,
+                    f"the eufy app talks to a {name} in {mode}, whose audio this library does "
+                    "not describe",
+                )
             return Evidence(
-                Support.UNKNOWN,
-                f"the eufy app offers talkback on a {name} only under its {TALKBACK_ACTION} "
-                f"conditions ({'cannot tell' if talk.offered is None else 'not met'}: "
-                f"country {unit.country or 'unknown'})",
-            )
-        routed = self._over_webrtc(device_sn, "talks to")
-        if routed is not None:
-            return Evidence(Support.UNKNOWN, routed)
-        if not talk.skip_command and (talk.start is None or talk.stop is None):
-            return Evidence(
-                Support.UNKNOWN,
-                f"the {name} handler starts or stops talkback {self._where(device_sn)} in a "
-                "way this library does not implement",
-            )
-        if talk.duplex is not TalkbackDuplex.FULL:
-            mode = "an unknown mode" if talk.duplex is None else f"{talk.duplex.value} duplex"
-            return Evidence(
-                Support.UNKNOWN,
-                f"the eufy app talks to a {name} in {mode}, whose audio this library does "
-                "not describe",
+                Support.UNKNOWN, f"the {name} has no supported P2P talkback audio format"
             )
         commands = (
             "without a start or stop command"

@@ -3602,8 +3602,8 @@ empty (an entry without a usable id) reads as no responses, with one warning in 
 ### Talkback
 
 The library describes talkback per device from the eufy app's own data
-([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)); it sends no
-talkback audio yet, so build no talk control on it alone.
+([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)). It sends
+full-duplex AAC-LC on an existing P2P live view.
 
 ```python
 talk = station.talkback(device_sn)  # Talkback | None; no I/O
@@ -3626,8 +3626,34 @@ types import from `eufy_home_security`.
 `talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in full
 duplex, with a start and stop the library has (or none, where the app skips them); else
 `UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC route,
-a start or stop without a library form, half duplex or an unknown mode. Nothing of it is
-verified on hardware.
+a start or stop without a library form, half duplex or an unknown mode.
+
+With a subscriber already watching `broadcast`, wait for `broadcast.talkback_ready` and
+pass the descriptor from `Station.talkback` for that camera. The descriptor names its
+station and channel. `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)`
+offer the same operations for the raw P2P stream. The context leases one speaker on
+that stream's station session.
+
+```python
+async with broadcast.async_talkback(talk) as speaker:
+    async for access_unit in encode_microphone(speaker.format):
+        await speaker.send(access_unit)
+```
+
+Have the microphone encoder use `speaker.format` and pass one raw AAC-LC access unit per
+`send`. The library builds the ADTS frame, paces the audio, and drops oversized frames.
+Exiting the context stops talkback and drops its queued retries, including on cancellation.
+
+- `UnsupportedError` means the live view lacks compatible AAC-LC audio, the stream ended
+  before a send, or the descriptor cannot be used on that camera.
+- `DeviceBusyError` means the station session already leases its speaker.
+- `CommandRejectedError` means the station refused the start or stop command.
+- `DeviceTimeoutError` means the station did not confirm a talkback command in time.
+- `ValueError` means the caller passed an empty access unit to `send`.
+
+The revised sender still awaits hardware verification. The
+[hardware report](../reference/hardware-verification.md#reported-by-users) describes
+the earlier prototype.
 
 ### Arming groups
 

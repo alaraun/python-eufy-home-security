@@ -1182,17 +1182,18 @@ declares the `start_intercom` action, where that action's `available_conditions`
 (most name the account's country). The library keeps this per product in a table
 generated from the thing descriptions and handlers (`devices/_talkback_data.py`, see
 [regenerate-models.md](../how-to/regenerate-models.md)); `Station.talkback(device_sn)`
-reads it for a paired device and `Station.talkback_support(device_sn)` grades it. The
-library sends no talkback audio yet.
+reads it for a paired device and `Station.talkback_support(device_sn)` grades it.
+The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC.
 
 - **Route:** as the live view's ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)).
 - **Start and stop:** the handler's `start_intercom` and `stop_intercom` per connect
   type. Three starts occur: a bare 1005 (`START_TALK_BACK`), a 1005 with `{"value": 0}`
   (the T8210 and others, standalone and behind any station) and a 1700 with
   `commandType` 1001 (most products on their own, a few behind a station); the stops are
-  a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. On P2P the app sends
-  the start and opens the speaker once the start succeeds; it closes the speaker before
-  the stop. A product whose `sdk_model_config` sets `mediaConfig.skipIntercomCmd` (the
+  a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. The bare 1005 and
+  1006 bodies carry the camera channel as u32le, including starts whose recipe supplies
+  `value`. On P2P the app sends the start and opens the speaker once the command
+  succeeds. It closes the speaker before the stop. A product whose `sdk_model_config` sets `mediaConfig.skipIntercomCmd` (the
   T8420) gets neither command.
 - **Mode and codec:** `video_intercom_duplex` 0 is full duplex, 1 half duplex
   (push-to-talk); `video_intercom_audio_type` 0 is AAC-LC, 1 AAC-ELD, 2 PCM. A missing
@@ -1205,7 +1206,14 @@ library sends no talkback audio yet.
   microphone at 16 kHz mono, 32 kbit/s, one 1024-sample frame per `AUDIO_FRAME`, each
   behind a 7-byte ADTS header `FF F9 60 40 …` (MPEG-2 id, no CRC, LC, 16 kHz, mono) that
   carries the frame length; a frame over 640 bytes (header included) is dropped. Half
-  duplex and AAC-ELD are not described.
+  duplex, AAC-ELD and WebRTC talkback have no sender in the library.
+- **Outbound frame (reported):** The [Home Assistant prototype run](../reference/hardware-verification.md#reported-by-users)
+  sent `AUDIO_FRAME` on DRW channel 1 and named the live camera in subheader byte 2.
+  Its clear 16-byte audio header used the inbound layout: ADTS length (u32le), audio
+  type 0 and a reserved byte, the frame counter (u16le), the timestamp in milliseconds
+  (u32le) and four zero bytes. The library shares this layout with the parser in
+  `p2p/media.py`. The speaker paces access units on the live session, drops oversized
+  frames, and discards its outstanding audio retries before sending stop.
 
 ## Proven and not proven
 
@@ -1227,7 +1235,7 @@ library sends no talkback audio yet.
 | ECC media key: AES-256-GCM keyframes and audio | **[verified]** as an ECC offer to a HomeBase 3 (T8160); not seen on a station whose param 1103 asks for it |
 | legacy snapshot (1028) | **[open]** |
 | talkback offered, route, start/stop, mode, codec ([Talkback](#talkback-declared-eufy-app)) | **[declared: eufy app]**, generated per product |
-| talkback (outbound audio, AUDIO_FRAME from client) | **[app]**, not attempted |
+| talkback (outbound AAC-LC over P2P) | **[declared: eufy app]**; prototype [reported by a user](../reference/hardware-verification.md#reported-by-users) on a T8210 behind HomeBase 3 |
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
 | the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
 | any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |

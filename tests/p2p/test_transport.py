@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import warnings
+from collections import Counter
 from collections.abc import AsyncIterator, Iterator
 from ipaddress import IPv4Network
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from eufy_home_security.p2p.did import Did
 from eufy_home_security.p2p.pppp import (
     DrwChunk,
     MsgType,
+    decode_drw_ack,
     decode_packet,
     decode_sockaddr,
     encode_drw_ack,
@@ -185,6 +187,40 @@ def test_acknowledgements_are_bounded_oldest_first_and_cleared_on_resend() -> No
     ack(1, list(range(ACKED_MEMORY + 10)))
     assert not transport.is_acked(1, 0)  # the oldest are forgotten first
     assert transport.is_acked(1, ACKED_MEMORY + 9)
+
+
+async def test_discard_drw_stops_retries_only_for_the_named_owner(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: Counter[int] = Counter()
+    send_to_client = station._send
+
+    def drop_media_acks(packet: bytes) -> None:
+        kind, body = decode_packet(packet)
+        if kind == MsgType.DRW_ACK:
+            channel, indices = decode_drw_ack(body)
+            if channel == 1:
+                received.update(indices)
+                return
+        send_to_client(packet)
+
+    monkeypatch.setattr(station, "_send", drop_media_acks)
+    monkeypatch.setattr(transport_module, "RETRANSMIT_AFTER", 0.15)
+    transport = make_transport()
+    owner = object()
+    try:
+        await transport.connect("127.0.0.1", port=station.discovery_port)
+        discarded = transport.send_drw(1, b"first", owner=owner)
+        other = transport.send_drw(1, b"second", owner=object())
+        ownerless = transport.send_drw(1, b"third")
+        transport.discard_drw(owner)
+
+        async with asyncio.timeout(2):
+            while min(received[other], received[ownerless]) < 2:
+                await asyncio.sleep(0.01)
+        assert received[discarded] == 1
+    finally:
+        transport.close()
 
 
 class _FakeRendezvous(asyncio.DatagramProtocol):
