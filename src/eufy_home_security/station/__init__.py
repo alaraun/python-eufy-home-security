@@ -339,6 +339,11 @@ FRESH_KEYFRAME_WINDOW: Final = 0.5
 """After a live stream's first keyframe, wait this long for a second one and prefer it:
 a T8170 woken again may first replay its last keyframe of the previous stream (minutes
 old) and follow it with a fresh one about 0.2 s later."""
+RTC_IMAGE_CALL_WAIT: Final = 180.0
+"""Seconds a live view on a WebRTC live call waits at most for a live call a live image
+opened for itself on that camera to end (library choice, above the sum of that call's own
+bounds: answer, ICE connect, open, first frame, fresh keyframe, stop and one re-login after
+a 480). The bound covers only that wait, not the view's own open after it."""
 FULL_RESOLUTION_TIMEOUT: Final = 30.0
 """Seconds after the first keyframe a ``full_resolution`` live image waits at most for the
 picture size to hold: a woken T8170 climbs 1280x720 -> 1920x1080 -> 2880x1616 at about
@@ -1082,7 +1087,7 @@ async def _fresh_keyframe(stream: MediaStream) -> bytes:
     return (await _fresh_keyframe_frame(stream)).data
 
 
-async def _fresh_keyframe_frame(stream: MediaStream) -> MediaFrame:
+async def _fresh_keyframe_frame(stream: AsyncIterator[MediaFrame]) -> MediaFrame:
     """The stream's first keyframe, or the next one when it follows within
     :data:`FRESH_KEYFRAME_WINDOW` (the first was then a replayed, stale one)."""
     first: MediaFrame | None = None
@@ -1244,6 +1249,12 @@ class Station:
         read (:meth:`_open_lens_view`)."""
         self._open_order = itertools.count()
         """The order of each live open sent with a layout (:attr:`_open_views`)."""
+        self._rtc_view_opens: dict[int, list[asyncio.Event]] = {}
+        """Per channel, the live views opening on a WebRTC live call, each event set when
+        its open ends (:meth:`_rtc_view`)."""
+        self._rtc_image_calls: dict[int, asyncio.Event] = {}
+        """Per channel, the live call a live image opened for itself while it runs, set
+        when it ends (:meth:`_rtc_live_image`)."""
         self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
         """Per (channel, parameter), held by a setting write from its fresh read until
         its reply (:meth:`_merging`)."""
@@ -2925,11 +2936,14 @@ class Station:
         closed like a P2P :class:`~..p2p.session.media_stream.MediaStream` (both are a
         :class:`~..p2p.session.media_stream.LiveStream`); ``wait`` and the media key do
         not apply to it, and ``preset`` raises :class:`~..exceptions.UnsupportedError`.
+        It opens after a live call a live image opened for itself on that camera ends,
+        or raises :class:`~..exceptions.DeviceTimeoutError` when that call outlasts
+        :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`).
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
         if device is not None and preset is None and self._rtc_route(device.device_sn):
-            return await self._rtc_open(device, ch, lens_view)
+            return await self._rtc_view(device, ch, lens_view)
         if preset is not None:
             if device_sn is None:
                 raise ValueError("preset needs device_sn")
@@ -3144,6 +3158,36 @@ class Station:
             return None
         return rtc_live_open(self._product_code(device_sn), connect)
 
+    async def _rtc_view(
+        self, device: CloudDevice, channel: int, lens_view: LensView | None
+    ) -> LiveStream:
+        """A live view of ``device`` on a WebRTC live call (:meth:`_rtc_open`). A live
+        image never places a call beside a live view of that camera: a call a live image
+        opened for itself on ``channel`` ends first (waited for at most
+        :data:`RTC_IMAGE_CALL_WAIT`, then :class:`~..exceptions.DeviceTimeoutError`), and a
+        live image asked while this open is under way waits for it and takes its keyframe
+        from this call (:meth:`_rtc_live_image`)."""
+        opened = asyncio.Event()
+        opens = self._rtc_view_opens.setdefault(channel, [])
+        opens.append(opened)
+        try:
+            try:
+                async with asyncio.timeout(RTC_IMAGE_CALL_WAIT):
+                    while (image_call := self._rtc_image_calls.get(channel)) is not None:
+                        await image_call.wait()
+            except TimeoutError:
+                raise DeviceTimeoutError(
+                    f"a live image's call on channel {channel} did not end within "
+                    f"{RTC_IMAGE_CALL_WAIT:g}s",
+                    device_sn=device.device_sn,
+                ) from None
+            return await self._rtc_open(device, channel, lens_view)
+        finally:
+            opened.set()
+            opens.remove(opened)
+            if not opens:
+                del self._rtc_view_opens[channel]
+
     async def _rtc_open(
         self, device: CloudDevice, channel: int, lens_view: LensView | None
     ) -> LiveStream:
@@ -3217,7 +3261,7 @@ class Station:
         (:meth:`app_uses_webrtc`) and the library opens no WebRTC live call for it, or the
         device's handler opens it there in a way the library does not implement.
         ``DECLARED`` where the library opens the WebRTC live call (:meth:`_rtc_route`;
-        the live image is not taken from it). Otherwise
+        the live image comes from it too). Otherwise
         :attr:`~..devices.support.Support.VERIFIED` from the model's profile; else
         ``DECLARED`` when the library sends the open the device's handler sends under
         this station (:func:`~..devices.live_open.library_live_open`, generated from the
@@ -3842,7 +3886,9 @@ class Station:
                 f"{redact_serial(device_sn)} is a standalone device: it lists no recordings, "
                 "so there is no trigger frame (use THUMBNAIL or LIVE)"
             )
-        if source is ImageSource.LIVE and (reason := self._live_refusal(device_sn)) is not None:
+        if source is ImageSource.LIVE and (
+            (reason := self._live_refusal(device_sn, rtc=True)) is not None
+        ):
             return reason
         if IMAGE_SOURCES[source].needs_media and not self.session.carries_media:
             return f"a {source} image needs media, which this station's WebRTC link does not carry"
@@ -3885,6 +3931,15 @@ class Station:
         :data:`~..p2p.encoder.SETTLE_STATION`), at most :data:`FULL_RESOLUTION_TIMEOUT`
         after the first keyframe, and the largest size's keyframe is returned; the
         camera stays awake that long.
+
+        A camera streamed over a WebRTC live call (:meth:`live_support`) gives a ``LIVE``
+        image from that call: the next keyframe of the newest live view open on its channel
+        (no second call), else a fresh keyframe of a call opened for the image and ended
+        after it, which wakes a battery camera. A live image never places a call beside a
+        live view of that camera: an image asked while a view opens waits for that view, and
+        a view asked while the image's own call runs opens after it ends. Its frames carry
+        no picture size: no ``width`` and ``height``, and ``wait`` and ``full_resolution``
+        do not apply.
 
         Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a
         source :meth:`image_sources` does not list for it (before anything is sent), and
@@ -4049,6 +4104,12 @@ class Station:
         wait: bool = True,
         full_resolution: bool = False,
     ) -> CameraImage:
+        device = self._device_on_channel(channel)
+        if device is not None and self._rtc_route(device.device_sn) is not None:
+            return await self._ptz.run_capture(
+                device_sn, None, lambda: self._rtc_live_image(device, channel)
+            )
+
         async def capture() -> CameraImage:
             stream = await self._session_live(channel, wait=wait)
             async with stream:
@@ -4077,6 +4138,51 @@ class Station:
 
         self._refuse_live(device_sn)
         return await self._ptz.run_capture(device_sn, None, capture)
+
+    async def _rtc_live_image(self, device: CloudDevice, channel: int) -> CameraImage:
+        """A live image of ``device`` from its WebRTC live call (:meth:`_rtc_route`): the
+        next keyframe of the newest live view open on ``channel``, as the app takes one
+        from its open live player (no second call; the view runs on). A view still
+        opening there is waited for first, and a view that ends before its keyframe
+        leaves the image to the next choice. Without a view, a fresh keyframe of a live
+        call opened for the image and ended after it, as a P2P live image is taken; a
+        view asked meanwhile opens after that call (:meth:`_rtc_view`). The frames of a
+        live call carry no picture size, so the image has none."""
+        from ..rtc.live_stream import RtcLiveStream  # noqa: PLC0415 - the rtc package, on use only
+
+        frame: MediaFrame | None = None
+        while frame is None:
+            views = [
+                v for _, v, _ in self._still_open_views(channel) if isinstance(v, RtcLiveStream)
+            ]
+            if views:
+                with views[-1].keyframes() as tap:
+                    frame = await anext(tap, None)
+            elif opens := self._rtc_view_opens.get(channel):
+                await opens[0].wait()
+            else:
+                frame = await self._rtc_own_call_keyframe(device, channel)
+        _LOGGER.debug(
+            "%s: live image of %s from %s live call",
+            self._log_name,
+            redact_serial(device.device_sn),
+            "the open" if views else "its own",
+        )
+        return CameraImage.keyframe(
+            source=ImageSource.LIVE, device_sn=device.device_sn, data=frame.data, codec=frame.codec
+        )
+
+    async def _rtc_own_call_keyframe(self, device: CloudDevice, channel: int) -> MediaFrame:
+        """A fresh keyframe of a live call opened on ``channel`` for a live image and ended
+        after it; a live view asked meanwhile waits for its end (:meth:`_rtc_view`)."""
+        ended = self._rtc_image_calls[channel] = asyncio.Event()
+        try:
+            stream = await self._rtc_open(device, channel, None)
+            async with stream:
+                return await _fresh_keyframe_frame(stream)
+        finally:
+            del self._rtc_image_calls[channel]
+            ended.set()
 
     # ── pan/tilt presets ─────────────────────────────────────────────────────
 

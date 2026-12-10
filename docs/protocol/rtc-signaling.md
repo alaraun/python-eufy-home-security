@@ -462,11 +462,22 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   ends the call (no HANGUP: a private call). The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
   the firmware, as the app's player decides it.
 
-Not established: the CALL's channel for a camera behind a station (the camera's channel
-is sent), the station message id's first value after an app start, and whether a
-station other than those four seals the frames on its firmware. `wait`, `preset` and the
-media key of `async_open_live` do not apply to a live call (`preset` raises
-`UnsupportedError`), and the live image (`ImageSource.LIVE`) is not taken from it yet.
+Not established: the CALL's channel for a camera behind a station (the camera's channel is
+sent), the station message id's first value after an app start, and whether a station
+other than those four seals the frames on its firmware. `wait`, `preset` and the media key
+of `async_open_live` do not apply to a live call (`preset` raises `UnsupportedError`). A
+live image (`ImageSource.LIVE`) comes from the live call. With a live view open on that
+camera, it is the next keyframe of the newest such view, as the app takes its snapshot
+from the open live player (no second call; the view runs on). Without one, the library
+opens a call for the image, takes a fresh keyframe and ends the call, as for a P2P live
+image (it wakes a battery camera). A live image never places a call beside a live view of
+that camera, as the app takes its snapshot from the one player it runs per camera: an
+image asked while a view's call opens waits for it and takes its keyframe there; a view
+asked while an image's own call runs opens after that call ends (waited for at most 180 s,
+then `DeviceTimeoutError`); a view that ends before its keyframe, closed or hung up,
+leaves the image to the next choice (another open view, else its own call). Two live views
+of one camera still place two calls. A live call's frames carry no picture size, so that
+image has no `width` or `height`, and `full_resolution` does not apply.
 
 ## Command encryption
 

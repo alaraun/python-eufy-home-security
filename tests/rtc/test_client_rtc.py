@@ -313,7 +313,7 @@ async def test_a_station_link_without_media_offers_no_live_image_whatever_the_li
         await eufy.async_login()
         await eufy.async_discover()
         station = eufy.stations[RTC_STATION_SN]
-        monkeypatch.setattr(station, "_live_refusal", lambda _device_sn: None)
+        monkeypatch.setattr(station, "_live_refusal", lambda _device_sn, **_: None)
         sources = station.image_sources(RTC_CAMERA_SN)
     finally:
         await eufy.async_close()

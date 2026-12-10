@@ -432,8 +432,8 @@ reason: grade and refusal are one decision, so are `Station.image_sources` (no `
 and `Station.preset_image_support`. The exception is a device behind a P2P station
 whose handler sends its open and stop on the WebRTC live call, with the consumer's
 opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live view opens there
-(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)); its live
-image still does not. A product the table does not list gets the defaults:
+(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its
+live image is taken there too. A product the table does not list gets the defaults:
 `single` standalone, `station` behind a station.
 
 ### Which stop a device gets **[declared]**
