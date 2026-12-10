@@ -9,12 +9,17 @@ from pathlib import Path
 import pytest
 
 from eufy_home_security.devices import ptz
+from eufy_home_security.devices._ptz_data import ZOOM_LEVELS, ZOOM_VIEW_GATES
 from eufy_home_security.devices.ptz import (
     PTZ_IDENTIFIERS,
+    ZOOM_LEVELS_FALLBACK,
     PtzForm,
     has_ptz_recipes,
     ptz_actions,
     ptz_form,
+    zoom_levels,
+    zoom_view_gate,
+    zooms_in_dual_view,
 )
 from eufy_home_security.devices.recipes import PARENT_CONNECT_TYPES, ConnectType, PtzAction
 
@@ -75,6 +80,61 @@ def test_the_user_facing_preset_actions_are_thing_model_actions() -> None:
         "get_preset_position_pic",
     }
     assert set(PtzAction) <= set(PTZ_IDENTIFIERS)
+
+
+@pytest.mark.parametrize(
+    ("code", "gate"),
+    [
+        # the action's available conditions and the player config both name view_mode
+        ("T8170", "view_mode"),
+        ("t8425", "view_mode"),
+        # neither names a view mode: zoom in every view (T8174 is routed by data alone)
+        ("T8172", None),
+        ("t8172", None),
+        ("T8174", None),
+        ("T7100", None),
+    ],
+)
+def test_the_view_mode_that_gates_zoom(code: str, gate: str | None) -> None:
+    assert zoom_view_gate(code) == gate
+    assert zooms_in_dual_view(code) is (gate is None)
+
+
+def test_zoom_in_dual_view_needs_the_products_data() -> None:
+    """A product that declares no zoom, or no product, keeps the single-view rule."""
+    assert zoom_view_gate("T8410") is None
+    assert not zooms_in_dual_view("T8410")
+    assert not zooms_in_dual_view("T8160")
+    assert not zooms_in_dual_view(None)
+
+
+def test_every_zoom_product_has_a_view_gate_entry() -> None:
+    assert set(ZOOM_VIEW_GATES) == {c for c, a in ptz._TABLE.items() if "set_picture_zoom" in a}
+    assert set(ZOOM_VIEW_GATES.values()) <= {None, *ptz.DUAL_VIEW_VALUES}
+
+
+@pytest.mark.parametrize(
+    ("code", "levels"),
+    [
+        # the player configuration's pictureZoomItems
+        ("T8180", (1, 3, 5)),
+        ("t8180", (1, 3, 5)),
+        # none named: the app's 1x and 3x
+        ("T8172", (1, 3)),
+        ("T8170", (1, 3)),
+        # no zoom declared
+        ("T8410", ()),
+        (None, ()),
+    ],
+)
+def test_the_zoom_levels_the_app_offers(code: str | None, levels: tuple[int, ...]) -> None:
+    assert zoom_levels(code) == levels
+
+
+def test_every_zoom_product_has_zoom_levels() -> None:
+    assert set(ZOOM_LEVELS) == set(ZOOM_VIEW_GATES)
+    assert ZOOM_LEVELS_FALLBACK == (1, 3)
+    assert all(levels and min(levels) >= 1 for levels in ZOOM_LEVELS.values())
 
 
 def test_an_unlisted_product_has_no_recorded_action() -> None:

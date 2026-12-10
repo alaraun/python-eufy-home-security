@@ -18,8 +18,18 @@ from ..devices.capabilities import (
     own_profile,
     profile_for_serial,
 )
-from ..devices.live_view import LensView
-from ..devices.ptz import PtzForm, has_ptz_recipes, ptz_actions, ptz_form
+from ..devices.live_view import Lens, LensView
+from ..devices.model_settings import Setting
+from ..devices.ptz import (
+    DUAL_VIEW_VALUES,
+    PtzForm,
+    has_ptz_recipes,
+    ptz_actions,
+    ptz_form,
+    zoom_levels,
+    zoom_view_gate,
+    zooms_in_dual_view,
+)
 from ..devices.ptz import app_version as ptz_app_version
 from ..devices.recipes import (
     MAX_PRESET_SLOTS,
@@ -130,6 +140,12 @@ class PtzOwner(Protocol):
 
     def _refuse_live(self, device_sn: str) -> None: ...
 
+    def settings_for(self, device_sn: str | None = None) -> tuple[Setting, ...]: ...
+
+    def lenses(self, device_sn: str) -> tuple[Lens, ...]: ...
+
+    def _open_lens_view(self, channel: int) -> LensView | None: ...
+
     async def _ptz_recipe(self, recipe: Recipe, channel: int) -> RecipeReply: ...
 
     async def _session_live(
@@ -221,6 +237,13 @@ class StationPtz:
             return grade
         routed = self._station._over_webrtc(device_sn, f"sends {' and '.join(actions)} to")
         return grade if routed is None else Evidence(Support.UNKNOWN, routed)
+
+    def _gate_read(self, device_sn: str, gate: str) -> tuple[Setting, int] | None:
+        """``device_sn``'s view-mode setting ``gate`` and the parameter it reads, or None
+        when it has no read rule."""
+        setting = next((s for s in self._station.settings_for(device_sn) if s.key == gate), None)
+        read = None if setting is None else setting.read_param
+        return None if setting is None or read is None else (setting, read)
 
     def _handler_grade(
         self, device_sn: str, capability: Capability, actions: tuple[str, ...]
@@ -375,22 +398,83 @@ class StationPtz:
         """See :meth:`Station.zoom`."""
         return self.zooms.get(device_sn)
 
+    def zoom_levels(self, device_sn: str) -> tuple[int, ...]:
+        """See :meth:`Station.zoom_levels`."""
+        return zoom_levels(self._station._product_code(device_sn))
+
+    def max_zoom(self, device_sn: str) -> float:
+        """See :meth:`Station.max_zoom`."""
+        if self._zoom_range_verified(device_sn):
+            return MAX_ZOOM
+        levels = self.zoom_levels(device_sn)
+        return float(max(levels)) if levels else MAX_ZOOM
+
+    def _zoom_range_verified(self, device_sn: str) -> bool:
+        """Whether ``device_sn``'s zoom is verified on hardware up to ``MAX_ZOOM``: a
+        ``VERIFIED`` zoom grade from the profile of its own product. Another product on
+        the same serial prefix (its cloud product code differs) keeps the app's levels."""
+        profile = own_profile(device_sn)
+        if profile is None or profile.model != self._station._product_code(device_sn):
+            return False
+        grade = self._station.ptz_support(device_sn, Capability.PTZ_ZOOM)
+        return grade.support is Support.VERIFIED
+
     async def async_set_zoom(self, device_sn: str, zoom: float) -> None:
         """See :meth:`Station.async_set_zoom`."""
-        if not (MIN_ZOOM <= zoom <= MAX_ZOOM):
-            raise ValueError(f"zoom {zoom!r} is outside {MIN_ZOOM:g}..{MAX_ZOOM:g}")
         channel = self._require_ptz(device_sn, Capability.PTZ_ZOOM)
         self._ptz_form(device_sn, "set_picture_zoom")
-        view_mode = (
-            self._station.session.merged_params().devices.get(channel, {}).get(VIEW_MODE_PARAM)
-        )
-        if json_int(view_mode) == DUAL_VIEW:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is in dual view; zoom needs single",
-                device_sn=device_sn,
-            )
+        top = self.max_zoom(device_sn)
+        if not (MIN_ZOOM <= zoom <= top):
+            raise ValueError(f"zoom {zoom!r} is outside {MIN_ZOOM:g}..{top:g} for this model")
+        reason = self._zoom_view_refusal(device_sn, channel)
+        if reason is not None:
+            raise UnsupportedError(f"{redact_serial(device_sn)} {reason}", device_sn=device_sn)
         self.refuse_while_capturing(device_sn)
         await self._station._ptz_recipe(set_picture_zoom(zoom), self._target(device_sn, channel))
+
+    def _zoom_view_refusal(self, device_sn: str, channel: int) -> str | None:
+        """Why the app offers ``device_sn`` no zoom in its current view, or None: dual
+        view where the product's data ties zoom to single view (:meth:`_dual_view_refusal`),
+        or a camera listing lenses whose open live view shows its fixed lens alone
+        (:attr:`~..devices.live_view.LensView.MAIN`). With no live view open the lens
+        rule refuses nothing, as in the app."""
+        dual = self._dual_view_refusal(device_sn, channel)
+        if dual is not None:
+            return dual
+        if self._station.lenses(device_sn) and (
+            self._station._open_lens_view(channel) is LensView.MAIN
+        ):
+            return "shows its fixed lens alone; zoom needs another lens view"
+        return None
+
+    def _dual_view_refusal(self, device_sn: str, channel: int) -> str | None:
+        """The dual-view refusal of :meth:`_zoom_view_refusal`. A product with a view-mode
+        gate (:func:`~..devices.ptz.zoom_view_gate`) reads that setting through its own
+        read rule: refused in dual view and when it reports a value the rule cannot read
+        (fail closed). A view mode the camera has not reported reads as not dual, as in
+        the app, and so does a gate without a read rule (the camera never reports a view
+        mode the library reads). A product without the data is refused when it reports
+        dual view (param 6243 = 12)."""
+        code = self._station._product_code(device_sn)
+        params = self._station.session.merged_params().devices.get(channel, {})
+        gate = zoom_view_gate(code)
+        if gate is None:
+            if zooms_in_dual_view(code) or json_int(params.get(VIEW_MODE_PARAM)) != DUAL_VIEW:
+                return None
+            return "is in dual view; zoom needs single"
+        found = self._gate_read(device_sn, gate)
+        if found is None:
+            return None
+        setting, read = found
+        raw = params.get(read)
+        if raw is None:
+            return None
+        value = setting.decode(raw, params)
+        if value is None:
+            return f"reports a {gate} the library cannot read; zoom needs single view"
+        return (
+            "is in dual view; zoom needs single" if str(value) == DUAL_VIEW_VALUES[gate] else None
+        )
 
     def is_capturing(self, device_sn: str) -> bool:
         """See :meth:`Station.is_capturing`."""

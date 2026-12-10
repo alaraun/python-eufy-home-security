@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import contextlib
 import ipaddress
+import itertools
 import logging
 import re
 import time
@@ -1235,6 +1237,12 @@ class Station:
         a multi-camera open's parameter read counted for (:meth:`_read_lens_params`)."""
         self._lens_read_locks: dict[int, asyncio.Lock] = {}
         """Per channel, held while its parameter read runs, so concurrent opens share it."""
+        self._open_views: dict[int, list[tuple[int, LiveStream, LensView]]] = {}
+        """Per channel, the live views opened with a layout, in the order their opens were
+        sent: (open order, stream, layout); a closed view's entry goes at the next record or
+        read (:meth:`_open_lens_view`)."""
+        self._open_order = itertools.count()
+        """The order of each live open sent with a layout (:attr:`_open_views`)."""
         self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
         """Per (channel, parameter), held by a setting write from its fresh read until
         its reply (:meth:`_merging`)."""
@@ -2961,9 +2969,39 @@ class Station:
                     len(lenses),
                 )
         kwargs.setdefault("media_key", self.media_key_type(channel))
-        return await self.session.async_open_live(
+        order = next(self._open_order)
+        stream = await self.session.async_open_live(
             channel, live_open=mode, live_stop=stop, live_view=view, **kwargs
         )
+        if view is not None:
+            self._record_view(channel, order, stream, view.view)
+        return stream
+
+    def _still_open_views(self, channel: int) -> list[tuple[int, LiveStream, LensView]]:
+        """``channel``'s recorded live views that are still open, in open order; the
+        closed ones are dropped from the record."""
+        views = [v for v in self._open_views.get(channel, ()) if not v[1].closed]
+        if views:
+            self._open_views[channel] = views
+        else:
+            self._open_views.pop(channel, None)
+        return views
+
+    def _record_view(self, channel: int, order: int, stream: LiveStream, view: LensView) -> None:
+        """Record live view ``stream`` on ``channel`` with its layout ``view``, at its open's
+        place (``order``, taken as the open was sent): an open that completes after a later
+        one does not stand for the layout sent last."""
+        views = self._still_open_views(channel)
+        bisect.insort(views, (order, stream, view), key=lambda v: v[0])
+        self._open_views[channel] = views
+
+    def _open_lens_view(self, channel: int) -> LensView | None:
+        """The layout of the live view on ``channel`` whose open was sent last among those
+        still open, as that open sent it; None when none is open or its open sent no
+        layout. A second stream on a busy channel and a later view closed first leave the
+        earlier view's layout in force."""
+        views = self._still_open_views(channel)
+        return views[-1][2] if views else None
 
     def lenses(self, device_sn: str) -> tuple[Lens, ...]:
         """The lenses ``device_sn`` lists (:data:`~..devices.live_view.LENS_LIST_PARAM`),
@@ -3131,12 +3169,15 @@ class Station:
         def open_command(msg_id: int) -> LiveCommand:
             return rtc_open_command(mode, channel, account_id, view, msg_id)
 
-        return await opener.open(
+        order = next(self._open_order)
+        stream = await opener.open(
             channel=channel,
             open_command=open_command,
             stop_command=rtc_stop_command(stop, channel, account_id),
             encrypted=self.serial[:5] in ENCRYPTING_STATIONS,
         )
+        self._record_view(channel, order, stream, view.view)
+        return stream
 
     def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:
         """Why the library sends ``device_sn`` no live open on this station, or None when
@@ -4071,8 +4112,8 @@ class Station:
         return self._ptz.zoom(device_sn)
 
     async def async_set_zoom(self, device_sn: str, zoom: float) -> None:
-        """Zoom camera ``device_sn``'s picture to ``zoom`` (1x-12x) about its centre.
-        Wakes a battery camera.
+        """Zoom camera ``device_sn``'s picture to ``zoom`` (1x to :meth:`max_zoom`) about
+        its centre. Wakes a battery camera.
 
         Returns at the camera's receipt; the camera echoes the zoom within about 0.1 s
         (:meth:`zoom`) and the picture follows within about 3 s, in a running live
@@ -4083,12 +4124,31 @@ class Station:
         own zoom (1x for most). Send it while a view is open.
 
         Raises ``ValueError`` for a zoom outside :data:`~..devices.recipes.MIN_ZOOM`
-        .. :data:`~..devices.recipes.MAX_ZOOM`, ``UnsupportedError`` for a model without
-        zoom or a camera in dual view (param 6243), and
-        :class:`~..exceptions.DeviceBusyError` while a capture holds the camera; nothing
+        .. :meth:`max_zoom`; ``UnsupportedError`` for a model without zoom and where the
+        eufy app offers no zoom in the camera's current view: dual view where the
+        product's data ties zoom to single view (:func:`~..devices.ptz.zoom_view_gate`,
+        read through the product's own ``view_mode`` read rule; a view mode that rule
+        cannot read is refused too, while one not reported, or a ``view_mode`` without a
+        read rule, reads as not dual, as in the app), and a camera that lists lenses
+        (:meth:`lenses`) while its open live view (the one opened last among those still
+        open) shows the fixed lens alone (:attr:`~..devices.live_view.LensView.MAIN`); and
+        :class:`~..exceptions.DeviceBusyError` while a capture holds the camera. Nothing
         is sent for these.
         """
         return await self._ptz.async_set_zoom(device_sn, zoom)
+
+    def zoom_levels(self, device_sn: str) -> tuple[int, ...]:
+        """The zoom levels the eufy app offers for ``device_sn`` (its 1x/3x buttons,
+        :func:`~..devices.ptz.zoom_levels`); ``()`` for a model that declares no zoom."""
+        return self._ptz.zoom_levels(device_sn)
+
+    def max_zoom(self, device_sn: str) -> float:
+        """The largest zoom :meth:`async_set_zoom` accepts for ``device_sn``: the largest
+        of :meth:`zoom_levels`, as in the eufy app; :data:`~..devices.recipes.MAX_ZOOM`
+        where the zoom of the device's own product is verified on hardware over that
+        range (:meth:`ptz_support` ``VERIFIED`` from that product's profile; another
+        product on its serial prefix keeps its levels) or the model declares no levels."""
+        return self._ptz.max_zoom(device_sn)
 
     def is_capturing(self, device_sn: str) -> bool:
         """Whether a live or preset image of ``device_sn`` is being taken (see

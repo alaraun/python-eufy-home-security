@@ -6,7 +6,15 @@ app runs. A product is listed when its thing description declares at least one a
 :class:`PtzForm` whose library recipe equals the handler's, or none (the handler sends
 something the library does not, a WebRTC route among them). The app sends an action only
 when the device's thing description declares it, so an action the product does not
-declare is never sent. Pure lookups: no I/O.
+declare is never sent.
+
+Per product that declares ``set_picture_zoom``, the file also records the view-mode
+property that keeps the app's zoom out of dual view, or none: the app offers zoom only
+where the action's available conditions pass and the player configuration's view-mode
+property (``config.switchLandscape`` of ``player_model_config``) does not read dual. A
+product whose two rules name no view-mode property zooms in every view **[declared: eufy
+app]**. It also records the zoom levels the app offers for the product (its zoom buttons,
+:func:`zoom_levels`). Pure lookups: no I/O.
 """
 
 from __future__ import annotations
@@ -16,7 +24,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
-from ._ptz_data import APP_VERSION, PTZ
+from ._ptz_data import APP_VERSION, PTZ, ZOOM_LEVELS, ZOOM_VIEW_GATES
 from .recipes import ConnectType, PtzAction
 
 
@@ -41,6 +49,13 @@ PTZ_IDENTIFIERS: Final = (
     "set_picture_zoom",
 )
 """The thing-model actions behind the library's pan/tilt, preset and zoom calls."""
+
+DUAL_VIEW_VALUES: Final[Mapping[str, str]] = MappingProxyType({"view_mode": "0"})
+"""Per view-mode property the library reads, the value the app reads as dual view
+(``view_mode`` 0 = Dual, reported as param 6243 = 12)."""
+
+ZOOM_LEVELS_FALLBACK: Final = (1, 3)
+"""The zoom levels the app offers where a product's player configuration names none."""
 
 _TABLE: Final[Mapping[str, Mapping[str, Mapping[ConnectType, PtzForm | None]]]] = MappingProxyType(
     {
@@ -85,3 +100,30 @@ def ptz_form(product_code: str | None, identifier: str, connect: ConnectType) ->
     if product_code is None:
         return None
     return _TABLE.get(product_code.upper(), {}).get(identifier, {}).get(connect)
+
+
+def zoom_view_gate(product_code: str | None) -> str | None:
+    """The view-mode property of :data:`DUAL_VIEW_VALUES` that keeps ``product_code``'s
+    zoom out of dual view; None when no app rule ties its zoom to a view mode, or the
+    product declares no zoom."""
+    if product_code is None:
+        return None
+    return ZOOM_VIEW_GATES.get(product_code.upper())
+
+
+def zooms_in_dual_view(product_code: str | None) -> bool:
+    """Whether the app offers ``product_code``'s zoom in dual view too: it declares
+    ``set_picture_zoom`` and no app rule ties it to a view mode. False for a product
+    without that data, which keeps zoom to single view."""
+    if product_code is None:
+        return False
+    code = product_code.upper()
+    return code in ZOOM_VIEW_GATES and ZOOM_VIEW_GATES[code] is None
+
+
+def zoom_levels(product_code: str | None) -> tuple[int, ...]:
+    """The zoom levels (1x, 3x, ...) the app offers for ``product_code``'s picture zoom,
+    in every view where it offers zoom; ``()`` for a product that declares no zoom."""
+    if product_code is None:
+        return ()
+    return ZOOM_LEVELS.get(product_code.upper(), ())
