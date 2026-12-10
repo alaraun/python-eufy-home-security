@@ -15,7 +15,7 @@ import struct
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 from .._logging import LogThrottle, redact
 from ..exceptions import ProtocolError
@@ -190,11 +190,30 @@ class AccessUnit:
 class _Depacketizer:
     """Collects NAL units per RTP timestamp; a marker bit or a new timestamp ends
     the frame. A lost fragment drops the NAL unit it belonged to; a frame whose payloads
-    pass :data:`MAX_ACCESS_UNIT` bytes is dropped."""
+    pass :data:`MAX_ACCESS_UNIT` bytes is dropped, and so is a frame :meth:`lose` cuts
+    (counted in :attr:`cut_frames`).
+
+    The class constants are codec data: ``OPENERS`` are the NAL unit types only an access
+    unit's first NAL unit has among those the device sends (a parameter set that leads the
+    others, an access unit delimiter), ``KEY_TYPES`` the keyframe slice types."""
+
+    OPENERS: ClassVar[frozenset[int]]
+    KEY_TYPES: ClassVar[frozenset[int]]
+    _HEADER: ClassVar[int]  # payload header bytes (the NAL unit header's size)
+    _AGGREGATE: ClassVar[int]
+    _FRAGMENT: ClassVar[int]
+    _FU_TYPE: ClassVar[int]  # the type bits of a fragment's header
 
     def __init__(self) -> None:
         self._nals: list[bytes] = []
         self._timestamp: int | None = None
+        self._cut = False
+        self._lost: int | None = None
+        self._cut_ts: int | None = None  # the RTP time of the frame lose() dropped
+        self._cut_counted = False  # lose() counted the frame in progress
+        self.cut_frames = 0
+        """Frames dropped by a cut: the one in progress (unless it goes on from a whole NAL
+        unit), and the next packet's."""
         self._fragment: bytearray | None = None
         self._next_seq: int | None = None
         self._size = 0
@@ -204,6 +223,18 @@ class _Depacketizer:
     def push(self, packet: RtpPacket) -> list[AccessUnit]:
         """Take one packet; returns the frames it completes (none, or one or two when a
         new timestamp ends the previous frame)."""
+        if self._cut:
+            self._cut = False
+            if not self.begins_nal_unit(packet.payload):
+                if packet.timestamp != self._cut_ts:
+                    self.cut_frames += 1
+                self._lost = packet.timestamp
+            elif self._cut_counted and packet.timestamp == self._cut_ts:
+                self.cut_frames -= 1  # the frame goes on, without its head
+        if self._lost is not None:
+            if packet.timestamp == self._lost:
+                return []
+            self._lost = None
         out: list[AccessUnit] = []
         if self._timestamp is not None and packet.timestamp != self._timestamp:
             out.extend(self._flush())
@@ -222,6 +253,41 @@ class _Depacketizer:
         if packet.marker:
             out.extend(self._flush())
         return out
+
+    def lose(self) -> None:
+        """Packets were lost before the next one: drop the frame in progress, and the next
+        packet's frame when that packet continues a NAL unit (its head is lost). A frame
+        that goes on from a whole NAL unit is kept without its head, and not counted as cut:
+        the receiver judges what is left."""
+        self._cut = True
+        self._cut_counted = self._timestamp is not None and not self._overflow
+        if self._cut_counted:
+            self.cut_frames += 1
+        self._cut_ts = self._lost if self._timestamp is None else self._timestamp
+        self._nals, self._timestamp, self._fragment, self._next_seq = [], None, None, None
+        self._size = 0
+        self._overflow = False
+
+    @classmethod
+    def opens_access_unit(cls, payload: bytes) -> bool:
+        """Whether an RTP payload's first NAL unit (a single one, or the first of an
+        aggregation; never a fragment) is of an ``OPENERS`` type."""
+        first = cls._first_type(payload)
+        return first is not None and first in cls.OPENERS
+
+    @classmethod
+    def begins_nal_unit(cls, payload: bytes) -> bool:
+        """Whether an RTP payload begins a NAL unit: anything but a fragment without its
+        start bit."""
+        if cls._nal_type(payload) != cls._FRAGMENT:
+            return True
+        return len(payload) > cls._HEADER and bool(payload[cls._HEADER] & 0x80)
+
+    @classmethod
+    def carries_keyframe(cls, payload: bytes) -> bool:
+        """Whether an RTP payload carries a keyframe slice, whole, aggregated or as a
+        fragment."""
+        return any(kind in cls.KEY_TYPES for kind in cls._types(payload))
 
     def _flush(self) -> list[AccessUnit]:
         nals, self._nals = self._nals, []
@@ -257,9 +323,33 @@ class _Depacketizer:
     def _unpack(self, payload: bytes) -> list[bytes]:
         raise NotImplementedError
 
-    @staticmethod
-    def _is_key(nal: bytes) -> bool:
+    @classmethod
+    def _types(cls, payload: bytes) -> list[int]:
+        """The NAL unit types a payload carries (a fragment's own type included)."""
+        kind = cls._nal_type(payload)
+        if kind == cls._AGGREGATE:
+            nals = cls._aggregated(payload, cls._HEADER)
+            return [k for nal in nals if (k := cls._nal_type(nal)) is not None]
+        if kind == cls._FRAGMENT:
+            return [payload[cls._HEADER] & cls._FU_TYPE] if len(payload) > cls._HEADER else []
+        return [] if kind is None else [kind]
+
+    @classmethod
+    def _first_type(cls, payload: bytes) -> int | None:
+        """The type of a payload's first NAL unit (an aggregation's first; a fragment's
+        payload header type, which no opener has)."""
+        kind = cls._nal_type(payload)
+        if kind == cls._AGGREGATE:
+            return next((cls._nal_type(nal) for nal in cls._aggregated(payload, cls._HEADER)), None)
+        return kind
+
+    @classmethod
+    def _nal_type(cls, nal: bytes) -> int | None:
         raise NotImplementedError
+
+    @classmethod
+    def _is_key(cls, nal: bytes) -> bool:
+        return cls._nal_type(nal) in cls.KEY_TYPES
 
 
 class H264Depacketizer(_Depacketizer):
@@ -267,6 +357,9 @@ class H264Depacketizer(_Depacketizer):
 
     STAP_A: Final = 24
     FU_A: Final = 28
+    OPENERS = frozenset({7, 9})  # SPS, access unit delimiter
+    KEY_TYPES = frozenset({5})  # IDR slice
+    _HEADER, _AGGREGATE, _FRAGMENT, _FU_TYPE = 1, STAP_A, FU_A, 0x1F
 
     def _unpack(self, payload: bytes) -> list[bytes]:
         if not payload:
@@ -282,9 +375,9 @@ class H264Depacketizer(_Depacketizer):
             return self._fragment_part(bool(fu & 0x80), bool(fu & 0x40), header, payload[2:])
         return [payload]
 
-    @staticmethod
-    def _is_key(nal: bytes) -> bool:
-        return bool(nal) and nal[0] & 0x1F == 5
+    @classmethod
+    def _nal_type(cls, nal: bytes) -> int | None:
+        return nal[0] & 0x1F if nal else None
 
 
 class H265Depacketizer(_Depacketizer):
@@ -293,6 +386,9 @@ class H265Depacketizer(_Depacketizer):
 
     AP: Final = 48
     FU: Final = 49
+    OPENERS = frozenset({32, 35})  # VPS, access unit delimiter
+    KEY_TYPES = frozenset(range(16, 22))  # IRAP slices
+    _HEADER, _AGGREGATE, _FRAGMENT, _FU_TYPE = 2, AP, FU, 0x3F
 
     def _unpack(self, payload: bytes) -> list[bytes]:
         if len(payload) < 2:
@@ -308,6 +404,6 @@ class H265Depacketizer(_Depacketizer):
             return self._fragment_part(bool(fu & 0x80), bool(fu & 0x40), header, payload[3:])
         return [payload]
 
-    @staticmethod
-    def _is_key(nal: bytes) -> bool:
-        return len(nal) >= 2 and 16 <= (nal[0] >> 1) & 0x3F <= 21
+    @classmethod
+    def _nal_type(cls, nal: bytes) -> int | None:
+        return (nal[0] >> 1) & 0x3F if len(nal) >= 2 else None

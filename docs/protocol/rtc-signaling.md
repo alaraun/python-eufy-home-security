@@ -355,11 +355,39 @@ keyframe flag; a lost fragment drops its NAL unit, and an access unit whose payl
 come from the template's master key by the RFC 3711 key derivation (rate 0); a packet's
 payload is AES counter mode, the 10-byte HMAC-SHA1 tag covers the header, the payload and
 the rollover counter. The receiver estimates the rollover counter per SSRC (RFC 3711
-appendix A; at most 16 SSRCs kept) and moves it only for a packet whose tag verifies; a
-packet whose extended index (rollover counter and sequence number) is not above every
-earlier one of its SSRC, a duplicate or a late packet, is dropped as lost. The key is the
-same in every call, so SRTP protects nothing by itself here; the in-frame layer below
-carries the call's own key.
+appendix A; at most 16 SSRCs kept) and moves it only for a packet whose tag verifies; it
+gives each packet's extended index (rollover counter and sequence number), which orders
+the packets across a wrap of the sequence number. The key is the same in every call, so
+SRTP protects nothing by itself here; the in-frame layer below carries the call's own key.
+
+**Packet order** (`rtc/reorder.py` `RtpReorderBuffer`) **[app]**: as the eufy app's media
+receiver does, a video SSRC's packets go to the depacketizer in the order of their
+extended index; a duplicate or a packet behind the last one taken is dropped (counted as
+`late`, video packets only), and a packet ahead of a missing one is held until the gap
+fills. The app has a missing packet sent again (RTCP NACK); the client does not, so only
+reordering on the path fills a gap: a gap is given up once the first packet held behind it
+has waited 0.1 s (library choice), or when more than 512 packets are held (library bound;
+the app's packet buffer starts at 512), checked as packets arrive. A complete keyframe
+held behind a gap (from a packet that opens an access unit, contiguous through the marker
+bit) gives the gap up at once, as the app hands out a complete keyframe; a complete frame
+of another kind, or a keyframe led by another NAL unit, waits. A packet opens an access
+unit when its first NAL unit (single or first of an aggregation) is an SPS or an access
+unit delimiter in H.264, a VPS or a delimiter in H.265. A gap given up drops the packets
+before it of the frame it cuts, and the frame of the packet after the gap when that packet
+continues a NAL unit (a fragment's middle or end: the frame's head is lost); a frame, or
+the rest of the cut one, that goes on from a whole NAL unit is kept, and a keyframe among
+them is judged as below (its parameter sets, its first slice), so a keyframe led by an SEI
+or a delimiter survives a loss before it, an H.264 keyframe that lost only parameter sets
+gets those seen before, and a keyframe whose first slice was lost is not delivered. Every
+other frame is dropped until the next keyframe, as the app's receiver waits for a keyframe
+when a frame's references are lost. An SSRC's first packets (a new call, a sender's new
+SSRC, an SSRC ordered again after it was dropped) are held until the lowest one opens an
+access unit, so a packet that arrives just behind the first one is still taken; when none
+does within 0.1 s (or the 512), or a complete keyframe is held, the order starts at the
+lowest packet, and its frame is dropped as above only when that packet continues a NAL
+unit. A call whose keyframes do not start with an opener (an SEI first, a PPS first) so
+starts at its first keyframe, 0.1 s late. At most 16 SSRCs are ordered; audio and FEC
+packets are not.
 
 **In-frame encryption** (`rtc/frame_crypto.py`) **[app]**: AES-128-GCM under the content
 key and IV of the device's answer (16 and 12 ASCII bytes used as they are, the IV the same
@@ -372,18 +400,34 @@ for every frame), no additional data, the 16-byte tag after the ciphertext:
 | other video frames | clear |
 
 **Receiving** (`rtc/live_media.py` `RtcMediaReceiver`) **[app]**: per datagram, RTCP is
-ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), a
-parameter set opened before depacketizing and a keyframe after; the result is the
-`MediaFrame` a P2P live stream yields. Nothing is delivered before the first keyframe; a
-keyframe whose tag does not verify, and an H.265 keyframe without its VPS, SPS and PPS in
-its first 1 KiB, is dropped with every frame after it until the next keyframe (as the eufy
-app's receiver does); a parameter set that does not open is dropped, and so is a frame
-whose RTP time is not after the last one delivered, unless it is a keyframe: that one is
-delivered 1 ms after the last frame and the clock goes on from it, so a sender whose RTP
-time jumps back (a restart, a new SSRC with a lower base) resumes at its next keyframe.
-Timestamps are the 90 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the
-first frame. Audio and FEC packets are counted and dropped: the audio framing is not
-established. Each kind of drop is counted (`ReceiverStats`).
+ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), the
+packets put in order (above), a parameter set opened before depacketizing and a keyframe
+after; the result is the `MediaFrame` a P2P live stream yields. Nothing is delivered
+before the first keyframe. A keyframe is dropped with every frame after it until the next
+keyframe when its tag does not verify, when it lacks parameter sets, or when its first
+slice does not begin the picture. Parameter sets: an H.265 keyframe needs its VPS, SPS and
+PPS in its first 1 KiB, as the eufy app's receiver checks (sets from an earlier keyframe
+do not count: a stream that sends them only with its first keyframe stops after that
+keyframe's frames, as in the eufy app); an H.264 keyframe needs the PPS its first slice
+names (the slice header's third ue(v) value, read on the opened keyframe) and the SPS that
+PPS names, received by then, in it or in an earlier frame of the call: the receiver keeps
+the sets the call sent (once opened) by id, SPS ids 0-31 and PPS ids 0-255, the last of an
+id winning (a set over 1 KiB is not kept), and a keyframe whose PPS or SPS id was not
+received (or does not parse) is dropped, as the eufy app's receiver checks. The receiver
+puts the named sets a keyframe does not carry in front of it (before its first slice, an
+SPS also before any PPS; a set of another id does not count), so a consumer can start at
+any keyframe and a stream that sends them with its first keyframe only plays on (library
+rule); sets sent only out of band are not used (library rule). First slice: the first bit
+after the slice's NAL header is set (H.264 `first_mb_in_slice` 0, H.265
+`first_slice_segment_in_pic_flag`), read on the opened keyframe; a keyframe whose first
+slice was lost behind a gap fails it (library rule). A parameter set that does not open is
+dropped (its keyframe then lacks it, as above), and so is a frame whose RTP time is not
+after the last one delivered, unless it is a keyframe: that one is delivered 1 ms after
+the last frame and the clock goes on from it, so a sender whose RTP time jumps back (a
+restart, a new SSRC with a lower base) resumes at its next keyframe. Timestamps are the 90
+kHz RTP clock, unwrapped past 32 bits, in milliseconds from the first frame. Audio and FEC
+packets are counted and dropped: the audio framing is not established. Each kind of drop
+is counted (`ReceiverStats`; `dropped_before_keyframe` includes the frames a loss cuts).
 
 **The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
 station's logged-in signaling client (with the [server failover](#server-failover)), its

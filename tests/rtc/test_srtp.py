@@ -192,9 +192,15 @@ def test_receive_says_whether_a_packet_is_the_newest_of_its_ssrc() -> None:
     wires |= {seq: sender.protect(rtp(bytes([seq]), seq=seq)) for seq in (0x0000, 0x0001)}
     other = SrtpContext(_MASTER_KEY, _MASTER_SALT).protect(rtp(b"o", seq=5, ssrc=7))
     order = [0xFFFE, 0x0000, 0xFFFF, 0x0000, 0x0001]
-    seen = [(receiver.receive(wires[seq]).newest, seq) for seq in order]
-    assert seen == [(True, 0xFFFE), (True, 0x0000), (False, 0xFFFF), (False, 0x0000), (True, 1)]
-    assert receiver.receive(other) == (rtp(b"o", seq=5, ssrc=7), True)
+    seen = [(receiver.receive(wires[seq])[1:], seq) for seq in order]
+    assert seen == [
+        ((True, 0xFFFE), 0xFFFE),
+        ((True, 0x10000), 0x0000),
+        ((False, 0xFFFF), 0xFFFF),
+        ((False, 0x10000), 0x0000),
+        ((True, 0x10001), 1),
+    ]  # (newest, extended index)
+    assert receiver.receive(other) == (rtp(b"o", seq=5, ssrc=7), True, 5)
     assert receiver.receive(wires[0xFFFF]).rtp == rtp(b"\xff", seq=0xFFFF)
 
 

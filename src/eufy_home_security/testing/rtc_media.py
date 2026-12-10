@@ -44,6 +44,9 @@ START_SINGLE: Final = 1000
 """The 1700 live open's sub-command (its ``commandType``)."""
 STOP_LIVE: Final = 1004
 """The live stop's command id (a bare frame type, or a 1350's ``cmd``)."""
+FIRST_SLICE: Final = 0x88
+"""A slice's first byte after its NAL header when the slice begins the picture (H.264
+``first_mb_in_slice`` 0, H.265 ``first_slice_segment_in_pic_flag`` 1)."""
 
 _PARAMETER_SETS: Final = {VideoCodec.HEVC: (32, 33, 34), VideoCodec.H264: (7, 8)}
 _IDR: Final = {VideoCodec.HEVC: 19, VideoCodec.H264: 5}
@@ -64,20 +67,44 @@ def h264_nal(kind: int, body: bytes) -> bytes:
     return bytes([0x60 | kind]) + body
 
 
+def exp_golomb(*values: int) -> bytes:
+    """``values`` as unsigned Exp-Golomb codes (H.264 ue(v)), then a stop bit and zero bits
+    to the byte's end."""
+    bits = "".join("0" * ((v + 1).bit_length() - 1) + f"{v + 1:b}" for v in values) + "1"
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+def h264_sps(sps_id: int = 0, body: bytes = b"sps" + bytes(range(1, 30))) -> bytes:
+    """An H.264 SPS with ``sps_id`` (profile Baseline, level 3.1) and a synthetic rest."""
+    return h264_nal(7, b"\x42\x00\x1f" + exp_golomb(sps_id) + body)
+
+
+def h264_pps(
+    pps_id: int = 0, sps_id: int = 0, body: bytes = b"pps" + bytes(range(30, 45))
+) -> bytes:
+    """An H.264 PPS with ``pps_id``, referencing SPS ``sps_id``, and a synthetic rest."""
+    return h264_nal(8, exp_golomb(pps_id, sps_id) + body)
+
+
+def h264_idr(pps_id: int = 0, size: int = 3000, seed: int = 0) -> bytes:
+    """An H.264 IDR slice of ``size`` bytes that begins the picture (``first_mb_in_slice``
+    0, an I slice) and references PPS ``pps_id``."""
+    header = exp_golomb(0, 7, pps_id)
+    return h264_nal(5, header + bytes((seed + i) % 251 + 1 for i in range(len(header), size)))
+
+
 def keyframe(codec: VideoCodec, size: int = 3000, seed: int = 0) -> list[bytes]:
-    """A synthetic keyframe's NAL units: parameter sets, then an IDR slice of ``size`` bytes."""
-    fill = bytes((seed + i) % 251 + 1 for i in range(size))
-    if codec is VideoCodec.HEVC:
-        return [
-            hevc_nal(32, b"vps" + bytes(range(1, 20))),
-            hevc_nal(33, b"sps" + bytes(range(20, 50))),
-            hevc_nal(34, b"pps" + bytes(range(50, 60))),
-            hevc_nal(19, fill),
-        ]
+    """A synthetic keyframe's NAL units: parameter sets, then an IDR slice of ``size`` bytes
+    that begins the picture (its first bit after the NAL header set); H.264 ids 0."""
+    if codec is VideoCodec.H264:
+        return [h264_sps(), h264_pps(), h264_idr(size=size, seed=seed)]
+    fill = bytes([FIRST_SLICE]) + bytes((seed + i) % 251 + 1 for i in range(1, size))
     return [
-        h264_nal(7, b"sps" + bytes(range(1, 30))),
-        h264_nal(8, b"pps" + bytes(range(30, 45))),
-        h264_nal(5, fill),
+        hevc_nal(32, b"vps" + bytes(range(1, 20))),
+        hevc_nal(33, b"sps" + bytes(range(20, 50))),
+        hevc_nal(34, b"pps" + bytes(range(50, 60))),
+        hevc_nal(19, fill),
     ]
 
 
