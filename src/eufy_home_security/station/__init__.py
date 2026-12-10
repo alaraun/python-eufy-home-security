@@ -55,6 +55,7 @@ from ..devices.live_open import (
     has_live_open,
     library_live_open,
     live_stop,
+    rtc_live_marks,
     rtc_live_open,
 )
 from ..devices.live_open import app_version as live_open_app_version
@@ -103,6 +104,7 @@ from ..devices.recipes import (
     connect_type,
     goto_preset,
 )
+from ..devices.rtc_routes import RtcCommandRoute, command_route, seals_commands
 from ..devices.settings import (
     VIEW_MODE_PARAM,
     Scope,
@@ -3201,9 +3203,26 @@ class Station:
         )
 
         opener, route = self._rtc_live, self._rtc_route(device.device_sn)
-        if opener is None or route is None:
+        marks = rtc_live_marks(
+            self._product_code(device.device_sn), self._connect_type_of(device.device_sn)
+        )
+        if opener is None or route is None or marks is None:
             raise UnsupportedError("no WebRTC live call for this device")
         mode, stop = route
+        firmware = self.device.main_sw_version
+
+        def route_of(mark: int) -> Callable[[Recipe], RtcCommandRoute]:
+            def decide(recipe: Recipe) -> RtcCommandRoute:
+                return command_route(
+                    station_sn=self.serial,
+                    firmware=firmware,
+                    cmd=int(recipe.cmd),
+                    sub_cmd=None if recipe.sub_cmd is None else int(recipe.sub_cmd),
+                    mark=mark,
+                )
+
+            return decide
+
         account_id = await opener.account_id()
         lenses, _source = self._lens_list(device)
         view = live_view(channel, lenses, lens_view or default_lens_view(lenses))
@@ -3216,14 +3235,17 @@ class Station:
         )
 
         def open_command(msg_id: int) -> LiveCommand:
-            return rtc_open_command(mode, channel, account_id, view, msg_id)
+            return rtc_open_command(
+                mode, channel, account_id, view, msg_id, route_of=route_of(marks[0])
+            )
 
         order = next(self._open_order)
         stream = await opener.open(
             channel=channel,
             open_command=open_command,
-            stop_command=rtc_stop_command(stop, channel, account_id),
+            stop_command=rtc_stop_command(stop, channel, account_id, route_of=route_of(marks[1])),
             encrypted=self.serial[:5] in ENCRYPTING_STATIONS,
+            sealed=seals_commands(self.serial, firmware),
         )
         self._record_view(channel, order, stream, view.view)
         return stream
@@ -3278,7 +3300,7 @@ class Station:
             return Evidence(
                 Support.DECLARED,
                 f"the eufy app streams a {code} {self._where(device_sn)} over WebRTC; its "
-                f"handler's open and stop on the live call are the library's "
+                f"handler's open and stop over WebRTC are the library's "
                 f"{route[0].value} open and {route[1].value} stop "
                 f"(eufy app {live_open_app_version()})",
             )

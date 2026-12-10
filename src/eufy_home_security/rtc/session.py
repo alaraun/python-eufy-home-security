@@ -41,10 +41,10 @@ import logging
 import random
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from .._logging import LogThrottle, redact_serial
 from ..exceptions import (
@@ -62,7 +62,7 @@ from .codec import CallKind, ResponseCode
 from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_channel import KcpDataChannel
-from .failover import CallFailover
+from .failover import CallFailover, FailoverSignaling
 from .failover import ConnectStep as ConnectStep  # noqa: PLC0414 - this module's API
 from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
 from .media import TurnServer
@@ -74,6 +74,8 @@ _LOGGER = logging.getLogger(__name__)
 
 #: The channel the data-channel CALL names (the station itself).
 DATA_CALL_CHANNEL: Final = 0
+#: The CALL kind of a data call.
+DATA_CALL_KIND: Final = CallKind.PRIV1
 #: How long the data channel's ICE may take once the answer is in (the eufy app's wait).
 ICE_TIMEOUT: Final = 20.0
 #: How long the first :meth:`RtcSession.start` waits for a connection, all steps and
@@ -273,8 +275,198 @@ class CallAnswer:
         )
 
 
+class InfoSignaling(Protocol):
+    """What the candidate exchange needs of the signaling client."""
+
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None: ...
+
+
 @dataclass(eq=False)
-class _Attempt:
+class FileCandidates:
+    """The candidate exchange of a data call (kind 5): the client's own candidates go
+    out as ``file_candidate`` INFOs, sent again until the device acknowledges each; the
+    device's are acknowledged and handed to ICE (at most :data:`MAX_DEVICE_CANDIDATES`
+    distinct numbers)."""
+
+    lines: list[str] = field(default_factory=list)
+    """The client's own candidates, numbered by position."""
+    acked: set[int] = field(default_factory=set)
+    seen: set[int] = field(default_factory=set)
+    remote_types: Counter[str] = field(default_factory=Counter)
+
+    def send(self, signaling: InfoSignaling, call: Call) -> None:
+        """Send every own candidate the device has not acknowledged."""
+        for index, line in enumerate(self.lines):
+            if index not in self.acked:
+                signaling.send_info(
+                    call, {"file_candidate": f"a={line}", "file_candidate_num": index}
+                )
+
+    async def relay(
+        self, signaling: InfoSignaling, call: Call, ice: IceAgent, log_name: str
+    ) -> None:
+        """Feed the device's candidates to ICE (acknowledging each) and re-send the
+        client's own until acknowledged; returns once the call ended (a hang-up or an
+        error code)."""
+        resends = 0
+        while not call.ended:
+            pending = len(self.acked) < len(self.lines)  # acked: own numbers only
+            wait = (
+                candidate_resend_delay(resends + 1)
+                if pending and resends < CANDIDATE_RESENDS
+                else None
+            )
+            try:
+                async with asyncio.timeout(wait):
+                    event = await call.events.get()
+            except TimeoutError:
+                resends += 1
+                with contextlib.suppress(SignalingError, OSError):
+                    self.send(signaling, call)
+                continue
+            if event.kind is CallEventKind.INFO:
+                self.take(signaling, call, ice, event.payload, log_name)
+
+    def take(
+        self,
+        signaling: InfoSignaling,
+        call: Call,
+        ice: IceAgent,
+        payload: Mapping[str, Any],
+        log_name: str,
+    ) -> None:
+        """One INFO of the device: an acknowledgement of an own candidate, or a
+        candidate of its own."""
+        ack = payload.get("file_candidate_ack")
+        if isinstance(ack, int) and not isinstance(ack, bool):
+            if 0 <= ack < len(self.lines):
+                self.acked.add(ack)
+            return
+        line = payload.get("file_candidate")
+        number = payload.get("file_candidate_num")
+        if not isinstance(line, str) or not line:
+            return
+        if isinstance(number, int) and not isinstance(number, bool):
+            with contextlib.suppress(SignalingError, OSError):
+                signaling.send_info(call, {"file_candidate_ack": number})
+            if number in self.seen or len(self.seen) >= MAX_DEVICE_CANDIDATES:
+                return
+            self.seen.add(number)
+        self.remote_types[candidate_type(line)] += 1
+        try:
+            ice.add_remote_candidate(line)
+        except ProtocolError as exc:
+            _LOGGER.debug("%s: RTC candidate ignored: %s", log_name, exc)
+
+
+class DataCallSignaling(FailoverSignaling, InfoSignaling, Protocol):
+    """What a data call needs of the signaling client (:class:`~.client.SignalingClient`)."""
+
+
+@dataclass(eq=False, kw_only=True)
+class DataCallParts:
+    """What the steps of a data call set up, each part kept as its step runs, so a
+    failure closes what exists."""
+
+    call: Call | None = None
+    """The newest CALL placed."""
+    sent: float | None = None
+    """When the newest CALL went out (the loop's clock)."""
+    answer: CallAnswer | None = None
+    ice: IceAgent | None = None
+    channel: KcpDataChannel | None = None
+    exchange: FileCandidates = field(default_factory=FileCandidates)
+    pair: tuple[str, str] | None = None
+
+
+def _no_step(_step: ConnectStep, _call: Call | None) -> None:
+    return None
+
+
+async def connect_data_call(
+    parts: DataCallParts,
+    signaling: DataCallSignaling,
+    failover: CallFailover,
+    *,
+    kcp_type: int,
+    content_key: str,
+    content_iv: str,
+    ice_factory: Callable[[], IceAgent],
+    relay: Callable[[Coroutine[Any, Any, None]], None],
+    rng: random.Random | None = None,
+    answer_timeout: float | None = None,
+    ice_timeout: float | None = None,
+    log_name: str = "",
+    on_step: Callable[[ConnectStep, Call | None], None] = _no_step,
+) -> tuple[Call, CallAnswer, KcpDataChannel]:
+    """The steps of a data call (kind 5, channel 0) on the logged-in ``signaling``: the CALL through
+    ``failover``, the device's answer, the ``file_candidate`` exchange (the coroutine handed to
+    ``relay``, which runs it until the call ends), ICE as the controlled side and the KCP data
+    channel, framed as the answer says. ``kcp_type`` is the station's data-channel kind
+    (:func:`~.config.data_channel_kcp_type`), ``content_key``/``content_iv`` the client's own call
+    secrets; ``answer_timeout`` (default :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first
+    CALL to the answer, ``ice_timeout`` (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step``
+    receives each :class:`ConnectStep` as it begins (the call from :attr:`ConnectStep.ANSWER` on).
+    Fills ``parts`` as the steps run and closes nothing: the caller closes what ``parts`` holds when
+    this raises. Raises the answer's errors (:class:`~..exceptions.CallRefusedError`,
+    :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an answer
+    that does not decode, :class:`~..exceptions.UnsupportedError` for a device that picks QUIC and
+    :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect in time. Returns the
+    answered call, its answer and the data channel.
+    """
+    flag = client_flag(kcp_type)
+    info = SdpInfo.generate(
+        content_key=content_key,
+        content_iv=content_iv,
+        data_channel=bool(flag & FLAG_KCP_MULTI),
+        rng=rng,
+    )
+    on_step(ConnectStep.CALL, None)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + (ANSWER_TIMEOUT if answer_timeout is None else answer_timeout)
+
+    def placed(call: Call) -> None:
+        parts.call = call
+        parts.sent = loop.time()
+
+    call = await failover.call(
+        signaling,
+        DATA_CALL_KIND,
+        channel=DATA_CALL_CHANNEL,
+        sdp_info=info,
+        deadline=deadline,
+        on_call=placed,
+        on_step=lambda step: on_step(step, None),
+    )
+    payload = await failover.answer(call, deadline)
+    on_step(ConnectStep.ANSWER, call)
+    answer = CallAnswer.parse(payload)
+    parts.answer = answer
+    if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
+        raise UnsupportedError("the station chose QUIC for the RTC data channel")
+    on_step(ConnectStep.ICE, call)
+    ice = ice_factory()
+    parts.ice = ice
+    relay(parts.exchange.relay(signaling, call, ice, log_name))
+    parts.exchange.lines = await ice.gather(
+        local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
+    )
+    parts.exchange.send(signaling, call)
+    try:
+        async with asyncio.timeout(ICE_TIMEOUT if ice_timeout is None else ice_timeout):
+            await ice.connect(
+                remote_ufrag=answer.sdp_info.ice_ufrag, remote_pwd=answer.sdp_info.ice_pwd
+            )
+    except TimeoutError as exc:
+        raise DeviceTimeoutError("the RTC data channel's ICE did not connect in time") from exc
+    parts.pair = selected_pair_of(ice)
+    on_step(ConnectStep.DATA_CHANNEL, call)
+    parts.channel = KcpDataChannel(ice, prefixed=answer.sdp_info.data_channel)
+    return call, answer, parts.channel
+
+
+@dataclass(eq=False)
+class _Attempt(DataCallParts):
     """The state of one connection; closed as a whole."""
 
     signaling: SignalingClient
@@ -282,18 +474,7 @@ class _Attempt:
     login: _Login
     sign_in: bool = True
     """Whether the attempt signs ``signaling`` in first (False: the kept login calls)."""
-    call: Call | None = None
-    sent: float | None = None
-    """When the newest CALL went out (the loop's clock)."""
-    answer: CallAnswer | None = None
-    ice: IceAgent | None = None
-    channel: KcpDataChannel | None = None
-    candidates: list[str] = field(default_factory=list)
-    remote_types: Counter[str] = field(default_factory=Counter)
     steps: list[str] = field(default_factory=list)
-    pair: tuple[str, str] | None = None
-    acked: set[int] = field(default_factory=set)
-    seen: set[int] = field(default_factory=set)
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     began: float = 0.0
     counted: bool = False
@@ -418,9 +599,9 @@ class RtcSession:
             last_steps=tuple(newest.steps) if newest is not None else (),
             answer_codes=dict(codes),
             local_candidates=(
-                dict(Counter(candidate_type(c) for c in newest.candidates)) if newest else {}
+                dict(Counter(candidate_type(c) for c in newest.exchange.lines)) if newest else {}
             ),
-            remote_candidates=dict(newest.remote_types) if newest is not None else {},
+            remote_candidates=dict(newest.exchange.remote_types) if newest is not None else {},
             relay_offered=bool(call.turn) if call is not None and _accepted(call) else None,
             selected_pair=newest.pair if newest is not None else None,
             seconds_to_connect=self._seconds_to_connect,
@@ -693,57 +874,26 @@ class RtcSession:
             self._step(attempt, ConnectStep.LOGIN)
             await signaling.login(record)
             signaling.start_ping()
-        flag = client_flag(
-            data_channel_kcp_type(self._config.station_sn[:5], self._config.sdk_version)
-        )
-        info = SdpInfo.generate(
+
+        async def relay(exchange: Coroutine[Any, Any, None]) -> None:
+            await exchange
+            # A hang-up or an error code ends the call (``call.ended``).
+            attempt.lose(SignalingError("the station ended the RTC data call"))
+
+        _call, _answer, channel = await connect_data_call(
+            attempt,
+            signaling,
+            self._failover,
+            kcp_type=data_channel_kcp_type(self._config.station_sn[:5], self._config.sdk_version),
             content_key=self._crypto.new_media_secret(CONTENT_KEY_LEN),
             content_iv=self._crypto.new_media_secret(CONTENT_IV_LEN),
-            data_channel=bool(flag & FLAG_KCP_MULTI),
+            ice_factory=self._ice_factory or IceTransport,
+            relay=lambda exchange: self._spawn(attempt, relay(exchange)),
             rng=self._rng,
+            log_name=self._log_name,
+            on_step=lambda step, call: self._step(attempt, step, call),
         )
-        self._step(attempt, ConnectStep.CALL)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + ANSWER_TIMEOUT
-
-        def placed(call: Call) -> None:
-            attempt.call = call
-            attempt.sent = loop.time()
-
-        call = await self._failover.call(
-            signaling,
-            CallKind.PRIV1,
-            channel=DATA_CALL_CHANNEL,
-            sdp_info=info,
-            deadline=deadline,
-            on_call=placed,
-            on_step=lambda step: self._step(attempt, step),
-        )
-        payload = await self._failover.answer(call, deadline)
-        self._step(attempt, ConnectStep.ANSWER, call)
-        answer = CallAnswer.parse(payload)
-        attempt.answer = answer
-        if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
-            raise UnsupportedError("the station chose QUIC for the RTC data channel")
-        self._step(attempt, ConnectStep.ICE, call)
-        ice = self._ice_factory() if self._ice_factory else IceTransport()
-        attempt.ice = ice
-        self._spawn(attempt, self._relay(attempt, call, ice))
-        attempt.candidates = await ice.gather(
-            local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
-        )
-        self._send_candidates(attempt, call)
-        try:
-            async with asyncio.timeout(ICE_TIMEOUT):
-                await ice.connect(
-                    remote_ufrag=answer.sdp_info.ice_ufrag, remote_pwd=answer.sdp_info.ice_pwd
-                )
-        except TimeoutError as exc:
-            raise DeviceTimeoutError("the RTC data channel's ICE did not connect in time") from exc
-        attempt.pair = selected_pair_of(ice)
-        self._step(attempt, ConnectStep.DATA_CHANNEL, call)
-        attempt.channel = KcpDataChannel(ice, prefixed=answer.sdp_info.data_channel)
-        self._spawn(attempt, self._watch(attempt, attempt.channel))
+        self._spawn(attempt, self._watch(attempt, channel))
         self._seconds_to_connect = round(asyncio.get_running_loop().time() - attempt.began, 3)
         _LOGGER.debug("%s: RTC data channel up", self._log_name)
 
@@ -752,62 +902,6 @@ class RtcSession:
         task = asyncio.get_running_loop().create_task(coro)
         attempt.tasks.add(task)
         task.add_done_callback(attempt.tasks.discard)
-
-    @staticmethod
-    def _send_candidates(attempt: _Attempt, call: Call) -> None:
-        for index, line in enumerate(attempt.candidates):
-            if index not in attempt.acked:
-                attempt.signaling.send_info(
-                    call, {"file_candidate": f"a={line}", "file_candidate_num": index}
-                )
-
-    async def _relay(self, attempt: _Attempt, call: Call, ice: IceAgent) -> None:
-        """Feed the device's candidates to ICE (acknowledging each), re-send the client's
-        own until acknowledged, and report a hang-up as a loss."""
-        resends = 0
-        while not call.ended:
-            pending = len(attempt.acked) < len(attempt.candidates)  # acked: own numbers only
-            wait = (
-                candidate_resend_delay(resends + 1)
-                if pending and resends < CANDIDATE_RESENDS
-                else None
-            )
-            try:
-                async with asyncio.timeout(wait):
-                    event = await call.events.get()
-            except TimeoutError:
-                resends += 1
-                with contextlib.suppress(SignalingError, OSError):
-                    self._send_candidates(attempt, call)
-                continue
-            if event.kind is CallEventKind.INFO:
-                self._device_info(attempt, call, ice, event.payload)
-        # A hang-up or an error code ends the call (``call.ended``).
-        attempt.lose(SignalingError("the station ended the RTC data call"))
-
-    def _device_info(
-        self, attempt: _Attempt, call: Call, ice: IceAgent, payload: Mapping[str, Any]
-    ) -> None:
-        ack = payload.get("file_candidate_ack")
-        if isinstance(ack, int) and not isinstance(ack, bool):
-            if 0 <= ack < len(attempt.candidates):
-                attempt.acked.add(ack)
-            return
-        line = payload.get("file_candidate")
-        number = payload.get("file_candidate_num")
-        if not isinstance(line, str) or not line:
-            return
-        if isinstance(number, int) and not isinstance(number, bool):
-            with contextlib.suppress(SignalingError, OSError):
-                attempt.signaling.send_info(call, {"file_candidate_ack": number})
-            if number in attempt.seen or len(attempt.seen) >= MAX_DEVICE_CANDIDATES:
-                return
-            attempt.seen.add(number)
-        attempt.remote_types[candidate_type(line)] += 1
-        try:
-            ice.add_remote_candidate(line)
-        except ProtocolError as exc:
-            _LOGGER.debug("%s: RTC candidate ignored: %s", self._log_name, exc)
 
     @staticmethod
     async def _watch(attempt: _Attempt, channel: KcpDataChannel) -> None:

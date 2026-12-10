@@ -262,7 +262,7 @@ def open_live_stream_single(
     *,
     channel: int,
     account_id: str,
-    key_hex: str,
+    key_hex: str | None,
     entry_type: int = 0,
     camera_type: int = 0,
     stream_type: int = 0,
@@ -270,7 +270,8 @@ def open_live_stream_single(
 ) -> Recipe:
     """Open live video on a standalone device (``openLiveStream1700``).
 
-    ``key_hex`` is the RSA-1024 modulus of the stream key, ``account_id`` the
+    ``key_hex`` is the RSA-1024 modulus of the stream key (None leaves ``encryptkey``
+    out, as a handler builds the open for the WebRTC live player), ``account_id`` the
     station owner's id. ``ext_value`` False leaves out ``extValue``
     (:attr:`~.live_open.LiveOpen.SINGLE_NO_EXT`). Verified on a T8170: the
     HomeBase's 1350/1003 open is taken but never streams there.
@@ -284,7 +285,7 @@ def open_live_stream_single(
         "mValue5": 0,
         "restore": 0,
         "video_type": 12,
-        "encryptkey": key_hex,
+        **({} if key_hex is None else {"encryptkey": key_hex}),
         "entrytype": entry_type,
         "accountId": account_id,
         "camera_type": camera_type,

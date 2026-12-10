@@ -19,11 +19,14 @@ from typing import Any, Final
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..devices.rtc_routes import RtcCommandRoute
 from ..exceptions import CommunicationError, ProtocolError
 from ..p2p.media import VideoCodec
 from ..p2p.messages import decode_json_payload
-from ..p2p.xzyh import HEADER_LEN, FrameType, decode_frame, encode_frame
+from ..p2p.xzyh import HEADER_LEN, Frame, FrameType, decode_frame, encode_frame
 from ..rtc.command import decrypt_command_reply, is_sealed, media_key
+from ..rtc.data_channel import DataMsgType, KcpDataChannel
+from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
 from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
 from ..rtc.sdp import SDES_INLINE_KEY
@@ -37,6 +40,8 @@ VIDEO_SSRC: Final = 0x5EC0FFEE
 START_CODE: Final = b"\x00\x00\x00\x01"
 START_LIVE: Final = 1003
 """The live open's command id (a 1350's ``cmd``)."""
+START_SINGLE: Final = 1000
+"""The 1700 live open's sub-command (its ``commandType``)."""
 STOP_LIVE: Final = 1004
 """The live stop's command id (a bare frame type, or a 1350's ``cmd``)."""
 
@@ -179,20 +184,25 @@ FRAME_TICKS: Final = 3000
 
 @dataclass(eq=False)
 class FakeLiveDevice:
-    """The device end of a live call: answers the live open and stop on the call's
-    command route (``AZWC`` RTCP APP, the command channel, sealed XZYH commands) and
-    streams synthetic video between them.
+    """The device end of a live call, and of the station's data call: answers the live
+    open and stop on the call's command route (``AZWC`` RTCP APP, the command channel,
+    sealed XZYH commands) or as COMMAND messages on the data call's data channel
+    (:meth:`attach_data`), and streams synthetic video on the live call between them.
 
-    It takes a command only in the eufy app's form: a DATA frame holding an XZYH frame
-    whose header byte 0x0b is 0, its body sealed under the media key ``key`` (a body-less
-    command clear), and a 1350 body whose ``mChannel`` equals the header channel; a bare
-    1004's body is the header channel as u32. Anything else is recorded in
-    :attr:`refused` and not answered. A live open (1350 with ``cmd`` 1003) is answered
-    with ``open_code`` (nothing with ``answer_open`` False: the DATA is acknowledged
+    It takes a command only in the eufy app's form: an XZYH frame whose header byte 0x0b
+    is 0, whose byte 0x0e is a stream number (10 to 251) on a 1700 live open and 0 on any
+    other, its body sealed under the media key ``key`` (clear with ``sealed`` False; a
+    body-less command clear), and a 1350 body (or a 1700 body's ``data``) whose
+    ``mChannel`` equals the header channel; a bare 1004's body is the header channel as
+    u32. With ``routes`` (live command id: 1003
+    or 1000 for an open, 1004 for a stop -> the call it must ride), a command on another
+    call is refused. Anything refused is recorded in :attr:`refused` and not answered. A
+    live open (1350 with ``cmd`` 1003, 1700 with ``commandType`` 1000) is answered with
+    ``open_code`` (nothing with ``answer_open`` False: the transport acknowledges it
     only), then video runs until a live stop (1004, or 1350 with ``cmd`` 1004), which is
     answered with 0 (nothing with ``answer_stop`` False); the next open streams again.
-    Answers are clear XZYH frames of the command's type: ``int32le`` code and 128 zero
-    bytes.
+    Answers are clear XZYH frames of the command's type, on the call the command came on:
+    ``int32le`` code and 128 zero bytes.
     """
 
     codec: VideoCodec = VideoCodec.H264
@@ -202,16 +212,26 @@ class FakeLiveDevice:
     answer_open: bool = True
     answer_stop: bool = True
     frame_interval: float = 0.02
+    routes: dict[int, RtcCommandRoute] | None = None
+    sealed: bool = True
     commands: list[tuple[int, int, bytes]] = field(default_factory=list)
     """Every command taken: (frame type, header channel, plaintext)."""
+    flags: list[int] = field(default_factory=list)
+    """Every command taken: its header byte 0x0e."""
+    taken: list[tuple[RtcCommandRoute, int]] = field(default_factory=list)
+    """Every command taken: (the call it came on, its live command id)."""
     refused: list[str] = field(default_factory=list)
     frames_sent: int = 0
+    data_calls: int = 0
+    """Data calls attached."""
 
     def __post_init__(self) -> None:
         self.opened = asyncio.Event()
         self.stopped = asyncio.Event()
         self._ice: Any = None
         self._channel: RtcpChannel | None = None
+        self._data: KcpDataChannel | None = None
+        self._data_channels: list[KcpDataChannel] = []
         self._tasks: set[asyncio.Task[None]] = set()
         self._video: asyncio.Task[None] | None = None
 
@@ -222,6 +242,22 @@ class FakeLiveDevice:
         self._channel = RtcpChannel(self._send_frame, heartbeat_interval=0)
         self._spawn(self._read())
         self._spawn(self._commands())
+
+    def attach_data(self, ice: Any, *, prefixed: bool = False) -> None:
+        """Serve the device end ``ice`` of a connected data call: COMMAND messages on its
+        data channel."""
+        channel = KcpDataChannel(ice, prefixed=prefixed)
+        self._data = channel
+        self._data_channels.append(channel)
+        self.data_calls += 1
+        self._spawn(self._read_data(channel))
+
+    async def _read_data(self, channel: KcpDataChannel) -> None:
+        with contextlib.suppress(CommunicationError):
+            while True:
+                message = await channel.recv_message()
+                if message.msg_type == DataMsgType.COMMAND:
+                    self._take(message.payload, RtcCommandRoute.DATA_CALL)
 
     def _spawn(self, coro: Any) -> asyncio.Task[None]:
         task = asyncio.get_running_loop().create_task(coro)
@@ -236,6 +272,8 @@ class FakeLiveDevice:
             await asyncio.wait(self._tasks)
         if self._channel is not None:
             await self._channel.close()
+        for channel in self._data_channels:
+            await channel.close()
 
     async def _send_frame(self, frame: bytes) -> None:
         await self._ice.send(RtcpApp(APP_SUBTYPE, DEVICE_AUDIO_SSRC, APP_NAME, frame).encode())
@@ -256,24 +294,35 @@ class FakeLiveDevice:
     async def _commands(self) -> None:
         channel = self._channel
         while channel is not None:
-            self._take(await channel.recv_data())
+            self._take(await channel.recv_data(), RtcCommandRoute.LIVE_CALL)
 
-    def _take(self, data: bytes) -> None:
+    def _open_command(self, data: bytes) -> tuple[Frame, bytes] | None:
+        """The XZYH frame of an inbound command and its plaintext; None (recorded in
+        :attr:`refused`) for one not in the app's form."""
         try:
             frame = decode_frame(data)
             if frame.subheader[1] != 0:
                 self.refused.append(f"command header byte 0x0b {frame.subheader[1]}, not 0")
-                return
+                return None
             if len(data) == HEADER_LEN:
-                plain = b""
-            elif not is_sealed(data):
-                self.refused.append(f"a clear command {frame.type}")
-                return
-            else:
-                plain = decrypt_command_reply(media_key(self.key), frame.payload)
+                return frame, b""
+            if is_sealed(data) is not self.sealed:
+                self.refused.append(
+                    f"a {'clear' if self.sealed else 'sealed'} command {frame.type}"
+                )
+                return None
+            if not self.sealed:
+                return frame, frame.payload
+            return frame, decrypt_command_reply(media_key(self.key), frame.payload)
         except ProtocolError as exc:
             self.refused.append(f"command not opened: {exc}")
+            return None
+
+    def _take(self, data: bytes, route: RtcCommandRoute) -> None:
+        opened = self._open_command(data)
+        if opened is None:
             return
+        frame, plain = opened
         channel = frame.subheader[2]
         if frame.type == FrameType.CMD_TRANSFER:
             obj = decode_json_payload(plain) or {}
@@ -281,6 +330,13 @@ class FakeLiveDevice:
                 self.refused.append(f"1350 body channel {obj.get('mChannel')}, header {channel}")
                 return
             sub = obj.get("cmd")
+        elif frame.type == FrameType.DOORBELL_PAYLOAD:
+            obj = decode_json_payload(plain) or {}
+            fields = obj.get("data")
+            if not isinstance(fields, dict) or fields.get("mChannel") != channel:
+                self.refused.append(f"1700 body channel, header {channel}")
+                return
+            sub = obj.get("commandType")
         elif frame.type == STOP_LIVE and len(plain) == 4:
             if struct.unpack("<I", plain)[0] != channel:
                 self.refused.append(f"bare 1004 body channel, header {channel}")
@@ -289,11 +345,23 @@ class FakeLiveDevice:
         else:
             self.refused.append(f"command {frame.type} not a live command")
             return
+        flag = frame.subheader[4]
+        numbered = frame.type == FrameType.DOORBELL_PAYLOAD and sub == START_SINGLE
+        if not (STREAM_NUMBER_FIRST <= flag <= STREAM_NUMBER_LAST) if numbered else flag != 0:
+            self.refused.append(f"command {frame.type} header byte 0x0e {flag}")
+            return
+        want = None if self.routes is None or not isinstance(sub, int) else self.routes.get(sub)
+        if want is not None and want is not route:
+            self.refused.append(f"live command {sub} on the {route.value}, not the {want.value}")
+            return
         self.commands.append((frame.type, channel, plain))
-        if sub == START_LIVE:
+        self.flags.append(flag)
+        if isinstance(sub, int):
+            self.taken.append((route, sub))
+        if sub in (START_LIVE, START_SINGLE):
             self.opened.set()
             if self.answer_open:
-                self._answer(frame.type, channel, self.open_code)
+                self._answer(frame.type, channel, self.open_code, route)
             if self.open_code == 0 and self._video is None:
                 self._video = self._spawn(self._stream())
         elif sub == STOP_LIVE:
@@ -302,14 +370,22 @@ class FakeLiveDevice:
                 self._video = None
             self.stopped.set()
             if self.answer_stop:
-                self._answer(frame.type, channel, 0)
+                self._answer(frame.type, channel, 0, route)
         else:
-            self.refused.append(f"1350 sub-command {sub} not a live command")
+            self.refused.append(f"sub-command {sub} not a live command")
 
-    def _answer(self, frame_type: int, channel: int, code: int) -> None:
+    def _answer(self, frame_type: int, channel: int, code: int, route: RtcCommandRoute) -> None:
         body = struct.pack("<i", code) + bytes(128)
         frame = encode_frame(frame_type, body, bytes([1, 0, channel & 0xFF, 0, 0, 0]))
-        self._spawn(self._send_data(frame))
+        if route is RtcCommandRoute.DATA_CALL:
+            self._spawn(self._send_message(frame))
+        else:
+            self._spawn(self._send_data(frame))
+
+    async def _send_message(self, frame: bytes) -> None:
+        if self._data is not None:
+            with contextlib.suppress(CommunicationError):
+                await self._data.send_message(frame, msg_type=DataMsgType.COMMAND)
 
     async def _send_data(self, frame: bytes) -> None:
         if self._channel is not None:

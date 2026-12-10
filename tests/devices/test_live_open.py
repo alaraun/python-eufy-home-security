@@ -12,7 +12,11 @@ from typing import Any
 import pytest
 
 from eufy_home_security.devices import live_open
-from eufy_home_security.devices._live_open_data import LIVE_OPEN_RTC, LIVE_STOP_RTC
+from eufy_home_security.devices._live_open_data import (
+    LIVE_OPEN_RTC,
+    LIVE_ROUTE_RTC,
+    LIVE_STOP_RTC,
+)
 from eufy_home_security.devices.live_open import (
     STATION_OPENS,
     LiveOpen,
@@ -22,6 +26,9 @@ from eufy_home_security.devices.live_open import (
     live_stop,
 )
 from eufy_home_security.devices.recipes import PARENT_CONNECT_TYPES, ConnectType
+from eufy_home_security.devices.rtc_routes import HANDLER_MARKS
+from eufy_home_security.devices.webrtc import RouteDevice, app_uses_webrtc, app_webrtc_only
+from eufy_home_security.exceptions import UnsupportedError
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / ".work" / "cache" / "things_all"
@@ -216,14 +223,63 @@ def test_the_table_is_what_the_generator_writes() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_the_handlers_open_and_stop_on_the_live_call() -> None:
+def test_the_handlers_open_and_stop_over_webrtc() -> None:
     assert live_open.rtc_live_open("t8215", ConnectType.HB3) == (LiveOpen.NVR, LiveStop.BARE)
+    assert live_open.rtc_live_marks("t8215", ConnectType.HB3) == (1, 1)
     assert live_open.rtc_live_open("T8174", ConnectType.M8025) == (LiveOpen.NVR, LiveStop.STATION)
-    # The data-channel route (T8223) and a form the library does not build (T8217).
-    assert live_open.rtc_live_open("T8223", ConnectType.HB3) is None
+    # Both marked for the data channel: the station's rule picks the call.
+    for kind in (ConnectType.HB3, ConnectType.M8025):
+        assert live_open.rtc_live_open("T8223", kind) == (LiveOpen.SINGLE_RTC, LiveStop.BARE)
+        assert live_open.rtc_live_marks("T8224", kind) == (0, 0)
+    # A form the library does not build (T8217).
     assert live_open.rtc_live_open("T8217", ConnectType.HB3) is None
+    assert live_open.rtc_live_marks("T8217", ConnectType.HB3) is None
     assert live_open.rtc_live_open("T9999", ConnectType.HB3) is None
     assert live_open.rtc_live_open(None, ConnectType.HB3) is None
+    assert live_open.rtc_live_marks(None, ConnectType.HB3) is None
+
+
+def test_every_recorded_rtc_command_has_a_route() -> None:
+    gen = _generator()
+    for code, opens in LIVE_OPEN_RTC.items():
+        assert set(opens) == set(LIVE_ROUTE_RTC[code]), code
+        for kind, marks in LIVE_ROUTE_RTC[code].items():
+            assert set(marks) <= HANDLER_MARKS, (code, kind)
+    assert gen.route_mark({"cmd": 1004}) is None
+
+
+def _reached_over_webrtc(code: str, kind: str) -> bool:
+    """Whether a ``code`` device behind any station of ``kind`` (a P2P station, at any of
+    a spread of firmware versions) is one the app reaches over WebRTC: the only rows the
+    runtime reads."""
+    for prefix, connect in PARENT_CONNECT_TYPES.items():
+        if connect != kind:
+            continue
+        for firmware in ("1.0.0.0", "3.8.7.4", "4.0.8.0", "9.9.9.9"):
+            station = RouteDevice(
+                serial=f"{prefix}P0000000001", product_code=prefix, firmware=firmware
+            )
+            child = RouteDevice(
+                serial=f"{code}P000000002", product_code=code, station_serial=station.serial
+            )
+            if not app_webrtc_only(station) and app_uses_webrtc(child.serial, [station, child]):
+                return True
+    return False
+
+
+def test_of_the_rows_a_handler_marks_for_the_data_channel_only_t8223_t8224_are_read() -> None:
+    """The RTC run records every connect type's open and stop the library builds; the
+    runtime reads a row only for a device the app reaches over WebRTC behind a P2P
+    station. A data-change that makes another such row reachable fails here."""
+    marked = {
+        (code, str(kind))
+        for code, per in LIVE_ROUTE_RTC.items()
+        for kind, marks in per.items()
+        if 0 in marks
+    }
+    read = {row for row in marked if _reached_over_webrtc(*row)}
+    assert read == {(code, kind) for code in ("T8223", "T8224") for kind in ("HB3", "M8025")}
+    assert {kind for _, kind in marked - read} == {"HB3", "NVR", "T9000"}
 
 
 def test_every_rtc_open_has_its_stop() -> None:
@@ -232,20 +288,26 @@ def test_every_rtc_open_has_its_stop() -> None:
         assert ConnectType.SINGLE.value not in opens, code
 
 
-def _rtc_rows(route_open: int = 1, route_close: int = 1, **close: Any) -> list[dict[str, Any]]:
+def _rtc_rows(
+    route_open: Any = 1, route_close: Any = 1, mode: LiveOpen = LiveOpen.NVR, **close: Any
+) -> list[dict[str, Any]]:
     gen = _generator()
-    library = gen._nvr_recipes(gen.CHANNEL, gen.rtc_player(gen.CHANNEL))
-    opened = {**library[LiveOpen.NVR].as_handler_dict(), "rtcSendRoute": route_open, "webRtc": True}
+    opened = {**gen._rtc_library(gen.CHANNEL)[mode], "rtcSendRoute": route_open, "webRtc": True}
     closed = {"cmd": 1004, "rtcSendRoute": route_close, **close}
     return [opened, closed]
+
+
+OPEN_ID = "open_live_stream"
+CLOSE_ID = "close_live_stream"
 
 
 class _Harness:
     """Stands in for the Node harness: every request gets the row of its identifier."""
 
-    def __init__(self, rows: list[dict[str, Any]], *, vary: bool = False) -> None:
+    def __init__(self, rows: list[dict[str, Any]], *, vary: tuple[str, ...] = ()) -> None:
         self.rows = rows
         self.vary = vary
+        """The identifiers whose mark flips at the first firmware version."""
 
     def handler_file(self, cache: Path, code: str) -> Path:
         return cache / code
@@ -256,9 +318,12 @@ class _Harness:
             assert request["extra_value"] == {
                 "parentExtraData": {"firmware_main_version": "9.9.9.9"}
             }
-            row = self.rows[request["identifier"] == "close_live_stream"]
-            if self.vary and request["device"]["main_sw_version"] == "1.0.0.0":
-                row = {**row, "rtcSendRoute": 0}
+            row = self.rows[request["identifier"] == CLOSE_ID]
+            if (
+                request["identifier"] in self.vary
+                and request["device"]["main_sw_version"] == "1.0.0.0"
+            ):
+                row = {**row, "rtcSendRoute": 1 - row["rtcSendRoute"]}
             out.append(row)
         return out
 
@@ -266,19 +331,74 @@ class _Harness:
 @pytest.mark.parametrize(
     ("rows", "vary", "want"),
     [
-        (_rtc_rows(), False, ("nvr", "bare")),
-        (_rtc_rows(route_open=0), False, None),
-        (_rtc_rows(route_close=0), False, None),
-        (_rtc_rows(), True, None),
-        (_rtc_rows(params={"channel": 1}, subCmd=1004), False, None),
+        (_rtc_rows(), (), ("nvr", "bare", (1, 1))),
+        (_rtc_rows(route_open=0), (), ("nvr", "bare", (0, 1))),
+        (_rtc_rows(route_close=0), (), ("nvr", "bare", (1, 0))),
+        (_rtc_rows(0, 0, LiveOpen.SINGLE_RTC), (), ("single_rtc", "bare", (0, 0))),
+        (_rtc_rows(route_open=None), (), None),
+        (_rtc_rows(route_close=None), (), None),
+        (_rtc_rows(), (OPEN_ID, CLOSE_ID), None),
+        (_rtc_rows(), (OPEN_ID,), None),
+        (_rtc_rows(), (CLOSE_ID,), None),
+        (_rtc_rows(params={"channel": 1}, subCmd=1004), (), None),
     ],
-    ids=["media-call", "open-on-data", "close-on-data", "by-firmware", "unbuilt-stop"],
+    ids=[
+        "media-call",
+        "open-on-data",
+        "close-on-data",
+        "single-on-data",
+        "open-unmarked",
+        "close-unmarked",
+        "by-firmware",
+        "open-by-firmware",
+        "close-by-firmware",
+        "unbuilt-stop",
+    ],
 )
-def test_the_generator_records_only_both_commands_on_the_live_call(
-    rows: list[dict[str, Any]], vary: bool, want: tuple[str, str] | None
+def test_the_generator_records_the_built_commands_and_their_marks(
+    rows: list[dict[str, Any]], vary: tuple[str, ...], want: tuple[str, str, tuple[int, int]] | None
 ) -> None:
     gen = _generator()
     ctxs = {ConnectType.SINGLE: None, ConnectType.HB3: "T8030P0000000001"}
-    opens, stops = gen.generate_rtc(_Harness(rows, vary=vary), Path("x"), "T8215", "T8215P2", ctxs)
-    got = (opens["HB3"], stops["HB3"]) if opens else None
+    opens, stops, marks = gen.generate_rtc(
+        _Harness(rows, vary=vary), Path("x"), "T8215", "T8215P2", ctxs
+    )
+    got = (opens["HB3"], stops["HB3"], marks["HB3"]) if opens else None
     assert got == want
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [_rtc_rows(route_open=2), _rtc_rows(route_close=True), _rtc_rows(route_open="1")],
+    ids=["two", "bool", "text"],
+)
+def test_the_generator_stops_on_a_mark_the_rule_does_not_take(rows: list[dict[str, Any]]) -> None:
+    gen = _generator()
+    ctxs = {ConnectType.SINGLE: None, ConnectType.HB3: "T8030P0000000001"}
+    with pytest.raises(ValueError, match="rtcSendRoute"):
+        gen.generate_rtc(_Harness(rows), Path("x"), "T8215", "T8215P2", ctxs)
+
+
+def test_the_generator_stops_on_a_recorded_command_the_rule_does_not_decide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A built open the station rule cannot route (a 1700 without a sub-command) stops
+    the run instead of being recorded."""
+    gen = _generator()
+    monkeypatch.setattr(gen, "_rtc_library", lambda _channel: {LiveOpen.SINGLE_RTC: {"cmd": 1700}})
+    rows = [{"cmd": 1700, "rtcSendRoute": 0, "webRtc": True}, {"cmd": 1004, "rtcSendRoute": 0}]
+    ctxs = {ConnectType.SINGLE: None, ConnectType.HB3: "T8030P0000000001"}
+    with pytest.raises(UnsupportedError, match="no route rule"):
+        gen.generate_rtc(_Harness(rows), Path("x"), "T8223", "T8223P2", ctxs)
+
+
+def test_the_generator_stops_on_a_command_the_rule_does_not_decide() -> None:
+    gen = _generator()
+    with pytest.raises(UnsupportedError, match="no route rule"):
+        gen.check_routes("T8030P0000000001", {"cmd": 1700}, {"cmd": 1004}, (0, 0))
+    gen.check_routes(
+        "T8030P0000000001",
+        {"cmd": 1350, "params": {"cmd": 1003}},
+        {"cmd": 1350, "subCmd": 1004},
+        (0, 1),
+    )

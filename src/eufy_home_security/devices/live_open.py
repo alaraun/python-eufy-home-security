@@ -1,11 +1,11 @@
 """Which live open the app's handler sends for a product, per connect type (generated data).
 
-``_live_open_data.py`` is written by ``scripts/gen_live_open.py`` from the product
-handlers the eufy app runs: for each product and connect type, the library's open whose
-recipe equals the handler's, or none; behind a station, the stop the handler sends
-after that open; and per station kind, the open and the stop the handler sends on the
-command route of a WebRTC live call. A product the table does not list (no cached
-handler, or no ``open_live_stream`` action) has no recorded open. Pure lookups: no I/O.
+``_live_open_data.py`` is written by ``scripts/gen_live_open.py`` from the product handlers the eufy
+app runs: for each product and connect type, the library's open whose recipe equals the handler's,
+or none; behind a station, the stop the handler sends after that open; and per station kind, the
+open and the stop the handler sends on the call that carries each over WebRTC (as the handler marks
+it). A product the table does not list (no cached handler, or no ``open_live_stream`` action) has no
+recorded open. Pure lookups: no I/O.
 """
 
 from __future__ import annotations
@@ -15,7 +15,14 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
-from ._live_open_data import APP_VERSION, LIVE_OPEN, LIVE_OPEN_RTC, LIVE_STOP, LIVE_STOP_RTC
+from ._live_open_data import (
+    APP_VERSION,
+    LIVE_OPEN,
+    LIVE_OPEN_RTC,
+    LIVE_ROUTE_RTC,
+    LIVE_STOP,
+    LIVE_STOP_RTC,
+)
 from .recipes import ConnectType
 
 
@@ -33,6 +40,10 @@ class LiveOpen(StrEnum):
     Behind a station it goes on the station's session with the camera's channel."""
     SINGLE_NO_EXT = "single_no_ext"
     """1700 with sub-command 1000, without ``extValue``."""
+    SINGLE_RTC = "single_rtc"
+    """1700 with sub-command 1000 as a handler builds it for the WebRTC live player:
+    ``extValue``, stream type 2 and no media key (the call's own keys protect the
+    video)."""
     BARE = "bare"
     """Bare 1003 frame carrying the channel (u32le) and the stream key
     (:func:`~.recipes.open_live_stream_bare`). Standalone it stops with a bare 1004 of
@@ -160,11 +171,19 @@ def library_live_open(
 def rtc_live_open(
     product_code: str | None, connect: ConnectType
 ) -> tuple[LiveOpen, LiveStop] | None:
-    """The open and the stop the handler of ``product_code`` sends behind a ``connect``
-    station on the command route of a WebRTC live call, both built by the library; None
-    where it sends either elsewhere (the data channel) or in a form the library does not
-    build. Read only where the eufy app streams the device over WebRTC
-    (:func:`~.webrtc.app_uses_webrtc`)."""
+    """The open and the stop the handler of ``product_code`` sends behind a ``connect`` station over
+    WebRTC, both built by the library; None where it sends one of them in a form the library does
+    not build. Read only where the eufy app streams the device over WebRTC
+    (:func:`~.webrtc.app_uses_webrtc`); :func:`rtc_live_marks` names the call each takes."""
     if product_code is None:
         return None
     return _RTC.get(product_code.upper(), {}).get(connect)
+
+
+def rtc_live_marks(product_code: str | None, connect: ConnectType) -> tuple[int, int] | None:
+    """The handler's ``rtcSendRoute`` of the open and of the stop :func:`rtc_live_open`
+    names (1 the live call, 0 the data channel; the station's command rule,
+    :func:`~.rtc_routes.command_route`, decides the call); None where that has none."""
+    if product_code is None:
+        return None
+    return LIVE_ROUTE_RTC.get(product_code.upper(), {}).get(connect.value)

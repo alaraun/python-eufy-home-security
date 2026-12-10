@@ -106,15 +106,16 @@ def data_channel_kcp_type(model: str, sdk_version: str | None) -> int:
 
 
 #: Per station prefix, the :func:`firmware_number` ranges (inclusive; None = open) in
-#: which commands are AES-GCM sealed; a prefix not listed always seals them. Declared
-#: (eufy app).
+#: which commands are AES-GCM sealed: where the station both runs the command key mode
+#: and takes sealed commands, as the eufy app requires both; a prefix not listed always
+#: seals them. Declared (eufy app).
 _COMMAND_GCM_FIRMWARE: Final[Mapping[str, tuple[tuple[int, int | None], ...]]] = {
     "T9000": ((4100, None),),
     "T8N00": ((1089, 1199), (1209, None)),
     "T8030": ((3743, None),),
     "T8223": ((3376, None),),
     "T8224": ((3476, None),),
-    "T8172": ((1021, None),),
+    "T8172": ((1022, None),),
     "T8025": (),
 }
 

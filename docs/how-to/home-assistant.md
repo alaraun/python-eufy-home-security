@@ -2412,7 +2412,9 @@ opened differently from the same camera on its own, the library implements only 
 those opens, and the app streams some devices over WebRTC from a firmware on (most T8170
 units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the rule),
 which the library does not implement, except the live view of a camera behind a HomeBase 3
-or T8025 whose handler sends its open and stop on the WebRTC live call: with
+or T8025 whose handler's open and stop the library builds (the T8215, the T8223/T8224
+doorbells and others; the library sends each on the WebRTC call the eufy app picks: the
+live call or the station's data call, opened beside it on the same login): with
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
@@ -2423,14 +2425,19 @@ wakes a battery camera as a P2P live image does; that image has no `width` or `h
 live image never places a call beside a live view of that camera: an image asked while a
 view opens takes its keyframe from that view, and a view asked while an image's own call
 runs opens after that call ends (a few seconds; after 180 s at most it raises
-`DeviceTimeoutError`). Two live views of one camera still place two calls. A live call the
-station's signaling refuses with 480 raises `CallRefusedError` (code 480) to its open and
-ends the station's other live-call streams with `CommunicationError` (no live stop), as
-the eufy app hangs up every call of that login; the next open logs the signaling in again
-first, at most once per 9 s, so reopen after either error as after a lost connection. That
-open can take up to about 18 s longer (a 9 s wait, then one login of at most 9 s; the
-station's other live opens wait behind it), so a timeout around `async_open_live` leaves
-room for it; a re-login that fails raises its failure to that open (`DeviceTimeoutError`,
+`DeviceTimeoutError`). Two live views of one camera still place two calls. Where the stop
+or the open rides the data call, the open places that call first and fails with its error
+(as a live call's below); closing the last stream that needs it hangs it up, and a stream
+closed after its data call ended sends no stop. That is a library bound: the close never
+places a data call, so it stays within the stop's 5 s bound; the station ends the camera's
+stream only when it drops the ended live call. A live or data call the station's signaling
+refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
+other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs up
+every call of that login; the next open logs the signaling in again first, at most once
+per 9 s, so reopen after either error as after a lost connection. That open can take up to
+about 18 s longer (a 9 s wait, then one login of at most 9 s; the station's other live
+opens wait behind it), so a timeout around `async_open_live` leaves room for it; a
+re-login that fails raises its failure to that open (`DeviceTimeoutError`,
 `SignalingError`, `ProtocolError`, or `OSError` when its socket cannot open), and the next
 open signs in anew. Grade and refusal are one decision: wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
