@@ -200,6 +200,9 @@ if TYPE_CHECKING:
     from ...devices.talkback import Talkback
 
 TALKBACK_REPLY_TIMEOUT = 4.0
+"""Seconds to wait for the station to confirm one talkback command."""
+_TALKBACK_SEND_ALLOWANCE = 2.0
+"""Extra seconds for command locks and media settling before the send."""
 
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("p2p")
@@ -3035,7 +3038,7 @@ class StationSession:
             raise UnsupportedError("Talkback needs the descriptor for this live camera")
         start, stop = talkback.start, talkback.stop
         if self._talking:
-            raise DeviceBusyError("Talkback is already in use on this stream")
+            raise DeviceBusyError("Talkback is already in use on this station session")
         transport = self._require_transport()
         self._talking = True
         speaker = TalkbackSpeaker(stream, transport, audio_format)
@@ -3106,7 +3109,7 @@ class StationSession:
         label = f"talkback {recipe.identifier}"
         try:
             async with (
-                asyncio.timeout(TALKBACK_REPLY_TIMEOUT + 2),
+                asyncio.timeout(TALKBACK_REPLY_TIMEOUT + _TALKBACK_SEND_ALLOWANCE),
                 self._recipe_lock,
                 self._op(label),
             ):
