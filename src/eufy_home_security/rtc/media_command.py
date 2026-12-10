@@ -37,10 +37,10 @@ _LOGGER = logging.getLogger(__name__)
 _SUBHEADER_VERSION: Final = 1
 
 
-def command_frame(frame_type: int, plaintext: bytes, channel: int) -> bytes:
-    """The XZYH frame of a command on the live call, before sealing: subheader
-    ``01 00 <channel> 00 00 00``."""
-    subheader = bytes([_SUBHEADER_VERSION, 0, channel & 0xFF, 0, 0, 0])
+def command_frame(frame_type: int, plaintext: bytes, channel: int, flag: int = 0) -> bytes:
+    """The XZYH frame of a command on a WebRTC call, before sealing: subheader
+    ``01 00 <channel> 00 <flag> 00``."""
+    subheader = bytes([_SUBHEADER_VERSION, 0, channel & 0xFF, 0, flag & 0xFF, 0])
     return encode_frame(frame_type, plaintext, subheader)
 
 
@@ -48,7 +48,8 @@ class MediaCommands:
     """The command route of one live call over its ICE connection ``ice``.
 
     ``content_key`` is the device answer's content key (the media key), ``ssrc`` the
-    client's audio SSRC from its offer. :meth:`feed` takes every RTCP packet the call
+    client's audio SSRC from its offer, ``sealed`` whether a command with a body is sealed
+    (:func:`~..devices.rtc_routes.seals_commands`). :meth:`feed` takes every RTCP packet the call
     receives (:class:`~.live_stream.RtcLiveStream`'s ``on_rtcp``). Create it inside the
     running loop; :meth:`close` stops its tasks.
     """
@@ -60,9 +61,11 @@ class MediaCommands:
         content_key: str,
         ssrc: int,
         heartbeat_interval: float = HEARTBEAT_INTERVAL,
+        sealed: bool = True,
     ) -> None:
         self._ice = ice
         self._cipher = CommandCipher(content_key)
+        self._sealed = sealed
         self._ssrc = ssrc
         self._channel = RtcpChannel(self._send_frame, heartbeat_interval=heartbeat_interval)
         self._waiting: dict[int, deque[asyncio.Future[int]]] = {}
@@ -83,15 +86,16 @@ class MediaCommands:
             self._channel.feed(app.data)
 
     async def request(
-        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float
+        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
     ) -> None:
-        """Send one command and wait for the device's answer to it. Raises
+        """Send one command (``flag``: its header byte 0x0e) and wait for the device's
+        answer to it. Raises
         :class:`~..exceptions.CommandRejectedError` (or a subclass) for a non-zero
         result, :class:`~..exceptions.DeviceTimeoutError` when no answer comes within
         ``timeout``, and :class:`~..exceptions.CommunicationError` when the channel is
         closed or the connection fails."""
-        frame = command_frame(frame_type, plaintext, channel)
-        data = self._cipher.encrypt(frame) if plaintext else frame
+        frame = command_frame(frame_type, plaintext, channel, flag)
+        data = self._cipher.encrypt(frame) if plaintext and self._sealed else frame
         answer: asyncio.Future[int] = asyncio.get_running_loop().create_future()
         queue = self._waiting.setdefault(frame_type, deque())
         queue.append(answer)

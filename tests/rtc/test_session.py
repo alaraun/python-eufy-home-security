@@ -663,13 +663,13 @@ async def test_acks_of_numbers_the_client_never_sent_do_not_stop_its_resends(
     await session.start()
     await until(lambda: fake.client_candidates)
     assert session._attempt is not None
-    own = len(session._attempt.candidates)
+    own = len(session._attempt.exchange.lines)
     for foreign in (5, 6, -1, own):  # ``own``: one past the client's last number
         fake.send_info({"file_candidate_ack": foreign})
     sent = len(fake.client_candidates)
     await until(lambda: len(fake.client_candidates) >= sent + 2)
     assert session._attempt is not None
-    assert session._attempt.acked == set()  # foreign numbers are not kept
+    assert session._attempt.exchange.acked == set()  # foreign numbers are not kept
 
 
 async def test_device_candidates_are_capped_per_connection(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import struct
 import threading
 import types
@@ -18,6 +19,7 @@ from eufy_home_security import station as station_mod
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.live_view import LensView
 from eufy_home_security.devices.recipes import LIVE_OPEN_TIMEOUT
+from eufy_home_security.devices.rtc_routes import RtcCommandRoute
 from eufy_home_security.devices.support import Support
 from eufy_home_security.exceptions import (
     CallRefusedError,
@@ -30,12 +32,15 @@ from eufy_home_security.images import ImageSource
 from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.p2p.session import CommandIdentity, StationSession
 from eufy_home_security.p2p.session.media_stream import LiveStream
+from eufy_home_security.rtc import live_call as live_call_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc.client import ANSWER_TIMEOUT
 from eufy_home_security.rtc.codec import MessageType
+from eufy_home_security.rtc.data_call import open_data_call
 from eufy_home_security.rtc.failover import RELOGIN_INTERVAL, RELOGIN_WAIT
 from eufy_home_security.rtc.live_call import STOP_TIMEOUT, RtcLiveOpener
 from eufy_home_security.rtc.live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
+from eufy_home_security.rtc.media_call import open_media_call
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import ICE_TIMEOUT
 from eufy_home_security.station import Station
@@ -96,6 +101,7 @@ def hub(
     *children: CloudDevice,
     firmware: str = "3.8.7.4",
     media: FakeRtcServer | None = None,
+    base: CloudDevice = HUB,
 ) -> Station:
     async def credentials(**_: Any) -> Any:
         raise AssertionError("the P2P session is not used")
@@ -113,7 +119,7 @@ def hub(
         )
     )
     session = StationSession(SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=9)
-    device = dataclasses.replace(HUB, main_sw_version=firmware)
+    device = dataclasses.replace(base, main_sw_version=firmware)
     return Station(device, session, sub_devices=list(children or (DOORBELL,)), rtc_live=opener)
 
 
@@ -170,10 +176,9 @@ async def test_a_refused_open_raises_and_sends_no_stop(
     ("child", "firmware", "rtc"),
     [
         (DOORBELL, "3.8.7.4", False),  # no live-call opener (rtc off or the extra missing)
-        (dataclasses.replace(DOORBELL, device_sn="T8223P2000067890"), "3.8.7.4", True),
         (dataclasses.replace(DOORBELL, device_sn="T8217P2000067890"), "3.8.7.4", True),
     ],
-    ids=["no-opener", "data-channel-route", "unbuilt-open"],
+    ids=["no-opener", "unbuilt-open"],
 )
 async def test_without_a_live_call_the_open_stays_refused(
     child: CloudDevice, firmware: str, rtc: bool
@@ -345,7 +350,7 @@ async def test_an_open_that_completes_as_the_opener_closes_returns_no_stream(
         async def aclose(self) -> None:
             closed.append(True)
 
-    async def open_now(*_: Any) -> Any:
+    async def open_now(*_: Any, **__: Any) -> Any:
         closing.append(asyncio.ensure_future(opener.close()))  # runs before the caller resumes
         return View()
 
@@ -930,3 +935,483 @@ async def test_live_calls_completing_out_of_order_record_the_layout_sent_last(
         await first
         assert station._open_lens_view(channel) is LensView.MAIN
         await station.async_close()
+
+
+# ── T8223/T8224: the live call and the station's data call ───────────────────
+
+DUAL = dataclasses.replace(DOORBELL, device_sn="T8223P2000067890")
+M8025 = dataclasses.replace(HUB, device_sn="T8025P2000012345")
+LIVE = RtcCommandRoute.LIVE_CALL
+DATA = RtcCommandRoute.DATA_CALL
+
+
+@pytest.fixture
+async def both(device: FakeLiveDevice) -> AsyncIterator[FakeRtcServer]:
+    """A station serving the live call and the data call with one device end."""
+    fake = await FakeRtcServer(
+        device_info=DEVICE_INFO, live_device=device, data_device=device
+    ).start()
+    yield fake
+    await fake.close()
+    assert fake.refused == []
+    assert fake.of_type(MessageType.HANGUP) == []
+    assert device.refused == []
+
+
+async def test_behind_a_t8025_the_live_call_carries_the_commands_clear(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """A T8025 seals no command: a T8215's open and stop ride its live call in clear."""
+    device.sealed = False
+    child = dataclasses.replace(DOORBELL, station_sn=M8025.device_sn)
+    station = hub(server, child, firmware="4.0.8.0", base=M8025)
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(child.device_sn)
+        async with stream:
+            await anext(stream)
+        await device.stopped.wait()
+    assert device.taken == [(LIVE, 1003), (LIVE, 1004)]
+    assert device.refused == []
+
+
+@pytest.mark.parametrize(
+    ("base", "firmware", "open_route", "sealed"),
+    [(HUB, "3.8.7.4", LIVE, True), (M8025, "4.0.8.0", DATA, False)],
+    ids=["homebase-3", "t8025"],
+)
+async def test_a_t8223_opens_and_stops_on_the_calls_the_station_rule_picks(
+    both: FakeRtcServer,
+    device: FakeLiveDevice,
+    *,
+    base: CloudDevice,
+    firmware: str,
+    open_route: RtcCommandRoute,
+    sealed: bool,
+) -> None:
+    """A HomeBase 3 seals the commands, a T8025 sends them clear; the open names the
+    signaling client's first stream number in header byte 0x0e."""
+    device.routes = {1000: open_route, 1004: DATA}
+    device.sealed = sealed
+    station = hub(both, DUAL, firmware=firmware, base=base)
+    evidence = station.live_support(DUAL.device_sn)
+    assert evidence.support is Support.DECLARED
+    assert "single_rtc open and bare stop" in evidence.source
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DUAL.device_sn)
+        async with stream:
+            frames = [await anext(stream) for _ in range(2)]
+            assert opener._data is not None
+            assert opener._data.usable
+        await device.stopped.wait()
+        while not call_ended(both) or rtc_tasks_but_signaling(opener):
+            await asyncio.sleep(0.01)
+    assert frames[0].is_keyframe
+    assert sorted(both.call_kinds()) == [5, 6]
+    assert both.call_kinds()[0] == 5  # the data call is up before the live call
+    assert device.taken == [(open_route, 1000), (DATA, 1004)]
+    assert device.data_calls == 1
+    (open_type, open_channel, body), (stop_type, stop_channel, stop) = device.commands
+    assert (open_type, open_channel, stop_type, stop_channel) == (1700, 3, 1004, 3)
+    assert device.flags == [10, 0]
+    sent = json.loads(body)
+    assert sent["commandType"] == 1000
+    data = sent["data"]
+    assert (data["mChannel"], data["streamtype"], data["extValue"]) == (3, 2, 1000)
+    assert data["account_id"] == SYNTHETIC.account_id
+    assert "encryptkey" not in data
+    assert stop == struct.pack("<I", 3)
+    assert data_of(opener) is None  # hung up with the last stream that held it
+    await station.async_close()
+    assert await left_running(device) == []
+
+
+async def test_a_t8223_behind_a_t8025_takes_its_live_image_with_the_open_on_the_data_call(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """A live image's own call takes the station rule's routes as a live view's does: the
+    open and stop ride the data call, the keyframe comes from the live call."""
+    device.routes = {1000: DATA, 1004: DATA}
+    device.sealed = False
+    station = hub(both, DUAL, firmware="4.0.8.0", base=M8025)
+    opener = station._rtc_live
+    assert opener is not None
+    assert ImageSource.LIVE in station.image_sources(DUAL.device_sn)
+    async with asyncio.timeout(10):
+        image = await station.async_camera_image(DUAL.device_sn, ImageSource.LIVE)
+        await device.stopped.wait()
+        while not call_ended(both) or rtc_tasks_but_signaling(opener):
+            await asyncio.sleep(0.01)
+        assert data_of(opener) is None
+        await station.async_close()
+    assert image.data in device_keyframes(device)
+    assert sorted(both.call_kinds()) == [5, 6]
+    assert device.taken == [(DATA, 1000), (DATA, 1004)]
+    assert device.flags == [10, 0]
+    assert await left_running(device) == []
+
+
+def still_usable(data: Any) -> bool:
+    """Whether the data call ``data`` is usable, read afresh."""
+    return bool(data.usable)
+
+
+def data_of(opener: RtcLiveOpener) -> Any:
+    """The opener's data call, read afresh (not narrowed by an earlier assert)."""
+    return opener._data
+
+
+async def left_running(device: FakeLiveDevice) -> list[asyncio.Task[Any]]:
+    """The library's RTC tasks still running once the fake device end closed (its own
+    data channels run the library's KCP)."""
+    await device.close()
+    return rtc_tasks()
+
+
+def rtc_tasks_but_signaling(opener: RtcLiveOpener) -> bool:
+    """Whether a close of the opener is still under way."""
+    return bool(opener._closing)
+
+
+async def test_the_data_call_is_shared_and_ends_with_the_last_stream(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    other = dataclasses.replace(DUAL, device_sn="T8224P2000067891", channel=4)
+    station = hub(both, DUAL, other)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        first = await station.async_open_live(DUAL.device_sn)
+        second = await station.async_open_live(other.device_sn)
+        data = opener._data
+        assert data is not None
+        await first.aclose()
+        assert opener._data is data
+        assert data.usable
+        await second.aclose()
+        assert data_of(opener) is None
+        await station.async_close()
+    assert both.call_kinds().count(5) == 1
+    assert [route for route, _ in device.taken] == [LIVE, LIVE, DATA, DATA]
+    assert device.flags == [10, 11, 0, 0]  # one stream number per open on the client
+    assert not still_usable(data)
+    assert await left_running(device) == []
+
+
+async def test_the_data_call_ends_with_its_last_stream_while_others_stay(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """A stream that needs no data call keeps the client up; the data call still ends
+    with the last stream that needs it."""
+    doorbell = dataclasses.replace(DUAL, channel=4)
+    station = hub(both, DOORBELL, doorbell)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        plain = await station.async_open_live(DOORBELL.device_sn)
+        dual = await station.async_open_live(doorbell.device_sn)
+        data = data_of(opener)
+        assert data is not None
+        await dual.aclose()
+        assert data_of(opener) is None
+        assert not still_usable(data)
+        await plain.aclose()
+        await station.async_close()
+    assert await left_running(device) == []
+
+
+async def test_a_stop_whose_data_call_ended_is_skipped_without_a_new_call(
+    both: FakeRtcServer, device: FakeLiveDevice, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The close never places the data call again: with the data call ended it sends
+    no stop (a DEBUG line says so) and returns within the stop bound."""
+    caplog.set_level(logging.DEBUG, logger=live_call_mod.__name__)
+    station = hub(both, DUAL)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DUAL.device_sn)
+        data = opener._data
+        assert data is not None
+        await data.channel.close()  # the station's data channel goes away
+        while data.usable:
+            await asyncio.sleep(0.01)
+        both.kind_replies = {5: "silent"}  # a data call placed now would wait out its CALL
+    async with asyncio.timeout(live_call_mod.STOP_TIMEOUT):
+        await stream.aclose()
+    async with asyncio.timeout(10):
+        await station.async_close()
+    assert both.call_kinds().count(5) == 1
+    assert device.taken == [(LIVE, 1000)]
+    assert device.data_calls == 1
+    skipped = [r for r in caplog.records if "not sent" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in skipped] == [
+        (logging.DEBUG, "RTC live stop on channel 3 not sent: the data call is not up")
+    ]
+    assert await left_running(device) == []
+
+
+async def test_an_open_whose_live_call_is_refused_takes_no_stream_number(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """The stream number steps only when the open goes out: a refused live call leaves
+    the next open the number it would have taken."""
+    doorbell = dataclasses.replace(DUAL, channel=4)
+    station = hub(both, DOORBELL, doorbell)
+    async with asyncio.timeout(10):
+        plain = await station.async_open_live(DOORBELL.device_sn)  # keeps the client up
+        both.kind_replies = {6: "busy"}
+        with pytest.raises(CallRefusedError):
+            await station.async_open_live(doorbell.device_sn)
+        both.kind_replies = {}
+        dual = await station.async_open_live(doorbell.device_sn)
+        await dual.aclose()
+        await plain.aclose()
+        await station.async_close()
+    assert [sub for _, sub in device.taken] == [1003, 1000, 1004, 1004]
+    assert device.flags == [0, 10, 0, 0]
+    assert await left_running(device) == []
+
+
+@pytest.mark.parametrize(
+    ("base", "firmware", "marks", "open_route", "stop_route"),
+    [
+        (HUB, "3.8.7.4", (1, 0), LIVE, DATA),
+        (HUB, "3.8.7.4", (0, 1), LIVE, LIVE),
+        (M8025, "4.0.8.0", (1, 0), LIVE, DATA),
+        (M8025, "4.0.8.0", (0, 1), DATA, LIVE),
+    ],
+    ids=["homebase-3-open", "homebase-3-stop", "t8025-open", "t8025-stop"],
+)
+async def test_the_open_and_the_stop_each_take_the_call_of_their_own_mark(
+    both: FakeRtcServer,
+    device: FakeLiveDevice,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    base: CloudDevice,
+    firmware: str,
+    marks: tuple[int, int],
+    open_route: RtcCommandRoute,
+    stop_route: RtcCommandRoute,
+) -> None:
+    """The station rule reads the open's mark for the open and the stop's for the stop
+    (a HomeBase 3 at this firmware takes the 1700 open on the live call whatever its
+    mark)."""
+    monkeypatch.setattr(station_mod, "rtc_live_marks", lambda *_: marks)
+    device.routes = {1000: open_route, 1004: stop_route}
+    device.sealed = base is HUB
+    station = hub(both, DUAL, firmware=firmware, base=base)
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DUAL.device_sn)
+        await stream.aclose()
+        await device.stopped.wait()
+        await station.async_close()
+    assert device.taken == [(open_route, 1000), (stop_route, 1004)]
+    assert await left_running(device) == []
+
+
+@pytest.mark.parametrize(("script", "code"), [("busy", 486), ("unavailable", 480)])
+async def test_a_refused_data_call_fails_the_open_before_any_live_call(
+    both: FakeRtcServer, device: FakeLiveDevice, script: str, code: int
+) -> None:
+    both.kind_replies = {5: script}
+    station = hub(both, DUAL)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        with pytest.raises(CallRefusedError) as caught:
+            await station.async_open_live(DUAL.device_sn)
+        assert caught.value.code == code
+        assert opener._relogin is (code == 480)
+        await station.async_close()
+    assert 6 not in both.call_kinds()
+    assert device.commands == []
+    assert opener._data is None
+    assert await left_running(device) == []
+
+
+async def test_a_refused_open_hangs_the_data_call_up(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    device.open_code = -106
+    station = hub(both, DUAL)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        with pytest.raises(CommandRejectedError):
+            await station.async_open_live(DUAL.device_sn)
+        assert opener._data is None
+        await station.async_close()
+    assert [sub for _, sub in device.taken] == [1000]  # no stop after a refused open
+    assert await left_running(device) == []
+
+
+async def test_a_refused_open_leaves_the_data_call_of_an_open_stream_up(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """A refused open lets go of the data call once: the stream holding it keeps it, its
+    stop goes out on it, and the next open takes the same data call."""
+    other = dataclasses.replace(DUAL, device_sn="T8224P2000067891", channel=4)
+    station = hub(both, DUAL, other)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        held = await station.async_open_live(DUAL.device_sn)
+        data = data_of(opener)
+        assert data is not None
+        device.open_code = -106
+        with pytest.raises(CommandRejectedError):
+            await station.async_open_live(other.device_sn)
+        device.open_code = 0
+        assert data_of(opener) is data
+        assert still_usable(data)
+        third = await station.async_open_live(other.device_sn)
+        assert data_of(opener) is data
+        await held.aclose()
+        await third.aclose()
+        await station.async_close()
+    assert both.call_kinds().count(5) == 1
+    assert device.taken == [(LIVE, 1000)] * 3 + [(DATA, 1004)] * 2
+    assert [channel for _, channel, _ in device.commands[3:]] == [3, 4]
+    assert await left_running(device) == []
+
+
+async def test_a_stream_left_on_a_lost_client_sends_no_stop_on_the_new_data_call(
+    both: FakeRtcServer, device: FakeLiveDevice, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After the signaling client is lost, an open logs in again and places its own data
+    call; a stream left on the lost client then closes without its stop, which would end
+    the same camera's live view on the new client."""
+    caplog.set_level(logging.DEBUG, logger=live_call_mod.__name__)
+    station = hub(both, DUAL)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        stale = await station.async_open_live(DUAL.device_sn)
+        opener._signaling_lost(ConnectionError("dropped"))
+        current = await station.async_open_live(DUAL.device_sn)
+        assert both.call_kinds().count(5) == 2
+        await stale.aclose()
+        assert device.taken == [(LIVE, 1000), (LIVE, 1000)]
+        sent = device.frames_sent
+        async with asyncio.timeout(2):  # the camera keeps streaming
+            while device.frames_sent < sent + 3:
+                await anext(current)
+        await current.aclose()
+        await station.async_close()
+    assert device.taken == [(LIVE, 1000), (LIVE, 1000), (DATA, 1004)]
+    skipped = [r for r in caplog.records if "not sent" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in skipped] == [
+        (logging.DEBUG, "RTC live stop on channel 3 not sent: the data call is not up")
+    ]
+    assert await left_running(device) == []
+
+
+async def test_two_opens_together_behind_a_t8025_place_one_data_call(
+    both: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = dataclasses.replace(DUAL, device_sn="T8224P2000067891", channel=4)
+    device.routes = {1000: DATA, 1004: DATA}
+    device.sealed = False
+    station = hub(both, DUAL, other, firmware="4.0.8.0", base=M8025)
+    one_at_a_time = asyncio.Lock()
+
+    async def one_live_call(*args: Any, **kwargs: Any) -> Any:
+        async with one_at_a_time:  # the fake server connects one call at a time
+            return await open_media_call(*args, **kwargs)
+
+    async def one_data_call(*args: Any, **kwargs: Any) -> Any:
+        async with one_at_a_time:
+            return await open_data_call(*args, **kwargs)
+
+    monkeypatch.setattr(live_call_mod, "open_media_call", one_live_call)
+    monkeypatch.setattr(live_call_mod, "open_data_call", one_data_call)
+    async with asyncio.timeout(10):
+        first, second = await asyncio.gather(
+            station.async_open_live(DUAL.device_sn), station.async_open_live(other.device_sn)
+        )
+        assert both.call_kinds().count(5) == 1
+        await first.aclose()
+        await second.aclose()
+        await station.async_close()
+    assert device.taken == [(DATA, 1000)] * 2 + [(DATA, 1004)] * 2
+    assert sorted(device.flags) == [0, 0, 10, 11]
+    assert await left_running(device) == []
+
+
+async def test_an_open_whose_data_call_cannot_be_placed_again_takes_no_stream_number(
+    both: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Behind a T8025 the open rides the data call: when that call ends after the open
+    placed it and placing it again is refused, the open fails and the client's next open
+    still takes the first stream number."""
+    device.routes = {1000: DATA}
+    device.sealed = False
+    plain = dataclasses.replace(DOORBELL, station_sn=M8025.device_sn, channel=4)
+    station = hub(both, DUAL, plain, firmware="4.0.8.0", base=M8025)
+    opener = station._rtc_live
+    assert opener is not None
+    ended: list[bool] = []
+
+    async def data_call_ends_first(*args: Any, **kwargs: Any) -> Any:
+        if not ended and data_of(opener) is not None:
+            ended.append(True)
+            data = data_of(opener)
+            await data.channel.close()
+            while still_usable(data):
+                await asyncio.sleep(0.01)
+            both.kind_replies = {5: "busy"}
+        return await open_media_call(*args, **kwargs)
+
+    monkeypatch.setattr(live_call_mod, "open_media_call", data_call_ends_first)
+    async with asyncio.timeout(10):
+        kept = await station.async_open_live(plain.device_sn)  # keeps the client up
+        with pytest.raises(CallRefusedError):
+            await station.async_open_live(DUAL.device_sn)
+        both.kind_replies = {}
+        stream = await station.async_open_live(DUAL.device_sn)
+        await stream.aclose()
+        await kept.aclose()
+        await station.async_close()
+    assert ended
+    assert [sub for _, sub in device.taken] == [1003, 1000, 1004, 1004]
+    assert device.flags == [0, 10, 0, 0]
+    assert await left_running(device) == []
+
+
+async def test_closing_the_station_hangs_the_data_call_up_without_the_stop(
+    both: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    station = hub(both, DUAL)
+    opener = station._rtc_live
+    assert opener is not None
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DUAL.device_sn)
+        data = opener._data
+        assert data is not None
+        await station.async_close()
+    assert stream.closed
+    assert not data.usable
+    assert [sub for _, sub in device.taken] == [1000]
+    assert call_ended(both)
+    assert await left_running(device) == []
+
+
+async def test_a_strict_device_refuses_a_command_on_the_wrong_call(
+    both: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eufy_home_security.rtc import live_call  # noqa: PLC0415
+
+    defaults = live_call.start_live.__kwdefaults__
+    assert defaults is not None
+    monkeypatch.setitem(defaults, "open_timeout", 0.3)
+    device.routes = {1000: DATA}  # the HomeBase 3 rule sends it on the live call
+    station = hub(both, DUAL)
+    async with asyncio.timeout(10):
+        with pytest.raises(DeviceTimeoutError):
+            await station.async_open_live(DUAL.device_sn)
+        await station.async_close()
+    assert device.refused == ["live command 1000 on the live_call, not the data_call"]
+    device.refused.clear()
+    assert await left_running(device) == []

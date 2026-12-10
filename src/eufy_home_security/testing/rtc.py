@@ -129,6 +129,8 @@ CANDIDATE_RESEND: Final = 0.2
 STRING_KEY_FIELD_LEN: Final = 128
 #: The CALL kind of a live call.
 LIVE_CALL_KIND: Final = int(CallKind.PRIV_MEDIA)
+#: The CALL kind of a data call.
+DATA_CALL_KIND: Final = int(CallKind.PRIV1)
 
 
 @functools.cache
@@ -282,6 +284,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     live_device: Any = None
     """A :class:`~.rtc_media.FakeLiveDevice` that serves every live call (a kind-6 CALL)
     once its ICE connects; None: a live call gets the data channel like any other."""
+    data_device: Any = None
+    """A :class:`~.rtc_media.FakeLiveDevice` that serves every data call (a kind-5
+    CALL) once its ICE connects (:meth:`~.rtc_media.FakeLiveDevice.attach_data`); None:
+    the data channel echoes."""
 
     def __post_init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
@@ -317,6 +323,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             await asyncio.wait(self._tasks)
         if self.live_device is not None:
             await self.live_device.close()
+        if self.data_device is not None and self.data_device is not self.live_device:
+            await self.data_device.close()
         for channel in self.device_channels:
             await channel.close()
         for pipe in self._pipes:
@@ -348,8 +356,11 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._spawn(self._echo(channel))
 
     def _attach_live(self, device: PipeIce) -> bool:
-        """Hand the device end of a live call to :attr:`live_device`; False for any
-        other call."""
+        """Hand the device end of a live call to :attr:`live_device`, of a data call to
+        :attr:`data_device`; False for any other call."""
+        if self.data_device is not None and self.last_call_kind == DATA_CALL_KIND:
+            self.data_device.attach_data(device, prefixed=self.device_info.data_channel)
+            return True
         if self.live_device is None or self.last_call_kind != LIVE_CALL_KIND:
             return False
         self.live_device.attach(device)

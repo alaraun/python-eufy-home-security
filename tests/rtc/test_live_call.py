@@ -16,6 +16,8 @@ import pytest
 from eufy_home_security._logging import redact_serial
 from eufy_home_security.devices.live_open import LiveOpen, LiveStop
 from eufy_home_security.devices.live_view import LensView, live_view
+from eufy_home_security.devices.recipes import Recipe
+from eufy_home_security.devices.rtc_routes import RtcCommandRoute
 from eufy_home_security.exceptions import (
     CallRefusedError,
     CommandRejectedError,
@@ -35,8 +37,11 @@ from eufy_home_security.rtc.command import CommandCipher, is_sealed
 from eufy_home_security.rtc.ice import IceAgent
 from eufy_home_security.rtc.live_call import (
     RELOGIN_HANGUP,
+    STREAM_NUMBER_FIRST,
+    STREAM_NUMBER_LAST,
     LiveCommand,
     RtcLiveOpener,
+    next_stream_number,
     rtc_open_command,
     rtc_stop_command,
     start_live,
@@ -66,9 +71,8 @@ async def live(
     client, end = pair()
     call = await open_call(signaling, client)
     device.attach(end)
-    stream = await start_live(
-        call, channel=3, open_command=OPEN, stop_command=STOP, heartbeat_interval=0, **kwargs
-    )
+    kwargs = {"open_command": OPEN, "stop_command": STOP, **kwargs}
+    stream = await start_live(call, channel=3, heartbeat_interval=0, **kwargs)
     return stream, signaling, client
 
 
@@ -260,6 +264,59 @@ async def test_a_body_less_command_goes_clear() -> None:
         await commands.close()
 
 
+async def test_an_unsealing_station_gets_the_command_clear_with_its_header_flag() -> None:
+    wire = Wire()
+    commands = MediaCommands(
+        cast("IceAgent", wire),
+        content_key=MEDIA_KEY.decode(),
+        ssrc=0x11223344,
+        heartbeat_interval=0,
+        sealed=False,
+    )
+    try:
+        with pytest.raises(DeviceTimeoutError):
+            await commands.request(1700, OPEN_BODY, channel=3, timeout=0.05, flag=12)
+        sent = decode_cc(RtcpApp.parse(wire.sent[0]).data).body
+        assert sent == command_frame(1700, OPEN_BODY, 3, 12)
+        assert decode_frame(sent).subheader == bytes([1, 0, 3, 0, 12, 0])
+    finally:
+        await commands.close()
+
+
+async def test_a_sealed_command_keeps_its_header_flag() -> None:
+    wire = Wire()
+    commands = await commands_on(wire)
+    try:
+        with pytest.raises(DeviceTimeoutError):
+            await commands.request(1700, OPEN_BODY, channel=3, timeout=0.05, flag=200)
+        frame = decode_frame(decode_cc(RtcpApp.parse(wire.sent[0]).data).body)
+        assert frame.subheader == bytes([10, 0, 3, 1, 200, 0])
+        assert CommandCipher(MEDIA_KEY.decode()).decrypt_reply(frame.payload) == OPEN_BODY
+    finally:
+        await commands.close()
+
+
+@pytest.mark.parametrize(
+    ("previous", "number"),
+    [(0, 10), (9, 10), (10, 11), (250, 251), (251, 10), (252, 10), (255, 10)],
+)
+def test_stream_numbers_run_from_10_to_251_then_10(previous: int, number: int) -> None:
+    assert next_stream_number(previous) == number
+    assert (STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST) == (10, 251)
+
+
+def test_each_signaling_client_numbers_its_streams_from_10() -> None:
+    opener = RtcLiveOpener(rtc_config(), identity)
+    first, second = cast("Any", object()), cast("Any", object())
+    numbered = LiveCommand(1700, b"x", numbered=True)
+    plain = LiveCommand(1004, b"x")
+    assert opener._number(plain, first) is plain  # an unnumbered command draws nothing
+    assert [opener._number(numbered, first).flag for _ in range(3)] == [10, 11, 12]
+    assert opener._number(numbered, second).flag == 10
+    assert opener._number(numbered, second).flag == 11
+    assert opener._number(numbered, first).flag == 10
+
+
 async def test_a_closed_route_fails_a_waiting_command() -> None:
     wire = Wire()
     commands = await commands_on(wire)
@@ -354,12 +411,63 @@ def test_the_stops_on_a_live_call() -> None:
     }
 
 
-def test_only_a_multi_camera_open_goes_on_a_live_call() -> None:
+def test_only_the_webrtc_players_opens_go_over_webrtc() -> None:
     view = live_view(3, (), LensView.MAIN)
-    opened = json.loads(rtc_open_command(LiveOpen.NVR, 3, "a" * 40, view, 7).body)
+    nvr = rtc_open_command(LiveOpen.NVR, 3, "a" * 40, view, 7)
+    opened = json.loads(nvr.body)
     assert (opened["cmd"], opened["mChannel"], opened["payload"]["msg_id"]) == (1003, 3, 7)
+    assert nvr.route is RtcCommandRoute.LIVE_CALL  # without a rule: the live call
     with pytest.raises(UnsupportedError):
         rtc_open_command(LiveOpen.STATION, 3, "a" * 40, view, 7)
+
+
+def test_the_1700_open_of_the_webrtc_player_and_the_route_its_rule_picks() -> None:
+    seen: list[tuple[int, int | None]] = []
+
+    def route_of(recipe: Recipe) -> RtcCommandRoute:
+        seen.append((int(recipe.cmd), recipe.sub_cmd))
+        return RtcCommandRoute.DATA_CALL
+
+    view = live_view(3, (), LensView.MAIN)
+    single = rtc_open_command(LiveOpen.SINGLE_RTC, 3, "a" * 40, view, 7, route_of=route_of)
+    stop = rtc_stop_command(LiveStop.BARE, 3, "a" * 40, route_of=route_of)
+    assert (single.frame_type, single.route, stop.route) == (1700, *[RtcCommandRoute.DATA_CALL] * 2)
+    assert (single.numbered, single.flag, stop.numbered) == (True, 0, False)
+    assert not rtc_open_command(LiveOpen.NVR, 3, "a" * 40, view, 7).numbered
+    assert seen == [(1700, 1000), (1004, None)]
+    sent = json.loads(single.body)
+    assert sent["commandType"] == 1000
+    assert sent["data"] == {
+        "cmd": 1000,
+        "mChannel": 3,
+        "account_id": "a" * 40,
+        "mValueStrSub": "a" * 40,
+        "mValue3": 0,
+        "mValue5": 0,
+        "restore": 0,
+        "video_type": 12,
+        "entrytype": 0,
+        "accountId": "a" * 40,
+        "camera_type": 0,
+        "ivalue": 1,
+        "extValue": 1000,
+        "streamtype": 2,
+    }
+
+
+@pytest.mark.parametrize("which", ["open", "stop"])
+async def test_a_data_call_command_without_a_data_call_hangs_up(which: str) -> None:
+    device = FakeLiveDevice()
+    data = LiveCommand(1004, b"x", RtcCommandRoute.DATA_CALL)
+    closed: list[str] = []
+    options: dict[str, Any] = {f"{which}_command": data}
+    try:
+        with pytest.raises(UnsupportedError, match="no data call"):
+            await live(device, on_closed=lambda: closed.append("x"), **options)
+    finally:
+        await device.close()
+    assert device.commands == []
+    assert closed == ["x"]
 
 
 async def identity() -> CommandIdentity:
@@ -1174,7 +1282,7 @@ async def test_an_open_that_fails_on_its_cancel_is_read(
     loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
     opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
 
-    async def opening(*_args: Any) -> None:
+    async def opening(*_args: Any, **_kwargs: Any) -> None:
         await converts_its_cancel()
 
     monkeypatch.setattr(opener, "_open", opening)
@@ -1202,3 +1310,90 @@ async def test_an_open_that_fails_on_its_cancel_is_read(
     what = f"{redact_serial(rtc_config().station_sn)}: opening the RTC live view failed"
     lines = [(r.levelno, r.getMessage()) for r in caplog.records if what in r.getMessage()]
     assert lines == [(logging.DEBUG, f"{what}: ValueError('cancel turned into an error')")]
+
+
+@pytest.mark.parametrize("closed", [True, False])
+async def test_a_data_call_nothing_holds_once_it_is_up_is_hung_up(
+    monkeypatch: pytest.MonkeyPatch, closed: bool
+) -> None:
+    """A data call that came up after the opener closed, or after its last holder let
+    go, is hung up and the wait for it fails."""
+    opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
+    client = cast("SignalingClient", object())
+    hung_up: list[bool] = []
+
+    class Placed:
+        signaling = client
+        usable = True
+
+        async def close(self) -> None:
+            hung_up.append(True)
+
+    async def placing(*_args: Any, **_kwargs: Any) -> Placed:
+        if closed:
+            opener._closed = True
+        return Placed()
+
+    monkeypatch.setattr(live_call_mod, "open_data_call", placing)
+    opener._client = client
+    opener._data_users = 1 if closed else 0
+    with pytest.raises(CommunicationError, match="closed while the data call opened"):
+        await opener._data_call(client, True)
+    assert hung_up == [True]
+    assert opener._data is None
+
+
+async def test_a_stale_caller_leaves_the_current_clients_data_call_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An open that waited for the data call while its client was replaced fails, and
+    the data call streaming on the current client stays up."""
+    opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
+    stale, current = cast("SignalingClient", object()), cast("SignalingClient", object())
+    hung_up: list[bool] = []
+
+    class Up:
+        signaling = current
+        usable = True
+
+        async def close(self) -> None:
+            hung_up.append(True)
+
+    async def placing(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("no data call is placed for a stale caller")
+
+    monkeypatch.setattr(live_call_mod, "open_data_call", placing)
+    up = Up()
+    opener._client, opener._data, opener._data_users = current, cast("Any", up), 2
+    with pytest.raises(CommunicationError, match="signaling client is gone"):
+        await opener._data_call(stale, True)
+    assert hung_up == []
+    assert opener._data is up
+
+
+async def test_dropping_a_client_hangs_its_data_call_up_at_once() -> None:
+    """A stream left on a lost client still holds the data call; when the last stream
+    on the current client lets go, the data call on that client is hung up with it."""
+    opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
+    hung_up: list[str] = []
+
+    class Client:
+        async def close(self) -> None:
+            hung_up.append("client")
+
+    client = cast("SignalingClient", Client())
+
+    class Up:
+        signaling = client
+        usable = True
+
+        async def close(self) -> None:
+            hung_up.append("data")
+
+    opener._client, opener._users = client, 1
+    opener._data, opener._data_users = cast("Any", Up()), 1  # the lost client's stream
+    opener._release(client)
+    assert opener._data is None
+    async with asyncio.timeout(5):
+        await asyncio.wait(opener._closing)
+    assert sorted(hung_up) == ["client", "data"]
