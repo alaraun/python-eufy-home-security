@@ -114,7 +114,7 @@ from ..devices.station_config_support import StationFeature, restart_command, st
 from ..devices.station_config_support import config_support as station_config_support
 from ..devices.support import Evidence, Support
 from ..devices.talkback import START_ACTION as TALKBACK_ACTION
-from ..devices.talkback import Talkback, TalkbackDuplex, recipe_ids, talkback_of, talkback_spec
+from ..devices.talkback import Talkback, recipe_ids, talkback_of, talkback_spec
 from ..devices.timezones import TIMEZONE_DOMAIN, decode_zone
 from ..devices.types import DeviceKind, DeviceModel, model_for_serial
 from ..devices.variants import setting_in_use
@@ -3311,8 +3311,10 @@ class Station:
         (:mod:`..devices.talkback`): whether the app offers it (the start action's
         conditions for this device, the account's country among them), the route (WebRTC
         where :meth:`app_uses_webrtc`, else P2P), the handler's start and stop under this
-        station, the speaker mode and codec, and the audio format. None for a device not
-        paired here or whose thing description declares no talkback. Sync, no I/O."""
+        station, the speaker mode and codec, the audio format, and ``target``: this
+        station's serial and the device's channel, the camera the descriptor may talk to
+        (None where the cloud reports no channel). None for a device not paired here or
+        whose thing description declares no talkback. Sync, no I/O."""
         if not self._is_paired(device_sn):
             return None
         spec = talkback_spec(self._product_code(device_sn))
@@ -3337,9 +3339,10 @@ class Station:
         description declares no talkback, where the eufy app does not offer it to this
         device or the client cannot tell (the account's country unknown), where the app
         talks to it over WebRTC, where the handler's start or stop has no library form,
-        and where the speaker is not full duplex (no audio format described). Otherwise
-        ``DECLARED`` (generated from the eufy app's thing descriptions and handlers): not
-        verified on hardware.
+        where the speaker is not full duplex (no audio format described), and where the
+        cloud reports no channel for the device (the descriptor names no camera).
+        Otherwise ``DECLARED`` (generated from the eufy app's thing descriptions and
+        handlers): not verified on hardware.
         """
         if not self._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
@@ -3368,16 +3371,15 @@ class Station:
                     f"the {name} handler starts or stops talkback {self._where(device_sn)} in a "
                     "way this library does not implement",
                 )
-            if talk.duplex is not TalkbackDuplex.FULL:
-                mode = "an unknown mode" if talk.duplex is None else f"{talk.duplex.value} duplex"
-                return Evidence(
-                    Support.UNKNOWN,
-                    f"the eufy app talks to a {name} in {mode}, whose audio this library does "
-                    "not describe",
-                )
+            # Past the route check only the mode leaves the format unset (talkback_of).
+            mode = "an unknown mode" if talk.duplex is None else f"{talk.duplex.value} duplex"
             return Evidence(
-                Support.UNKNOWN, f"the {name} has no supported P2P talkback audio format"
+                Support.UNKNOWN,
+                f"the eufy app talks to a {name} in {mode}, whose audio this library does "
+                "not describe",
             )
+        if talk.target is None:
+            return Evidence(Support.UNKNOWN, f"the cloud reports no channel for this {name}")
         commands = (
             "without a start or stop command"
             if talk.skip_command or talk.start is None or talk.stop is None

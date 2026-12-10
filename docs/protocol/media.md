@@ -1193,8 +1193,8 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
   a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. The bare 1005 and
   1006 bodies carry the camera channel as u32le, including starts whose recipe supplies
   `value`. On P2P the app sends the start and opens the speaker once the command
-  succeeds. It closes the speaker before the stop. A product whose `sdk_model_config` sets `mediaConfig.skipIntercomCmd` (the
-  T8420) gets neither command.
+  succeeds. It closes the speaker before the stop. A product whose `sdk_model_config`
+  sets `mediaConfig.skipIntercomCmd` (the T8420) gets neither command.
 - **Mode and codec:** `video_intercom_duplex` 0 is full duplex, 1 half duplex
   (push-to-talk); `video_intercom_audio_type` 0 is AAC-LC, 1 AAC-ELD, 2 PCM. A missing
   property reads 0; the `__v` variants and conditions are read as for the routing
@@ -1207,13 +1207,15 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
   behind a 7-byte ADTS header `FF F9 60 40 …` (MPEG-2 id, no CRC, LC, 16 kHz, mono) that
   carries the frame length; a frame over 640 bytes (header included) is dropped. Half
   duplex, AAC-ELD and WebRTC talkback have no sender in the library.
-- **Outbound frame (reported):** The [Home Assistant prototype run](../reference/hardware-verification.md#reported-by-users)
-  sent `AUDIO_FRAME` on DRW channel 1 and named the live camera in subheader byte 2.
-  Its clear 16-byte audio header used the inbound layout: ADTS length (u32le), audio
-  type 0 and a reserved byte, the frame counter (u16le), the timestamp in milliseconds
-  (u32le) and four zero bytes. The library shares this layout with the parser in
-  `p2p/media.py`. The speaker paces access units on the live session, drops oversized
-  frames, and discards its outstanding audio retries before sending stop.
+- **Outbound frame (reported):** The [Home Assistant prototype
+  run](../reference/hardware-verification.md#reported-by-users) sent `AUDIO_FRAME` on
+  DRW channel 1 and named the live camera in subheader byte 2. Its clear 16-byte audio
+  header used the inbound layout: ADTS length (u32le), audio type 0 and a reserved byte,
+  the frame counter (u16le), the timestamp in milliseconds (u32le) and four zero bytes.
+  The library shares this layout with the parser in `p2p/media.py`. The speaker paces
+  access units on the live session, drops oversized frames (a dropped frame takes no
+  counter or timestamp step), and discards its outstanding audio retries before sending
+  stop.
 
 ## Proven and not proven
 
