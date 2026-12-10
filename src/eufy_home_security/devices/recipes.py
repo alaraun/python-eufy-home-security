@@ -38,7 +38,7 @@ class RecipeCommand(IntEnum):
     """Sent bare: the channel (u32le), then the stream key and a NUL (see
     :data:`BARE_OPEN_KEY_LEN`)."""
     STOP_LIVE_STREAM = FrameType.STOP_REALTIME_MEDIA
-    """Sent bare: an XZYH frame of this type with four zero bytes."""
+    """Sent bare: an XZYH frame of this type whose body is the camera's channel (u32le)."""
     SET_PAYLOAD = FrameType.CMD_TRANSFER
     """A command object with ``cmd`` = the sub-command (the station path)."""
     NOTIFY_PAYLOAD = FrameType.NOTIFY_PAYLOAD

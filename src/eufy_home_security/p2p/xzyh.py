@@ -57,12 +57,14 @@ class FrameType(IntEnum):
     """1003 sent bare (the channel u32le, the stream key, a NUL): a live open, for the
     devices whose handler sends it (``devices.live_open.LiveOpen.BARE``)."""
     STOP_REALTIME_MEDIA = 0x03EC
-    """1004 sent bare (four zero bytes): stops a standalone device's live stream."""
+    """1004 sent bare: stops a live stream. The body is the camera's channel as u32le (four zero
+    bytes on a standalone device, channel 0)."""
     START_TALKBACK = 0x03ED
-    """1005 ``START_TALK_BACK``: starts talkback, sent bare or with ``{"value": 0}``
-    (see ``devices.talkback.StartForm``)."""
+    """1005 ``START_TALK_BACK``: starts talkback. Sent bare with the body of a bare 1004 (the
+    camera's channel as u32le, the same channel in the subheader); a handler recipe's
+    ``{"value": 0}`` is not sent (see ``devices.talkback.StartForm``). **[declared: eufy app]**"""
     STOP_TALKBACK = 0x03EE
-    """1006 ``STOP_TALK_BACK``: stops it."""
+    """1006 ``STOP_TALK_BACK``: stops it; sent bare with the same body as 1005."""
     CONN_INIT = 0x044C
     PARAM_NOTIFY = 0x044F
     RECORD_PLAY_CTRL = 0x0402
