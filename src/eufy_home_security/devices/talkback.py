@@ -86,7 +86,8 @@ class StartForm(StrEnum):
     TALKBACK = "talkback"
     """A bare 1005 (:attr:`~..p2p.xzyh.FrameType.START_TALKBACK`) recipe."""
     TALKBACK_VALUE = "talkback_value"
-    """A 1005 recipe with ``{"value": 0}``."""
+    """A 1005 recipe with ``{"value": 0}``. The value is not sent: on the wire this start
+    equals :attr:`TALKBACK`."""
     DOORBELL = "doorbell"
     """A 1700 recipe of :attr:`~.recipes.SubCommand.SUB_CMD_START_INTERCOM`."""
 
