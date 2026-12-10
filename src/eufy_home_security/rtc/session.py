@@ -56,7 +56,7 @@ from ..exceptions import (
     SignalingError,
     UnsupportedError,
 )
-from ._tasks import log_failure
+from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, ResponseCode
 from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
@@ -468,7 +468,7 @@ class RtcSession:
                 async with asyncio.timeout(START_TIMEOUT):
                     await asyncio.wait({first, run}, return_when=asyncio.FIRST_COMPLETED)
             except (asyncio.CancelledError, TimeoutError) as exc:
-                run.cancel()
+                cancel_reaped(run, _LOGGER, self._run_what)
                 try:
                     await _finish(run)  # a cancel during the cleanup wins over the timeout
                 finally:
@@ -488,7 +488,9 @@ class RtcSession:
                 return
             if self._run is run:
                 self._run = None
-            raise CommunicationError("RTC session closed while it connected")
+            raise CommunicationError("RTC session closed while it connected") from (
+                None if run.cancelled() else run.exception()
+            )
 
     async def close(self) -> None:
         """Stop the session: end the call, close every socket and task. A cancelled close
@@ -496,8 +498,11 @@ class RtcSession:
         self._generation += 1
         run, self._run = self._run, None
         if run is not None:
-            run.cancel()
-            await asyncio.wait({run})
+            await cancel_and_reap([run], _LOGGER, self._run_what)
+
+    @property
+    def _run_what(self) -> str:
+        return f"{self._log_name}: running the RTC session"
 
     async def _run_loop(self, first: asyncio.Future[None]) -> None:
         login = _Login()
@@ -828,11 +833,9 @@ class RtcSession:
         if not attempt.counted:
             attempt.counted = True
             _count_codes(self._codes, attempt.call)
-        tasks = list(attempt.tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.wait(tasks)
+        await cancel_and_reap(
+            list(attempt.tasks), _LOGGER, f"{self._log_name}: an RTC connection task"
+        )
         try:
             if attempt.channel is not None:
                 await attempt.channel.close()  # closes the ICE connection too

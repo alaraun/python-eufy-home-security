@@ -6,6 +6,7 @@ import asyncio
 import gc
 import importlib.util
 import inspect
+import logging
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
@@ -21,6 +22,8 @@ from eufy_home_security.rtc.ice import (
     candidate_type,
     require_aioice,
 )
+
+from .test__tasks import converts_its_cancel
 
 needs_aioice = pytest.mark.skipif(
     importlib.util.find_spec("aioice") is None, reason="needs the rtc extra"
@@ -312,3 +315,68 @@ async def test_a_cancel_after_the_checks_failed_but_before_connect_returns_reads
     await asyncio.sleep(0)
     assert loop_errors == []
     await client.close()
+
+
+class _ConvertingConnection(_InstantConnection):
+    """An aioice connection stand-in whose checks run until cancelled, then fail."""
+
+    async def connect(self) -> None:
+        await converts_its_cancel()
+
+
+@needs_aioice
+@pytest.mark.parametrize("by", ["close", "cancel"])
+async def test_checks_that_fail_on_their_cancel_are_read(
+    loop_errors: list[dict[str, Any]], caplog: pytest.LogCaptureFixture, by: str
+) -> None:
+    """The checks turn the cancel of a close() or of connect()'s caller into an error: the
+    error is read and logged at DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=ice_mod.__name__)
+    client = IceTransport()
+    client._connection = _ConvertingConnection()  # type: ignore[assignment]
+    connect = asyncio.create_task(client.connect(remote_ufrag="wxyz", remote_pwd="q" * 22))
+    await asyncio.sleep(0)  # connect waits for its checks
+    await asyncio.sleep(0)  # the checks run
+    assert client._checks is not None
+    if by == "close":
+        await client.close()
+        with pytest.raises(CommunicationError):
+            await connect
+    else:
+        connect.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connect
+        await client.close()
+    del connect
+    gc.collect()
+    await asyncio.sleep(0)
+    assert loop_errors == []
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == ice_mod.__name__] == [
+        (logging.DEBUG, "RTC ICE checks failed: ValueError('cancel turned into an error')")
+    ]
+
+
+class _ConvertingAdds(_InstantConnection):
+    """An aioice connection stand-in whose candidate adds run until cancelled, then fail."""
+
+    async def add_remote_candidate(self, _candidate: Any) -> None:
+        await converts_its_cancel()
+
+
+@needs_aioice
+async def test_a_candidate_add_that_fails_on_the_close_is_logged_once(
+    loop_errors: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A candidate add has its own reader: close() leaves its error to it, one DEBUG line."""
+    caplog.set_level(logging.DEBUG, logger=ice_mod.__name__)
+    client = IceTransport()
+    client._connection = _ConvertingAdds()  # type: ignore[assignment]
+    client.add_remote_candidate("candidate:1 1 udp 2130706431 127.0.0.1 9 typ host")
+    await asyncio.sleep(0)  # the add runs
+    await client.close()
+    gc.collect()
+    await asyncio.sleep(0)
+    assert loop_errors == []
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == ice_mod.__name__] == [
+        (logging.DEBUG, "RTC remote candidate not added: cancel turned into an error")
+    ]

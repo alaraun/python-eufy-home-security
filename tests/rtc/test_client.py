@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
+import logging
 import socket
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
 
+from eufy_home_security._logging import redact_serial
 from eufy_home_security.exceptions import (
     CallRefusedError,
     DeviceTimeoutError,
@@ -31,6 +34,8 @@ from eufy_home_security.testing.rtc import (
     FakeRtcServer,
     rtc_config,
 )
+
+from .test__tasks import converts_its_cancel
 
 INFO = SdpInfo.generate("m" * 16, "n" * 12, data_channel=True)
 
@@ -722,3 +727,33 @@ async def test_close_fails_a_pending_request_and_is_final(
     assert lost == []
     with pytest.raises(SignalingError):
         await client.open()
+
+
+@pytest.mark.parametrize("slot", ["spawned", "ping", "rediscover"])
+async def test_a_task_that_fails_on_its_cancel_at_close_is_read(
+    caplog: pytest.LogCaptureFixture, slot: str
+) -> None:
+    """A client task turns close()'s cancel into an error: the error is read and logged at
+    DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=client_mod.__name__)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+    client = SignalingClient(rtc_config())
+    try:
+        if slot == "spawned":
+            client._spawn(converts_its_cancel())
+        elif slot == "ping":
+            client._ping_task = loop.create_task(converts_its_cancel())
+        else:
+            client._rediscover_task = loop.create_task(converts_its_cancel())
+        await asyncio.sleep(0)
+        await client.close()
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert seen == []
+    what = f"{redact_serial(rtc_config().station_sn)}: an RTC signaling task failed"
+    lines = [(r.levelno, r.getMessage()) for r in caplog.records if what in r.getMessage()]
+    assert lines == [(logging.DEBUG, f"{what}: ValueError('cancel turned into an error')")]

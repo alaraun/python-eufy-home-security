@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Collection
 from typing import Any
 
 
@@ -31,3 +32,28 @@ def log_failure(logger: logging.Logger, what: str) -> Callable[[asyncio.Task[Any
             logger.debug("%s failed: %r", what, exc)
 
     return done
+
+
+_REAPED: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+
+
+def cancel_reaped(task: asyncio.Task[Any], logger: logging.Logger, what: str) -> None:
+    """Cancel ``task`` and log the error it ends with at DEBUG (:func:`log_failure`), also
+    one it raises in place of the cancel; logged once however often it is cancelled. For
+    a task whose error nobody else reads."""
+    task.cancel()
+    if task not in _REAPED:
+        _REAPED.add(task)
+        task.add_done_callback(log_failure(logger, what))
+
+
+async def cancel_and_reap(
+    tasks: Collection[asyncio.Task[Any]], logger: logging.Logger, what: str
+) -> None:
+    """Cancel ``tasks`` (:func:`cancel_reaped`) and wait until all ended; none of their
+    errors is raised. A cancel of the caller during the wait is raised; the errors are
+    still read when the tasks end."""
+    for task in tasks:
+        cancel_reaped(task, logger, what)
+    if tasks:
+        await asyncio.wait(tasks)

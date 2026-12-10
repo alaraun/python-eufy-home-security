@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 
+from eufy_home_security._logging import redact_serial
 from eufy_home_security.devices.live_open import LiveOpen, LiveStop
 from eufy_home_security.devices.live_view import LensView, live_view
 from eufy_home_security.exceptions import (
@@ -50,6 +51,7 @@ from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
 from eufy_home_security.testing.rtc_media import MEDIA_IV, MEDIA_KEY, FakeLiveDevice
 
+from .test__tasks import converts_its_cancel
 from .test_media_call import DEVICE, StubSignaling, offer, open_call, pair
 
 OPEN_BODY = json.dumps({"cmd": 1003, "mChannel": 3, "payload": {"streamtype": 2}}).encode()
@@ -1158,3 +1160,45 @@ async def test_the_idle_bound_spares_a_client_in_use(
             await stream.aclose()
     finally:
         await opener.close()
+
+
+@pytest.mark.parametrize("by", ["close", "cancel"])
+async def test_an_open_that_fails_on_its_cancel_is_read(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """An open under way turns the cancel of close() or of its caller into an error: the
+    error is read and logged at DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=live_call_mod.__name__)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+    opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
+
+    async def opening(*_args: Any) -> None:
+        await converts_its_cancel()
+
+    monkeypatch.setattr(opener, "_open", opening)
+    try:
+        opened = loop.create_task(
+            opener.open(channel=3, open_command=lambda _id: OPEN, stop_command=STOP, encrypted=True)
+        )
+        await asyncio.sleep(0)  # the open waits for its task
+        await asyncio.sleep(0)  # the task runs
+        if by == "close":
+            await opener.close()
+            with pytest.raises(CommunicationError):
+                await opened
+        else:
+            opened.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await opened
+            await opener.close()
+        del opened
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert seen == []
+    what = f"{redact_serial(rtc_config().station_sn)}: opening the RTC live view failed"
+    lines = [(r.levelno, r.getMessage()) for r in caplog.records if what in r.getMessage()]
+    assert lines == [(logging.DEBUG, f"{what}: ValueError('cancel turned into an error')")]

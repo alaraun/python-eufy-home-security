@@ -61,6 +61,8 @@ from eufy_home_security.testing.rtc import (
     rtc_config,
 )
 
+from .test__tasks import converts_its_cancel
+
 
 @pytest.fixture
 async def fake() -> AsyncIterator[FakeRtcServer]:
@@ -2054,3 +2056,93 @@ async def test_a_restart_places_one_call_at_a_time(
             await asyncio.sleep(0.005)
     assert most == 1
     assert fake.of_type(MessageType.LOGIN) == []
+
+
+def _reaped(caplog: pytest.LogCaptureFixture, what: str) -> list[tuple[int, str]]:
+    return [(r.levelno, r.getMessage()) for r in caplog.records if what in r.getMessage()]
+
+
+@pytest.mark.parametrize("site", ["close", "start-timeout", "start-cancelled", "close-parts"])
+async def test_a_task_that_fails_on_its_cancel_at_close_is_read(
+    handler_errors: list[dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+) -> None:
+    """The run (cancelled by close(), start()'s timeout or a cancel of start()) or a
+    connection task (cancelled by the connection's close) turns its cancel into an error:
+    the error is read and logged at DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=session_mod.__name__)
+    session = RtcSession(rtc_config(), ice_factory=lambda: cast(Any, None))
+    name = redact_serial(rtc_config().station_sn)
+
+    async def run_loop(first: asyncio.Future[None]) -> None:
+        if site == "close":
+            first.set_result(None)
+        await converts_its_cancel()
+
+    monkeypatch.setattr(session, "_run_loop", run_loop)
+    monkeypatch.setattr(session_mod, "START_TIMEOUT", 0.05)
+    try:
+        if site == "close":
+            await session.start()
+            await session.close()
+            what = f"{name}: running the RTC session failed"
+        elif site == "start-timeout":
+            with pytest.raises(DeviceTimeoutError):
+                await session.start()
+            what = f"{name}: running the RTC session failed"
+        elif site == "start-cancelled":
+            starter = asyncio.get_running_loop().create_task(session.start())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            starter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await starter
+            what = f"{name}: running the RTC session failed"
+        else:
+            signaling = cast(Any, SimpleNamespace(close=None))
+            attempt = session_mod._Attempt(
+                signaling, asyncio.get_running_loop().create_future(), session_mod._Login()
+            )
+            RtcSession._spawn(attempt, converts_its_cancel())
+            await asyncio.sleep(0)
+            await session._close_parts(attempt, keep_login=True)
+            assert attempt.tasks == set()
+            what = f"{name}: an RTC connection task failed"
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        asyncio.get_running_loop().set_exception_handler(None)
+    assert handler_errors == []
+    assert _reaped(caplog, what) == [
+        (logging.DEBUG, f"{what}: ValueError('cancel turned into an error')")
+    ]
+
+
+@pytest.mark.parametrize("ending", ["error", "return"])
+async def test_a_run_that_ends_before_it_connected_fails_the_start(
+    handler_errors: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """The run ends without a connection: start() raises with the run's error as the
+    cause, so nothing reaches the loop's exception handler, and a later start runs again."""
+    session = RtcSession(rtc_config(), ice_factory=lambda: cast(Any, None))
+    boom = ValueError("run failed")
+
+    async def run_loop(_first: asyncio.Future[None]) -> None:
+        await asyncio.sleep(0)
+        if ending == "error":
+            raise boom
+
+    monkeypatch.setattr(session, "_run_loop", run_loop)
+    try:
+        with pytest.raises(CommunicationError, match="closed while it connected") as caught:
+            await session.start()
+        assert caught.value.__cause__ is (boom if ending == "error" else None)
+        assert session._run is None
+        del caught
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        asyncio.get_running_loop().set_exception_handler(None)
+    assert handler_errors == []

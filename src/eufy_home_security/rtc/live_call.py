@@ -41,7 +41,7 @@ from ..exceptions import CallRefusedError, CommunicationError, UnsupportedError
 from ..p2p.messages import device_msg
 from ..p2p.session import CommandIdentity
 from ..p2p.xzyh import FrameType
-from ._tasks import log_failure
+from ._tasks import cancel_and_reap, log_failure
 from .client import SignalingClient
 from .codec import ResponseCode
 from .config import QuickLogin, RtcConfig
@@ -278,8 +278,7 @@ class RtcLiveOpener:
         try:
             await asyncio.wait({task})
         except asyncio.CancelledError:
-            task.cancel()
-            await asyncio.wait({task})
+            await cancel_and_reap([task], _LOGGER, self._opening_what)
             if not task.cancelled() and task.exception() is None:
                 await task.result().aclose()
             raise
@@ -288,6 +287,10 @@ class RtcLiveOpener:
                 await task.result().aclose()
             raise CommunicationError("the RTC live opener closed while the live view opened")
         return task.result()
+
+    @property
+    def _opening_what(self) -> str:
+        return f"{self._log_name}: opening the RTC live view"
 
     async def _open(
         self,
@@ -488,11 +491,7 @@ class RtcLiveOpener:
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
-        opening = list(self._opening)
-        for task in opening:
-            task.cancel()
-        if opening:
-            await asyncio.wait(opening)
+        await cancel_and_reap(list(self._opening), _LOGGER, self._opening_what)
         streams = list(self._streams)
         if streams:
             await asyncio.gather(*(stream.aclose() for stream in streams))

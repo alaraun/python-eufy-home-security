@@ -43,6 +43,7 @@ from typing import Any, Final
 from .._logging import HexDump, LogThrottle, redact, redact_serial, wire_logger
 from ..exceptions import CallRefusedError, DeviceTimeoutError, ProtocolError, SignalingError
 from . import codec
+from ._tasks import cancel_and_reap
 from .codec import (
     BodyType,
     CallBody,
@@ -299,10 +300,7 @@ class SignalingClient:
         socket and fail every pending request. Safe to call more than once."""
         self._closed = True
         tasks = [t for t in (self._ping_task, self._rediscover_task, *self._tasks) if t]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.wait(tasks)
+        await cancel_and_reap(tasks, _LOGGER, f"{self._log_name}: an RTC signaling task")
         self._ping_task = self._rediscover_task = None
         self._tasks.clear()
         self._close_tcp()
