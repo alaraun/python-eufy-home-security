@@ -24,7 +24,7 @@ from ..exceptions import ProtocolError
 from ..p2p.messages import ECB_VALUE_FIELDS
 from ..p2p.xzyh import FrameType
 from ._quick_response_data import QUICK_RESPONSE
-from .conditions import Condition, Groups
+from .conditions import Groups, triples
 from .recipes import Recipe, RecipeCommand, ResultFrom
 
 PLAY_ACTION: Final = "play_quickresponse_p2p"
@@ -83,15 +83,6 @@ class QuickResponseActions:
     list: QuickResponseList | None
 
 
-def _groups(raw: list[list[list[str]]]) -> Groups:
-    return tuple(
-        tuple(
-            Condition(kind=kind, qualifier=qualifier, value=value) for kind, qualifier, value in g
-        )
-        for g in raw
-    )
-
-
 def _actions(raw: Mapping[str, Any]) -> QuickResponseActions:
     play, listing = raw["play"], raw["list"]
     return QuickResponseActions(
@@ -99,13 +90,13 @@ def _actions(raw: Mapping[str, Any]) -> QuickResponseActions:
         if play is None
         else QuickResponsePlay(
             form=None if play["form"] is None else PlayForm(play["form"]),
-            available=_groups(play["available"]),
+            available=triples(play["available"]),
         ),
         list=None
         if listing is None
         else QuickResponseList(
             form=None if listing["form"] is None else ListForm(listing["form"]),
-            available=_groups(listing["available"]),
+            available=triples(listing["available"]),
             id_text=listing["id_text"],
         ),
     )

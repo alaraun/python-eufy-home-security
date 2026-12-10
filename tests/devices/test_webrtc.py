@@ -231,7 +231,7 @@ def test_a_station_value_that_is_not_available_is_no_property(
     ],
 )
 def test_values_read_as_numbers(text: str, number: int) -> None:
-    assert webrtc._as_int(text) == number
+    assert webrtc.property_int(text) == number
 
 
 @pytest.mark.parametrize(

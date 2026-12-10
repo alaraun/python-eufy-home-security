@@ -74,6 +74,14 @@ if TYPE_CHECKING:
     )
     from .devices.settings import MODE_ACTION_ALARM_AFFECTING, MODE_ACTION_LABELS, SettingUnit
     from .devices.station_config_support import ModeTableStorage, StationFeature
+    from .devices.talkback import (
+        P2P_FORMAT,
+        Talkback,
+        TalkbackCodec,
+        TalkbackDuplex,
+        TalkbackFormat,
+        TalkbackRoute,
+    )
     from .diagnostics import AccountReport
     from .events import (
         AccountMismatch,
@@ -339,6 +347,17 @@ _EXPORTS: dict[str, str] = {
     ),
     **dict.fromkeys(("ModeTableStorage", "StationFeature"), "devices.station_config_support"),
     **dict.fromkeys(
+        (
+            "P2P_FORMAT",
+            "Talkback",
+            "TalkbackCodec",
+            "TalkbackDuplex",
+            "TalkbackFormat",
+            "TalkbackRoute",
+        ),
+        "devices.talkback",
+    ),
+    **dict.fromkeys(
         ("MAX_PRESET_SLOTS", "MAX_ZOOM", "MIN_ZOOM", "PanTilt", "PresetPosition", "PtzAction"),
         "devices.recipes",
     ),
@@ -586,6 +605,7 @@ __all__ = [
     "MODE_ACTION_LABELS",
     "MODE_DELAY_CHOICES",
     "OTHER_SECTION",
+    "P2P_FORMAT",
     "SETTING_SECTIONS",
     "SETTLE_STANDALONE",
     "SETTLE_STATION",
@@ -803,6 +823,11 @@ __all__ = [
     "Store",
     "StreamBroadcast",
     "SubDeviceState",
+    "Talkback",
+    "TalkbackCodec",
+    "TalkbackDuplex",
+    "TalkbackFormat",
+    "TalkbackRoute",
     "UnservedDevice",
     "UnsupportedConnInitError",
     "UnsupportedError",

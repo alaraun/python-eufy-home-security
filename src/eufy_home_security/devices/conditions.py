@@ -37,6 +37,7 @@ __all__ = [
     "groups_of",
     "passes",
     "td_conditions",
+    "triples",
 ]
 
 THING_SDK_VERSION: Final = "2.3.4.0"
@@ -117,6 +118,11 @@ def _compiled(pattern: str) -> re.Pattern[str] | None:
         return re.compile(_INLINE_FLAGS.sub(take, pattern), flags)
     except re.error:
         return None
+
+
+def regex_compiles(pattern: str) -> bool:
+    """Whether a pattern condition's ``pattern`` compiles as :func:`regex` reads it."""
+    return _compiled(pattern) is not None
 
 
 def regex(pattern: str, value: str) -> bool:
@@ -316,6 +322,16 @@ def _condition(raw: Any) -> Condition:
         param=param,
         read_map=None if read_map is None else MappingProxyType(dict(read_map)),
         default=default or "",
+    )
+
+
+def triples(raw: Sequence[Sequence[Sequence[str]]]) -> Groups:
+    """Generated groups of ``[type, qualifier, value]`` as :data:`Groups`."""
+    return tuple(
+        tuple(
+            Condition(kind=kind, qualifier=qualifier, value=value) for kind, qualifier, value in g
+        )
+        for g in raw
     )
 
 

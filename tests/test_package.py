@@ -207,3 +207,19 @@ def test_the_live_stream_protocol_is_exported_from_the_root() -> None:
     """``async_open_live``'s return type, for a consumer's type hints."""
     assert eufy_home_security.LiveStream is media_stream.LiveStream
     assert "LiveStream" in eufy_home_security.__all__
+
+
+def test_the_talkback_types_are_exported_from_the_root() -> None:
+    """``Station.talkback``'s return type and its parts, for a consumer's imports."""
+    from eufy_home_security.devices import talkback  # noqa: PLC0415
+
+    for name in (
+        "P2P_FORMAT",
+        "Talkback",
+        "TalkbackCodec",
+        "TalkbackDuplex",
+        "TalkbackFormat",
+        "TalkbackRoute",
+    ):
+        assert name in eufy_home_security.__all__
+        assert getattr(eufy_home_security, name) is getattr(talkback, name)
