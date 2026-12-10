@@ -44,9 +44,14 @@ def _session(serial: str) -> StationSession:
 
 
 def _hub(
-    code: str, *, firmware: str = "3.8.2.8", country: str | None = "DE", region: str | None = None
+    code: str,
+    *,
+    firmware: str = "3.8.2.8",
+    country: str | None = "DE",
+    region: str | None = None,
+    channel: int | None = 1,
 ) -> Station:
-    """A HomeBase 3 (``firmware``) with the device ``code`` on channel 1."""
+    """A HomeBase 3 (``firmware``) with the device ``code`` on ``channel``."""
     hub = CloudDevice(
         device_sn=HB3, device_type=18, name="Hub", p2p_did=SYNTHETIC.did, main_sw_version=firmware
     )
@@ -55,7 +60,7 @@ def _hub(
         device_type=5,
         name="Door",
         station_sn=HB3,
-        channel=1,
+        channel=channel,
         main_sw_version="9.9.9.9",
         region=region,
     )
@@ -89,10 +94,41 @@ def test_a_doorbell_behind_a_homebase_3_talks_over_p2p_with_1005_and_1006() -> N
     assert talk.duplex is TalkbackDuplex.FULL
     assert talk.codec is TalkbackCodec.AAC_LC
     assert talk.format is P2P_FORMAT
+    assert talk.target == (HB3, 1)
     evidence = station.talkback_support(sn)
     assert evidence.support is Support.DECLARED
     assert "behind a HB3 station over P2P in full duplex" in evidence.source
     assert "start 1005 and stop 1006" in evidence.source
+
+
+def test_a_device_whose_channel_the_cloud_does_not_report_is_not_described() -> None:
+    """Without a channel the descriptor names no camera, so talkback cannot be used."""
+    station = _hub("T8210", channel=None)
+    sn = _serial("T8210")
+    talk = station.talkback(sn)
+    assert talk is not None
+    assert talk.supported_p2p_format is P2P_FORMAT
+    assert talk.target is None
+    evidence = station.talkback_support(sn)
+    assert evidence.support is Support.UNKNOWN
+    assert evidence.source == "the cloud reports no channel for this T8210"
+
+
+@pytest.mark.parametrize(
+    ("code", "firmware", "country", "reason"),
+    [
+        ("T8210", "3.8.2.8", None, "(cannot tell: country unknown)"),
+        ("T8224", "3.8.7.4", "DE", "talks to a T8224 behind a HB3 station over WebRTC"),
+    ],
+    ids=["country-unknown", "webrtc"],
+)
+def test_without_a_channel_the_other_reason_comes_first(
+    code: str, firmware: str, country: str | None, reason: str
+) -> None:
+    station = _hub(code, firmware=firmware, country=country, channel=None)
+    evidence = station.talkback_support(_serial(code))
+    assert evidence.support is Support.UNKNOWN
+    assert reason in evidence.source
 
 
 def test_a_standalone_doorbell_starts_with_the_1700_sub_commands() -> None:

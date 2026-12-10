@@ -3613,26 +3613,30 @@ evidence = station.talkback_support(device_sn)  # Evidence
 `talkback` is None for a device not paired to the station or whose thing description
 declares no talkback. A `Talkback` carries `offered` (True, False, or None when the
 account's country is unknown and decides it), `route` (`TalkbackRoute.P2P` or `WEBRTC`, as
-the live view), `connect` (the station kind it is reached through), `skip_command`, `duplex`
-(`TalkbackDuplex.FULL` or `HALF`), `codec` (`TalkbackCodec`, the declared value, which the
-app reads in half duplex only: 2 forces PCM), the `start` and `stop` recipes the device's
-handler sends there (None where the app sends none), and `format`, the audio the app sends
-in full duplex over P2P when the live stream's audio is AAC-LC (`P2P_FORMAT`: AAC-LC, 16 kHz
-mono, 1024 samples a frame, 32 kbit/s, frames up to 640 bytes), else None. In full duplex
-the app encodes as the live stream's audio: AAC-LC (live audio codec 0) in this format,
-AAC-ELD (7) as AAC-ELD, any other codec not at all; every frame carries audio type 0. These
-types import from `eufy_home_security`.
+the live view), `connect` (the station kind it is reached through), `skip_command`,
+`duplex` (`TalkbackDuplex.FULL` or `HALF`), `codec` (`TalkbackCodec`, the declared value,
+which the app reads in half duplex only: 2 forces PCM), the `start` and `stop` recipes the
+device's handler sends there (None where the app sends none), and `format`, the audio the
+app sends in full duplex over P2P when the live stream's audio is AAC-LC (`P2P_FORMAT`:
+AAC-LC, 16 kHz mono, 1024 samples a frame, 32 kbit/s, frames up to 640 bytes), else None,
+and `target`, the station serial and channel of the camera it talks to (None where the
+cloud reports no channel for the device). In full duplex the app encodes as the live
+stream's audio: AAC-LC (live audio codec 0) in this format, AAC-ELD (7) as AAC-ELD, any
+other codec not at all; every frame carries audio type 0. These types import from
+`eufy_home_security`.
 
-`talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in full
-duplex, with a start and stop the library has (or none, where the app skips them); else
-`UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC route,
-a start or stop without a library form, half duplex or an unknown mode.
+`talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in
+full duplex, with a start and stop the library has (or none, where the app skips them);
+else `UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC
+route, a start or stop without a library form, half duplex or an unknown mode, no channel
+from the cloud.
 
 With a subscriber already watching `broadcast`, wait for `broadcast.talkback_ready` and
-pass the descriptor from `Station.talkback` for that camera. The descriptor names its
-station and channel. `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)`
-offer the same operations for the raw P2P stream. The context leases one speaker on
-that stream's station session.
+pass the descriptor from `Station.talkback` for that camera: a descriptor whose `target`
+is not the live stream's station serial and channel is refused.
+`MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same
+operations for the raw P2P stream. The context leases one speaker on that stream's station
+session.
 
 ```python
 async with broadcast.async_talkback(talk) as speaker:

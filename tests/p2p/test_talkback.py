@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.support import Support
 from eufy_home_security.devices.talkback import StartForm, start_recipe
 from eufy_home_security.exceptions import (
+    CaptureStoppedError,
     CommandRejectedError,
     DeviceBusyError,
     DeviceTimeoutError,
@@ -31,10 +33,11 @@ from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.media import parse_audio_frame
 from eufy_home_security.p2p.pppp import MsgType, decode_drw_ack, decode_packet
 from eufy_home_security.p2p.session import StationSession
+from eufy_home_security.p2p.session.media_stream import MediaStream
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.testing import SYNTHETIC, FakeStation
 from eufy_home_security.testing import station as testing_station
-from tests.p2p.test_session import Provider, wait_until
+from tests.p2p.test_session import Provider, RsaProvider, wait_until
 
 
 class _TalkbackStation(FakeStation):
@@ -63,6 +66,12 @@ class _TalkbackStation(FakeStation):
             self.audio_frames.append((subheader[2], payload, asyncio.get_running_loop().time()))
             return
         super()._on_frame(ftype, subheader, payload)
+
+    def _on_ecb(self, ftype: int, subheader: bytes, body: bytes) -> None:
+        if self.rsa_session and ftype in (FrameType.START_TALKBACK, FrameType.STOP_TALKBACK):
+            self._on_session_frame(ftype, subheader, body)  # an RSA session's command
+            return
+        super()._on_ecb(ftype, subheader, body)
 
     def _on_session_frame(self, ftype: int, subheader: bytes, plain: bytes) -> None:
         cmd = json.loads(plain).get("commandType") if ftype == FrameType.DOORBELL_PAYLOAD else ftype
@@ -96,7 +105,7 @@ async def station() -> AsyncIterator[_TalkbackStation]:
 
 @asynccontextmanager
 async def camera(
-    fake: _TalkbackStation, *, standalone: bool = False, paired_channel: int = 1
+    fake: _TalkbackStation, *, standalone: bool = False, paired_channel: int = 1, rsa: bool = False
 ) -> AsyncIterator[tuple[StreamBroadcast, Talkback]]:
     channel = 0 if standalone else paired_channel
     station_sn = "T8214P2000054321" if standalone else SYNTHETIC.station_sn
@@ -112,7 +121,12 @@ async def camera(
     hub = CloudDevice(device_sn=station_sn, device_type=18, name="Hub", main_sw_version="3.8.2.8")
     fake.serial = station_sn
     fake.static_key = static_key(station_sn, fake.did)
-    session = StationSession(station_sn, Provider(fake), host="127.0.0.1", port=fake.discovery_port)
+    if rsa:
+        fake.conn_init_version = 1
+        fake.static_key_session = True
+        fake.cipher_id = 1
+    provider = RsaProvider(fake, rsa_key=False) if rsa else Provider(fake)
+    session = StationSession(station_sn, provider, host="127.0.0.1", port=fake.discovery_port)
     try:
         station = Station(
             door if standalone else hub,
@@ -148,6 +162,7 @@ async def watching(broadcast: StreamBroadcast) -> AsyncIterator[AsyncIterator[by
 )
 async def test_uses_the_cameras_commands_and_keeps_playing(
     station: _TalkbackStation,
+    monkeypatch: pytest.MonkeyPatch,
     standalone: bool,
     start: tuple[int, int, bytes],
     stop: tuple[int, int, bytes],
@@ -162,6 +177,18 @@ async def test_uses_the_cameras_commands_and_keeps_playing(
             assert (speaker.format.sample_rate, speaker.format.samples_per_frame) == (16000, 1024)
             assert speaker.format.codec == "aac_lc"
             assert speaker.format.bitrate == 32000
+            loop = asyncio.get_running_loop()
+            transport = speaker._transport
+            send_drw = transport.send_drw
+            sent_at: list[float] = []
+
+            def record(channel: int, frame: bytes, *, owner: object | None = None) -> int:
+                if channel == 1:
+                    sent_at.append(loop.time())
+                return send_drw(channel, frame, owner=owner)
+
+            monkeypatch.setattr(transport, "send_drw", record)
+            before = loop.time()
             await speaker.send(b"\x12\x34")
             await speaker.send(b"\x56\x78")
             await wait_until(lambda: len(station.audio_frames) == 2)
@@ -172,7 +199,10 @@ async def test_uses_the_cameras_commands_and_keeps_playing(
         assert station.commands == [start, stop]
         first, second = station.audio_frames
         assert first[0] == second[0] == start[1]
-        assert second[2] - first[2] >= 0.060  # at least one frame, allowing loopback jitter
+        # Paced at the client: the second frame leaves one frame after the first send began
+        # (less the loop clock's resolution, by which a timer may fire early).
+        assert len(sent_at) == 2
+        assert sent_at[1] - before >= 0.064 - 1e-6
         for index, (_, wire, _) in enumerate(station.audio_frames):
             frame = parse_audio_frame(wire)
             assert (frame.counter, frame.timestamp_ms) == (index, index * 64)
@@ -339,7 +369,9 @@ async def test_an_oversized_access_unit_is_dropped_and_talkback_continues(
         await wait_until(lambda: bool(station.audio_frames))
 
     assert len(station.audio_frames) == 1
-    assert len(parse_audio_frame(station.audio_frames[0][1]).data) == 640
+    sent = parse_audio_frame(station.audio_frames[0][1])
+    assert len(sent.data) == 640
+    assert (sent.counter, sent.timestamp_ms) == (0, 0)  # a dropped frame takes no slot
     assert [r.levelno for r in caplog.records if "oversized talkback frame" in r.message] == [
         logging.DEBUG
     ]
@@ -385,6 +417,45 @@ async def test_pacing_keeps_its_clock_through_timer_jitter_and_resyncs_after_a_g
             await speaker.send(b"aac")
             assert now - resumed_at == pytest.approx(interval + lateness)
             await wait_until(lambda: len(station.audio_frames) == 302)
+
+
+@pytest.mark.parametrize(
+    ("late", "next_wait"), [(0.6, 0.4), (1.1, 1.0)], ids=["keeps-clock", "resets-clock"]
+)
+async def test_a_late_send_keeps_the_frame_clock_until_an_interval_late(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch, late: float, next_wait: float
+) -> None:
+    """A late frame goes at once. Under one interval late the next keeps the frame clock
+    (0.6 late: it waits 0.4 interval); from one interval late the clock restarts there
+    (1.1 late: the next waits a full interval)."""
+    now = 100.0
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        slept.append(seconds)
+        now += seconds
+        await asyncio.sleep(0)
+
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(
+        talkback_module,
+        "asyncio",
+        SimpleNamespace(Lock=asyncio.Lock, get_running_loop=lambda: clock, sleep=sleep),
+    )
+    async with (
+        camera(station) as (broadcast, talkback),
+        watching(broadcast),
+        broadcast.async_talkback(talkback) as speaker,
+    ):
+        interval = speaker.format.samples_per_frame / speaker.format.sample_rate
+        await speaker.send(b"aac")  # the next frame is due one interval on
+        now += (1 + late) * interval
+        await speaker.send(b"aac")
+        assert slept == []
+        await speaker.send(b"aac")
+        assert slept == [pytest.approx(next_wait * interval)]
+        await wait_until(lambda: len(station.audio_frames) == 3)
 
 
 @pytest.mark.parametrize(
@@ -475,3 +546,159 @@ async def test_a_descriptor_for_another_camera_cannot_start_talkback(
             async with broadcast.async_talkback(other_descriptor):
                 pytest.fail("A different camera's descriptor opened the speaker")
         assert not station.commands
+
+
+@pytest.mark.parametrize(
+    "target",
+    [(SYNTHETIC.homebase2_station_sn, 1), None],
+    ids=["another-station-same-channel", "no-target"],
+)
+async def test_a_descriptor_for_another_station_or_without_target_cannot_start_talkback(
+    station: _TalkbackStation, target: tuple[str, int] | None
+) -> None:
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        assert talkback.target == (SYNTHETIC.station_sn, 1)
+        with pytest.raises(UnsupportedError, match="this live camera"):
+            async with broadcast.async_talkback(replace(talkback, target=target)):
+                pytest.fail("A descriptor for no camera of this stream opened the speaker")
+        assert not station.commands
+
+
+async def test_a_stream_of_another_session_cannot_start_talkback(
+    station: _TalkbackStation,
+) -> None:
+    other = StationSession(
+        SYNTHETIC.station_sn, Provider(station), host="127.0.0.1", port=station.discovery_port
+    )
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        stream = broadcast._stream
+        assert isinstance(stream, MediaStream)
+        assert stream.talkback_ready
+        with pytest.raises(UnsupportedError, match="Open the live view"):
+            async with other.async_talkback(stream, talkback):
+                pytest.fail("A session opened the speaker on another session's stream")
+        assert not station.commands
+
+
+async def test_talkback_ready_follows_the_live_audio_after_aac_lc(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with camera(station) as (broadcast, _), watching(broadcast) as live:
+        monkeypatch.setattr(testing_station, "MEDIA_AUDIO", b"\xff\xf9\x20\x40\x01\x3f\xfc\x12")
+        sent = station.media_frames_sent
+        while station.media_frames_sent < sent + 2:
+            assert await anext(live)
+        assert not broadcast.talkback_ready
+
+
+async def test_a_capture_without_subscribers_does_not_offer_talkback(
+    station: _TalkbackStation,
+) -> None:
+    async def write(_chunk: bytes) -> None:
+        return None
+
+    async with camera(station) as (broadcast, talkback):
+        stop = asyncio.Event()
+        capture = asyncio.create_task(broadcast.async_capture(30, write, stop=stop))
+        try:
+            await wait_until(
+                lambda: (
+                    isinstance(broadcast._stream, MediaStream) and broadcast._stream.talkback_ready
+                )
+            )
+            assert broadcast.subscribers == 0
+            assert not broadcast.talkback_ready
+            with pytest.raises(UnsupportedError, match="Open the live view"):
+                async with broadcast.async_talkback(talkback):
+                    pytest.fail("Talkback opened without a subscribed live view")
+            assert not station.commands
+        finally:
+            stop.set()
+            with suppress(CaptureStoppedError):  # stopped before its keyframe
+                await capture
+
+
+async def test_a_live_view_ending_while_start_waits_sends_stop_and_refuses(
+    station: _TalkbackStation,
+) -> None:
+    station.start_code = None
+    async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
+        assert await anext(live)
+        await wait_until(lambda: broadcast.talkback_ready)
+
+        async def speak() -> None:
+            with pytest.raises(UnsupportedError, match="has ended"):
+                async with broadcast.async_talkback(talkback):
+                    pytest.fail("The speaker opened after its live view ended")
+
+        task = asyncio.create_task(speak())
+        await asyncio.wait_for(station.start_seen.wait(), 2)
+        await live.aclose()
+        await wait_until(lambda: not broadcast.talkback_ready)
+        station.send_receipt(FrameType.START_TALKBACK, 0, dev_type=1)
+        async with asyncio.timeout(5):
+            await task
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
+        assert not station.audio_frames
+
+
+async def test_a_live_view_ending_before_the_start_goes_out_sends_nothing(
+    station: _TalkbackStation,
+) -> None:
+    """The start waits behind another command; the live view ends meanwhile."""
+    async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
+        assert await anext(live)
+        await wait_until(lambda: broadcast.talkback_ready)
+        stream = broadcast._stream
+        assert isinstance(stream, MediaStream)
+        session = stream._session
+        assert isinstance(session, StationSession)
+
+        async def speak() -> None:
+            with pytest.raises(UnsupportedError, match="has ended"):
+                async with broadcast.async_talkback(talkback):
+                    pytest.fail("The speaker opened after its live view ended")
+
+        async with session._recipe_lock:
+            task = asyncio.create_task(speak())
+            await wait_until(lambda: session._talking)
+            await live.aclose()
+            await wait_until(lambda: not broadcast.talkback_ready)
+        async with asyncio.timeout(5):
+            await task
+        assert station.commands == []
+        assert not station.audio_frames
+
+
+async def test_on_an_rsa_session_an_earlier_sends_result_does_not_confirm_start(
+    station: _TalkbackStation,
+) -> None:
+    """A start result goes to the oldest send awaiting one; the start waits for its own."""
+    station.start_code = None
+    async with camera(station, rsa=True) as (broadcast, talkback), watching(broadcast):
+        stream = broadcast._stream
+        assert isinstance(stream, MediaStream)
+        session = stream._session
+        assert isinstance(session, StationSession)
+        link = session._p2p
+        assert link is not None
+        link._result_slot += 1  # an earlier 1005 send still awaiting its result
+        link._results_due.setdefault(FrameType.START_TALKBACK, []).append(
+            (time.monotonic() + session_module.RSA_RESULT_WINDOW, link._result_slot)
+        )
+        opened = asyncio.Event()
+
+        async def speak() -> None:
+            async with broadcast.async_talkback(talkback):
+                opened.set()
+
+        task = asyncio.create_task(speak())
+        await asyncio.wait_for(station.start_seen.wait(), 2)
+        station.send_receipt(FrameType.START_TALKBACK, 0)  # the earlier send's result
+        await asyncio.sleep(0.3)
+        assert not opened.is_set(), "an earlier send's result confirmed the start"
+        station.send_receipt(FrameType.START_TALKBACK, 0)
+        async with asyncio.timeout(5):
+            await task
+        assert opened.is_set()
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
