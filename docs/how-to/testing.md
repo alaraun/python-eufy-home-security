@@ -119,7 +119,9 @@ async def test_warm_start_needs_no_cloud() -> None:
   7500 notify after `garage_report_delay` seconds; with `garage_moves` off the command
   gets its receipt and is dropped. It answers the storage query (`SDINFO_EX`) by default
   (`SYNTHETIC_SD_INFO`); any other model answers it only when `sd_info` is set.
-  `push_camera_event(cipher=...)` sends a camera event under either frame cipher, and
+  `push_camera_event(cipher=...)` sends a camera event under either frame cipher (with
+  `unique_id=`, `session_id=` and `trigger_time=` for its payload, such as a doorbell press
+  under the `unique_id` of the detection before it), and
   `send_alarm_frame(FrameType.ALARM_TONE_NOTIFY, 3, 30, channel=1)` an alarm frame.
   `tone_frames` answers SET_TONE_FILE with alarm-tone frames, and `rule_sirens` (siren
   channels) adds the device-siren frames `[53, 0]` and `[0, 0]` a station reports for a

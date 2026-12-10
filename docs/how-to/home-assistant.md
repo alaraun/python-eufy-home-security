@@ -953,8 +953,26 @@ push and across reconnects, so the integration never de-duplicates:
   the second arrives as an enrichment when its `video_path` is new, else it is dropped
   as a repeat. One detection, one event.
 - A push without a `unique_id` (a HomeBase 2's) is keyed by its `session_id`, else by
-  device and second regardless of its kind, so a later push that classifies the same
-  detection differently is an enrichment, not a second detection.
+  device and second regardless of which detection kind it names, so a later push that
+  classifies the same detection differently is an enrichment, not a second detection.
+  A pet camera's dog, lick and poop pushes are such classifications of its detection.
+- A doorbell press, crying and a sound are occurrences of their own, never merged into a
+  detection: a HomeBase 3 sends a press under the `unique_id` of the detection that
+  opened the recording (with the press's own `session_id`), and the press still arrives
+  with `enriches` False, in either order; its own two copies and its `push_count` > 1
+  repeats are merged and dropped as usual. Such a push is one occurrence per session
+  whatever it names: a press, crying, a sound and any other such kind of one session are
+  one occurrence together (a baby camera's sound after its crying arrives as an
+  enrichment or not at all), and a press in a new session is a new one. The first press
+  of such an occurrence is always delivered with `enriches` False, also after a sound or
+  crying of its session, as the eufy app shows every press push as a doorbell-press
+  notification (ring sound chosen by `event_type` 3103), replacing its session's
+  notification: ring on it as on any press, no tracking of kinds needed. A pet or baby
+  camera's line codes that name no detection (a baby's safety-zone 3107/3108; a pet's
+  moving 3107, barking 3111, diary entry 3112) are keyed as detections, because the P2P
+  copy does not name the product line: one in the session or under the `unique_id` of
+  the recording's detection, or in the same second as a detection push, can arrive as an
+  enrichment of that detection or not at all.
 - A standalone camera's cloud push that names no device (empty `device_sn`, no inner
   `s`) arrives with the camera's serial in `device_sn`, as the eufy app reads it; any
   other push without a device keeps `device_sn` None.
@@ -4357,7 +4375,9 @@ can prove what a boundary mock cannot:
 - **Unreachable stations:** a stopped `FakeStation` makes `async_start()` return its error.
   Lower `DISCOVERY_ATTEMPTS` / `DISCOVERY_TIMEOUT` in `eufy_home_security.p2p.session`
   first, or the test waits the production timeouts.
-- **Events:** `fake.push_camera_event(cipher=…)` reaches `eufy.subscribe`, GCM or ECB.
+- **Events:** `fake.push_camera_event(cipher=…)` reaches `eufy.subscribe`, GCM or ECB;
+  `event_type=`, `unique_id=`, `session_id=` and `trigger_time=` shape its payload (a
+  person detection, then a doorbell press under the same `unique_id`).
 - **Modes and schedule:** `fake.set_mode_list({GuardMode.CUSTOM_1: "Night watch"})` and
   `fake.set_schedule([ScheduleSlot(...)], default=...)` seed what `StationConfig` reads;
   `mode_list_params` / `schedule_params` give the same values for the cloud's copy

@@ -2364,15 +2364,28 @@ class FakeStation:
         for dev_type in subs:
             loop.call_later(self.sub_blocks_after, send_block, dev_type)
 
-    def push_camera_event(self, event_type: int = 3102, *, cipher: int = FrameCipher.GCM) -> None:
-        """An unsolicited camera event (cmd 2037) from the synthetic camera, under ``cipher``."""
-        inner = {
+    def push_camera_event(
+        self,
+        event_type: int = 3102,
+        *,
+        cipher: int = FrameCipher.GCM,
+        unique_id: str | None = None,
+        session_id: str | None = None,
+        trigger_time: int = 1_700_000_000_000,
+    ) -> None:
+        """An unsolicited camera event (cmd 2037) from the synthetic camera, under ``cipher``.
+
+        ``unique_id`` and ``session_id`` go into the payload when given (a HomeBase 3 sends
+        a doorbell press under its recording's ``unique_id`` with the press's own
+        ``session_id``); ``trigger_time`` is the event time in epoch ms.
+        """
+        inner: dict[str, Any] = {
             "msg_type": 18,
             "event_type": event_type,
             "device_sn": SYNTHETIC.camera_sn,
             "channel": 0,
             "name": "Front",
-            "trigger_time": 1_700_000_000_000,
+            "trigger_time": trigger_time,
             "rec_content": [
                 {
                     "device_sn": SYNTHETIC.camera_sn,
@@ -2383,6 +2396,10 @@ class FakeStation:
                 }
             ],
         }
+        if unique_id is not None:
+            inner["unique_id"] = unique_id
+        if session_id is not None:
+            inner["session_id"] = session_id
         self.send_json(
             FrameType.NOTIFY_PAYLOAD, {"cmd": 2037, "payload": json.dumps(inner)}, cipher=cipher
         )
