@@ -3581,8 +3581,8 @@ empty (an entry without a usable id) reads as no responses, with one warning in 
 ### Talkback
 
 The library describes talkback per device from the eufy app's own data
-([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)); it sends no
-talkback audio yet, so build no talk control on it alone.
+([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)). It sends
+full-duplex AAC-LC on an existing P2P live view.
 
 ```python
 talk = station.talkback(device_sn)  # Talkback | None; no I/O
@@ -3605,8 +3605,23 @@ types import from `eufy_home_security`.
 `talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in full
 duplex, with a start and stop the library has (or none, where the app skips them); else
 `UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC route,
-a start or stop without a library form, half duplex or an unknown mode. Nothing of it is
-verified on hardware.
+a start or stop without a library form, half duplex or an unknown mode.
+
+With a subscriber already watching `broadcast`, wait for `broadcast.talkback_ready`.
+`MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same
+operations when consuming the raw P2P stream. The context leases one speaker on that
+stream's station session and raises `DeviceBusyError` if it is already in use.
+
+```python
+async with broadcast.async_talkback(talk) as speaker:
+    async for access_unit in encode_microphone(speaker.format):
+        await speaker.send(access_unit)
+```
+
+Have the microphone encoder use `speaker.format` and pass one raw AAC access unit per
+`send`. The SDK builds the ADTS frame and paces the audio. Stop by exiting the context.
+The SDK stops talkback and drops its queued retries even if the caller raises or is
+cancelled. The live video keeps its existing readers. A separate live open is unnecessary.
 
 ### Arming groups
 

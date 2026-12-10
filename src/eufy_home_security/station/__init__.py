@@ -1767,13 +1767,6 @@ class Station:
         device = next((d for d in (self.device, *self.sub_devices) if d.device_sn == serial), None)
         return product_code_of(None, serial) if device is None else device.product_code
 
-    def supports_talkback(self, device_sn: str) -> bool:
-        """Talkback tested with a T8210 video doorbell on a T8030 HomeBase 3."""
-        return self.device.product_code == "T8030" and any(
-            device.device_sn == device_sn and device.product_code == "T8210"
-            for device in self.sub_devices
-        )
-
     def _settings_by_key(self, serial: str) -> Mapping[str, Setting]:
         return {s.key: s for s in self._settings_of(serial)}
 

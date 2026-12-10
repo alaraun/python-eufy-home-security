@@ -90,6 +90,7 @@ from ...exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     CommunicationError,
+    DeviceBusyError,
     DeviceTimeoutError,
     EndToEndEncryptedError,
     EufySecurityError,
@@ -179,6 +180,7 @@ from ..storage_info import (
     storage_query_payload,
     storage_record,
 )
+from ..talkback import TalkbackSpeaker
 from ..transport import ConnectPath, PPPPTransport, SilentLinkError, StationClosedLinkError, Wake
 from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
@@ -195,6 +197,9 @@ if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     from ...devices.model_settings import BatteryRead
+    from ...devices.talkback import Talkback
+
+TALKBACK_REPLY_TIMEOUT = 4.0
 
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("p2p")
@@ -701,6 +706,7 @@ class StationSession:
         )
         self._budget = SessionBudget(self, max_sessions=max_sessions)
         self._media_slot = MediaSlot(self)
+        self._talking = False
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -3009,6 +3015,106 @@ class StationSession:
             media_key=media_key,
             live_view=live_view,
         )
+
+    @contextlib.asynccontextmanager
+    async def async_talkback(
+        self, stream: MediaStream, talkback: Talkback
+    ) -> AsyncIterator[TalkbackSpeaker]:
+        """Lease the speaker on this session's current full-duplex AAC-LC live stream.
+
+        Pass the camera's descriptor from Station.talkback. Context exit stops the
+        speaker, including cancellation while waiting for the start command's reply.
+        The live stream remains owned by its readers.
+        """
+        if self._media_slot.stream is not stream or not stream.talkback_ready:
+            raise UnsupportedError("Open the live view with AAC-LC audio before starting talkback")
+        audio_format = talkback.format
+        start, stop = talkback.start, talkback.stop
+        if (
+            talkback.offered is not True
+            or audio_format is None
+            or (not talkback.skip_command and (start is None or stop is None))
+        ):
+            raise UnsupportedError("This camera has no supported P2P talkback format")
+        if self._talking:
+            raise DeviceBusyError("Talkback is already in use on this stream")
+        transport = self._require_transport()
+        self._talking = True
+        speaker = TalkbackSpeaker(stream, transport, audio_format)
+        start_sent = False
+
+        def mark_start_sent() -> None:
+            nonlocal start_sent
+            start_sent = True
+
+        async def finish() -> None:
+            speaker.close()
+            if start_sent and stop is not None:
+                await self._send_talkback_command(stop, stream, transport)
+
+        try:
+            if not talkback.skip_command and start is not None:
+                try:
+                    await self._send_talkback_command(start, stream, transport, mark_start_sent)
+                except CommandRejectedError:
+                    start_sent = False
+                    raise
+            if not speaker.active:
+                raise UnsupportedError("The talkback stream has ended")
+            yield speaker
+        except BaseException:
+            with contextlib.suppress(EufySecurityError):
+                await finish()
+            raise
+        else:
+            await finish()
+        finally:
+            self._talking = False
+
+    async def _send_talkback_command(
+        self,
+        recipe: Recipe,
+        stream: MediaStream,
+        transport: PPPPTransport,
+        on_start_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Run the recipe against the live link and wait for the camera's receipt."""
+        channel = stream.channel
+        payload = recipe.plaintext(channel)
+        slot = 0
+
+        def send() -> None:
+            nonlocal slot
+            if self._require_transport() is not transport:
+                raise UnsupportedError("The talkback session changed")
+            if on_start_sent is not None and not stream.talkback_ready:
+                raise UnsupportedError("The talkback stream has ended")
+            self._send_secure(payload, frame_type=recipe.cmd, dev_type=channel)
+            slot = self._result_slot()
+            if on_start_sent is not None:
+                on_start_sent()
+
+        def match(inbound: Inbound) -> bool | None:
+            if inbound.type != recipe.cmd or not self._receipt_names(inbound, channel):
+                return None
+            code = inbound.receipt()
+            reply_slot = inbound.result_slot()
+            if code is None or (reply_slot is not None and reply_slot != slot):
+                return None
+            if code != RECEIPT_TAKEN:
+                raise _receipt_error(recipe.sub_cmd or recipe.cmd, code)
+            return True
+
+        label = f"talkback {recipe.identifier}"
+        try:
+            async with (
+                asyncio.timeout(TALKBACK_REPLY_TIMEOUT + 2),
+                self._recipe_lock,
+                self._op(label),
+            ):
+                await self._request(send, match, timeout=TALKBACK_REPLY_TIMEOUT, label=label)
+        except TimeoutError as err:
+            raise DeviceTimeoutError("The station did not confirm talkback") from err
 
     async def async_download_recording(
         self,

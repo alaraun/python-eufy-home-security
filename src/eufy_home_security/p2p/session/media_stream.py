@@ -8,6 +8,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 
@@ -37,6 +38,7 @@ from ..media import (
     VideoVariant,
     _ForeignKeyframeError,
     drop_empty_nals,
+    is_aac_lc,
     keyframe_layout_probe,
     picture_codec,
     video_codec_label,
@@ -53,6 +55,8 @@ from .wake import WakeBackoff
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
+    from ...devices.talkback import Talkback
+    from ..talkback import TalkbackSpeaker
     from .media_slot import MediaSlot
 
 _LOGGER = logging.getLogger(__name__)
@@ -205,6 +209,7 @@ class MediaStream:
         self._lagging = False
         """Whether the current wait for a keyframe is the reader's lag (:attr:`dropped`)."""
         self._started = False
+        self._talkback_audio = False
         self._wrapped_key: bytes | None = None
         """The RSA-wrapped key of the first keyframe that decoded (pinned)."""
         self._foreign_keyframes = 0
@@ -274,6 +279,15 @@ class MediaStream:
         end of download (0x0518); False when it went quiet for ``idle_timeout``, failed or
         was closed."""
         return self._end_frame
+
+    @property
+    def talkback_ready(self) -> bool:
+        """Whether this open live stream has received audio in the supported speaker format."""
+        return self.command == CMD_START_REALTIME_MEDIA and not self.closed and self._talkback_audio
+
+    def async_talkback(self, talkback: Talkback) -> AbstractAsyncContextManager[TalkbackSpeaker]:
+        """Open the speaker on this stream's own session without opening another live view."""
+        return self._session.async_talkback(self, talkback)
 
     def __aiter__(self) -> MediaStream:
         return self
@@ -600,6 +614,8 @@ class MediaStream:
             if self._throttle.should_log(("bad-media", frame_type)):
                 _LOGGER.warning("undecodable media frame 0x%04x: %s", frame_type, err)
             return "error"
+        if frame_type == FrameType.AUDIO_FRAME:
+            self._talkback_audio = frame is not None and is_aac_lc(frame.data)
         if frame is None:
             return "undecodable"
         self._head = frame.data[:SHAPE_HEAD_LEN]
@@ -1020,6 +1036,10 @@ class StreamOwner(Protocol):
 
     @property
     def tags_live_camera(self) -> bool: ...
+
+    def async_talkback(
+        self, stream: MediaStream, talkback: Talkback
+    ) -> AbstractAsyncContextManager[TalkbackSpeaker]: ...
 
     def _unanswered_error(
         self, command: int, channel: int, indices: Sequence[int]

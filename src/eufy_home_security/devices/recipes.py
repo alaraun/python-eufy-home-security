@@ -180,6 +180,8 @@ class Recipe:
         ``channel`` followed by ``cryptoKey`` and a NUL when the key has
         :data:`BARE_OPEN_KEY_LEN` characters, else the ``channel`` alone, as the app sends
         it.
+        Bare talkback starts and stops have a zero u32le body; a start recipe may
+        supply the integer value explicitly.
         Raises :class:`~..exceptions.UnsupportedError` for a recipe shape the library
         does not send this way (1350 recipes go through ``async_send_command``).
         """
@@ -197,6 +199,12 @@ class Recipe:
                 return bare
         if self.cmd == RecipeCommand.STOP_LIVE_STREAM and self.params is None:
             return struct.pack("<I", channel)
+        if self.cmd == FrameType.START_TALKBACK:
+            value = 0 if self.params is None else self.params.get("value")
+            if type(value) is int:
+                return struct.pack("<I", value)
+        if self.cmd == FrameType.STOP_TALKBACK and self.params is None:
+            return bytes(4)
         raise UnsupportedError(f"recipe {self.identifier} (cmd {self.cmd}) has no direct encoding")
 
     def as_handler_dict(self) -> dict[str, Any]:

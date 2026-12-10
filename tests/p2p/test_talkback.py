@@ -1,88 +1,312 @@
-"""Exercise talkback over the loopback station on a real live session."""
+"""Exercise the public speaker lease on a loopback station's live stream."""
 
 from __future__ import annotations
 
 import asyncio
-import struct
-from contextlib import aclosing
+import json
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
-from eufy_home_security.exceptions import CommandRejectedError, UnsupportedError
+from eufy_home_security import Station, Talkback
+from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices.support import Support
+from eufy_home_security.devices.talkback import StartForm, start_recipe
+from eufy_home_security.exceptions import (
+    CommandRejectedError,
+    DeviceBusyError,
+    DeviceTimeoutError,
+    UnsupportedError,
+)
+from eufy_home_security.p2p import session as session_module
+from eufy_home_security.p2p import transport as transport_module
 from eufy_home_security.p2p.broadcast import StreamBroadcast
+from eufy_home_security.p2p.did import static_key
+from eufy_home_security.p2p.media import parse_audio_frame
+from eufy_home_security.p2p.pppp import MsgType, decode_drw_ack, decode_packet
+from eufy_home_security.p2p.session import StationSession
 from eufy_home_security.p2p.xzyh import FrameType
-from eufy_home_security.testing import FakeStation
-from tests.p2p.test_session import Provider, make_session
+from eufy_home_security.testing import SYNTHETIC, FakeStation
+from tests.p2p.test_session import Provider, wait_until
 
 
 class _TalkbackStation(FakeStation):
     def __init__(self) -> None:
         super().__init__()
-        self.talk_commands: list[tuple[int, int]] = []
-        self.audio_frames: list[tuple[int, bytes]] = []
-        self.heard = asyncio.Event()
-        self.refuse_talk = False
+        self.commands: list[tuple[int, int, bytes]] = []
+        self.audio_frames: list[tuple[int, bytes, float]] = []
+        self.audio_chunks: list[int] = []
+        self.start_seen = asyncio.Event()
+        self.start_code: int | None = 0
+        self.send_wrong_channel_first = False
+        self.drop_audio_acks = False
+
+    def _send(self, packet: bytes) -> None:
+        kind, payload = decode_packet(packet)
+        if kind == MsgType.DRW_ACK:
+            channel, indices = decode_drw_ack(payload)
+            if channel == 1:
+                self.audio_chunks.extend(indices)
+                if self.drop_audio_acks:
+                    return
+        super()._send(packet)
 
     def _on_frame(self, ftype: int, subheader: bytes, payload: bytes) -> None:
         if ftype == FrameType.AUDIO_FRAME:
-            self.audio_frames.append((subheader[2], payload))
-            if len(self.audio_frames) == 2:
-                self.heard.set()
+            self.audio_frames.append((subheader[2], payload, asyncio.get_running_loop().time()))
             return
         super()._on_frame(ftype, subheader, payload)
 
     def _on_session_frame(self, ftype: int, subheader: bytes, plain: bytes) -> None:
-        if ftype in (1005, 1006):
-            self.talk_commands.append((ftype, subheader[2]))
-            self.send_receipt(
-                ftype, 1 if self.refuse_talk and ftype == 1005 else 0, dev_type=subheader[2]
-            )
+        cmd = json.loads(plain).get("commandType") if ftype == FrameType.DOORBELL_PAYLOAD else ftype
+
+        if cmd not in (FrameType.START_TALKBACK, FrameType.STOP_TALKBACK, 1001, 1002):
+            super()._on_session_frame(ftype, subheader, plain)
             return
-        super()._on_session_frame(ftype, subheader, plain)
+
+        camera = subheader[2]
+        self.commands.append((ftype, camera, plain))
+        if cmd in (FrameType.STOP_TALKBACK, 1002):
+            self.send_receipt(ftype, 0, dev_type=camera)
+            return
+
+        self.start_seen.set()
+        if self.send_wrong_channel_first:
+            self.send_receipt(ftype, 1, dev_type=(camera + 1) % 256)
+        if self.start_code is not None:
+            self.send_receipt(ftype, self.start_code, dev_type=camera)
 
 
-async def test_talkback_reuses_and_keeps_the_live_stream() -> None:
-    station = _TalkbackStation()
-    await station.start()
-    session = make_session(station, Provider(station))
-    broadcast = StreamBroadcast(lambda: session.async_open_live(0))
+@pytest.fixture
+async def station() -> AsyncIterator[_TalkbackStation]:
+    fake = _TalkbackStation()
+    await fake.start()
     try:
-        with pytest.raises(UnsupportedError, match="Open the live view"):
-            async with broadcast.async_talkback():
-                pytest.fail("Talkback woke a camera without a live viewer")
+        yield fake
+    finally:
+        fake.stop()
 
-        async with aclosing(broadcast.subscribe()) as live:
-            assert await anext(live)
-            assert broadcast.talkback_ready
-            station.refuse_talk = True
-            with pytest.raises(CommandRejectedError):
-                async with broadcast.async_talkback():
-                    pytest.fail("A rejected start opened the microphone")
-            station.refuse_talk = False
 
-            async with broadcast.async_talkback() as speaker:
-                started = speaker.active
-                assert started
-                with pytest.raises(UnsupportedError, match="already in use"):
-                    async with broadcast.async_talkback():
-                        pytest.fail("A second browser opened the microphone")
-                speaker.send(b"\x12\x34")
-                speaker.send(b"\x56\x78")
-                await asyncio.wait_for(station.heard.wait(), 2)
-
-            assert not speaker.active
-            with pytest.raises(UnsupportedError, match="has ended"):
-                speaker.send(b"\x99")
-            assert broadcast.talkback_ready
-            assert await anext(live)
-            assert station.talk_commands == [(1005, 0), (1005, 0), (1006, 0)]
-            for index, ((camera, audio), frame) in enumerate(
-                zip(station.audio_frames, (b"\x12\x34", b"\x56\x78"), strict=True)
-            ):
-                assert camera == 0
-                assert struct.unpack("<IBBHQ", audio[:16]) == (9, 0, 0, index, index * 64)
-                assert audio[16:18] == b"\xff\xf1"
-                assert audio[23:] == frame
+@asynccontextmanager
+async def camera(
+    fake: _TalkbackStation, *, standalone: bool = False
+) -> AsyncIterator[tuple[StreamBroadcast, Talkback]]:
+    channel = 0 if standalone else 1
+    station_sn = "T8214P2000054321" if standalone else SYNTHETIC.station_sn
+    door = CloudDevice(
+        device_sn=station_sn if standalone else "T8210P2000054321",
+        device_type=5,
+        station_sn=station_sn,
+        channel=channel,
+        name="Doorbell",
+        main_sw_version="9.9.9.9",
+    )
+    hub = CloudDevice(device_sn=station_sn, device_type=18, name="Hub", main_sw_version="3.8.2.8")
+    fake.serial = station_sn
+    fake.static_key = static_key(station_sn, fake.did)
+    session = StationSession(station_sn, Provider(fake), host="127.0.0.1", port=fake.discovery_port)
+    try:
+        station = Station(
+            door if standalone else hub,
+            session,
+            sub_devices=[] if standalone else [door],
+            login_country=lambda: "DE",
+        )
+        assert station.talkback_support(door.device_sn).support is Support.DECLARED
+        talkback = station.talkback(door.device_sn)
+        assert talkback is not None
+        # Use the same session for the live view and speaker. The descriptor comes
+        # from the public station API and includes the recipes for this pairing.
+        yield StreamBroadcast(lambda: session.async_open_live(channel)), talkback
     finally:
         await session.async_close()
-        station.stop()
+
+
+@asynccontextmanager
+async def watching(broadcast: StreamBroadcast) -> AsyncIterator[AsyncIterator[bytes]]:
+    async with aclosing(broadcast.subscribe()) as live:
+        assert await anext(live)
+        await wait_until(lambda: broadcast.talkback_ready)
+        yield live
+
+
+@pytest.mark.parametrize(
+    ("standalone", "start", "stop"),
+    [
+        (False, (1005, 1, bytes(4)), (1006, 1, bytes(4))),
+        (True, (1700, 0, b'{"commandType":1001}'), (1700, 0, b'{"commandType":1002}')),
+    ],
+    ids=["homebase", "standalone"],
+)
+async def test_uses_the_cameras_commands_and_keeps_playing(
+    station: _TalkbackStation,
+    standalone: bool,
+    start: tuple[int, int, bytes],
+    stop: tuple[int, int, bytes],
+) -> None:
+    async with (
+        camera(station, standalone=standalone) as (broadcast, talkback),
+        watching(broadcast) as live,
+    ):
+        async with broadcast.async_talkback(talkback) as speaker:
+            started = speaker.active
+            assert started
+            assert (speaker.format.sample_rate, speaker.format.samples_per_frame) == (16000, 1024)
+            assert speaker.format.codec == "aac_lc"
+            assert speaker.format.bitrate == 32000
+            await speaker.send(b"\x12\x34")
+            await speaker.send(b"\x56\x78")
+            await wait_until(lambda: len(station.audio_frames) == 2)
+
+        assert not speaker.active
+        assert broadcast.talkback_ready
+        assert await anext(live)
+        assert station.commands == [start, stop]
+        first, second = station.audio_frames
+        assert first[0] == second[0] == start[1]
+        assert second[2] - first[2] >= 0.060  # at least one frame, allowing loopback jitter
+        for index, (_, wire, _) in enumerate(station.audio_frames):
+            frame = parse_audio_frame(wire)
+            assert (frame.counter, frame.timestamp_ms) == (index, index * 64)
+            assert frame.data == bytes.fromhex("ff f9 60 40 01 3f fc") + (
+                b"\x12\x34" if index == 0 else b"\x56\x78"
+            )
+
+
+@pytest.mark.parametrize("skip", [False, True], ids=["bare", "no-command"])
+async def test_uses_the_declared_bare_or_skipped_commands(
+    station: _TalkbackStation, skip: bool
+) -> None:
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        descriptor = (
+            replace(talkback, start=None, stop=None, skip_command=True)
+            if skip
+            else replace(talkback, start=start_recipe(StartForm.TALKBACK))
+        )
+        async with broadcast.async_talkback(descriptor) as speaker:
+            await speaker.send(b"aac")
+            await wait_until(lambda: bool(station.audio_frames))
+        assert station.commands == ([] if skip else [(1005, 1, bytes(4)), (1006, 1, bytes(4))])
+
+
+async def test_no_live_video_does_not_wake_the_camera(station: _TalkbackStation) -> None:
+    async with camera(station) as (broadcast, talkback):
+        assert not broadcast.talkback_ready
+        with pytest.raises(UnsupportedError, match="Open the live view"):
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("Talkback opened without a live view")
+        assert not station.live_opens
+
+
+async def test_live_view_must_receive_media_first(station: _TalkbackStation) -> None:
+    station.live_pause = (0, 30)
+    async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
+        reader = asyncio.create_task(anext(live))
+        try:
+            await wait_until(lambda: bool(station.live_opens))
+            assert broadcast.subscribers == 1
+            assert not broadcast.talkback_ready
+            with pytest.raises(UnsupportedError, match="Open the live view"):
+                async with broadcast.async_talkback(talkback):
+                    pytest.fail("Talkback opened before media arrived")
+            assert not station.commands
+        finally:
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+
+
+async def test_second_talker_gets_busy(station: _TalkbackStation) -> None:
+    async with (
+        camera(station) as (broadcast, talkback),
+        watching(broadcast),
+        broadcast.async_talkback(talkback),
+    ):
+        with pytest.raises(DeviceBusyError, match="already in use"):
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("Two callers acquired the same speaker")
+        assert [command for command, _, _ in station.commands] == [1005]
+
+
+async def test_rejected_start_does_not_open_or_stop_the_speaker(station: _TalkbackStation) -> None:
+    station.start_code = 1
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        with pytest.raises(CommandRejectedError):
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("A rejected start opened the speaker")
+        assert [command for command, _, _ in station.commands] == [1005]
+
+
+async def test_stop_is_sent_if_the_callers_body_raises(station: _TalkbackStation) -> None:
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        with pytest.raises(RuntimeError, match="caller failed"):
+            async with broadcast.async_talkback(talkback):
+                raise RuntimeError("caller failed")
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
+
+
+async def test_stop_is_sent_if_cancelled_while_starting(station: _TalkbackStation) -> None:
+    station.start_code = None
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+
+        async def speak() -> None:
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("The station never confirmed start")
+
+        task = asyncio.create_task(speak())
+        await asyncio.wait_for(station.start_seen.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
+
+
+async def test_silent_station_raises_device_timeout(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "TALKBACK_REPLY_TIMEOUT", 0.15)
+    station.start_code = None
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        with pytest.raises(DeviceTimeoutError, match="did not confirm talkback"):
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("A transport ACK opened the speaker")
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
+
+
+async def test_a_reply_for_another_camera_is_ignored(station: _TalkbackStation) -> None:
+    station.send_wrong_channel_first = True
+    async with (
+        camera(station) as (broadcast, talkback),
+        watching(broadcast),
+        broadcast.async_talkback(talkback) as speaker,
+    ):
+        assert speaker.active
+
+
+async def test_send_refuses_after_the_live_view_closes(station: _TalkbackStation) -> None:
+    async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
+        assert await anext(live)
+        await wait_until(lambda: broadcast.talkback_ready)
+        async with broadcast.async_talkback(talkback) as speaker:
+            await live.aclose()
+            await wait_until(lambda: not speaker.active)
+            with pytest.raises(UnsupportedError, match="has ended"):
+                await speaker.send(b"aac")
+            assert not station.audio_frames
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
+
+
+async def test_stopping_discards_unacknowledged_audio(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transport_module, "RETRANSMIT_AFTER", 0.3)
+    station.drop_audio_acks = True
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        async with broadcast.async_talkback(talkback) as speaker:
+            await speaker.send(b"aac")
+            await wait_until(lambda: bool(station.audio_chunks))
+        await asyncio.sleep(0.5)
+        assert len(station.audio_chunks) == 1
+        assert broadcast.talkback_ready

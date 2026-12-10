@@ -1,126 +1,71 @@
-"""Send AAC-LC talkback on an open P2P live stream."""
+"""The paced speaker for an open full-duplex P2P talkback session."""
 
 from __future__ import annotations
 
 import asyncio
-import struct
 from typing import TYPE_CHECKING
 
-from ..exceptions import CommandRejectedError, DeviceTimeoutError, ProtocolError, UnsupportedError
-from .messages import CMD_START_REALTIME_MEDIA
-from .session import StationSession
+from ..exceptions import UnsupportedError
+from .media import MEDIA_CLOCK_HZ, build_talkback_audio
 from .xzyh import FrameType, encode_frame
 
 if TYPE_CHECKING:
-    from .session.core import Inbound
+    from ..devices.talkback import TalkbackFormat
     from .session.media_stream import MediaStream
+    from .transport import PPPPTransport
 
-TALKBACK_RATE = 16_000
-TALKBACK_SAMPLES = 1024
-_FRAME_MS = TALKBACK_SAMPLES * 1000 // TALKBACK_RATE
-_START = 1005
-_STOP = 1006
 _MEDIA_CHANNEL = 1
 
 
-def _adts(aac: bytes) -> bytes:
-    length = len(aac) + 7
-    if not aac or length > 0x1FFF:
-        raise ValueError("Expected one AAC-LC access unit")
-    return (
-        bytes(
-            (
-                0xFF,
-                0xF1,
-                0x60,
-                0x40 | (length >> 11),
-                (length >> 3) & 0xFF,
-                ((length & 7) << 5) | 0x1F,
-                0xFC,
-            )
-        )
-        + aac
-    )
+class TalkbackSpeaker:
+    """Send raw AAC-LC access units using the format of the current live stream."""
 
-
-class Talkback:
-    """Write mono AAC-LC access units at 16 kHz while the live stream stays open."""
-
-    def __init__(self, stream: MediaStream) -> None:
-        session = stream._session
-        if not isinstance(session, StationSession) or stream.command != CMD_START_REALTIME_MEDIA:
-            raise UnsupportedError("Talkback requires a P2P live stream")
+    def __init__(
+        self, stream: MediaStream, transport: PPPPTransport, audio_format: TalkbackFormat
+    ) -> None:
         self._stream = stream
-        self._session = session
-        self._transport = session._require_transport()
+        self._transport = transport
+        self._format = audio_format
+        self._interval = audio_format.samples_per_frame / audio_format.sample_rate
+        self._send_lock = asyncio.Lock()
+        self._next_frame_at = 0.0
         self._sequence = 0
-        self._pending: set[tuple[int, int]] = set()
-        self._start_sent = False
-        self._ready = False
+        self._closed = False
 
     @property
     def active(self) -> bool:
-        """Whether the station accepted talkback and the live stream still exists."""
-        return self._ready and not self._stream.ended
+        """Whether the talkback context is open and its live stream still carries AAC-LC."""
+        return not self._closed and self._stream.talkback_ready and self._transport.is_open
 
-    async def _async_start(self) -> None:
-        await self._command(_START)
-        self._ready = True
+    @property
+    def format(self) -> TalkbackFormat:
+        """The encoder settings the caller uses to produce one access unit per send."""
+        return self._format
 
-    async def _async_stop(self) -> None:
-        self._ready = False
-        for key in self._pending:
-            self._transport._unacked.pop(key, None)
-        self._pending.clear()
-        if self._start_sent:
-            self._start_sent = False
-            await self._command(_STOP)
+    async def send(self, aac: bytes) -> None:
+        """Send one raw access unit, waiting until the station is due the next frame."""
+        async with self._send_lock:
+            if not self.active:
+                raise UnsupportedError("The talkback stream has ended")
+            loop = asyncio.get_running_loop()
+            remaining = self._next_frame_at - loop.time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            if not self.active:
+                raise UnsupportedError("The talkback stream has ended")
+            audio = build_talkback_audio(
+                aac,
+                self._format,
+                counter=self._sequence & 0xFFFF,
+                timestamp_ms=int(self._sequence * self._interval * MEDIA_CLOCK_HZ) & 0xFFFFFFFF,
+            )
+            subheader = bytes((2, 0, self._stream.channel, 0, 0, 0))
+            frame = encode_frame(FrameType.AUDIO_FRAME, audio, subheader)
+            self._transport.send_drw(_MEDIA_CHANNEL, frame, owner=self)
+            self._next_frame_at = loop.time() + self._interval
+            self._sequence += 1
 
-    def send(self, aac: bytes) -> None:
-        """Send one raw AAC-LC access unit. The caller paces at one frame per 64 ms."""
-        if not self.active:
-            raise UnsupportedError("The talkback stream has ended")
-        adts = _adts(aac)
-        audio = struct.pack(
-            "<IBBHQ", len(adts), 0, 0, self._sequence & 0xFFFF, self._sequence * _FRAME_MS
-        )
-        subheader = bytes((2, 0, self._stream.channel, 0, 0, 0))
-        frame = encode_frame(FrameType.AUDIO_FRAME, audio + adts, subheader)
-        self._pending.intersection_update(self._transport._unacked)
-        index = self._transport.send_drw(_MEDIA_CHANNEL, frame)
-        self._pending.add((_MEDIA_CHANNEL, index))
-        self._sequence += 1
-
-    async def _command(self, command: int) -> None:
-        session = self._session
-        channel = self._stream.channel
-
-        def send() -> None:
-            if session._require_transport() is not self._transport:
-                raise UnsupportedError("The talkback session changed")
-            if command == _START and self._stream.ended:
-                raise UnsupportedError("The live stream has ended")
-            session._send_secure(bytes(4), frame_type=command, dev_type=channel)
-            if command == _START:
-                self._start_sent = True
-
-        def match(inbound: Inbound) -> int | None:
-            if (
-                inbound.channel == 0
-                and inbound.type == command
-                and session._receipt_names(inbound, channel)
-            ):
-                return inbound.receipt()
-            return None
-
-        try:
-            async with asyncio.timeout(6), session._op("doorbell talkback"):
-                result = await session._request(send, match, timeout=4, label=f"talkback {command}")
-        except TimeoutError as err:
-            raise DeviceTimeoutError("The station did not confirm talkback") from err
-        if not isinstance(result, int):
-            raise ProtocolError("Invalid talkback command receipt")
-        if result != 0:
-            if command == _START:
-                self._start_sent = False
-            raise CommandRejectedError(command, result, "talkback")
+    def close(self) -> None:
+        """Stop accepting frames and discard retries before the session sends stop."""
+        self._closed = True
+        self._transport.discard_drw(self)
