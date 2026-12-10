@@ -63,6 +63,7 @@ from ..p2p.params import GUARD_MODE_PARAM
 from ..p2p.xzyh import HEADER_LEN as XZYH_HEADER_LEN
 from ..p2p.xzyh import MAGIC as XZYH_MAGIC
 from . import session as rtc_session
+from ._tasks import log_failure
 from .client import Call, SignalingClient
 from .codec import CALL_TYPES, CallKind, ResponseCode
 from .command import decrypt_notification, is_sealed, media_key
@@ -734,12 +735,15 @@ async def async_diagnose_station(
 
 
 async def _close(closing: Awaitable[None]) -> None:
-    """Await ``closing`` to its end; a cancel meanwhile is raised after it."""
+    """Await ``closing`` to its end; a cancel meanwhile is raised after it. A failing close
+    is logged at DEBUG, not raised."""
 
     async def wrapped() -> None:
         await closing
 
-    await _finish(asyncio.get_running_loop().create_task(wrapped()))
+    task = asyncio.get_running_loop().create_task(wrapped())
+    task.add_done_callback(log_failure(_LOGGER, "closing the RTC session"))
+    await _finish(task)
 
 
 def _placeholder_config() -> RtcConfig:

@@ -56,6 +56,7 @@ from ..exceptions import (
     SignalingError,
     UnsupportedError,
 )
+from ._tasks import log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, ResponseCode
 from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
@@ -665,6 +666,8 @@ class RtcSession:
             if not steps.done():
                 steps.cancel()
                 await _finish(steps)  # a cancel meanwhile is the run's own: raised after
+            if not steps.cancelled():
+                steps.exception()  # read: a cancel of the run skips the result() below
         if not steps.cancelled():
             steps.result()
             return
@@ -812,10 +815,11 @@ class RtcSession:
 
     async def _close_attempt(self, attempt: _Attempt, *, keep_login: bool) -> None:
         """Close one connection: its call, ICE and data channel, and its signaling client
-        unless ``keep_login``; a cancel waits for it to finish, then re-raises."""
-        await _finish(
-            asyncio.get_running_loop().create_task(self._close_parts(attempt, keep_login))
-        )
+        unless ``keep_login``; a cancel waits for it to finish, then re-raises. A failing
+        close is logged at DEBUG, not raised."""
+        task = asyncio.get_running_loop().create_task(self._close_parts(attempt, keep_login))
+        task.add_done_callback(log_failure(_LOGGER, f"{self._log_name}: closing the RTC call"))
+        await _finish(task)
 
     async def _close_parts(self, attempt: _Attempt, keep_login: bool) -> None:
         login = attempt.login
@@ -853,10 +857,13 @@ def _usable(attempt: _Attempt) -> bool:
 
 
 async def _drop_client(login: _Login) -> None:
-    """Close ``login``'s client; a cancel waits for it to finish, then re-raises."""
+    """Close ``login``'s client; a cancel waits for it to finish, then re-raises. A failing
+    close is logged at DEBUG, not raised."""
     client, login.client, login.lost = login.client, None, None
     if client is not None:
-        await _finish(asyncio.get_running_loop().create_task(client.close()))
+        task = asyncio.get_running_loop().create_task(client.close())
+        task.add_done_callback(log_failure(_LOGGER, "closing the RTC signaling client"))
+        await _finish(task)
 
 
 def _accepted(call: Call) -> bool:

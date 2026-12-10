@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import logging
+from typing import Any
 
 import pytest
 
-from eufy_home_security.rtc._tasks import cancel_and_wait
+from eufy_home_security.rtc._tasks import cancel_and_wait, log_failure
 
 
 async def test_the_task_ends_and_its_cancel_is_not_raised() -> None:
@@ -61,3 +64,40 @@ async def test_a_task_that_failed_raises_its_error() -> None:
     await asyncio.sleep(0)
     with pytest.raises(ValueError, match="boom"):
         await cancel_and_wait(task)
+
+
+@pytest.mark.parametrize("ending", ["error", "cancel", "return"])
+async def test_log_failure_reads_an_error_and_logs_only_an_error(
+    caplog: pytest.LogCaptureFixture, ending: str
+) -> None:
+    """The callback reads the task's error and logs it at DEBUG; a cancelled or finished
+    task logs nothing; nothing reaches the loop's exception handler."""
+    logger = logging.getLogger("tests.rtc.log_failure")
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+
+    async def work() -> None:
+        if ending == "cancel":
+            await asyncio.Event().wait()
+        await asyncio.sleep(0)
+        if ending == "error":
+            raise ValueError("boom")
+
+    try:
+        task = loop.create_task(work())
+        task.add_done_callback(log_failure(logger, "closing the thing"))
+        await asyncio.sleep(0)
+        if ending == "cancel":
+            task.cancel()
+        await asyncio.wait({task})
+        del task
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert seen == []
+    expected = ["closing the thing failed: ValueError('boom')"] if ending == "error" else []
+    assert [r.getMessage() for r in caplog.records if r.name == logger.name] == expected
+    assert all(r.levelno == logging.DEBUG for r in caplog.records if r.name == logger.name)

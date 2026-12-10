@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import gc
 import json
+import logging
 import struct
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -992,3 +994,30 @@ async def test_an_error_of_another_library_is_the_steps_failure(
     assert "192.0.2.10" not in json.dumps(report.as_dict())
     assert "192.0.2.10" in json.dumps(report.secrets_dict())
     assert report.probes.login.status is StepStatus.OK  # the next steps still run
+
+
+async def test_a_session_close_that_fails_is_logged_at_debug_not_left_unread(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The run's closing of its session is not raised when it fails; the error is read and
+    logged at DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=diag.__name__)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+
+    async def failing_close() -> None:
+        await asyncio.sleep(0)
+        raise CommunicationError("close failed")
+
+    try:
+        await diag._close(failing_close())
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert seen == []
+    lines = [r for r in caplog.records if "close failed" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [
+        (logging.DEBUG, "closing the RTC session failed: CommunicationError('close failed')")
+    ]

@@ -44,6 +44,7 @@ from ..p2p.session.core import Inbound
 from ..p2p.session.keys import SessionKeys
 from ..p2p.session.link import CommandRoute, LinkHost, LinkStats
 from ..p2p.xzyh import Frame, FrameType, decode_frame, encode_frame
+from ._tasks import log_failure
 from .command import CommandCipher, is_sealed
 from .config import RtcConfig
 from .data_channel import DataMsgType, KcpDataChannel, LinkMessage
@@ -237,11 +238,9 @@ class RtcLink:
         _LOGGER.debug("%s: closing the WebRTC session: %s", self._log_name, reason)
         self._running = False
         self._closing = asyncio.get_running_loop().create_task(self._rtc.close())
-        self._closing.add_done_callback(self._closing_done)
-
-    def _closing_done(self, task: asyncio.Task[None]) -> None:
-        if not task.cancelled() and (exc := task.exception()) is not None:
-            _LOGGER.debug("%s: closing the WebRTC session failed: %r", self._log_name, exc)
+        self._closing.add_done_callback(
+            log_failure(_LOGGER, f"{self._log_name}: closing the WebRTC session")
+        )
 
     def lost(self) -> None:
         """Forget the connection that went down; the RTC session reconnects by itself."""

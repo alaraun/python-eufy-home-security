@@ -280,3 +280,35 @@ async def test_a_close_after_the_checks_ended_but_before_connect_returns_fails_i
     await client.close()
     with pytest.raises(CommunicationError):
         await connect
+
+
+class _FailingConnection(_InstantConnection):
+    """An aioice connection stand-in whose checks fail at once."""
+
+    async def connect(self) -> None:
+        raise ConnectionError("ICE negotiation failed")
+
+
+@needs_aioice
+async def test_a_cancel_after_the_checks_failed_but_before_connect_returns_reads_them(
+    loop_errors: list[dict[str, Any]],
+) -> None:
+    """The checks end with an error after connect was cancelled, before it resumed: the
+    cancel is raised and the checks' error is read, nothing reaches the loop's handler."""
+    client = IceTransport()
+    client._connection = _FailingConnection()  # type: ignore[assignment]
+    connect = asyncio.create_task(client.connect(remote_ufrag="wxyz", remote_pwd="q" * 22))
+    await asyncio.sleep(0)  # connect waits for its checks
+    checks = client._checks
+    assert checks is not None
+    await asyncio.sleep(0)  # the checks failed; connect has not run since
+    assert checks.done()
+    assert not connect.done()
+    connect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connect
+    del checks, connect
+    gc.collect()
+    await asyncio.sleep(0)
+    assert loop_errors == []
+    await client.close()
