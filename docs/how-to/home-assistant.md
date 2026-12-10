@@ -3607,10 +3607,11 @@ duplex, with a start and stop the library has (or none, where the app skips them
 `UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC route,
 a start or stop without a library form, half duplex or an unknown mode.
 
-With a subscriber already watching `broadcast`, wait for `broadcast.talkback_ready`.
-`MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same
-operations when consuming the raw P2P stream. The context leases one speaker on that
-stream's station session and raises `DeviceBusyError` if it is already in use.
+With a subscriber already watching `broadcast`, wait for `broadcast.talkback_ready` and
+pass the descriptor from `Station.talkback` for that camera. The descriptor names its
+station and channel. `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)`
+offer the same operations for the raw P2P stream. The context leases one speaker on
+that stream's station session.
 
 ```python
 async with broadcast.async_talkback(talk) as speaker:
@@ -3618,10 +3619,20 @@ async with broadcast.async_talkback(talk) as speaker:
         await speaker.send(access_unit)
 ```
 
-Have the microphone encoder use `speaker.format` and pass one raw AAC access unit per
-`send`. The SDK builds the ADTS frame and paces the audio. Stop by exiting the context.
-The SDK stops talkback and drops its queued retries even if the caller raises or is
-cancelled. The live video keeps its existing readers. A separate live open is unnecessary.
+Have the microphone encoder use `speaker.format` and pass one raw AAC-LC access unit per
+`send`. The library builds the ADTS frame, paces the audio, and drops oversized frames.
+Exiting the context stops talkback and drops its queued retries, including on cancellation.
+
+- `UnsupportedError` means the live view lacks compatible AAC-LC audio, the stream ended
+  before a send, or the descriptor cannot be used on that camera.
+- `DeviceBusyError` means the station session already leases its speaker.
+- `CommandRejectedError` means the station refused the start or stop command.
+- `DeviceTimeoutError` means the station did not confirm a talkback command in time.
+- `ValueError` means the caller passed an empty access unit to `send`.
+
+The revised sender still awaits hardware verification. The
+[hardware report](../reference/hardware-verification.md#reported-by-users) describes
+the earlier prototype.
 
 ### Arming groups
 
