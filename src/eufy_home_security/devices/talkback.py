@@ -312,6 +312,15 @@ class Talkback:
     stop: Recipe | None
     format: TalkbackFormat | None
 
+    @property
+    def supported_p2p_format(self) -> TalkbackFormat | None:
+        """The sendable audio format when the app offers talkback and its commands are known."""
+        if self.offered is not True:
+            return None
+        if not self.skip_command and (self.start is None or self.stop is None):
+            return None
+        return self.format
+
 
 def talkback_of(
     spec: TalkbackSpec, unit: ConditionUnit, connect: ConnectType, *, over_webrtc: bool

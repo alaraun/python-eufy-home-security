@@ -3028,14 +3028,10 @@ class StationSession:
         """
         if self._media_slot.stream is not stream or not stream.talkback_ready:
             raise UnsupportedError("Open the live view with AAC-LC audio before starting talkback")
-        audio_format = talkback.format
-        start, stop = talkback.start, talkback.stop
-        if (
-            talkback.offered is not True
-            or audio_format is None
-            or (not talkback.skip_command and (start is None or stop is None))
-        ):
+        audio_format = talkback.supported_p2p_format
+        if audio_format is None:
             raise UnsupportedError("This camera has no supported P2P talkback format")
+        start, stop = talkback.start, talkback.stop
         if self._talking:
             raise DeviceBusyError("Talkback is already in use on this stream")
         transport = self._require_transport()
