@@ -231,9 +231,9 @@ def test_the_handlers_open_and_stop_over_webrtc() -> None:
     for kind in (ConnectType.HB3, ConnectType.M8025):
         assert live_open.rtc_live_open("T8223", kind) == (LiveOpen.SINGLE_RTC, LiveStop.BARE)
         assert live_open.rtc_live_marks("T8224", kind) == (0, 0)
-    # A form the library does not build (T8217).
-    assert live_open.rtc_live_open("T8217", ConnectType.HB3) is None
-    assert live_open.rtc_live_marks("T8217", ConnectType.HB3) is None
+    # T8217 with the player's view mode, on the live call.
+    assert live_open.rtc_live_open("T8217", ConnectType.HB3) == (LiveOpen.NVR, LiveStop.BARE)
+    assert live_open.rtc_live_marks("T8217", ConnectType.HB3) == (1, 1)
     assert live_open.rtc_live_open("T9999", ConnectType.HB3) is None
     assert live_open.rtc_live_open(None, ConnectType.HB3) is None
     assert live_open.rtc_live_marks(None, ConnectType.HB3) is None
@@ -292,7 +292,8 @@ def _rtc_rows(
     route_open: Any = 1, route_close: Any = 1, mode: LiveOpen = LiveOpen.NVR, **close: Any
 ) -> list[dict[str, Any]]:
     gen = _generator()
-    opened = {**gen._rtc_library(gen.CHANNEL)[mode], "rtcSendRoute": route_open, "webRtc": True}
+    library = gen._rtc_library("T8215P2", "T8030P0000000001", gen.VERSIONS[0])
+    opened = {**library[mode], "rtcSendRoute": route_open, "webRtc": True}
     closed = {"cmd": 1004, "rtcSendRoute": route_close, **close}
     return [opened, closed]
 
@@ -385,7 +386,7 @@ def test_the_generator_stops_on_a_recorded_command_the_rule_does_not_decide(
     """A built open the station rule cannot route (a 1700 without a sub-command) stops
     the run instead of being recorded."""
     gen = _generator()
-    monkeypatch.setattr(gen, "_rtc_library", lambda _channel: {LiveOpen.SINGLE_RTC: {"cmd": 1700}})
+    monkeypatch.setattr(gen, "_rtc_library", lambda *_: {LiveOpen.SINGLE_RTC: {"cmd": 1700}})
     rows = [{"cmd": 1700, "rtcSendRoute": 0, "webRtc": True}, {"cmd": 1004, "rtcSendRoute": 0}]
     ctxs = {ConnectType.SINGLE: None, ConnectType.HB3: "T8030P0000000001"}
     with pytest.raises(UnsupportedError, match="no route rule"):

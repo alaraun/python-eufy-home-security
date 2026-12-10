@@ -5,7 +5,8 @@ Per serial prefix: the app's constant naming it (None where none does), its devi
 kind, the cloud ``device_type`` from the app's device-type map (None where it gives
 none) and the app's product categories, nearest first (empty where the app files
 it under none). :data:`APP_STATIONS`: the serial prefixes the app addresses as a
-station."""
+station. :data:`APP_NO_VIEW_MODE`: the serial prefixes whose live player adds no
+view mode to a live open."""
 
 from __future__ import annotations
 
@@ -254,5 +255,10 @@ APP_STATIONS: Final[frozenset[str]] = frozenset({
     "T8N00",
     "T9000",
     "T90H1",
+})
+#: A live open on a device of these prefixes carries no view mode outside a
+#: multi-live view (devices/live_view.py ``player_view``).
+APP_NO_VIEW_MODE: Final[frozenset[str]] = frozenset({
+    "T8172",
 })
 # fmt: on

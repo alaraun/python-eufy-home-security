@@ -10,7 +10,12 @@ from types import ModuleType
 
 import pytest
 
-from eufy_home_security.devices.app_models import APP_MODELS, APP_STATIONS, APP_VERSION
+from eufy_home_security.devices.app_models import (
+    APP_MODELS,
+    APP_NO_VIEW_MODE,
+    APP_STATIONS,
+    APP_VERSION,
+)
 from eufy_home_security.devices.types import MODELS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +65,11 @@ _DEVICE_CONFIG = json.dumps(
 _STATION_CHECK = """
     public static final boolean isHub(@NotNull String str) {
         return startsWithAny(str, "T9001", "<this>", Models.CAMERA9X, NOT_A_SERIAL, "T9");
+    }
+"""
+_VIEW_MODE_CHECK = """
+    public static boolean noViewMode(String str) {
+        return !TextUtils.isEmpty(str) && str.startsWith(Models.SOLO_CAM_9201);
     }
 """
 
@@ -228,7 +238,38 @@ def test_the_device_type_map_is_read_whatever_its_variable_name(gen: ModuleType)
 
 
 def test_the_station_check_names_its_prefix_literals_and_constants(gen: ModuleType) -> None:
-    assert gen.station_prefixes(_STATION_CHECK, _CONSTANTS) == {"T9001", "T9101"}
+    assert gen.check_prefixes(_STATION_CHECK, _CONSTANTS) == {"T9001", "T9101"}
+    assert gen.check_prefixes(_VIEW_MODE_CHECK, _CONSTANTS) == {"T9201"}
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        'str.startsWith("T917")',
+        'str.startsWith("T9172E")',
+        'StringsKt.startsWith$default(str, "T917", false, 2, null)',
+        'StringsKt.startsWith$default("T9201", "T917", false, 2, null)',
+        'str.startsWith(Models.SOLO_CAM_9201) || str.startsWith("<this>")',
+        "str.startsWith(Models.DOORBELL_START)",
+    ],
+)
+@pytest.mark.parametrize("flag", ["station_check", "view_mode_check"])
+def test_a_starts_with_that_names_no_five_character_prefix_is_refused(
+    gen: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], check: str, flag: str
+) -> None:
+    with pytest.raises(ValueError, match="five-character"):
+        gen.check_prefixes(check, _CONSTANTS)
+    out = tmp_path / "out.py"
+    args = [*_inputs(tmp_path, **{flag: check}), "--out", str(out)]
+    assert gen.main([*args, "--app-version", "9.9.9"]) == 1
+    assert "five-character prefix; nothing written" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_a_starts_with_prefix_literal_is_read_in_either_call_form(gen: ModuleType) -> None:
+    kotlin = 'return StringsKt.startsWith$default(str, "T9301", false, 2, null);'
+    assert gen.check_prefixes(kotlin, _CONSTANTS) == {"T9301"}
+    assert gen.check_prefixes('str.startsWith("T9302")', _CONSTANTS) == {"T9302"}
 
 
 def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> None:
@@ -238,10 +279,11 @@ def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> 
         ("T9201", "DOORBELL_9", "doorbell", 5, ("VideoDoorbell", "Camera")),
     ]
     namespace: dict[str, object] = {}
-    text = gen.render(rows, "9.9.9", frozenset({"T9001", "T9002"}))
+    text = gen.render(rows, "9.9.9", frozenset({"T9001", "T9002"}), frozenset({"T9201"}))
     exec(compile(text, "app_models", "exec"), namespace)  # noqa: S102
     assert (namespace["APP_VERSION"], namespace["APP_MODELS"]) == ("9.9.9", tuple(rows))
     assert namespace["APP_STATIONS"] == frozenset({"T9001", "T9002"})
+    assert namespace["APP_NO_VIEW_MODE"] == frozenset({"T9201"})
 
 
 def test_the_committed_module_is_in_the_catalogue() -> None:
@@ -250,21 +292,26 @@ def test_the_committed_module_is_in_the_catalogue() -> None:
     assert len({prefix for prefix, *_ in APP_MODELS}) == len(APP_MODELS)
     assert APP_STATIONS
     assert set(APP_STATIONS) <= set(MODELS)
+    assert APP_NO_VIEW_MODE
+    assert set(APP_NO_VIEW_MODE) <= set(MODELS)
 
 
 def test_check_without_the_app_tables_exits_2(gen: ModuleType, tmp_path: Path) -> None:
     missing = str(tmp_path / "none.java")
     args = ["--device-config", missing, "--constants", missing]
     args += ["--type-map", missing, "--device-types", missing, "--station-check", missing]
+    args += ["--view-mode-check", missing]
     assert gen.main([*args, "--app-version", "9.9.9", "--check"]) == 2
 
 
 def _inputs(
     tmp_path: Path,
+    *,
     constants: str = _CONSTANTS,
     config: str = _DEVICE_CONFIG,
     type_map: str = _TYPE_MAP,
     station_check: str = _STATION_CHECK,
+    view_mode_check: str = _VIEW_MODE_CHECK,
 ) -> list[str]:
     files = {
         "device-config": config,
@@ -272,6 +319,7 @@ def _inputs(
         "type-map": type_map,
         "device-types": _TYPE_INTS,
         "station-check": station_check,
+        "view-mode-check": view_mode_check,
     }
     args: list[str] = []
     for flag, text in files.items():
@@ -311,10 +359,23 @@ def test_no_station_prefix_is_refused_and_nothing_is_written(
     )
 
 
+def test_no_view_mode_prefix_is_refused_and_nothing_is_written(
+    gen: ModuleType, tmp_path: Path
+) -> None:
+    out = tmp_path / "out.py"
+    args = [*_inputs(tmp_path, view_mode_check="return TextUtils.isEmpty(str);"), "--out", str(out)]
+    assert gen.main([*args, "--app-version", "9.9.9"]) == 1
+    assert not out.exists()
+    assert gen.main([*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]) == 0
+    assert 'APP_NO_VIEW_MODE: Final[frozenset[str]] = frozenset({\n    "T9201",\n})' in (
+        out.read_text(encoding="utf-8")
+    )
+
+
 def test_a_shrinking_catalogue_needs_allow_shrink(gen: ModuleType, tmp_path: Path) -> None:
     out = tmp_path / "out.py"
     rows = [(f"T9{n:03d}", f"CAMERA_{n}", "camera", None, ()) for n in range(20)]
-    before = gen.render(rows, "9.9.8", frozenset({"T9000"}))
+    before = gen.render(rows, "9.9.8", frozenset({"T9000"}), frozenset({"T9001"}))
     out.write_text(before, encoding="utf-8")
     args = [*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]
     assert gen.main(args) == 1  # 8 rows against 20
@@ -331,7 +392,7 @@ def test_a_drop_within_the_margin_is_written(gen: ModuleType, tmp_path: Path) ->
     assert 'APP_VERSION: Final = "9.9.9"' in out.read_text(encoding="utf-8")
 
 
-#: The app's five input files for the generator, kept privately (git-ignored); the
+#: The app's six input files for the generator, kept privately (git-ignored); the
 #: test below skips without them.
 APP_INPUTS = ROOT / ".work" / "cache" / "app_models"
 _APP_INPUT_FILES = {
@@ -340,6 +401,7 @@ _APP_INPUT_FILES = {
     "--type-map": "type_map.java",
     "--device-types": "device_types.java",
     "--station-check": "station_check.java",
+    "--view-mode-check": "view_mode_check.java",
 }
 
 

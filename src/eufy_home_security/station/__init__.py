@@ -65,9 +65,11 @@ from ..devices.live_view import (
     LensReport,
     LensSource,
     LensView,
+    LiveView,
     default_lens_view,
     live_view,
     parse_lenses,
+    player_view,
 )
 from ..devices.locks import LockReading, LockState
 from ..devices.model_settings import (
@@ -2977,7 +2979,7 @@ class Station:
             if mode in NVR_OPENS:
                 await self._read_lens_params(channel)
                 lenses, source = self._lens_list(device)
-                view = live_view(channel, lenses, lens_view or default_lens_view(lenses))
+                view = self._app_live_view(device, channel, lenses, lens_view)
                 _LOGGER.debug(
                     "%s: channel %d view %s, lens list %s (%d)",
                     self._log_name,
@@ -2994,6 +2996,16 @@ class Station:
         if view is not None:
             self._record_view(channel, order, stream, view.view)
         return stream
+
+    def _app_live_view(
+        self, device: CloudDevice, channel: int, lenses: Sequence[Lens], lens_view: LensView | None
+    ) -> LiveView:
+        """The live view ``lens_view`` of ``device`` (default:
+        :func:`~..devices.live_view.default_lens_view`) as the app's player opens it
+        (:func:`~..devices.live_view.player_view`)."""
+        view = live_view(channel, lenses, lens_view or default_lens_view(lenses))
+        devices = map(route_device, (self.device, *self.sub_devices))
+        return player_view(view, device.device_sn, devices)
 
     def _still_open_views(self, channel: int) -> list[tuple[int, LiveStream, LensView]]:
         """``channel``'s recorded live views that are still open, in open order; the
@@ -3225,7 +3237,7 @@ class Station:
 
         account_id = await opener.account_id()
         lenses, _source = self._lens_list(device)
-        view = live_view(channel, lenses, lens_view or default_lens_view(lenses))
+        view = self._app_live_view(device, channel, lenses, lens_view)
         _LOGGER.debug(
             "%s: live open %s on a WebRTC live call, channel %d, %s stop",
             self._log_name,

@@ -586,19 +586,34 @@ app does, in three steps (`devices.live_view`, `recipes.open_live_stream_nvr`):
    is 1 and `chn_list` empty. `camera_type` is 0, except for a one-lens view of the moving
    lens on products whose handler names it (`nvr_lens`: 1).
 
-Not sent: the `view_mode` -1 the app's player adds to this payload behind a HomeBase 3
-for a few products it lists in its own code (of the products this open reaches over P2P,
-the T8180).
+**View mode.** Wherever the payload carries the view's fields (to a HomeBase 3, and on
+every live call), the app's player also adds `view_mode`
+(`devices.live_view.player_view`): -1, the default, except on the serial prefixes the app
+lists in its own code (`APP_NO_VIEW_MODE` in `devices/app_models.py`, generated: T8172, so
+the T8172 and T8172E), which get none. A device whose `is_support_multi_live_stream` reads
+true (a thing-description property, read as the WebRTC route properties are: the T8172,
+T8172E and T8174 behind a T8N00, T9000, T7000 or T8040, the T8404 behind a T8N00 or T9000,
+the T8172, T8172E and T8404 from firmware 0.0.6.0; stations the eufy app reaches only over
+WebRTC, behind which the library opens no live view) opens its layout as one lens
+(`stitch_mode` 1, `chn_list` kept) named by `view_mode`: the fixed lens alone 0, the
+moving lens alone 1, stacked with the fixed lens on top 12 (the moving lens on top 13),
+picture in picture by `station_video_type` (0: 0, 1: 1, 5: 9, 9: 5, else -1); an empty
+`chn_list` reads -1 for one lens and 12 stacked, and a layout of several lenses none of
+which is at index 0 is refused (`UnsupportedError`). Some handlers add `view_mode` -1
+themselves where the input has none (the T8217's), so a T8217 gets this open behind a
+HomeBase 3 and on its live call. **[declared]** (eufy app).
 
 Media is one stream on the camera's channel, as for any HomeBase child: the station
 composes the layout. The stop is the handler's (`LIVE_STOP`): behind a HomeBase 3 a 1350
 command object of cmd 1004 or a bare 1004, per product; behind a HomeBase 2 a bare 1004.
 
-**[verified]** for the body: a HomeBase 3 at 3.8.7.4 took it for its single-lens T8170
-(channel 2) and T8160 (channel 1) in layouts 1, 5 and 7, receipt 0 and video tagged with
-the channel from 1.4 to 3.6 s, the same picture in every layout, and stopped it on the
-1350/1004 `{channel}` stop. **[declared]** for every product that sends it: no camera with
-a lens list has been tested, and a HomeBase 2 has not been tested.
+**[verified]** for the body without `view_mode`: a HomeBase 3 at 3.8.7.4 took it for its
+single-lens T8170 (channel 2) and T8160 (channel 1) in layouts 1, 5 and 7, receipt 0 and
+video tagged with the channel from 1.4 to 3.6 s, the same picture in every layout, and
+stopped it on the 1350/1004 `{channel}` stop. **[declared]** (eufy app) for the
+`view_mode` -1 the open carries, which no HomeBase 3 has been sent, and for every product
+that sends the open: no camera with a lens list has been tested, and a HomeBase 2 has not
+been tested.
 
 ### Standalone device: open 1700/1000, stop bare 1004, ping 1139 **[verified]**
 

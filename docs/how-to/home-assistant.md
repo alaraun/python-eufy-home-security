@@ -2462,15 +2462,16 @@ A stacked picture of two lenses is 8:9 (1280x1440 at first), taller than wide: k
 picture's shape, no 16:9 crop. Pass
 `lens_view=LensView.MAIN` / `SUB` / `STACKED` / `PIP` to `async_open_live` for another
 layout, each its own open. Behind a HomeBase 2 the app sends no layout, and the library
-ignores `lens_view` there (see `docs/protocol/media.md` § Multi-camera open).
+ignores `lens_view` there (see `docs/protocol/media.md` § Multi-camera open). The open
+carries the eufy app's view mode for the layout; the T8217 doorbell has its live view
+through it, behind a HomeBase 3 and on its live call.
 
 A live-call (WebRTC) open of a camera that lists lenses opens the same way: every lens
 stacked unless `lens_view` asks another layout, so the picture keeps the same 8:9 shape.
 The products whose data declares a lens list (T7100, T8E00, T8E00E, T8P10) send their
-open on the live call only behind a T7000 or T8040, so this applies only where the
-library reaches that station over P2P and the client is built with `rtc=True`; a T7000
-or T8040 the eufy app reaches only over WebRTC gets no live view. Not verified on
-hardware.
+open on the live call only behind a T7000 or T8040, stations the eufy app reaches only
+over WebRTC, behind which the library opens no live view: none of them opens this way.
+Not verified on hardware.
 
 #### What the library gives you
 
