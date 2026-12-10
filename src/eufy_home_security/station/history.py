@@ -410,11 +410,13 @@ class StationHistory:
         quiet: float,
         zone: tzinfo | None,
         timeout: float | None,
-    ) -> DetectionRecording:
+    ) -> tuple[DetectionRecording, float | None]:
         """See :meth:`Station.async_recording_for_detection`; ``device_sn`` is the
         event's camera, paired here; a listing of the camera finished less than ``fresh``
         seconds ago answers the look; ``zone`` is the station's (None: the host's), for
-        row times written without an offset and for the days asked."""
+        row times written without an offset and for the days asked. Returns the answer and,
+        for a ``NOT_LISTED`` one naming the nearest row, that row's end minus the event's
+        time in seconds (None: the row has no end, or no nearest row)."""
         if self._station.is_standalone:
             raise UnsupportedError("a standalone device lists no history")
         event_at = (
@@ -432,8 +434,8 @@ class StationHistory:
                     "the event's record_id names another camera's row", device_sn=device_sn
                 )
             if row is None or row.video_path is None:
-                return clock.not_listed()
-            return clock.of_row(row, None, *row.times_near(event_at or clock.now, zone))
+                return clock.not_listed(), None
+            return clock.of_row(row, None, *row.times_near(event_at or clock.now, zone)), None
         if event_at is None:
             raise UnsupportedError("the event carries no time to match a recording to")
         early, late = window
@@ -459,7 +461,10 @@ class StationHistory:
         found = _detection_match(timed, event_at, event.video_path, early, late)
         if found is None:
             nearest = min(listed, key=lambda c: abs(c.offset), default=None)
-            return clock.not_listed(None if nearest is None else nearest.offset)
+            if nearest is None:
+                return clock.not_listed(), None
+            ended = None if nearest.ended is None else (nearest.ended - event_at).total_seconds()
+            return clock.not_listed(nearest.offset), ended
         started = event_at + timedelta(seconds=found.offset)
         return clock.of_row(
             found.row,
@@ -467,7 +472,7 @@ class StationHistory:
             started,
             found.ended,
             provisional=_ended_before(found, event_at),
-        )
+        ), None
 
     @staticmethod
     async def _shared_look(

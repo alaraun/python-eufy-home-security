@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import eufy_home_security.station as station_module
 import eufy_home_security.station.history as station_history
+from eufy_home_security._logging import redact_serial
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.support import Support
 from eufy_home_security.devices.timezones import encode_zone
@@ -1929,16 +1930,108 @@ async def test_no_row_listed_names_the_offset_of_the_nearest_recording(
     started = event - timedelta(seconds=2)
     record_id = int(started.astimezone(SAST).strftime("%Y%m%d")) * HISTORY_RECORD_COUNTER + 4
     far = event - timedelta(seconds=100)
+    farther = event - timedelta(seconds=200)
     fake.rows = [
         _zoneless(started, SAST, record_id),
         _at(far, SYNTHETIC.camera_sn, _dayed(far, 3)),  # over before the detection
+        _at(farther, SYNTHETIC.camera_sn, _dayed(farther, 2)),  # listed after the nearest
         _at(event, OTHER_SN, _dayed(event, 5)),
     ]
     with caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"):
         found = await station.async_recording_for_detection(_detection(event))
     assert found.state is DetectionRecordingState.NOT_LISTED
     assert (found.record, found.offset_s) == (None, -100.0)
-    assert any("not_listed, row None, offset -100s" in r.getMessage() for r in caplog.records)
+    assert any(
+        "not_listed, row None, offset -100.0s, ended -80.0s" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.usefixtures("no_reuse")
+async def test_a_not_listed_nearest_rows_end_is_read_in_the_stations_zone(
+    host_utc: None,
+    station: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The host keeps UTC, the station runs two hours ahead and writes its local time: the
+    nearest row's end on the log line is read in the station's zone, like its start."""
+    now = _freeze(monkeypatch, NOW)
+    _in_zone(station, "Africa/Johannesburg")  # UTC+2, no daylight saving
+    event = _whole(now, 120)
+    far = event - timedelta(seconds=100)
+    record_id = int(far.astimezone(SAST).strftime("%Y%m%d")) * HISTORY_RECORD_COUNTER + 3
+    fake.rows = [_zoneless(far, SAST, record_id)]
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"):
+        found = await station.async_recording_for_detection(_detection(event))
+    assert (found.state, found.record) == (DetectionRecordingState.NOT_LISTED, None)
+    assert found.offset_s == -100.0
+    assert _match_line(caplog).endswith(": not_listed, row None, offset -100.0s, ended -80.0s")
+
+
+def _match_line(caplog: pytest.LogCaptureFixture) -> str:
+    """The one log line of a look for a detection's recording."""
+    [line] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "eufy_home_security.station"
+        and "recording of a detection of" in r.getMessage()
+    ]
+    return line
+
+
+async def test_a_homebase_2_detection_not_listed_logs_the_nearest_rows_start_and_end(
+    hb2: Station, fake: FakeStation, today: datetime, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A clip that began just past the window's early bound and ended before the push is
+    not the detection's: the log line gives its start and its end against the push's
+    time, to a tenth of a second, and names the camera only in redacted form."""
+    started = _whole(today, 300)
+    event = started + timedelta(seconds=10.3)
+    end = (started + timedelta(seconds=8)).astimezone()
+    fake.rows = [_at(started, SYNTHETIC.camera_sn, 7, end_time=end.strftime(FORMAT))]
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"):
+        found = await hb2.async_recording_for_detection(_detection(event, station_sn=HB2_SN))
+    assert (found.state, found.record) == (DetectionRecordingState.NOT_LISTED, None)
+    assert found.offset_s == pytest.approx(-10.3)
+    line = _match_line(caplog)
+    assert line.endswith(
+        f"of {redact_serial(SYNTHETIC.camera_sn)}: not_listed, row None, offset -10.3s, ended -2.3s"
+    )
+    assert HB2_SN not in line
+    assert SYNTHETIC.camera_sn not in line
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param((30, "", "not_listed, row None, offset +30.0s, ended ?"), id="no-end"),
+        pytest.param((30, None, "not_listed, row None, offset +30.0s, ended +50.0s"), id="after"),
+        pytest.param((None, None, "not_listed, row None, offset None"), id="no-row"),
+        pytest.param((-2, None, "settled, row {record_id}, offset -2.0s"), id="matched"),
+    ],
+)
+async def test_a_detection_look_logs_an_end_only_for_the_nearest_row_not_listed(
+    station: Station,
+    fake: FakeStation,
+    today: datetime,
+    caplog: pytest.LogCaptureFixture,
+    case: tuple[int | None, str | None, str],
+) -> None:
+    """The nearest row of a ``NOT_LISTED`` answer without an end shows ``ended ?``; no row
+    and a matched row show no end."""
+    start_s, end_time, tail = case
+    event = _whole(today, 300)
+    fake.rows = []
+    record_id = _dayed(event, 1)
+    if start_s is not None:
+        started = event + timedelta(seconds=start_s)
+        extra = {} if end_time is None else {"end_time": end_time}
+        fake.rows = [_at(started, SYNTHETIC.camera_sn, record_id, **extra)]
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"):
+        await station.async_recording_for_detection(_detection(event))
+    assert _match_line(caplog).endswith(f": {tail.format(record_id=record_id)}")
 
 
 @pytest.mark.parametrize("hours", [2, -2])

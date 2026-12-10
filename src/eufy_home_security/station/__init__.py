@@ -4961,7 +4961,7 @@ class Station:
         """
         self._require_own_event(event)
         device_sn, _ = self._event_camera(event)
-        found = await self._history.recording_for_detection(
+        found, ended_s = await self._history.recording_for_detection(
             event,
             device_sn,
             window=RECORDING_MATCH_WINDOW,
@@ -4972,13 +4972,18 @@ class Station:
             zone=await self._device_zone(),
             timeout=timeout,
         )
+        # a NOT_LISTED answer naming the nearest row also gives that row's end ("?": none)
+        ended = ""
+        if found.state is DetectionRecordingState.NOT_LISTED and found.offset_s is not None:
+            ended = ", ended ?" if ended_s is None else f", ended {ended_s:+.1f}s"
         _LOGGER.debug(
-            "%s: recording of a detection of %s: %s, row %s, offset %s",
+            "%s: recording of a detection of %s: %s, row %s, offset %s%s",
             self._log_name,
             redact_serial(device_sn),
             found.state,
             None if found.record is None else found.record.record_id,
-            None if found.offset_s is None else f"{found.offset_s:+.0f}s",
+            None if found.offset_s is None else f"{found.offset_s:+.1f}s",
+            ended,
         )
         return found
 
