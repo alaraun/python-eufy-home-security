@@ -717,13 +717,42 @@ class PtzActionUnsupportedError(UnsupportedError):
     declare it, or the eufy app sends it there in a form the library does not implement.
     Raised before anything is sent. For a slot store, delete, default change or picture it
     is a :class:`~.devices.recipes.PtzAction`, which ``Station.ptz_action_support``
-    answers up front; for a pan/tilt step, a preset query or a zoom it is a plain ``str``,
-    which ``Station.ptz_support`` answers. A slot the camera does not have stays a plain
-    :class:`UnsupportedError`.
+    answers up front; for a pan/tilt step or a preset query it is a plain ``str``, which
+    ``Station.ptz_support`` answers. A slot the camera does not have stays a plain
+    :class:`UnsupportedError`; a zoom refused raises :class:`ZoomRefusedError`.
     """
 
     def __init__(self, message: str, *, action: str, device_sn: str | None = None) -> None:
         self.action = action
+        super().__init__(message, device_sn=device_sn)
+
+
+class ZoomRefusal(StrEnum):
+    """Why a picture zoom is refused (:attr:`ZoomRefusedError.reason`), as
+    ``Station.zoom_refusal`` answers up front."""
+
+    NO_ZOOM = "no_zoom"
+    """The library sends this device no picture zoom: its model has none, its handler
+    sends it in no form the library has, the device is not paired here, or the eufy app
+    reaches it over WebRTC (``Station.ptz_support`` ``UNKNOWN``)."""
+    DUAL_VIEW = "dual_view"
+    """The camera is in dual view and its product's data offers zoom in single view only."""
+    UNREADABLE_VIEW_MODE = "unreadable_view_mode"
+    """The camera reports a view mode its product's read rule cannot place; the zoom is
+    refused as in dual view."""
+    FIXED_LENS_VIEW = "fixed_lens_view"
+    """The camera lists lenses and its open live view shows the fixed lens alone."""
+
+
+class ZoomRefusedError(UnsupportedError):
+    """The camera gets no picture zoom now; ``reason`` says why (:class:`ZoomRefusal`).
+
+    Raised by ``Station.async_set_zoom`` before anything is sent, with the reason
+    ``Station.zoom_refusal`` gives for the same state.
+    """
+
+    def __init__(self, message: str, *, reason: ZoomRefusal, device_sn: str | None = None) -> None:
+        self.reason = reason
         super().__init__(message, device_sn=device_sn)
 
 

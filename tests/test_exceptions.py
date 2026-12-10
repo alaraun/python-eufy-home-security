@@ -30,6 +30,7 @@ from eufy_home_security.exceptions import (
     RefreshCooldownError,
     SignalingError,
     UnsupportedError,
+    ZoomRefusal,
 )
 from eufy_home_security.testing import SYNTHETIC
 
@@ -144,3 +145,12 @@ def test_a_signaling_refusal_is_a_communication_error_with_its_code() -> None:
     assert SignalingError("gone").code is None
     assert eufy_home_security.CallRefusedError is CallRefusedError
     assert eufy_home_security.SignalingError is SignalingError
+
+
+def test_each_zoom_refusal_keeps_its_public_value() -> None:
+    assert {m.name: m.value for m in ZoomRefusal} == {
+        "NO_ZOOM": "no_zoom",
+        "DUAL_VIEW": "dual_view",
+        "UNREADABLE_VIEW_MODE": "unreadable_view_mode",
+        "FIXED_LENS_VIEW": "fixed_lens_view",
+    }

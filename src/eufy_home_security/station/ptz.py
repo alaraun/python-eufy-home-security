@@ -64,6 +64,8 @@ from ..exceptions import (
     PresetSlotsFullError,
     PtzActionUnsupportedError,
     UnsupportedError,
+    ZoomRefusal,
+    ZoomRefusedError,
 )
 from ..images import CameraImage, ImageSource
 from ..models import FrameCipher
@@ -85,6 +87,8 @@ _PTZ_NAMES: Final[Mapping[Capability, str]] = {
     Capability.PTZ_ZOOM: "picture zoom",
 }
 """How a refusal names each pan/tilt/zoom capability the device lacks."""
+
+_IN_DUAL_VIEW: Final = (ZoomRefusal.DUAL_VIEW, "is in dual view; zoom needs single")
 
 
 async def _settle(seconds: float) -> None:
@@ -331,13 +335,18 @@ class StationPtz:
         """``device_sn``'s channel, after checking :meth:`ptz_support` for ``capability``;
         ``UnsupportedError`` naming it and the reason otherwise."""
         channel = self._station.channel_for(device_sn)
-        evidence = self._station.ptz_support(device_sn, capability)
-        if evidence.support is Support.UNKNOWN:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} has no {_PTZ_NAMES[capability]}: {evidence.source}",
-                device_sn=device_sn,
-            )
+        missing = self._missing_ptz(device_sn, capability)
+        if missing is not None:
+            raise UnsupportedError(f"{redact_serial(device_sn)} {missing}", device_sn=device_sn)
         return channel
+
+    def _missing_ptz(self, device_sn: str, capability: Capability) -> str | None:
+        """Why ``device_sn`` has no ``capability`` (:meth:`ptz_support` ``UNKNOWN``), or
+        None when it has it."""
+        evidence = self._station.ptz_support(device_sn, capability)
+        if evidence.support is not Support.UNKNOWN:
+            return None
+        return f"has no {_PTZ_NAMES[capability]}: {evidence.source}"
 
     def _require_ptz_action(self, device_sn: str, action: PtzAction) -> int:
         """``device_sn``'s channel, after the checks :meth:`ptz_action_support` grades:
@@ -421,34 +430,47 @@ class StationPtz:
 
     async def async_set_zoom(self, device_sn: str, zoom: float) -> None:
         """See :meth:`Station.async_set_zoom`."""
-        channel = self._require_ptz(device_sn, Capability.PTZ_ZOOM)
-        self._ptz_form(device_sn, "set_picture_zoom")
+        channel = self._station.channel_for(device_sn)
+        refusal = self._zoom_refusal(device_sn, channel)
+        if refusal is not None:
+            reason, text = refusal
+            raise ZoomRefusedError(
+                f"{redact_serial(device_sn)} {text}", reason=reason, device_sn=device_sn
+            )
         top = self.max_zoom(device_sn)
         if not (MIN_ZOOM <= zoom <= top):
             raise ValueError(f"zoom {zoom!r} is outside {MIN_ZOOM:g}..{top:g} for this model")
-        reason = self._zoom_view_refusal(device_sn, channel)
-        if reason is not None:
-            raise UnsupportedError(f"{redact_serial(device_sn)} {reason}", device_sn=device_sn)
         self.refuse_while_capturing(device_sn)
         await self._station._ptz_recipe(set_picture_zoom(zoom), self._target(device_sn, channel))
 
-    def _zoom_view_refusal(self, device_sn: str, channel: int) -> str | None:
-        """Why the app offers ``device_sn`` no zoom in its current view, or None: dual
-        view where the product's data ties zoom to single view (:meth:`_dual_view_refusal`),
-        or a camera listing lenses whose open live view shows its fixed lens alone
-        (:attr:`~..devices.live_view.LensView.MAIN`). With no live view open the lens
-        rule refuses nothing, as in the app."""
+    def zoom_refusal(self, device_sn: str) -> ZoomRefusal | None:
+        """See :meth:`Station.zoom_refusal`."""
+        refusal = self._zoom_refusal(device_sn, self._station.channel_for(device_sn))
+        return None if refusal is None else refusal[0]
+
+    def _zoom_refusal(self, device_sn: str, channel: int) -> tuple[ZoomRefusal, str] | None:
+        """Why ``device_sn`` gets no zoom now and the refusal's text, or None: no zoom
+        (:meth:`ptz_support` ``UNKNOWN``), dual view where the product's data ties zoom to
+        single view (:meth:`_dual_view_refusal`), or a camera listing lenses whose open
+        live view shows its fixed lens alone (:attr:`~..devices.live_view.LensView.MAIN`).
+        With no live view open the lens rule refuses nothing, as in the app."""
+        missing = self._missing_ptz(device_sn, Capability.PTZ_ZOOM)
+        if missing is not None:
+            return ZoomRefusal.NO_ZOOM, missing
         dual = self._dual_view_refusal(device_sn, channel)
         if dual is not None:
             return dual
         if self._station.lenses(device_sn) and (
             self._station._open_lens_view(channel) is LensView.MAIN
         ):
-            return "shows its fixed lens alone; zoom needs another lens view"
+            return (
+                ZoomRefusal.FIXED_LENS_VIEW,
+                "shows its fixed lens alone; zoom needs another lens view",
+            )
         return None
 
-    def _dual_view_refusal(self, device_sn: str, channel: int) -> str | None:
-        """The dual-view refusal of :meth:`_zoom_view_refusal`. A product with a view-mode
+    def _dual_view_refusal(self, device_sn: str, channel: int) -> tuple[ZoomRefusal, str] | None:
+        """The dual-view refusal of :meth:`_zoom_refusal`. A product with a view-mode
         gate (:func:`~..devices.ptz.zoom_view_gate`) reads that setting through its own
         read rule: refused in dual view and when it reports a value the rule cannot read
         (fail closed). A view mode the camera has not reported reads as not dual, as in
@@ -461,7 +483,7 @@ class StationPtz:
         if gate is None:
             if zooms_in_dual_view(code) or json_int(params.get(VIEW_MODE_PARAM)) != DUAL_VIEW:
                 return None
-            return "is in dual view; zoom needs single"
+            return _IN_DUAL_VIEW
         found = self._gate_read(device_sn, gate)
         if found is None:
             return None
@@ -471,10 +493,11 @@ class StationPtz:
             return None
         value = setting.decode(raw, params)
         if value is None:
-            return f"reports a {gate} the library cannot read; zoom needs single view"
-        return (
-            "is in dual view; zoom needs single" if str(value) == DUAL_VIEW_VALUES[gate] else None
-        )
+            return (
+                ZoomRefusal.UNREADABLE_VIEW_MODE,
+                f"reports a {gate} the library cannot read; zoom needs single view",
+            )
+        return _IN_DUAL_VIEW if str(value) == DUAL_VIEW_VALUES[gate] else None
 
     def is_capturing(self, device_sn: str) -> bool:
         """See :meth:`Station.is_capturing`."""
