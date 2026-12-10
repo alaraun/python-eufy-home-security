@@ -52,6 +52,7 @@ async def fake() -> AsyncIterator[FakeRtcStation]:
 def fast_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rtc_session_mod, "LOSS_DELAY", 0.05)
     monkeypatch.setattr(rtc_session_mod, "REINIT_DELAY", 0.05)
+    monkeypatch.setattr(rtc_session_mod, "RESTART_DELAY", 0.05)
 
 
 @pytest.fixture
@@ -289,7 +290,7 @@ async def test_a_hang_up_fails_a_waiting_command_before_the_reconnect_wait(
     fake.hang_up()
 
     with pytest.raises(StationUnreachableError):
-        async with asyncio.timeout(rtc_session_mod.LOSS_DELAY / 2):
+        async with asyncio.timeout(rtc_session_mod.RESTART_DELAY / 2):
             await task
 
 

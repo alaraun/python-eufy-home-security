@@ -112,6 +112,38 @@ async def test_iteration_ends_after_close_and_a_failing_hangup_is_not_raised() -
         await anext(live)
 
 
+@pytest.mark.parametrize("before", ["open", "closed", "failed"])
+async def test_an_aborted_stream_raises_the_error_next_and_stops_once(before: str) -> None:
+    """Abort hands its error to the reader (queued frames dropped) and closes; a stream
+    that failed unread keeps its own error and still counts as aborted (no stop of its
+    own ran yet); on a stream already closed it only closes."""
+    client, device = pair()
+    stop = Stops()
+    live = stream(client, stop)
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+    await asyncio.sleep(0.05)
+    if before == "closed":
+        await live.aclose()
+    elif before == "failed":
+        await device.close()
+        await asyncio.sleep(0.05)
+        assert live.closed  # failed, not yet read nor stopped
+        assert stop.count == 0
+    await live.abort(CommunicationError("hung up"))
+    assert live.aborted is (before != "closed")
+    assert live.closed
+    assert client.closed
+    assert stop.count == 1
+    if before == "closed":
+        with pytest.raises(StopAsyncIteration):
+            await anext(live)
+    else:
+        with pytest.raises(CommunicationError) as caught:
+            await anext(live)
+        assert str(caught.value) == ("hung up" if before == "open" else "RTC media connection lost")
+
+
 async def test_no_media_within_the_first_frame_wait_is_a_timeout() -> None:
     client, _device = pair()
     stop = Stops()

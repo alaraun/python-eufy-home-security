@@ -2407,7 +2407,16 @@ a HomeBase 3 or T8025 whose handler sends its open and stop on the WebRTC live c
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
-the client's close ends it, no live stop sent). Grade and refusal are one decision:
+the client's close ends it, no live stop sent). A live call the station's signaling
+refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
+other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs
+up every call of that login; the next open logs the signaling in again first, at most
+once per 9 s, so reopen after either error as after a lost connection. That open can take
+up to about 18 s longer (a 9 s wait, then one login of at most 9 s; the station's other
+live opens wait behind it), so a timeout around `async_open_live` leaves room for it; a
+re-login that fails raises its failure to that open (`DeviceTimeoutError`,
+`SignalingError`, `ProtocolError`, or `OSError` when its socket cannot open), and the next
+open signs in anew. Grade and refusal are one decision:
 wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on

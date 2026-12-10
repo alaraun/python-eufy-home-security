@@ -2,16 +2,18 @@
 
 :class:`FakeRtcServer` answers on UDP and TCP on 127.0.0.1 as eufy's signaling server
 and a station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401
-challenge carrying the public half of an RSA-1024 key made for the test process, the
-key exchange and the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record)
-then the device's 200 (a synthetic ``sdp_info``, optional ``request_id`` and
+challenge carrying the public half of an RSA-1024 key made for the test process, the key
+exchange and the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then
+the device's 200 (a synthetic ``sdp_info``, optional ``request_id`` and
 ``transport_caps``), after which it trickles the device's ``file_candidate`` INFOs until
 the client acknowledges them and acknowledges the client's. Its crypto is the real one,
-so every attachment the client sends is decrypted and recorded (:attr:`received`). It
-takes the client's CALL, INFO, ACK, HANGUP and MESSAGE answer only with the header fields
-a station expects (a private CALL's mode, INFO sub_id 1, an ACK's or HANGUP's sub_id that
-of its CALL, a MESSAGE answer from the socket the request reached); any other form is
-recorded in :attr:`~FakeRtcServer.refused` and not acted on.
+so every attachment the client sends is decrypted and recorded (:attr:`received`);
+:meth:`~FakeRtcServer.open_call_ports` names the private CALLs whose client socket is
+still open (a private call ends with no HANGUP). It takes the client's CALL, INFO, ACK,
+HANGUP and MESSAGE answer only with the header fields a station expects (a private
+CALL's mode, INFO sub_id 1, an ACK's or HANGUP's sub_id that of its CALL, a MESSAGE
+answer from the socket the request reached); any other form is recorded in
+:attr:`~FakeRtcServer.refused` and not acted on.
 
 :meth:`FakeRtcServer.ice_factory` gives the session an in-memory ICE connection
 (:class:`PipeIce`) that connects only with the credentials of both ``sdp_info`` and after
@@ -45,6 +47,7 @@ import contextlib
 import functools
 import json
 import os
+import socket
 import struct
 import time
 from dataclasses import dataclass, field
@@ -156,6 +159,8 @@ class Received:
     addr: tuple[str, int]
     via: str = "udp"
     payload: dict[str, Any] | None = None
+    at: float = field(default_factory=time.monotonic)
+    """When it arrived (``time.monotonic``, the clock of asyncio's default event loop)."""
 
 
 class PipeIce:
@@ -380,6 +385,22 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             for r in self.of_type(MessageType.CALL)
             if not r.header.is_response
         ]
+
+    def open_call_ports(self) -> list[int]:
+        """The client ports of the private CALLs received over UDP whose socket is still
+        bound, in order; a call the client ended (locally, no HANGUP) has none."""
+        ports = []
+        for item in self.of_type(MessageType.CALL):
+            if item.header.is_response or item.via != "udp":
+                continue
+            if not CallBody.decode(item.body).uuid:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                try:
+                    probe.bind(("0.0.0.0", item.addr[1]))  # noqa: S104 - the client's bind
+                except OSError:
+                    ports.append(item.addr[1])
+        return ports
 
     def hang_up(self) -> None:
         """The station hangs up the last call."""

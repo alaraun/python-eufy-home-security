@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
+from eufy_home_security.exceptions import DeviceTimeoutError, ProtocolError, SignalingError
+from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc.client import Call
 from eufy_home_security.rtc.codec import CallKind
 from eufy_home_security.rtc.config import QuickLogin
-from eufy_home_security.rtc.failover import CallFailover, ConnectStep, note_answer
+from eufy_home_security.rtc.failover import CallFailover, ConnectStep, note_answer, relogin_due
 from eufy_home_security.rtc.sdp import SdpInfo
 
 FIRST, SECOND = "192.0.2.1", "192.0.2.2"
@@ -94,3 +98,186 @@ async def test_a_call_of_any_kind_moves_to_the_next_server_without_a_100(
     assert signaling.hung_up == [calls[0]]
     assert steps == [ConnectStep.LOGIN, ConnectStep.CALL]
     assert failover.servers.failed == 1
+
+
+# ── re-login after a 480 ─────────────────────────────────────────────────────
+
+
+def test_the_relogin_pace_is_the_apps() -> None:
+    assert failover_mod.RELOGIN_INTERVAL == 9.0
+    assert failover_mod.RELOGIN_WAIT == 9.0
+    assert relogin_due(None, 0.0)
+    assert relogin_due(100.0, 109.0)
+    assert not relogin_due(100.0, 108.99)
+
+
+class Relogins:
+    """A signaling client that records each login (loop time, address, client number) and
+    answers per ``outcomes`` (``ok``, ``refused``, ``silent``), then ``ok``."""
+
+    def __init__(self, log: list[tuple[float, str, int]], number: int, outcomes: list[str]) -> None:
+        self.server = FIRST if number == 0 else "198.51.100.1"
+        self.discovered: tuple[str, ...] = ()
+        self._log = log
+        self.number = number
+        self._outcomes = outcomes
+
+    async def call(
+        self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
+    ) -> Call:
+        raise AssertionError("no CALL in a re-login")
+
+    def hangup(self, call: Call) -> None:
+        raise AssertionError("no hang-up in a re-login")
+
+    async def discover(self) -> str:
+        raise AssertionError("no DISCOVER in a re-login")
+
+    async def switch_server(self, address: str) -> QuickLogin:
+        self._log.append((asyncio.get_running_loop().time(), address, self.number))
+        outcome = self._outcomes.pop(0) if self._outcomes else "ok"
+        if outcome == "refused":
+            raise SignalingError("refused")
+        if outcome == "silent":
+            await asyncio.sleep(60)
+        self.server = address
+        return QuickLogin("k" * 16, "c" * 32, address, 0.0)
+
+
+@pytest.fixture
+def short_relogin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(failover_mod, "RELOGIN_INTERVAL", 0.3)
+    monkeypatch.setattr(failover_mod, "RELOGIN_WAIT", 0.2)
+
+
+async def relogin_run(
+    outcomes: list[str],
+    *,
+    twice: bool = False,
+    on_failed: Callable[[Exception], None] | None = None,
+) -> tuple[list[tuple[float, str, int]], list[float], list[Relogins]]:
+    """Two 480s in a row when ``twice``: the second within the interval of the first."""
+    log: list[tuple[float, str, int]] = []
+    clients = [Relogins(log, 0, outcomes)]
+    renewed: list[float] = []
+
+    async def renew() -> Relogins:
+        renewed.append(asyncio.get_running_loop().time())
+        clients.append(Relogins(log, len(clients), outcomes))
+        return clients[-1]
+
+    failover = CallFailover("198.51.100.1", log_name="station")
+    async with asyncio.timeout(5):
+        got = await failover.relogin(clients[0], renew, on_failed=on_failed)
+        if twice:
+            got = await failover.relogin(got, renew, on_failed=on_failed)
+    assert got is clients[-1]
+    return log, renewed, clients
+
+
+async def test_a_relogin_logs_in_again_at_once_on_the_same_client(short_relogin: None) -> None:
+    began = asyncio.get_running_loop().time()
+    log, renewed, _ = await relogin_run([])
+    assert [(address, n) for _, address, n in log] == [(FIRST, 0)]
+    assert log[0][0] - began < 0.1
+    assert renewed == []
+
+
+async def test_a_second_relogin_within_the_interval_resets_after_the_wait(
+    short_relogin: None,
+) -> None:
+    log, renewed, _ = await relogin_run([], twice=True)
+    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1)]
+    assert len(renewed) == 1
+    assert renewed[0] - log[0][0] >= failover_mod.RELOGIN_WAIT - 0.01  # skipped, then reset
+    assert log[1][0] >= renewed[0]
+
+
+async def test_a_resets_login_starts_the_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A re-login refused at once is followed by a reset after the wait; a 480 right after
+    the reset falls within the interval of the reset's login, not of the first re-login."""
+    monkeypatch.setattr(failover_mod, "RELOGIN_INTERVAL", 0.3)
+    monkeypatch.setattr(failover_mod, "RELOGIN_WAIT", 0.35)
+    log, renewed, _ = await relogin_run(["refused"], twice=True)
+    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1), (FIRST, 2)]
+    assert len(renewed) == 2
+
+
+@pytest.mark.parametrize("outcome", ["refused", "silent"])
+async def test_a_failed_relogin_resets_and_a_failed_reset_repeats_at_the_wait(
+    short_relogin: None, outcome: str
+) -> None:
+    log, renewed, clients = await relogin_run([outcome, outcome])
+    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1), (FIRST, 2)]
+    assert len(renewed) == 2
+    wait = failover_mod.RELOGIN_WAIT - 0.01
+    assert renewed[0] - log[0][0] >= wait
+    assert renewed[1] - log[1][0] >= wait
+    assert clients[-1].server == FIRST
+
+
+async def test_a_relogin_that_times_out_resets_at_the_end_of_its_wait(short_relogin: None) -> None:
+    log, renewed, _ = await relogin_run(["silent"])
+    # the reset follows the unanswered re-login's own wait, not a second one
+    wait = failover_mod.RELOGIN_WAIT
+    assert wait - 0.01 <= renewed[0] - log[0][0] < 1.5 * wait
+
+
+@pytest.mark.parametrize("exc", [ProtocolError("garbled"), OSError("unreachable")])
+async def test_a_relogin_failing_on_the_wire_resets(
+    short_relogin: None, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    real = Relogins.switch_server
+    raised: list[Exception] = []
+
+    async def failing_once(self: Relogins, address: str) -> QuickLogin:
+        if not raised:
+            raised.append(exc)
+            raise exc
+        return await real(self, address)
+
+    monkeypatch.setattr(Relogins, "switch_server", failing_once)
+    log, renewed, _ = await relogin_run([])
+    assert raised == [exc]
+    assert len(renewed) == 1
+    assert [(address, n) for _, address, n in log] == [(FIRST, 1)]
+
+
+async def test_each_failed_relogin_is_reported(short_relogin: None) -> None:
+    failed: list[Exception] = []
+    log, _, _ = await relogin_run(["refused", "silent"], on_failed=failed.append)
+    assert len(log) == 3
+    assert [type(e) for e in failed] == [SignalingError, DeviceTimeoutError]
+    assert "no answer within" in str(failed[1])
+
+
+async def test_a_failed_relogin_without_a_callback_logs_at_debug(
+    short_relogin: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=failover_mod.__name__)
+    await relogin_run(["refused"])
+    lines = [r for r in caplog.records if "RTC re-login after a 480 failed" in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.DEBUG]
+
+
+@pytest.mark.parametrize("resets", [1, 2])
+async def test_a_bounded_relogin_raises_the_last_resets_failure(
+    short_relogin: None, resets: int
+) -> None:
+    """With ``resets``, a re-login whose logins all fail raises the last reset's failure
+    after that many resets; each failure before it is handed on."""
+    log: list[tuple[float, str, int]] = []
+    outcomes = ["refused"] * resets + ["silent"]
+    clients = [Relogins(log, 0, outcomes)]
+
+    async def renew() -> Relogins:
+        clients.append(Relogins(log, len(clients), outcomes))
+        return clients[-1]
+
+    failed: list[Exception] = []
+    failover = CallFailover("198.51.100.1", log_name="station")
+    async with asyncio.timeout(5):
+        with pytest.raises(DeviceTimeoutError, match="no answer within"):
+            await failover.relogin(clients[0], renew, resets=resets, on_failed=failed.append)
+    assert [n for _, _, n in log] == list(range(resets + 1))  # at once, then each reset
+    assert [type(e) for e in failed] == [SignalingError] * resets

@@ -3,10 +3,11 @@
 :class:`CallFailover` holds a station's :class:`~.servers.ServerPool` and places a CALL of
 any kind (the data call of :class:`~.session.RtcSession`, the live call of
 :class:`~.live_call.RtcLiveOpener`): while the call's server sends no 100 it acts as the
-pool decides (keep waiting, or hang the CALL up and place it anew on another server or
-after DISCOVER again), and it notes how the call was answered. The eufy app takes this
-step for the data and the media call kinds alike (declared, eufy app). See
-``docs/protocol/rtc-signaling.md`` § Server failover.
+pool decides (keep waiting, or end the CALL and place it anew on another server or
+after DISCOVER again), and it notes how the call was answered. After a CALL refused with
+480 it logs the client in again at the eufy app's pace (:meth:`CallFailover.relogin`). The
+eufy app takes these steps for the data and the media call kinds alike (declared, eufy
+app). See ``docs/protocol/rtc-signaling.md`` § Server failover and § Session.
 """
 
 from __future__ import annotations
@@ -14,11 +15,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from enum import StrEnum
-from typing import Any, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
-from ..exceptions import DeviceTimeoutError, SignalingError
+from ..exceptions import DeviceTimeoutError, ProtocolError, SignalingError
 from .client import Call
 from .codec import CallKind, ResponseCode
 from .config import QuickLogin, ServerInfo
@@ -26,6 +27,12 @@ from .sdp import SdpInfo
 from .servers import Decision, ServerPool
 
 _LOGGER = logging.getLogger(__name__)
+
+#: The least time between two re-logins of a station's signaling after a 480 (the eufy
+#: app skips a re-login that begins within 8 whole seconds of the last).
+RELOGIN_INTERVAL: Final = 9.0
+#: How long a re-login may take before the client is reset (a new socket, a login again).
+RELOGIN_WAIT: Final = 9.0
 
 
 class ConnectStep(StrEnum):
@@ -70,6 +77,8 @@ class CallFailover:
         self.servers = ServerPool()
         self._host = host
         self._log_name = log_name
+        self._relogin_at: float | None = None
+        """When the last re-login after a 480 began (the loop's clock)."""
 
     def add_discovered(self, signaling: FailoverSignaling) -> None:
         """Keep the servers the client's last DISCOVER answer named."""
@@ -174,6 +183,73 @@ class CallFailover:
         finally:
             note_answer(self.servers, call, loop.time())
 
+    async def relogin[S: FailoverSignaling](
+        self,
+        signaling: S,
+        renew: Callable[[], Awaitable[S]],
+        *,
+        resets: int | None = None,
+        on_failed: Callable[[Exception], None] | None = None,
+    ) -> S:
+        """Log in again after a CALL refused with 480, before the next CALL: on the same
+        server and socket at once, unless the station's last re-login began less than
+        :data:`RELOGIN_INTERVAL` ago. A skipped or failed re-login is followed, at
+        :data:`RELOGIN_WAIT` after it, by a reset: ``renew`` closes the client and returns a
+        new one on a new socket, which logs in to the same server; a failed reset is
+        repeated at the same pace, at most ``resets`` times (1 or more; None: until one
+        logs in). Each failed login is handed to ``on_failed`` (without it, logged at
+        DEBUG), except the last allowed reset's, which is raised
+        (:class:`~..exceptions.DeviceTimeoutError`, :class:`~..exceptions.SignalingError`,
+        :class:`~..exceptions.ProtocolError` or :class:`OSError`). Returns the client that
+        logged in; raises what ``renew`` raises."""
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        address = signaling.server
+        if relogin_due(self._relogin_at, began):
+            self._relogin_at = began
+            if (failure := await self._login_again(signaling, address)) is None:
+                return signaling
+            self._failed(failure, on_failed)
+        done = 0
+        while True:
+            await asyncio.sleep(max(0.0, began + RELOGIN_WAIT - loop.time()))
+            signaling = await renew()
+            began = self._relogin_at = loop.time()
+            if (failure := await self._login_again(signaling, address)) is None:
+                return signaling
+            done += 1
+            if resets is not None and done >= resets:
+                raise failure
+            self._failed(failure, on_failed)
+
+    async def _login_again(self, signaling: FailoverSignaling, address: str) -> Exception | None:
+        """One full login at ``address``, bounded by :data:`RELOGIN_WAIT`; its failure, or
+        None when it succeeded."""
+        try:
+            async with asyncio.timeout(RELOGIN_WAIT):
+                await signaling.switch_server(address)
+        except (DeviceTimeoutError, SignalingError, ProtocolError) as exc:
+            return exc
+        except TimeoutError:  # the wait above, before the OSError it is a subclass of
+            return DeviceTimeoutError(
+                f"RTC re-login after a 480 got no answer within {RELOGIN_WAIT:g} s"
+            )
+        except OSError as exc:
+            return exc
+        return None
+
+    def _failed(self, exc: Exception, on_failed: Callable[[Exception], None] | None) -> None:
+        if on_failed is not None:
+            on_failed(exc)
+        else:
+            _LOGGER.debug("%s: RTC re-login after a 480 failed: %r", self._log_name, exc)
+
+
+def relogin_due(last: float | None, now: float) -> bool:
+    """Whether a re-login may begin at ``now`` when the last began at ``last`` (None:
+    never): :data:`RELOGIN_INTERVAL` or more later."""
+    return last is None or now - last >= RELOGIN_INTERVAL
+
 
 def note_answer(servers: ServerPool, call: Call, now: float) -> None:
     """Tell ``servers`` how ``call`` was answered: its server's 100 shows the server alive
@@ -184,4 +260,12 @@ def note_answer(servers: ServerPool, call: Call, now: float) -> None:
         servers.answered()
 
 
-__all__ = ["CallFailover", "ConnectStep", "FailoverSignaling", "note_answer"]
+__all__ = [
+    "RELOGIN_INTERVAL",
+    "RELOGIN_WAIT",
+    "CallFailover",
+    "ConnectStep",
+    "FailoverSignaling",
+    "note_answer",
+    "relogin_due",
+]

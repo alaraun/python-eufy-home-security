@@ -3,14 +3,18 @@
 :class:`RtcLiveOpener` holds one station's signaling identity (its device-list entry,
 :class:`~.config.RtcConfig`): the first open logs in a :class:`~.client.SignalingClient`
 (quick login when the record is still good, else DISCOVER first), later opens share it,
-and it closes with the last stream. Each open places the camera's live call
-(:func:`~.media_call.open_media_call`) over the station's signaling servers with their
-failover (:class:`~.failover.CallFailover`, kept for the opener's life), sends the
-device's own live open on the call's command route
+and it closes with the last stream. A live CALL refused with 480 ends the other streams
+on that client (their calls are hung up, no live stop) and keeps the client for
+:data:`RELOGIN_IDLE`, and the next open logs it in again before its CALL
+(:meth:`~.failover.CallFailover.relogin`, with at most one reset), as the eufy app does.
+Each open places the camera's live call (:func:`~.media_call.open_media_call`) over the
+station's signaling servers with their failover (:class:`~.failover.CallFailover`, kept
+for the opener's life), sends the device's own live open on the call's command route
 (:class:`~.media_command.MediaCommands`) and returns the stream once the device answered
-it with success; closing the stream sends the device's live stop the same way, then hangs
-the call up. The open names the station's next message id, 1 to 255, then 1 again (per
-station, as the eufy app counts it). Declared (eufy app); not run against a device yet.
+it with success; closing the stream sends the device's live stop the same way, then
+hangs the call up. The open names the station's next message id, 1 to 255, then 1 again
+(per station, as the eufy app counts it). Declared (eufy app); not run against a device
+yet.
 """
 
 from __future__ import annotations
@@ -33,14 +37,15 @@ from ..devices.recipes import (
     close_live_stream_station,
     open_live_stream_nvr,
 )
-from ..exceptions import CommunicationError, UnsupportedError
+from ..exceptions import CallRefusedError, CommunicationError, UnsupportedError
 from ..p2p.messages import device_msg
 from ..p2p.session import CommandIdentity
 from ..p2p.xzyh import FrameType
 from .client import SignalingClient
+from .codec import ResponseCode
 from .config import QuickLogin, RtcConfig
 from .crypto import RtcSignalingCrypto
-from .failover import CallFailover
+from .failover import RELOGIN_INTERVAL, CallFailover
 from .ice import IceAgent, IceTransport, require_aioice
 from .live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from .media_call import MediaCall, open_media_call
@@ -54,6 +59,12 @@ STOP_TIMEOUT: Final = 5.0
 bound; the call is hung up either way)."""
 MAX_MSG_ID: Final = 255
 """The largest message id of a live open; the next one is 1."""
+RELOGIN_HANGUP: Final = "RTC live call hung up: the station refused a call on its login with 480"
+"""The error a stream ends with when a CALL on its client was refused with 480."""
+RELOGIN_IDLE: Final = RELOGIN_INTERVAL
+"""How long a client marked by a 480 stays open with no stream on it, for an open to log
+it in again, before it closes (library bound; no shorter than the re-login interval, so a
+sign-in after the close keeps the re-login pace)."""
 ENCRYPTING_STATIONS: Final = frozenset({"T8030", "T8025", "T8223", "T8224"})
 """Station product codes whose live calls carry the in-frame encryption whatever the
 firmware, as the eufy app's player decides it (declared, eufy app)."""
@@ -176,6 +187,15 @@ class RtcLiveOpener:
     :meth:`close` (run by the station's close) cancels the opens under way, ends the open
     streams without the live stop (their calls are hung up) and closes the signaling
     client; those opens and every later one raise :class:`~..exceptions.CommunicationError`.
+
+    A live CALL refused with 480 raises :class:`~..exceptions.CallRefusedError` to its
+    open and ends every other open stream on the same client with
+    :class:`~..exceptions.CommunicationError` (:data:`RELOGIN_HANGUP`; no live stop). The
+    client stays open; the next open ends the streams opened on it since, then logs it
+    in again before its CALL: at once, or with one reset at most
+    :data:`~.failover.RELOGIN_WAIT` later, whose failure that open raises (the client is
+    dropped, the open after it signs in). With no stream on it and no open for
+    :data:`RELOGIN_IDLE`, the client closes.
     """
 
     def __init__(
@@ -204,11 +224,15 @@ class RtcLiveOpener:
         self._lock = asyncio.Lock()
         self._client: SignalingClient | None = None
         self._lost = False
+        self._relogin = False
+        """A CALL on the client was refused with 480: log it in again before the next."""
         self._users = 0
+        self._idle: asyncio.TimerHandle | None = None
+        """Closes a client marked by a 480 that no stream uses (:data:`RELOGIN_IDLE`)."""
         self._msg_id = 0
         self._log_name = redact_serial(config.station_sn)
         self._failover = CallFailover(config.signaling_host, log_name=self._log_name)
-        self._streams: set[RtcLiveStream] = set()
+        self._streams: dict[RtcLiveStream, SignalingClient] = {}
         self._closing: set[asyncio.Task[None]] = set()
         self._opening: set[asyncio.Task[RtcLiveStream]] = set()
         self._closed = False
@@ -234,8 +258,9 @@ class RtcLiveOpener:
     ) -> RtcLiveStream:
         """Open the live view of the camera on ``channel``; ``open_command`` builds the
         open for a message id (:meth:`next_msg_id`), ``encrypted`` says whether the
-        station seals the frames. Raises what the login
-        (:class:`~..exceptions.SignalingError`, :class:`~..exceptions.DeviceTimeoutError`),
+        station seals the frames. Raises what the login or the re-login after a 480
+        (:class:`~..exceptions.SignalingError`, :class:`~..exceptions.DeviceTimeoutError`,
+        :class:`~..exceptions.ProtocolError`, :class:`OSError` for a socket),
         :func:`~.media_call.open_media_call` and :func:`start_live` raise;
         :class:`~..exceptions.MissingDependencyError` without the ``rtc`` extra;
         :class:`~..exceptions.CommunicationError` once :meth:`close` ran.
@@ -278,7 +303,7 @@ class RtcLiveOpener:
         def release() -> None:
             nonlocal released
             for stream in opened:
-                self._streams.discard(stream)
+                self._streams.pop(stream, None)
             if not released:
                 released = True
                 self._release(client)
@@ -304,13 +329,22 @@ class RtcLiveOpener:
                 first_frame_timeout=first_frame_timeout,
                 heartbeat_interval=self._heartbeat,
                 on_closed=release,
-                skip_stop=lambda: self._closed,
+                skip_stop=lambda: self._closed or any(s.aborted for s in opened),
             )
-        except BaseException:
-            release()
+        except BaseException as exc:
+            try:
+                if (
+                    isinstance(exc, CallRefusedError)
+                    and exc.code == ResponseCode.UNAVAILABLE
+                    and client is self._client
+                ):
+                    self._relogin = True
+                    await self._hang_up(client)
+            finally:
+                release()
             raise
         opened.append(stream)
-        self._streams.add(stream)
+        self._streams[stream] = client
         return stream
 
     async def _acquire(self) -> SignalingClient:
@@ -322,17 +356,62 @@ class RtcLiveOpener:
                 if client is not None:
                     await client.close()
                 client = await self._login()
-                self._client, self._lost = client, False
+                self._client, self._lost, self._relogin = client, False, False
+            elif self._relogin:
+                client = await self._log_in_again(client)
             self._users += 1
             return client
 
-    async def _login(self) -> SignalingClient:
+    async def _log_in_again(self, client: SignalingClient) -> SignalingClient:
+        """End the streams still on ``client``, then log it in again after a 480 at the
+        eufy app's pace with at most one reset; returns the client that logged in. A
+        failure (raised) or a cancel closes the client: the next open signs in anew. The
+        mark stays set until then, so a stream released meanwhile does not close the
+        client."""
+
+        async def renew() -> SignalingClient:
+            old, self._client, self._users = self._client, None, 0
+            if old is not None:
+                await old.close()
+            fresh = self._signaling()
+            self._client = fresh
+            await fresh.open()
+            return fresh
+
+        try:
+            await self._hang_up(client)
+            client = await self._failover.relogin(client, renew, resets=1)
+        except BaseException:
+            self._relogin = False
+            dropped, self._client, self._users = self._client, None, 0
+            if dropped is not None:
+                await dropped.close()
+            raise
+        self._relogin = False
+        client.start_ping()
+        return client
+
+    async def _hang_up(self, client: SignalingClient) -> None:
+        """End the open streams on ``client`` with :data:`RELOGIN_HANGUP`, without the
+        live stop (their calls are hung up)."""
+        streams = [stream for stream, on in self._streams.items() if on is client]
+        if streams:
+            _LOGGER.debug(
+                "%s: RTC live call refused with 480: %d other stream(s) end",
+                self._log_name,
+                len(streams),
+            )
+            await asyncio.gather(
+                *(stream.abort(CommunicationError(RELOGIN_HANGUP)) for stream in streams)
+            )
+
+    def _signaling(self) -> SignalingClient:
         extra: dict[str, Any] = {}
         if self._port is not None:
             extra["port"] = self._port
         if self._tcp_ports is not None:
             extra["tcp_ports"] = self._tcp_ports
-        client = SignalingClient(
+        return SignalingClient(
             self._config,
             crypto=self._crypto,
             rng=self._rng,
@@ -341,6 +420,9 @@ class RtcLiveOpener:
             on_lost=self._signaling_lost,
             **extra,
         )
+
+    async def _login(self) -> SignalingClient:
+        client = self._signaling()
         try:
             await client.open()
             record = self._quick_login
@@ -370,19 +452,41 @@ class RtcLiveOpener:
         if self._client is not client:
             return
         self._users -= 1
-        if self._users <= 0:
-            self._users = 0
-            self._client = None
-            task = asyncio.get_running_loop().create_task(client.close())
-            self._closing.add(task)
-            task.add_done_callback(self._closing.discard)
-            task.add_done_callback(_closed)
+        if self._users > 0:
+            return
+        self._users = 0
+        if self._relogin and not self._closed:  # a client to log in again stays, for a while
+            if self._idle is not None:
+                self._idle.cancel()
+            loop = asyncio.get_running_loop()
+            self._idle = loop.call_later(RELOGIN_IDLE, self._idle_close, client)
+            return
+        self._drop(client)
+
+    def _idle_close(self, client: SignalingClient) -> None:
+        """Close ``client``, marked by a 480, unless an open uses it or is logging it in
+        (the open then keeps or drops it)."""
+        self._idle = None
+        if client is self._client and self._users == 0 and not self._lock.locked():
+            self._relogin = False
+            self._drop(client)
+
+    def _drop(self, client: SignalingClient) -> None:
+        """Let ``client`` go and close it in a task (:meth:`close` waits for it)."""
+        self._client = None
+        task = asyncio.get_running_loop().create_task(client.close())
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        task.add_done_callback(_closed)
 
     async def close(self) -> None:
         """Cancel the opens under way, end the open streams (no live stop; their calls
         are hung up) and close the signaling client, waiting for every close
         (idempotent)."""
         self._closed = True
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
         opening = list(self._opening)
         for task in opening:
             task.cancel()
@@ -405,6 +509,7 @@ def _closed(task: asyncio.Task[None]) -> None:
 
 __all__ = [
     "ENCRYPTING_STATIONS",
+    "RELOGIN_HANGUP",
     "LiveCommand",
     "RtcLiveOpener",
     "rtc_open_command",
