@@ -94,6 +94,8 @@ from ...exceptions import (
     EndToEndEncryptedError,
     EufySecurityError,
     HandshakeError,
+    KeyRejectedCause,
+    KeyRejectedError,
     ProtocolError,
     StationUnreachableError,
     UnsupportedError,
@@ -102,9 +104,9 @@ from ...models import STATION_CHANNEL, E2EKey, E2EKeyType, GuardMode
 from ...recordings import RecordingRef
 from .._json import json_int
 from ..alarm import ALARM_FRAME_VALUES, AlarmFrame, decode_alarm_frame
-from ..clip import ClipWriter, MediaClip
+from ..clip import ClipWriter, MediaClip, SectionCallback
 from ..crypto import (
-    CONN_INIT_RSA_BLOB_LEN,
+    ConnInit,
     ecb_decrypt,
     frame_encryption,
     gcm_decrypt_broadcast,
@@ -182,7 +184,7 @@ from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
 from .core import _RECORDING_COMMANDS, Inbound, Matcher, _receipt_error, _rejection
 from .history import HistoryQueries
-from .link import LinkHost, LinkTuning, P2PLink, StationLink
+from .link import HeldKeys, LinkHost, LinkTuning, P2PLink, StationLink
 from .media_slot import MediaSlot, MediaWaits
 from .media_stream import MediaStream
 from .param_state import ParamOrigin, ParamState
@@ -191,6 +193,8 @@ from .wake import WakeBackoff
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from ...devices.model_settings import BatteryRead
 
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("p2p")
@@ -262,8 +266,9 @@ RECONNECT_BACKOFF = (5.0, 15.0, 60.0, 300.0)
 _KEY_FAILURES = (HandshakeError, CipherUnavailableError, CipherKeyMissingError)
 """Connect failures about the station's key: the station refused it, it cannot be used, or
 the cloud holds none. An on-demand station reports only these (a sleeping one is normal)."""
-MEDIA_LIVE_FIRST_FRAME_TIMEOUT = 20.0
-"""A battery camera takes about 2 to 2.5 s from the open to its first frame."""
+MEDIA_LIVE_FIRST_FRAME_TIMEOUT = 25.0
+"""A live open that shows no frame within this long has failed, as the eufy app's player
+fails it. A battery camera takes about 2 to 2.5 s from the open to its first frame."""
 WAKE_BACKOFF = (60.0, 300.0, 900.0)
 """Seconds a HomeBase camera's live open is refused after its 1st, 2nd, 3rd and later
 consecutive wake failure (:class:`CameraWakeError`); a stream that starts clears it."""
@@ -277,9 +282,20 @@ MIN_STATION_SESSIONS = 2
 """The smallest budget: the station session and the trigger-frame session (1 live stream)."""
 MEDIA_RECORDING_FIRST_FRAME_TIMEOUT = 10.0
 MEDIA_IDLE_TIMEOUT = 3.0
-"""A live stream or a 1025 playback that sent frames and then stays quiet this long has
-ended. A playback normally ends earlier, on the station's end-of-playback frame; this is
-the fallback (a lost end frame)."""
+"""A 1025 playback that sent frames and then stays quiet this long has ended. A playback
+normally ends earlier, on the station's end-of-playback frame; this is the fallback (a
+lost end frame)."""
+MEDIA_LIVE_WAIT = 3.0
+"""A live stream quiet this long after a frame is waiting for media: its held last frame
+is delivered and the stream stays open, as the eufy app's player shows its loading state
+then and keeps the stream."""
+MEDIA_LIVE_IDLE_TIMEOUT = MEDIA_LIVE_WAIT + 25.0
+"""A live stream that sent frames and then stays quiet this long has ended: the eufy
+app's player fails a live view 25 s after it began waiting (:data:`MEDIA_LIVE_WAIT`)."""
+MEDIA_STOP_RECEIPT_WAIT = 20.0
+"""The longest the session's next command waits for a live stop's (1004) receipt: the eufy
+app sends one command to a device at a time, each after the previous one's result, and
+waits 20 s for a result by default."""
 MEDIA_DOWNLOAD_IDLE_TIMEOUT = 15.0
 """A 1024 download that sent frames and then stays quiet this long has ended without its
 end-of-download frame: the eufy app fails a download after 15 s without progress. A
@@ -318,13 +334,11 @@ A differing ``file`` is counted in :attr:`StationSession.still_file_mismatches` 
 the reply is ignored (returned when off). A late reply to a timed-out request is
 matched to it by ``file``, or by order when the reply names none, and discarded
 (:data:`STILL_LATE_REPLY_WINDOW`)."""
-CONN_INIT_MIN_LEN = 4 + CONN_INIT_RSA_BLOB_LEN
-"""Smallest CONN_INIT payload that holds a key: the cipher id and the 128-byte RSA
-ciphertext (the ECIES form needs 133, and a HomeBase 3 pads it to 144)."""
 CONN_INIT_MAX_LEN = 4096
 """Largest CONN_INIT payload accepted. A real one is a few hundred bytes; a larger one
 (corrupt, or from whatever won the punch race on the LAN) is dropped before any of the
-handshake's decryption runs on the event loop."""
+handshake's decryption runs on the event loop, its shape logged. A shorter one is read at
+any length, as the eufy app reads it (docs/protocol/session-crypto.md)."""
 
 HISTORY_QUERY_TIMEOUT = 15.0
 """Seconds one station database query (a history page 10011, the event count 10013, an
@@ -532,6 +546,7 @@ class StationSession:
         lan_reply_blocked: bool = False,
         local_networks: Sequence[IPv4Network] | None = None,
         e2e_keys: E2EKeyProvider | None = None,
+        held_keys: HeldKeys | None = None,
         command_channel: int = STATION_CHANNEL,
         link_factory: Callable[[LinkHost], StationLink] | None = None,
     ) -> None:
@@ -554,6 +569,8 @@ class StationSession:
         # ConnectionChanged carries only their cause.
         # e2e_keys: the cloud cipher keys of end-to-end encrypted recordings (none: such
         # a recording fails naming its cipher).
+        # held_keys: the ECC keys the client already holds for the account, tried against
+        # a CONN_INIT reply the named cipher's key fails the tag check of (reported only).
         # link_factory: builds the link to the station from the session (None: P2P, from
         # the P2P arguments above; another link leaves them unused).
         self.serial = serial.strip()
@@ -600,6 +617,9 @@ class StationSession:
         self.channel_scopes: dict[int, Scope] = {}
         """Each channel's device scope, set by the owning station once it knows the
         kinds; only log lines use it, to name a parameter precisely."""
+        self.channel_battery_reads: dict[int, tuple[BatteryRead, ...]] = {}
+        """The parameters each channel's device gives its battery level in, set by the
+        owning station; only log lines use it, to show such a value in %."""
         self._storage: StorageInfo | None = None
         self._last_probe = 0.0
         """When a parameter read last succeeded (the probe schedule's only clock)."""
@@ -607,7 +627,9 @@ class StationSession:
         """Whether ConnectionChanged(connected=True) was emitted for this connection."""
         self._account_mismatch_reported = False
         """Whether AccountMismatch was emitted for this connection."""
-        self._outage_reported: set[tuple[DisconnectCause, type[EufySecurityError] | None]] = set()
+        self._outage_reported: set[
+            tuple[DisconnectCause, type[EufySecurityError] | None, KeyRejectedCause | None]
+        ] = set()
         """The (cause, error type) pairs already reported since the last connected=True."""
         self._last_error: EufySecurityError | None = None
         self._wake_backoff = WakeBackoff()
@@ -660,6 +682,7 @@ class StationSession:
                 connect_path=connect_path,
                 lan_reply_blocked=lan_reply_blocked,
                 local_networks=local_networks,
+                held_keys=held_keys,
                 health=self._health,
                 throttle=self._throttle,
                 log_name=self._log_name,
@@ -700,6 +723,14 @@ class StationSession:
     def video_codec(self, channel: int) -> VideoCodec | None:
         """The codec the latest keyframe picture of ``channel`` showed; None before any."""
         return self._media_counters.codecs_by_channel.get(channel)
+
+    @property
+    def rejected_conn_init(self) -> ConnInit | None:
+        """The last ECIES CONN_INIT reply of the station that the re-fetched key failed the
+        tag check of (public bytes, see :attr:`P2PLink.rejected_conn_init`); None before
+        one and on a link other than P2P. What :meth:`EufySecurity.async_account_report`
+        checks the owner's swept cipher table against."""
+        return None if self._p2p_link is None else self._p2p_link.rejected_conn_init
 
     @property
     def static_key_session(self) -> bool:
@@ -969,6 +1000,13 @@ class StationSession:
         return self._param_state.add_dump_listener(callback)
 
     @property
+    def account_id(self) -> str:
+        """The station owner's user id the session's commands name. Raises
+        :class:`CommunicationError` before the credentials are loaded (:meth:`async_connect`
+        loads them)."""
+        return self._require_creds().account_id
+
+    @property
     def user_name(self) -> str:
         """The account's name the session's credentials carry (the eufy app sends its
         nickname in a command's ``user_name``). Raises :class:`CommunicationError` before
@@ -1065,6 +1103,8 @@ class StationSession:
             media_slot_channel=self.media_slot_channel,
             conn_init_version=link.conn_init_version,
             cipher_id=link.cipher_id,
+            conn_init_reply=link.conn_init_reply,
+            key_probe=link.key_probe,
             static_key_session=self.static_key_session,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
@@ -1074,6 +1114,7 @@ class StationSession:
             device_pings_received=self._health.device_pings,
             device_pings_answered=self._health.device_ping_answers,
             device_ping_answers_failed=self._health.device_ping_failures,
+            rtc=link.rtc,
         )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -2636,7 +2677,12 @@ class StationSession:
 
     def _param(self, param_id: int, channel: int) -> ParamInfo:
         """What ``param_id`` means on ``channel``, for a log line."""
-        return param_info(param_id, channel, self.channel_scopes.get(channel))
+        return param_info(
+            param_id,
+            channel,
+            self.channel_scopes.get(channel),
+            battery=self.channel_battery_reads.get(channel, ()),
+        )
 
     @contextlib.asynccontextmanager
     async def _op(self, label: str, *, use: bool = True) -> AsyncIterator[None]:
@@ -2656,6 +2702,7 @@ class StationSession:
             # idle while it is still working.
             if use:
                 self._last_used = time.monotonic()
+                await self._media_slot.stop_settled()
             try:
                 yield
             finally:
@@ -2798,6 +2845,7 @@ class StationSession:
             lan_reply_blocked=p2p._lan_reply_blocked,
             local_networks=p2p._local_networks,
             e2e_keys=self._e2e_keys,
+            held_keys=p2p._held_keys,
             command_channel=self._command_channel,
         )
         short._e2e_cipher_keys = self._e2e_cipher_keys
@@ -2879,6 +2927,8 @@ class StationSession:
             drain_gap=MEDIA_DRAIN_GAP,
             drain_max=MEDIA_DRAIN_MAX,
             wake_backoff=WAKE_BACKOFF,
+            live_wait=MEDIA_LIVE_WAIT,
+            stop_receipt_wait=MEDIA_STOP_RECEIPT_WAIT,
         )
 
     async def async_open_live(
@@ -2905,7 +2955,11 @@ class StationSession:
         session to free, for at most ``first_frame_timeout``. A standalone device
         keeps one stream: while it is open this raises :class:`CommunicationError`,
         or with ``wait`` waits for it to close. Timeouts default to
-        :data:`MEDIA_LIVE_FIRST_FRAME_TIMEOUT` and :data:`MEDIA_IDLE_TIMEOUT`.
+        :data:`MEDIA_LIVE_FIRST_FRAME_TIMEOUT` and :data:`MEDIA_LIVE_IDLE_TIMEOUT`; a
+        stream quiet for :data:`MEDIA_LIVE_WAIT` delivers its held frame and stays open
+        (:attr:`~.media_stream.MediaStream.stalls`). The stop goes out when the stream
+        closes, and the session's next command waits for its receipt, at most
+        :data:`MEDIA_STOP_RECEIPT_WAIT`.
 
         ``live_open`` is the open the device's handler sends
         (:func:`~...devices.live_open.library_live_open`; :meth:`~...station.Station.async_open_live`
@@ -2914,21 +2968,30 @@ class StationSession:
         without ``extValue``), or the station open below
         (:data:`~...devices.live_open.STATION_OPENS`, with their ``mValue5``), and a bare
         1004 stop.
-        A HomeBase 3's camera gets the app's T8030 1003 in a command object and a
-        1004 command object naming the channel; a camera behind any other station
-        (a HomeBase 2) the camera handlers' 1003 without the T8030 fields
-        (:func:`~...devices.recipes.open_live_stream_station`) and a bare 1004 carrying
-        the channel. A 1700 ``live_open`` behind a station goes on this session with the
-        camera's channel in the frame header (subheader byte 4 is 0 without
-        ``extValue``) and gets no 1139 ping; its stop is ``live_stop``
-        (:func:`~...devices.live_open.live_stop`), else the station's stop above. A
-        non-zero receipt to a 1700 open fails the stream at once
-        (:class:`CommandRejectedError`, :class:`CameraWakeError` for a wake failure).
+        A HomeBase 3's camera gets the app's T8030 1003 in a command object; a camera
+        behind any other station (a HomeBase 2) the camera handlers' 1003 without the
+        T8030 fields (:func:`~...devices.recipes.open_live_stream_station`). Behind a
+        station every open's stop is ``live_stop``
+        (:func:`~...devices.live_open.live_stop`): a 1004 command object naming the
+        channel, or a bare 1004 carrying the channel; without one, the former to a
+        HomeBase 3 and the latter elsewhere. A 1700 ``live_open`` behind a station goes
+        on this session with the camera's channel in the frame header (subheader byte 4
+        is 0 without ``extValue``) and gets no 1139 ping. A non-zero receipt to a 1700
+        open fails the stream at once (:class:`CommandRejectedError`,
+        :class:`CameraWakeError` for a wake failure).
+
+        A bare 1003 ``live_open`` (:attr:`~...devices.live_open.LiveOpen.BARE`) sends a
+        1003 frame whose body is the channel (u32le), the stream key and a NUL, or the
+        channel alone for a key of another length than an RSA modulus
+        (:meth:`~...devices.recipes.Recipe.plaintext`). A standalone device gets channel 0
+        and a bare 1004 stop of four zero bytes; behind a station it goes on this session
+        with the camera's channel and stops as ``live_stop`` says. A non-zero receipt
+        fails it at once, as for a 1700 open.
 
         A multi-camera ``live_open`` (:data:`~...devices.live_open.NVR_OPENS`) sends the
         handler's 1350/1003 for ``live_view`` (:mod:`~...devices.live_view`; default: the
         fixed lens alone), with the view fields only to a HomeBase 3, as the app's
-        player does; behind a station its stop is ``live_stop``, as for a 1700 open.
+        player does.
 
         ``media_key`` is the key pair the open offers (its ``key`` field): RSA, or ECC,
         which the app offers a device whose param 1103 is 128 or more
@@ -2939,7 +3002,7 @@ class StationSession:
         return await self._media_slot.open_live(
             channel,
             first_frame_timeout=_or(first_frame_timeout, MEDIA_LIVE_FIRST_FRAME_TIMEOUT),
-            idle_timeout=_or(idle_timeout, MEDIA_IDLE_TIMEOUT),
+            idle_timeout=_or(idle_timeout, MEDIA_LIVE_IDLE_TIMEOUT),
             wait=wait,
             live_open=live_open,
             live_stop=live_stop,
@@ -2956,6 +3019,7 @@ class StationSession:
         first_frame_timeout: float | None = None,
         wait: bool = True,
         e2e_key: E2EKey | None = None,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Play a stored recording to its end and mux it into one MPEG-TS clip.
 
@@ -2973,7 +3037,11 @@ class StationSession:
         :data:`MEDIA_DOWNLOAD_IDLE_TIMEOUT` without data; the clip's ``end_frame`` says
         which (:attr:`~..clip.MediaClip.incomplete_reason`).
 
-        ``write`` receives the muxed bytes in order (see :mod:`~..clip`). Raises what
+        ``write`` receives the muxed bytes in order (see :mod:`~..clip`). A recording
+        whose video codec changes midway is cut there (``ended_early``) unless
+        ``on_section`` is passed: then it goes on as a new section of the clip, a transport
+        stream of its own, and ``on_section`` is awaited with each section
+        (:class:`~..clip.ClipSection`) before its first byte. Raises what
         :meth:`async_open_recording` raises, and :class:`DeviceTimeoutError` when the
         recording ends before a keyframe; bytes already written stay written. A
         standalone device raises :class:`UnsupportedError` before anything is sent.
@@ -2987,6 +3055,7 @@ class StationSession:
             first_frame_timeout=_or(first_frame_timeout, MEDIA_RECORDING_FIRST_FRAME_TIMEOUT),
             wait=wait,
             e2e_key=e2e_key,
+            on_section=on_section,
         )
 
     async def async_play_recording(
@@ -2999,6 +3068,7 @@ class StationSession:
         wait: bool = True,
         realtime: bool = True,
         e2e_key: E2EKey | None = None,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Play a stored recording for a viewer: MPEG-TS into ``write`` as it arrives.
 
@@ -3013,8 +3083,9 @@ class StationSession:
         sent the whole recording (a station sends faster than realtime), even while
         frames read ahead are still being written. To stop early, cancel the call: the extra session
         closes, which is the only thing that stops a playback. Raises what
-        :meth:`async_download_recording` raises; ``e2e_key`` is as for
-        :meth:`async_open_recording`.
+        :meth:`async_download_recording` raises; ``e2e_key`` and ``on_section`` are as
+        for :meth:`async_download_recording` (with it a codec change goes on as a new
+        section).
         """
         self._require_media("a recording's playback")
         return await self._budget.play_recording(
@@ -3025,6 +3096,7 @@ class StationSession:
             wait=wait,
             realtime=realtime,
             e2e_key=e2e_key,
+            on_section=on_section,
         )
 
     def _send_native_recording(
@@ -3231,7 +3303,12 @@ class StationSession:
             self._last_error_name = type(error).__name__
         # An error the owner delivers as a CloudProblem is not delivered twice.
         shown = None if self._cloud_problems_reported and CloudProblem.covers(error) else error
-        key = (cause, type(shown) if shown is not None else None)
+        # A key rejection with another finding (KeyRejectedCause) is reported again.
+        key = (
+            cause,
+            type(shown) if shown is not None else None,
+            shown.cause if isinstance(shown, KeyRejectedError) else None,
+        )
         if key in self._outage_reported:
             return
         self._outage_reported.add(key)
@@ -3360,6 +3437,7 @@ class StationSession:
         receipt = inbound.receipt()
         if receipt is not None:
             self._note_receipt(inbound, receipt)
+            self._media_slot.take_stop_receipt(inbound)
             if receipt in CAMERA_WAKE_CODES and self._media_slot.take_wake_failure(
                 stream, inbound, receipt
             ):
@@ -3972,7 +4050,6 @@ class StationSession:
             discovery_timeout=DISCOVERY_TIMEOUT,
             discovery_retry_delay=DISCOVERY_RETRY_DELAY,
             handshake_timeout=HANDSHAKE_TIMEOUT,
-            conn_init_min_len=CONN_INIT_MIN_LEN,
             conn_init_max_len=CONN_INIT_MAX_LEN,
             rsa_result_window=RSA_RESULT_WINDOW,
         )
@@ -4055,6 +4132,12 @@ class StationSession:
         """The P2P link's latest RSA result slot (:meth:`~.link.P2PLink._send_request`);
         0 on another link, which has none."""
         return 0 if self._p2p_link is None else self._p2p_link._result_slot
+
+    def _forget_result_due(self, frame_type: int, slot: int) -> None:
+        """Stop awaiting the RSA result of the send under ``slot``
+        (:meth:`~.link.P2PLink.forget_result_due`); nothing on another link."""
+        if self._p2p_link is not None:
+            self._p2p_link.forget_result_due(frame_type, slot)
 
     def _prepare_connect(self) -> None:
         """Before each link connect: end the old connection's requests and media clock."""

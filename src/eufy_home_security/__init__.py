@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         StationRefreshStatus,
     )
     from .detection_delivery import DetectionDelivery, DetectionDeliveryReport
+    from .devices.chimes import MiniBaseChime
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import (
         GarageAction,
@@ -73,6 +74,14 @@ if TYPE_CHECKING:
     )
     from .devices.settings import MODE_ACTION_ALARM_AFFECTING, MODE_ACTION_LABELS, SettingUnit
     from .devices.station_config_support import ModeTableStorage, StationFeature
+    from .devices.talkback import (
+        P2P_FORMAT,
+        Talkback,
+        TalkbackCodec,
+        TalkbackDuplex,
+        TalkbackFormat,
+        TalkbackRoute,
+    )
     from .diagnostics import AccountReport
     from .events import (
         AccountMismatch,
@@ -104,6 +113,8 @@ if TYPE_CHECKING:
         MqttConnectionChanged,
         ParamChanged,
         PresetsChanged,
+        ProductLine,
+        ProductLineMeanings,
         PushChanged,
         PushMessageType,
         PushPictureSource,
@@ -121,6 +132,7 @@ if TYPE_CHECKING:
         CallRefusedError,
         CameraWakeError,
         CaptureStoppedError,
+        ChimeLimitError,
         CipherKeyMissingError,
         CipherUnavailableError,
         CipherUnusableError,
@@ -143,6 +155,7 @@ if TYPE_CHECKING:
         HandshakeError,
         InviteCodeError,
         KeyExchangeRefusedError,
+        KeyRejectedCause,
         KeyRejectedError,
         LiveStreamLimitError,
         LockNotMovedError,
@@ -175,6 +188,7 @@ if TYPE_CHECKING:
         StationUnreachableError,
         StillNotWrittenError,
         StorageError,
+        UnsupportedConnInitError,
         UnsupportedError,
         VideoEncryptedPictureError,
     )
@@ -207,7 +221,14 @@ if TYPE_CHECKING:
         ResizePolicy,
         StreamBroadcast,
     )
-    from .p2p.clip import CLIP_CONTENT_TYPE, ClipWriter, IncompleteReason, MediaClip
+    from .p2p.clip import (
+        CLIP_CONTENT_TYPE,
+        ClipSection,
+        ClipWriter,
+        IncompleteReason,
+        MediaClip,
+        SectionCallback,
+    )
     from .p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
     from .p2p.media import MediaKeyType, Still, StillFormat, VideoCodec, picture_codec
     from .p2p.messages import SOUND_ALARM_SECONDS
@@ -219,7 +240,8 @@ if TYPE_CHECKING:
         STATION_SESSION_LIMIT,
         CommandOutcome,
     )
-    from .p2p.session.stats import SessionStats
+    from .p2p.session.media_stream import LiveStream
+    from .p2p.session.stats import ConnInitShape, KeyProbe, SessionStats
     from .p2p.station_config_codecs import Schedule, ScheduleSlot, Weekday
     from .p2p.storage_info import DiskInfo, EmmcInfo, MediumState, StorageInfo, StorageMedium
     from .recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
@@ -297,6 +319,7 @@ _EXPORTS: dict[str, str] = {
         ("GarageAction", "GarageDoor", "GarageDoorSource", "GarageDoorState"), "devices.garage"
     ),
     **dict.fromkeys(("Light", "LightBrightness", "LightColorTemperature"), "devices.lights"),
+    "MiniBaseChime": "devices.chimes",
     **dict.fromkeys(("LockReading", "LockState", "LockStateSource"), "devices.locks"),
     **dict.fromkeys(
         (
@@ -324,6 +347,17 @@ _EXPORTS: dict[str, str] = {
     ),
     **dict.fromkeys(("ModeTableStorage", "StationFeature"), "devices.station_config_support"),
     **dict.fromkeys(
+        (
+            "P2P_FORMAT",
+            "Talkback",
+            "TalkbackCodec",
+            "TalkbackDuplex",
+            "TalkbackFormat",
+            "TalkbackRoute",
+        ),
+        "devices.talkback",
+    ),
+    **dict.fromkeys(
         ("MAX_PRESET_SLOTS", "MAX_ZOOM", "MIN_ZOOM", "PanTilt", "PresetPosition", "PtzAction"),
         "devices.recipes",
     ),
@@ -340,7 +374,15 @@ _EXPORTS: dict[str, str] = {
         "p2p.broadcast",
     ),
     **dict.fromkeys(
-        ("CLIP_CONTENT_TYPE", "ClipWriter", "IncompleteReason", "MediaClip"), "p2p.clip"
+        (
+            "CLIP_CONTENT_TYPE",
+            "ClipSection",
+            "ClipWriter",
+            "IncompleteReason",
+            "MediaClip",
+            "SectionCallback",
+        ),
+        "p2p.clip",
     ),
     **dict.fromkeys(("SETTLE_STANDALONE", "SETTLE_STATION"), "p2p.encoder"),
     "SOUND_ALARM_SECONDS": "p2p.messages",
@@ -378,6 +420,8 @@ _EXPORTS: dict[str, str] = {
             "MqttConnectionChanged",
             "ParamChanged",
             "PresetsChanged",
+            "ProductLine",
+            "ProductLineMeanings",
             "PushChanged",
             "PushMessageType",
             "PushPictureSource",
@@ -395,6 +439,7 @@ _EXPORTS: dict[str, str] = {
             "AccountRejectedError",
             "AuthenticationError",
             "CallRefusedError",
+            "ChimeLimitError",
             "CameraWakeError",
             "CaptureStoppedError",
             "CipherKeyMissingError",
@@ -419,6 +464,7 @@ _EXPORTS: dict[str, str] = {
             "HandshakeError",
             "InviteCodeError",
             "KeyExchangeRefusedError",
+            "KeyRejectedCause",
             "KeyRejectedError",
             "LiveStreamLimitError",
             "LoginChallengeError",
@@ -451,6 +497,7 @@ _EXPORTS: dict[str, str] = {
             "StationUnreachableError",
             "StillNotWrittenError",
             "StorageError",
+            "UnsupportedConnInitError",
             "UnsupportedError",
             "VideoEncryptedPictureError",
         ),
@@ -493,7 +540,10 @@ _EXPORTS: dict[str, str] = {
         ),
         "p2p.session",
     ),
+    "LiveStream": "p2p.session.media_stream",
     "SessionStats": "p2p.session.stats",
+    "ConnInitShape": "p2p.session.stats",
+    "KeyProbe": "p2p.session.stats",
     **dict.fromkeys(
         ("DiskInfo", "EmmcInfo", "MediumState", "StorageInfo", "StorageMedium"),
         "p2p.storage_info",
@@ -555,6 +605,7 @@ __all__ = [
     "MODE_ACTION_LABELS",
     "MODE_DELAY_CHOICES",
     "OTHER_SECTION",
+    "P2P_FORMAT",
     "SETTING_SECTIONS",
     "SETTLE_STANDALONE",
     "SETTLE_STATION",
@@ -582,9 +633,11 @@ __all__ = [
     "CameraImage",
     "CameraWakeError",
     "CaptureStoppedError",
+    "ChimeLimitError",
     "CipherKeyMissingError",
     "CipherUnavailableError",
     "CipherUnusableError",
+    "ClipSection",
     "ClipWriter",
     "CloudApiError",
     "CloudDevice",
@@ -600,6 +653,7 @@ __all__ = [
     "CommandUnsupportedError",
     "CommunicationError",
     "ConfigChangedError",
+    "ConnInitShape",
     "ConnectionChanged",
     "CredentialsRefreshed",
     "CrossCameraConfig",
@@ -652,6 +706,8 @@ __all__ = [
     "InviteCodeError",
     "JsonFileStore",
     "KeyExchangeRefusedError",
+    "KeyProbe",
+    "KeyRejectedCause",
     "KeyRejectedError",
     "LanPath",
     "Lens",
@@ -661,6 +717,7 @@ __all__ = [
     "Light",
     "LightBrightness",
     "LightColorTemperature",
+    "LiveStream",
     "LiveStreamLimitError",
     "LockNotMovedError",
     "LockReading",
@@ -681,6 +738,7 @@ __all__ = [
     "MediaKeyType",
     "MediumState",
     "MemoryStore",
+    "MiniBaseChime",
     "MissingDependencyError",
     "ModeDeviceAction",
     "ModeInUseError",
@@ -700,6 +758,8 @@ __all__ = [
     "PresetPosition",
     "PresetSlotsFullError",
     "PresetsChanged",
+    "ProductLine",
+    "ProductLineMeanings",
     "ProtocolError",
     "PtzAction",
     "PtzActionUnsupportedError",
@@ -723,6 +783,7 @@ __all__ = [
     "ResizePolicy",
     "Schedule",
     "ScheduleSlot",
+    "SectionCallback",
     "SecurityEvent",
     "ServedByOtherAccountError",
     "SessionCache",
@@ -762,7 +823,13 @@ __all__ = [
     "Store",
     "StreamBroadcast",
     "SubDeviceState",
+    "Talkback",
+    "TalkbackCodec",
+    "TalkbackDuplex",
+    "TalkbackFormat",
+    "TalkbackRoute",
     "UnservedDevice",
+    "UnsupportedConnInitError",
     "UnsupportedError",
     "ValueSource",
     "VideoCodec",

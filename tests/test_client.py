@@ -73,6 +73,7 @@ from eufy_home_security.exceptions import (
     EufySecurityError,
     InviteCodeError,
     KeyExchangeRefusedError,
+    KeyRejectedCause,
     KeyRejectedError,
     MqttAccountRequiredError,
     NoCachedSessionError,
@@ -103,6 +104,12 @@ from eufy_home_security.p2p import discovery as discovery_module
 from eufy_home_security.p2p import netif
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p import transport as transport_module
+from eufy_home_security.p2p.crypto import (
+    CONN_INIT_ECC_VERSION,
+    CONN_INIT_ECIES_LEN,
+    ConnInit,
+    conn_init_tag_matches,
+)
 from eufy_home_security.p2p.did import Did
 from eufy_home_security.p2p.discovery import DiscoveredStation
 from eufy_home_security.p2p.media import Still, StillFormat
@@ -391,6 +398,21 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         assert SYNTHETIC.station_sn in eufy.stations
         assert SYNTHETIC.station_sn in eufy.listed_devices
         assert cloud.calls.count("devices") == 4
+        await eufy.async_close()
+
+
+async def test_a_station_finds_a_doorbell_s_chimes_among_the_account_s_listed_devices() -> None:
+    """A built station searches the account's whole device list (another station's devices
+    included), read when asked, so a device a later refresh lists is found too."""
+    cloud = two_stations()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud)
+        home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
+        assert {d.device_sn for d in home._account_devices()} == set(eufy.listed_devices)
+        assert len(set(eufy.listed_devices)) > 1 + len(home.sub_devices)
+        cloud.devices.append(camera_device(NEW_CAMERA_SN, channel=1, name="Back"))
+        await eufy.async_refresh_cloud_state()
+        assert NEW_CAMERA_SN in {d.device_sn for d in home._account_devices()}
         await eufy.async_close()
 
 
@@ -2777,6 +2799,64 @@ async def test_a_rejected_key_is_refetched_once_until_the_slow_lane_or_a_release
         await rig.settle()
         assert rig.fetches == 3
         await eufy.async_close()
+
+
+async def test_a_rejected_key_names_the_cached_cipher_that_opens_the_reply(
+    rig: KeyRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with aiohttp.ClientSession() as http:
+        eufy = rig.client(http, MemoryStore())
+        await eufy.async_discover()
+        # Another station's cached key, under another cipher id, is the one the station uses.
+        eufy.cache.set_cipher_key(SYNTHETIC.camera_sn, 77, rig.fake.ecc_private_key_hex)
+        errors = await eufy.async_start(push=False)
+        err = errors[SYNTHETIC.station_sn]
+        assert isinstance(err, KeyRejectedError)
+        assert err.cause is KeyRejectedCause.KEY_UNDER_OTHER_ID
+        assert (err.cipher_id, err.matching_cipher_id) == (rig.fake.cipher_id, 77)
+        assert rig.fetches == 1
+        stats = eufy.stations[SYNTHETIC.station_sn].stats()
+        assert stats.key_probe is not None
+        assert stats.key_probe.matching_cipher_id == 77
+
+        # The account report checks the owner's swept table against the rejected reply.
+        asked: dict[str, Any] = {}
+
+        async def report(*args: Any, **kwargs: Any) -> None:
+            asked.update(kwargs)
+
+        monkeypatch.setattr(client_module, "async_account_report", report)
+        await eufy.async_account_report()
+        (serial, reply), *rest = asked["rejected_replies"].items()
+        assert (serial, rest) == (SYNTHETIC.station_sn, [])
+        assert conn_init_tag_matches(reply, rig.fake.ecc_private_key_hex)
+        await eufy.async_close()
+
+
+async def test_the_account_report_gets_every_stations_rejected_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http)
+        await eufy.async_discover()
+        assert set(eufy.stations) == {SYNTHETIC.station_sn, OTHER_STATION_SN}
+        replies = {
+            serial: ConnInit(CONN_INIT_ECC_VERSION, 40 + n, bytes(CONN_INIT_ECIES_LEN))
+            for n, serial in enumerate(eufy.stations)
+        }
+        for serial, reply in replies.items():
+            link = eufy.stations[serial].session._p2p_link
+            assert link is not None
+            link._rejected_conn_init = reply
+        asked: dict[str, Any] = {}
+
+        async def report(*args: Any, **kwargs: Any) -> None:
+            asked.update(kwargs)
+
+        monkeypatch.setattr(client_module, "async_account_report", report)
+        await eufy.async_account_report()
+        await eufy.async_close()
+    assert asked["rejected_replies"] == replies
 
 
 async def test_an_accepted_key_clears_the_latch(rig: KeyRig) -> None:
@@ -6042,3 +6122,85 @@ async def test_quick_response_queries_answer_a_device_no_station_serves() -> Non
     )
     assert "thing description declares no" in answers[2][0].source
     assert cached is None
+
+
+@pytest.mark.parametrize(
+    ("rtc", "extra", "inputs", "opener"),
+    [
+        (True, True, True, True),
+        (False, True, True, False),
+        (True, False, True, False),
+        (True, True, False, False),
+    ],
+    ids=["rtc", "rtc-off", "extra-missing", "inputs-missing"],
+)
+async def test_a_p2p_station_gets_a_live_call_opener_only_with_rtc(
+    monkeypatch: pytest.MonkeyPatch, rtc: bool, extra: bool, inputs: bool, opener: bool
+) -> None:
+    """A P2P HomeBase 3 opens the WebRTC live calls of the devices the eufy app streams
+    that way only with ``rtc`` True, the ``rtc`` extra and the station's WebRTC inputs."""
+    from eufy_home_security.rtc.live_call import RtcLiveOpener  # noqa: PLC0415
+
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: extra)
+    station = station_device() | (RTC_INPUTS if inputs else {})
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station]), rtc=rtc)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[SYNTHETIC.station_sn]._rtc_live
+        finally:
+            await eufy.async_close()
+    assert isinstance(built, RtcLiveOpener) is opener
+    if isinstance(built, RtcLiveOpener):
+        assert built._closed  # the client's close closes it with the station
+
+
+async def test_a_webrtc_only_station_gets_no_live_call_opener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station the eufy app reaches only over WebRTC is served by its RTC link; it gets
+    no live-call opener even with ``rtc`` True, the extra and its WebRTC inputs."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    station = station_device(WEBRTC_STATION_SN, name="Pro") | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[WEBRTC_STATION_SN]
+        finally:
+            await eufy.async_close()
+    assert built._rtc_live is None
+
+
+async def test_the_live_call_opener_takes_the_clients_rtc_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client's private RTC seams (ICE, signaling ports, command-channel heartbeat)
+    reach a P2P station's live-call opener."""
+    from eufy_home_security.rtc.live_call import RtcLiveOpener  # noqa: PLC0415
+
+    def ice() -> Any:
+        raise AssertionError("no live call is opened")
+
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    options = {
+        "ice_factory": ice,
+        "signaling_port": 4242,
+        "tcp_ports": (4243,),
+        "heartbeat_interval": 0.5,
+    }
+    station = station_device() | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station]), rtc=True, _rtc_options=options)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[SYNTHETIC.station_sn]._rtc_live
+        finally:
+            await eufy.async_close()
+    assert isinstance(built, RtcLiveOpener)
+    assert (built._ice_factory, built._port, built._tcp_ports, built._heartbeat) == (
+        ice,
+        4242,
+        (4243,),
+        0.5,
+    )

@@ -14,7 +14,13 @@ import pytest
 
 from eufy_home_security.exceptions import CommunicationError, MissingDependencyError, ProtocolError
 from eufy_home_security.rtc import ice as ice_mod
-from eufy_home_security.rtc.ice import MAX_REMOTE_CANDIDATES, IceAgent, IceTransport, require_aioice
+from eufy_home_security.rtc.ice import (
+    MAX_REMOTE_CANDIDATES,
+    IceAgent,
+    IceTransport,
+    candidate_type,
+    require_aioice,
+)
 
 needs_aioice = pytest.mark.skipif(
     importlib.util.find_spec("aioice") is None, reason="needs the rtc extra"
@@ -208,6 +214,21 @@ async def test_no_pair_is_selected_before_ice_connects(loopback_only: None) -> N
         await client.close()
 
 
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        ("candidate:1 1 UDP 2130706431 192.0.2.1 9 typ host", "host"),
+        ("candidate:2 1 UDP 1694498815 198.51.100.7 9 typ SRFLX raddr 0.0.0.0", "srflx"),
+        ("candidate:3 1 UDP 1862270975 192.0.2.1 9 typ prflx", "prflx"),
+        ("candidate:4 1 UDP 16777215 203.0.113.9 3478 typ relay", "relay"),
+        ("candidate:5 1 UDP 1 192.0.2.1 9 typ someoneslabel", "other"),
+        ("candidate:6 1 UDP 1 192.0.2.1 9", "other"),
+    ],
+)
+def test_a_candidate_type_is_one_of_the_ice_types_or_other(line: str, kind: str) -> None:
+    assert candidate_type(line) == kind
+
+
 @needs_aioice
 def test_an_unreadable_candidate_is_a_protocol_error() -> None:
     with pytest.raises(ProtocolError):
@@ -259,3 +280,35 @@ async def test_a_close_after_the_checks_ended_but_before_connect_returns_fails_i
     await client.close()
     with pytest.raises(CommunicationError):
         await connect
+
+
+class _FailingConnection(_InstantConnection):
+    """An aioice connection stand-in whose checks fail at once."""
+
+    async def connect(self) -> None:
+        raise ConnectionError("ICE negotiation failed")
+
+
+@needs_aioice
+async def test_a_cancel_after_the_checks_failed_but_before_connect_returns_reads_them(
+    loop_errors: list[dict[str, Any]],
+) -> None:
+    """The checks end with an error after connect was cancelled, before it resumed: the
+    cancel is raised and the checks' error is read, nothing reaches the loop's handler."""
+    client = IceTransport()
+    client._connection = _FailingConnection()  # type: ignore[assignment]
+    connect = asyncio.create_task(client.connect(remote_ufrag="wxyz", remote_pwd="q" * 22))
+    await asyncio.sleep(0)  # connect waits for its checks
+    checks = client._checks
+    assert checks is not None
+    await asyncio.sleep(0)  # the checks failed; connect has not run since
+    assert checks.done()
+    assert not connect.done()
+    connect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connect
+    del checks, connect
+    gc.collect()
+    await asyncio.sleep(0)
+    assert loop_errors == []
+    await client.close()

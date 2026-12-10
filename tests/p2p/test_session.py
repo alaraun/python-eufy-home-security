@@ -1632,6 +1632,39 @@ async def test_an_abandoned_media_stream_is_reclaimed(station: FakeStation) -> N
         await session.async_close()
 
 
+async def test_a_stream_kept_open_is_not_reclaimed_until_its_scope_ends(
+    station: FakeStation,
+) -> None:
+    """A reader that keeps its stream open (a command sent meanwhile) keeps the slot while
+    the queue is full or past the deadlines; the scope ends with its block, also on a raise."""
+    session = make_session(station, Provider(station))
+    try:
+        stream = await session.async_open_live(0, first_frame_timeout=3.0, idle_timeout=0.3)
+        await anext(stream)
+        async with asyncio.timeout(8):
+            while not stream._expired(time.monotonic()):
+                await asyncio.sleep(0.05)
+        with stream.keep_open():
+            with stream.keep_open():
+                pass
+            assert not stream._expired(time.monotonic()), "the outer scope still keeps it"
+            session._media_slot.close_abandoned()
+            assert session._media_slot.stream is stream, "kept open: not reclaimed"
+        with stream.keep_open():
+            stream._frames.clear()  # the deadline path: queue not full, deadline long past
+            assert not stream._expired(time.monotonic() + 1000), "kept open: past its deadline"
+        async with asyncio.timeout(8):
+            while not stream._expired(time.monotonic()):
+                await asyncio.sleep(0.05)
+        with pytest.raises(RuntimeError), stream.keep_open():
+            raise RuntimeError
+        assert stream._expired(time.monotonic()), "the scope ended with its block"
+        session._media_slot.close_abandoned()
+        assert session._media_slot.stream is None
+    finally:
+        await session.async_close()
+
+
 async def test_the_supervisor_reclaims_an_abandoned_media_stream(
     station: FakeStation,
 ) -> None:
@@ -2886,7 +2919,7 @@ async def test_live_stream_starts_at_a_keyframe_and_stops_on_close(
         assert station.live_opens == [channel]
 
         await wait_until(lambda: station.received[-1]["cmd"] == 1004)
-        assert station.received[-1]["payload"]["chn_list"] == [{"chn": channel}]
+        assert station.received[-1]["payload"] == {"channel": channel}
         # closing released the session for the next stream
         async with await session.async_open_live(1 - channel) as again:
             assert (await anext(again)).is_keyframe
@@ -3607,7 +3640,7 @@ async def test_a_live_stream_ended_by_its_idle_wait_stops_and_frees_the_slot(
     """The idle end with a held frame sends the stop and frees the media slot: the next
     open goes through at once."""
     monkeypatch.setattr(session_mod, "MEDIA_PING_INTERVAL", 9999)
-    monkeypatch.setattr(session_mod, "MEDIA_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_IDLE_TIMEOUT", 0.1)
     station.live_ends_unpinged_after = 0.05
     session = make_session(station, Provider(station))
     try:
@@ -5160,7 +5193,7 @@ async def test_session_live_ends_early(
 ) -> None:
     monkeypatch.setattr(session_mod, "MEDIA_PING_INTERVAL", 9999)
     station.live_ends_unpinged_after = 0.05
-    monkeypatch.setattr(session_mod, "MEDIA_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_IDLE_TIMEOUT", 0.1)
 
     async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
@@ -5189,7 +5222,7 @@ async def test_session_live_keeps_delivering_with_pings(
 ) -> None:
     monkeypatch.setattr(session_mod, "MEDIA_PING_INTERVAL", 0.02)
     station.live_ends_unpinged_after = 0.05
-    monkeypatch.setattr(session_mod, "MEDIA_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_IDLE_TIMEOUT", 0.1)
 
     async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
@@ -6042,6 +6075,32 @@ async def test_an_rsa_send_takes_one_result_and_leaves_notifies_alone(
         inbound = Inbound(0, notify, session)
         assert inbound.receipt() is None
         assert inbound.json() == {"cmd": 1350, "code": 0}
+    finally:
+        await session.async_close()
+
+
+async def test_an_rsa_session_forgets_only_the_send_given_up(station: FakeStation) -> None:
+    """A send whose result is no longer awaited leaves the queue of its frame type: the
+    next results go to the sends before and after it, and other types keep theirs."""
+    session = make_rsa_session(station)
+    try:
+        await session.async_connect()
+        for _ in range(3):
+            _sent(session, FrameType.CMD_TRANSFER)
+        _sent(session, FrameType.STOP_REALTIME_MEDIA)
+        first, given_up, last, other = range(
+            session._p2p._result_slot - 3, session._p2p._result_slot + 1
+        )
+        session._forget_result_due(FrameType.CMD_TRANSFER, given_up)
+        results = [
+            Inbound(0, _result_frame(FRAME_PLAIN, bytes(4), ftype=ftype), session).result_slot()
+            for ftype in (
+                FrameType.CMD_TRANSFER,
+                FrameType.CMD_TRANSFER,
+                FrameType.STOP_REALTIME_MEDIA,
+            )
+        ]
+        assert results == [first, last, other]
     finally:
         await session.async_close()
 

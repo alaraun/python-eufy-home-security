@@ -438,6 +438,26 @@ tested on hardware unless marked):
   order (`interval` 0 when the entry has none), no `once` list, header channel 255. Each
   member is an integer, as the screen sends it: a digit text or a whole float goes out as
   its number, anything else (a bool, a fraction) is refused before sending.
+- **MiniBase Chime list** (`device_chime_minibase_chime_setting` of T8213, T8214, T8214C,
+  T8215, T8217, T8223, T8224, T8531, T8532, T85M0, T85M1, T85V0; 1350 sub-command 6239):
+  the doorbell's whole list of chime entries beside the owner id,
+  `{"chimes":[{chime_mac, chime_sn, enable, volume, voice_type, is_play,
+  trigger_type}],"encrypt_key":"<owner id>"}`, which the device stores in 6239 (base64 of
+  that JSON). Written only per chime (`Station.async_set_chime_tone`, `_volume`,
+  `_enabled`), as the app's chime screen does after each change of one chime: 6239 is read
+  fresh, the chimes the account owns (by serial: T8023 MiniBase Chime, T8024 Repeater,
+  T8026 Wi-Fi Doorbell Chime 2, T8028 eufy Doorbell Chime mini; a T8215 leaves out the
+  T8028) each keep their stored entry or start as `{enable 0, volume half the range,
+  voice_type 0, is_play 0, trigger_type 1}`, the changed chime takes the change
+  (`voice_type` 0–9, `volume` 1–26, 1–100 on a T8026 or T8028, `enable`; `is_play` = its
+  `enable`), every other entry gets `is_play` 0, stored entries of chimes no longer listed
+  are kept first, and every entry goes out in the handler's form (integers, `trigger_type`
+  1, the order above). A T8026 or T8028 is written to its repeater first, which the
+  library does not send: refused. A T8217 takes at most 7 chimes switched on. When the
+  doorbell answers with a receipt only, the write counts once a fresh 6239 holds an entry
+  for the chime with the written `enable`, `volume` and `voice_type` (in the handler's
+  form; `is_play` is a one-shot the doorbell may clear after playing, and `chime_mac` and
+  `trigger_type` are not compared). The read leaves `encrypt_key` out.
 
 ## Parameter dump **[verified]**
 
@@ -525,7 +545,7 @@ chunks:
 | 1135 `GET_TFCARD_STATUS` | 255 | storage status code; `StationState.storage_ok` when the station model's grouping puts it in group 0, the group the app shows as normal ([SD card or eMMC](#a-devices-sd-card-or-emmc-1144-get_sd_info_ext-verified)) |
 | 5006–5012 | 255 | subsystem version strings; no vendor code names the subsystems |
 | 14000 | 255 | ISO country code |
-| 1101 `BATTERY_VALUE` (app enum `GET_BATTERY`), 1138 battery temp | sub-device | battery; 1138 in °C by its range. Some models read the level from other parameters (6001 too) or read some raw values as no level (0 and 255): the model's settings file names them (`battery`, [models-schema.md](../reference/models-schema.md#top-level)) **[declared]**. A model whose thing description declares no `battery_value` (a siren, a keypad, most stations) has no level, whatever its block reports: the eufy app shows none **[declared]** |
+| 1101 `BATTERY_VALUE` (app enum `GET_BATTERY`), 1138 battery temp | sub-device | battery; 1138 in °C by its range. Some models read the level from other parameters (6001 too) or read some raw values as no level (0 and 255): the model's settings file names them (`battery`, [models-schema.md](../reference/models-schema.md#top-level)) **[declared]**. A model whose thing description declares no `battery_value` (a siren, a keypad, most stations) has no level, whatever its block reports: the eufy app shows none **[declared]**. The T8970 siren's 1101 reads as a voltage, 2.56 V + 0.01 V per unit (`battery_voltage`, [reported by users](../reference/hardware-verification.md#reported-by-users)) |
 | 1142 `GET_WIFI_RSSI`, 1141 sub-GHz RSSI | sub-device | signal |
 | 1113 `GET_IRMODE` | camera | night vision currently on |
 | 1191 working days, 1192 PIR count, 1193 record count | camera | the app's power-manager figures since the last USB charge |
@@ -1533,7 +1553,29 @@ mean 1x **[verified, T8170]**:
   keep 2880×1616.
 - The zoom does not last: a go-to sets the slot's own stored zoom, and a reopened view
   and the idle return are at 1x.
-- The handler's thing description offers it only in single view (6243 = 0).
+- In dual view (6243 = 12) the eufy app offers it only where the product's data does not
+  tie it to the view mode: the thing description's available conditions of
+  `set_picture_zoom` (`view_mode` = Single) and the view-mode property its player
+  configuration names (`player_model_config` `config.switchLandscape`, read as dual
+  when `view_mode` is Dual). The T8170, T8170E, T8180, T8416 and T8425 zoom only in single
+  view; the T7100, T8172, T8172E, T8174, T8E00 and T8E00E in dual view too, with the same
+  command **[declared: eufy app]**. The library follows the same data
+  (`devices.ptz.zoom_view_gate`) and reads `view_mode` through the product's own read
+  rule (an empty 6243 is Dual on a T8170, T8170E and T8180, Single on a T8425) and
+  refuses a value that rule cannot read. A view mode not yet reported reads as not dual,
+  as in the app, and so does one without a read rule: the T8416's `view_mode` is
+  write-only, the camera never reports a view mode the library reads, and its zoom is
+  sent in every view. A product without the data keeps single view.
+- A camera that lists lenses (9240; of the zoom products the T7100, T8E00 and T8E00E
+  declare the list) gets no zoom while its open live view shows the fixed lens alone
+  (stitch mode single, lens 0: `LensView.MAIN`); every other layout zooms, and with no
+  live view open this rule refuses nothing **[declared: eufy app]**. With several views
+  open on the channel, the library reads the one opened last among those still open.
+- The app offers the zoom levels of the player configuration's `config.pictureZoomItems`
+  (the T8180: 1x, 3x, 5x), else 1x and 3x, in every view where it offers zoom
+  **[declared: eufy app]**; `devices.ptz.zoom_levels`. The library accepts up to the
+  largest of them, and 1–12 on the T8170, whose range is verified on hardware (not on
+  the T8170E, which shares its serial prefix).
 - Behind a HomeBase 3 the same command reaches a paired T8170 when subheader byte 2
   names the camera's channel ([p2p-transport.md](p2p-transport.md#subheader)); the camera
   echoes it on that channel and zooms as standalone (`dstZoom` 4 → 3.95x, 8 → about

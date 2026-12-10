@@ -20,6 +20,8 @@ A camera can also change video codec mid-stream (a short opening picture group i
 codec, then the other). A transport stream declares its codec once, in the PMT, and no
 consumer in use follows a change, so a keyframe of another codec spends the encoder
 (:attr:`EncodedStream.codec_changed`) and frames of the new codec before it are dropped.
+A recording's clip transferred with ``on_section`` goes on with a new encoder from that
+keyframe, as a new section (:class:`~.clip.ClipSection`).
 
 The PMT is written at the start and consumers pick their tracks from it once, so the
 audio decision cannot wait for the camera's audio: ``fill_audio=True`` declares AAC at
@@ -144,6 +146,9 @@ class StreamEncoder:
     the settle window). With ``fill_audio=True`` it is always declared, and a silent
     frame (:data:`SILENT_AAC_FRAME`) is muxed every 64 ms of video time until the
     camera's first audio frame; a camera that never sends audio yields a silent track.
+
+    ``table_version`` is the PMT version the stream declares (a clip's later section
+    raises it, :class:`~.clip.ClipSection`).
     """
 
     __slots__ = (
@@ -161,6 +166,7 @@ class StreamEncoder:
         "_size",
         "_size_since",
         "_started",
+        "_table_version",
         "_tables_every",
         "_throttle",
         "_video_seen",
@@ -178,8 +184,10 @@ class StreamEncoder:
         assume_audio: bool = False,
         fill_audio: bool = False,
         clock: Callable[[], float] = time.monotonic,
+        table_version: int = 0,
     ) -> None:
         self.settle = settle
+        self._table_version = table_version
         self._fill_audio = fill_audio
         self._fill_ms: int | None = None
         self._want_audio = audio
@@ -218,6 +226,11 @@ class StreamEncoder:
     def has_audio(self) -> bool:
         """Whether the started stream declares an audio track."""
         return self._mux is not None and self._mux.has_audio
+
+    @property
+    def audio_seen(self) -> bool:
+        """Whether the camera's own audio has arrived (or was assumed at construction)."""
+        return self._audio_seen
 
     @property
     def codec(self) -> VideoCodec | None:
@@ -313,7 +326,7 @@ class StreamEncoder:
         # Settled, and this is a keyframe: start here. The audio track is declared if the
         # camera sent audio during the settle window, or with silence until it does.
         declare = self._want_audio and (self._audio_seen or self._fill_audio)
-        mux = TSMuxer(frame.codec or VideoCodec.HEVC, audio=declare)
+        mux = TSMuxer(frame.codec or VideoCodec.HEVC, audio=declare, version=self._table_version)
         self._mux = mux
         if declare and not self._audio_seen:
             self._fill_ms = frame.timestamp_ms

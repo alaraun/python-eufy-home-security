@@ -37,6 +37,7 @@ from eufy_home_security.events import (
     MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
+    ProductLine,
     PushChanged,
     RecordedEventsCounted,
     SecurityEvent,
@@ -179,6 +180,48 @@ def test_security_event_line_names_the_recognised_person() -> None:
     assert render.render_event(event, now=NOW, show_serials=False) == (
         "[03:04:05] cloud: identity_person detection  T8160***7890  person Alice"
     )
+
+
+@pytest.mark.parametrize(
+    ("event", "line"),
+    [
+        (
+            SecurityEvent(
+                source=EventSource.CLOUD,
+                product_line=ProductLine.BABY_CARE,
+                msg_type=18,
+                event_type=3107,
+            ),
+            "[03:04:05] cloud: baby left the safety zone",
+        ),
+        (
+            SecurityEvent(source=EventSource.CLOUD, product_line=ProductLine.PET, msg_type=20),
+            "[03:04:05] cloud: temperature alarm",
+        ),
+        (
+            SecurityEvent(
+                source=EventSource.CLOUD,
+                product_line=ProductLine.BABY_CARE,
+                msg_type=18,
+                event_type=3105,
+            ),
+            "[03:04:05] cloud: sound detection",
+        ),
+        (
+            SecurityEvent(
+                source=EventSource.CLOUD,
+                product_line=ProductLine.PET,
+                msg_type=20,
+                event_type=3101,
+            ),
+            "[03:04:05] cloud: motion detection",
+        ),
+    ],
+)
+def test_a_baby_or_pet_push_line_names_the_product_line_s_meaning(
+    event: SecurityEvent, line: str
+) -> None:
+    assert render.render_event(event, now=NOW, show_serials=False) == line
 
 
 @pytest.mark.parametrize(
@@ -982,3 +1025,19 @@ def test_device_alarm_changed_renders_and_serialises() -> None:
 def test_an_object_setting_value_shows_as_its_json_text() -> None:
     assert render.setting_value({"enable": 1, "name": "ä"}) == '{"enable": 1, "name": "ä"}'
     assert render.setting_value(True) == "true"
+
+
+def test_status_card_shows_a_battery_voltage_with_two_decimals_as_last_known_when_offline() -> None:
+    siren = SubDeviceState(
+        channel=5,
+        serial=None,
+        name="Hall",
+        battery=None,
+        battery_voltage=3.1,
+        battery_voltage_raw=54,
+        firmware=None,
+        online=False,
+        params={1131: "0", 1101: "54"},
+    )
+    text = render.render_status(_state(devices={5: siren}), name="x", host=None, show_serials=False)
+    assert '  \u2022 ch 5  "Hall"  OFFLINE  last battery 3.10 V' in text

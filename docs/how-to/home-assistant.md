@@ -321,7 +321,8 @@ the integration is the device list:
   firmware-dependent calls answer from these records, so re-read them on a
   `DevicesChanged` with `firmware` (a reload does): `live_support`,
   `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
-  `quick_response_support`, `quick_response_list_support`, `config_support`,
+  `quick_response_support`, `quick_response_list_support`, `talkback`,
+  `talkback_support`, `config_support`,
   `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
   `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
   lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
@@ -417,7 +418,12 @@ them", including devices the library does not serve:
   app's included).
 - `ciphers`: per station owner (`"own"`, `"owner 1"` …), the whole cipher table read in
   one `get_ciphers` request: per cipher id whether the ECC key and the RSA key are
-  usable, the RSA key's letter case and size, and which stations named it.
+  usable, the RSA key's letter case and size, which stations named it, and
+  `opens_rejected_reply_of`: the served stations (redacted) whose last CONN_INIT reply
+  their re-fetched key failed (`KeyRejectedError`; kept after a later successful
+  handshake, until the session is rebuilt) and this record's ECC key opens. That names
+  the record a station wraps its session key to when it is not the one it names (ids
+  only; no request beyond the sweep; the session still uses only the named cipher).
 - Serials redacted; no user id, house id, DID, IP, name, key or parameter value (but
   the camera-info one). Error texts have serials, account ids and e-mail addresses
   redacted.
@@ -777,17 +783,18 @@ A `DataUpdateCoordinator[StationState]` per station:
     `ConnectionChanged`. A live snapshot or stream wakes the camera: offer it on demand
     only, never on a timer.
   - Key repairs: a command whose connect fails on the camera's key (a `HandshakeError`
-    such as `KeyRejectedError` or `CipherUnusableError`, or `CipherUnavailableError` /
-    `CipherKeyMissingError`) is reported as for a held station: `Station.last_error`
-    holds it and one `ConnectionChanged(connected=False)` per outage carries its cause
-    (`key_rejected`, `key_unusable`, `credentials_unavailable`). Raise the same repair
-    issues from it as for a held station, and mark nothing unavailable. A repair follows
-    the error: a `KeyRejectedError` or `CipherUnusableError` on the event, a
-    `CipherUnavailableError` or `CipherKeyMissingError` on `last_error`; a plain
-    `HandshakeError` (credentials for another cipher, also after the re-fetch) reports
-    `key_rejected` with no repair. The next handshake that succeeds clears that error
-    and emits `connected=True` (clear the repairs on it). A camera that is asleep or out
-    of reach reports nothing.
+    such as `KeyRejectedError`, `CipherUnusableError` or `UnsupportedConnInitError`, or
+    `CipherUnavailableError` / `CipherKeyMissingError`) is reported as for a held
+    station: `Station.last_error` holds it and one `ConnectionChanged(connected=False)`
+    per outage carries its cause (`key_rejected`, `key_unusable`, `unsupported`,
+    `credentials_unavailable`). Raise the same repair issues from it as for a held
+    station, and mark nothing unavailable. A repair follows the error: a
+    `KeyRejectedError`, `CipherUnusableError` or `UnsupportedConnInitError` on the
+    event, a `CipherUnavailableError` or `CipherKeyMissingError` on `last_error`; a
+    plain `HandshakeError` (credentials for another cipher, also after the re-fetch)
+    reports `key_rejected` with no repair. The next handshake that succeeds clears that
+    error and emits `connected=True` (clear the repairs on it). A camera that is asleep
+    or out of reach reports nothing.
 - **Never call `coordinator.async_set_updated_data(...)` for a push.** In Home Assistant
   2026.8 it cancels and reschedules the poll timer, so steady push traffic postpones the
   guard-mode poll without bound. Setting `data` directly leaves `last_update_success`
@@ -959,6 +966,17 @@ push and across reconnects, so the integration never de-duplicates:
   device.product_code).support(Capability.DOORBELL_RING)` is not `Support.UNKNOWN`, not
   by its kind: a video smart lock (kind `LOCK`) rings too, as in the eufy app. A pure
   lookup, the same under every station.
+- **Baby and pet cameras.** Their cloud pushes arrive like a camera's, with
+  `event.product_line` `ProductLine.BABY_CARE` or `ProductLine.PET` (`SECURITY` for
+  security devices, None over P2P): a baby camera's sound or crying is
+  `DetectionType.SOUND` / `CRYING`. A code those lines read otherwise (a baby leaving the
+  safety zone, a pet barking, a temperature alarm) has `event.detection` (or
+  `event.message_type`) None and the wire code in `event_type` (`msg_type`): treat it as
+  no security detection (no person, vehicle or ring); to show it,
+  `event.product_line_meaning` names it (`"baby left the safety zone"`). Over P2P
+  (`product_line` None) such a camera's codes still carry the security meaning (a 3107
+  reads as a vehicle). See **Product lines** under
+  [Payload](../protocol/events.md#payload) in Events.
 - For diagnostics, `eufy.deduplicator.dropped_duplicates` and `dropped_repeats`.
 - For diagnostics, count events by `frame_cipher`, alongside the session's
   `state_frames_by_encryption`.
@@ -996,6 +1014,7 @@ same state on demand. Map it:
 | `unreachable`, `probe_unanswered`, `station_closed`, `link_silent` | entities unavailable; the supervisor is already reconnecting. After a grace period, the unreachable repair issue |
 | `key_rejected` | a held station's entities unavailable (an on-demand station: the repair only). The first rejection refreshes the key by itself; an `error` that is a `KeyRejectedError` means that refresh did not help (see the error table) |
 | `key_unusable` | a held station's entities unavailable (an on-demand station: the repair only). The cipher key cannot be used at all (`CipherUnusableError`; `error.reason` `no_ecc_key`: the cloud's record for the cipher of a station on the ECIES handshake has no `ecc_private_key`). A station on the legacy RSA handshake never reports it: when eufy serves no usable RSA key (no record, no `private_key`, or one lowercased), the session runs under the static key, as in the eufy app (`static_key_session`). No re-fetch helps. Raise a repair saying eufy serves no usable key for the station; do not call it a rejected key or suggest a reset. |
+| `unsupported` | a held station's entities unavailable (an on-demand station: the repair only). The station's handshake reply has a form the library does not read (`UnsupportedConnInitError`): no key was fetched, and no key fetch, reset or retry helps. Raise the non-fixable "not supported yet" repair (see the error table); do not call it a rejected key or suggest a reset |
 | `credentials_unavailable` | a held station's entities unavailable (an on-demand station: the repair only). With `error=None` the reason is the `CloudProblem` already emitted; with a `RefreshCooldownError` just wait, no repair |
 | `protocol` | entities unavailable; log it, the supervisor retries |
 | `closed` | the integration's own `async_close`: nothing to do |
@@ -1428,6 +1447,20 @@ A closed session (`async_close`) never reconnects on its own — build a new
     battery binary sensor beside `battery` (or alone, where `has_battery` is False). It
     does not follow `has_battery`. `pir_sensitivity_raw` (1609) is raw; the
     handler names only 0-2, so do not expose it as the sensitivity setting.
+  - `battery_voltage` (V, two decimals) where `station.battery_voltage_support(device_sn)`
+    is not `Support.UNKNOWN`: the T8970 siren's raw battery value (1101) read as 2.56 V +
+    0.01 V per unit, graded *reported* (a user's multimeter readings on two sirens behind
+    a HomeBase 2, [§ Reported by
+    users](../reference/hardware-verification.md#reported-by-users)); the eufy app shows
+    no voltage and no level for it. None outside 2.6-3.4 V and without the param;
+    `battery_voltage_raw` keeps the raw value in either case. The window's lower end
+    leaves out the encoding's floor (raw 0-3, 2.56-2.59 V), where a cell at or below 2.56
+    V cannot be expressed: a raw value below 4 means a cell below 2.6 V. When the
+    low-battery flag (1601) sets is not measured. Rechargeable Li-ion cells (3.6-4.2 V)
+    read above the window. A diagnostic sensor (device class voltage, unit V, state class
+    measurement) with `battery_voltage_raw` as an attribute, beside `low_battery`, never a
+    Battery level sensor; say in its description that the conversion is a user's
+    measurement. Every other model keeps both None.
   - `upgrading` (`SubDeviceState` param 1134; `StationState` 1133, or 1134 on a
     standalone device): True while a firmware update is being installed, the flag the
     eufy app's device card shows as upgrading (*declared*). The `update` entity's
@@ -1624,7 +1657,7 @@ is the control to build, decided by the library from the vendor's codec; map it 
 | `box` | `RANGE` (more than 200 steps) | `number`, `NumberMode.BOX` | the number |
 | `toggles` | `FLAGS` | one `switch` per member in `setting.flags`, named `setting.flag_label(member)` | on = `member in setting.decode_flags(raw)[0]`; write with `station.async_set_flag(key, member, on)` |
 | `text` | `STRING` | `text` | the string |
-| `object` | `OBJECT` | none of its own (a service or a related entity's attribute) | `setting.decode(raw)` is the object the device stores (a `dict` with snake_case members, as the model's handler stores it; a schedule's days are a bitmask); write the whole object back with one member changed: `station.async_set_setting(key, {**current, "enable": 1})`. An empty object, or one nested deeper than 32 levels, is refused (`ValueError`). The motion-light and ambient-light objects can carry the house's coordinates (`latitude`, `longtitude`), and a floodlight's dusk-to-dawn object (`ambient_light_schedule_sunset_to_sunrise`: `{enable, lat, lng}` written, `sun_rise` and `sun_set` added on read) is them (`lat`, `lng`): leave those members out of states and attributes (`redact_location(value)`); the logs mask them |
+| `object` | `OBJECT` | none of its own (a service or a related entity's attribute) | `setting.decode(raw)` is the object the device stores (a `dict` with snake_case members, as the model's handler stores it; a schedule's days are a bitmask); write the whole object back with one member changed: `station.async_set_setting(key, {**current, "enable": 1})`. An empty object, or one nested deeper than 32 levels, is refused (`ValueError`). The motion-light and ambient-light objects can carry the house's coordinates (`latitude`, `longtitude`), and a floodlight's dusk-to-dawn object (`ambient_light_schedule_sunset_to_sunrise`: `{enable, lat, lng}` written, `sun_rise` and `sun_set` added on read) is them (`lat`, `lng`): leave those members out of states and attributes (`redact_location(value)`); the logs mask them. A doorbell's MiniBase Chime list (`device_chime_minibase_chime_setting`) is not written this way (`writable` False, its `note` names the chime calls): use [MiniBase Chimes](#minibase-chimes); its read, `{"chimes": [...]}` without the owner id the doorbell stores beside it, names each chime by serial and MAC, which states and attributes should not show |
 
 Follow `control` for durations too: the app draws the clip length and the retrigger
 interval as sliders; `unit` (seconds) still sets the device class. `OTHER` settings have
@@ -2167,6 +2200,48 @@ confirm it, never as a plain open). A door without a bound motor raises `Unsuppo
 a second command while one waits on the camera `DeviceBusyError`, a refused command
 `CommandRejectedError`.
 
+### MiniBase Chimes
+
+`station.chimes_for(doorbell_sn)` gives one `MiniBaseChime` per chime the eufy app's
+MiniBase Chime screen lists for the doorbell, `()` for a device without the chime list
+(`device_chime_minibase_chime_setting`: T8213, T8214, T8214C, T8215, T8217, T8223, T8224,
+T8531, T8532, T85M0, T85M1, T85V0). The screen lists the chimes the account owns (it
+searches the whole device list of the account, every station's: serials of the T8023
+MiniBase Chime, T8024 Repeater, T8026 Wi-Fi Doorbell Chime 2 and T8028 eufy Doorbell Chime
+mini; a T8215 leaves out the T8028), in serial order. Each carries:
+
+| field | meaning |
+|---|---|
+| `doorbell_sn`, `chime_sn` | the pair that identifies it: unique id `<doorbell_sn>_<chime_sn>`; neither belongs in a state or attribute |
+| `name`, `product_code` | the chime's device name (entity name `<name> ringtone`), its product |
+| `enabled` | whether the chime rings for this doorbell; None before the doorbell reported its list |
+| `tone`, `tones`, `tone_label` | the ringtone, a key of `tones` (`CHIME_TONES`: 0 Default, 1 Silent, 2 Beacon, 3 Chord, 4 Christmas, 5 Circuit, 6 Clock, 7 Ding, 8 Hillside, 9 Presto); None before the report or for a stored value outside them |
+| `volume`, `volume_min`, `volume_max` | the volume, 1–26 (1–100 on a T8026 or T8028); None before the report |
+| `stored` | whether the doorbell holds an entry for it; without one the values are the screen's starting values (off, tone 0, half the range) |
+| `writable` | False for a T8026 or T8028, which the app writes through its repeater first, a path the library does not send: show it read-only |
+| `evidence` | *declared (eufy app)*, not tested on hardware |
+
+Per chime with `writable`: one `select` (`<name> ringtone`, options the ten labels, a
+translation key per value 0–9) written with `station.async_set_chime_tone(doorbell_sn,
+chime_sn, tone)`; optionally a `number` (slider `volume_min`..`volume_max`,
+`async_set_chime_volume`) and a `switch` (`async_set_chime_enabled`). Each call returns
+the chime's new descriptor. Rebuild the values from `chimes_for` on `StationStateChanged`:
+every change of the list (a dump, a notify, a write) is followed by one. A chime that
+appears or leaves (the account's device list changes) shows in the next `chimes_for`
+after the client's device-list refresh. No serial, MAC or owner id in states or
+attributes.
+
+Each write reads the doorbell's list fresh, changes that one chime as the app's screen
+does (see `docs/protocol/commands.md` § MiniBase Chime list) and writes the whole list;
+writes to one doorbell run one after the other. `ValueError` for a tone or volume outside
+the choices or a switch that is not a bool, `UnsupportedError` for a doorbell without the
+list, a chime it does not list or a repeater chime, all before anything is sent;
+`ChimeLimitError` (`limit`; an `UnsupportedError`) for switching on a chime past the
+doorbell's limit (a T8217 takes 7), checked on the fresh list before anything is written;
+`CommandNotAppliedError` when the list cannot be read first or, for a write the doorbell
+only took, a fresh read does not show the chime's written switch, volume and tone. The
+generic `async_set_setting` refuses the chime list.
+
 ### Camera images
 
 A camera has three image sources, described as data in `IMAGE_SOURCES`
@@ -2333,7 +2408,21 @@ the station and the firmware as well as the model: a Wi-Fi camera linked to a Ho
 is opened differently from the same camera on its own, the library implements only some
 of those opens, and the app streams some devices over WebRTC from a firmware on (most
 T8170 units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates
-the rule), which the library does not implement. Grade and refusal are one decision:
+the rule), which the library does not implement, except the live view of a camera behind
+a HomeBase 3 or T8025 whose handler sends its open and stop on the WebRTC live call: with
+`EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
+`async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
+`MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
+the client's close ends it, no live stop sent). A live call the station's signaling
+refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
+other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs
+up every call of that login; the next open logs the signaling in again first, at most
+once per 9 s, so reopen after either error as after a lost connection. That open can take
+up to about 18 s longer (a 9 s wait, then one login of at most 9 s; the station's other
+live opens wait behind it), so a timeout around `async_open_live` leaves room for it; a
+re-login that fails raises its failure to that open (`DeviceTimeoutError`,
+`SignalingError`, `ProtocolError`, or `OSError` when its socket cannot open), and the next
+open signs in anew. Grade and refusal are one decision:
 wherever an open raises
 `UnsupportedError` (before anything is sent), `live_support` is `UNKNOWN` with the same
 text as `source`, and `image_sources` leaves `LIVE` out; a model profile verified on
@@ -2406,7 +2495,7 @@ deserves a retry; `None` after frames flowed is a clean end and deserves nothing
 `CameraWakeError` (a `CommunicationError`, not a `StationUnreachableError`) is a HomeBase
 camera the station could not wake: the station is up, the camera is not reachable. It
 arrives with the station's failure receipt, about 12 s after the open, not after the
-20 s first-frame timeout. Answer the viewer with an error (HTTP 503) rather than an empty
+25 s first-frame timeout. Answer the viewer with an error (HTTP 503) rather than an empty
 200, and do not reopen at once: the session itself refuses further live opens of that
 camera for `WAKE_BACKOFF` (60 s, then 300 s, then 900 s for consecutive failures), each
 refusal a `CameraWakeError` with `retry_after` set and nothing sent, so a dashboard left
@@ -2640,7 +2729,7 @@ output; hard-code neither codec anywhere.
 | output | where the codec is | what to do with it |
 |---|---|---|
 | live MPEG-TS (`StreamBroadcast`) | declared in the TS itself | nothing: HLS and go2rtc read it |
-| `MediaClip` (download, capture) | `clip.codec` | MP4 remux: `-tag:v {clip.codec.mp4_tag}` only when it is not None |
+| `MediaClip` (download, capture) | `clip.codec` for a one-section clip, else each section's `codec` (`MediaClip.sections` / `on_section`) | MP4 remux, one per section: `-tag:v {codec.mp4_tag}` only when it is not None |
 | `CameraImage` (trigger frame, live, preset) | `image.codec`, `image.content_type` | JPEG decode: `-f {image.codec}` |
 | `station.async_snapshot`, `async_trigger_frame`, `async_event_trigger_frame` (bytes) | `picture_codec(data)` | as `CameraImage` |
 | `MediaFrame` (a raw `MediaStream`) | `frame.codec` | as the TS muxer does |
@@ -2680,15 +2769,16 @@ record; the library neither asks for nor stores a PIN, so offer no retry. The
 sent (a recording opened by path alone, `async_event_image`'s, fails at its first record).
 See [media.md](../protocol/media.md#end-to-end-encrypted-recordings-app).
 
-`MediaClip`: `video_frames`, `audio_frames`, `keyframes`, `bytes_written`,
-`duration_s` (by the camera's clock), `width`/`height` (the last frame's), `resizes`,
-`codec` (`VideoCodec` the clip carries, None without video; picks the MP4 tag below),
+`MediaClip`: `video_frames`, `audio_frames`, `keyframes`, `bytes_written`, `duration_s`
+(by the camera's clock), `width`/`height` (the last frame's), `resizes`, `codec`
+(`VideoCodec` of the first section, None without video; picks the MP4 tag below),
+`sections` (`ClipSection`s, one per video-codec run with `on_section`; below),
 `started_at` (aware), `device_sn`, `record_id` (downloads), `expected_frames` (the
 record's `frame_num`), `ended_early` (a capture whose stream ended first, or a clip cut
-at a video-codec change), `stopped` (a capture ended by its `stop` event; complete),
-`end_frame` (a 1024 download: whether the station's end-of-download frame ended it; None
-otherwise), `complete`, `incomplete_reason` (`IncompleteReason`, None when complete),
-`content_type`.
+at a video-codec change: a capture, or a recording transferred without `on_section`),
+`stopped` (a capture ended by its `stop` event; complete), `end_frame` (a 1024 download:
+whether the station's end-of-download frame ended it; None otherwise), `complete`,
+`incomplete_reason` (`IncompleteReason`, None when complete), `content_type`.
 
 `complete` is false, with `incomplete_reason`, for a clip cut early (`ended_early`), one
 with fewer video frames than its record's `frame_num` (`missing_frames`), and a download
@@ -2698,6 +2788,23 @@ HomeBase 2) ends on that frame, or after 15 s without data, so a station that pa
 mid-download does not cut the clip short; a HomeBase 3's recordings are played (1025)
 and end on the end-of-playback frame. Store only `complete` clips and download the
 others again later; `ended_early` comes back the same on every try.
+
+**A recording whose video codec changes midway** (recordings of an S4 (T8172) were seen to
+change from HEVC to H.264 midway; stream sizes seen: 2688x3040 HEVC, 960x1080 H.264) is
+cut at the keyframe of the new codec (`ended_early`) unless the caller passes `on_section`
+to `async_play_recording` / `async_download_recording`: then the play and the download go
+on from that keyframe as a new **section**, as the eufy app's player switches its decoder
+there and its download starts a new file. Each section is a transport stream of its own
+(its own PAT/PMT, the PMT version raised by one, continuity counters from 0, the camera's
+clock running on). `on_section` is awaited with a `ClipSection` (`index`, `codec`,
+`width`, `height`, `byte_offset`, `start_s`) before the section's first byte reaches
+`write` (the bytes of the previous section are all written by then), once per section, the
+first included. For a play, start a new demuxer and a new init segment with an
+`EXT-X-DISCONTINUITY` at each section after the first; for a stored clip, write one file
+per section (or split the TS at each `byte_offset`) and remux each with its own section's
+tag (`hvc1` for HEVC only). Every frame of every section counts toward `frame_num`, so
+such a clip is `complete`. The integration gets sections by passing `on_section`; a caller
+that does not keeps the cut.
 
 #### The station's recordings
 
@@ -2959,8 +3066,10 @@ ffmpeg -hide_banner -loglevel error -y -i clip.ts -map 0 -c copy -tag:v hvc1 -mo
 ffmpeg -hide_banner -loglevel error -y -i clip.ts -map 0 -c copy -movflags +faststart -f mp4 clip.mp4
 ```
 
-The camera's frame timing varies (VFR); the MP4 carries it as is. Write to a temporary
-name and rename on success; on a failure keep nothing.
+A clip transferred with `on_section` that holds more than one section is remuxed per
+section, each with its own section's tag (§ Recordings and clips). The camera's frame
+timing varies (VFR); the MP4 carries it as is. Write to a temporary name and rename on
+success; on a failure keep nothing.
 
 **Suggested shape in the integration:**
 
@@ -3094,12 +3203,19 @@ have, or an empty one, stays a plain `UnsupportedError`.
 | `await station.async_delete_preset(device_sn, preset)` | clear slot `preset` (and its default flag); returns the re-read slots | **wakes it** |
 | `await station.async_preset_picture(device_sn, preset)` | the JPEG the camera stored for that slot, or `None` when it has none | **wakes it**, without moving it |
 | `station.zoom(device_sn)` | the picture zoom as last reported (1.0 = 1x), or `None` before the first report; no I/O | — |
-| `await station.async_set_zoom(device_sn, zoom)` | zoom the picture to `zoom` (`MIN_ZOOM` 1 .. `MAX_ZOOM` 12) about its centre | **wakes it** |
+| `await station.async_set_zoom(device_sn, zoom)` | zoom the picture to `zoom` (`MIN_ZOOM` 1 .. `station.max_zoom(device_sn)`) about its centre | **wakes it** |
+| `station.zoom_levels(device_sn)` / `station.max_zoom(device_sn)` | the zoom levels the eufy app offers (`(1, 3)` for most, `(1, 3, 5)` on a T8180) and the largest zoom `async_set_zoom` accepts; no I/O | — |
 
 **Build entities from the cached slots, never by waking the camera to look.** The
 slots are kept in the session cache, so they are there after a restart; the library
 re-reads them whenever the camera is awake anyway (any live or preset image) and emits
-`PresetsChanged(station_sn, device_sn, presets)` when they differ. So:
+`PresetsChanged(station_sn, device_sn, presets)` when they differ. The re-read goes out on
+the image's own stream before it closes, so it adds no wait for that stream's stop
+(`MEDIA_STOP_RECEIPT_WAIT`); the stream is kept open meanwhile (`MediaStream.keep_open()`),
+so the session does not reclaim it as unread while the read waits out busy answers. The read takes
+up to `PTZ_BUSY_ATTEMPTS x COMMAND_TIMEOUT + (PTZ_BUSY_ATTEMPTS - 1) x PTZ_BUSY_DELAY` (33 s;
+15 s when each busy answer comes at once) on top of the image. Its failure is logged at
+DEBUG and the image is returned. So:
 
 - at setup, create per enabled slot a **button** "Capture preset *n*" and an **image**
   entity showing that preset's last capture (`image` platform, `image_last_updated` =
@@ -3343,12 +3459,13 @@ preset and switch presets while it runs:
   a running view.
 - **`FakeStation.gotos_while_streaming`** records, per go-to, whether a live stream of
   that channel was open, so "switching while watching does not end the view" is testable
-  without private state.
+  without private state; **`preset_queries_while_streaming`** does the same per slot
+  read (6034).
 
 #### Zoom
 
 `PTZ_ZOOM` (a profile capability) covers the picture zoom: `async_set_zoom(device_sn,
-zoom)` with `MIN_ZOOM` ≤ `zoom` ≤ `MAX_ZOOM` (1 and 12, exported), and `zoom(device_sn)`,
+zoom)` with `MIN_ZOOM` ≤ `zoom` ≤ `max_zoom(device_sn)`, and `zoom(device_sn)`,
 the zoom the camera last reported. The camera reports it after every write, go-to and
 live open, and the library emits `ZoomChanged(station_sn, device_sn, zoom)` when it
 differs, so the entity follows the camera rather than what was last sent. It works the
@@ -3359,11 +3476,25 @@ same for a standalone T8170 and for one paired to a HomeBase 3.
   is back at 1x. Offer it next to the live view, not as a setting: closing a zoomed
   view and opening it again gives 1x. When the link drops, `zoom()` is set to 1.0 and
   `ZoomChanged` is emitted.
-- **A `number` entity fits** (slider 1–12, step 0.5, unit "×"): the camera honours
-  fractions and reaches the asked zoom within 10 %. Make it available only while the
-  camera is in single view: `async_set_zoom` raises `UnsupportedError` in dual view
-  (param 6243 = 12) and for models without the capability, `ValueError` outside the
-  range, and `DeviceBusyError` during a capture; it sends nothing then. Show
+- **A `number` entity fits** (slider 1 to `station.max_zoom(device_sn)`, step 0.5, unit
+  "×"): the camera honours fractions and reaches the asked zoom within 10 %. The maximum
+  is the largest level the eufy app offers (`station.zoom_levels(device_sn)`: 3x for
+  most models, 5x on a T8180), and 12 on the T8170, whose 1–12 range is verified on
+  hardware (a T8170E, on the same serial prefix, keeps 3x).
+- **Zoom depends on the view.** Where `devices.ptz.zooms_in_dual_view(product_code)` is
+  False (the T8170, T8170E, T8180, T8416 and T8425), make it available only while the
+  camera is in single view (its `view_mode` setting): `async_set_zoom` raises
+  `UnsupportedError` in dual view, and also when the camera reports a view mode the
+  library cannot read. A view mode not yet reported reads as not dual, as in the eufy
+  app; so does the T8416's, whose `view_mode` is write-only: the camera never reports a
+  view mode the library reads, so its zoom is sent in every view, and the zoom entity
+  stays available. Where it is True (the T8172 eufyCam S4, T8172E, T8174, T7100, T8E00
+  and T8E00E) zoom works in dual view too, as in the eufy app. A camera that lists lenses
+  (`station.lenses(device_sn)`) gets no zoom while the live view the integration opened
+  last among those still open shows its fixed lens alone (`lens_view=LensView.MAIN`);
+  the stacked, picture-in-picture and moving-lens views zoom. `async_set_zoom` also
+  raises `UnsupportedError` for models without the capability, `ValueError` outside
+  the range, and `DeviceBusyError` during a capture; it sends nothing then. Show
   `zoom()`, and `None` as unknown, not as 1x.
 - **Crossing 2x changes the stream's picture size.** From 2.5x up a T8170 streams at
   2304×1296 instead of 2880×1616 (at `live_streaming_resolution` 1080p: 1920×1080 →
@@ -3446,6 +3577,36 @@ plays by id only): offer no list there.
 A play returns when the station's result code is 0: the station took it. Nothing reports
 that the doorbell played it, so show no "played" state. A list the eufy app would show as
 empty (an entry without a usable id) reads as no responses, with one warning in the log.
+
+### Talkback
+
+The library describes talkback per device from the eufy app's own data
+([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)); it sends no
+talkback audio yet, so build no talk control on it alone.
+
+```python
+talk = station.talkback(device_sn)  # Talkback | None; no I/O
+evidence = station.talkback_support(device_sn)  # Evidence
+```
+
+`talkback` is None for a device not paired to the station or whose thing description
+declares no talkback. A `Talkback` carries `offered` (True, False, or None when the
+account's country is unknown and decides it), `route` (`TalkbackRoute.P2P` or `WEBRTC`, as
+the live view), `connect` (the station kind it is reached through), `skip_command`, `duplex`
+(`TalkbackDuplex.FULL` or `HALF`), `codec` (`TalkbackCodec`, the declared value, which the
+app reads in half duplex only: 2 forces PCM), the `start` and `stop` recipes the device's
+handler sends there (None where the app sends none), and `format`, the audio the app sends
+in full duplex over P2P when the live stream's audio is AAC-LC (`P2P_FORMAT`: AAC-LC, 16 kHz
+mono, 1024 samples a frame, 32 kbit/s, frames up to 640 bytes), else None. In full duplex
+the app encodes as the live stream's audio: AAC-LC (live audio codec 0) in this format,
+AAC-ELD (7) as AAC-ELD, any other codec not at all; every frame carries audio type 0. These
+types import from `eufy_home_security`.
+
+`talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in full
+duplex, with a start and stop the library has (or none, where the app skips them); else
+`UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC route,
+a start or stop without a library form, half duplex or an unknown mode. Nothing of it is
+verified on hardware.
 
 ### Arming groups
 
@@ -3805,7 +3966,8 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
-| `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself |
+| `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too |
+| `UnsupportedConnInitError` (a `HandshakeError` and an `UnsupportedError`; `length`, `version`, `encryption`) | the station's CONN_INIT reply has a form no key unwraps (fewer than 4 bytes, or an ECIES reply shorter than its key blob); raised at once, no key was fetched; `ConnectionChanged.cause` reads `unsupported`, not `key_rejected`. Not a reauth and not a stale key: raise one non-fixable repair issue saying the station's connection form is not supported yet, naming `length` and `version`; clear it on `ConnectionChanged(connected=True)`. Catch it before `HandshakeError` and `UnsupportedError` |
 | `RefreshCooldownError` (a `RateLimitedError`, `code` 0) | the library's own spacing of key fetches, not a eufy throttle: no repair, just wait |
 | `CipherUnavailableError` (an `EmptyResponseError`; `cipher_id`, `owner_source`, `retry_after`) | the cloud has no key for the cipher a station on the ECIES handshake named, under the owner id asked (a station on the legacy RSA handshake runs under the static key instead, with no error) (`owner_source`: `"member.admin_user_id"` or `"own user id"`). Not a reauth and not an outage of the station: the share or the station's binding needs the owner. Raise one non-fixable repair issue naming the station and `cipher_id`; clear it on `ConnectionChanged(connected=True)`. The library asks the same station and cipher again only after `retry_after` (an hour) or once a refreshed device list names another owner id; until then every attempt raises this without a request. A reload of the entry asks once more |
 | `CipherKeyMissingError` (an `EmptyResponseError`; `cipher_id`, `retry_after`) | the cloud answered records for the cipher a station on the ECIES handshake named, none carrying a key (a station on the legacy RSA handshake runs under the static key instead, with no error). Handle it as `CipherUnavailableError`: one non-fixable repair issue naming the station and `cipher_id`, cleared on `ConnectionChanged(connected=True)`; the same station and cipher are asked again only after `retry_after` (an hour) |
@@ -3818,6 +3980,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `ConfigChangedError` (`config`, `expected`) | a write's `expect_revision` is stale: the station's configuration changed elsewhere and nothing was sent. Show `err.config` and let the user redo the edit; not an outage |
 | `DoorStateUnknownError` (an `UnsupportedError`) | a garage door's state is unknown, so open and close were refused; nothing was sent. `raise HomeAssistantError` and offer the operate action (`operate=True`) separately |
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
+| `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
 | `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it. Not a reauth and not a kick-out: no login was attempted and none helps by itself. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
@@ -4081,7 +4244,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
   `media_video_codecs`, `media_codec_overrides`, `media_first_records`,
   `media_rejected_keyframe` and `media_failures_by_channel` (which camera channel's
   opens failed, by error class); for "the picture freezes", at
-  `media_frames_skipped_for_keyframe` against `media_frames_dropped_for_reader`
+  `media_frames_skipped_for_keyframe` against `media_frames_dropped_for_reader` (which
+  also counts frames dropped during a busy preset re-read on an image's stream)
   and `media_codec_changes` (see `docs/protocol/media.md`). For "events stopped", compare
   `seconds_since_last_event` with `seconds_since_last_probe` and look at
   `state_frames_by_encryption`, `dropped_undecodable` and `wrong_port_drops`; for a flapping
@@ -4092,17 +4256,20 @@ async def async_get_config_entry_diagnostics(hass, entry):
   punch). Add `eufy.push_running`
   and the deduplicator's counters.
 
-Each station's `stats()` (`SessionStats`) also carries `conn_init_version` (8: ECIES,
-anything else: the legacy RSA handshake) and the `cipher_id` it named, once a CONN_INIT
-reply arrived. `static_key_session` is True on an RSA session whose key is the static key
-(cipher 0, a station that wraps its static key, or a cipher the cloud serves no usable
-RSA key for): it works, but none of its pushes is
-authenticated (see `docs/protocol/session-crypto.md`). `state_frames_by_encryption`
-counts the state frames taken by encryption (`"type2"`, `"type1"`, `"clear"`, `"gcm"`,
-`"ecb"`, …), and `state_authenticated` is False while the station's state came only in
-clear or under the static key (an RSA station such as a T8414 sends its state under the
-static key), True once it came under a key only the session holds, None before any.
-Both are information only: state counts under any encryption, as in the eufy app.
+Each station's `stats()` (`SessionStats`) also carries `conn_init_version` (8: ECIES, anything else:
+the legacy RSA handshake) and the `cipher_id` it named, once a CONN_INIT reply arrived, and
+`conn_init_reply` (`ConnInitShape`: `length`, `version`, `encryption`, `cipher_id` of a clear
+reply), the shape of the last reply, one the session refused included, and `key_probe` (`KeyProbe`:
+`cipher_id`, `other_keys_tried`, `matching_cipher_id`, and its `cause`), the last check of the other
+held ECC keys against a reply the re-fetched key failed (None before one; kept after a later
+success). `static_key_session` is True on an RSA session whose key is the static key (cipher 0, a
+reply with fewer than 128 bytes after its cipher id, a station that wraps its static key, or a
+cipher the cloud serves no usable RSA key for): it works, but none of its pushes is authenticated
+(see `docs/protocol/session-crypto.md`). `state_frames_by_encryption` counts the state frames taken
+by encryption (`"type2"`, `"type1"`, `"clear"`, `"gcm"`, `"ecb"`, …), and `state_authenticated` is
+False while the station's state came only in clear or under the static key (an RSA station such as a
+T8414 sends its state under the static key), True once it came under a key only the session holds,
+None before any. Both are information only: state counts under any encryption, as in the eufy app.
 `lens_lists_by_channel` (filled only by `Station.stats()`; empty from the session's own `stats()`) gives, per channel of a camera sent a
 layout (a multi-camera open behind a HomeBase 3), a `LensReport(count, source)`: its lens
 count and where the list came from (`LensSource.STATION`, `CLOUD` or `NONE`); other
@@ -4215,4 +4382,14 @@ offer it as an experimental option, off by default. Without the opt-in or the ex
 station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
 needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
 punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
-under `eufy_home_security.rtc`.
+under `eufy_home_security.rtc`. For diagnostics, `station.stats().rtc` holds its RTC
+connect record (None on a P2P station): connects begun and made, the steps the newest
+one reached (`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data
+CALL's answer codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first
+64 answers of each CALL, at most 16 distinct codes, later ones as `"other"`), the ICE
+candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
+`relay`, any other as `other`), whether the call was accepted with a TURN relay (None
+while no answer accepted it), the time to connect, the last error's class and code and
+how many signaling servers the session knows, logged in to and marked failed (it fails
+over between them as the eufy app does); no address, serial, contact id or key. Dump it
+as it is.

@@ -7,7 +7,9 @@ code, the host's IP country and each owner's whole cipher table, and returns an
 :class:`AccountReport`: JSON-safe and secret-free, so a consumer can put it in a
 diagnostics download as it is. Serials go through :func:`~._logging.redact_serial`;
 no user id, house id, DID, IP, name, key or parameter value (but the camera-info
-parameter's) leaves it.
+parameter's) leaves it. Each swept ECC key is also checked against the CONN_INIT reply a
+served station's re-fetched key failed (:attr:`CipherReport.opens_rejected_reply_of`), by
+cipher id only.
 """
 
 from __future__ import annotations
@@ -34,9 +36,11 @@ from .devices.recipes import connect_type
 from .exceptions import (
     AuthenticationError,
     EufySecurityError,
+    ProtocolError,
     RateLimitedError,
     SessionReplacedError,
 )
+from .p2p.crypto import ConnInit, conn_init_tag_matches
 from .storage import SessionCache
 
 __all__ = [
@@ -178,7 +182,11 @@ class CipherReport:
     """One cipher record's state (see :class:`~.cloud.models.CipherRecord`), no key.
 
     ``named_by`` lists the stations (serials redacted) that named this cipher in their
-    last CONN_INIT.
+    last CONN_INIT; ``opens_rejected_reply_of`` the served stations (serials redacted)
+    whose last CONN_INIT reply the re-fetched key failed the tag check of
+    (:attr:`~.p2p.session.StationSession.rejected_conn_init`: kept after a later successful
+    handshake, until the session is rebuilt) and this record's ECC key passes it: the
+    record whose key the station wraps to.
     """
 
     cipher_id: int
@@ -188,6 +196,7 @@ class CipherReport:
     rsa_bits: int | None
     rsa_reason: str | None
     named_by: tuple[str, ...]
+    opens_rejected_reply_of: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -270,6 +279,7 @@ async def async_account_report(
     *,
     ciphers: bool = True,
     served_stations: Collection[str] | None = None,
+    rejected_replies: Mapping[str, ConnInit] | None = None,
 ) -> AccountReport:
     """Ask every list and cipher table the account reaches without a login.
 
@@ -280,9 +290,13 @@ async def async_account_report(
     first station. Nothing is cached, nothing logs in, and the first throttle, kick-out
     or credential refusal ends the requests (:attr:`AccountReport.stopped`); every
     other failure is recorded where it happened. ``served_stations`` are the serials
-    the caller built a station for (see :attr:`DeviceEntryReport.served`).
+    the caller built a station for (see :attr:`DeviceEntryReport.served`);
+    ``rejected_replies`` each served station's last CONN_INIT reply its re-fetched key
+    failed the tag check of (kept after a later successful handshake, until the session is
+    rebuilt), which every swept ECC key of the station's owner is checked against
+    (:attr:`CipherReport.opens_rejected_reply_of`; no request beyond the sweep).
     """
-    builder = _ReportBuilder(cloud, cache)
+    builder = _ReportBuilder(cloud, cache, rejected_replies or {})
     regions = cloud.regions_with_session()
     client_country: str | None = None
     if regions:
@@ -319,9 +333,12 @@ async def async_account_report(
 class _ReportBuilder:
     """Sends the report's requests, in order, until one stops them (:data:`_STOPPING`)."""
 
-    def __init__(self, cloud: EufyCloudApi, cache: SessionCache) -> None:
+    def __init__(
+        self, cloud: EufyCloudApi, cache: SessionCache, rejected: Mapping[str, ConnInit]
+    ) -> None:
         self._cloud = cloud
         self._cache = cache
+        self._rejected = rejected
         self.stopped: str | None = None
         self.listings: list[ListingReport] = []
         self.houses: list[HouseReport] = []
@@ -424,11 +441,19 @@ class _ReportBuilder:
             account = cache.station_account_id(serial)
             if cipher_id is not None and account in {None, owner_id}:
                 named.setdefault(cipher_id, []).append(redact_serial(serial))
+        rejected = {
+            serial: reply
+            for serial, reply in self._rejected.items()
+            if cache.station_account_id(serial) in {None, owner_id}
+        }
         return OwnerCiphersReport(
             owner=label,
             station_sn=redact_serial(station.device_sn),
             region=region,
-            ciphers=tuple(_cipher_report(r, named.get(r.cipher_id, ())) for r in records or ()),
+            ciphers=tuple(
+                _cipher_report(r, named.get(r.cipher_id, ()), _opens_rejected(r, rejected))
+                for r in records or ()
+            ),
             error=error,
         )
 
@@ -464,7 +489,25 @@ def _owners(
     return labels, stations
 
 
-def _cipher_report(record: CipherRecord, named_by: Sequence[str]) -> CipherReport:
+def _opens_rejected(record: CipherRecord, replies: Mapping[str, ConnInit]) -> tuple[str, ...]:
+    """The stations (serials redacted) whose rejected CONN_INIT reply ``record``'s ECC key
+    passes the tag check of; the key never leaves this function."""
+    key = record.ecc_private_key
+    if not key:
+        return ()
+    opened: list[str] = []
+    for serial, reply in replies.items():
+        try:
+            if conn_init_tag_matches(reply, key):
+                opened.append(redact_serial(serial))
+        except ProtocolError:
+            continue
+    return tuple(opened)
+
+
+def _cipher_report(
+    record: CipherRecord, named_by: Sequence[str], opens_rejected_reply_of: Sequence[str]
+) -> CipherReport:
     rsa = record.check_rsa()
     return CipherReport(
         cipher_id=record.cipher_id,
@@ -474,6 +517,7 @@ def _cipher_report(record: CipherRecord, named_by: Sequence[str]) -> CipherRepor
         rsa_bits=rsa.bits,
         rsa_reason=rsa.reason,
         named_by=tuple(named_by),
+        opens_rejected_reply_of=tuple(opens_rejected_reply_of),
     )
 
 

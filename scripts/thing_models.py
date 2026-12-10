@@ -240,7 +240,8 @@ CASES: Final[tuple[Case, ...]] = (
         identifier="close_live_stream",
         device=HOMEBASE_T8160,
         payload=0,
-        builder="close_live_stream",
+        builder="close_live_stream_station",
+        verified=True,
     ),
     Case(
         product_code="T8113",
@@ -361,8 +362,7 @@ CASES: Final[tuple[Case, ...]] = (
         identifier="close_live_stream",
         device=HOMEBASE3_T8172,
         payload=0,
-        builder=None,
-        note="1350/1004 naming the channel; the library sends its HomeBase 3 stop.",
+        builder="close_live_stream_station",
     ),
     Case(
         product_code="T8172",

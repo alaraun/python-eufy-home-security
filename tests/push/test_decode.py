@@ -16,12 +16,18 @@ from eufy_home_security.events import (
     EventDeduplicator,
     EventScope,
     EventSource,
+    ProductLine,
     PushMessageType,
     SecurityEvent,
 )
 from eufy_home_security.models import FrameCipher
 from eufy_home_security.p2p.notify import decode_camera_push
-from eufy_home_security.push.decode import SERVER_PUSH_MIN_TYPE, decode_push, is_security_push
+from eufy_home_security.push.decode import (
+    SERVER_PUSH_MIN_TYPE,
+    decode_push,
+    is_security_push,
+    push_product_line,
+)
 from eufy_home_security.testing import SYNTHETIC
 
 
@@ -225,11 +231,92 @@ def test_channel_zero_is_kept_not_treated_as_falsy() -> None:
 
 @pytest.mark.parametrize(
     ("app_tab", "expected"),
-    [("eufy_security", True), (None, True), ("", True), ("eufy_home", False)],
+    [
+        ("eufy_security", True),
+        (None, True),
+        ("", True),
+        ("eufy_care", True),
+        ("eufy_pet", True),
+        ("eufy_unlisted", True),
+        ("eufy_home", False),
+        ("eufy_life", False),
+    ],
 )
-def test_is_security_push_checks_app_tab(app_tab: str | None, expected: bool) -> None:
+def test_is_security_push_routes_by_app_tab(app_tab: str | None, expected: bool) -> None:
+    """Only the tabs of another product line's handler (robot vacuums, scales) are dropped;
+    baby-care, pet, unlisted and absent tabs reach a device-event handler."""
     data = {"payload": ""} if app_tab is None else {"payload": "", "app_tab": app_tab}
     assert is_security_push(data) is expected
+
+
+def test_is_security_push_keeps_a_non_text_app_tab() -> None:
+    """A tab that is no string names no other product line: kept, never raised on."""
+    assert is_security_push({"payload": "", "app_tab": ["eufy_home"]}) is True
+
+
+@pytest.mark.parametrize(
+    ("app_tab", "expected"),
+    [
+        ("eufy_security", ProductLine.SECURITY),
+        (None, ProductLine.SECURITY),
+        ("", ProductLine.SECURITY),
+        ("eufy_unlisted", ProductLine.SECURITY),
+        (["eufy_care"], ProductLine.SECURITY),
+        ("eufy_care", ProductLine.BABY_CARE),
+        ("eufy_pet", ProductLine.PET),
+        ("eufy_home", None),
+        ("eufy_life", None),
+    ],
+)
+def test_the_product_line_is_the_app_tab_s_handler(app_tab: object, expected: object) -> None:
+    """Absent, empty, unlisted and non-text tabs go to the security handler; another
+    product line's tab names none."""
+    data = {"payload": ""} if app_tab is None else {"payload": "", "app_tab": app_tab}
+    assert push_product_line(data) is expected
+    event = decode_push(data)
+    assert event.product_line is expected
+    server = decode_push({**data, "type": str(SERVER_PUSH_MIN_TYPE)})
+    assert server.product_line is expected
+
+
+def test_a_baby_monitor_sound_push_decodes_as_a_sound_detection() -> None:
+    """A baby-care push (``msg_type`` 18) is read like a camera detection push."""
+    sn = "T8354" + SYNTHETIC.camera_sn[5:]
+    inner = {
+        "channel": 0,
+        "device_sn": sn,
+        "event_type": 3105,
+        "msg_type": 18,
+        "file_path": "",
+        "pic_url": "",
+        "session_id": "20260102_030405",
+        "unique_id": "0123456789abcdef0123456789abcdef",
+        "trigger_time": 1767323045000,
+        "notification_style": 1,
+        "critical": 1,
+    }
+    msg = _message(inner, app_tab="eufy_care", type="86", station_sn=sn, device_sn=sn)
+    assert is_security_push(msg)
+    event = decode_push(msg)
+    assert (event.station_sn, event.device_sn) == (sn, sn)
+    assert event.message_type is PushMessageType.INDOOR
+    assert event.detection is DetectionType.SOUND
+    assert event.event_time_ms == 1767323045000
+    assert event.dedupe_key == "unique:0123456789abcdef0123456789abcdef"
+    assert (event.video_path, event.pic_url) == (None, None)
+    assert event.product_line is ProductLine.BABY_CARE
+    zone = decode_push({**msg, "payload": _message({**inner, "event_type": 3107})["payload"]})
+    assert (zone.event_type, zone.detection) == (3107, None)  # the baby leaving its safety zone
+
+
+def test_a_baby_camera_alarm_stop_is_read_from_the_message_text() -> None:
+    sn = "T8354" + SYNTHETIC.camera_sn[5:]
+    outer = {"app_tab": "eufy_care", "type": "86", "station_sn": sn, "device_sn": sn}
+    stop = decode_push(_message({"a": 10}, **outer, content="Alarm turned off"))
+    assert (stop.message_type, stop.alarm_type) == (PushMessageType.ALARM, None)
+    assert stop.alarm_phase is AlarmPhase.STOPPED
+    start = decode_push(_message({"a": 10}, **outer, content="Alarm triggered"))
+    assert start.alarm_phase is AlarmPhase.TRIGGERED
 
 
 def test_server_push_is_raw_only() -> None:

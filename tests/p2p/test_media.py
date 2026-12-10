@@ -854,10 +854,6 @@ def test_request_payload_shapes() -> None:
     assert start["accountId"] == "acct"
     assert start["key"] == "AABB"
     assert start["chn_list"] == [{"cameraType": 0, "chn": 1, "index": 0, "sensor": 0}]
-    assert media.stop_realtime_media_payload("acct", 1) == {
-        "accountId": "acct",
-        "chn_list": [{"chn": 1}],
-    }
     assert media.download_video_payload("/zx/x.zxvideo", "AABB") == {
         "filepath": "/zx/x.zxvideo",
         "key": "AABB",

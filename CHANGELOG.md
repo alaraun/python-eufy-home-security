@@ -323,13 +323,18 @@ API. From 0.1.0 on, release-please writes the entries from the conventional comm
 
 ### Bug Fixes
 
-* decode T8910 PIR sensitivity from HomeBase parameters ([#142](https://github.com/alaraun/python-eufy-home-security/issues/142)) ([5459692](https://github.com/alaraun/python-eufy-home-security/commit/54596923c6c6cab5370bb00328a1294b41f4e8d3))
+* decode T8910 PIR sensitivity from HomeBase parameters, by [@screamerbg](https://github.com/screamerbg) in [#142](https://github.com/alaraun/python-eufy-home-security/issues/142) ([5459692](https://github.com/alaraun/python-eufy-home-security/commit/54596923c6c6cab5370bb00328a1294b41f4e8d3))
 * **devices:** give doorbells behind a station their per-mode actions ([#150](https://github.com/alaraun/python-eufy-home-security/issues/150)) ([57defe6](https://github.com/alaraun/python-eufy-home-security/commit/57defe6b9e071fc44518ab4c37087696dc8e66b5))
 
 
 ### Performance Improvements
 
 * **scripts:** generate settings files on long-lived Node workers in parallel processes, with identical output ([a2ec7ad](https://github.com/alaraun/python-eufy-home-security/commit/a2ec7ad5e585a23b99e7f409c6f6e49ba9d0068f))
+
+
+### New contributors
+
+* [@screamerbg](https://github.com/screamerbg) made their first contribution in [PR 141](https://github.com/alaraun/python-eufy-home-security/pull/141)
 
 ## [0.4.7](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.6...v0.4.7) (2026-10-23)
 

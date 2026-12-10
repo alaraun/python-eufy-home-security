@@ -3,7 +3,9 @@
 :class:`SignalingClient` runs the signaling half of a station's WebRTC session:
 
 1. DISCOVER to the station's signaling host (UDP 5062): the answer names the server
-   to log in to (an IPv4 address, or the host itself).
+   to log in to (an IPv4 address, or the host itself) and backup servers
+   (:attr:`SignalingClient.discovered`); :meth:`SignalingClient.switch_server` logs in to
+   another one.
 2. LOGIN: a request with an empty body draws a 401 challenge carrying the server's
    public key; the second request seals a fresh session key with it and proves the
    station identity; the 200 carries the client's contact id. A stored
@@ -14,7 +16,8 @@
 4. CALL per channel kind (:class:`~.codec.CallKind`): the server answers 100 (with a
    TURN relay), the device 200 with its answer; the client acknowledges every 200 with
    ACK. INFO carries the ICE candidates both ways; an INFO on a private call is answered
-   200 echoing its attachment. HANGUP ends a call.
+   200 echoing its attachment. HANGUP ends a call; a private call ends locally instead
+   (its socket closes, nothing is sent), as the eufy app ends one.
 
 A LOGIN without an answer is sent again after 11-20 s, then at three times the previous
 wait, up to 270 s. A packet with the re-discover flag starts DISCOVER and a re-login. A
@@ -83,6 +86,8 @@ WAKE_ATTEMPTS: Final = 3
 TCP_CONNECT_TIMEOUT: Final = 5.0
 #: Events kept per call; the oldest is dropped when a reader falls behind.
 MAX_CALL_EVENTS: Final = 64
+#: Ended calls a client keeps to match their late packets; a new CALL drops older ones.
+MAX_ENDED_CALLS: Final = 16
 #: The label the client gives its own UDP signaling server in :class:`~.config.ServerInfo`.
 SIGNALING_SERVER_TYPE: Final = 0
 
@@ -118,6 +123,8 @@ class Call:
     """Set by the first answer to the CALL (100, 200 or an error code)."""
     dropped: int = 0
     """Events dropped because the queue was full."""
+    codes: list[int] = field(default_factory=list)
+    """The code of each answer to the CALL (100, 200, an error code), in arrival order."""
 
     def push(self, event: CallEvent) -> None:
         """Queue ``event``, dropping the oldest when :data:`MAX_CALL_EVENTS` wait."""
@@ -175,6 +182,14 @@ class _Endpoint(asyncio.DatagramProtocol):
             self.transport.close()
 
 
+def _is_ipv4(address: str) -> bool:
+    try:
+        ipaddress.IPv4Address(address)
+    except ValueError:
+        return False
+    return True
+
+
 def _ipv4(address: str) -> str:
     """``address`` when it is an IPv4 literal; :class:`~.exceptions.ProtocolError` else
     (a host name would need a DNS lookup on the event loop)."""
@@ -222,6 +237,9 @@ class SignalingClient:
         self.dynamic_id = self._rng.getrandbits(30)
         """The client's ``eufy_client_dynamic_id``, fixed for its lifetime."""
         self._server = _ipv4(config.signaling_host)
+        self.discovered: tuple[str, ...] = ()
+        """The servers the last DISCOVER answer named (the login server first, then its
+        IPv4 backups), for the session's server pool."""
         self._main: _Endpoint | None = None
         self._private: dict[str, _Endpoint] = {}
         self._pending: dict[tuple[int, int], asyncio.Future[tuple[Header, bytes]]] = {}
@@ -233,7 +251,9 @@ class SignalingClient:
         self._tasks: set[asyncio.Task[None]] = set()
         self._ping_task: asyncio.Task[None] | None = None
         self._rediscover_task: asyncio.Task[None] | None = None
-        self._tcp: tuple[asyncio.StreamWriter, asyncio.Task[None]] | None = None
+        self._tcp: tuple[asyncio.StreamWriter, asyncio.Task[None], _Endpoint | None] | None = None
+        """The TCP stream of the newest CALL resend: its writer, its reader and the endpoint
+        its packets are answered on."""
         self._lost = False
         self._closed = False
         self._throttle = LogThrottle()
@@ -275,7 +295,7 @@ class SignalingClient:
             self._main = await self._open_endpoint("main")
 
     async def close(self) -> None:
-        """Stop the ping, re-login and wake tasks, hang up open calls, close every
+        """Stop the ping, re-login and wake tasks, end open calls (:meth:`hangup`), close every
         socket and fail every pending request. Safe to call more than once."""
         self._closed = True
         tasks = [t for t in (self._ping_task, self._rediscover_task, *self._tasks) if t]
@@ -458,17 +478,33 @@ class SignalingClient:
                 continue
             if header.code != ResponseCode.OK:
                 raise SignalingError(f"RTC DISCOVER answered {header.code}", code=header.code)
-            self._server = _ipv4(DiscoverAnswer.decode(body).login_address(host))
+            answer = DiscoverAnswer.decode(body)
+            server = _ipv4(answer.login_address(host))
+            if server != self._server:
+                self._close_tcp()  # the old server's late answers are not read
+            self._server = server
+            backups = (a for a in answer.backups if _is_ipv4(a) and a != self._server)
+            self.discovered = (self._server, *dict.fromkeys(backups))
             _LOGGER.debug("%s: RTC signaling server %s", self._log_name, self._server)
             return self._server
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def login(self, record: QuickLogin | None = None) -> QuickLogin:
+    async def switch_server(self, address: str) -> QuickLogin:
+        """Log in to ``address`` (an IPv4 literal) with the key exchange and use it from
+        then on (:attr:`server`); raises as :meth:`login`. The old server's TCP stream
+        is closed, so its late answers are not read."""
+        self._server = _ipv4(address)
+        self._close_tcp()
+        self._session_key = self._contact_id = None
+        return await self.login(full=True)
+
+    async def login(self, record: QuickLogin | None = None, *, full: bool = False) -> QuickLogin:
         """Log in: a quick login with a usable ``record`` (default: the config's), else
-        the key exchange; returns the record a later client can quick-login with.
-        Raises :class:`~.exceptions.SignalingError` when the server refuses the login,
-        :class:`~.exceptions.DeviceTimeoutError` when every attempt goes unanswered."""
-        stored = record or self._config.quick_login
+        (and with ``full``) the key exchange; returns the record a later client can
+        quick-login with. Raises :class:`~.exceptions.SignalingError` when the server
+        refuses the login, :class:`~.exceptions.DeviceTimeoutError` when every attempt
+        goes unanswered."""
+        stored = None if full else record or self._config.quick_login
         loop = asyncio.get_running_loop()
         began = loop.time()
         try:
@@ -716,6 +752,9 @@ class SignalingClient:
         if private:
             endpoint = await self._open_endpoint("private")
             self._private[uuid] = endpoint
+        ended = [c for c in self._calls if c.ended]
+        for old in ended[: max(0, len(ended) - MAX_ENDED_CALLS)]:
+            self._calls.remove(old)
         self._calls.append(call)
         body = CallBody(channel, uuid, self._contact_id, self._seal(now, attachment)).encode()
         self._send(header, body, endpoint=endpoint)
@@ -754,7 +793,7 @@ class SignalingClient:
             reader, writer = await asyncio.open_connection(self._server, port)
         _WIRE.debug("%s: rtc tcp tx to port %d\n%s", self._log_name, port, HexDump(packet))
         reading = self._spawn(self._read_tcp(reader, endpoint))
-        self._tcp = (writer, reading)
+        self._tcp = (writer, reading, endpoint)
         writer.write(packet)
         await writer.drain()
 
@@ -770,7 +809,7 @@ class SignalingClient:
 
     def _close_tcp(self) -> None:
         if self._tcp is not None:
-            writer, task = self._tcp
+            writer, task, _endpoint = self._tcp
             task.cancel()
             writer.close()
             self._tcp = None
@@ -794,6 +833,8 @@ class SignalingClient:
         kind = call_event(header)
         if header.message_type == MessageType.CALL and header.is_response:
             call.answered.set()
+            if len(call.codes) < MAX_CALL_EVENTS:
+                call.codes.append(header.code)
         if kind is CallEventKind.HANGUP:
             call.ended = True
         elif kind is CallEventKind.INFO and not header.is_response:
@@ -831,14 +872,23 @@ class SignalingClient:
         )
 
     def hangup(self, call: Call) -> None:
-        """HANGUP ``call`` (once)."""
+        """End ``call`` (once). A private call (:data:`~.codec.PRIVATE_CALL_KINDS`) ends
+        locally, as the eufy app ends one: its socket closes (also after the call was
+        refused), with the TCP stream that answers on it, and no HANGUP is sent. Any other
+        kind gets a HANGUP on the main socket."""
+        if call.private:
+            call.ended = True
+            if (endpoint := self._private.pop(call.uuid, None)) is not None:
+                if self._tcp is not None and self._tcp[2] is endpoint:
+                    self._close_tcp()
+                endpoint.close()
+            return
         if call.ended:
             return
         call.ended = True
         self._send(
             self._header(MessageType.HANGUP, body_type=BodyType.CALL, sub_id=call.sub_id),
             CallBody(call.channel, call.uuid, self._contact_id or "").encode(),
-            endpoint=self._private.get(call.uuid) if call.private else None,
         )
 
 

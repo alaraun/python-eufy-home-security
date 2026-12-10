@@ -90,6 +90,25 @@ session    = PKCS7-unpad(AES-128-CBC-decrypt(aes_key, iv, ct))   # exactly 32 by
 - An HMAC mismatch, or a key that is not 32 bytes, means the cached key of
   that cipher no longer matches the station. Re-fetch it **once**. No other signal
   tells a stale key apart from a dead link.
+- When the re-fetched key fails the tag check too, the library tries the other ECC keys
+  it already holds for the account (the cached keys of every station, at most
+  `KEY_PROBE_LIMIT` = 32, one ECDH each, no cloud call) against the same reply's key blob
+  and reports the cipher id whose key passes the tag check, or none: at DEBUG, in
+  `SessionStats.key_probe` (`KeyProbe`: `cipher_id`, `other_keys_tried`,
+  `matching_cipher_id`, `cause`) and on the `KeyRejectedError` (`cause`
+  `key_under_other_id`; `earlier_key_copy` when another station's earlier copy of the
+  named cipher's key opens it; `key_mismatch` when none does). Cipher ids only, never key
+  bytes. The session does not switch to the matching key: the eufy app looks the key up
+  only under the id the station names and tries no other on a failure **[declared:
+  app]**. A reply that fails for another reason (no curve point, a session key that is
+  not 32 bytes, an RSA reply) is not probed and gives `cause` `unwrap_failed`.
+- The session keeps that rejected reply (public bytes, not in the stats; kept after a
+  later successful handshake, until the session is rebuilt). The account report
+  (`async_account_report`, with its cipher sweep of ids 0–400 per owner) checks every
+  swept ECC key of the station's owner against it and names the matching records
+  (`CipherReport.opens_rejected_reply_of`), with no request beyond the sweep. The sweep
+  is the library's own diagnostic, not a path of the eufy app, which asks only the id
+  the station names on connect.
 
 ### Reply version and encryption type **[declared: app]**
 
@@ -101,7 +120,30 @@ Two subheader bytes of the CONN_INIT reply select its handshake and its encrypti
 | 3 | encryption type | `00`: clear; otherwise AES-128-ECB under the static key over whole blocks |
 
 A HomeBase 3 and a T8170 answer `08 xx FF 01` (144 bytes) **[verified]**. A T8410
-(fw 2.3.2.6) answers version `01` with 133 bytes (one sample; byte 3 not recorded).
+(fw 2.3.2.6) answers version `01` with 133 bytes (one sample; byte 3 not recorded). A
+T8506 (fw 1.2.3.1) answers version `01`, encryption `00`, 36 bytes (reporter logs).
+
+### Reply length **[declared: app]**
+
+The eufy app reads the cipher id from the first 4 bytes at any reply length and bounds
+nothing; what follows decides whether a session key comes out. The library reads it the
+same way:
+
+| reply | app | library |
+|---|---|---|
+| longer than `CONN_INIT_MAX_LEN` (4096 bytes) | read | not taken: its shape is logged at DEBUG (length, version, encryption, the cipher id of a clear reply; no payload bytes) and the handshake waits on until `HANDSHAKE_TIMEOUT` |
+| fewer than 4 bytes | no cipher id | `UnsupportedConnInitError` at once |
+| version 8, fewer than 129 bytes after the cipher id | the ECIES unwrap over a fixed 129 bytes fails: no key | `UnsupportedConnInitError` at once, no credentials loaded, no re-fetch |
+| any other version, fewer than 128 bytes received after the cipher id | the RSA decrypt fails: no key, the static key stays | a [static-key RSA session](#static-key-rsa-sessions-declared-app) |
+
+`UnsupportedConnInitError` is a `HandshakeError` and an `UnsupportedError` carrying the
+reply's `length`, `version` and `encryption`; it is raised without a cipher re-fetch or
+the stale-key latch, since no key makes such a reply unwrap, and a session reports it as
+`DisconnectCause.UNSUPPORTED` (`unsupported`), not as a rejected key. The RSA row counts
+the bytes received (an ECB reply of 130 bytes holds no RSA block, as in the app); the
+version-8 row counts an ECB reply's zero-filled tail as body bytes. Each station's
+`SessionStats.conn_init_reply` (`ConnInitShape`) keeps the shape of the last reply, a
+refused one included.
 
 ### RSA CONN_INIT **[declared: app, legacy]**
 
@@ -170,6 +212,7 @@ These RSA handshakes leave the session with nothing beyond the static key:
 | cipher id ≥ 1, the cipher's RSA `private_key` does not parse | T84A1 (cipher 199, a lowercased key) | the key callback catches the parse error and sets no key | sets no key; `static_key_session` |
 | cipher id ≥ 1, the cloud serves no record for the cipher | T8423 (cipher 1, encryption 0) | the key lookup returns nothing and sets no key | sets no key; `static_key_session` |
 | cipher id ≥ 1, the cipher's record has no `private_key` | none reported | the key lookup returns nothing and sets no key | after one re-fetch, sets no key; `static_key_session` |
+| any cipher id, fewer than 128 bytes after it | T8506 (36 bytes, encryption 0) | the RSA decrypt of the short block fails and sets no key | loads the cipher's credentials (keys optional), no RSA unwrap, no re-fetch; `static_key_session` |
 
 - With no key set the app's sender falls back per model: a serial starting with one of
   `STATIC_KEY_FALLBACK_MODELS` (`T8001`, `T8002`, `T8010`, `T8030`, `T8021`, `T8025`)
@@ -182,8 +225,8 @@ These RSA handshakes leave the session with nothing beyond the static key:
   more than the static key does. `SecurityEvent.authenticated` stays False for their
   pushes, and `session_ecb` is never set.
 - Whether the T84A1 wraps exactly its static key is inferred from the logged key tails
-  (2 bytes, two sessions); the comparison runs on the full key. Neither case is verified
-  on hardware.
+  (2 bytes, two sessions); the comparison runs on the full key. None of these cases is
+  verified on hardware.
 
 ### One session per connection **[verified]**
 
@@ -296,8 +339,10 @@ reads it as the eufy app does:
 
 - The first channel-0 frame of a sent request's type, within 35 s of the send
   (`RSA_RESULT_WINDOW`, the app's longest wait), is that request's result; each send
-  takes one. Frames of another type, on another channel or with no send waiting are
-  decoded as usual.
+  takes one. A live stop whose receipt the session stopped waiting for
+  (`MEDIA_STOP_RECEIPT_WAIT`, [media.md](media.md)) awaits none after that, so the next
+  result of its type goes to the next send. Frames of another type, on another channel
+  or with no send waiting are decoded as usual.
 - A payload of 4 to 132 bytes carries the result: an `int32le` code in **clear** at
   bytes 0..3. Nothing is decrypted: the encryption type (subheader byte 3) and the bytes
   after the code are ignored. A longer or shorter payload is no result.

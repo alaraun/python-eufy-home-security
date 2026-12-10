@@ -6,7 +6,8 @@ HomeBase 3 or T8025 in a firmware window (`station.app_uses_webrtc(device_sn)` e
 the app's rule). `eufy_home_security.rtc` holds that path up to a running data channel:
 the signaling wire format and its cryptography, the messages the client sends, the
 private call's `sdp_info`, command encryption, the RTCP APP command channel, the data
-channel's framing over KCP, RTP depacketizing, the asyncio signaling client and
+channel's framing over KCP, RTP depacketizing, SRTP and the in-frame decryption of a
+live call's video ([Media plane](#media-plane)), the asyncio signaling client and
 session that bring a station's data channel up ([Client](#client), [Session](#session)),
 and the station link that runs a station session's commands over that data channel
 ([Station link](#station-link)). These modules carry no public API of their own. A
@@ -107,7 +108,8 @@ sequence ([Client](#client)).
 
 1. **DISCOVER** to the signaling host, header only. The 200 carries JSON
    `{"server_addr": "<ip>" | "self", "saddrs": [...], "timestamp": n}`: the server to
-   log in to (`DiscoverAnswer`) **[verified]**.
+   log in to (`DiscoverAnswer`) **[verified]** and backup servers, which the eufy app
+   adds to the servers it fails over to **[app]** ([Server failover](#server-failover)).
 2. **LOGIN**, mode 2, empty body: answered **401** with a body that opens to the
    server's public key. The second LOGIN reuses the 401's packet id with a new counter
    and carries body type 4: the fresh session key sealed for the server, then the
@@ -144,7 +146,9 @@ sequence ([Client](#client)).
    `{"file_candidate_ack": n}` and sends its own candidates the same way **[app]**. On a
    media call they travel as `{"candidate": …}` **[verified]**. A device INFO is answered
    200; on a private call the 200 echoes the INFO's attachment **[app]**.
-6. **HANGUP** ends a call.
+6. **HANGUP** ends a call of a kind that is not private. A private call (kinds 5 and 6)
+   ends without one: the client closes the call's own socket and forgets the call, as the
+   eufy app does **[app]**.
 
 | kind | `call_type` | `eufy_p2p_type` | used for |
 |---|---|---|---|
@@ -177,20 +181,26 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   keeps a per-station list of them as the eufy app does (a report replaces the record
   with the same address; beyond 8 per server type the slowest is dropped);
 - sends DISCOVER three times, 4 s apart, before giving up, and uses its answer only when
-  it names an IPv4 address (a name would need a DNS lookup on the event loop);
+  it names an IPv4 address (a name would need a DNS lookup on the event loop); the login
+  server and the answer's IPv4 backups are kept as `discovered`;
+- logs in to another server with the key exchange on the session's request
+  (`switch_server`);
 - answers a packet with the re-discover flag with DISCOVER and a quick login;
 - sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
-  sleeping device;
+  sleeping device; the connection stays open until the next resend, the end of the
+  private call it answers for, or `close`;
 - drops datagrams from any address but the signaling host and the login server, and
   keeps at most 64 unread events per call (the oldest dropped);
-- reports the first socket error (`on_lost`); `close` hangs up open calls, closes every
-  socket and fails pending requests with `SignalingError`.
+- reports the first socket error (`on_lost`); `close` ends open calls (as above: a
+  private call without a HANGUP), closes every socket and fails pending requests with
+  `SignalingError`.
 
 Errors: `SignalingError` (`code`: 401 for a refused login), `CallRefusedError` (486 or
 480, `code` None for a hang-up before the answer), `DeviceTimeoutError` for a step that
-gets no answer, `ProtocolError` for an answer that does not decode. The sequence up to
-an ICE-connected data channel is **[verified]** on a HomeBase 3 with a probe client; this
-client has run only against the library's loopback fake (`eufy_home_security.testing.rtc`).
+gets no answer, `ProtocolError` for an answer that does not decode. The sequence up to an
+ICE-connected data channel is **[verified]** on a HomeBase 3 with a probe client; this
+client has run only against the library's loopback fake
+(`eufy_home_security.testing.rtc`).
 
 ## Session
 
@@ -216,10 +226,10 @@ client has run only against the library's loopback fake (`eufy_home_security.tes
 5. the KCP data channel over the ICE connection, framed as the answer's byte 2 says (bit
    0: the 32-byte prefix).
 
-`start` returns once the data channel is up and otherwise raises the attempt's error
-with nothing left running: `MissingDependencyError` without the `rtc` extra (before any
-socket), the client's errors above, `DeviceTimeoutError` when ICE does not connect in 20
-s (also when its checks fail: the device does not signal the end of its candidates, so
+`start` returns once the data channel is up and otherwise raises the attempt's error with
+nothing left running: `MissingDependencyError` without the `rtc` extra (before any
+socket), the client's errors above, `DeviceTimeoutError` when ICE does not connect in 20 s
+(also when its checks fail: the device does not signal the end of its candidates, so
 aioice reports no failure through the session), `CommunicationError` when the session is
 closed during the connect (a direct `IceTransport` caller that signals the end of the
 remote candidates also gets it for failed checks). A signaling socket error or a hang-up
@@ -227,20 +237,43 @@ of the data call during these steps ends them at once with that error (a socket 
 `CommunicationError`). The first `start` gives up with `DeviceTimeoutError` when no
 connection is up within 180 s, all steps and retries together (the library's bound: it
 covers DISCOVER, a refused quick login and the key exchange, gathering, the CALL's wake
-re-sends and TCP connect, the 60 s answer wait and ICE, with a margin; without it a
-quick login against a dead server alone waits 7 to 9 minutes through the LOGIN retries).
-The cleanup after the bound runs outside it: closing a TURN allocation on an unreachable
-TURN server can take 30 s and more. The eufy app has no such bound on its first connect.
-After that the session reconnects by itself when the signaling socket fails, the device
-hangs up the call or the data channel stops: it waits 1 s, closes everything, waits 0.5
-s and connects again, as the eufy app does. A failed reconnect waits 1.5 s for its first
-three failures, then twice the previous wait, at most 64 s (the library's back-off);
-reconnects after a working connection go on until `close`, with no overall bound.
-`close` hangs up and closes every socket and task, the ICE connectivity checks of a
-connect still running included. One leftover is aioice's: with a TURN server in the
-call, a cancel or close while candidates are gathered leaves aioice's TURN allocation
-running until its request times out, or its socket open when the server answers after
-it. Commands go over the channel through the [station link](#station-link).
+re-sends and TCP connect, the 60 s answer wait and ICE, with a margin; without it a quick
+login against a dead server alone waits 7 to 9 minutes through the LOGIN retries). The
+cleanup after the bound runs outside it: closing a TURN allocation on an unreachable TURN
+server can take 30 s and more. The eufy app has no such bound on its first connect. After
+that the session restarts the data call by itself, as the eufy app restarts a private call
+**[app]**: a call that fails or is lost (no answer, ICE not up in time, the data channel
+or ICE gone, the device's hang-up) ends locally, and the next CALL goes out on the same
+login 0.4 s later (two of the app's 0.2 s channel checks), with no growth and no end. A
+call refused with another code than 480 (486, busy) ends at once, and the next CALL goes
+out 20 s after the refused one (the data channel's connect window). A CALL refused with
+480 logs the client in again before the next CALL: at once, on the same socket and server,
+unless the last re-login began less than 9 s before. A skipped or failed re-login
+(refused, or unanswered within 9 s) is followed, 9 s after it, by a reset: a new socket
+and a key-exchange login at the same server, repeated every 9 s until one succeeds, so a
+station that refuses every CALL with 480 gets about one CALL per 9 s. When the signaling
+socket fails while the data channel is up, the session waits 1 s, closes everything, waits
+0.5 s and signs in again (DISCOVER or a quick login, then LOGIN), as the eufy app does. A
+failed sign-in, a signaling socket error during a connect, a station that picks QUIC and
+an unreadable answer wait 1.5 s for their first three failures, then twice the previous
+wait, at most 64 s (the library's back-off, which restarted CALLs do not advance); a reset
+that cannot open its socket drops the login, and the session signs in again 1.5 s later.
+Reconnects after a working connection go on until `close`, with no overall bound. The eufy
+app restarts its private calls only while the station is in use; the session's link is
+wanted as long as it runs, so it restarts until `close`, also when every call fails at
+once: a station that hangs up each CALL before its answer, or a local socket error at ICE
+or at the call's own socket, gets a new CALL every 0.4 s for as long as it lasts. The
+app's 20-29, 50-59 and 100-109 s waits after repeated disconnects apply to the other call
+kinds only. Before the first connection a station's supervisor retries a failed `start`
+(5, 15, 60, then 300 s); after it the supervisor's connect waits for the session's own
+reconnect (at most 60 s) instead of starting another, so the two schedules never add up.
+Every failed or lost connect ends its data call locally (no HANGUP, see
+[Sequence](#sequence)). `close` ends the data call and closes every socket and task, the
+ICE connectivity checks of a connect still running included. One leftover is aioice's:
+with a TURN server in the call, a cancel or close while candidates are gathered leaves
+aioice's TURN allocation running until its request times out, or its socket open when the
+server answers after it. Commands go over the channel through the [station
+link](#station-link).
 
 `on_connection` reports each connection of the session: None once a data channel is up
 (the first and every reconnect), and the cause when one is lost, before the reconnect
@@ -252,6 +285,55 @@ which step an error belongs to; `IceTransport.selected_pair()` names the candida
 of the pair ICE nominated, and each received data-channel message carries its link
 header's length (`LinkMessage.header_len`). `rtc/diagnostics.py` reads them for
 `eufy-security diagnose rtc` ([how-to/diagnose-rtc.md](../how-to/diagnose-rtc.md)).
+
+`stats()` (`RtcSessionStats`) keeps a connect record from the session's creation:
+connects begun and made, the steps the newest connect reached, the data CALLs' answer
+codes (the first 64 answers of each CALL counted by code, at most 16 distinct codes,
+later ones as `other`), the newest connect's candidate types on each side (`host`,
+`srflx`, `prflx`, `relay`, any other as `other`; the device's counted as they arrive,
+also those ICE then rejects), whether its CALL was accepted with a TURN relay (None
+while no 100 or 200 arrived), its selected pair's types, the time the newest successful
+connect took, and the last error's class and code, and how many signaling servers it
+knows, logged in to and marked failed. It holds no address, identifier or key. The
+station link hands it to the station session's `SessionStats.rtc`.
+
+### Server failover
+
+The session keeps the login servers it learns, for its life (`rtc/servers.py`
+`ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones; a
+name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
+server of a quick login. It keeps at most 68 (a library bound; the app keeps every one).
+When a private CALL's server sends no **100** in time, the client acts as the eufy app
+does for the data call and the live call alike **[app]** (`rtc/failover.py`
+`CallFailover`; a station's live calls keep their own pool, see [Live
+view](#live-view-app)):
+
+- the wait for the 100 is 5 s, then 10 s after one unanswered CALL in a row and 20 s after
+  two or more (never more than 20 s, the data channel's connect window); a 100 or the
+  device's answer resets it. No decision falls within 8 s of a login or a 100 (the server
+  proved alive) or within 3 s of the last switch;
+- the server is marked failed, also when it is the only one, and the next one chosen from
+  the others: one that has not failed within 60 s before one that has; among those, the
+  higher score (a point per 10 s since its last failure, at most 100, plus a quarter of
+  the login round trip's score: 20 up to 10 ms, falling to 15 at 51-100 ms, 10 at 200 ms,
+  5 at 500 ms, 0 beyond), the one learnt first on a tie; among recent failures, the one
+  that failed longest ago, so with every server failed the session goes round them;
+- the client ends the unanswered CALL (its socket closed, no HANGUP), logs in to the
+  chosen server with the key exchange and places the CALL again there. After 30 s of
+  failures with no login or 100 in between (at most once per 30 s), it sends DISCOVER to
+  the signaling host instead, logs in to its answer and places the CALL there, unless the
+  failed server is the host itself. With one server known, this is the only way on: until
+  then the session keeps waiting on its CALL (the app places it anew), so a station whose
+  DISCOVER answer lists no backups discovers again at its third unanswered wait, about 38
+  s after the login (8 s for the login's alive hold, then 10 and 20 s);
+- the answer timeout (60 s from the first CALL) bounds the whole CALL step, the logins
+  and DISCOVER of a switch included: what is still running then fails the connect with
+  `DeviceTimeoutError`. A switch login the server refuses fails the connect at once; the
+  session signs in again on its back-off (see [Session](#session)).
+
+The eufy app's score also weighs when a server was last used and a value of its server
+cache; the session does not, and it does not read back the records it reports to
+`on_server_info`.
 
 ## Media plane
 
@@ -267,9 +349,120 @@ Media is RTP H.265 (payload type 97) or H.264 (99), FlexFEC (125), audio on 111 
 H.264 (RFC 6184, single NAL units, STAP-A, FU-A) and H.265 (RFC 7798 without DONL:
 single NAL units, aggregation and fragmentation units) into Annex B access units with a
 keyframe flag; a lost fragment drops its NAL unit, and an access unit whose payloads pass
-4 MiB is dropped whole. No media has been received from a
-device; ICE for a media call, SRTP and the in-frame encryption of parameter sets, IDR
-slices and audio are not part of the library yet.
+4 MiB is dropped whole.
+
+**SRTP** (`rtc/srtp.py`, RFC 3711 `AES_CM_128_HMAC_SHA1_80`) **[app]**: the session keys
+come from the template's master key by the RFC 3711 key derivation (rate 0); a packet's
+payload is AES counter mode, the 10-byte HMAC-SHA1 tag covers the header, the payload and
+the rollover counter. The receiver estimates the rollover counter per SSRC (RFC 3711
+appendix A; at most 16 SSRCs kept) and moves it only for a packet whose tag verifies; a
+packet whose extended index (rollover counter and sequence number) is not above every
+earlier one of its SSRC, a duplicate or a late packet, is dropped as lost. The key is the
+same in every call, so SRTP protects nothing by itself here; the in-frame layer below
+carries the call's own key.
+
+**In-frame encryption** (`rtc/frame_crypto.py`) **[app]**: AES-128-GCM under the content
+key and IV of the device's answer (16 and 12 ASCII bytes used as they are, the IV the same
+for every frame), no additional data, the 16-byte tag after the ciphertext:
+
+| what | scope |
+|---|---|
+| parameter set (H.265 VPS, SPS, PPS; H.264 SPS, PPS), one per RTP payload | the payload from byte 2 to the end; opened only when it can hold a tag (H.265 at least 18 bytes, H.264 more than 18), else taken as it is |
+| keyframe | from two bytes into its first IDR slice (H.265 type 19, H.264 type 5, the latter only at a header offset below 0x3ff) to the end of the access unit, as one message: later slices' start codes lie inside it; a keyframe without such a slice (an H.265 CRA, for example) or shorter than 17 bytes is taken as it is |
+| other video frames | clear |
+
+**Receiving** (`rtc/live_media.py` `RtcMediaReceiver`) **[app]**: per datagram, RTCP is
+ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), a
+parameter set opened before depacketizing and a keyframe after; the result is the
+`MediaFrame` a P2P live stream yields. Nothing is delivered before the first keyframe; a
+keyframe whose tag does not verify, and an H.265 keyframe without its VPS, SPS and PPS in
+its first 1 KiB, is dropped with every frame after it until the next keyframe (as the eufy
+app's receiver does); a parameter set that does not open is dropped, and so is a frame
+whose RTP time is not after the last one delivered, unless it is a keyframe: that one is
+delivered 1 ms after the last frame and the clock goes on from it, so a sender whose RTP
+time jumps back (a restart, a new SSRC with a lower base) resumes at its next keyframe.
+Timestamps are the 90 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the
+first frame. Audio and FEC packets are counted and dropped: the audio framing is not
+established. Each kind of drop is counted (`ReceiverStats`).
+
+**The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
+station's logged-in signaling client (with the [server failover](#server-failover)), its
+channel the camera's, with a fresh `sdp_info` (data-channel flag clear); the device's
+answer gives its ICE credentials and the content key and IV of the in-frame layer (16 and
+12 characters, else `ProtocolError`); ICE runs as the controlled side, candidates going
+both ways as INFO `{"candidate": ...}` (at most 16 of the device's taken), within 20 s or
+`DeviceTimeoutError`. A refusal, an answer that does not decode or ICE that does not
+connect hangs the call up and closes the connection before the error is raised.
+`MediaCall.stream` is the live view (`rtc/live_stream.py` `RtcLiveStream`), with the
+surface of a P2P live stream: iterate it for `MediaFrame`s from the first keyframe on;
+RTCP packets go to the caller's command channel; `aclose` (or leaving `async with`) runs
+the caller's live stop, then hangs the call up and closes the connection, once, a failed
+stop logged rather than raised. It raises `DeviceTimeoutError` when no media arrives
+within 20 s, `ProtocolError` when media arrives but no keyframe decodes in that time,
+`CommunicationError` when the connection is lost or the device hangs up (after the frames
+already queued), and ends after 10 s without a frame; a reader that lets 250 frames pile
+up loses video to the next keyframe. No media has been received from a device yet.
+
+## Live view **[app]**
+
+A device the eufy app streams over WebRTC behind a P2P station (a HomeBase 3 or T8025
+in its WebRTC firmware window, see [media.md § WebRTC or
+P2P](media.md#webrtc-or-p2p-declared-eufy-app)) is opened by `Station.async_open_live`
+on a live call when the consumer opts in (`EufySecurity(..., rtc=True)` and the `rtc`
+extra; `rtc/live_call.py` `RtcLiveOpener`):
+
+- **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
+  client per station shared by its live calls (quick login while the record is good, else
+  DISCOVER first), closed with the last stream. The live CALL takes the
+  [server failover](#server-failover) over the servers the station's live calls learnt.
+  A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
+  app hangs up every call of the login on a 480, ends the other open streams on that
+  client with `CommunicationError` (no live stop, also for a stream that already failed
+  unread, whose reader gets its own error; their calls end locally). The data call has its
+  own login and failover and is not ended by a live 480. The client stays open, and the
+  next open first ends any stream opened on it since, then logs it in again at the data
+  call's pace ([Session](#session): at once on the same socket unless the live calls' last
+  re-login began less than 9 s before, else a reset 9 s after it), with one reset at most:
+  a reset that fails (its socket, or its login refused or unanswered within 9 s) raises
+  its failure to that open (`DeviceTimeoutError`, `SignalingError` or `ProtocolError`;
+  `OSError` for the socket) and drops the client, so the open after it signs in. That open
+  waits at most about 18 s for the re-login (9 s, then one login of at most 9 s), and the
+  opens of the station behind it wait for it. With no stream on it and no open for 9 s,
+  the marked client closes; the next open then signs in, still at least 9 s after the last
+  re-login began. The eufy app then restarts the hung-up calls by itself; the library
+  leaves the reopen to the consumer.
+  Closing the station (or the client) cancels a live open under way, ends the open
+  streams without the live stop (their calls end) and closes the signaling.
+- **Open and stop**: the device's own handler's `open_live_stream` and
+  `close_live_stream`, as run under the WebRTC player's input (stream type 2,
+  `extValue` 1000, the view's fields, no media key, the station's message id 1 to 255
+  then 1). Which products send both on the live call, and in which form the library
+  builds them, is generated data (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`,
+  `LIVE_STOP_RTC`): where the handler routes either over the data channel, or sends a
+  form the library does not build, the device keeps its `UNKNOWN` grade and its refusal.
+- **Command route**: each command is an XZYH frame, subheader `01 00 <channel> 00 00 00`,
+  sealed under the media key of the device's answer ([Command
+  encryption](#command-encryption); a body-less one goes clear), sent as one DATA frame of
+  the [command channel](#command-channel) in an `AZWC`/0 RTCP APP packet with the client's
+  audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers
+  with a DATA frame of its own: an XZYH frame of the command's type whose body starts with
+  the `int32le` result (an empty body 0), read in clear whatever its header says, as the
+  eufy app reads it. Only that answer completes the command: no answer within 15 s (the
+  handler's open timeout) raises `DeviceTimeoutError`, a non-zero result the typed command
+  error (`CommandRejectedError`), and the call ends without a stop. A HomeBase 3
+  acknowledges the DATA and answers a live open as DATA **[verified]**; an open that
+  succeeds has not been seen.
+- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
+  P2P `MediaStream` is). Closing it sends the stop on the same route while the
+  connection is still read, waits at most 5 s for its answer (a library bound), then
+  ends the call (no HANGUP: a private call). The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
+  the firmware, as the app's player decides it.
+
+Not established: the CALL's channel for a camera behind a station (the camera's channel
+is sent), the station message id's first value after an app start, and whether a
+station other than those four seals the frames on its firmware. `wait`, `preset` and the
+media key of `async_open_live` do not apply to a live call (`preset` raises
+`UnsupportedError`), and the live image (`ImageSource.LIVE`) is not taken from it yet.
 
 ## Command encryption
 
@@ -362,8 +555,9 @@ supervisor) is the same as over P2P; only the link differs:
   string command (1132, 1215-1217, 1414) carries a 128-byte public-key field after its P2P
   body, zero-filled; a recording's playback (1025) raises `UnsupportedError`. The other
   route, commands carried in RTCP APP packets on the media call
-  ([Command channel](#command-channel)), raises `UnsupportedError`: the media call is not
-  implemented. Each command is sent once (KCP retransmits); the P2P resend of a command
+  ([Command channel](#command-channel)), raises `UnsupportedError`: this link places no
+  media call (a live call is opened only for a device behind a P2P station, [Live
+  view](#live-view-app)). Each command is sent once (KCP retransmits); the P2P resend of a command
   with neither a receipt nor an ACK does not apply.
 - **scalar settings** (the four scalar forms of [commands.md § Frame
   forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each
@@ -432,8 +626,11 @@ station link is declared from the eufy app and not verified on hardware.
 
 ## Open
 
-- media from a device the station serves over WebRTC (ICE, SDES-SRTP, the in-frame
-  encryption) and a successful live open;
+- the live call and its media against a device: the kind-6 CALL, ICE, SRTP, the in-frame
+  decryption and the stream are built from the eufy app but have never run against one;
+  the live open on the call and its use by `Station.async_open_live` are not built;
+- which channel number the kind-6 CALL names for a camera behind a station, and whether
+  it carries a `boot_action`;
 - the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
   and body, a notification over the data channel, which stations send their frames
   clear;
@@ -442,4 +639,6 @@ station link is declared from the eufy app and not verified on hardware.
 - the source of the command media key (the answer's `sdp_info` content key is inferred);
 - this client and session against hardware (only a probe client has run the sequence);
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
-  runs did).
+  runs did);
+- server failover against hardware, and the app's server-cache terms of the server score
+  (see [Server failover](#server-failover)).

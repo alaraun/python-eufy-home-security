@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -39,7 +40,13 @@ from eufy_home_security.devices.capabilities import (
     DeviceProfile,
     profile_for_serial,
 )
-from eufy_home_security.devices.live_open import NVR_OPENS, LiveOpen, has_live_open, live_open
+from eufy_home_security.devices.live_open import (
+    NVR_OPENS,
+    LiveOpen,
+    LiveStop,
+    has_live_open,
+    live_open,
+)
 from eufy_home_security.devices.live_view import (
     LENS_LIST_PARAM,
     Lens,
@@ -59,7 +66,9 @@ from eufy_home_security.devices.model_settings import (
 from eufy_home_security.devices.ptz import ptz_form
 from eufy_home_security.devices.radar_zones import encode_rows
 from eufy_home_security.devices.recipes import (
+    BARE_OPEN_KEY_LEN,
     MAX_PRESET_SLOTS,
+    MAX_ZOOM,
     PARENT_CONNECT_TYPES,
     ConnectType,
     PanTilt,
@@ -118,7 +127,11 @@ from eufy_home_security.p2p.media import (
     StillFormat,
     VideoCodec,
 )
-from eufy_home_security.p2p.messages import HISTORY_RECORD_COUNTER, STANDALONE_RECEIPT_LEN
+from eufy_home_security.p2p.messages import (
+    HISTORY_RECORD_COUNTER,
+    LIVE_OPEN_SUBHEADER_FLAG,
+    STANDALONE_RECEIPT_LEN,
+)
 from eufy_home_security.p2p.params import ParamDump
 from eufy_home_security.p2p.session import (
     CommandOutcome,
@@ -269,9 +282,10 @@ async def test_guard_mode_accepts_names(station: Station, fake: FakeStation) -> 
 CAMERA_CH1 = dataclasses.replace(CAMERA, channel=1)
 
 
-async def _child_station(fake: FakeStation, camera: CloudDevice) -> Station:
+async def _child_station(fake: FakeStation, camera: CloudDevice, *, update: bool = True) -> Station:
     """A T8030 with ``camera`` paired on channel 1 (the fake's camera block moved
-    there); settings writes answered."""
+    there); settings writes answered. ``update=False``: the model data loaded, not yet
+    connected."""
     fake.params[1] = fake.params.pop(0)
     fake.reply_to_settings = True
 
@@ -282,7 +296,10 @@ async def _child_station(fake: FakeStation, camera: CloudDevice) -> Station:
         SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
     )
     st = Station(STATION, session, sub_devices=[camera])
-    await st.async_update()
+    if update:
+        await st.async_update()
+    else:
+        await st.async_load_settings()
     return st
 
 
@@ -513,6 +530,32 @@ async def test_a_snooze_write_is_the_json_text_frame_on_the_device_s_channel(
     assert fake.json_frames_received[-1] == (1271, 1, body)
     assert all(r["cmd"] != 1271 for r in fake.received)
     assert outcome is CommandOutcome.APPLIED
+
+
+async def test_a_1350_write_whose_body_names_the_owner_fills_it_when_sent(
+    fake: FakeStation,
+) -> None:
+    """A generated 1350 body member that takes the owner's id (a doorbell chime list's
+    ``encrypt_key``) is filled when the write is sent, also as the station's first command."""
+    fake.apply_settings = False
+    st = await _child_station(
+        fake, dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN), update=False
+    )
+    try:
+        chime = {
+            "chime_mac": "0200000000a1", "chime_sn": "T8023P0000000001", "enable": 1,
+            "volume": 13, "voice_type": 3, "is_play": 1, "trigger_type": 1,
+        }  # fmt: skip
+        setting = st.setting(model_settings.CHIME_SETTING, device_sn=_T8213_SN)
+        ctx = st._write_context(_T8213_SN, None)
+        wire = model_settings.typed_write(setting, {"chimes": [chime]}, ctx)
+        await st._async_send_write(setting, wire, ctx)
+        last = fake.received[-1]
+        assert (last["cmd"], last["mChannel"]) == (6239, 1)
+        assert request_params(last) == {"chimes": [chime], "encrypt_key": fake.account_id}
+        assert setting.decode(st.session.params.get((1, 6239))) == {"chimes": [chime]}
+    finally:
+        await st.async_close()
 
 
 async def test_a_json_text_write_without_a_receipt_is_delivered_not_applied(
@@ -1453,6 +1496,71 @@ def test_a_model_declaring_no_battery_value_reports_no_level_but_its_low_battery
     siren = _sub(_SIREN_SN, 0, 5)
     device = _state_of({5: {1101: "49", 1601: "1"}}, sub_devices=(siren,)).devices[5]
     assert (device.serial, device.battery, device.low_battery) == (_SIREN_SN, None, True)
+
+
+def test_a_siren_s_1101_reads_as_its_battery_voltage_with_the_raw_value_kept() -> None:
+    """The T8970's reported conversion (2.56 V + 10 mV per unit); no level all the same."""
+    siren = _sub(_SIREN_SN, 0, 5)
+    device = _state_of({5: {1101: "62", 1601: "0"}}, sub_devices=(siren,)).devices[5]
+    assert (device.battery_voltage, device.battery_voltage_raw) == (3.18, 62)
+    assert (device.battery, device.params[1101]) == (None, "62")
+
+
+def test_a_siren_s_out_of_window_1101_gives_no_voltage_but_its_raw_value() -> None:
+    siren = _sub(_SIREN_SN, 0, 5)
+    device = _state_of({5: {1101: "1"}}, sub_devices=(siren,)).devices[5]
+    assert (device.battery_voltage, device.battery_voltage_raw) == (None, 1)
+
+
+def test_a_device_without_a_reported_scale_has_no_battery_voltage() -> None:
+    """A keypad's 1101 is raw too, but nobody measured it; a camera's is a level."""
+    keypad = _sub("T8960P0000000006", 0, 6)
+    state = _state_of({6: {1101: "62"}, 0: {1101: "62", 1400: "0"}}, sub_devices=(keypad,))
+    for device in state.devices.values():
+        assert (device.battery_voltage, device.battery_voltage_raw) == (None, None)
+
+
+def test_battery_voltage_support_follows_the_reported_scales() -> None:
+    hub = _hub_with(_sub(_SIREN_SN, 0, 5), CAMERA)
+    reported = hub.battery_voltage_support(_SIREN_SN)
+    assert reported.support is Support.REPORTED
+    assert "#284" in reported.source
+    for serial in (SYNTHETIC.camera_sn, "T8960P0000000006", SYNTHETIC.station_sn):
+        evidence = hub.battery_voltage_support(serial)
+        assert evidence.support is Support.UNKNOWN
+        assert evidence.source
+
+
+def test_log_lines_show_1101_in_percent_only_where_the_model_reads_a_level_from_it() -> None:
+    """A level for a block the library reads one from; a raw siren value has no unit."""
+    base = _unconnected_station(host=None, local_ip=None, local_port=0)
+    hub = Station(base.device, base.session, sub_devices=(_sub(_SIREN_SN, 0, 5),))
+    state = hub._state(_dump_of({0: {1101: "87"}, 5: {1101: "62"}}))
+    assert (state.devices[0].battery, state.devices[5].battery) == (87, None)
+    assert hub.session._param(1101, 0).describe("87") == "battery (battery level) = 87 %"
+    assert hub.session._param(1101, 5).describe("62") == "battery (battery value) = 62"
+
+
+def test_battery_voltage_support_is_unknown_for_a_siren_not_paired_here() -> None:
+    evidence = _hub_with(CAMERA).battery_voltage_support(_SIREN_SN)
+    assert evidence.support is Support.UNKNOWN
+    assert "not paired" in evidence.source
+
+
+@pytest.mark.parametrize(
+    ("serial", "product_code", "volts", "grade"),
+    [
+        ("T8960P0000000006", "T8970", 3.18, Support.REPORTED),
+        (_SIREN_SN, "T8960", None, Support.UNKNOWN),
+    ],
+)
+def test_the_battery_voltage_follows_the_cloud_s_product_code_not_the_serial(
+    serial: str, product_code: str, volts: float | None, grade: Support
+) -> None:
+    device = dataclasses.replace(_sub(serial, 0, 5), raw={"device_new_pn": product_code})
+    state = _state_of({5: {1101: "62"}}, sub_devices=(device,))
+    assert state.devices[5].battery_voltage == volts
+    assert _hub_with(device).battery_voltage_support(serial).support is grade
 
 
 @pytest.mark.parametrize(("raw", "upgrading"), [("0", False), ("1", True), ("", None)])
@@ -4121,6 +4229,15 @@ async def test_a_preset_image_stream_may_idle_the_patched_stream_idle(
     assert idles == [0.75]
 
 
+def test_a_preset_image_stream_ends_sooner_than_a_live_view() -> None:
+    """A preset image's stream outlasts the settle and a live view's wait, and ends before
+    a live view's idle end."""
+    idle = station_mod.PRESET_STREAM_IDLE_SECONDS
+    assert idle == 12.0
+    assert idle > station_mod.PRESET_SETTLE_SECONDS
+    assert session_mod.MEDIA_LIVE_WAIT < idle < session_mod.MEDIA_LIVE_IDLE_TIMEOUT
+
+
 async def test_presets_refresh_and_cache(standalone_station: Station, fake: FakeStation) -> None:
 
     cache = SessionCache(MemoryStore(), "test@example.com")
@@ -4259,15 +4376,59 @@ async def test_a_camera_whose_handler_sends_mvalue5_gets_it_behind_a_homebase(
         while not fake.stop_commands:
             await asyncio.sleep(0.02)
     (stop,) = fake.stop_commands
-    assert (stop["cmd"], stop["mValue5"]) == (1004, 0), "the handler's close carries no mValue5"
+    assert stop["cmd"] == 1004
+    assert "mValue5" not in stop, "the handler's close carries no mValue5"
+
+
+@pytest.mark.parametrize("channel", [0, 3])
+async def test_a_standalone_bare_1003_device_opens_and_stops_live(
+    fake: FakeStation, channel: int
+) -> None:
+    serial = "T8203P1000054321"
+    station = await _standalone(fake, serial, channel=channel)
+    try:
+        assert live_open("T8203", ConnectType.SINGLE) is LiveOpen.BARE
+        assert station.live_support(serial).support is Support.DECLARED
+        assert ImageSource.LIVE in station.image_sources(serial)
+        async with await station.async_open_live(serial) as stream:
+            await anext(aiter(stream))
+        ((subheader, body),) = fake.bare_live_opens
+        assert (subheader[2], subheader[4]) == (channel, LIVE_OPEN_SUBHEADER_FLAG)
+        assert body[:4] == bytes(4)  # channel 0 on its own session, whatever its listed one
+        assert len(body) == 4 + BARE_OPEN_KEY_LEN + 1
+        assert body[-1] == 0
+        assert fake.live_open_payloads == []
+        async with asyncio.timeout(3):
+            while not fake.bare_stops:
+                await asyncio.sleep(0.02)
+        assert fake.bare_stop_frames == [(channel, bytes(4))]
+    finally:
+        await station.async_close()
+
+
+async def test_a_standalone_bare_1003_open_is_not_held_by_a_wake_backoff(fake: FakeStation) -> None:
+    # a standalone device is its own station: no station wakes it
+    serial = "T8203P1000054321"
+    station = await _standalone(fake, serial)
+    try:
+        station.session._wake_backoff.failures[0] = (1, time.monotonic() + 60, -204)
+        async with await station.async_open_live(serial) as stream:
+            await anext(aiter(stream))
+        assert len(fake.bare_live_opens) == 1
+    finally:
+        await station.async_close()
 
 
 async def test_a_camera_whose_handler_open_is_not_implemented_is_refused_before_sending(
     station: Station, fake: FakeStation
 ) -> None:
-    lock = dataclasses.replace(CAMERA, device_sn="T8530P2000067890")
-    hub = Station(station.device, station.session, sub_devices=[lock])
-    with pytest.raises(UnsupportedError, match="T8530 live stream behind a HB3 station"):
+    # the T8530 handler sends its bare open behind a HomeBase 1 too, where the library sends none
+    hb1_sn = "T8001" + SYNTHETIC.station_sn[5:]
+    lock = dataclasses.replace(CAMERA, device_sn="T8530P2000067890", station_sn=hb1_sn)
+    hub_device = dataclasses.replace(station.device, device_sn=hb1_sn)
+    hub = Station(hub_device, station.session, sub_devices=[lock])
+    assert live_open("T8530", ConnectType.HB1) is LiveOpen.BARE
+    with pytest.raises(UnsupportedError, match="T8530 live stream behind a HB1 station"):
         await hub.async_open_live(lock.device_sn)
     assert fake.live_opens == []
     assert hub.live_support(lock.device_sn).support is Support.UNKNOWN
@@ -4550,8 +4711,9 @@ async def test_concurrent_multi_camera_opens_share_one_parameter_read(
     hub = Station(station.device, station.session, sub_devices=[camera])
     views: list[LensView] = []
 
-    async def record_open(channel: int, **kwargs: Any) -> None:
+    async def record_open(channel: int, **kwargs: Any) -> SimpleNamespace:
         views.append(kwargs["live_view"].view)
+        return SimpleNamespace(closed=False)
 
     monkeypatch.setattr(station.session, "async_open_live", record_open)
     await asyncio.gather(*(hub.async_open_live(camera.device_sn) for _ in range(2)))
@@ -4660,6 +4822,22 @@ async def test_a_wifi_camera_behind_a_homebase_3_gets_its_handlers_1700_open_and
         while not fake.bare_stops and 1004 not in [o.get("cmd") for o in fake.received]:
             await asyncio.sleep(0.02)
     assert fake.bare_stop_frames == ([(3, (3).to_bytes(4, "little"))] if bare_stop else [])
+
+
+async def test_a_camera_with_the_station_open_gets_its_handlers_stop_behind_a_homebase_3(
+    station: Station, fake: FakeStation
+) -> None:
+    camera = dataclasses.replace(CAMERA, device_sn="T8203P2000067890", channel=3)
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    async with await hub.async_open_live(camera.device_sn) as stream:
+        await anext(aiter(stream))
+    assert fake.live_opens == [3]
+    assert fake.doorbell_payloads == []
+    async with asyncio.timeout(3):
+        while not fake.bare_stops:
+            await asyncio.sleep(0.02)
+    assert fake.bare_stop_frames == [(3, (3).to_bytes(4, "little"))]
+    assert 1004 not in [o.get("cmd") for o in fake.received]
 
 
 @pytest.mark.parametrize("firmware", ["3.8.7.4", "3.8.8.0"])
@@ -4780,6 +4958,33 @@ def _routed_hub(station_code: str, firmware: str, child: str, channel: int = 3) 
         CAMERA, device_sn=child, station_sn=hub_sn, channel=channel, main_sw_version="9.0.0.0"
     )
     return Station(device, hub.session, sub_devices=[camera])
+
+
+@pytest.mark.parametrize(
+    ("hub_code", "child", "stop"),
+    [
+        ("T8025", "T8160P2000067890", LiveStop.STATION),
+        ("T8010", "T8160P2000067890", LiveStop.BARE),
+        ("T8030", "T8203P2000067890", LiveStop.BARE),
+        ("T8025", "T8203P2000067890", LiveStop.BARE),
+    ],
+)
+async def test_a_station_open_gets_the_stop_its_handler_sends_behind_that_station(
+    monkeypatch: pytest.MonkeyPatch, hub_code: str, child: str, stop: LiveStop
+) -> None:
+    hub = _routed_hub(hub_code, "9.0.0.0", child)
+    opened: list[dict[str, Any]] = []
+
+    async def open_live(channel: int, **kwargs: Any) -> Any:
+        opened.append({"channel": channel, **kwargs})
+        raise UnsupportedError("stub")
+
+    monkeypatch.setattr(hub.session, "async_open_live", open_live)
+    with pytest.raises(UnsupportedError):
+        await hub.async_open_live(child)
+    (call,) = opened
+    assert call["live_open"] is LiveOpen.STATION
+    assert call["live_stop"] is stop
 
 
 @pytest.mark.parametrize(
@@ -5736,7 +5941,7 @@ def test_the_grade_sweeps_span_every_product_and_every_grade() -> None:
             station, serial = _placed(code, parent)
             grades.update(station.ptz_support(serial, c).support for c in PTZ_ACTIONS)
             grades.update(station.ptz_action_support(serial, a).support for a in PtzAction)
-    assert grades == set(Support)
+    assert grades == set(Support) - {Support.REPORTED}  # no pan/tilt grade rests on a report
 
 
 def test_a_verified_model_behind_a_station_the_library_cannot_reach_it_through_is_unknown() -> None:
@@ -5930,9 +6135,10 @@ async def test_set_zoom_out_of_range_sends_nothing(
     assert fake.zoom_writes == []
 
 
-async def test_set_zoom_unsupported(station: Station, fake: FakeStation) -> None:
+@pytest.mark.parametrize("zoom", [2, 13])
+async def test_set_zoom_unsupported(station: Station, fake: FakeStation, zoom: float) -> None:
     with pytest.raises(UnsupportedError, match="has no picture zoom"):
-        await station.async_set_zoom(SYNTHETIC.camera_sn, 2)
+        await station.async_set_zoom(SYNTHETIC.camera_sn, zoom)
     assert fake.zoom_writes == []
 
 
@@ -5986,6 +6192,303 @@ async def test_set_zoom_refused_in_dual_view(
     assert fake.zoom_writes == []
 
 
+async def _paired(fake: FakeStation, camera: CloudDevice) -> Station:
+    """A T8030 with ``camera`` paired on its channel, relayed only under that subheader
+    channel."""
+    assert camera.channel is not None
+    fake.params[camera.channel] = fake.params.pop(0)
+    fake.relayed_channels = {camera.channel}
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
+    )
+    st = Station(STATION, session, sub_devices=[camera])
+    await st.async_update()
+    return st
+
+
+@pytest.mark.parametrize("view_mode", ["12", "0"])
+async def test_a_camera_whose_app_data_does_not_gate_zoom_zooms_in_dual_view(
+    fake: FakeStation, view_mode: str
+) -> None:
+    """A T8172 behind a HomeBase: its thing description and player config tie zoom to no
+    view mode, so the app offers it in dual view (6243 = 12) too."""
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8172P2000054321", device_type=89)
+    fake.params[0][6243] = view_mode
+    st = await _paired(fake, camera)
+    try:
+        await st.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == [3]
+        await _until(lambda: st.zoom(camera.device_sn) == 3.0)
+    finally:
+        await st.async_close()
+
+
+async def test_a_paired_camera_whose_app_data_gates_zoom_is_refused_in_dual_view(
+    fake: FakeStation,
+) -> None:
+    """A paired T8170 in dual view: its data ties zoom to single view, nothing is sent."""
+    fake.params[0][6243] = "12"
+    st = await _paired(fake, PAIRED_PTZ)
+    try:
+        with pytest.raises(UnsupportedError, match="dual view"):
+            await st.async_set_zoom(PAIRED_PTZ.device_sn, 3)
+        assert fake.zoom_writes == []
+    finally:
+        await st.async_close()
+
+
+@pytest.mark.parametrize(
+    ("code", "view_mode", "refusal"),
+    [
+        # the product's own read rule: an empty 6243 is dual on a T8170, single on a T8425
+        ("T8170", "", "dual view"),
+        ("T8425", "", None),
+        ("T8425", "12", "dual view"),
+        ("T8425", "0", None),
+        # a value the read rule cannot place
+        ("T8170", "7", "cannot read"),
+        # a view_mode without a read rule reads as not dual, a reported 6243 = 12 too
+        ("T8416", "12", None),
+        ("T8416", "0", None),
+    ],
+)
+async def test_the_dual_view_gate_reads_the_products_view_mode_setting(
+    fake: FakeStation, code: str, view_mode: str, refusal: str | None
+) -> None:
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn=f"{code}P2000054321")
+    fake.params[0][6243] = view_mode
+    st = await _paired(fake, camera)
+    try:
+        if refusal is None:
+            await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == [3]
+        else:
+            with pytest.raises(UnsupportedError, match=refusal):
+                await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == []
+    finally:
+        await st.async_close()
+
+
+@pytest.mark.parametrize(("view_mode", "refused"), [("12", True), ("0", False)])
+async def test_a_camera_without_the_products_data_keeps_zoom_to_single_view(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, view_mode: str, refused: bool
+) -> None:
+    """A product with no view gate recorded and no data offering dual view: 6243 = 12 is
+    refused."""
+    monkeypatch.setattr(station_ptz, "zooms_in_dual_view", lambda _code: False)
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8172P2000054321", device_type=89)
+    fake.params[0][6243] = view_mode
+    st = await _paired(fake, camera)
+    try:
+        if refused:
+            with pytest.raises(UnsupportedError, match="dual view"):
+                await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == []
+        else:
+            await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == [3]
+    finally:
+        await st.async_close()
+
+
+def test_a_zoom_gated_on_a_view_mode_without_a_read_rule_keeps_its_grade(
+    station: Station,
+) -> None:
+    """The T8416's view_mode has no read rule: the view gate leaves its zoom grade, the
+    handler's, as it is."""
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8416P2000054321")
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    grade = hub.ptz_support(camera.device_sn, Capability.PTZ_ZOOM)
+    assert grade.support is Support.DECLARED
+    assert grade.source.startswith("the T8416 handler's set_picture_zoom")
+
+
+async def test_an_unreported_view_mode_is_not_dual(fake: FakeStation) -> None:
+    """As in the app: a gated camera that has not reported its view mode zooms."""
+    fake.params[0].pop(6243, None)
+    st = await _paired(fake, PAIRED_PTZ)
+    try:
+        await st.async_set_zoom(PAIRED_PTZ.device_sn, 3)
+        assert fake.zoom_writes == [3]
+    finally:
+        await st.async_close()
+
+
+@pytest.mark.parametrize(
+    ("lens_list", "lens_view", "refused"),
+    [
+        (_LENS_LIST, LensView.MAIN, True),
+        (_LENS_LIST, LensView.SUB, False),
+        (_LENS_LIST, LensView.STACKED, False),
+        (_LENS_LIST, LensView.PIP, False),
+        # no lens listed: the lens rule does not apply
+        (None, LensView.MAIN, False),
+    ],
+)
+async def test_a_camera_listing_lenses_zooms_in_no_view_of_its_fixed_lens_alone(
+    station: Station,
+    fake: FakeStation,
+    lens_list: str | None,
+    lens_view: LensView,
+    refused: bool,
+) -> None:
+    camera = _two_lens_camera(lens_list)
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    async with await hub.async_open_live(camera.device_sn, lens_view=lens_view) as stream:
+        await anext(aiter(stream))
+        if refused:
+            with pytest.raises(UnsupportedError, match="fixed lens alone"):
+                await hub.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == []
+        else:
+            await hub.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == [3]
+
+
+async def test_a_later_view_closed_first_leaves_the_fixed_lens_view_in_force(
+    station: Station, fake: FakeStation
+) -> None:
+    """Two views on one channel: closing the later stacked view leaves the fixed lens's
+    view open, and the camera still gets no zoom."""
+    camera = _two_lens_camera()
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    async with await hub.async_open_live(camera.device_sn, lens_view=LensView.SUB) as stream:
+        await anext(aiter(stream))
+    async with await hub.async_open_live(camera.device_sn, lens_view=LensView.MAIN) as main:
+        await anext(aiter(main))
+        stacked = await hub.async_open_live(camera.device_sn, lens_view=LensView.STACKED)
+        assert [v[2] for v in hub._open_views[3]] == [LensView.MAIN, LensView.STACKED]
+        await hub.async_set_zoom(camera.device_sn, 2)
+        await stacked.aclose()
+        with pytest.raises(UnsupportedError, match="fixed lens alone"):
+            await hub.async_set_zoom(camera.device_sn, 3)
+    assert fake.zoom_writes == [2]
+
+
+@pytest.mark.parametrize(
+    ("sent", "refused"),
+    [((LensView.MAIN, LensView.STACKED), False), ((LensView.STACKED, LensView.MAIN), True)],
+)
+async def test_the_view_sent_last_counts_when_opens_complete_out_of_order(
+    station: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    sent: tuple[LensView, LensView],
+    refused: bool,
+) -> None:
+    """Two opens on one channel whose replies come back in reverse order: the layout of
+    the open sent last decides the lens rule."""
+    camera = _two_lens_camera()
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    entered = {view: asyncio.Event() for view in sent}
+    release = {view: asyncio.Event() for view in sent}
+
+    async def held_open(_channel: int, *, live_view: Any, **_kwargs: Any) -> SimpleNamespace:
+        entered[live_view.view].set()
+        await release[live_view.view].wait()
+        return SimpleNamespace(closed=False)
+
+    monkeypatch.setattr(hub.session, "async_open_live", held_open)
+    async with asyncio.timeout(5):
+        tasks = []
+        for view in sent:
+            tasks.append(asyncio.create_task(hub.async_open_live(camera.device_sn, lens_view=view)))
+            await entered[view].wait()
+        for view, task in zip(reversed(sent), reversed(tasks), strict=True):
+            release[view].set()
+            await task
+    if refused:
+        with pytest.raises(UnsupportedError, match="fixed lens alone"):
+            await hub.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == []
+    else:
+        await hub.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == [3]
+
+
+async def test_the_lens_rule_refuses_nothing_without_an_open_view(
+    station: Station, fake: FakeStation
+) -> None:
+    """With no live view open, or after the fixed lens's view closed, the camera zooms."""
+    camera = _two_lens_camera()
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    await hub.async_set_zoom(camera.device_sn, 2)
+    async with await hub.async_open_live(camera.device_sn, lens_view=LensView.MAIN) as stream:
+        await anext(aiter(stream))
+    await hub.async_set_zoom(camera.device_sn, 3)
+    assert fake.zoom_writes == [2, 3]
+
+
+@pytest.mark.parametrize(
+    ("code", "levels", "top"),
+    [
+        # the app's levels cap the zoom
+        ("T8172", (1, 3), 3.0),
+        ("T8180", (1, 3, 5), 5.0),
+        # verified on hardware over 1-12
+        ("T8170", (1, 3), MAX_ZOOM),
+        # on a T8170 serial, but another product: the app's levels
+        ("T8170E", (1, 3), 3.0),
+        # no zoom declared
+        ("T8410", (), MAX_ZOOM),
+    ],
+)
+def test_the_zoom_levels_and_the_largest_zoom(
+    station: Station, code: str, levels: tuple[int, ...], top: float
+) -> None:
+    camera = dataclasses.replace(
+        PAIRED_PTZ, device_sn=f"{code[:5]}P2000054321", raw={"device_new_pn": code}
+    )
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    assert hub.zoom_levels(camera.device_sn) == levels
+    assert hub.max_zoom(camera.device_sn) == top
+
+
+@pytest.mark.parametrize(
+    ("support", "top"), [(Support.VERIFIED, MAX_ZOOM), (Support.DECLARED, 3.0)]
+)
+def test_only_a_verified_zoom_grade_lifts_the_app_levels(
+    station: Station, monkeypatch: pytest.MonkeyPatch, support: Support, top: float
+) -> None:
+    camera = dataclasses.replace(PAIRED_PTZ, raw={"device_new_pn": "T8170"})
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    monkeypatch.setattr(hub, "ptz_support", lambda *_: Evidence(support, "profile"))
+    assert hub.max_zoom(camera.device_sn) == top
+
+
+async def test_a_t8170e_zooms_up_to_its_app_levels_only(fake: FakeStation) -> None:
+    """A T8170E shares the T8170's serial prefix, not its verified 1-12 range."""
+    camera = dataclasses.replace(PAIRED_PTZ, raw={"device_new_pn": "T8170E"})
+    st = await _paired(fake, camera)
+    try:
+        assert st.ptz_support(camera.device_sn, Capability.PTZ_ZOOM).support is (Support.VERIFIED)
+        with pytest.raises(ValueError, match=r"1\.\.3 for this model"):
+            await st.async_set_zoom(camera.device_sn, 4)
+        assert fake.zoom_writes == []
+    finally:
+        await st.async_close()
+
+
+async def test_a_zoom_above_the_models_levels_sends_nothing(fake: FakeStation) -> None:
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8172P2000054321", device_type=89)
+    st = await _paired(fake, camera)
+    try:
+        for zoom in (3.5, 13):
+            with pytest.raises(ValueError, match=r"1\.\.3 for this model"):
+                await st.async_set_zoom(camera.device_sn, zoom)
+        assert fake.zoom_writes == []
+        await st.async_set_zoom(camera.device_sn, 1)
+        await st.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == [1, 3]
+    finally:
+        await st.async_close()
+
+
 async def test_pan_tilt_unsupported(station: Station, fake: FakeStation) -> None:
     with pytest.raises(UnsupportedError, match="has no pan/tilt control"):
         await station.async_pan_tilt(SYNTHETIC.camera_sn, PanTilt.LEFT, settle=0)
@@ -6017,6 +6520,37 @@ async def test_goto_preset_keeps_a_running_live_stream(
 
     assert fake.gotos_while_streaming == [True]
     assert fake.live_opens == [0]
+
+
+async def test_streaming_recorders_name_the_channel_that_streams(fake: FakeStation) -> None:
+    """On a HomeBase, a preset read and a go-to of one camera while another camera streams
+    are recorded as not streaming; the same on the streaming camera are recorded as
+    streaming."""
+    fake.params[2] = dict(fake.params.get(0, {}))
+    fake.relayed_channels = {2}
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
+    )
+    st = Station(STATION, session, sub_devices=[CAMERA, PAIRED_PTZ])
+    try:
+        await st.async_update()
+        async with asyncio.timeout(10):
+            for streaming in (CAMERA, PAIRED_PTZ):
+                stream = await st.async_open_live(streaming.device_sn)
+                async with stream:
+                    await anext(aiter(stream))
+                    await st.async_refresh_presets(PAIRED_PTZ.device_sn)
+                    await st.async_goto_preset(PAIRED_PTZ.device_sn, 2, settle=0)
+    finally:
+        await st.async_close()
+
+    assert fake.live_opens == [0, 2]
+    assert fake.preset_queries_while_streaming == [False, True]
+    assert fake.gotos_while_streaming == [False, True]
 
 
 async def test_goto_preset_and_live_open_at_a_preset_unsupported(
@@ -6499,18 +7033,24 @@ def _p(width: int, height: int) -> MediaFrame:
 
 
 class _EndingStream:
-    """One keyframe; ``closed`` and ``ended`` take the given values once it is delivered."""
+    """One keyframe, taken ``delay`` seconds after the first read and delivered ``held``
+    seconds after that; ``closed`` and ``ended`` take the given values once it is
+    delivered."""
 
-    def __init__(self, *, closed: bool, ended: bool) -> None:
+    def __init__(self, *, closed: bool, ended: bool, delay: float = 0.0, held: float = 0.0) -> None:
         self.closed = self.ended = False
         self._then = (closed, ended)
         self._sent = False
+        self._delay, self._held = delay, held
 
     async def __aenter__(self) -> _EndingStream:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
         return None
+
+    def keep_open(self) -> contextlib.nullcontext[None]:
+        return contextlib.nullcontext()
 
     def __aiter__(self) -> _EndingStream:
         return self
@@ -6519,34 +7059,66 @@ class _EndingStream:
         if self._sent:
             raise StopAsyncIteration
         self._sent = True
+        await asyncio.sleep(self._delay)
+        frame = dataclasses.replace(_key(b"held", 1280, 720), received_at=time.monotonic())
+        await asyncio.sleep(self._held)
         self.closed, self.ended = self._then
-        return _key(b"held", 1280, 720)
+        return frame
 
 
 @pytest.mark.parametrize(
     ("closed", "ended"),
     [
-        (False, False),
-        (True, False),  # queued before the stream failed: taken, as before the failure
-        (True, True),
+        (False, False),  # delivered at a live stream's wait, the stream still open
+        (True, False),  # queued before the stream failed
+        (True, True),  # delivered by the stream's idle end
     ],
 )
-async def test_a_settled_keyframe_is_not_one_the_stream_end_released(
-    standalone_station: Station, monkeypatch: pytest.MonkeyPatch, *, closed: bool, ended: bool
+@pytest.mark.parametrize("early", [True, False])
+async def test_a_settled_keyframe_is_judged_by_when_it_arrived(
+    standalone_station: Station,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    closed: bool,
+    ended: bool,
+    early: bool,
 ) -> None:
-    """A keyframe read after the stream ended by itself was held until its idle end and
-    may predate the settle deadline: it is not taken."""
+    """A keyframe that arrived before the settle deadline may show the camera still
+    turning: it is not taken, however late it is read. One that arrived after it is
+    taken, also when the stream's end delivered it."""
+    settle = 0.1
 
     async def live(channel: int, **_kwargs: Any) -> _EndingStream:
-        return _EndingStream(closed=closed, ended=ended)
+        if early:  # taken at once, delivered past the deadline
+            return _EndingStream(closed=closed, ended=ended, held=2 * settle)
+        return _EndingStream(closed=closed, ended=ended, delay=2 * settle)
 
     monkeypatch.setattr(standalone_station, "_session_live", live)
-    settled = standalone_station._ptz._settled_keyframe(0, 0.0, wait=False)
-    if ended:
+    settled = standalone_station._ptz._settled_keyframe("T8170P2000054321", 0, settle, wait=False)
+    if early:
         with pytest.raises(DeviceTimeoutError, match="before the camera settled"):
             await settled
     else:
         assert await settled == b"held"
+
+
+async def test_a_keyframe_held_across_a_quiet_gap_past_the_settle_is_not_taken(
+    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preset image's keyframe that arrived before the settle deadline and was delivered
+    after it, at the live wait of a quiet gap (the stream still open), is not taken: the
+    keyframe taken is one sent after the gap."""
+    monkeypatch.setattr(session_mod, "MEDIA_LIVE_WAIT", 0.6)
+    monkeypatch.setattr(station_mod, "PRESET_STREAM_IDLE_SECONDS", 5.0)
+    fake.live_pause = (1, 1.2)  # the first keyframe, then 1.2 s without media
+    started = time.monotonic()
+    async with asyncio.timeout(5):
+        data = await standalone_station._ptz._settled_keyframe(
+            "T8170P2000054321", 0, 0.3, wait=False
+        )
+    assert data == MEDIA_KEYFRAME
+    assert time.monotonic() - started >= 1.2, "the keyframe taken came after the gap"
+    assert fake.media_frames_sent > 1
 
 
 async def test_a_held_size_keyframe_waits_out_the_climb() -> None:
@@ -7143,7 +7715,7 @@ def malformed_t8115(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
     index["codes"] = ["T8115"]
     (tmp_path / "INDEX.json").write_text(json.dumps(index), encoding="utf-8")
     asked: list[str | None] = []
-    caches = (model_settings._load, model_settings._resolved, model_settings.bundled_codes)
+    caches = (model_settings._load, model_settings.bundled_codes)
 
     def lookup(code: str | None) -> SdStatusGroups | None:
         asked.append(code)

@@ -2,8 +2,9 @@
 
 ``_live_open_data.py`` is written by ``scripts/gen_live_open.py`` from the product
 handlers the eufy app runs: for each product and connect type, the library's open whose
-recipe equals the handler's, or none; and where that open is a 1700 or multi-camera open
-behind a station, the stop the handler sends. A product the table does not list (no cached
+recipe equals the handler's, or none; behind a station, the stop the handler sends
+after that open; and per station kind, the open and the stop the handler sends on the
+command route of a WebRTC live call. A product the table does not list (no cached
 handler, or no ``open_live_stream`` action) has no recorded open. Pure lookups: no I/O.
 """
 
@@ -14,7 +15,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
-from ._live_open_data import APP_VERSION, LIVE_OPEN, LIVE_STOP
+from ._live_open_data import APP_VERSION, LIVE_OPEN, LIVE_OPEN_RTC, LIVE_STOP, LIVE_STOP_RTC
 from .recipes import ConnectType
 
 
@@ -32,6 +33,11 @@ class LiveOpen(StrEnum):
     Behind a station it goes on the station's session with the camera's channel."""
     SINGLE_NO_EXT = "single_no_ext"
     """1700 with sub-command 1000, without ``extValue``."""
+    BARE = "bare"
+    """Bare 1003 frame carrying the channel (u32le) and the stream key
+    (:func:`~.recipes.open_live_stream_bare`). Standalone it stops with a bare 1004 of
+    four zero bytes; behind a station it goes on the station's session with the camera's
+    channel and stops as :class:`LiveStop` records."""
     NVR = "nvr"
     """1350/1003 command object with the multi-camera payload that names the view
     (:func:`~.recipes.open_live_stream_nvr`; the lenses and layout from
@@ -52,8 +58,7 @@ STATION_OPENS: Final[Mapping[LiveOpen, int]] = MappingProxyType(
 
 
 class LiveStop(StrEnum):
-    """The stop a product's handler sends after its 1700 or multi-camera open behind a
-    station."""
+    """The stop a product's handler sends after its open behind a station."""
 
     BARE = "bare"
     """A bare 1004 frame whose body is the camera's channel (u32)."""
@@ -62,8 +67,8 @@ class LiveStop(StrEnum):
 
 
 SINGLE_BEHIND: Final = frozenset({ConnectType.HB2, ConnectType.HB3})
-"""Stations behind which the library sends a 1700 or a multi-camera open: on the
-station's session, with the camera's channel in the frame header."""
+"""Stations behind which the library sends a 1700, bare 1003 or multi-camera open: on
+the station's session, with the camera's channel in the frame header."""
 
 _TABLE: Final[Mapping[str, Mapping[ConnectType, LiveOpen | None]]] = MappingProxyType(
     {
@@ -90,6 +95,20 @@ _STOPS: Final[Mapping[str, Mapping[ConnectType, LiveStop | None]]] = MappingProx
 )
 
 
+_RTC: Final[Mapping[str, Mapping[ConnectType, tuple[LiveOpen, LiveStop]]]] = MappingProxyType(
+    {
+        code: MappingProxyType(
+            {
+                ConnectType(kind): (LiveOpen(mode), LiveStop(stop))
+                for kind, mode in modes.items()
+                if mode is not None and (stop := LIVE_STOP_RTC[code].get(kind)) is not None
+            }
+        )
+        for code, modes in LIVE_OPEN_RTC.items()
+    }
+)
+
+
 def app_version() -> str:
     """The eufy app build whose handlers the table was generated from."""
     return APP_VERSION
@@ -110,9 +129,9 @@ def live_open(product_code: str | None, connect: ConnectType) -> LiveOpen | None
 
 
 def live_stop(product_code: str | None, connect: ConnectType) -> LiveStop | None:
-    """The stop the handler of ``product_code`` sends after its 1700 or multi-camera open
-    behind a ``connect`` station; None where it sends neither there, or a stop the
-    library does not implement."""
+    """The stop the handler of ``product_code`` sends after its open behind a
+    ``connect`` station; None where it sends no open there, or a stop the library does
+    not implement."""
     if product_code is None:
         return None
     return _STOPS.get(product_code.upper(), {}).get(connect)
@@ -125,9 +144,9 @@ def library_live_open(
     eufy app streams the device over WebRTC (``over_webrtc``, from
     :func:`~.webrtc.app_uses_webrtc`), else the handler's (:func:`live_open`) where the
     library can send it there. On its own session (``SINGLE``) every :class:`LiveOpen`;
-    behind a station the :data:`STATION_OPENS`, and a 1700 or multi-camera open behind a
-    :data:`SINGLE_BEHIND` station when the library sends the handler's stop there
-    (:func:`live_stop`). None otherwise."""
+    behind a station the :data:`STATION_OPENS`, and a 1700, bare 1003 or multi-camera
+    open behind a :data:`SINGLE_BEHIND` station when the library sends the handler's stop
+    there (:func:`live_stop`). None otherwise."""
     if over_webrtc:
         return None
     mode = live_open(product_code, connect)
@@ -136,3 +155,16 @@ def library_live_open(
     if mode is None or connect not in SINGLE_BEHIND or live_stop(product_code, connect) is None:
         return None
     return mode
+
+
+def rtc_live_open(
+    product_code: str | None, connect: ConnectType
+) -> tuple[LiveOpen, LiveStop] | None:
+    """The open and the stop the handler of ``product_code`` sends behind a ``connect``
+    station on the command route of a WebRTC live call, both built by the library; None
+    where it sends either elsewhere (the data channel) or in a form the library does not
+    build. Read only where the eufy app streams the device over WebRTC
+    (:func:`~.webrtc.app_uses_webrtc`)."""
+    if product_code is None:
+        return None
+    return _RTC.get(product_code.upper(), {}).get(connect)

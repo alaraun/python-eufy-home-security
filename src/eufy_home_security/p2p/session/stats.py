@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from ...devices.live_view import LensReport
+from ...exceptions import KeyRejectedCause
 from ..media import MediaRecordShape, VideoCodec
 
 STAT_KEY_LIMIT = 64
@@ -20,6 +22,50 @@ them without bound.
 
 MEDIA_SHAPE_RECORDS = 12
 """Video records per stream whose shape :class:`SessionStats` keeps (diagnostics)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConnInitShape:
+    """The shape of a station's CONN_INIT reply, refused ones included; no key bytes.
+
+    ``length`` is the payload's length, ``version`` the subheader's byte 0 (8: ECIES,
+    another value: the RSA handshake), ``encryption`` its byte 3 (0: clear), ``cipher_id``
+    the cipher a clear reply names (None for an encrypted one, or a clear one shorter than
+    the id's 4 bytes).
+    """
+
+    length: int
+    version: int
+    encryption: int
+    cipher_id: int | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class KeyProbe:
+    """What the session found after a rejected ECIES key: which of the other ECC keys the
+    client holds, if any, opens the station's CONN_INIT reply. Cipher ids only, no key.
+
+    ``cipher_id`` is the cipher the station named, ``other_keys_tried`` the number of other
+    held keys tried (at most ``KEY_PROBE_LIMIT``), ``matching_cipher_id`` the cipher id
+    of the key that passed the reply's tag check (None: none did; equal to ``cipher_id``:
+    an earlier copy of that cipher's key), :attr:`cause` the finding's
+    :class:`~.exceptions.KeyRejectedCause`.
+    """
+
+    cipher_id: int
+    other_keys_tried: int
+    matching_cipher_id: int | None
+
+    @property
+    def cause(self) -> KeyRejectedCause:
+        """The :class:`~.exceptions.KeyRejectedCause` of this finding: a match under the
+        named id is an earlier copy of that cipher's key, one under another id a key filed
+        under that id."""
+        if self.matching_cipher_id is None:
+            return KeyRejectedCause.KEY_MISMATCH
+        if self.matching_cipher_id == self.cipher_id:
+            return KeyRejectedCause.EARLIER_KEY_COPY
+        return KeyRejectedCause.KEY_UNDER_OTHER_ID
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -157,6 +203,13 @@ class SessionStats:
     for the ECIES handshake, any other value for the legacy RSA one; None before a reply."""
     cipher_id: int | None = None
     """The cipher the station named in its last CONN_INIT reply; None before a reply."""
+    conn_init_reply: ConnInitShape | None = None
+    """The shape of the last CONN_INIT reply the station sent, one the session refused
+    (longer than ``CONN_INIT_MAX_LEN``) included; None before a reply."""
+    key_probe: KeyProbe | None = None
+    """The result of the last check of the other held ECC keys against a reply the
+    station's own key failed the tag check of (:class:`KeyProbe`), kept after a later
+    handshake succeeds; None before one."""
     static_key_session: bool = False
     """Whether the current RSA session runs under the static key
     (:attr:`StationSession.static_key_session`)."""
@@ -198,6 +251,10 @@ class SessionStats:
     """The lens list of each camera sent a layout (a HomeBase 3's multi-camera open), by
     channel in channel order: count and source (:class:`~...devices.live_view.LensReport`).
     Filled by ``Station.stats()``; empty from the session alone."""
+    rtc: Mapping[str, Any] | None = None
+    """A WebRTC station's connect record (``rtc.session.RtcSessionStats`` as a dict:
+    connects, the steps the newest one reached, answer codes, candidate types, selected
+    pair, time to connect, last error class and code); None on P2P."""
 
 
 class MediaCounters:

@@ -55,6 +55,7 @@ Reported parameters never create entities — they only audit the settings, thro
 | **Which entities to offer** | **the model's settings (`Station.settings_for`)** | a parameter block is a template, not a capability list |
 | Whether a setting is a control | `Setting.writable` (its `note` says why not) | a reported value says nothing about how to write it |
 | Which settings make a lamp | `Station.lights_for` (the app's lamp switches with their brightness, colour and master) | key names in the consumer |
+| A doorbell's MiniBase Chimes | `Station.chimes_for` (the chimes the app's screen lists, each with its switch, tone and volume) and its per-chime writes | the raw chime list in the consumer |
 | What a parameter means | the eufy app's code: thing description and handler, at generate time | never a runtime source |
 | Whether a model or capability is proven | its `Support` grade | the app's code alone proves nothing on hardware |
 
@@ -178,6 +179,7 @@ hardware.
 |---|---|---|
 | *verified* | proven on hardware — a live capture, or a write plus read-back | offer it |
 | *declared* | present in the app's own code or enums, unproven here | offer a control only behind an explicit opt-in |
+| *reported* | a user's result on their own hardware ([§ Reported by users](hardware-verification.md#reported-by-users)), not reproduced here and declared nowhere in the app's code | show a read-only value as a diagnostic; say where it comes from |
 | *unknown* | seen but not understood, or known not to work | never offer a control; a read-only value may be shown, off by default |
 
 A *verified* entry must have a row in

@@ -389,6 +389,8 @@ def render_status(
             last = "last "
         if dev.battery is not None:
             bits.append(f"{last}battery {dev.battery}%")
+        if dev.battery_voltage is not None:
+            bits.append(f"{last}battery {dev.battery_voltage:.2f} V")
         if dev.rssi is not None:
             bits.append(f"{last}RSSI {dev.rssi} dBm")
         if dev.firmware:
@@ -512,6 +514,8 @@ def status_json(state: StationState, *, name: str) -> dict[str, Any]:
                 "battery": dev.battery,
                 "battery_temperature": dev.battery_temperature,
                 "low_battery": dev.low_battery,
+                "battery_voltage": dev.battery_voltage,
+                "battery_voltage_raw": dev.battery_voltage_raw,
                 "rssi": dev.rssi,
                 "firmware": dev.firmware,
                 "power_source": dev.power_source,
@@ -957,6 +961,8 @@ def decode_data_uri(uri: str) -> tuple[bytes, str]:
 def _event_name(event: SecurityEvent) -> str:
     if event.detection is not None:
         return f"{event.detection.name.lower()} detection"
+    if event.product_line_meaning is not None:
+        return event.product_line_meaning
     if event.message_type is not None:
         return event.message_type.name.lower()
     if event.event_type is not None or event.msg_type is not None:

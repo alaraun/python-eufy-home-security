@@ -6,6 +6,7 @@ Support legend (models, capabilities and guard modes):
 
 - **verified**: proven on real hardware (a live capture, or a live write plus read-back)
 - **declared**: present in the app's own code or enums, not yet proven on hardware
+- **reported**: reported by a user from their own hardware, not reproduced here
 - **unknown**: seen but not understood, or known not to work
 
 ## Models
@@ -467,6 +468,14 @@ Lock state (`lock`: the lock-state parameter, behind a station and per other con
 | T85P0 | FamiLock E34 | lock | 1912 (standalone 6000) |
 | T85P1 | FamiLock E35 | lock | 1912 (standalone 6000) |
 | T85V0 | FamiLock S3 Max | lock | 1912 (standalone 6000) |
+
+## Battery voltage
+
+Models whose raw battery value reads as a voltage (`SubDeviceState.battery_voltage`, `Station.battery_voltage_support`). The eufy app shows no voltage for them; a raw value whose result lies outside the window gives none.
+
+| model | param | voltage | window | support | source |
+|---|---|---|---|---|---|
+| T8970 | 1101 | 2.56 V + 0.01 V per unit | 2.6..3.4 V | reported | multimeter readings against param 1101 on two T8970 sirens fw 2.0.6.2 behind a HomeBase 2 (T8010) fw 3.4.2.6h with CR123A lithium cells, four points within 8 mV (issue #284) (the eufy app reads 1101 as a raw value and shows no voltage; the window 2.6-3.4 V is the library's) |
 
 ## Station configuration
 
@@ -8252,7 +8261,7 @@ rw 46 / ro 70
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 1..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_chime_type` | enum | 0, 1 | - | no | - | 0=Mechanical, 1=Digital |
 | `device_delivered_guard_switch` | bool | - | - | yes | switch | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
@@ -8381,7 +8390,7 @@ rw 50 / ro 109
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_delivered_guard_switch` | bool | - | - | yes | switch | - |
 | `device_delivered_packages_count` | other | - | - | no | - | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
@@ -8547,7 +8556,7 @@ rw 50 / ro 102
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_delivered_guard_switch` | bool | - | - | yes | switch | - |
 | `device_delivered_packages_count` | other | - | - | no | - | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
@@ -8695,7 +8704,7 @@ rw 54 / ro 126
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
 | `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
 | `device_continuous_schedule_list` | string | - | - | no | - | - |
@@ -8883,7 +8892,7 @@ rw 49 / ro 115
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
 | `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
 | `device_continuous_schedule_list` | string | - | - | no | - | - |
@@ -9291,7 +9300,7 @@ rw 35 / ro 95
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `device_charging_mode` | other | - | - | no | - | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_continuous_recording_switch` | bool | - | - | yes | switch | - |
 | `device_continuous_recording_time` | enum | 0, 1 | - | yes | select | 0=All time, 1=Schedule |
 | `device_continuous_schedule_list` | string | - | - | no | - | - |
@@ -9432,7 +9441,7 @@ rw 34 / ro 90
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 1..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_chime_to_add_chime_setting_flag` | bool | - | - | no | - | - |
 | `device_indoor_chime_switch` | bool | - | - | yes | switch | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
@@ -13015,7 +13024,7 @@ rw 22 / ro 73
 | `device_ability_data` | other | - | - | no | - | - |
 | `device_audio_ringtone_volume` | range | 0..100 step 1 | - | yes | slider | - |
 | `device_charging_mode` | other | - | - | no | - | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
 | `device_is_online` | bool | - | - | no | - | - |
 | `device_model` | string | - | - | no | - | - |
@@ -13124,7 +13133,7 @@ rw 32 / ro 140
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_connect_wifi_ssid` | string | - | - | no | - | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
 | `device_delivery_guard_support_ignored_zone` | bool | - | - | no | - | - |
@@ -13528,7 +13537,7 @@ rw 31 / ro 138
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_connect_wifi_ssid` | string | - | - | no | - | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
 | `device_delivery_guard_support_ignored_zone` | bool | - | - | no | - | - |
@@ -13704,7 +13713,7 @@ rw 32 / ro 147
 | `device_chime_hb_alert_switch` | bool | - | - | yes | switch | - |
 | `device_chime_hb_alert_tones` | enum | 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 | - | yes | select | 0=Default, 1=Silent, 2=Beacon, 3=Chord, 4=Christmas, 5=Circuit, 6=Clock, 7=Ding, 8=Hillside, 9=Presto |
 | `device_chime_hb_ring_volume` | range | 0..26 step 1 | - | yes | slider | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_connect_wifi_ssid` | string | - | - | no | - | - |
 | `device_delivery_guard_quick_response` | string | - | - | no | - | - |
 | `device_delivery_guard_support_ignored_zone` | bool | - | - | no | - | - |
@@ -13975,7 +13984,7 @@ rw 26 / ro 110
 | `device_back_screen_connect_status` | bool | - | - | no | - | - |
 | `device_backup_battery_type` | enum | 0, 1 | - | no | - | 0=Lithium Battery, 1=Dry Battery |
 | `device_charging_mode` | other | - | - | no | - | - |
-| `device_chime_minibase_chime_setting` | string | - | - | no | - | - |
+| `device_chime_minibase_chime_setting` | object | - | - | no | - | - |
 | `device_is_battery_device` | bool | - | - | no | - | - |
 | `device_is_online` | bool | - | - | no | - | - |
 | `device_live_view_switch` | bool | - | - | yes | switch | - |

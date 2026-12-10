@@ -25,7 +25,7 @@ import hashlib
 import re
 import struct
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
 
@@ -745,6 +745,10 @@ class MediaFrame:
     width: int = 0
     height: int = 0
     """Video only: the frame size, which **changes mid-stream** (see :class:`VideoFrame`)."""
+    received_at: float = field(default=0.0, compare=False)
+    """When the session's stream took the frame's first record (``time.monotonic()``); 0.0
+    for a frame no stream took. A frame is read later than that: video is held until the
+    next video record, or a live stream's wait (``MEDIA_LIVE_WAIT``)."""
 
     @property
     def pts(self) -> int:
@@ -1162,11 +1166,6 @@ def start_realtime_media_payload(
         "key": key_hex,
         "extValue": 1000,
     }
-
-
-def stop_realtime_media_payload(account_id: str, channel: int) -> dict[str, Any]:
-    """The CMD_STOP_REALTIME_MEDIA (1004) payload object."""
-    return {"accountId": account_id, "chn_list": [{"chn": channel}]}
 
 
 def _video_by_path_payload(path: str, key_hex: str) -> dict[str, Any]:

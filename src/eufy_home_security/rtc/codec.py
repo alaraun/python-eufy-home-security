@@ -66,6 +66,8 @@ CONTACT_LEN: Final = 32
 CALL_BODY_LEN: Final = 0x4C
 MESSAGE_BODY_LEN: Final = 0x2E
 KEY_BLOB_LEN: Final = 0x80
+#: The backup servers (``saddrs``) read from one DISCOVER answer.
+MAX_BACKUPS: Final = 16
 WORK_PROTOCOL: Final = 2
 """The mode the app works in: LOGIN carries it in the mode flag."""
 
@@ -524,7 +526,9 @@ class DiscoverAnswer:
         stamp = data.get("timestamp")
         return cls(
             data.get("server_addr") if isinstance(data.get("server_addr"), str) else None,
-            tuple(a for a in addrs if isinstance(a, str))[:16] if isinstance(addrs, list) else (),
+            tuple(a for a in addrs if isinstance(a, str))[:MAX_BACKUPS]
+            if isinstance(addrs, list)
+            else (),
             stamp if isinstance(stamp, int) else None,
         )
 

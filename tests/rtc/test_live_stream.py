@@ -1,0 +1,285 @@
+"""``rtc/live_stream.py``: a live view over an RTC media call, as a stream object."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from eufy_home_security.exceptions import CommunicationError, DeviceTimeoutError, ProtocolError
+from eufy_home_security.p2p.media import MediaKind, VideoCodec
+from eufy_home_security.rtc.frame_crypto import MediaCipher
+from eufy_home_security.rtc.live_media import RtcMediaReceiver
+from eufy_home_security.rtc.live_stream import RtcLiveStream
+from eufy_home_security.rtc.media import RtcpApp
+from eufy_home_security.rtc.sdp import SDES_INLINE_KEY
+from eufy_home_security.rtc.srtp import SrtpContext
+from eufy_home_security.testing.rtc import PipeIce
+from eufy_home_security.testing.rtc_media import (
+    MEDIA_IV,
+    MEDIA_KEY,
+    FakeRtcMediaSender,
+    annex_b,
+    delta_frame,
+    keyframe,
+)
+
+
+class Stops:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.count = 0
+        self.fail = fail
+
+    async def __call__(self) -> None:
+        self.count += 1
+        if self.fail:
+            raise CommunicationError("hang-up not sent")
+
+
+def pair() -> tuple[PipeIce, PipeIce]:
+    client, device = PipeIce(), PipeIce()
+    client.peer, device.peer = device, client
+    return client, device
+
+
+def stream(
+    ice: PipeIce, stop: Stops, *, first: float = 2.0, idle: float = 2.0, queue: int = 250
+) -> RtcLiveStream:
+    receiver = RtcMediaReceiver(
+        SrtpContext.from_inline(SDES_INLINE_KEY), MediaCipher(MEDIA_KEY, MEDIA_IV)
+    )
+    return RtcLiveStream(
+        ice,
+        receiver,
+        stop=stop,
+        first_frame_timeout=first,
+        idle_timeout=idle,
+        queue_frames=queue,
+    )
+
+
+async def send(device: PipeIce, datagrams: list[bytes]) -> None:
+    for d in datagrams:
+        await device.send(d)
+
+
+async def test_frames_arrive_with_the_codec_keyframe_first_and_stop_hangs_up() -> None:
+    client, device = pair()
+    stop = Stops()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    key, after = keyframe(VideoCodec.H264), delta_frame(VideoCodec.H264)
+    async with asyncio.timeout(5):
+        live = stream(client, stop)
+        await send(device, tx.access_unit(delta_frame(VideoCodec.H264, seed=9), 0))
+        await send(device, tx.access_unit(key, 3000) + tx.access_unit(after, 6000))
+        frames = [await anext(live), await anext(live)]
+        await live.aclose()
+        await live.aclose()
+    assert [(f.kind, f.codec, f.is_keyframe) for f in frames] == [
+        (MediaKind.VIDEO, VideoCodec.H264, True),
+        (MediaKind.VIDEO, VideoCodec.H264, False),
+    ]
+    assert [f.data for f in frames] == [annex_b(key), annex_b(after)]
+    assert stop.count == 1
+    assert client.closed
+    assert live.closed
+    assert not live.ended
+    assert not live.end_frame
+
+
+async def test_the_context_manager_stops_the_call() -> None:
+    client, device = pair()
+    stop = Stops()
+    tx = FakeRtcMediaSender(VideoCodec.HEVC)
+    async with asyncio.timeout(5):
+        async with stream(client, stop) as live:
+            await send(device, tx.access_unit(keyframe(VideoCodec.HEVC), 0))
+            frame = await anext(live)
+    assert frame.codec is VideoCodec.HEVC
+    assert stop.count == 1
+
+
+async def test_iteration_ends_after_close_and_a_failing_hangup_is_not_raised() -> None:
+    client, device = pair()
+    stop = Stops(fail=True)
+    live = stream(client, stop)
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+    await asyncio.sleep(0.05)
+    await live.aclose()
+    assert stop.count == 1
+    with pytest.raises(StopAsyncIteration):
+        await anext(live)
+
+
+@pytest.mark.parametrize("before", ["open", "closed", "failed"])
+async def test_an_aborted_stream_raises_the_error_next_and_stops_once(before: str) -> None:
+    """Abort hands its error to the reader (queued frames dropped) and closes; a stream
+    that failed unread keeps its own error and still counts as aborted (no stop of its
+    own ran yet); on a stream already closed it only closes."""
+    client, device = pair()
+    stop = Stops()
+    live = stream(client, stop)
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+    await asyncio.sleep(0.05)
+    if before == "closed":
+        await live.aclose()
+    elif before == "failed":
+        await device.close()
+        await asyncio.sleep(0.05)
+        assert live.closed  # failed, not yet read nor stopped
+        assert stop.count == 0
+    await live.abort(CommunicationError("hung up"))
+    assert live.aborted is (before != "closed")
+    assert live.closed
+    assert client.closed
+    assert stop.count == 1
+    if before == "closed":
+        with pytest.raises(StopAsyncIteration):
+            await anext(live)
+    else:
+        with pytest.raises(CommunicationError) as caught:
+            await anext(live)
+        assert str(caught.value) == ("hung up" if before == "open" else "RTC media connection lost")
+
+
+async def test_no_media_within_the_first_frame_wait_is_a_timeout() -> None:
+    client, _device = pair()
+    stop = Stops()
+    live = stream(client, stop, first=0.05)
+    async with asyncio.timeout(1):
+        with pytest.raises(DeviceTimeoutError, match="no RTC media"):
+            await anext(live)
+    assert live.closed
+    assert stop.count == 1
+
+
+async def test_media_without_a_keyframe_is_a_protocol_error() -> None:
+    client, device = pair()
+    stop = Stops()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, stop, first=0.2)
+    async with asyncio.timeout(1):
+        await send(device, tx.access_unit(delta_frame(VideoCodec.H264), 0))
+        with pytest.raises(ProtocolError, match="no keyframe"):
+            await anext(live)
+    assert stop.count == 1
+
+
+async def test_a_quiet_stream_ends() -> None:
+    client, device = pair()
+    stop = Stops()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, stop, idle=0.1)
+    async with asyncio.timeout(1):
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        assert (await anext(live)).is_keyframe
+        with pytest.raises(StopAsyncIteration):
+            await anext(live)
+    assert live.ended
+    assert stop.count == 1
+
+
+async def test_a_lost_connection_raises_after_the_queued_frames() -> None:
+    client, device = pair()
+    stop = Stops()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, stop)
+    async with asyncio.timeout(5):
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        await asyncio.sleep(0.05)
+        await device.close()
+        assert (await anext(live)).is_keyframe
+        with pytest.raises(CommunicationError, match="RTC media connection"):
+            await anext(live)
+    assert live.closed
+    assert stop.count == 1
+
+
+async def test_a_full_queue_drops_video_until_the_next_keyframe() -> None:
+    client, device = pair()
+    stop = Stops()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, stop, queue=2)
+    async with asyncio.timeout(5):
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        for n in range(4):
+            await send(device, tx.access_unit(delta_frame(VideoCodec.H264, seed=n), 3000 * (n + 1)))
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=5), 30_000))
+        await asyncio.sleep(0.05)
+        first = [await anext(live), await anext(live)]
+        await send(device, tx.access_unit(delta_frame(VideoCodec.H264, seed=7), 33_000))
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264, seed=8), 36_000))
+        later = await anext(live)
+        await send(device, tx.access_unit(delta_frame(VideoCodec.H264, seed=9), 39_000))
+        resumed = await anext(live)
+        await live.aclose()
+    assert [f.is_keyframe for f in first] == [True, False]
+    assert later.is_keyframe
+    assert not resumed.is_keyframe
+    assert live.dropped >= 3
+
+
+async def test_rtcp_reaches_its_handler() -> None:
+    client, device = pair()
+    seen: list[bytes] = []
+    got = asyncio.Event()
+
+    def on_rtcp(packet: bytes) -> None:
+        seen.append(packet)
+        got.set()
+
+    receiver = RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None)
+    live = RtcLiveStream(client, receiver, stop=Stops(), on_rtcp=on_rtcp)
+    packet = RtcpApp(0, 7, b"AZWC", b"body").encode()
+    async with asyncio.timeout(5):
+        await device.send(packet)
+        await got.wait()
+        await live.aclose()
+    assert seen == [packet]
+
+
+async def test_rtcp_alone_is_no_media() -> None:
+    client, device = pair()
+    s = stream(client, Stops(), first=0.3)
+    try:
+        await device.send(RtcpApp(0, 7, b"AZWC", b"\0" * 20).encode())
+        with pytest.raises(DeviceTimeoutError):
+            await anext(s)
+    finally:
+        await s.aclose()
+
+
+async def test_a_stream_whose_stop_closes_the_connection_ends_cleanly() -> None:
+    client, _device = pair()
+
+    async def stop() -> None:
+        await client.close()
+        await asyncio.sleep(0.01)  # the pump sees the closed connection
+
+    s = RtcLiveStream(
+        client, RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None), stop=stop
+    )
+    await asyncio.sleep(0)
+    await s.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await anext(s)
+
+
+async def test_a_cancel_of_the_closer_during_aclose_reaches_it() -> None:
+    client, _device = pair()
+    closer: asyncio.Task[None] | None = None
+
+    async def stop() -> None:
+        assert closer is not None
+        asyncio.get_running_loop().call_soon(closer.cancel)  # lands while the pump ends
+
+    s = RtcLiveStream(
+        client, RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None), stop=stop
+    )
+    await asyncio.sleep(0)
+    closer = asyncio.get_running_loop().create_task(s.aclose())
+    await asyncio.wait({closer})
+    assert client.closed
+    assert closer.cancelled()

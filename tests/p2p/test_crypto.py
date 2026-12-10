@@ -13,7 +13,12 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from eufy_home_security.cloud.const import CIPHER_ID_P2P
-from eufy_home_security.exceptions import CipherUnusableError, HandshakeError, ProtocolError
+from eufy_home_security.exceptions import (
+    CipherUnusableError,
+    HandshakeError,
+    ProtocolError,
+    UnsupportedConnInitError,
+)
 from eufy_home_security.p2p import crypto
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.testing import SYNTHETIC
@@ -195,8 +200,20 @@ def test_parse_conn_init_rejects_an_undecryptable_or_short_payload() -> None:
     static = static_key(SYNTHETIC.station_sn, SYNTHETIC.did)
     with pytest.raises(HandshakeError, match="ECB decrypt failed"):
         crypto.parse_conn_init(bytes(32), bytes([1, 0, 0xFF, 1, 0, 0]), static[:15])
-    with pytest.raises(HandshakeError, match="too short"):
-        crypto.parse_conn_init(bytes(3), bytes([1, 0, 0xFF, crypto.FRAME_PLAIN, 0, 0]), static)
+    for encryption in (crypto.FRAME_PLAIN, crypto.FRAME_STATIC_ECB):
+        with pytest.raises(UnsupportedConnInitError, match="3 bytes holds no cipher id") as err:
+            crypto.parse_conn_init(bytes(3), bytes([1, 0, 0xFF, encryption, 0, 0]), static)
+        assert (err.value.length, err.value.version, err.value.encryption) == (3, 1, encryption)
+
+
+def test_parse_conn_init_reads_a_reply_of_any_length_from_its_cipher_id() -> None:
+    """Four bytes hold the cipher id; the body is whatever follows, an empty one included."""
+    static = static_key(SYNTHETIC.station_sn, SYNTHETIC.did)
+    clear = bytes([1, 0, 0xFF, crypto.FRAME_PLAIN, 0, 0])
+    parsed = crypto.parse_conn_init(struct.pack("<I", 40), clear, static)
+    assert (parsed.version, parsed.cipher_id, parsed.body) == (1, 40, b"")
+    parsed = crypto.parse_conn_init(struct.pack("<I", 40) + bytes(32), clear, static)
+    assert (parsed.cipher_id, len(parsed.body), parsed.rsa) == (40, 32, True)
 
 
 def test_session_key_from_conn_init_recovers_the_key() -> None:
@@ -364,3 +381,19 @@ def test_account_ecc_private_key_is_validated_before_native_media_send() -> None
     for value in ("", "not hex", "0x", "  "):
         with pytest.raises(CipherUnusableError):
             crypto.ecc_private_key_from_hex(value)
+
+
+def test_conn_init_tag_matches_only_the_key_the_blob_was_wrapped_to() -> None:
+    key = ec.generate_private_key(ec.SECP256R1())
+    other = ec.generate_private_key(ec.SECP256R1())
+    blob = crypto.ecies_encrypt(SYNTHETIC.session_key, key.public_key())
+    conn_init = crypto.ConnInit(crypto.CONN_INIT_ECC_VERSION, CIPHER_ID_P2P, blob + bytes(11))
+    assert crypto.conn_init_tag_matches(conn_init, f"{key.private_numbers().private_value:064x}")
+    assert not crypto.conn_init_tag_matches(
+        conn_init, f"{other.private_numbers().private_value:064x}"
+    )
+    with pytest.raises(ProtocolError):
+        crypto.conn_init_tag_matches(conn_init, "not hex")
+    short = crypto.ConnInit(crypto.CONN_INIT_ECC_VERSION, CIPHER_ID_P2P, blob[:-1])
+    with pytest.raises(ProtocolError, match="shorter than its ECIES key blob"):
+        crypto.conn_init_tag_matches(short, f"{key.private_numbers().private_value:064x}")

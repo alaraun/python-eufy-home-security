@@ -32,7 +32,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..exceptions import CipherUnusableError, HandshakeError, ProtocolError
+from ..exceptions import (
+    CipherUnusableError,
+    HandshakeError,
+    ProtocolError,
+    UnsupportedConnInitError,
+)
 
 #: Fixed GCM additional-authenticated-data.
 GCM_AAD = b"eufy security"
@@ -160,12 +165,11 @@ def ecc_private_key_from_hex(value: str) -> ec.EllipticCurvePrivateKey:
         raise CipherUnusableError("recording media requires a valid ECC cipher key") from exc
 
 
-def ecies_decrypt(blob: bytes, ecc_private_key_hex: str, blob_len: int | None = None) -> bytes:
-    """Unwrap an ECIES blob to its plaintext.
+def _ecies_keys(blob: bytes, ecc_private_key_hex: str) -> tuple[bytes, bytes]:
+    """The AES and HMAC keys of an ECIES blob under ``ecc_private_key_hex``.
 
-    The ECDH secret depends only on the ephemeral public key at the front, so it
-    is computed once; the blob's true length (it may carry an ECB over-read tail)
-    is found by trying candidate lengths against the HMAC tag.
+    Raises :class:`ProtocolError` when the blob is too short, or the key or the blob's
+    ephemeral public key does not parse.
     """
     if len(blob) < 33:
         raise ProtocolError("ECIES blob too short to hold an ephemeral public key")
@@ -175,9 +179,23 @@ def ecies_decrypt(blob: bytes, ecc_private_key_hex: str, blob_len: int | None = 
         shared = priv.exchange(ec.ECDH(), eph_pub)
     except (ValueError, TypeError) as exc:
         raise ProtocolError(f"ECIES ECDH failed: {exc}") from exc
-
     km = _kdf(shared, 48)
-    aes_key, hmac_key = km[0:16], km[16:48]
+    return km[0:16], km[16:48]
+
+
+def _tag_matches(hmac_key: bytes, blob: bytes, length: int) -> bool:
+    """Whether the HMAC tag of the blob's first ``length`` bytes checks out."""
+    return hmac.compare_digest(_hmac(hmac_key, blob[33 : length - 32]), blob[length - 32 : length])
+
+
+def ecies_decrypt(blob: bytes, ecc_private_key_hex: str, blob_len: int | None = None) -> bytes:
+    """Unwrap an ECIES blob to its plaintext.
+
+    The ECDH secret depends only on the ephemeral public key at the front, so it
+    is computed once; the blob's true length (it may carry an ECB over-read tail)
+    is found by trying candidate lengths against the HMAC tag.
+    """
+    aes_key, hmac_key = _ecies_keys(blob, ecc_private_key_hex)
 
     # Without a declared length, try every candidate whose ciphertext is a whole number
     # of AES blocks — no other length can match, and stepping by the block size cuts the
@@ -191,10 +209,10 @@ def ecies_decrypt(blob: bytes, ecc_private_key_hex: str, blob_len: int | None = 
     for length in candidates:
         if length < _ECIES_MIN_LEN or length > len(blob):
             continue
-        iv, ct, tag = blob[33:49], blob[49 : length - 32], blob[length - 32 : length]
+        iv, ct = blob[33:49], blob[49 : length - 32]
         if len(ct) < 16 or len(ct) % 16:
             continue
-        if not hmac.compare_digest(_hmac(hmac_key, blob[33 : length - 32]), tag):
+        if not _tag_matches(hmac_key, blob, length):
             continue
         dec = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
         return _pkcs7_unpad(dec.update(ct) + dec.finalize())
@@ -279,19 +297,27 @@ def parse_conn_init(payload: bytes, subheader: bytes, static_key: bytes) -> Conn
     """The version, cipher id and key material of a CONN_INIT reply.
 
     Encryption type 0 (subheader byte 3) is clear; any other is AES-128-ECB under the
-    static key over whole blocks, the payload zero-filled to the last one. Raises :class:`HandshakeError` when no cipher id fits.
+    static key over whole blocks, the payload zero-filled to the last one. The reply is read
+    at any length, as the eufy app reads it. Raises :class:`UnsupportedConnInitError` for a
+    payload without a whole cipher id, :class:`HandshakeError` for one that does not decrypt.
     """
     if len(subheader) < 4:
         raise HandshakeError("CONN_INIT reply without a subheader")
-    if frame_encryption(subheader) == FRAME_PLAIN:
+    encryption = subheader[3]
+    if len(payload) < 4:
+        raise UnsupportedConnInitError(
+            f"CONN_INIT reply of {len(payload)} bytes holds no cipher id",
+            length=len(payload),
+            version=subheader[0],
+            encryption=encryption,
+        )
+    if encryption == FRAME_PLAIN:
         plain = payload
     else:
         try:
             plain = ecb_decrypt(static_key, payload + bytes(-len(payload) % 16))
         except ProtocolError as exc:
             raise HandshakeError(f"CONN_INIT ECB decrypt failed: {exc}") from exc
-    if len(plain) < 4:
-        raise HandshakeError("CONN_INIT payload too short for a cipher id")
     return ConnInit(subheader[0], struct.unpack_from("<I", plain, 0)[0], plain[4:])
 
 
@@ -313,6 +339,20 @@ def session_key_from_conn_init(conn_init: ConnInit, ecc_private_key_hex: str) ->
             f"CONN_INIT unwrapped a {len(key)}-byte key, expected {SESSION_KEY_LEN}"
         )
     return key
+
+
+def conn_init_tag_matches(conn_init: ConnInit, ecc_private_key_hex: str) -> bool:
+    """Whether ``ecc_private_key_hex`` passes the HMAC tag check of an ECIES CONN_INIT's
+    key blob (its first :data:`CONN_INIT_ECIES_LEN` bytes): False means the station
+    wrapped its session key to another key.
+
+    Raises :class:`ProtocolError` when the key or the blob's ephemeral public key does not
+    parse, or the body is shorter than the blob.
+    """
+    if len(conn_init.body) < CONN_INIT_ECIES_LEN:
+        raise ProtocolError("CONN_INIT body shorter than its ECIES key blob")
+    _aes, hmac_key = _ecies_keys(conn_init.body, ecc_private_key_hex)
+    return _tag_matches(hmac_key, conn_init.body, CONN_INIT_ECIES_LEN)
 
 
 def load_rsa_private_key(text: str) -> rsa.RSAPrivateKey:

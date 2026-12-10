@@ -8,10 +8,17 @@ product and connect type, the :class:`~eufy_home_security.devices.live_open.Live
 whose recipe equals the handler's (the keys of ``HANDLER_UNUSED_KEYS`` aside), or null
 when none does. A multi-camera open behind a HomeBase 3 must also match with the view
 fields the app's player adds there, for every layout of a two-lens camera; that run
-decides between its two forms. Where the open is a 1700 or multi-camera open behind a
-station, the handler's ``close_live_stream`` is recorded too, as the
-:class:`~eufy_home_security.devices.live_open.LiveStop` it is, or null. Runs on a
-maintainer host only; nothing at runtime executes vendor code.
+decides between its two forms. Behind a station, where the handler sends an open, its
+``close_live_stream`` is recorded too, as the
+:class:`~eufy_home_security.devices.live_open.LiveStop` it is, or null.
+
+A second run gives the handler the app's WebRTC live player input behind each station
+kind, the station's firmware at or above every bound the handler compares
+(``RTC_STATION_FIRMWARE``). Where both its open and its close name the live call's
+command route (``rtcSendRoute`` 1) for every firmware version of the device, and the
+library builds both, the open and the stop are recorded in ``LIVE_OPEN_RTC`` and
+``LIVE_STOP_RTC``. Runs on a maintainer host only; nothing at runtime executes vendor
+code.
 
 The table is a Python module, so reading it is an import and never file I/O on the
 event loop.
@@ -31,14 +38,21 @@ from types import ModuleType
 from typing import Any
 
 from eufy_home_security.devices.live_open import NVR_OPENS, STATION_OPENS, LiveOpen, LiveStop
-from eufy_home_security.devices.live_view import Lens, LensView, live_view, player_input
+from eufy_home_security.devices.live_view import (
+    Lens,
+    LensView,
+    live_view,
+    player_input,
+    rtc_player_input,
+)
 from eufy_home_security.devices.model_settings import product_code_of
 from eufy_home_security.devices.recipes import (
     HANDLER_UNUSED_KEYS,
     PARENT_CONNECT_TYPES,
     ConnectType,
-    RecipeCommand,
     close_live_stream,
+    close_live_stream_station,
+    open_live_stream_bare,
     open_live_stream_nvr,
     open_live_stream_single,
     open_live_stream_station,
@@ -63,6 +77,21 @@ PLAYER_INPUT: Mapping[str, Any] = {
     "cameraType": 0,
     "entryType": 0,
 }
+
+
+RTC_STATION_FIRMWARE = "9.9.9.9"
+"""The station firmware of the WebRTC run: at or above every bound a handler compares
+for the live call's route."""
+RTC_MSG_ID = 1
+RTC_ROUTE_MEDIA_CALL = 1
+"""The handler's ``rtcSendRoute`` of the live call's command route."""
+
+
+def rtc_player(channel: int) -> dict[str, Any]:
+    """The WebRTC live player's input for a one-lens main view of ``channel``."""
+    return rtc_player_input(
+        account_id=ACCOUNT, view=live_view(channel, (), LensView.MAIN), msg_id=RTC_MSG_ID
+    )
 
 
 TWO_LENSES = (Lens(1, 0), Lens(1, 1))
@@ -116,6 +145,7 @@ def _library_recipes(channel: int) -> dict[LiveOpen, dict[str, Any]]:
         LiveOpen.SINGLE_NO_EXT: open_live_stream_single(
             channel=channel, account_id=ACCOUNT, key_hex=KEY, ext_value=False
         ),
+        LiveOpen.BARE: open_live_stream_bare(key_hex=KEY),
         **_nvr_recipes(channel, PLAYER_INPUT),
     }
     return {mode: recipe.as_handler_dict() for mode, recipe in built.items()}
@@ -155,32 +185,41 @@ def classify_views(handler_p2ps: list[Mapping[str, Any]], channel: int) -> LiveO
     return None
 
 
+def _wanted(handler_p2p: Mapping[str, Any]) -> dict[str, Any]:
+    """The handler's recipe without the keys the library does not act on; the
+    ``webRtc`` flag too (it is checked before this)."""
+    return {k: v for k, v in handler_p2p.items() if k not in HANDLER_UNUSED_KEYS and k != "webRtc"}
+
+
 def classify(
-    handler_p2p: Mapping[str, Any], library: Mapping[LiveOpen, dict[str, Any]]
+    handler_p2p: Mapping[str, Any],
+    library: Mapping[LiveOpen, dict[str, Any]],
+    *,
+    over_rtc: bool = False,
 ) -> LiveOpen | None:
     """The library open equal to the handler's, or None; an open the handler flags
-    ``webRtc`` (its ``isSupportWebRtc`` lists the parent) is never one."""
-    if handler_p2p.get("webRtc"):
+    ``webRtc`` (its ``isSupportWebRtc`` lists the parent) is never one, unless it is
+    ``over_rtc``."""
+    if handler_p2p.get("webRtc") and not over_rtc:
         return None
-    wanted = {k: v for k, v in handler_p2p.items() if k not in HANDLER_UNUSED_KEYS}
+    wanted = _wanted(handler_p2p)
     return next((mode for mode, recipe in library.items() if recipe == wanted), None)
 
 
-def classify_stop(handler_p2p: Mapping[str, Any], channel: int) -> LiveStop | None:
+def classify_stop(
+    handler_p2p: Mapping[str, Any], channel: int, *, over_rtc: bool = False
+) -> LiveStop | None:
     """The library stop the handler's ``close_live_stream`` is, or None: a bare 1004,
-    or a 1350 command object of cmd 1004 naming ``channel`` (the library sends its
-    station stop for it, which names the channel too)."""
-    if handler_p2p.get("webRtc"):
+    or a 1350 command object of cmd 1004 naming ``channel``. ``over_rtc`` as
+    :func:`classify`."""
+    if handler_p2p.get("webRtc") and not over_rtc:
         return None
-    wanted = {k: v for k, v in handler_p2p.items() if k not in HANDLER_UNUSED_KEYS}
+    wanted = _wanted(handler_p2p)
     if wanted == close_live_stream().as_handler_dict():
         return LiveStop.BARE
-    station = {
-        "cmd": int(RecipeCommand.SET_PAYLOAD),
-        "subCmd": int(RecipeCommand.STOP_LIVE_STREAM),  # 1004 as the 1350's sub-command
-        "params": {"channel": channel},
-    }
-    return LiveStop.STATION if wanted == station else None
+    if wanted == close_live_stream_station(channel).as_handler_dict():
+        return LiveStop.STATION
+    return None
 
 
 def _one(values: list[Any]) -> Any:
@@ -188,15 +227,71 @@ def _one(values: list[Any]) -> Any:
     return values[0] if values[0] is not None and len(set(values)) == 1 else None
 
 
-def generate(cache: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Per product: the open per connect type, and the stop per connect type where the
-    open is a 1700 or multi-camera open behind a station."""
+def on_media_call(handler_p2p: Mapping[str, Any]) -> bool:
+    """Whether the handler sends this command on the live call's command route."""
+    return handler_p2p.get("rtcSendRoute") == RTC_ROUTE_MEDIA_CALL
+
+
+def _rtc_requests(serial: str, parents: Mapping[ConnectType, str]) -> list[dict[str, Any]]:
+    extra = {"parentExtraData": {"firmware_main_version": RTC_STATION_FIRMWARE}}
+    inputs = (("open_live_stream", rtc_player(CHANNEL)), ("close_live_stream", {}))
+    return [
+        {
+            "identifier": identifier,
+            "payload": payload,
+            "device": {
+                "device_sn": serial,
+                "parent_sn": parent,
+                "device_channel": CHANNEL,
+                "main_sw_version": version,
+            },
+            "extra_value": extra,
+        }
+        for identifier, payload in inputs
+        for version in VERSIONS
+        for parent in parents.values()
+    ]
+
+
+def generate_rtc(
+    tm: ModuleType, cache: Path, code: str, serial: str, ctxs: Mapping[ConnectType, str | None]
+) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """The open and stop of ``code`` on the live call per station kind, where both go
+    on its command route and the library builds both (see the module docstring)."""
+    parents = {kind: parent for kind, parent in ctxs.items() if parent is not None}
+    p2ps = tm.run_handler(tm.handler_file(cache, code), _rtc_requests(serial, parents))
+    width = len(parents)
+    rows = [p2ps[i * width : (i + 1) * width] for i in range(2 * len(VERSIONS))]
+    library = {
+        mode: recipe.as_handler_dict()
+        for mode, recipe in _nvr_recipes(CHANNEL, rtc_player(CHANNEL)).items()
+    }
+    opens: dict[str, str | None] = {}
+    stops: dict[str, str | None] = {}
+    for at, kind in enumerate(parents):
+        open_rows = [row[at] for row in rows[: len(VERSIONS)]]
+        close_rows = [row[at] for row in rows[len(VERSIONS) :]]
+        if not all(on_media_call(p) for p in (*open_rows, *close_rows)):
+            continue
+        mode = _one([classify(p, library, over_rtc=True) for p in open_rows])
+        stop = _one([classify_stop(p, CHANNEL, over_rtc=True) for p in close_rows])
+        if mode is not None and stop is not None:
+            opens[kind.value], stops[kind.value] = mode.value, stop.value
+    return opens, stops
+
+
+def generate(cache: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Per product: the open per connect type, and the stop per station connect type
+    where the handler sends an open; then the open and the stop on the live call per
+    station kind (:func:`generate_rtc`)."""
     tm = _harness()
     libraries = {channel: _library_recipes(channel) for channel in (0, CHANNEL)}
     ctxs = contexts()
     channels = [0 if parent is None else CHANNEL for parent in ctxs.values()]
     products: dict[str, dict[str, str | None]] = {}
     stops: dict[str, dict[str, str | None]] = {}
+    rtc_opens: dict[str, dict[str, str | None]] = {}
+    rtc_stops: dict[str, dict[str, str | None]] = {}
     for code in tm.cached_product_codes(cache):
         if "open_live_stream" not in tm.identifiers(tm.load_td(cache, code), "actions"):
             continue
@@ -234,15 +329,14 @@ def generate(cache: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         behind = {
             kind.value: (None if (stop := _one(list(found))) is None else stop.value)
             for kind, found in zip(ctxs, zip(*closes, strict=True), strict=True)
-            if kind is not ConnectType.SINGLE and modes[kind] in _STOP_RECORDED
+            if kind is not ConnectType.SINGLE and modes[kind] is not None
         }
         if behind:
             stops[code] = behind
-    return products, stops
-
-
-_STOP_RECORDED = frozenset({LiveOpen.SINGLE, LiveOpen.SINGLE_NO_EXT, *NVR_OPENS})
-"""The opens behind a station whose stop the table records."""
+        rtc_open, rtc_stop = generate_rtc(tm, cache, code, serial, ctxs)
+        if rtc_open:
+            rtc_opens[code], rtc_stops[code] = rtc_open, rtc_stop
+    return products, stops, rtc_opens, rtc_stops
 
 
 def _homebase3_views(
@@ -290,14 +384,18 @@ def _table(name: str, rows: Mapping[str, Mapping[str, str | None]]) -> list[str]
 def render(
     products: Mapping[str, Mapping[str, str | None]],
     stops: Mapping[str, Mapping[str, str | None]],
+    rtc_opens: Mapping[str, Mapping[str, str | None]],
+    rtc_stops: Mapping[str, Mapping[str, str | None]],
 ) -> str:
     """The module text: one line per product and connect type, in table order."""
     lines = [
         '"""Generated by scripts/gen_live_open.py from the eufy app\'s product handlers; do not',
         "edit. Per product code and connect type, the library open (``LiveOpen`` value) that",
-        "reproduces the handler's ``open_live_stream``, or None; and where that open is a",
-        "1700 or multi-camera open behind a station, the library stop (``LiveStop`` value)",
-        'its ``close_live_stream`` is, or None."""',
+        "reproduces the handler's ``open_live_stream``, or None; and behind a station,",
+        "where the handler sends an open, the library stop (``LiveStop`` value) its",
+        "``close_live_stream`` is, or None. ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``: per",
+        "product code and station kind, the open and the stop the handler sends on the",
+        'command route of a WebRTC live call, where the library builds both."""',
         "",
         "from typing import Final",
         "",
@@ -306,6 +404,10 @@ def render(
         *_table("LIVE_OPEN", products),
         "",
         *_table("LIVE_STOP", stops),
+        "",
+        *_table("LIVE_OPEN_RTC", rtc_opens),
+        "",
+        *_table("LIVE_STOP_RTC", rtc_stops),
     ]
     return "\n".join(lines) + "\n"
 

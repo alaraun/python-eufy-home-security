@@ -81,13 +81,29 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   - A standalone camera (one camera, 4 sessions in all) and recordings, trigger frames
     aside, keep the one slot: a second open raises `CommunicationError`, or waits.
 - With `wait=True` (on `async_open_live`, `async_open_recording`, `async_snapshot` and
-  `async_preset_image`; `async_camera_image(…, LIVE)` waits unless given `wait=False`)
-  an open that needs the busy slot instead waits for it, for at most
-  `first_frame_timeout`, then drains as below. The
-  wait holds no lock: commands and parameter reads issued meanwhile go out at once.
-  Closing a live stream sends its stop (1004). Closing a recording sends nothing:
-  no command stops a playback, and `STOP_DOWNLOAD_VIDEO` (1051, app enum `DOWNLOAD_CANCEL`) would stall the session's
-  command queue (below).
+  `async_preset_image`; `async_camera_image(…, LIVE)` waits unless given `wait=False`) an
+  open that needs the busy slot instead waits for it, for at most `first_frame_timeout`,
+  then drains as below. The wait holds no lock: commands and parameter reads issued
+  meanwhile go out at once. Closing a live stream sends its stop (1004), and the session's
+  next command (the next open included) goes out only after the stop's receipt, at most
+  20 s after the stop (`MEDIA_STOP_RECEIPT_WAIT`): the eufy app sends one command to a
+  device at a time, each after the previous one's result **[declared: app]**. Device-ping
+  answers do not wait. On an RSA session the receipt is the result of the stop's own send,
+  and a stop not answered within the wait no longer awaits one: if its result still comes
+  later, it is taken for the result of the next send of the stop's frame type, as on a GCM
+  session. A GCM receipt names no send, so there a late receipt of an earlier command of
+  the stop's frame type (on a HomeBase 3 most commands are 1350s) ends the wait too.
+  Measured: a HomeBase 3 answers its cameras' stops, the 1350 command and the bare 1004
+  alike, with a receipt of the same type within 7-35 ms, a standalone T8170 answers its
+  bare 1004 with a receipt of the same type, and a standalone T8203 doorbell answered its
+  bare 1004 after about 3 s (one sample). Not measured: a HomeBase 2's bare 1004, a
+  T8025's stops and the other standalone devices; one that never answers holds the next
+  command the whole 20 s, logged at INFO once per session (`no receipt for the live stop
+  within 20.0s`). A live or preset image of a pan/tilt camera reads the preset slots
+  (6034) on its stream before closing it, as the eufy app reads them with its live view
+  open, so the image waits for no stop of its own; the next command after it does. Closing
+  a recording sends nothing: no command stops a playback, and `STOP_DOWNLOAD_VIDEO` (1051,
+  app enum `DOWNLOAD_CANCEL`) would stall the session's command queue (below).
 - **A closed recording keeps flowing.** Channel-1 frames carry no stream id, and
   nothing but closing the session stops a playback. A recording opened with
   `async_open_recording` and closed early on the station's session therefore still
@@ -118,7 +134,21 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   counted in `stream.dropped` (`media_frames_dropped_for_reader`). A keyframe that
   does not decode, a frame with no NAL unit or a part whose frame already went out skips
   video to the next keyframe, counted in `stream.skipped`
-  (`media_frames_skipped_for_keyframe`).
+  (`media_frames_skipped_for_keyframe`). A stream nobody reads (full and dropping, or
+  past its deadlines) is reclaimed by the session: slot freed, stop sent. A reader that
+  sends a bounded command before it closes the stream keeps it open meanwhile
+  (`MediaStream.keep_open()`), and such a stream is not reclaimed (frames past the bound
+  are still dropped): a live or preset image reads the preset slots that way.
+- **A live stream waits through a quiet gap**, as the eufy app's player does
+  **[declared: app]**: after 3 s without a frame (`MEDIA_LIVE_WAIT`) its held last frame
+  is delivered and the stream stays open (the app shows its loading state then);
+  `stream.stalls` counts such gaps. It ends only after 28 s without a frame
+  (`MEDIA_LIVE_IDLE_TIMEOUT`, the app's 25 s on top of the wait), then like any idle end
+  (`stream.ended`, stop sent). The library sends nothing extra during a gap: the 1139 ping
+  to a standalone device goes on at its own rate. A record without a start code that
+  arrives after the gap cannot join the frame already delivered: video resumes at the next
+  keyframe. A recording (1024, 1025) has no such wait: a pause keeps its held frame, whose
+  later parts still join it, up to its idle timeout (below).
 - A recording ends on the station's **end-of-playback frame** (`0x0402` = 2, GCM-tagged
   or under the static key, below): the frames already queued are delivered, then
   iteration stops. Only a recording
@@ -134,7 +164,8 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
   eufy app's limit for a download without progress): a station can pause a download for
   more than 3 s and then send the rest. `MediaStream.end_frame` tells an end frame
   (either kind) from the idle wait.
-- No frame within `first_frame_timeout` (20 s live, 10 s recording) raises
+- No frame within `first_frame_timeout` (25 s live, the eufy app player's limit; 10 s
+  recording) raises
   `CommandNotAppliedError` when the station acknowledged the open, the owner-id
   case, and `DeviceTimeoutError` when it did not. Frames that arrive without a
   keyframe that decodes raise `ProtocolError`. A reply with a non-zero code raises
@@ -309,11 +340,17 @@ Sent as a GCM command object on DRW channel 0, with the XZYH subheader
   to a T8030 (see [other stations](#other-stations-homebase-2-open-1003-stop-bare-1004-declared)).
 - The owner `account_id` is required. A shared member's session streams when it
   sends the owner id.
-- **Stop** with 1004, same envelope with `mValue3: 1004`, payload
-  `{"accountId": "<owner user id>", "chn_list": [{"chn": <camera channel>}]}`, subheader
-  byte 2 = the channel. The app stops its live view differently: a bare GCM frame of XZYH
-  type `0x03EC` (1004) whose body is the channel as `u32le`, with the channel in byte 2
-  **[captured, not used]**.
+- **Stop** is the camera handler's `close_live_stream`
+  ([which stop](#which-stop-a-device-gets-declared)), subheader byte 2 = the channel:
+  either a 1350 command object
+  `{"account_id": "<owner user id>", "cmd": 1004, "mChannel": <camera channel>, "mValue3": 0,
+  "payload": {"channel": <camera channel>}}`, without `mValueStrSub`, `mValue5` or
+  `transaction` (`recipes.close_live_stream_station`), or a bare GCM frame of XZYH type
+  `0x03EC` (1004) whose body is the channel as `u32le`. A HomeBase 3 answers both with a
+  receipt of the frame's own type (code 0) within 7–35 ms, and its media ends within about 40 ms of
+  the stop **[verified]**. The station also stops on the media envelope above with `mValue3: 1004`
+  and payload `{"accountId": "<owner user id>", "chn_list": [{"chn": <camera channel>}]}`
+  **[verified, not used]**.
 - Camera wake to first frame took about 1.9–2.5 s on a T8160 (battery camera).
   Opening a live stream costs camera battery.
 - **A camera the station cannot wake: receipt −204 [verified].** The open is not
@@ -347,14 +384,16 @@ command object and subheader as above, with the payload
 - No `extValue`, `stitch_mode`, `audio_chn`, `station_video_type` or `pip_cord`, and an
   empty `chn_list`: the station takes the camera from the subheader.
 - **Stop** is the handler's `close_live_stream`: a bare GCM frame of type `0x03EC`
-  (1004) whose body is the channel as `u32le`, the channel in subheader byte 2.
+  (1004) whose body is the channel as `u32le`, the channel in subheader byte 2; behind a
+  T8025 most handlers send the 1350/1004 command object of a
+  [HomeBase 3](#open-1003-verified) instead ([which stop](#which-stop-a-device-gets-declared)).
 - **The key is RSA.** The app offers its ECC key only when the station's ability
   parameter 1103 is 128 or more; a HomeBase 2 reports −43, so it gets the RSA modulus
   even though it speaks the v8 session handshake. Media arrives on DRW channel 1 as on a
   HomeBase 3, in one of the protections of [media protection](#media-protection-by-subheader-app).
 - The connection is P2P: a T8010's thing description has no WebRTC properties.
-- The library sends this open and stop to every station whose serial is not a T8030's
-  (`StationSession.homebase3`). Not verified on a HomeBase 2.
+- The library sends this open to every station whose serial is not a T8030's
+  (`StationSession.homebase3`), and the handler's stop. Not verified on a HomeBase 2.
 
 ### Which open a device gets **[declared]**
 
@@ -371,24 +410,53 @@ handlers (104 products with a live open):
 | 1350/1003 command object, plain payload (`station`) | 1 | 69 / 66 |
 | the same with `mValue5` 5 (`station_v5`) | 1 | 1 / 1 |
 | 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 9 / 9 |
-| another open (bare 1003 `cryptoKey`, version-dependent) | 24 | 2 / 2 |
+| bare 1003 with `cryptoKey` (`bare`) | 13 | 1 / 1 |
+| another open, or one that depends on the firmware version | 11 | 1 / 1 |
 
 Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
 with fields the library does not build, or flag the request `webRtc`; the app streams
 every device there over WebRTC in any case.
 
 The library sends the recorded open: on the device's own session every one; behind a
-station `station` and `station_v5`, and a 1700 or multi-camera open behind a HomeBase 2
-or 3 where the handler's stop is one the library sends (1700:
+station `station` and `station_v5`, and a 1700, bare 1003 or multi-camera open behind a
+HomeBase 2 or 3 where the handler's stop is one the library sends (1700:
 [below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session);
-multi-camera: [below](#multi-camera-open-13501003-with-the-view)). A device the eufy app
+bare 1003: [below](#bare-open-1003-with-the-stream-key-declared); multi-camera:
+[below](#multi-camera-open-13501003-with-the-view)). A device the eufy app
 streams over WebRTC ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)) gets none,
 whatever its open and whatever its model's grade (a T8170 verified at firmware 3.3.5.4 is
 routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` before
 anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
 reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`)
-and `Station.preset_image_support`. A product the table does not list gets the defaults:
+and `Station.preset_image_support`. The exception is a device behind a P2P station
+whose handler sends its open and stop on the WebRTC live call, with the consumer's
+opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live view opens there
+(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)); its live
+image still does not. A product the table does not list gets the defaults:
 `single` standalone, `station` behind a station.
+
+### Which stop a device gets **[declared]**
+
+Behind a station the stop is the handler's `close_live_stream` under that station kind,
+which the generator records next to every open there (`LIVE_STOP`,
+`devices.live_open.live_stop`): a 1350 command object of cmd 1004 naming the channel
+(`{account_id, cmd 1004, mChannel, mValue3 0, payload {channel}}`, see
+[open 1003](#open-1003-verified)) or a bare 1004 whose body is the channel. The library
+sends either form as the handler builds it, to every station kind. It depends on the
+handler, not on the open. For the station opens (`station`, `station_v5`):
+
+| station kind | 1350/1004 | bare 1004 |
+|---|---|---|
+| HomeBase 3 (T8030) | 54 products | 13: T6310, T7000, T7100, T8115, T8200, T8201, T8203, T8220, T8221, T8222, T8352, T8354, T8790 |
+| T8025 | 55 | the same 13 |
+| HomeBase 1 and 2, T8020–T8024 | none | every product (69–70) |
+
+The 1700 and multi-camera opens behind a HomeBase 2 or 3 follow the same record
+([below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session)). Where
+the table holds no stop (a product it does not list), a HomeBase 3 gets the 1350/1004
+and every other station the bare 1004. Both forms are verified behind a HomeBase 3 after
+a station open (receipt of the same type within 20 ms, media stopped); no stop is verified
+behind a T8025 or a HomeBase 2.
 
 ### WebRTC or P2P **[declared: eufy app]**
 
@@ -465,8 +533,8 @@ standalone frame below, sent on the **HomeBase's** session:
 - Media arrives on the HomeBase's DRW channel 1, tagged with the camera's channel in
   subheader byte 2, keyed as for any HomeBase child; no 1139 ping is sent.
 - **Stop** is the handler's `close_live_stream` under that station kind, recorded next to
-  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel (the
-  library sends its HomeBase 3 stop above), or a bare 1004 whose body is the channel.
+  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel, or a
+  bare 1004 whose body is the channel.
   Behind a HomeBase 2 every handler sends the bare 1004; behind a HomeBase 3 it depends
   on the product.
 
@@ -522,8 +590,7 @@ the T8180).
 
 Media is one stream on the camera's channel, as for any HomeBase child: the station
 composes the layout. The stop is the handler's (`LIVE_STOP`): behind a HomeBase 3 a 1350
-command object of cmd 1004 (the library sends its HomeBase 3 stop above) or a bare 1004,
-per product; behind a HomeBase 2 a bare 1004.
+command object of cmd 1004 or a bare 1004, per product; behind a HomeBase 2 a bare 1004.
 
 **[verified]** for the body: a HomeBase 3 at 3.8.7.4 took it for its single-lens T8170
 (channel 2) and T8160 (channel 1) in layouts 1, 5 and 7, receipt 0 and video tagged with
@@ -560,6 +627,32 @@ XZYH type **`0x06A4` (1700)**, subheader `08 <ctr> <channel> 08 0a 00`, body
   keyframe of its previous one (minutes old), followed about 0.2 s later by a fresh
   one; without a replay the first keyframes are about 2 s apart. A live snapshot
   therefore prefers a keyframe that follows the first within 0.5 s.
+
+### Bare open: 1003 with the stream key **[declared]**
+
+Where a product's handler opens live view with a bare 1003 carrying `cryptoKey` (the
+`bare` rows above: on its own, e.g. the T8203 doorbell and the T8150 4G camera, and
+behind a HomeBase for the T8530 lock; `devices/_live_open_data.py`), the open is an XZYH
+frame of type **`0x03EB` (1003)** with no JSON, as the eufy app sends it:
+
+- Subheader byte 2 is the channel and byte 4 is `0x0a`, as on the station open above.
+- The body is the channel as `u32le` (0 on the device's own session, the camera's
+  channel behind a station), then the stream key (the 256-character RSA-1024 modulus)
+  and a NUL: 261 bytes. A key of another length (an ECC public key, 128 characters) is
+  left out and the body is the channel alone.
+- The receipt is a `0x03EB` frame on channel 0; a non-zero code fails the open at once
+  (`CommandRejectedError`, `CameraWakeError` for a wake failure).
+- On its own session the device is pinged (1139) as a standalone device below, and the
+  stop is a bare 1004 of four zero bytes. Behind a station the open goes on the
+  station's session, gets no ping, and stops as its handler's `close_live_stream` there
+  (`LIVE_STOP`: a bare 1004 carrying the channel behind a HomeBase 2, the 1350/1004
+  command object behind a HomeBase 3).
+
+On a standalone T8203 (firmware 2.1.0.6) a user reported live view with this open on a
+session with an ECC key (byte 4 `0x0a`, the channel alone as the body), and users
+reported an earlier form with the RSA key (byte 4 0, no NUL); see [hardware
+verification](../reference/hardware-verification.md#reported-by-users). The form with
+the RSA key (261 bytes) has not been reported.
 
 ### Frames
 
@@ -599,16 +692,25 @@ layer 0, an H.264 SPS or IDR), and falls back to byte 5 when none does
 (`media.picture_codec`); the muxer declares that codec.
 
 A camera can **change codec mid-stream**: a live stream can open with a short picture
-group in one codec and go on in the other, the header byte switching with the picture.
-A transport stream declares its codec once, in its PMT, and consumers do not follow a
-change inside one stream, so a keyframe of another codec than the stream's ends the
-muxed stream there; `StreamBroadcast` starts a new one at that keyframe on the open
-camera stream, kept open for a reconnect only when viewers were attached
-(`ended_by_codec_change`, `docs/how-to/home-assistant.md`). Frames whose header names the
-next codec before its first keyframe are dropped; a keyframe whose NAL units name no codec
-takes its header's codec when that changed. A live capture or a download ends at the
-change (one clip, one codec) and is marked `ended_early`. `SessionStats.media_codec_changes` counts the
-changes as `"hevc->h264"`.
+group in one codec and go on in the other, the header byte switching with the picture. A
+transport stream declares its codec once, in its PMT, and consumers do not follow a change
+inside one stream, so a keyframe of another codec than the stream's ends the muxed stream
+there; `StreamBroadcast` starts a new one at that keyframe on the open camera stream, kept
+open for a reconnect only when viewers were attached (`ended_by_codec_change`,
+`docs/how-to/home-assistant.md`). Frames whose header names the next codec before its
+first keyframe are dropped; a keyframe whose NAL units name no codec takes its header's
+codec when that changed. A live capture ends at the change (one clip, one codec) and is
+marked `ended_early`; so do a stored recording's play and download unless the caller
+passes `on_section`. With it they go on: the keyframe of the new codec starts a new
+**section** of the clip, a transport stream of its own (its own PAT and PMT, the PMT
+version raised by one per section, continuity counters starting again at 0, the same PIDs
+and camera clock), as the eufy app's player switches its decoder at that keyframe and its
+download starts a new file there **[declared: app]**. A reader opens a new demuxer at each
+section. `on_section` gets each `ClipSection` (index, codec, width, height, byte offset,
+start in seconds) before the section's first byte, and `MediaClip.sections` lists them;
+every frame of every section counts toward the record's `frame_num`. Recordings of an S4
+(T8172) were seen to change from HEVC to H.264 midway (stream sizes seen: 2688x3040 HEVC,
+960x1080 H.264). `SessionStats.media_codec_changes` counts the changes as `"hevc->h264"`.
 
 Empty NAL units (a start code followed by another or by the end of the frame) are
 removed before muxing, and a frame left with none is dropped with the video waiting for
@@ -713,18 +815,22 @@ encrypted first 128 bytes; a P-frame's later parts are clear and carry no keyfra
 
 The library does the same: every video frame is held until the next decoded video
 record, and a record that does not start with a start code while a frame is held is
-joined to it (shape outcome `continuation`; counted in `media_keyframe_continuations` for
-a keyframe-flagged part, in `media_pframes_without_start_code` for any other). Empty NAL
-units are removed from the joined frame, so a start code at the end of a part that
-another part follows is kept; one at the end of the last part is removed. As in the app, the hold has no time limit and only a video record ends it:
-audio that arrives meanwhile is queued behind the held frame, and records dropped before
-decoding (another camera's on a HomeBase, another stream's keyframe, video skipped while
-waiting for a keyframe) leave it held. A frame no video record follows is delivered when
-the stream ends, by the station's end frame or at the idle timeout, and
-`MediaStream.ended` is True from then on. At the idle timeout the queue is empty, so only
-the held frame and the audio behind it are read after that; at the end frame, the frames
-queued before it too. A reader that times its frames (a pan/tilt preset image waiting
-for the camera to settle) so tells a frame the idle end released.
+joined to it (shape outcome `continuation`; counted in `media_keyframe_continuations`
+for a keyframe-flagged part, in `media_pframes_without_start_code` for any other). Empty
+NAL units are removed from the joined frame, so a start code at the end of a part that
+another part follows is kept; one at the end of the last part is removed. As in the app,
+a video record ends the hold; on a live stream its wait ends it too (`MEDIA_LIVE_WAIT`,
+3 s without a record, see the quiet gap above): the held frame and the audio behind it
+are delivered and the stream stays open. Audio that arrives meanwhile is queued behind
+the held frame, and records dropped before decoding (another camera's on a HomeBase,
+another stream's keyframe, video skipped while waiting for a keyframe) leave it held. A
+frame no video record follows is delivered when the stream ends, by the station's end
+frame or at the idle timeout, and `MediaStream.ended` is True from then on. At the idle
+timeout the queue is empty, so only the held frame and the audio behind it are read
+after that; at the end frame, the frames queued before it too. A frame is so read later
+than it arrived, by up to the live wait or the idle timeout: `MediaFrame.received_at` is
+when the stream took its first record, and a reader that times its frames (a pan/tilt
+preset image waiting for the camera to settle) judges a frame by it.
 
 Where the library differs from the app, it does so to keep every delivered frame decodable:
 
@@ -827,7 +933,8 @@ reads the record's XZYH subheader, byte 0 the **media version** `v` and byte 3 t
   the stream key; the layout above is `ecb@129`), the stream's `channel`, `gap_ms` and
   `previous_outcome` of the video record before it. `media_frames_skipped_for_keyframe`
   counts the video lost to such rejections (a picture that freezes), apart from
-  `media_frames_dropped_for_reader` (a slow consumer), and
+  `media_frames_dropped_for_reader` (a slow consumer; also frames dropped while a reader
+  that keeps its stream open sends a command, such as a busy preset re-read), and
   `media_pframes_without_start_code` the non-keyframe records without a start code (the
   later parts of a frame sent in several records, joined to it or dropped; an empty
   record counts too; see [frames in parts](#frames-in-parts-app)). No key material is kept. An extra
@@ -1067,6 +1174,38 @@ rejected path's masked layout is logged (see
 [debug-logging.md](../how-to/debug-logging.md)). The full name layout and a 1308
 fetch of one through the library are not verified.
 
+## Talkback **[declared: eufy app]**
+
+The eufy app offers talkback (its talk button) on every device whose thing description
+declares the `start_intercom` action, where that action's `available_conditions` pass
+(most name the account's country). The library keeps this per product in a table
+generated from the thing descriptions and handlers (`devices/_talkback_data.py`, see
+[regenerate-models.md](../how-to/regenerate-models.md)); `Station.talkback(device_sn)`
+reads it for a paired device and `Station.talkback_support(device_sn)` grades it. The
+library sends no talkback audio yet.
+
+- **Route:** as the live view's ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)).
+- **Start and stop:** the handler's `start_intercom` and `stop_intercom` per connect
+  type. Three starts occur: a bare 1005 (`START_TALK_BACK`), a 1005 with `{"value": 0}`
+  (the T8210 and others, standalone and behind any station) and a 1700 with
+  `commandType` 1001 (most products on their own, a few behind a station); the stops are
+  a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. On P2P the app sends
+  the start and opens the speaker once the start succeeds; it closes the speaker before
+  the stop. A product whose `sdk_model_config` sets `mediaConfig.skipIntercomCmd` (the
+  T8420) gets neither command.
+- **Mode and codec:** `video_intercom_duplex` 0 is full duplex, 1 half duplex
+  (push-to-talk); `video_intercom_audio_type` 0 is AAC-LC, 1 AAC-ELD, 2 PCM. A missing
+  property reads 0; the `__v` variants and conditions are read as for the routing
+  properties. The app reads the audio type in half duplex only, where 2 forces PCM and 0
+  or 1 follow the live stream's audio.
+- **Full-duplex audio over P2P:** the app encodes as the live stream's audio: AAC-LC
+  (live audio codec 0) as below, AAC-ELD (7) as AAC-ELD, any other codec not at all
+  (nothing is sent); every frame carries audio type 0. For AAC-LC: the client's
+  microphone at 16 kHz mono, 32 kbit/s, one 1024-sample frame per `AUDIO_FRAME`, each
+  behind a 7-byte ADTS header `FF F9 60 40 …` (MPEG-2 id, no CRC, LC, 16 kHz, mono) that
+  carries the frame length; a frame over 640 bytes (header included) is dropped. Half
+  duplex and AAC-ELD are not described.
+
 ## Proven and not proven
 
 | item | status |
@@ -1086,8 +1225,12 @@ fetch of one through the library are not verified.
 | V2/V8 encrypted stills | **[app]**, not decoded |
 | ECC media key: AES-256-GCM keyframes and audio | **[verified]** as an ECC offer to a HomeBase 3 (T8160); not seen on a station whose param 1103 asks for it |
 | legacy snapshot (1028) | **[open]** |
+| talkback offered, route, start/stop, mode, codec ([Talkback](#talkback-declared-eufy-app)) | **[declared: eufy app]**, generated per product |
 | talkback (outbound audio, AUDIO_FRAME from client) | **[app]**, not attempted |
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
+| the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
+| any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |
 | standalone live open (1700/1000), bare 1004 stop, 1139 ping keeping it streaming | **[verified]** (T8170) |
+| bare live open (1003 with the stream key), standalone and behind a station | **[declared]**; reported by users on a standalone T8203: the ECC-key form, and an earlier RSA form |
 | video header width, height, stream-relative ms time | **[verified]** (T8170); no wall clock |
 | video header bytes 18..21, audio header bytes 4..5 and 12..15 | **[open]** |

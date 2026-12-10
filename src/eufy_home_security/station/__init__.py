@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import contextlib
 import ipaddress
+import itertools
 import logging
 import re
 import time
@@ -33,6 +35,7 @@ from ..detection_delivery import (
     DetectionDeliveryReport,
     detection_delivery,
 )
+from ..devices.battery_voltage import battery_voltage, battery_voltage_raw, battery_voltage_scale
 from ..devices.capabilities import (
     Capability,
     DeviceProfile,
@@ -40,6 +43,7 @@ from ..devices.capabilities import (
     own_profile,
     profile_for_serial,
 )
+from ..devices.chimes import MiniBaseChime
 from ..devices.conditions import ConditionUnit
 from ..devices.device_alarm import DeviceAlarm
 from ..devices.garage import GarageAction, GarageDoor, GarageDoorState
@@ -47,9 +51,11 @@ from ..devices.lights import Light, lights_from
 from ..devices.live_open import (
     NVR_OPENS,
     LiveOpen,
+    LiveStop,
     has_live_open,
     library_live_open,
     live_stop,
+    rtc_live_open,
 )
 from ..devices.live_open import app_version as live_open_app_version
 from ..devices.live_view import (
@@ -65,6 +71,7 @@ from ..devices.live_view import (
 from ..devices.locks import LockReading, LockState
 from ..devices.model_settings import (
     PARENTLESS_ONLY,
+    BatteryRead,
     SdStatusGroups,
     Setting,
     SettingKind,
@@ -73,7 +80,8 @@ from ..devices.model_settings import (
     WriteContext,
     WritePath,
     arms_by_scalar,
-    battery_level,
+    battery_reads,
+    body_with_account,
     declares_battery,
     json_frame_text,
     load_device_data,
@@ -105,6 +113,8 @@ from ..devices.settings import (
 from ..devices.station_config_support import StationFeature, restart_command, station_config_models
 from ..devices.station_config_support import config_support as station_config_support
 from ..devices.support import Evidence, Support
+from ..devices.talkback import START_ACTION as TALKBACK_ACTION
+from ..devices.talkback import Talkback, TalkbackDuplex, recipe_ids, talkback_of, talkback_spec
 from ..devices.timezones import TIMEZONE_DOMAIN, decode_zone
 from ..devices.types import DeviceKind, DeviceModel, model_for_serial
 from ..devices.variants import setting_in_use
@@ -184,7 +194,7 @@ from ..models import (
     ValueSource,
 )
 from ..network import LanPath, lan_path_for
-from ..p2p.clip import ClipWriter, MediaClip
+from ..p2p.clip import ClipWriter, MediaClip, SectionCallback
 from ..p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
 from ..p2p.media import (
     VIDEO_ENCRYPTED_REASON,
@@ -215,7 +225,7 @@ from ..p2p.session import (
     RecipeReply,
     StationSession,
 )
-from ..p2p.session.media_stream import MediaStream
+from ..p2p.session.media_stream import LiveStream, MediaStream
 from ..p2p.session.param_state import ParamOrigin
 from ..p2p.session.stats import SessionStats
 from ..p2p.station_config_codecs import Schedule
@@ -233,6 +243,7 @@ from ..station_config import ModeInfo, StationConfig, build_station_config, stor
 from .activity import StationActivity
 from .alarms import AlarmWaits, StationAlarms
 from .base import _NOT_PAIRED, ParamReport, command_channel, own_channel
+from .chimes import StationChimes
 from .configuration import ConfigRules, StationConfiguration
 from .garage import StationGarage
 from .history import StationHistory
@@ -244,6 +255,7 @@ from .ptz import PtzWaits, StationPtz
 from .quick_response import StationQuickResponse
 
 if TYPE_CHECKING:
+    from ..rtc.live_call import LiveCommand, RtcLiveOpener
     from ..storage import SessionCache
 
 _LOGGER = logging.getLogger(__name__)
@@ -308,9 +320,10 @@ DEFAULT_PRESET_RESULT_WAIT: Final = 1.0
 """How long the default-preset write (6242) waits for a result after its receipt: a
 T8170 receipts it within 0.1 s and never sends one, so the read-back confirms it."""
 PRESET_STREAM_IDLE_SECONDS: Final = 12.0
-"""A preset image's stream may stay quiet this long: a T8170 can send no frame for more
-than 3 s while turning between distant presets, which the default idle timeout would
-take for the end of the stream."""
+"""A preset image's stream ends after this long without a frame (its ``settle`` when
+longer): long enough for a T8170's turn between distant presets, which can send no frame
+for more than 3 s, and shorter than a live view's ``MEDIA_LIVE_IDLE_TIMEOUT``, since the
+capture holds the camera and its caller waits for the image."""
 PTZ_SETTLE_SECONDS: Final = 1.5
 """How long a one-step pan/tilt (6030) takes to finish: a T8170's view moves for about
 0.7 s, ending about 1.0 s after the send. A step sent 1.0 s after the previous one moves
@@ -519,6 +532,15 @@ class SubDeviceState:
     only the modes the block reports."""
     low_battery: bool | None = None
     """A sensor's or siren's low-battery flag (param 1601, handler ``sensor_is_low_power``)."""
+    battery_voltage: float | None = None
+    """Battery voltage in V, for a model with a recorded conversion of its raw battery
+    value (:meth:`Station.battery_voltage_support`, graded *reported*: the T8970 siren's
+    1101); None for every other model, without the param, and for a raw value outside
+    the conversion's window (:mod:`~..devices.battery_voltage`)."""
+    battery_voltage_raw: int | None = None
+    """The raw value :attr:`battery_voltage` is read from, also when it lies outside the
+    window; None where :attr:`battery_voltage` has no conversion or the value is no
+    unsigned integer."""
     upgrading: bool | None = None
     """Whether a firmware update is being installed (param 1134, the flag the eufy app's
     device card shows as upgrading); None when the block omits it."""
@@ -1162,6 +1184,8 @@ class Station:
         cloud_refresh: Callable[[], Awaitable[object]] | None = None,
         login_country: Callable[[], str | None] | None = None,
         lock_cloud: LockCloud | None = None,
+        account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
+        rtc_live: RtcLiveOpener | None = None,
     ) -> None:
         """``listed_settings`` gives the read-only settings listed for a product code
         without a bundled file (the client's model scan); None lists nothing.
@@ -1171,6 +1195,11 @@ class Station:
         ``lock_cloud`` gives lock commands the account's user id, its display name (the
         sender they name) and the locks' public keys (the cloud client); None sends no lock
         command that needs them, and names the session's user as the sender.
+        ``account_devices`` gives the account's listed devices, of every station, which a
+        doorbell's MiniBase Chimes are found among (:meth:`chimes_for`); None searches the
+        station's own records.
+        ``rtc_live`` opens the WebRTC live call of a device the eufy app streams that way
+        (:meth:`async_open_live`); None opens none.
 
         The session's :attr:`~..p2p.session.StationSession.command_channel` follows
         ``device`` (:func:`~.base.command_channel`), as on each :meth:`apply_cloud_device`.
@@ -1183,11 +1212,14 @@ class Station:
         self._listed_settings = listed_settings
         self._cloud_refresh = cloud_refresh
         self._login_country = login_country
+        self._account_list = account_devices
+        self._rtc_live = rtc_live
         self._log_name = redact_serial(device.device_sn)
         self._bus = EventBus()
         self._activity = StationActivity(self, self._bus.emit)
         self._ptz = StationPtz(self)
         self._quick_response = StationQuickResponse(self)
+        self._chimes = StationChimes(self)
         self._throttle = LogThrottle()
         self._emitted_state: StationState | None = None
         self._configuration = StationConfiguration(self)
@@ -1205,6 +1237,12 @@ class Station:
         a multi-camera open's parameter read counted for (:meth:`_read_lens_params`)."""
         self._lens_read_locks: dict[int, asyncio.Lock] = {}
         """Per channel, held while its parameter read runs, so concurrent opens share it."""
+        self._open_views: dict[int, list[tuple[int, LiveStream, LensView]]] = {}
+        """Per channel, the live views opened with a layout, in the order their opens were
+        sent: (open order, stream, layout); a closed view's entry goes at the next record or
+        read (:meth:`_open_lens_view`)."""
+        self._open_order = itertools.count()
+        """The order of each live open sent with a layout (:attr:`_open_views`)."""
         self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
         """Per (channel, parameter), held by a setting write from its fresh read until
         its reply (:meth:`_merging`)."""
@@ -1322,6 +1360,60 @@ class Station:
         if serial == self.serial:
             return lights_from(settings, code, standalone=True)
         return lights_from(settings, code, self._connect_type_of(serial))
+
+    def chimes_for(self, doorbell_sn: str) -> tuple[MiniBaseChime, ...]:
+        """The MiniBase Chimes of the doorbell ``doorbell_sn`` (paired here, or the station
+        itself), as the eufy app's MiniBase Chime screen lists them: one
+        :class:`~..devices.chimes.MiniBaseChime` per chime the account owns, in serial order,
+        with its switch, tone and volume from the doorbell's stored chime list (None before
+        the doorbell reports it). ``()`` for a device without a chime list. Sync and free of
+        I/O: call it again on :class:`~..events.StationStateChanged`, which follows every
+        change of the list (a dump, a notify, a write). Raises ``UnsupportedError`` for a
+        device not paired here.
+        """
+        return self._chimes.chimes_for(doorbell_sn)
+
+    async def async_set_chime_tone(
+        self, doorbell_sn: str, chime_sn: str, tone: int
+    ) -> MiniBaseChime:
+        """Set the ringtone of chime ``chime_sn`` on the doorbell ``doorbell_sn`` to
+        ``tone`` (a key of :data:`~..devices.chimes.CHIME_TONES`); returns its descriptor.
+
+        As the eufy app's chime screen: the doorbell's chime list is read fresh, the chime's
+        entry takes the tone (and plays it when the chime is on), every other entry stays
+        as stored and silent, stored chimes the doorbell no longer lists are kept, and the
+        whole list goes out with the owner's id (1350 sub-command of the list's parameter).
+        Writes to one doorbell's list run one after the other. Success is the doorbell's
+        result, or, when it only takes the command, a read-back showing the chime's written
+        switch, volume and tone; the station's state then holds the list. Raises ``ValueError`` for a tone outside the
+        choices, ``UnsupportedError`` for a doorbell without a chime list, a chime it does not
+        list or one written through its repeater (all before anything is sent), and
+        :class:`~..exceptions.CommandNotAppliedError` when the list cannot be read first or
+        the write does not show. Declared (eufy app), not tested on hardware.
+        """
+        return await self._chimes.async_set_tone(doorbell_sn, chime_sn, tone)
+
+    async def async_set_chime_volume(
+        self, doorbell_sn: str, chime_sn: str, volume: int
+    ) -> MiniBaseChime:
+        """Set chime ``chime_sn``'s volume (its descriptor's ``volume_min`` to
+        ``volume_max``); otherwise as :meth:`async_set_chime_tone`."""
+        return await self._chimes.async_set_volume(doorbell_sn, chime_sn, volume)
+
+    async def async_set_chime_enabled(
+        self, doorbell_sn: str, chime_sn: str, on: bool
+    ) -> MiniBaseChime:
+        """Switch chime ``chime_sn`` on or off for the doorbell's ring; otherwise as
+        :meth:`async_set_chime_tone`. Switching on a chime past the doorbell model's limit
+        of enabled chimes raises :class:`~..exceptions.ChimeLimitError` after the fresh read,
+        before anything is written."""
+        return await self._chimes.async_set_enabled(doorbell_sn, chime_sn, on)
+
+    def _account_devices(self) -> Sequence[CloudDevice]:
+        """The account's listed devices (``account_devices``), else the station's own."""
+        if self._account_list is None:
+            return (self.device, *self.sub_devices)
+        return tuple(self._account_list())
 
     def has_setting(self, key: str, device_sn: str | None = None) -> bool | None:
         """Whether ``key`` is a setting of the station (``None``, or its own serial) or of
@@ -1566,14 +1658,33 @@ class Station:
 
         return declares_battery(serial, settings())
 
-    def _battery_level(self, serial: str | None, params: Mapping[int, str]) -> int | None:
-        """The block's battery level, None where the model's settings (bundled or listed)
-        declare no :data:`~..devices.model_settings.BATTERY_PROPERTY`."""
+    def battery_voltage_support(self, device_sn: str) -> Evidence:
+        """How :attr:`SubDeviceState.battery_voltage` of ``device_sn`` is known: the
+        recorded conversion's grade (*reported* for the T8970 siren, from a user's
+        multimeter readings; the eufy app shows no voltage), else ``UNKNOWN`` with the
+        reason (the field stays None), also for a device not paired here. Build a voltage
+        sensor only where it is not ``UNKNOWN``. Sync, no I/O.
+        """
+        if not self._is_paired(device_sn):
+            return Evidence(Support.UNKNOWN, _NOT_PAIRED)
+        code = self._product_code(device_sn)
+        scale = battery_voltage_scale(code)
+        if scale is None:
+            return Evidence(
+                Support.UNKNOWN,
+                f"no battery voltage conversion recorded for {code or 'this model'}",
+            )
+        return scale.evidence
+
+    def _battery_reads(self, serial: str | None) -> tuple[BatteryRead, ...]:
+        """The parameters the block of ``serial`` gives its battery level in
+        (:func:`~..devices.model_settings.battery_reads`); none where the model's settings
+        (bundled or listed) declare no :data:`~..devices.model_settings.BATTERY_PROPERTY`."""
         if serial is None:
-            return battery_level(None, params)
+            return battery_reads(None)
         if declares_battery(serial, self._settings_of(serial)) is False:
-            return None
-        return battery_level(self._product_code(serial), params)
+            return ()
+        return battery_reads(self._product_code(serial))
 
     def _settings_of(self, serial: str) -> tuple[Setting, ...]:
         """:meth:`settings_for` of ``serial``, paired or not (a dump can name a device
@@ -1727,6 +1838,9 @@ class Station:
                 )
                 outcome = (await self.session.async_run_recipe(recipe, channel=target)).outcome
             case WritePath.SUB_1350:
+                if wire.account_members:
+                    await self.session.async_connect()
+                    params = body_with_account(wire, self.session.account_id)
                 outcome = await self.session.async_send_command(
                     wire.cmd, channel=target, payload=params
                 )
@@ -1857,12 +1971,15 @@ class Station:
         await self.session.async_start()
 
     async def async_close(self) -> None:
-        """End a managed alarm (no stop sent), close the session; forget the device-siren
+        """End a managed alarm (no stop sent), close the session and the WebRTC live calls
+        (``rtc_live``: their streams end, its signaling closes); forget the device-siren
         states and cancel their expiry and the held garage doors' and locks' expiry."""
         await self._managed.close()
         try:
             await self.session.async_close()
         finally:
+            if self._rtc_live is not None:
+                await self._rtc_live.close()
             await self._activity.close()
             self._garage.close()
             self._locks.close()
@@ -2115,6 +2232,7 @@ class Station:
         stored = stored_device_params(setting_params, product_code, blocks)
         dump_firmware = _text_or_none(dump.meta.get("main_sw_version"))
         devices = {}
+        reads: dict[int, tuple[BatteryRead, ...]] = {}
         for channel, params in blocks.items():
             cloud = cloud_by_channel.get(channel)
             serial: str | None
@@ -2124,6 +2242,8 @@ class Station:
             else:
                 serial, source = None, None
             model = model_for_serial(serial) if serial else None
+            code = self._product_code(serial) if serial else None
+            reads[channel] = self._battery_reads(serial)
             wifi_rssi = _int_or_none(params.get(PARAM_WIFI_RSSI))
             sub1g_rssi = _int_or_none(params.get(PARAM_SUB1G_RSSI))
             status = _int_or_none(params.get(PARAM_DEV_STATUS))
@@ -2133,7 +2253,7 @@ class Station:
                 serial_source=source,
                 kind=model.kind if model else kind_from_params(params),
                 name=params.get(PARAM_DEVICE_NAME) or (cloud.name if cloud else None),
-                battery=self._battery_level(serial, params),
+                battery=BatteryRead.first_level(reads[channel], params),
                 wifi_rssi=wifi_rssi,
                 sub1g_rssi=None if wifi_rssi is not None and sub1g_rssi == 0 else sub1g_rssi,
                 firmware=(dump_firmware if serial == self.serial else None)
@@ -2154,16 +2274,20 @@ class Station:
                     if (action := _count_or_none(params.get(pid))) is not None
                 },
                 low_battery=_flag_or_none(params.get(PARAM_SENSOR_LOW_BATTERY)),
+                battery_voltage=battery_voltage(code, params),
+                battery_voltage_raw=battery_voltage_raw(code, params),
                 upgrading=_flag_or_none(params.get(PARAM_DEV_UPGRADE)),
                 pir_sensitivity_raw=_count_or_none(params.get(PARAM_SENSOR_PIR_SENSITIVITY)),
                 params=dict(params),
                 stored_mode_params=stored.get(channel, {}),
                 settings=self._settings_by_key(serial) if serial else {},
             )
-        # Log lines on the session name a parameter by the device kind on its channel.
+        # Log lines on the session name a parameter by the device kind on its channel, and
+        # show a battery value as a level only where the device's model reads one from it.
         self.session.channel_scopes.update(
             {ch: scope_for_kind(d.kind) for ch, d in devices.items() if d.kind is not None}
         )
+        self.session.channel_battery_reads.update(reads)
         guard_mode, active_mode = _station_modes(
             dump, setting_params, {pid: c.value for pid, c in self._cloud.items()}
         )
@@ -2771,7 +2895,7 @@ class Station:
         wait: bool = False,
         lens_view: LensView | None = None,
         **kwargs: Any,
-    ) -> MediaStream:
+    ) -> LiveStream:
         """Open a paired camera's live stream (by serial or channel). Wakes a battery camera.
 
         On a HomeBase, a stream opened while the station session's slot is busy runs on an
@@ -2798,8 +2922,19 @@ class Station:
         lenses (:meth:`lenses`); without it the one the app's live page opens in
         (:func:`~..devices.live_view.default_lens_view`). Only a HomeBase 3 is sent the
         layout, as the app does; other stations and cameras ignore it.
+
+        A device the eufy app streams over WebRTC behind this (P2P) station opens on a
+        WebRTC live call where the library sends its handler's open and stop there
+        (:meth:`live_support`; needs ``EufySecurity(..., rtc=True)`` and the ``rtc``
+        extra). That stream is a :class:`~..rtc.live_stream.RtcLiveStream`, iterated and
+        closed like a P2P :class:`~..p2p.session.media_stream.MediaStream` (both are a
+        :class:`~..p2p.session.media_stream.LiveStream`); ``wait`` and the media key do
+        not apply to it, and ``preset`` raises :class:`~..exceptions.UnsupportedError`.
         """
         ch = self._media_channel(device_sn, channel)
+        device = self._device_on_channel(ch)
+        if device is not None and preset is None and self._rtc_route(device.device_sn):
+            return await self._rtc_open(device, ch, lens_view)
         if preset is not None:
             if device_sn is None:
                 raise ValueError("preset needs device_sn")
@@ -2841,9 +2976,39 @@ class Station:
                     len(lenses),
                 )
         kwargs.setdefault("media_key", self.media_key_type(channel))
-        return await self.session.async_open_live(
+        order = next(self._open_order)
+        stream = await self.session.async_open_live(
             channel, live_open=mode, live_stop=stop, live_view=view, **kwargs
         )
+        if view is not None:
+            self._record_view(channel, order, stream, view.view)
+        return stream
+
+    def _still_open_views(self, channel: int) -> list[tuple[int, LiveStream, LensView]]:
+        """``channel``'s recorded live views that are still open, in open order; the
+        closed ones are dropped from the record."""
+        views = [v for v in self._open_views.get(channel, ()) if not v[1].closed]
+        if views:
+            self._open_views[channel] = views
+        else:
+            self._open_views.pop(channel, None)
+        return views
+
+    def _record_view(self, channel: int, order: int, stream: LiveStream, view: LensView) -> None:
+        """Record live view ``stream`` on ``channel`` with its layout ``view``, at its open's
+        place (``order``, taken as the open was sent): an open that completes after a later
+        one does not stand for the layout sent last."""
+        views = self._still_open_views(channel)
+        bisect.insort(views, (order, stream, view), key=lambda v: v[0])
+        self._open_views[channel] = views
+
+    def _open_lens_view(self, channel: int) -> LensView | None:
+        """The layout of the live view on ``channel`` whose open was sent last among those
+        still open, as that open sent it; None when none is open or its open sent no
+        layout. A second stream on a busy channel and a later view closed first leave the
+        earlier view's layout in force."""
+        views = self._still_open_views(channel)
+        return views[-1][2] if views else None
 
     def lenses(self, device_sn: str) -> tuple[Lens, ...]:
         """The lenses ``device_sn`` lists (:data:`~..devices.live_view.LENS_LIST_PARAM`),
@@ -2971,11 +3136,64 @@ class Station:
             "on its own" if connect is ConnectType.SINGLE else f"behind a {connect.value} station"
         )
 
-    def _live_refusal(self, device_sn: str) -> str | None:
+    def _rtc_route(self, device_sn: str) -> tuple[LiveOpen, LiveStop] | None:
+        """The open and stop the library sends ``device_sn`` on a WebRTC live call: where
+        the eufy app streams it over WebRTC behind this station (:meth:`app_uses_webrtc`,
+        not on its own) and its handler sends both on the live call's command route
+        (:func:`~..devices.live_open.rtc_live_open`), given a live-call opener
+        (``rtc_live``). None otherwise."""
+        if self._rtc_live is None or not self.app_uses_webrtc(device_sn):
+            return None
+        connect = self._connect_type_of(device_sn)
+        if connect is ConnectType.SINGLE:
+            return None
+        return rtc_live_open(self._product_code(device_sn), connect)
+
+    async def _rtc_open(
+        self, device: CloudDevice, channel: int, lens_view: LensView | None
+    ) -> LiveStream:
+        """The live view of ``device`` on a WebRTC live call (:meth:`_rtc_route`)."""
+        from ..rtc.live_call import (  # noqa: PLC0415 - the rtc package, on use only
+            ENCRYPTING_STATIONS,
+            rtc_open_command,
+            rtc_stop_command,
+        )
+
+        opener, route = self._rtc_live, self._rtc_route(device.device_sn)
+        if opener is None or route is None:
+            raise UnsupportedError("no WebRTC live call for this device")
+        mode, stop = route
+        account_id = await opener.account_id()
+        view = live_view(channel, (), lens_view or LensView.MAIN)
+        _LOGGER.debug(
+            "%s: live open %s on a WebRTC live call, channel %d, %s stop",
+            self._log_name,
+            mode.value,
+            channel,
+            stop.value,
+        )
+
+        def open_command(msg_id: int) -> LiveCommand:
+            return rtc_open_command(mode, channel, account_id, view, msg_id)
+
+        order = next(self._open_order)
+        stream = await opener.open(
+            channel=channel,
+            open_command=open_command,
+            stop_command=rtc_stop_command(stop, channel, account_id),
+            encrypted=self.serial[:5] in ENCRYPTING_STATIONS,
+        )
+        self._record_view(channel, order, stream, view.view)
+        return stream
+
+    def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:
         """Why the library sends ``device_sn`` no live open on this station, or None when
-        it sends one: the eufy app streams the device over WebRTC, or the device's handler
-        opens it there in a way the library does not implement. The one decision behind
-        :meth:`live_support`'s ``UNKNOWN`` and every refused live open."""
+        it sends one: the eufy app streams the device over WebRTC (unless ``rtc`` and the
+        library opens a WebRTC live call for it, :meth:`_rtc_route`), or the device's
+        handler opens it there in a way the library does not implement. The one decision
+        behind :meth:`live_support`'s ``UNKNOWN`` and every refused live open."""
+        if rtc and self._rtc_route(device_sn) is not None:
+            return None
         routed = self._over_webrtc(device_sn, "streams")
         if routed is not None:
             return routed
@@ -2998,8 +3216,10 @@ class Station:
 
         ``UNKNOWN`` with the reason for a device not paired here, and wherever the library
         refuses the open: where the eufy app streams the device over WebRTC
-        (:meth:`app_uses_webrtc`), or the device's handler opens it there in a way the
-        library does not implement. Otherwise
+        (:meth:`app_uses_webrtc`) and the library opens no WebRTC live call for it, or the
+        device's handler opens it there in a way the library does not implement.
+        ``DECLARED`` where the library opens the WebRTC live call (:meth:`_rtc_route`;
+        the live image is not taken from it). Otherwise
         :attr:`~..devices.support.Support.VERIFIED` from the model's profile; else
         ``DECLARED`` when the library sends the open the device's handler sends under
         this station (:func:`~..devices.live_open.library_live_open`, generated from the
@@ -3008,9 +3228,18 @@ class Station:
         """
         if not self._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
-        refusal = self._live_refusal(device_sn)
+        refusal = self._live_refusal(device_sn, rtc=True)
         if refusal is not None:
             return Evidence(Support.UNKNOWN, refusal)
+        if (route := self._rtc_route(device_sn)) is not None:
+            code = self._product_code(device_sn)
+            return Evidence(
+                Support.DECLARED,
+                f"the eufy app streams a {code} {self._where(device_sn)} over WebRTC; its "
+                f"handler's open and stop on the live call are the library's "
+                f"{route[0].value} open and {route[1].value} stop "
+                f"(eufy app {live_open_app_version()})",
+            )
         profile = own_profile(device_sn)
         listed = None if profile is None else profile.capabilities.get(Capability.LIVE_STREAM)
         if listed is not None and listed.support is Support.VERIFIED:
@@ -3078,6 +3307,81 @@ class Station:
         ``UnsupportedError`` (a capability) before sending.
         """
         return self._ptz.ptz_action_support(device_sn, action)
+
+    def talkback(self, device_sn: str) -> Talkback | None:
+        """Talkback to ``device_sn`` as the eufy app does it, from the generated table
+        (:mod:`..devices.talkback`): whether the app offers it (the start action's
+        conditions for this device, the account's country among them), the route (WebRTC
+        where :meth:`app_uses_webrtc`, else P2P), the handler's start and stop under this
+        station, the speaker mode and codec, and the audio format. None for a device not
+        paired here or whose thing description declares no talkback. Sync, no I/O."""
+        if not self._is_paired(device_sn):
+            return None
+        spec = talkback_spec(self._product_code(device_sn))
+        if spec is None:
+            return None
+        return talkback_of(
+            spec,
+            self._condition_unit(device_sn),
+            self._connect_type_of(device_sn),
+            over_webrtc=self.app_uses_webrtc(device_sn),
+        )
+
+    def talkback_support(self, device_sn: str) -> Evidence:
+        """How well talkback to ``device_sn`` is described for the library (:meth:`talkback`).
+
+        ``UNKNOWN`` with the reason for a device not paired here, one whose thing
+        description declares no talkback, where the eufy app does not offer it to this
+        device or the client cannot tell (the account's country unknown), where the app
+        talks to it over WebRTC, where the handler's start or stop has no library form,
+        and where the speaker is not full duplex (no audio format described). Otherwise
+        ``DECLARED`` (generated from the eufy app's thing descriptions and handlers): not
+        verified on hardware.
+        """
+        if not self._is_paired(device_sn):
+            return Evidence(Support.UNKNOWN, _NOT_PAIRED)
+        code = self._product_code(device_sn)
+        name = code or "this model"
+        spec = talkback_spec(code)
+        talk = self.talkback(device_sn)
+        if spec is None or talk is None:
+            return Evidence(
+                Support.UNKNOWN, f"the {name} thing description declares no {TALKBACK_ACTION}"
+            )
+        if talk.offered is not True:
+            unit = self._condition_unit(device_sn)
+            return Evidence(
+                Support.UNKNOWN,
+                f"the eufy app offers talkback on a {name} only under its {TALKBACK_ACTION} "
+                f"conditions ({'cannot tell' if talk.offered is None else 'not met'}: "
+                f"country {unit.country or 'unknown'})",
+            )
+        routed = self._over_webrtc(device_sn, "talks to")
+        if routed is not None:
+            return Evidence(Support.UNKNOWN, routed)
+        if not talk.skip_command and (talk.start is None or talk.stop is None):
+            return Evidence(
+                Support.UNKNOWN,
+                f"the {name} handler starts or stops talkback {self._where(device_sn)} in a "
+                "way this library does not implement",
+            )
+        if talk.duplex is not TalkbackDuplex.FULL:
+            mode = "an unknown mode" if talk.duplex is None else f"{talk.duplex.value} duplex"
+            return Evidence(
+                Support.UNKNOWN,
+                f"the eufy app talks to a {name} in {mode}, whose audio this library does "
+                "not describe",
+            )
+        commands = (
+            "without a start or stop command"
+            if talk.skip_command or talk.start is None or talk.stop is None
+            else f"with start {recipe_ids(talk.start)} and stop {recipe_ids(talk.stop)}"
+        )
+        return Evidence(
+            Support.DECLARED,
+            f"the eufy app talks to a {name} {self._where(device_sn)} over P2P in full duplex "
+            f"{commands} (declared, eufy app; not verified on hardware)",
+        )
 
     def quick_response_support(self, device_sn: str) -> Evidence:
         """How well playing a doorbell quick response on ``device_sn``
@@ -3746,7 +4050,8 @@ class Station:
                     frame = await _held_size_keyframe(stream, held, FULL_RESOLUTION_TIMEOUT)
                 else:
                     frame = await _fresh_keyframe_frame(stream)
-            await self._ptz.refresh_presets_while_awake(device_sn)
+                with stream.keep_open():  # not reclaimed as unread during the read
+                    await self._ptz.refresh_presets_while_awake(device_sn)  # before the stop
             _LOGGER.debug(
                 "%s: live image of %s: %dx%d",
                 self._log_name,
@@ -3814,8 +4119,8 @@ class Station:
         return self._ptz.zoom(device_sn)
 
     async def async_set_zoom(self, device_sn: str, zoom: float) -> None:
-        """Zoom camera ``device_sn``'s picture to ``zoom`` (1x-12x) about its centre.
-        Wakes a battery camera.
+        """Zoom camera ``device_sn``'s picture to ``zoom`` (1x to :meth:`max_zoom`) about
+        its centre. Wakes a battery camera.
 
         Returns at the camera's receipt; the camera echoes the zoom within about 0.1 s
         (:meth:`zoom`) and the picture follows within about 3 s, in a running live
@@ -3826,12 +4131,31 @@ class Station:
         own zoom (1x for most). Send it while a view is open.
 
         Raises ``ValueError`` for a zoom outside :data:`~..devices.recipes.MIN_ZOOM`
-        .. :data:`~..devices.recipes.MAX_ZOOM`, ``UnsupportedError`` for a model without
-        zoom or a camera in dual view (param 6243), and
-        :class:`~..exceptions.DeviceBusyError` while a capture holds the camera; nothing
+        .. :meth:`max_zoom`; ``UnsupportedError`` for a model without zoom and where the
+        eufy app offers no zoom in the camera's current view: dual view where the
+        product's data ties zoom to single view (:func:`~..devices.ptz.zoom_view_gate`,
+        read through the product's own ``view_mode`` read rule; a view mode that rule
+        cannot read is refused too, while one not reported, or a ``view_mode`` without a
+        read rule, reads as not dual, as in the app), and a camera that lists lenses
+        (:meth:`lenses`) while its open live view (the one opened last among those still
+        open) shows the fixed lens alone (:attr:`~..devices.live_view.LensView.MAIN`); and
+        :class:`~..exceptions.DeviceBusyError` while a capture holds the camera. Nothing
         is sent for these.
         """
         return await self._ptz.async_set_zoom(device_sn, zoom)
+
+    def zoom_levels(self, device_sn: str) -> tuple[int, ...]:
+        """The zoom levels the eufy app offers for ``device_sn`` (its 1x/3x buttons,
+        :func:`~..devices.ptz.zoom_levels`); ``()`` for a model that declares no zoom."""
+        return self._ptz.zoom_levels(device_sn)
+
+    def max_zoom(self, device_sn: str) -> float:
+        """The largest zoom :meth:`async_set_zoom` accepts for ``device_sn``: the largest
+        of :meth:`zoom_levels`, as in the eufy app; :data:`~..devices.recipes.MAX_ZOOM`
+        where the zoom of the device's own product is verified on hardware over that
+        range (:meth:`ptz_support` ``VERIFIED`` from that product's profile; another
+        product on its serial prefix keeps its levels) or the model declares no levels."""
+        return self._ptz.max_zoom(device_sn)
 
     def is_capturing(self, device_sn: str) -> bool:
         """Whether a live or preset image of ``device_sn`` is being taken (see
@@ -4644,7 +4968,7 @@ class Station:
         """
         self._require_own_event(event)
         device_sn, _ = self._event_camera(event)
-        found = await self._history.recording_for_detection(
+        found, ended_s = await self._history.recording_for_detection(
             event,
             device_sn,
             window=RECORDING_MATCH_WINDOW,
@@ -4655,13 +4979,18 @@ class Station:
             zone=await self._device_zone(),
             timeout=timeout,
         )
+        # a NOT_LISTED answer naming the nearest row also gives that row's end ("?": none)
+        ended = ""
+        if found.state is DetectionRecordingState.NOT_LISTED and found.offset_s is not None:
+            ended = ", ended ?" if ended_s is None else f", ended {ended_s:+.1f}s"
         _LOGGER.debug(
-            "%s: recording of a detection of %s: %s, row %s, offset %s",
+            "%s: recording of a detection of %s: %s, row %s, offset %s%s",
             self._log_name,
             redact_serial(device_sn),
             found.state,
             None if found.record is None else found.record.record_id,
-            None if found.offset_s is None else f"{found.offset_s:+.0f}s",
+            None if found.offset_s is None else f"{found.offset_s:+.1f}s",
+            ended,
         )
         return found
 
@@ -4773,7 +5102,12 @@ class Station:
         return StationHistory.recording_settled(record, now=now, quiet=quiet)
 
     async def async_download_recording(
-        self, record: HistoryRecord, write: ClipWriter, *, wait: bool = True
+        self,
+        record: HistoryRecord,
+        write: ClipWriter,
+        *,
+        wait: bool = True,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Download a history record's recording as one MPEG-TS clip into ``write``.
 
@@ -4783,6 +5117,14 @@ class Station:
         carries the record's ``started_at``, ``record_id`` and its frame count, so
         :attr:`~..p2p.clip.MediaClip.complete` says whether everything arrived.
 
+        A recording whose video codec changes midway is cut there (``ended_early``)
+        unless ``on_section`` is passed: then the clip goes on as a new section from the
+        keyframe of the other codec, a transport stream of its own, as the app starts a
+        new file there, and ``on_section`` is awaited with each
+        :class:`~..p2p.clip.ClipSection` (codec, size, byte offset) before its first byte
+        reaches ``write``; :attr:`~..p2p.clip.MediaClip.sections` lists them all. Store one
+        file per section (or split the stored clip at each ``byte_offset``).
+
         Raises :class:`~..exceptions.UnsupportedError`, before anything is sent, for a
         record without a valid recording path, of a device not paired here, on a
         standalone device, or on a station whose session carries no media (a WebRTC
@@ -4790,7 +5132,9 @@ class Station:
         budget (with ``wait``, after waiting for a stream to end); otherwise what the
         playback raises.
         """
-        return await self._history.download_recording(record, write, wait=wait)
+        return await self._history.download_recording(
+            record, write, wait=wait, on_section=on_section
+        )
 
     async def async_play_recording(
         self,
@@ -4799,6 +5143,7 @@ class Station:
         *,
         wait: bool = True,
         realtime: bool = True,
+        on_section: SectionCallback | None = None,
     ) -> MediaClip:
         """Play a history record's recording for a viewer, as MPEG-TS into ``write``.
 
@@ -4811,6 +5156,13 @@ class Station:
         HLS needs it. Cancel the call to stop: the extra session closes and the station
         stops sending. A play never waits for a download of this station.
 
+        With ``on_section`` a video-codec change goes on as a new section, as the app's
+        player switches its decoder there (as for :meth:`async_download_recording`; start
+        a new init segment, an HLS discontinuity, at each section after the first);
+        without it the play ends there.
+
         Raises what :meth:`async_download_recording` raises.
         """
-        return await self._history.play_recording(record, write, wait=wait, realtime=realtime)
+        return await self._history.play_recording(
+            record, write, wait=wait, realtime=realtime, on_section=on_section
+        )

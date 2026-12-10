@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Final
 
 from ..p2p._json import parse_json
 from ._webrtc_routing_data import ROUTE_PROPERTIES
-from .conditions import Condition, ConditionUnit, Groups, choices, passes, variant_rest
+from .conditions import ConditionUnit, Groups, choices, passes, triples, variant_rest
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
@@ -54,16 +54,10 @@ class _Property:
     read: Groups
 
 
-def _conditions(groups: list[list[list[str]]]) -> Groups:
-    return tuple(
-        tuple(Condition(kind=c[0], qualifier=c[1], value=c[2]) for c in group) for group in groups
-    )
-
-
 _PROPERTIES: Final[Mapping[str, tuple[_Property, ...]]] = MappingProxyType(
     {
         code: tuple(
-            _Property(identifier, default, _conditions(available), _conditions(read))
+            _Property(identifier, default, triples(available), triples(read))
             for identifier, default, available, read in props
         )
         for code, props in ROUTE_PROPERTIES.items()
@@ -159,7 +153,7 @@ class _Graph:
         return prop.default
 
     def own_value(self, device: RouteDevice) -> int:
-        return _as_int(self.value(device, ROUTE_PROPERTY))
+        return property_int(self.value(device, ROUTE_PROPERTY))
 
     def is_webrtc(self, device: RouteDevice, seen: frozenset[str] = frozenset()) -> bool:
         if device.serial in seen:
@@ -187,7 +181,7 @@ def _properties(device: RouteDevice) -> tuple[_Property, ...]:
     return () if code is None else _PROPERTIES.get(code.upper(), ())
 
 
-def _as_int(text: str) -> int:
+def property_int(text: str) -> int:
     """A property value as a number: ``true``/``false`` as 1/0, a 32-bit integer as
     written, anything else 0."""
     lowered = text.lower()

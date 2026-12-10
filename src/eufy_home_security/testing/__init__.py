@@ -26,6 +26,9 @@ Never imported by the package itself: import it from a test suite only.
   server and a station behind it on loopback, with an in-memory ICE connection
   (:meth:`~.rtc.FakeRtcServer.ice_factory`) for
   :class:`~eufy_home_security.rtc.session.RtcSession`; needs no extra.
+- :mod:`.rtc_media` (import it directly): :class:`~.rtc_media.FakeRtcMediaSender`, the
+  datagrams a device sends on a live call (synthetic video in the in-frame encryption and
+  SRTP), for :class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`.
 """
 
 from __future__ import annotations

@@ -443,6 +443,38 @@ async def test_a_t8040_that_does_not_answer_ends_the_read_with_a_timeout(
         await eufy.async_close()
 
 
+async def test_a_webrtc_station_link_takes_only_its_own_rtc_options(
+    fake: FakeRtcStation,
+) -> None:
+    """A live-call option among the client's RTC seams (the opener's heartbeat) leaves a
+    WebRTC-only station's link to the seams it takes."""
+    cloud = _cloud()
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        rtc=True,
+        _rtc_options={
+            "ice_factory": fake.ice_factory,
+            "signaling_port": fake.port,
+            "tcp_ports": (fake.tcp_port,),
+            "heartbeat_interval": 0.5,
+        },
+    )
+    try:
+        await eufy.async_login()
+        stations = await eufy.async_discover()
+    finally:
+        await eufy.async_close()
+    link = stations[0].session._link
+    assert isinstance(link, RtcLink)
+    assert (link._rtc._ice_factory, link._rtc._port, link._rtc._tcp_ports) == (
+        fake.ice_factory,
+        fake.port,
+        (fake.tcp_port,),
+    )
+
+
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])
 async def test_every_webrtc_only_station_names_channel_255(
     client: Callable[..., EufySecurity], prefix: str

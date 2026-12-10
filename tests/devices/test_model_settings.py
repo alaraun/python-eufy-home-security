@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import collections
+import copy
 import functools
 import json
 import logging
@@ -10,13 +12,14 @@ import operator
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
 from eufy_home_security.devices import model_settings
 from eufy_home_security.devices.model_settings import (
     BATTERY_DEVICE_FLAG,
+    CHIME_SETTING,
     Setting,
     SettingControl,
     SettingKind,
@@ -42,7 +45,7 @@ from eufy_home_security.devices.types import model_for_serial
 from eufy_home_security.exceptions import ModelDataError, UnsupportedError
 from eufy_home_security.p2p.mode_actions import ACTION_FLAGS, MODE_DELAY_CHOICES
 from eufy_home_security.testing import SYNTHETIC
-from tests.loop_io import model_data_on_loop
+from tests.loop_io import cold_model_caches, model_data_on_loop
 
 CHILD = WriteContext(
     standalone=False, channel=3, device_sn="T0000CHILDSN0001", station_sn="T0000STATION0001"
@@ -421,6 +424,92 @@ def test_a_snooze_time_is_written_as_the_app_s_json_text_frame() -> None:
     assert wire.account_members == ("account_id",)
     text = b'{"account_id":"OWNER","snooze_time":1800}'
     assert model_settings.json_frame_text(wire, "OWNER") == text
+
+
+def test_a_1350_body_fills_the_owner_id_where_the_template_names_it() -> None:
+    """A 1350 body member the handler fills from the app's account (a doorbell's chime list
+    ``encrypt_key``) is the owner's id, filled only at send time; the value's own copy of
+    that member is not sent."""
+    template = {
+        "cmd": 1350,
+        "subCmd": 6239,
+        "params": {"chimes": "$v.chimes:json", "encrypt_key": "$account_id"},
+        "update": {"needUpdate": True, "cmd": 6239, "paramValue": "$v:b64json"},
+    }
+    chimes = [{"chime_sn": "T8023P0000000000", "voice_type": 3}]
+    value = {"chimes": chimes, "encrypt_key": "stale"}
+    recipe = model_settings._render(
+        template, value, channel=1, device_sn="T0000CHILDSN0001", station_sn="", params={}
+    )
+    wire = model_settings._classify(template, recipe)
+    assert (wire.path, wire.cmd, wire.account_members) == (
+        WritePath.SUB_1350,
+        6239,
+        ("encrypt_key",),
+    )
+    assert wire.params == {"chimes": chimes, "encrypt_key": model_settings.ACCOUNT_SLOT}
+    assert model_settings.body_with_account(wire, "OWNER") == {
+        "chimes": chimes,
+        "encrypt_key": "OWNER",
+    }
+    assert model_settings.body_with_account(
+        model_settings._classify({"cmd": 1350, "subCmd": 1277, "params": {"night_sion": "$v"}},
+                                 {"cmd": 1350, "subCmd": 1277, "params": {"night_sion": 1}}),
+        "OWNER",
+    ) == {"night_sion": 1}  # fmt: skip
+
+
+_CHIME_ENTRY: dict[str, Any] = {
+    "access": "rw",
+    "control": "object",
+    "kind": "object",
+    "read": {"param": 6239, "map": None},
+    "role": "setting",
+    "section": "doorbell",
+    "structured": True,
+    "write": {
+        "cmd": 1350,
+        "subCmd": 6239,
+        "params": {"chimes": "$v.chimes:json", "encrypt_key": "$account_id"},
+        "update": {"needUpdate": True, "cmd": 6239, "paramValue": "$v:b64json"},
+    },
+}
+
+
+def test_an_object_read_leaves_out_the_members_its_write_fills_with_the_owner_id() -> None:
+    """The doorbell stores the owner id beside its chime list; the value is the list only."""
+    setting = model_settings._build("T8213", "chimes", copy.deepcopy(_CHIME_ENTRY))
+    chimes = [{"chime_sn": "T8023P0000000011", "voice_type": 3}]
+    stored = {"chimes": chimes, "encrypt_key": "OWNER"}
+    raw = base64.b64encode(json.dumps(stored).encode()).decode()
+    assert setting.decode(raw) == {"chimes": chimes}
+    assert setting.decode(json.dumps(stored)) == {"chimes": chimes}
+    other = {**copy.deepcopy(_CHIME_ENTRY), "write": {"cmd": 1350, "subCmd": 6239,
+             "params": {"chimes": "$v.chimes:json", "encrypt_key": "$v.encrypt_key:json"}}}  # fmt: skip
+    assert model_settings._build("T8213", "chimes", other).decode(raw) == stored
+
+
+def test_the_chime_list_is_written_through_the_chime_api_only() -> None:
+    """The generic write refuses the chime list and names the per-chime calls; the chime API
+    renders the generated write all the same."""
+    setting = model_settings._build("T8213", CHIME_SETTING, copy.deepcopy(_CHIME_ENTRY))
+    assert (setting.writable, setting.control) == (False, None)
+    assert "async_set_chime_tone" in (setting.note or "")
+    ctx = model_settings.WriteContext(
+        standalone=False, channel=1, device_sn="T8213P0000000000", station_sn="T8030P0000000000"
+    )
+    with pytest.raises(UnsupportedError):
+        setting.encode({"chimes": []}, ctx)
+    chimes = [{"chime_sn": "T8023P0000000011", "voice_type": 3}]
+    wire = model_settings.typed_write(setting, {"chimes": chimes}, ctx)
+    assert (wire.path, wire.cmd) == (WritePath.SUB_1350, 6239)
+    assert model_settings.body_with_account(wire, "OWNER") == {
+        "chimes": chimes,
+        "encrypt_key": "OWNER",
+    }
+    plain = model_settings._build("T8213", "chimes", copy.deepcopy(_CHIME_ENTRY))
+    with pytest.raises(UnsupportedError):
+        model_settings.typed_write(plain, {"chimes": chimes}, ctx)
 
 
 SCHEDULE_ENTRY = {
@@ -1220,7 +1309,6 @@ def data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
     _write_index(tmp_path, ["T0001"])
     yield tmp_path
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 
@@ -1228,7 +1316,6 @@ def _write_index(root: Path, codes: object, schema_version: int = 3) -> None:
     index = {"schema_version": schema_version, "codes": codes}
     (root / "INDEX.json").write_text(json.dumps(index), encoding="utf-8")
     model_settings._load.cache_clear()
-    model_settings._resolved.cache_clear()
     model_settings.bundled_codes.cache_clear()
 
 
@@ -1605,6 +1692,79 @@ def test_a_context_replaces_the_fields_it_names_and_null_removes_one(data_root: 
 
 
 @pytest.mark.parametrize(
+    "hb3",
+    [{"kind": "colour"}, {"section": "recording"}],
+    ids=["malformed-entry", "variant-leaves-its-primary-s-section"],
+)
+def test_a_context_only_fault_fails_the_load_in_every_context(
+    data_root: Path, hb3: dict[str, object]
+) -> None:
+    """The load checks every context the file names: a fault only the HomeBase 3 context
+    has (a bad field, a primary moved out of its variant's section) refuses the base too."""
+    _write_model(
+        data_root,
+        {
+            "p": {**GOOD_ENTRY, "contexts": [{"names": ["HB3"], "entry": hb3}]},
+            "v": {**GOOD_ENTRY, "variant_of": "p"},
+        },
+    )
+    with pytest.raises(ModelDataError, match=r"T0001\.json"):
+        settings_of("T0001")
+
+
+CONTEXT_SWEEP_MODEL = "T8410C"  # the bundled model with the most contexts
+
+
+def test_a_model_builds_each_setting_once_per_context_that_changes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold load builds every entry once, plus once per context whose ``contexts`` item
+    changes it; reading any context after the load builds nothing. Each context's settings
+    equal the entry built for that context on its own."""
+    code = CONTEXT_SWEEP_MODEL
+    built: list[str] = []
+    build = model_settings._build
+
+    def counting(code: str, key: str, entry: dict[str, Any]) -> Setting:
+        built.append(key)
+        return build(code, key, entry)
+
+    monkeypatch.setattr(model_settings, "_build", counting)
+    contexts: list[tuple[str | None, dict[str, Any]]] = [
+        (None, {}),
+        ("standalone", {"standalone": True}),
+        *((c.value, {"connect": c}) for c in ConnectType if c is not ConnectType.SINGLE),
+    ]
+    with cold_model_caches():
+        entries = model_settings._load(code).entries
+        expected = {
+            key: 1 + len({n for item in e.get("contexts") or () for n in item["names"]})
+            for key, e in entries.items()
+        }
+        assert sum(expected.values()) > 2 * len(entries)  # the model changes many entries
+        assert collections.Counter(built) == expected
+        resolved = {name: settings_of(code, **kw) for name, kw in contexts}
+        assert collections.Counter(built) == expected
+    for name, settings in resolved.items():
+        assert settings == {
+            key: model_settings._setting(code, key, model_settings._in_context(e, name))
+            for key, e in entries.items()
+        }, name
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [{}, {"standalone": True}, {"connect": ConnectType.HB3}, {"connect": ConnectType.SINGLE}],
+    ids=["base", "standalone", "HB3", "unnamed"],
+)
+def test_a_model_s_settings_are_read_only_in_every_context(kw: dict[str, Any]) -> None:
+    """The kept build of each context is shared by every caller: no caller can change it."""
+    settings = settings_of(CONTEXT_SWEEP_MODEL, **kw)
+    with pytest.raises(TypeError):
+        settings["x"] = next(iter(settings.values()))  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
     ("by", "raw", "view_mode", "value"),
     [
         (6243, _report(3, 2, 0), "0", 1),
@@ -1740,25 +1900,28 @@ def test_a_malformed_index_names_the_index(
         bundled_codes()
 
 
-def _enum_round_trips() -> Iterator[tuple[str, Setting, WriteContext]]:
-    """Every readable, writable enum of the bundled models (per-view reads aside), in
-    the base, standalone and HomeBase 3 contexts."""
-    for code in bundled_codes():
-        for connect, ctx in ((None, CHILD), (None, ALONE), (ConnectType.HB3, CHILD)):
-            for setting in settings_of(code, connect, standalone=ctx.standalone).values():
-                if (
-                    setting.kind is SettingKind.ENUM
-                    and setting.readable
-                    and setting.writable
-                    and setting._read_view is None
-                ):
-                    yield code, setting, ctx
+ENUM_SWEEP = bundled_codes()
 
 
-def test_every_readable_enum_reads_each_stored_value_as_one_of_its_values() -> None:
-    """Write -> read: the parameter value each write stores decodes to the value written."""
+def _enum_round_trips(code: str) -> Iterator[tuple[Setting, WriteContext]]:
+    """Every readable, writable enum of the model (per-view reads aside), in the base,
+    standalone and HomeBase 3 contexts."""
+    for connect, ctx in ((None, CHILD), (None, ALONE), (ConnectType.HB3, CHILD)):
+        for setting in settings_of(code, connect, standalone=ctx.standalone).values():
+            if (
+                setting.kind is SettingKind.ENUM
+                and setting.readable
+                and setting.writable
+                and setting._read_view is None
+            ):
+                yield setting, ctx
+
+
+def _check_enum_reads(code: str) -> int:
+    """Assert each stored value of the model's enums reads as the value that wrote it;
+    returns the number of values checked."""
     checked = 0
-    for code, setting, ctx in _enum_round_trips():
+    for setting, ctx in _enum_round_trips(code):
         param = cast(int, setting.read_param)
         stored = {
             value: raw
@@ -1768,7 +1931,20 @@ def test_every_readable_enum_reads_each_stored_value_as_one_of_its_values() -> N
         decoded = {value: setting.decode(raw) for value, raw in stored.items()}
         assert decoded == {value: value for value in stored}, (code, setting.key, stored)
         checked += len(stored)
-    assert checked > 1000
+    return checked
+
+
+@pytest.mark.parametrize("code", ENUM_SWEEP)
+def test_every_readable_enum_reads_each_stored_value_as_one_of_its_values(code: str) -> None:
+    """Write -> read: the parameter value each write stores decodes to the value written."""
+    _check_enum_reads(code)
+
+
+def test_the_enum_sweep_covers_the_catalogue() -> None:
+    """The sweep runs per bundled model and checks values on a station, a camera and a
+    doorbell."""
+    assert len(ENUM_SWEEP) > 100
+    assert sum(_check_enum_reads(code) for code in ("T8030", "T8160", "T8213")) > 300
 
 
 @pytest.mark.parametrize(

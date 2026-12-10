@@ -13,10 +13,11 @@ connect path, raw frame sends), which it reads from the :class:`P2PLink` itself.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from ipaddress import IPv4Network
@@ -44,14 +45,18 @@ from ...exceptions import (
     RefreshCooldownError,
     SessionReplacedError,
     StationUnreachableError,
+    UnsupportedConnInitError,
 )
 from ..crypto import (
     CONN_INIT_ECC_VERSION,
+    CONN_INIT_ECIES_LEN,
     CONN_INIT_NO_CIPHER,
+    CONN_INIT_RSA_BLOB_LEN,
     FRAME_PLAIN,
     GCM_SEQ_START,
     ConnInit,
     aes_key_from_conn_init,
+    conn_init_tag_matches,
     ecb_decrypt,
     ecb_encrypt,
     frame_encryption,
@@ -74,13 +79,21 @@ from ..transport import ConnectPath, PPPPTransport, Wake
 from ..xzyh import Frame, FrameCipher, FrameType, StreamDecoder, encode_frame
 from .core import FrameDecoder, Inbound, Matcher
 from .keys import SessionKeys
-from .stats import HealthCounters
+from .stats import ConnInitShape, HealthCounters, KeyProbe
 
 if TYPE_CHECKING:
     from . import CommandIdentity, CredentialProvider, KeyRefreshLatch, P2PCredentials, WakeProvider
 
 _LOGGER = logging.getLogger(__name__)
 _WIRE = wire_logger("p2p")
+
+KEY_PROBE_LIMIT = 32
+"""Most other held ECC keys tried against a rejected CONN_INIT reply (each costs one ECDH,
+about 0.2 ms)."""
+
+HeldKeys = Callable[[], Sequence[tuple[int, str]]]
+"""The ECC private keys the client already holds for the account, as (cipher id, key)
+pairs: what a rejected reply is checked against, without a cloud call."""
 
 _CLEAR_REPLY_TYPES = frozenset({FrameType.DB_SYNC, FrameType.MEDIA_DOWNLOAD})
 """Reply frame types a standalone device may send as clear JSON under the ECB tag."""
@@ -97,11 +110,9 @@ def _learns_host(peer: str, searched: Collection[str]) -> bool:
 class _MissingKeyError(HandshakeError):
     """The credentials hold no key for the handshake the station chose."""
 
-    def __init__(self, cipher_id: int, *, rsa: bool, creds: P2PCredentials) -> None:
+    def __init__(self, cipher_id: int, *, rsa: bool) -> None:
         self.cipher_id = cipher_id
         self.rsa = rsa
-        self.creds = creds
-        """The credentials that lack the key."""
         kind = "RSA" if rsa else "ECC"
         super().__init__(f"no {kind} private key held for cipher {cipher_id}")
 
@@ -122,6 +133,42 @@ class _CipherMismatchError(HandshakeError):
         super().__init__(f"CONN_INIT names cipher {named}, the key is cipher {held}")
 
 
+class _TagMismatchError(HandshakeError):
+    """An ECIES CONN_INIT whose key blob fails the HMAC tag check under the named
+    cipher's key: the station wrapped its session key to another key. Holds the reply
+    (public bytes) and the rejected key's digest, never the key."""
+
+    def __init__(self, message: str, *, conn_init: ConnInit, key: str) -> None:
+        super().__init__(message)
+        self.conn_init = conn_init
+        self.rejected = _key_digest(key)
+
+
+def _key_digest(text: str) -> bytes | None:
+    """A SHA-256 digest of an ECC key's scalar (``0x`` and case variants alike), None when
+    it does not parse as a non-negative hex number: tells keys apart without keeping one."""
+    try:
+        scalar = int(text, 16)
+    except ValueError:
+        return None
+    if scalar < 0:
+        return None
+    return hashlib.sha256(scalar.to_bytes((scalar.bit_length() + 7) // 8 or 1)).digest()
+
+
+def _conn_init_shape(frame: Frame) -> ConnInitShape:
+    """The shape of a CONN_INIT reply: its length, version, encryption type, and the
+    cipher id when it is clear."""
+    payload, subheader = frame.payload, frame.subheader  # a decoded frame's is 6 bytes
+    clear_id = subheader[3] == FRAME_PLAIN and len(payload) >= 4
+    return ConnInitShape(
+        length=len(payload),
+        version=subheader[0],
+        encryption=subheader[3],
+        cipher_id=int.from_bytes(payload[:4], "little") if clear_id else None,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LinkTuning:
     """The ``p2p.session`` constants a :class:`P2PLink` reads, at their values when asked
@@ -131,7 +178,6 @@ class LinkTuning:
     discovery_timeout: float
     discovery_retry_delay: float
     handshake_timeout: float
-    conn_init_min_len: int
     conn_init_max_len: int
     rsa_result_window: float
 
@@ -156,6 +202,10 @@ class LinkStats:
     lan_reply_blocked: bool = False
     conn_init_version: int | None = None
     cipher_id: int | None = None
+    conn_init_reply: ConnInitShape | None = None
+    key_probe: KeyProbe | None = None
+    rtc: Mapping[str, Any] | None = None
+    """A WebRTC link's connect record (``RtcSessionStats`` as a dict); None on P2P."""
 
 
 class StationLink(Protocol):
@@ -303,6 +353,7 @@ class P2PLink:
         connect_path: ConnectPath | None,
         lan_reply_blocked: bool,
         local_networks: Sequence[IPv4Network] | None,
+        held_keys: HeldKeys | None = None,
         health: HealthCounters,
         throttle: LogThrottle,
         log_name: str,
@@ -317,6 +368,7 @@ class P2PLink:
         self._wake_provider = wake_provider
         self._credentials = credentials
         self._key_refresh = key_refresh
+        self._held_keys = held_keys
         self._host = host
         self._search_host = host
         self._extra_hosts = tuple(extra_hosts)
@@ -337,6 +389,12 @@ class P2PLink:
         self._keys = SessionKeys(self.serial)
         self._conn_init_version: int | None = None
         """The version (subheader byte 0) of the last CONN_INIT reply."""
+        self._conn_init_reply: ConnInitShape | None = None
+        """The shape of the last CONN_INIT reply, a refused one included."""
+        self._key_probe: KeyProbe | None = None
+        """The last check of the other held keys against a rejected reply."""
+        self._rejected_conn_init: ConnInit | None = None
+        """The last CONN_INIT reply the re-fetched key failed the tag check of."""
         self._rsa_keyless_at: tuple[int, float] | None = None
         """(cipher id, monotonic time) of the last RSA handshake left without a key after
         a re-fetch: until ``FORCED_REFRESH_COOLDOWN`` passes, that cipher is not
@@ -373,6 +431,12 @@ class P2PLink:
         """False: the session decrypts P2P frames under :attr:`keys`."""
         return False
 
+    @property
+    def rejected_conn_init(self) -> ConnInit | None:
+        """The last ECIES CONN_INIT reply the re-fetched key failed the tag check of (public
+        bytes, kept after a later success; not in :meth:`stats`), None before one."""
+        return self._rejected_conn_init
+
     def stats(self) -> LinkStats:
         """See :meth:`StationLink.stats`."""
         return LinkStats(
@@ -381,6 +445,8 @@ class P2PLink:
             lan_reply_blocked=self._lan_reply_blocked,
             conn_init_version=self._conn_init_version,
             cipher_id=self._cipher_id,
+            conn_init_reply=self._conn_init_reply,
+            key_probe=self._key_probe,
         )
 
     async def close(self) -> None:
@@ -390,11 +456,11 @@ class P2PLink:
         """See :meth:`StationLink.connect` and :meth:`StationSession.async_connect`."""
         try:
             creds = await self._establish(None)
-        except CipherUnusableError:
-            # The key cannot be used and the cloud serves the same bytes again;
-            # re-fetching is pointless and would set the stale-key latch. Let it
-            # propagate: the cipher is retried only after a library change or the
-            # cached key being dropped.
+        except (CipherUnusableError, UnsupportedConnInitError):
+            # The key cannot be used and the cloud serves the same bytes again, or the
+            # reply cannot carry a key at all: re-fetching is pointless and would set the
+            # stale-key latch. Let it propagate: the cipher is retried only after a
+            # library change or the cached key being dropped.
             raise
         except HandshakeError as err:
             creds = await self._refetch_rejected_key(err)
@@ -406,8 +472,8 @@ class P2PLink:
             except _MissingKeyError as again:
                 raise again.unusable() from again
             except HandshakeError as again:
-                raise KeyRejectedError(
-                    f"the station rejected the re-fetched cipher key too: {again}"
+                raise self._key_rejected(
+                    f"the station rejected the re-fetched cipher key too: {again}", again
                 ) from again
         await self._key_refresh.async_accepted()
         return creds
@@ -578,12 +644,20 @@ class P2PLink:
         def match(inbound: Inbound) -> Frame | None:
             if inbound.type != FrameType.CONN_INIT:
                 return None
+            shape = self._conn_init_reply = _conn_init_shape(inbound.frame)
             # Bound the payload before the handshake decrypts it (CONN_INIT_MAX_LEN).
-            if (
-                not self._session._link_tuning().conn_init_min_len
-                <= len(inbound.frame.payload)
-                <= self._session._link_tuning().conn_init_max_len
-            ):
+            limit = self._session._link_tuning().conn_init_max_len
+            if shape.length > limit:
+                _LOGGER.debug(
+                    "%s: CONN_INIT reply refused (%d bytes, version %d, encryption %d, "
+                    "cipher %s): longer than %d bytes",
+                    self._log_name,
+                    shape.length,
+                    shape.version,
+                    shape.encryption,
+                    "unread" if shape.cipher_id is None else shape.cipher_id,
+                    limit,
+                )
                 return None
             return inbound.frame
 
@@ -670,8 +744,29 @@ class P2PLink:
             frame_encryption(frame.subheader),
             named,
         )
-        if conn_init.rsa and named == CONN_INIT_NO_CIPHER:
-            # No session key: the app fetches no cipher and keeps the static key.
+        if not conn_init.rsa and len(conn_init.body) < CONN_INIT_ECIES_LEN:
+            raise UnsupportedConnInitError(
+                f"CONN_INIT reply of {len(frame.payload)} bytes (version {conn_init.version}) "
+                f"holds no {CONN_INIT_ECIES_LEN}-byte ECIES key blob",
+                length=len(frame.payload),
+                version=conn_init.version,
+                encryption=frame.subheader[3],
+            )
+        # By the bytes received, not the decrypted body: an ECB reply's zero fill is no key.
+        short = conn_init.rsa and len(frame.payload) - 4 < CONN_INIT_RSA_BLOB_LEN
+        if conn_init.rsa and (named == CONN_INIT_NO_CIPHER or short):
+            # No session key: the app keeps the static key. A key block shorter than one
+            # RSA block never decrypts in the app, whatever cipher it names.
+            if short:
+                _LOGGER.log(
+                    logging.INFO
+                    if self._throttle.should_log(("rsa-short", len(frame.payload)))
+                    else logging.DEBUG,
+                    "%s: the CONN_INIT reply (%d bytes) holds no RSA key block; the "
+                    "session runs under the static key, as in the eufy app",
+                    self._log_name,
+                    len(frame.payload),
+                )
             if creds is None or creds.cipher_id != named:
                 creds = await self._load_credentials(refresh=False)
             self._keys.rsa_keyless = True
@@ -688,13 +783,13 @@ class P2PLink:
             creds = await self._load_credentials(refresh=False)
         if creds.cipher_id != named:
             raise _CipherMismatchError(named, creds.cipher_id)
-        missing = _MissingKeyError(named, rsa=conn_init.rsa, creds=creds)
+        missing = _MissingKeyError(named, rsa=conn_init.rsa)
         if not missing.held_by(creds):
             if not conn_init.rsa:
                 raise missing
             if not refetched and not self._rsa_keyless_recently(named):
                 # Asked again on the same link, as the app does.
-                creds = await self._refetch_rejected_key(missing)
+                creds = await self._refetch_rejected_key(missing, held=creds)
                 if not missing.held_by(creds):
                     self._rsa_keyless_at = (named, time.monotonic())
         if not missing.held_by(creds):
@@ -711,7 +806,15 @@ class P2PLink:
             self._keys.rsa_keyless = True
             return creds, conn_init, static
         if not conn_init.rsa:
-            return creds, conn_init, session_key_from_conn_init(conn_init, creds.ecc_private_key)
+            try:
+                key = session_key_from_conn_init(conn_init, creds.ecc_private_key)
+            except HandshakeError as exc:
+                if self._tag_fails(conn_init, creds.ecc_private_key):
+                    raise _TagMismatchError(
+                        str(exc), conn_init=conn_init, key=creds.ecc_private_key
+                    ) from exc
+                raise
+            return creds, conn_init, key
         rsa_key = cast(str, creds.rsa_private_key)  # held_by checked it
         try:
             return creds, conn_init, aes_key_from_conn_init(conn_init, rsa_key)
@@ -728,6 +831,64 @@ class P2PLink:
             self._keys.rsa_keyless = True
             return creds, conn_init, static
 
+    @staticmethod
+    def _tag_fails(conn_init: ConnInit, key: str) -> bool:
+        """Whether ``key`` parses and fails the reply's tag check (any other failure: False)."""
+        try:
+            return not conn_init_tag_matches(conn_init, key)
+        except ProtocolError:
+            return False
+
+    def _key_rejected(self, message: str, err: HandshakeError) -> KeyRejectedError:
+        """The :class:`KeyRejectedError` for ``err``; after a tag failure, with the other
+        held keys checked against the same reply."""
+        if not isinstance(err, _TagMismatchError):
+            return KeyRejectedError(message)
+        probe = self._probe_held_keys(err)
+        return KeyRejectedError(
+            message,
+            cause=probe.cause,
+            cipher_id=probe.cipher_id,
+            matching_cipher_id=probe.matching_cipher_id,
+            other_keys_tried=probe.other_keys_tried,
+        )
+
+    def _probe_held_keys(self, err: _TagMismatchError) -> KeyProbe:
+        """Try the other held ECC keys (up to :data:`KEY_PROBE_LIMIT`) against the reply
+        the named key failed; record and log the result by cipher id only."""
+        named = err.conn_init.cipher_id
+        self._rejected_conn_init = err.conn_init
+        held = () if self._held_keys is None else self._held_keys()
+        tried = 0
+        match: int | None = None
+        for cipher_id, key in held:
+            if tried >= KEY_PROBE_LIMIT:
+                break
+            if _key_digest(key) == err.rejected:
+                continue
+            tried += 1
+            try:
+                opens = conn_init_tag_matches(err.conn_init, key)
+            except ProtocolError:
+                continue
+            if opens:
+                match = cipher_id
+                break
+        probe = self._key_probe = KeyProbe(
+            cipher_id=named, other_keys_tried=tried, matching_cipher_id=match
+        )
+        if self._throttle.should_log(("key-probe", probe)):
+            keys = f"{tried} other held key{'' if tried == 1 else 's'}"
+            _LOGGER.debug(
+                "%s: cipher %d's key fails the CONN_INIT tag check; %s",
+                self._log_name,
+                named,
+                f"none of {keys} opens it"
+                if match is None
+                else f"cipher {match} opens it ({keys} tried)",
+            )
+        return probe
+
     def _rsa_keyless_recently(self, cipher_id: int) -> bool:
         """Whether an RSA handshake for ``cipher_id`` was left without a key after a
         re-fetch within ``FORCED_REFRESH_COOLDOWN``."""
@@ -738,17 +899,22 @@ class P2PLink:
             and time.monotonic() - last[1] < FORCED_REFRESH_COOLDOWN
         )
 
-    async def _refetch_rejected_key(self, err: HandshakeError) -> P2PCredentials:
+    async def _refetch_rejected_key(
+        self, err: HandshakeError, *, held: P2PCredentials | None = None
+    ) -> P2PCredentials:
         """Re-fetch the credentials after ``err``, unless the stale-key latch holds it back.
 
-        A missing RSA key is no rejected key: the latch does not hold that re-fetch back.
+        A missing RSA key is no rejected key: the latch does not hold that re-fetch back,
+        and inside the forced-fetch cooldown ``held`` (the credentials without the key)
+        are kept.
         """
         rsa_missing = isinstance(err, _MissingKeyError) and err.rsa
         wait = 0.0 if rsa_missing else self._key_refresh.retry_blocked_for()
         if wait > 0:
-            raise KeyRejectedError(
+            raise self._key_rejected(
                 f"the station rejects its cipher key, which was already re-fetched; "
-                f"no automatic re-fetch for {wait:.0f}s ({err})"
+                f"no automatic re-fetch for {wait:.0f}s ({err})",
+                err,
             ) from err
         _LOGGER.log(
             logging.DEBUG if rsa_missing else logging.WARNING,
@@ -762,10 +928,10 @@ class P2PLink:
         try:
             creds = await self._load_credentials(refresh=True)
         except RefreshCooldownError:
-            if not rsa_missing:
+            if not rsa_missing or held is None:
                 raise
             # The last forced fetch, inside the cooldown, served no RSA key either.
-            creds = cast(_MissingKeyError, err).creds
+            creds = held
         if isinstance(err, _MissingKeyError) and not err.held_by(creds):
             if err.rsa:
                 return creds  # the static-key session follows; nothing for the latch
@@ -950,6 +1116,13 @@ class P2PLink:
         if not due:
             return None
         return due.pop(0)[1]
+
+    def forget_result_due(self, frame_type: int, slot: int) -> None:
+        """Stop awaiting the result of the send under ``slot`` of ``frame_type``: the next
+        result of that type goes to the sends before and after it."""
+        due = self._results_due.get(frame_type)
+        if due:
+            due[:] = [entry for entry in due if entry[1] != slot]
 
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         """The code of a command receipt on the request channel (0) and, on an RSA

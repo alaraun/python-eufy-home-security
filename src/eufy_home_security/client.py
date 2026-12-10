@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     from .mqtt.account import EufyMqttAccount
     from .mqtt.locks import MqttLocks
     from .push.fcm import PushListener
+    from .rtc.live_call import RtcLiveOpener
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -140,6 +141,9 @@ _OTHER_ACCOUNT_LOCK: Final = "another eufy account of this process serves the lo
 command here."""
 _LEFT_OUT_LOCK: Final = "its station is left out by the inclusion"
 """Why a lock paired to a station the inclusion leaves out takes no command here."""
+_RTC_LINK_OPTIONS: Final = ("ice_factory", "signaling_port", "tcp_ports")
+"""The ``_rtc_options`` seams a WebRTC station link takes; a live-call opener also takes
+``heartbeat_interval``."""
 
 RENDEZVOUS_PROBE_TIMEOUT = 5.0
 """Seconds a setup probe waits for one station's punch through its rendezvous servers
@@ -674,15 +678,27 @@ class EufySecurity:
 
         Read-only and login-free: it asks only regions whose session is held or cached,
         caches nothing and changes no station. ``ciphers`` adds one cipher-table sweep
-        per station owner. A few cloud requests per region: call it when a user asks
-        (a diagnostics download), not on a timer.
+        per station owner, and checks every swept ECC key against the last CONN_INIT reply
+        a station's re-fetched key failed (:attr:`StationSession.rejected_conn_init`: kept
+        after a later successful handshake, until the session is rebuilt), cipher ids only.
+        A few cloud requests per region: call it when a user asks (a diagnostics download),
+        not on a timer.
         """
         await self._ensure_cache_loaded()
         served = (
             frozenset(self.stations) | frozenset(self.remote_stations) if self._discovered else None
         )
+        rejected = {
+            serial: reply
+            for serial, station in self.stations.items()
+            if (reply := station.session.rejected_conn_init) is not None
+        }
         return await async_account_report(
-            self.cloud, self.cache, ciphers=ciphers, served_stations=served
+            self.cloud,
+            self.cache,
+            ciphers=ciphers,
+            served_stations=served,
+            rejected_replies=rejected,
         )
 
     async def async_pending_invites(self) -> list[CloudInvite]:
@@ -856,6 +872,9 @@ class EufySecurity:
                 cloud_refresh=self.async_refresh_cloud_state,
                 login_country=self._login_country_code,
                 lock_cloud=self.cloud,
+                # listed_devices is replaced on each discovery: read it at call time
+                account_devices=lambda: self.listed_devices.values(),  # noqa: PLW0108
+                rtc_live=self._rtc_live_opener(device),
             )
             station.apply_cloud_device(device)  # the cached snapshot, until a fresh one
             self.stations[serial] = station
@@ -919,6 +938,7 @@ class EufySecurity:
             on_demand=on_demand,
             wake_provider=self._wake_provider(device),
             key_refresh=_CachedKeyRefreshLatch(self.cache, serial),
+            held_keys=self.cache.ecc_cipher_keys,
             extra_hosts=extra_search_hosts(device, self._search_host(device)),
             connect_path=self.cache.link_path(serial),
             lan_reply_blocked=self.cache.lan_reply_blocked(serial),
@@ -943,6 +963,20 @@ class EufySecurity:
             return "rtc_unavailable"
         return None
 
+    def _rtc_live_opener(self, device: CloudDevice) -> RtcLiveOpener | None:
+        """The WebRTC live-call opener of a P2P station (``device``), for the devices the
+        eufy app streams over WebRTC behind it: with ``rtc`` True, the ``rtc`` extra and
+        the station's WebRTC inputs; else None. Opens nothing until a live open asks."""
+        if app_webrtc_only(route_device(device)) or not self._rtc or not _rtc_extra_installed():
+            return None
+        config = self._rtc_config(device)
+        if config is None:
+            return None
+        from .rtc.live_call import RtcLiveOpener  # noqa: PLC0415 - the rtc package, on use
+
+        options = self._rtc_options_of(*_RTC_LINK_OPTIONS, "heartbeat_interval")
+        return RtcLiveOpener(config, self._identity_provider(device.device_sn), **options)
+
     def _rtc_link_factory(self, device: CloudDevice) -> Callable[[LinkHost], StationLink]:
         """Builds the station's :class:`~.rtc.link.RtcLink` (its inputs as
         :meth:`_rtc_skip` checked them)."""
@@ -952,12 +986,16 @@ class EufySecurity:
         if config is None:  # _rtc_skip passed it: the inputs were there
             raise UnsupportedError("the station's WebRTC inputs are missing")
         identity = self._identity_provider(device.device_sn)
-        options = self._rtc_options
+        options = self._rtc_options_of(*_RTC_LINK_OPTIONS)
 
         def factory(session: LinkHost) -> StationLink:
             return RtcLink(session, config, identity, **options)
 
         return factory
+
+    def _rtc_options_of(self, *keys: str) -> dict[str, Any]:
+        """The private RTC seams among ``keys`` that ``_rtc_options`` sets."""
+        return {k: v for k, v in self._rtc_options.items() if k in keys}
 
     def _identity_provider(self, station_sn: str) -> Callable[[], Awaitable[CommandIdentity]]:
         """Who a WebRTC station's commands name: its owner's account id and this

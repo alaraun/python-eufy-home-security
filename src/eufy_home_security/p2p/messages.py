@@ -39,7 +39,6 @@ from .xzyh import Frame, FrameCipher, FrameType, encode_frame
 # ── command ids actually used by the client ──────────────────────────────────
 
 CMD_START_REALTIME_MEDIA = 1003
-CMD_STOP_REALTIME_MEDIA = 1004
 CMD_DOWNLOAD_VIDEO = 1024
 CMD_RECORD_VIEW = 1025
 #: Also the parameter id (param_type) that reports the guard mode in a dump.

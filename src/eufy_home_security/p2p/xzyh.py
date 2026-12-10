@@ -53,8 +53,16 @@ _INDEX_WINDOW = 0x8000
 class FrameType(IntEnum):
     """XZYH frame type (== the app's ``CommandType`` for the same concept)."""
 
+    START_REALTIME_MEDIA = 0x03EB
+    """1003 sent bare (the channel u32le, the stream key, a NUL): a live open, for the
+    devices whose handler sends it (``devices.live_open.LiveOpen.BARE``)."""
     STOP_REALTIME_MEDIA = 0x03EC
     """1004 sent bare (four zero bytes): stops a standalone device's live stream."""
+    START_TALKBACK = 0x03ED
+    """1005 ``START_TALK_BACK``: starts talkback, sent bare or with ``{"value": 0}``
+    (see ``devices.talkback.StartForm``)."""
+    STOP_TALKBACK = 0x03EE
+    """1006 ``STOP_TALK_BACK``: stops it."""
     CONN_INIT = 0x044C
     PARAM_NOTIFY = 0x044F
     RECORD_PLAY_CTRL = 0x0402

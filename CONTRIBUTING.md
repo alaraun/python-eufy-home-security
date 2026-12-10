@@ -79,7 +79,16 @@ git. Releases: release-please opens a release PR from the conventional commits;
 merging it tags `vX.Y.Z` (a maintainer-pushed `v*` tag that matches the project
 version releases the same way), and `.github/workflows/release.yml` builds once, runs
 `check_dist.py` on that build and publishes exactly those files to PyPI by trusted
-publishing (`pypi` environment, no token), with PEP 740 attestations.
+publishing (`pypi` environment, no token), with PEP 740 attestations. After every
+release-please run its `credits` job (`scripts/release_credits.py`) adds
+`, by @login in #N` to each outside author's changelog line in the release PR and lists
+first-time contributors under `### New contributors`; work carried into a maintainer's
+PR (`Co-authored-by:` trailer with the author's GitHub noreply address) is credited from
+that PR's own `by @login in #N` override line, naming the author's closed PR (without
+one, under the maintainer's PR, with a `::warning::`). An outside PR of a type the
+changelog lists whose line names no PR (an override line without `#N`) turns the job
+red; give its override line the `by @login in #N` before the release. A newly created
+release's notes get the same credits.
 
 ## Ground rules
 

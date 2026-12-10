@@ -27,8 +27,9 @@ automatically, so do not add this repository to HACS.
 
 - **Local P2P to the station**: guard mode, status (battery, signal, storage,
   firmware), device settings, live video and audio, stored recordings and stills, the
-  station's event history, pan/tilt presets and doorbell quick responses. Once
-  connected, commands and state stay on your LAN.
+  station's event history, pan/tilt presets, doorbell quick responses and a doorbell's
+  MiniBase Chimes (ringtone, volume, switch per chime). Once connected, commands and
+  state stay on your LAN.
 - **eufy cloud** (the `eufy_mega` backend): login with the e-mailed code or captcha,
   the device list, the per-station keys a local session needs, and firmware-update
   notices.
@@ -42,7 +43,8 @@ automatically, so do not add this repository to HACS.
   and cloud device type) is generated from the app's own tables, so a camera is
   recognised as a camera even when nobody has tested it.
 - **Support graded as data**: every model and capability carries *verified* (proven on
-  hardware), *declared* (from the eufy app, not proven) or *unknown*, with its source,
+  hardware), *declared* (from the eufy app, not proven), *reported* (a user's result on
+  their own hardware, not reproduced) or *unknown*, with its source,
   so a consumer can tell what is proven.
 
 - **MQTT transport (optional, `mqtt` extra)**: the client certificate, device selection,
@@ -118,7 +120,11 @@ prompt. Every command is in [the CLI reference](https://github.com/alaraun/pytho
 Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040)? With
 the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its commands, settings,
 guard mode, parameters, history and events over the library's WebRTC link: declared from the eufy
-app, not verified on hardware, no media yet. The read-only `eufy-security diagnose rtc`
+app, not verified on hardware, no media yet. A camera the eufy app streams over WebRTC
+behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on HomeBase 3 firmware 3.7.4.3 to
+4.1.9.999, for example) opens its live view over a WebRTC live call with the same opt-in,
+where the library sends its handler's open and stop there (declared, not verified on
+hardware; `station.live_support` says which). The read-only `eufy-security diagnose rtc`
 helps build its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).
 

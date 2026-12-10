@@ -11,12 +11,20 @@ import pytest
 
 from eufy_home_security.exceptions import LiveStreamLimitError, UnsupportedError
 from eufy_home_security.p2p import session as session_module
-from eufy_home_security.p2p.clip import CLIP_CONTENT_TYPE, IncompleteReason, MediaClip
+from eufy_home_security.p2p.clip import CLIP_CONTENT_TYPE, ClipSection, IncompleteReason, MediaClip
+from eufy_home_security.p2p.media import MediaKind, VideoCodec
 from eufy_home_security.p2p.messages import CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW
 from eufy_home_security.p2p.mpegts import TS_PACKET_LEN
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.station import FakeStation
+from eufy_home_security.testing.station import (
+    MEDIA_FRAME_MS,
+    MEDIA_HEIGHT,
+    MEDIA_RECORDING_PFRAME,
+    MEDIA_SWITCHED_SIZE,
+    MEDIA_WIDTH,
+    FakeStation,
+)
 
 CLIP = "/zx/hdd_data0/Camera00/202610/20261001072414/20261001072414.zxvideo"
 NATIVE_CLIP = "/media/mmcblk0p1/Camera05/20310203112233.dat"
@@ -192,7 +200,7 @@ async def test_a_download_the_station_stops_early_is_incomplete(
 async def test_a_recording_open_waits_its_own_idle_default(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch, download: bool
 ) -> None:
-    """A download (1024) idles out on the download wait, a playback (1025) on the live one."""
+    """A download (1024) idles out on the download wait, a playback (1025) on its own."""
     short, long = 0.2, 6.0
     monkeypatch.setattr(session_module, "MEDIA_DOWNLOAD_IDLE_TIMEOUT", short if download else long)
     monkeypatch.setattr(session_module, "MEDIA_IDLE_TIMEOUT", long if download else short)
@@ -210,12 +218,42 @@ async def test_a_recording_open_waits_its_own_idle_default(
         await session.async_close()
 
 
-def test_the_download_idle_wait_is_the_apps_and_live_keeps_its_own() -> None:
-    """A download gets the app's 15 s without data; live and playback keep 3 s; the settle
+def test_the_download_idle_wait_is_the_apps_and_playback_keeps_its_own() -> None:
+    """A download gets the app's 15 s without data; a playback keeps 3 s; the settle
     after an end frame is shorter than either."""
     assert session_module.MEDIA_IDLE_TIMEOUT == 3.0
     assert session_module.MEDIA_DOWNLOAD_IDLE_TIMEOUT == 15.0
     assert session_module.MEDIA_DRAIN_GAP < session_module.MEDIA_IDLE_TIMEOUT
+
+
+@pytest.mark.parametrize("download", [True, False])
+async def test_a_recording_has_no_live_wait(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, download: bool
+) -> None:
+    """A recording that pauses longer than the live wait (``MEDIA_LIVE_WAIT``) in the
+    middle of a frame sent in two records keeps that frame held: no quiet gap is
+    counted, its second record joins it after the pause, and every frame arrives."""
+    monkeypatch.setattr(session_module, "MEDIA_LIVE_WAIT", 0.1)
+    monkeypatch.setattr(session_module, "MEDIA_IDLE_TIMEOUT", 3.0)
+    monkeypatch.setattr(session_module, "MEDIA_DOWNLOAD_IDLE_TIMEOUT", 3.0)
+    station.recording_frames = 10
+    station.pframe_parts = 2
+    station.recording_pause = (5, 0.6)  # inside the sixth frame, a P-frame
+    station.recording_pause_in_frame = True
+    session = _session(station)
+    try:
+        await session.async_connect()
+        stream = await session.async_open_recording(CLIP, 0, download=download)
+        started = time.monotonic()
+        async with asyncio.timeout(5):
+            frames = [frame async for frame in stream]
+        assert time.monotonic() - started >= 0.6, "the pause reached the reader"
+        video = [f for f in frames if f.kind is MediaKind.VIDEO]
+        assert (len(video), stream.skipped, stream.stalls) == (10, 0, 0)
+        assert {f.data for f in video if not f.is_keyframe} == {MEDIA_RECORDING_PFRAME}
+        assert stream.end_frame
+    finally:
+        await session.async_close()
 
 
 class _Stream:
@@ -503,3 +541,40 @@ async def test_a_paced_play_returns_its_session_once_the_station_has_sent_all(
         assert clip.video_frames == 30
     finally:
         await session.async_close()
+
+
+@pytest.mark.parametrize(
+    ("transfer", "kwargs"),
+    [("async_download_recording", {}), ("async_play_recording", {"realtime": False})],
+)
+async def test_a_recording_that_switches_codec_midway_arrives_whole_in_two_sections(
+    station: FakeStation, transfer: str, kwargs: dict[str, object]
+) -> None:
+    """With ``on_section`` the recording goes on past the keyframe of the other codec
+    (H.264 under an HEVC label, at another size): every frame arrives, each section
+    announced first."""
+    station.recording_frames = 16
+    station.recording_codec_switch = 8  # a keyframe (every 4th frame)
+    session = _session(station)
+    seen: list[object] = []
+
+    async def write(chunk: bytes) -> None:
+        seen.append(len(chunk))
+
+    async def on_section(section: ClipSection) -> None:
+        seen.append(section)
+
+    try:
+        await session.async_connect()
+        clip = await getattr(session, transfer)(CLIP, 0, write, on_section=on_section, **kwargs)
+    finally:
+        await session.async_close()
+    assert (clip.video_frames, clip.complete, clip.ended_early) == (16, True, False)
+    assert [(s.codec, s.width, s.height) for s in clip.sections] == [
+        (VideoCodec.HEVC, MEDIA_WIDTH, MEDIA_HEIGHT),
+        (VideoCodec.H264, *MEDIA_SWITCHED_SIZE),
+    ]
+    assert [item for item in seen if isinstance(item, ClipSection)] == list(clip.sections)
+    at = seen.index(clip.sections[1])
+    assert sum(n for n in seen[:at] if isinstance(n, int)) == clip.sections[1].byte_offset
+    assert clip.sections[1].start_s == pytest.approx(8 * MEDIA_FRAME_MS / 1000)

@@ -30,6 +30,7 @@ from ..exceptions import (
     SessionRejectedError,
     SessionReplacedError,
     StationUnreachableError,
+    UnsupportedConnInitError,
     UnsupportedError,
 )
 from .commands import COMMANDS, Context, Prompt
@@ -47,6 +48,26 @@ def _duration(seconds: float | None) -> str:
     if seconds < 90 * 60:
         return f"{seconds / 60:.0f} min"
     return f"{seconds / 3600:.1f} h"
+
+
+def _describe_handshake_error(exc: HandshakeError) -> str:
+    """The :func:`describe_error` line of a failed P2P handshake."""
+    match exc:
+        case CipherUnusableError():
+            return (
+                f"the station's cipher key cannot be used: {exc}. eufy serves the same key on "
+                "every fetch, so it is not re-fetched; a station firmware update or a library "
+                "update may cure it (please report with -vv)"
+            )
+        case UnsupportedConnInitError():
+            return (
+                "this station's handshake reply has a form the library does not read yet: "
+                f"{exc}. No key fetch or retry changes it; please report with -vv"
+            )
+    return (
+        f"could not establish the P2P session: {exc}. The station may have been "
+        "re-paired; the cipher key is re-fetched at most once per cooldown — retry later"
+    )
 
 
 def describe_error(exc: EufySecurityError) -> str:
@@ -114,17 +135,8 @@ def describe_error(exc: EufySecurityError) -> str:
             return f"the station did not answer in time: {exc}"
         case CommunicationError():
             return f"network error: {exc}"
-        case CipherUnusableError():
-            return (
-                f"the station's cipher key cannot be used: {exc}. eufy serves the same key on "
-                "every fetch, so it is not re-fetched; a station firmware update or a library "
-                "update may cure it (please report with -vv)"
-            )
         case HandshakeError():
-            return (
-                f"could not establish the P2P session: {exc}. The station may have been "
-                "re-paired; the cipher key is re-fetched at most once per cooldown — retry later"
-            )
+            return _describe_handshake_error(exc)
         case ProtocolError():
             return f"unexpected data from the station (please report with -vv): {exc}"
         case UnsupportedError():

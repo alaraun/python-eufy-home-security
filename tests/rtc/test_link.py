@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import struct
 from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -52,6 +54,7 @@ async def fake() -> AsyncIterator[FakeRtcStation]:
 def fast_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rtc_session_mod, "LOSS_DELAY", 0.05)
     monkeypatch.setattr(rtc_session_mod, "REINIT_DELAY", 0.05)
+    monkeypatch.setattr(rtc_session_mod, "RESTART_DELAY", 0.05)
 
 
 @pytest.fixture
@@ -289,7 +292,7 @@ async def test_a_hang_up_fails_a_waiting_command_before_the_reconnect_wait(
     fake.hang_up()
 
     with pytest.raises(StationUnreachableError):
-        async with asyncio.timeout(rtc_session_mod.LOSS_DELAY / 2):
+        async with asyncio.timeout(rtc_session_mod.RESTART_DELAY / 2):
             await task
 
 
@@ -393,6 +396,26 @@ async def test_a_failed_first_connect_leaves_nothing_running(
     fake.call_reply = "answer"
     await session.async_connect()
     assert session.connected
+
+
+async def test_the_session_stats_carry_the_rtc_connect_record(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.call_reply = "unavailable"
+    session = make()
+    with pytest.raises(CommunicationError):
+        await session.async_connect()
+    rtc = session.stats().rtc
+    assert rtc is not None
+    assert rtc["answer_codes"] == {"480": 1}
+    assert (rtc["last_error"], rtc["last_error_code"]) == ("CallRefusedError", 480)
+    json.dumps(rtc)  # JSON-safe as the diagnostics dump takes it
+
+    fake.call_reply = "answer"
+    await session.async_connect()
+    rtc = session.stats().rtc
+    assert rtc is not None
+    assert (rtc["connect_attempts"], rtc["connects"]) == (2, 1)
 
 
 @pytest.mark.parametrize("version", [1, 10])
@@ -1113,3 +1136,42 @@ async def _identity() -> CommandIdentity:
 
 async def _no_credentials(**_: object) -> Any:
     raise AssertionError("a WebRTC session loads no P2P credentials")
+
+
+async def test_a_dropped_session_whose_close_fails_is_logged_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """drop() closes the RTC session in a task; a failing close is read and logged at
+    DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=link_mod.__name__)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+
+    async def failing_close() -> None:
+        await asyncio.sleep(0)
+        raise CommunicationError("close failed")
+
+    link = RtcLink.__new__(RtcLink)  # only what drop() reads
+    link._conn = SimpleNamespace(reader=None)  # type: ignore[assignment]
+    link._running, link._log_name = True, "station"
+    link._rtc = SimpleNamespace(close=failing_close)  # type: ignore[assignment]
+    try:
+        link.drop("test")
+        closing = link._closing
+        assert closing is not None
+        await asyncio.wait({closing})
+        del closing
+        link._closing = None
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert seen == []
+    lines = [r for r in caplog.records if "close failed" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [
+        (
+            logging.DEBUG,
+            "station: closing the WebRTC session failed: CommunicationError('close failed')",
+        )
+    ]

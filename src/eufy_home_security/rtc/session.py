@@ -15,12 +15,21 @@ the eufy app also offers QUIC. The device's answer picks the transport from both
 (:func:`select_transport`); the KCP framing follows the device's answer byte 2.
 
 :meth:`RtcSession.start` connects once and raises the first attempt's error with nothing
-left running. After that the session reconnects by itself: when the signaling socket
-fails, the call is hung up or the data channel stops, it waits 1 s, closes everything,
-waits 0.5 s and connects again, as the eufy app does; a failed reconnect waits 1.5 s
-for its first three failures, then twice the previous wait, at most 64 s (the library's
-back-off). :meth:`RtcSession.close` stops it. A station's
-:class:`~.link.RtcLink` runs one. See ``docs/protocol/rtc-signaling.md`` § Session.
+left running. After that the session restarts the data call by itself, as the eufy app
+does (:func:`restart_plan`): a call that fails or is lost (no answer, ICE not up, the
+data channel or ICE gone, the station's hang-up) ends locally and the next CALL goes out
+on the same login after :data:`RESTART_DELAY`; a call refused with another code than 480
+ends at once and the next CALL goes out :data:`~.servers.CALL_WINDOW` after the refused
+one; a CALL refused with 480 first logs the client in again
+(:meth:`~.failover.CallFailover.relogin`, at most once per 9 s). When the signaling
+socket fails while the data channel is up, the session waits 1 s, closes everything,
+waits 0.5 s and signs in again, as the eufy app does. A failed sign-in, a signaling
+socket error during a connect, a station that picks QUIC and an unreadable answer wait
+1.5 s for their first three failures, then twice the previous wait, at most 64 s (the
+library's back-off). :meth:`RtcSession.close` stops it. A station's
+:class:`~.link.RtcLink` runs one. When the data CALL's server sends no 100 in time, the
+session fails over to another signaling server it learnt or sends DISCOVER again
+(:mod:`.servers`). See ``docs/protocol/rtc-signaling.md`` § Session.
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ import contextlib
 import logging
 import random
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -38,6 +48,7 @@ from typing import Any, Final
 
 from .._logging import LogThrottle, redact_serial
 from ..exceptions import (
+    CallRefusedError,
     CommunicationError,
     DeviceTimeoutError,
     EufySecurityError,
@@ -45,14 +56,18 @@ from ..exceptions import (
     SignalingError,
     UnsupportedError,
 )
+from ._tasks import log_failure
 from .client import Call, SignalingClient
-from .codec import CallKind
+from .codec import CallKind, ResponseCode
 from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_channel import KcpDataChannel
-from .ice import IceAgent, IceTransport, require_aioice
+from .failover import CallFailover
+from .failover import ConnectStep as ConnectStep  # noqa: PLC0414 - this module's API
+from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
 from .media import TurnServer
 from .sdp import CONTENT_IV_LEN, CONTENT_KEY_LEN, SdpInfo, read_pbsdp
+from .servers import CALL_WINDOW
 from .signaling import CallEventKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -67,11 +82,16 @@ ICE_TIMEOUT: Final = 20.0
 START_TIMEOUT: Final = 180.0
 #: How long the CALL waits for the device's answer.
 ANSWER_TIMEOUT: Final = 60.0
-#: After a loss: wait, close everything, wait, connect again (the eufy app's schedule).
+#: After the signaling socket failed: wait, close everything, wait, sign in again (the eufy
+#: app's schedule).
 LOSS_DELAY: Final = 1.0
 REINIT_DELAY: Final = 0.5
-#: Failed reconnects that wait :data:`LOSS_DELAY` + :data:`REINIT_DELAY`; later ones
-#: double the wait up to :data:`RECONNECT_MAX`.
+#: The eufy app checks its calls at least this often; a failed call ends on one check and
+#: the next CALL goes out on the check after (:data:`RESTART_DELAY`).
+CHECK_TICK: Final = 0.2
+RESTART_DELAY: Final = 2 * CHECK_TICK
+#: Failed connects on the library's back-off that wait :data:`LOSS_DELAY` +
+#: :data:`REINIT_DELAY`; later ones double the wait up to :data:`RECONNECT_MAX`.
 RECONNECT_STEADY_FAILURES: Final = 3
 RECONNECT_MAX: Final = 64.0
 #: Candidate re-sends per call; the device acknowledges within the first few.
@@ -81,19 +101,47 @@ MAX_DEVICE_CANDIDATES: Final = 16
 #: ``sdp_info`` byte 2 / ``transport_caps`` bits: bit 0 the kcp_type-2 framing, bit 1 QUIC.
 FLAG_KCP_MULTI: Final = 0x01
 FLAG_QUIC: Final = 0x02
+#: Distinct answer codes :class:`RtcSessionStats` counts; later ones count as ``other``.
+MAX_ANSWER_CODES: Final = 16
 
 
-class ConnectStep(StrEnum):
-    """A step of one connect, as :class:`RtcSession` reports it to ``on_step``."""
+class Restart(StrEnum):
+    """How the session goes on after its data call failed or was lost."""
 
-    DISCOVER = "discover"
-    LOGIN = "login"
     CALL = "call"
-    ANSWER = "answer"
-    """The device's CALL 200 arrived (reported before it is read)."""
-    ICE = "ice"
-    DATA_CHANNEL = "data_channel"
-    """ICE is up; the KCP data channel starts."""
+    """A new CALL on the same login after :data:`RESTART_DELAY`."""
+    RELOGIN = "relogin"
+    """The CALL was refused with 480: log in again, then call."""
+    BACKOFF = "backoff"
+    """Sign in or call again after :func:`reconnect_delay` (the library's back-off)."""
+
+
+def restart_plan(exc: BaseException, *, login_kept: bool) -> Restart:
+    """How the session goes on after ``exc`` ended its data call; ``login_kept`` says
+    whether the signaling login survived it. A lost login (a failed sign-in, a signaling
+    socket error), a station that picks QUIC and an unreadable answer take the back-off; a
+    480 a re-login; any other call failure a new CALL, as the eufy app restarts a private
+    call."""
+    if not login_kept or isinstance(exc, (UnsupportedError, ProtocolError)):
+        return Restart.BACKOFF
+    if isinstance(exc, CallRefusedError) and exc.code == ResponseCode.UNAVAILABLE:
+        return Restart.RELOGIN
+    return Restart.CALL
+
+
+def restart_delay(exc: BaseException, *, sent: float | None, now: float) -> float:
+    """The wait before the next CALL after ``exc`` ended a call sent at ``sent`` (the
+    loop's clock): :data:`RESTART_DELAY`, and for a call refused with a code other than
+    480 at least until :data:`~.servers.CALL_WINDOW` after its CALL (the eufy app leaves
+    such a call connecting until its connect window ends)."""
+    if (
+        isinstance(exc, CallRefusedError)
+        and exc.code is not None
+        and exc.code != ResponseCode.UNAVAILABLE
+        and sent is not None
+    ):
+        return max(RESTART_DELAY, sent + CALL_WINDOW - now)
+    return RESTART_DELAY
 
 
 class DataTransport(StrEnum):
@@ -115,6 +163,54 @@ def client_flag(kcp_type: int) -> int:
     """The client's ``sdp_info`` byte 2 for a station of ``kcp_type``: bit 0 for
     kcp_type 2, never bit 1 (no QUIC)."""
     return FLAG_KCP_MULTI if kcp_type == KCP_TYPE_MULTI else 0
+
+
+def error_fields(exc: BaseException) -> tuple[str, int | None]:
+    """The class name of ``exc`` and, for a library error, its code; never its text."""
+    code = getattr(exc, "code", None) if isinstance(exc, EufySecurityError) else None
+    return type(exc).__name__, code if isinstance(code, int) else None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RtcSessionStats:
+    """What :class:`RtcSession`'s connects reached, for diagnostics.
+
+    JSON-safe (``dataclasses.asdict``) and free of addresses, identifiers and keys:
+    candidates by type, errors by class name and code. The counters run from the
+    session's creation; the ``last_*`` fields, the candidate types and the selected pair
+    describe the newest connect (the one up, or the last that failed).
+    """
+
+    connect_attempts: int = 0
+    """Connects begun (a reconnect included)."""
+    connects: int = 0
+    """Connects that brought the data channel up."""
+    last_steps: tuple[str, ...] = ()
+    """The :class:`ConnectStep` values the newest connect reached, in order."""
+    answer_codes: Mapping[str, int] = field(default_factory=dict)
+    """Answers to the data CALLs by code (``"100"`` trying, ``"200"`` the device's answer,
+    ``"480"``, ``"486"`` refusals), over every connect."""
+    local_candidates: Mapping[str, int] = field(default_factory=dict)
+    """The client's ICE candidates of the newest connect, by type."""
+    remote_candidates: Mapping[str, int] = field(default_factory=dict)
+    """The device's ICE candidates of the newest connect, by type."""
+    relay_offered: bool | None = None
+    """Whether the newest CALL's answers named a TURN relay; None before an answer that
+    accepts it (a 100 or 200; a refusal alone says nothing about a relay)."""
+    selected_pair: tuple[str, str] | None = None
+    """The candidate types of the newest connect's selected ICE pair, local first."""
+    seconds_to_connect: float | None = None
+    """From the begin of the newest successful connect to its data channel."""
+    last_error: str | None = None
+    """The class name of what ended the last connection or failed the last connect."""
+    last_error_code: int | None = None
+    """That error's code (a refused CALL's answer code), when it carries one."""
+    servers_known: int = 0
+    """Signaling servers the session can log in to (DISCOVER answers and their backups)."""
+    servers_tried: int = 0
+    """Distinct signaling servers a login succeeded on."""
+    servers_failed: int = 0
+    """Distinct signaling servers marked failed (a data CALL they sent no 100 to)."""
 
 
 def reconnect_delay(failures: int) -> float:
@@ -183,18 +279,41 @@ class _Attempt:
 
     signaling: SignalingClient
     lost: asyncio.Future[Exception]
+    login: _Login
+    sign_in: bool = True
+    """Whether the attempt signs ``signaling`` in first (False: the kept login calls)."""
     call: Call | None = None
+    sent: float | None = None
+    """When the newest CALL went out (the loop's clock)."""
     answer: CallAnswer | None = None
     ice: IceAgent | None = None
     channel: KcpDataChannel | None = None
     candidates: list[str] = field(default_factory=list)
+    remote_types: Counter[str] = field(default_factory=Counter)
+    steps: list[str] = field(default_factory=list)
+    pair: tuple[str, str] | None = None
     acked: set[int] = field(default_factory=set)
     seen: set[int] = field(default_factory=set)
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    began: float = 0.0
+    counted: bool = False
+    """Whether the call's answer codes are in the session's totals."""
 
     def lose(self, exc: Exception) -> None:
         if not self.lost.done():
             self.lost.set_result(exc)
+
+
+@dataclass(eq=False)
+class _Login:
+    """The signaling login one run of the session keeps across its data calls."""
+
+    client: SignalingClient | None = None
+    """None before a sign-in and after the client was dropped."""
+    lost: Exception | None = None
+    """The socket error :attr:`client` reported; it is not used again."""
+    current: _Attempt | None = None
+    """The attempt a signaling loss ends: the one connecting or up."""
 
 
 class RtcSession:
@@ -244,8 +363,14 @@ class RtcSession:
         self._attempt: _Attempt | None = None
         self._link_generation = 0
         self._last_error: Exception | None = None
-        self._warned = LogThrottle()
+        self._attempts = 0
+        self._codes: Counter[str] = Counter()
+        self._newest: _Attempt | None = None
+        self._seconds_to_connect: float | None = None
         self._log_name = redact_serial(config.station_sn)
+        self._failover = CallFailover(config.signaling_host, log_name=self._log_name)
+        self._servers = self._failover.servers
+        self._warned = LogThrottle()
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -278,6 +403,33 @@ class RtcSession:
     def quick_login(self) -> QuickLogin | None:
         """The newest login record (the config's until the first login)."""
         return self._quick_login
+
+    def stats(self) -> RtcSessionStats:
+        """What the connects so far reached (:class:`RtcSessionStats`)."""
+        newest = self._newest
+        codes = self._codes.copy()
+        if newest is not None and not newest.counted:
+            _count_codes(codes, newest.call)
+        error, code = error_fields(self._last_error) if self._last_error else (None, None)
+        call = newest.call if newest is not None else None
+        return RtcSessionStats(
+            connect_attempts=self._attempts,
+            connects=self._link_generation,
+            last_steps=tuple(newest.steps) if newest is not None else (),
+            answer_codes=dict(codes),
+            local_candidates=(
+                dict(Counter(candidate_type(c) for c in newest.candidates)) if newest else {}
+            ),
+            remote_candidates=dict(newest.remote_types) if newest is not None else {},
+            relay_offered=bool(call.turn) if call is not None and _accepted(call) else None,
+            selected_pair=newest.pair if newest is not None else None,
+            seconds_to_connect=self._seconds_to_connect,
+            last_error=error,
+            last_error_code=code,
+            servers_known=len(self._servers),
+            servers_tried=self._servers.tried,
+            servers_failed=self._servers.failed,
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -339,7 +491,7 @@ class RtcSession:
             raise CommunicationError("RTC session closed while it connected")
 
     async def close(self) -> None:
-        """Stop the session: hang up, close every socket and task. A cancelled close
+        """Stop the session: end the call, close every socket and task. A cancelled close
         still finishes in the background."""
         self._generation += 1
         run, self._run = self._run, None
@@ -348,19 +500,29 @@ class RtcSession:
             await asyncio.wait({run})
 
     async def _run_loop(self, first: asyncio.Future[None]) -> None:
+        login = _Login()
+        try:
+            await self._connections(first, login)
+        finally:
+            await _drop_client(login)
+
+    async def _connections(self, first: asyncio.Future[None], login: _Login) -> None:
         failures = 0
         while True:
             try:
-                attempt = await self._connect_once()
+                attempt = await self._connect_once(login, keep=first.done())
             except Exception as exc:  # every connect failure: typed library or OS error
+                self._last_error = exc
                 if not first.done():
                     first.set_exception(exc)
                     return
-                failures += 1
-                self._last_error = exc
-                level = logging.WARNING if self._warned.should_log("reconnect") else logging.DEBUG
-                _LOGGER.log(level, "%s: RTC reconnect failed: %s", self._log_name, exc)
-                await asyncio.sleep(reconnect_delay(failures))
+                self._failed("reconnect", exc)
+                plan = restart_plan(exc, login_kept=login.client is not None)
+                if plan is Restart.BACKOFF:
+                    failures += 1
+                    await asyncio.sleep(reconnect_delay(failures))
+                    continue
+                await self._restart(login, plan, exc, self._newest)
                 continue
             failures = 0
             self._attempt = attempt
@@ -374,11 +536,62 @@ class RtcSession:
                 self._last_error = cause
                 _LOGGER.debug("%s: RTC session lost: %s", self._log_name, cause)
                 self._notify(self._on_connection, cause)
-                await asyncio.sleep(LOSS_DELAY)
+                if login.lost is not None:
+                    await asyncio.sleep(LOSS_DELAY)
             finally:
                 self._attempt = None
-                await self._close_attempt(attempt)
-            await asyncio.sleep(REINIT_DELAY)
+                await self._close_attempt(attempt, keep_login=login.lost is None)
+            if login.client is None:
+                await asyncio.sleep(REINIT_DELAY)
+            else:
+                await self._restart(login, Restart.CALL, cause, attempt)
+
+    async def _restart(
+        self, login: _Login, plan: Restart, exc: BaseException, attempt: _Attempt | None
+    ) -> None:
+        """Wait for the next CALL on the kept login; after a 480 log in again first. A
+        re-login that cannot renew the client drops it: the next connect signs in."""
+        loop = asyncio.get_running_loop()
+        if plan is Restart.RELOGIN and login.client is not None:
+
+            async def renew() -> SignalingClient:
+                await _drop_client(login)
+                client = self._new_client(login)
+                await client.open()
+                return client
+
+            try:
+                client = await self._failover.relogin(
+                    login.client, renew, on_failed=lambda e: self._failed("re-login after a 480", e)
+                )
+            except Exception as failure:  # a new socket that failed: typed library or OS error
+                self._failed("signaling reset", failure)
+                await _drop_client(login)
+                await asyncio.sleep(reconnect_delay(1))
+                return
+            client.start_ping()
+        sent = attempt.sent if attempt is not None else None
+        await asyncio.sleep(restart_delay(exc, sent=sent, now=loop.time()))
+
+    def _failed(self, what: str, exc: Exception) -> None:
+        """Keep ``exc`` as the last error and log that ``what`` failed (a reconnect, a
+        re-login, a reset): WARNING at most once per 5 minutes across them, DEBUG in
+        between."""
+        self._last_error = exc
+        level = logging.WARNING if self._warned.should_log("reconnect") else logging.DEBUG
+        _LOGGER.log(level, "%s: RTC %s failed: %s", self._log_name, what, exc)
+
+    def _new_client(self, login: _Login) -> SignalingClient:
+        """A new signaling client, kept as ``login``'s client."""
+
+        def lost(exc: Exception) -> None:  # a closed client reports nothing
+            login.lost = exc
+            if login.current is not None:
+                login.current.lose(exc)
+
+        client = self._signaling(lost)
+        login.client, login.lost = client, None
+        return client
 
     # ── one connection ───────────────────────────────────────────────────────
 
@@ -404,6 +617,7 @@ class RtcSession:
         self._notify(self._on_login, record)
 
     def _server_used(self, record: ServerInfo) -> None:
+        self._failover.server_used(record)
         self._notify(self._on_server_info, record)
 
     def _notify(self, callback: Callable[..., None] | None, *args: object) -> None:
@@ -416,21 +630,28 @@ class RtcSession:
             level = logging.WARNING if self._warned.should_log("callback") else logging.DEBUG
             _LOGGER.log(level, "%s: RTC callback failed", self._log_name, exc_info=True)
 
-    def _step(self, step: ConnectStep, call: Call | None = None) -> None:
+    def _step(self, attempt: _Attempt, step: ConnectStep, call: Call | None = None) -> None:
+        attempt.steps.append(step.value)
         self._notify(self._on_step, step, call)
 
-    async def _connect_once(self) -> _Attempt:
-        lost: asyncio.Future[Exception] = asyncio.get_running_loop().create_future()
-
-        def on_lost(exc: Exception) -> None:
-            if not lost.done():
-                lost.set_result(exc)
-
-        attempt = _Attempt(self._signaling(on_lost), lost)
+    async def _connect_once(self, login: _Login, *, keep: bool) -> _Attempt:
+        """One connect: a sign-in unless ``login`` keeps a client, then the data call. A
+        failure keeps the login when ``keep`` and it still works; without ``keep`` (the
+        first connect) everything is closed before the error is raised."""
+        if login.lost is not None:
+            await _drop_client(login)
+        loop = asyncio.get_running_loop()
+        lost: asyncio.Future[Exception] = loop.create_future()
+        sign_in = login.client is None
+        client = self._new_client(login) if login.client is None else login.client
+        attempt = _Attempt(client, lost, login, sign_in=sign_in, began=loop.time())
+        self._attempts += 1
+        self._newest = attempt
+        login.current = attempt
         try:
             await self._until_lost(attempt)
         except BaseException:
-            await self._close_attempt(attempt)
+            await self._close_attempt(attempt, keep_login=keep and _usable(attempt))
             raise
         return attempt
 
@@ -445,6 +666,8 @@ class RtcSession:
             if not steps.done():
                 steps.cancel()
                 await _finish(steps)  # a cancel meanwhile is the run's own: raised after
+            if not steps.cancelled():
+                steps.exception()  # read: a cancel of the run skips the result() below
         if not steps.cancelled():
             steps.result()
             return
@@ -455,14 +678,16 @@ class RtcSession:
 
     async def _connect(self, attempt: _Attempt) -> None:
         signaling = attempt.signaling
-        await signaling.open()
-        record = self._quick_login
-        if record is None or not record.usable(self._clock()):
-            self._step(ConnectStep.DISCOVER)
-            await signaling.discover()
-        self._step(ConnectStep.LOGIN)
-        await signaling.login(record)
-        signaling.start_ping()
+        if attempt.sign_in:
+            await signaling.open()
+            record = self._quick_login
+            if record is None or not record.usable(self._clock()):
+                self._step(attempt, ConnectStep.DISCOVER)
+                await signaling.discover()
+                self._failover.add_discovered(signaling)
+            self._step(attempt, ConnectStep.LOGIN)
+            await signaling.login(record)
+            signaling.start_ping()
         flag = client_flag(
             data_channel_kcp_type(self._config.station_sn[:5], self._config.sdk_version)
         )
@@ -472,16 +697,30 @@ class RtcSession:
             data_channel=bool(flag & FLAG_KCP_MULTI),
             rng=self._rng,
         )
-        self._step(ConnectStep.CALL)
-        call = await signaling.call(CallKind.PRIV1, channel=DATA_CALL_CHANNEL, sdp_info=info)
-        attempt.call = call
-        payload = await call.wait_answer(ANSWER_TIMEOUT)
-        self._step(ConnectStep.ANSWER, call)
+        self._step(attempt, ConnectStep.CALL)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ANSWER_TIMEOUT
+
+        def placed(call: Call) -> None:
+            attempt.call = call
+            attempt.sent = loop.time()
+
+        call = await self._failover.call(
+            signaling,
+            CallKind.PRIV1,
+            channel=DATA_CALL_CHANNEL,
+            sdp_info=info,
+            deadline=deadline,
+            on_call=placed,
+            on_step=lambda step: self._step(attempt, step),
+        )
+        payload = await self._failover.answer(call, deadline)
+        self._step(attempt, ConnectStep.ANSWER, call)
         answer = CallAnswer.parse(payload)
         attempt.answer = answer
         if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
             raise UnsupportedError("the station chose QUIC for the RTC data channel")
-        self._step(ConnectStep.ICE, call)
+        self._step(attempt, ConnectStep.ICE, call)
         ice = self._ice_factory() if self._ice_factory else IceTransport()
         attempt.ice = ice
         self._spawn(attempt, self._relay(attempt, call, ice))
@@ -496,9 +735,11 @@ class RtcSession:
                 )
         except TimeoutError as exc:
             raise DeviceTimeoutError("the RTC data channel's ICE did not connect in time") from exc
-        self._step(ConnectStep.DATA_CHANNEL, call)
+        attempt.pair = selected_pair_of(ice)
+        self._step(attempt, ConnectStep.DATA_CHANNEL, call)
         attempt.channel = KcpDataChannel(ice, prefixed=answer.sdp_info.data_channel)
         self._spawn(attempt, self._watch(attempt, attempt.channel))
+        self._seconds_to_connect = round(asyncio.get_running_loop().time() - attempt.began, 3)
         _LOGGER.debug("%s: RTC data channel up", self._log_name)
 
     @staticmethod
@@ -557,6 +798,7 @@ class RtcSession:
             if number in attempt.seen or len(attempt.seen) >= MAX_DEVICE_CANDIDATES:
                 return
             attempt.seen.add(number)
+        attempt.remote_types[candidate_type(line)] += 1
         try:
             ice.add_remote_candidate(line)
         except ProtocolError as exc:
@@ -571,11 +813,21 @@ class RtcSession:
             else CommunicationError("RTC data channel closed")
         )
 
-    async def _close_attempt(self, attempt: _Attempt) -> None:
-        """Close one connection whole; a cancel waits for it to finish, then re-raises."""
-        await _finish(asyncio.get_running_loop().create_task(self._close_parts(attempt)))
+    async def _close_attempt(self, attempt: _Attempt, *, keep_login: bool) -> None:
+        """Close one connection: its call, ICE and data channel, and its signaling client
+        unless ``keep_login``; a cancel waits for it to finish, then re-raises. A failing
+        close is logged at DEBUG, not raised."""
+        task = asyncio.get_running_loop().create_task(self._close_parts(attempt, keep_login))
+        task.add_done_callback(log_failure(_LOGGER, f"{self._log_name}: closing the RTC call"))
+        await _finish(task)
 
-    async def _close_parts(self, attempt: _Attempt) -> None:
+    async def _close_parts(self, attempt: _Attempt, keep_login: bool) -> None:
+        login = attempt.login
+        if login.current is attempt:
+            login.current = None
+        if not attempt.counted:
+            attempt.counted = True
+            _count_codes(self._codes, attempt.call)
         tasks = list(attempt.tasks)
         for task in tasks:
             task.cancel()
@@ -588,4 +840,40 @@ class RtcSession:
                 await attempt.ice.close()
         except Exception as exc:  # a failing close must not keep the sockets open
             _LOGGER.debug("%s: RTC ICE close failed: %s", self._log_name, exc)
-        await attempt.signaling.close()  # hangs up the call
+        if keep_login:
+            if attempt.call is not None:
+                with contextlib.suppress(SignalingError, OSError):
+                    attempt.signaling.hangup(attempt.call)  # a private call: no HANGUP
+            return
+        if attempt.signaling is login.client:
+            login.client, login.lost = None, None
+        await attempt.signaling.close()  # ends the call (no HANGUP: a private call)
+
+
+def _usable(attempt: _Attempt) -> bool:
+    """Whether ``attempt``'s login can place the next CALL: logged in, its sockets did not
+    fail."""
+    return attempt.login.lost is None and attempt.signaling.logged_in
+
+
+async def _drop_client(login: _Login) -> None:
+    """Close ``login``'s client; a cancel waits for it to finish, then re-raises. A failing
+    close is logged at DEBUG, not raised."""
+    client, login.client, login.lost = login.client, None, None
+    if client is not None:
+        task = asyncio.get_running_loop().create_task(client.close())
+        task.add_done_callback(log_failure(_LOGGER, "closing the RTC signaling client"))
+        await _finish(task)
+
+
+def _accepted(call: Call) -> bool:
+    """Whether an answer to ``call`` accepted it: the server's 100 or the device's 200."""
+    return any(code in (ResponseCode.TRYING, ResponseCode.OK) for code in call.codes)
+
+
+def _count_codes(codes: Counter[str], call: Call | None) -> None:
+    """Add ``call``'s answer codes to ``codes``; past :data:`MAX_ANSWER_CODES` distinct
+    codes, a new one counts as ``other``."""
+    for code in call.codes if call is not None else ():
+        key = str(code)
+        codes[key if key in codes or len(codes) < MAX_ANSWER_CODES else "other"] += 1

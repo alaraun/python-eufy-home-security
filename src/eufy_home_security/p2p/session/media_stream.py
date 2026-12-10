@@ -7,9 +7,9 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 
 from ..._logging import LogThrottle, Secret
 from ...exceptions import (
@@ -82,6 +82,39 @@ def wrapped_key(payload: bytes) -> bytes | None:
     return body if data_len >= KEYFRAME_MIN and len(body) == KEYFRAME_RSA_LEN else None
 
 
+@runtime_checkable
+class LiveStream(Protocol):
+    """A live view, whichever transport carries it: :class:`MediaStream` over P2P,
+    :class:`~...rtc.live_stream.RtcLiveStream` over a WebRTC live call. Iterate it for
+    :class:`~..media.MediaFrame` (codec named, video from a keyframe on), close it with
+    :meth:`aclose` or ``async with``. ``dropped`` counts frames lost to a slow reader,
+    ``skipped`` video frames dropped while waiting for a keyframe."""
+
+    dropped: int
+
+    @property
+    def skipped(self) -> int: ...
+
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def ended(self) -> bool: ...
+
+    @property
+    def end_frame(self) -> bool: ...
+
+    def __aiter__(self) -> AsyncIterator[MediaFrame]: ...
+
+    async def __anext__(self) -> MediaFrame: ...
+
+    async def aclose(self) -> None: ...
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(self, *_exc: object) -> None: ...
+
+
 class MediaStream:
     """One open camera stream: iterate it for :class:`~..media.MediaFrame`, close it to stop.
 
@@ -115,7 +148,9 @@ class MediaStream:
     end-of-playback frame (``0x0402`` = 2, after the frames already queued), when a
     download's end-of-download frame (``0x0518``) came and no media followed for the
     session's drain gap, or when it stays quiet for ``idle_timeout`` after a frame (the
-    fallback; the held frame and the frames already queued are delivered first). It
+    fallback; the held frame and the frames already queued are delivered first). With a
+    ``wait_timeout`` (a live stream) a stream quiet that long delivers its held frame and
+    stays open, counted in :attr:`stalls`, until media resumes or ``idle_timeout``. It
     raises when the session is lost, when the station rejects the open, or when no
     keyframe decodes within ``first_frame_timeout``. Closing sends the stop command,
     which only a live stream has.
@@ -131,6 +166,7 @@ class MediaStream:
         stop_body: Callable[[], tuple[int, bytes]] | None,
         first_frame_timeout: float,
         idle_timeout: float,
+        wait_timeout: float | None = None,
     ) -> None:
         self.command = command
         self.channel = channel
@@ -142,15 +178,24 @@ class MediaStream:
         out (not reader lag)."""
         self.other_camera_frames = 0
         """Live frames discarded because they carried another camera's channel."""
+        self.stalls = 0
+        """Times the stream went quiet for ``wait_timeout`` after a frame (a live stream
+        waiting for media), whether media resumed or the stream ended."""
         self._session = session
         self._decoder = decoder
         self._stop_body = stop_body
         self._first_frame_timeout = first_frame_timeout
         self._idle_timeout = idle_timeout
+        self._wait_timeout = wait_timeout
+        self._waiting_since: float | None = None
+        """When the last record before the current wait arrived (None: not waiting)."""
         self._frames: deque[MediaFrame] = deque()
         self._wake = asyncio.Event()
         self._error: Exception | None = None
         self._closed = False
+        self._kept_open = 0
+        """Open :meth:`keep_open` scopes: while above 0 the session does not reclaim the
+        stream."""
         self._ended = False
         self._end_frame = False
         self._opened_at = time.monotonic()
@@ -249,15 +294,23 @@ class MediaStream:
             if not self._started:
                 remaining = self._opened_at + self._first_frame_timeout - now
             else:
-                remaining = cast(float, self._last_rx) + self._idle_timeout - now
+                last_rx = cast(float, self._last_rx)
+                remaining = last_rx + self._idle_timeout - now
+                if remaining > 0 and self._wait_timeout is not None and self._waiting_since is None:
+                    wait_left = last_rx + self._wait_timeout - now
+                    if wait_left <= 0:
+                        self._wait_for_media(last_rx)
+                        continue
+                    remaining = min(remaining, wait_left)
             if remaining <= 0:
-                if self._held is not None:
+                if self._held is not None or self._waiting_since is not None:
                     # Quiet for the idle wait: nothing more can join the held frame.
                     _LOGGER.debug(
-                        "media (cmd %d ch%d) quiet for %.1fs; delivering its last frame",
+                        "media (cmd %d ch%d) quiet for %.1fs; %s",
                         self.command,
                         self.channel,
                         self._idle_timeout,
+                        "delivering its last frame" if self._held is not None else "ended",
                     )
                     self._finish()
                     continue
@@ -298,6 +351,20 @@ class MediaStream:
     async def __aenter__(self) -> MediaStream:
         return self
 
+    @contextlib.contextmanager
+    def keep_open(self) -> Iterator[None]:
+        """Keep the stream open while its reader does something else for a bounded time.
+
+        Within the scope the session does not reclaim the stream as unread (:meth:`_expired`),
+        so no stop goes out under a command the reader sends meanwhile. Frames past the queue's
+        bound are still dropped. The reader closes the stream itself.
+        """
+        self._kept_open += 1
+        try:
+            yield
+        finally:
+            self._kept_open -= 1
+
     def _expired(self, now: float) -> bool:
         """Whether this stream should be released even though nobody is reading it.
 
@@ -305,9 +372,10 @@ class MediaStream:
         :meth:`__anext__`, so a stream nobody iterates never notices them — that covers
         a station that went quiet. A station that keeps sending is the other case: the
         queue fills, every frame is dropped, and the deadlines never fire because
-        frames keep arriving. Both mean the slot is held for nothing.
+        frames keep arriving. Both mean the slot is held for nothing. A stream inside
+        :meth:`keep_open` is never expired.
         """
-        if self._closed:
+        if self._closed or self._kept_open:
             return False
         if len(self._frames) >= self._queue_bound and self.dropped:
             return True
@@ -335,17 +403,32 @@ class MediaStream:
         if closing:
             self._session._media_slot.detach(self)
 
+    def _wait_for_media(self, last_rx: float) -> None:
+        """Quiet for ``wait_timeout``: deliver the held frame (nothing joins it after the
+        gap) and keep the stream open until ``idle_timeout``."""
+        self._waiting_since = last_rx
+        self.stalls += 1
+        _LOGGER.debug(
+            "media (cmd %d ch%d) quiet for %.1fs; waiting for media up to %.1fs more",
+            self.command,
+            self.channel,
+            cast(float, self._wait_timeout),
+            self._idle_timeout - cast(float, self._wait_timeout),
+        )
+        self._release_held()
+
     def _log_summary(self) -> None:
         """The stream's end-of-stream line, once: how long it ran and what it lost."""
         _LOGGER.debug(
             "%s: media (cmd %d ch%d) closed after %.1fs; %d frame(s) dropped for a slow "
-            "reader, %d skipped waiting for a keyframe",
+            "reader, %d skipped waiting for a keyframe, %d quiet gap(s)",
             self._session._log_name,
             self.command,
             self.channel,
             time.monotonic() - self._opened_at,
             self.dropped,
             self.skipped,
+            self.stalls,
         )
 
     def _feed(
@@ -408,7 +491,15 @@ class MediaStream:
         ):
             self._other_camera_frame(camera, is_video)
             return "other_camera"
-        self._last_rx = time.monotonic()
+        received_at = self._last_rx = time.monotonic()
+        if self._waiting_since is not None:
+            _LOGGER.debug(
+                "media (cmd %d ch%d) resumed after %.1fs quiet",
+                self.command,
+                self.channel,
+                self._last_rx - self._waiting_since,
+            )
+            self._waiting_since = None
         if self._key_wait is not None:
             self._hold_for_key(frame_type, payload, camera, subheader)
             return "key_pending"
@@ -543,11 +634,14 @@ class MediaStream:
                 )
             self._need_keyframe = False
             self._lagging = False
-            if not self._started and self.command == CMD_START_REALTIME_MEDIA:
-                self._session._wake_backoff.failures.pop(self.channel, None)
+            if not self._started:
+                if self.command == CMD_START_REALTIME_MEDIA:
+                    self._session._wake_backoff.failures.pop(self.channel, None)
+                self._wake.set()  # the reader's deadline was the first-frame timeout
             self._started = True
             if self._wrapped_key is None:
                 self._wrapped_key = wrapped
+        frame = replace(frame, received_at=received_at)
         if (
             frame.kind is MediaKind.AUDIO
             and self._held is not None
