@@ -15,6 +15,18 @@ handler's follow-up reads after a store or a default change: the library reads t
 back itself) and without a ``notifySubCmd`` equal to ``subCmd`` (the answering notify
 carries the sub-command either way). A recipe flagged ``webRtc`` is never a match.
 
+For every product that declares ``set_picture_zoom``, the file also records the view-mode
+property that keeps the app's zoom out of dual view (``ZOOM_VIEW_GATES``): the one the
+action's ``available_conditions`` require out of dual view, or the one the default
+``player_model_config`` (and each of its ``__v`` variants) names in
+``config.switchLandscape``; None when neither names one. A condition or key the rule
+cannot read, or a view-mode property whose dual reading the library lacks
+(:data:`~eufy_home_security.devices.ptz.DUAL_VIEW_VALUES`), stops the generator. A
+``switchLandscape`` key that is no view-mode property (``sdk_start_player``) never reads
+as dual, as in the app. It also records the zoom levels the app offers
+(``ZOOM_LEVELS``): the player configuration's ``config.pictureZoomItems``, or
+:data:`~eufy_home_security.devices.ptz.ZOOM_LEVELS_FALLBACK` where it names none.
+
     gen_ptz.py [--cache DIR] [--out FILE] [--check]
 """
 
@@ -30,8 +42,14 @@ from types import ModuleType
 from typing import Any
 
 from eufy_home_security.devices import recipes
+from eufy_home_security.devices.conditions import td_conditions, variant_rest
 from eufy_home_security.devices.model_settings import product_code_of
-from eufy_home_security.devices.ptz import PTZ_IDENTIFIERS, PtzForm
+from eufy_home_security.devices.ptz import (
+    DUAL_VIEW_VALUES,
+    PTZ_IDENTIFIERS,
+    ZOOM_LEVELS_FALLBACK,
+    PtzForm,
+)
 from eufy_home_security.devices.recipes import (
     HANDLER_UNUSED_KEYS,
     PARENT_CONNECT_TYPES,
@@ -51,6 +69,10 @@ CHANNEL = 1
 #: Firmware versions each request is run with; a form must hold under both.
 VERSIONS = ("1.0.0.0", "9.9.9.9")
 FOLLOW_UPS = "multipleRequest"
+ZOOM = "set_picture_zoom"
+PLAYER_CONFIG = "player_model_config"
+#: The player configuration's ``switchLandscape`` values that name a view-mode property.
+VIEW_MODE_KEYS = ("view_mode", "video_watch_view_mode", "watch_view_mode")
 
 type Builder = Callable[[Any, PtzForm], Recipe | None]
 
@@ -194,6 +216,95 @@ def generate(cache: Path) -> dict[str, dict[str, dict[str, str | None]]]:
     return products
 
 
+def _condition_gate(code: str, action: Mapping[str, Any]) -> set[str]:
+    """The view-mode properties ``action``'s available conditions keep out of dual view."""
+    keys: set[str] = set()
+    for group in td_conditions(action.get("available_conditions")):
+        for cond in group:
+            prop = cond.get("prop", "")
+            if cond["type"] != "associated_field" or prop not in DUAL_VIEW_VALUES:
+                raise SystemExit(f"{code} {ZOOM}: condition {cond} is not a view-mode one")
+            if cond["qualifier"] != "=":
+                raise SystemExit(f"{code} {ZOOM}: qualifier {cond['qualifier']!r} on {prop}")
+            if cond["value"] == DUAL_VIEW_VALUES[prop]:
+                raise SystemExit(f"{code} {ZOOM}: offered only in dual view")
+            keys.add(prop)
+    return keys
+
+
+def _player_configs(code: str, td: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The ``config`` object of the default ``player_model_config`` and of each ``__v``
+    variant."""
+    configs: list[Mapping[str, Any]] = []
+    for prop in td.get("properties") or []:
+        identifier = str(prop.get("identifier", ""))
+        if identifier != PLAYER_CONFIG and variant_rest(identifier, PLAYER_CONFIG) is None:
+            continue
+        default = ((prop.get("data_type") or {}).get("specs") or {}).get("defaultValue") or "{}"
+        try:
+            configs.append(json.loads(default).get("config") or {})
+        except (ValueError, AttributeError) as exc:
+            raise SystemExit(f"{code} {identifier}: not a JSON object ({exc})") from exc
+    return configs
+
+
+def _landscape_gate(code: str, td: Mapping[str, Any]) -> set[str]:
+    """The view-mode property every ``player_model_config`` variant names, if any."""
+    landscapes = {config.get("switchLandscape") for config in _player_configs(code, td)}
+    if len(landscapes) > 1:
+        raise SystemExit(f"{code}: {PLAYER_CONFIG} variants differ in switchLandscape")
+    key = next(iter(landscapes), None)
+    return {key} if key in VIEW_MODE_KEYS else set()
+
+
+def zoom_view_gate(code: str, td: Mapping[str, Any]) -> str | None:
+    """The view-mode property that keeps ``code``'s zoom out of dual view, or None."""
+    action = next((a for a in td.get("actions") or [] if a.get("identifier") == ZOOM), None)
+    if action is None:
+        return None
+    keys = _condition_gate(code, action) | _landscape_gate(code, td)
+    if len(keys) > 1:
+        raise SystemExit(f"{code} {ZOOM}: gated on {sorted(keys)}")
+    key = next(iter(keys), None)
+    if key is not None and key not in DUAL_VIEW_VALUES:
+        raise SystemExit(f"{code} {ZOOM}: the library does not read {key} as dual view")
+    return key
+
+
+def zoom_levels(code: str, td: Mapping[str, Any]) -> tuple[int, ...]:
+    """The zoom levels the app offers for ``code``: its player configuration's
+    ``pictureZoomItems`` (every variant the same), else :data:`ZOOM_LEVELS_FALLBACK`, as
+    for a configuration without the key or with an empty list."""
+    found: set[tuple[int, ...]] = set()
+    for config in _player_configs(code, td):
+        items = config.get("pictureZoomItems")
+        if items is None:
+            found.add(ZOOM_LEVELS_FALLBACK)
+            continue
+        if not isinstance(items, list) or not all(
+            isinstance(i, int) and not isinstance(i, bool) and i >= 1 for i in items
+        ):
+            raise SystemExit(f"{code} {PLAYER_CONFIG}: pictureZoomItems {items!r}")
+        found.add(tuple(items) or ZOOM_LEVELS_FALLBACK)
+    if len(found) > 1:
+        raise SystemExit(f"{code}: {PLAYER_CONFIG} variants differ in pictureZoomItems")
+    return next(iter(found), ZOOM_LEVELS_FALLBACK)
+
+
+def zoom_view_gates(cache: Path) -> tuple[dict[str, str | None], dict[str, tuple[int, ...]]]:
+    """Per cached product that declares ``set_picture_zoom``, its :func:`zoom_view_gate`
+    and its :func:`zoom_levels`."""
+    tm = _harness()
+    gates: dict[str, str | None] = {}
+    levels: dict[str, tuple[int, ...]] = {}
+    for code in tm.cached_product_codes(cache):
+        td = tm.load_td(cache, code)
+        if ZOOM in tm.identifiers(td, "actions"):
+            gates[code] = zoom_view_gate(code, td)
+            levels[code] = zoom_levels(code, td)
+    return gates, levels
+
+
 def _run(tm: ModuleType, handler: Path, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The handler's recipe per request, in one driver job; an empty recipe for a request
     the handler does not build."""
@@ -213,12 +324,19 @@ def _same_form(forms: Sequence[PtzForm | None]) -> str | None:
     return first.value if first is not None and all(f is first for f in forms) else None
 
 
-def render(products: Mapping[str, Mapping[str, Mapping[str, str | None]]]) -> str:
-    """The module text: one block per product, actions and connect types in table order."""
+def render(
+    products: Mapping[str, Mapping[str, Mapping[str, str | None]]],
+    gates: Mapping[str, str | None],
+    levels: Mapping[str, Sequence[int]],
+) -> str:
+    """The module text: one block per product, actions and connect types in table order,
+    then the zoom view gates and the zoom levels."""
     lines = [
-        '"""Generated by scripts/gen_ptz.py from the eufy app\'s product handlers; do not',
-        "edit. Per product code, declared pan/tilt/zoom action and connect type, the library",
-        '``PtzForm`` value whose recipe reproduces the handler\'s, or None."""',
+        '"""Generated by scripts/gen_ptz.py from the eufy app\'s product handlers and thing',
+        "descriptions; do not edit. Per product code, declared pan/tilt/zoom action and",
+        "connect type, the library ``PtzForm`` value whose recipe reproduces the handler's,",
+        "or None; and per product declaring ``set_picture_zoom``, the view-mode property that",
+        'keeps its zoom out of dual view, or None, and the zoom levels the app offers."""',
         "",
         "from typing import Final",
         "",
@@ -237,6 +355,18 @@ def render(products: Mapping[str, Mapping[str, Mapping[str, str | None]]]) -> st
             lines.append("        },")
         lines.append("    },")
     lines.append("}")
+    lines += ["", "ZOOM_VIEW_GATES: Final[dict[str, str | None]] = {"]
+    lines.extend(
+        f"    {json.dumps(code)}: {'None' if gate is None else json.dumps(gate)},"
+        for code, gate in gates.items()
+    )
+    lines.append("}")
+    lines += ["", "ZOOM_LEVELS: Final[dict[str, tuple[int, ...]]] = {"]
+    lines.extend(
+        f"    {json.dumps(code)}: ({', '.join(map(str, items))}{',' if len(items) == 1 else ''}),"
+        for code, items in levels.items()
+    )
+    lines.append("}")
     return "\n".join(lines) + "\n"
 
 
@@ -248,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (refused := _harness().node.node_refusal("gen_ptz")) is not None:
         return refused
-    text = render(generate(args.cache))
+    text = render(generate(args.cache), *zoom_view_gates(args.cache))
     if args.check:
         same = args.out.exists() and args.out.read_text(encoding="utf-8") == text
         print("up to date" if same else f"{args.out} differs")

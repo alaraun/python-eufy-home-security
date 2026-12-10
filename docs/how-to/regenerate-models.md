@@ -161,7 +161,11 @@ uv run python scripts/gen_lock_routes.py --check   # compare, write nothing
 
 The pan/tilt/zoom table (`devices/_ptz_data.py`: per product whose thing description
 declares a pan/tilt, preset or zoom action, the library recipe form that reproduces the
-handler's, per connect type) is generated the same way:
+handler's, per connect type; and per product declaring `set_picture_zoom`, the view-mode
+property that keeps its zoom out of dual view, from the action's available conditions and
+the `player_model_config` default's `config.switchLandscape`, and the zoom levels the app
+offers, its `config.pictureZoomItems` or 1x and 3x) is generated the same way; a condition
+or view-mode property it has no rule for stops it:
 
 ```
 uv run python scripts/gen_ptz.py                 # rewrite the table
