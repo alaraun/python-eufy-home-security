@@ -225,16 +225,17 @@ async def test_live_view_must_receive_media_first(station: _TalkbackStation) -> 
                 await reader
 
 
-async def test_second_talker_gets_busy(station: _TalkbackStation) -> None:
-    async with (
-        camera(station) as (broadcast, talkback),
-        watching(broadcast),
-        broadcast.async_talkback(talkback),
-    ):
-        with pytest.raises(DeviceBusyError, match="already in use"):
-            async with broadcast.async_talkback(talkback):
-                pytest.fail("Two callers acquired the same speaker")
-        assert [command for command, _, _ in station.commands] == [1005]
+async def test_a_second_talker_gets_busy_until_the_first_stops(station: _TalkbackStation) -> None:
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        async with broadcast.async_talkback(talkback):
+            with pytest.raises(DeviceBusyError, match="already in use"):
+                async with broadcast.async_talkback(talkback):
+                    pytest.fail("Two callers acquired the same speaker")
+            assert [command for command, _, _ in station.commands] == [1005]
+
+        async with broadcast.async_talkback(talkback) as speaker:
+            assert speaker.active
+        assert [command for command, _, _ in station.commands] == [1005, 1006, 1005, 1006]
 
 
 async def test_rejected_start_does_not_open_or_stop_the_speaker(station: _TalkbackStation) -> None:
@@ -419,3 +420,43 @@ async def test_live_stream_with_other_audio_does_not_offer_talkback(
             async with broadcast.async_talkback(talkback):
                 pytest.fail("Talkback opened on live audio outside the supported format")
         assert not station.commands
+
+
+async def test_send_waiting_for_its_slot_refuses_when_live_view_ends(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting, wake = asyncio.Event(), asyncio.Event()
+
+    async def pause(_seconds: float) -> None:
+        waiting.set()
+        await wake.wait()
+
+    monkeypatch.setattr(
+        talkback_module,
+        "asyncio",
+        SimpleNamespace(
+            Lock=asyncio.Lock,
+            get_running_loop=lambda: SimpleNamespace(time=lambda: 100.0),
+            sleep=pause,
+        ),
+    )
+    async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
+        assert await anext(live)
+        await wait_until(lambda: broadcast.talkback_ready)
+        async with broadcast.async_talkback(talkback) as speaker:
+            await speaker.send(b"first")
+            await wait_until(lambda: bool(station.audio_frames))
+
+            async def send_waiting() -> None:
+                with pytest.raises(UnsupportedError, match="has ended"):
+                    await speaker.send(b"stale")
+
+            async with asyncio.TaskGroup() as group:
+                group.create_task(send_waiting())
+                await asyncio.wait_for(waiting.wait(), 2)
+                await live.aclose()
+                await wait_until(lambda: not speaker.active)
+                wake.set()
+
+        assert [command for command, _, _ in station.commands] == [1005, 1006]
+        assert len(station.audio_frames) == 1
