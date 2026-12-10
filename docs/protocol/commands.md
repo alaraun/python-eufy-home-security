@@ -607,18 +607,31 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   camera's events, playback, download). The app asks for every device's rows of the day
   and picks the camera's rows from the answer, newest first by `start_time`; a 10011
   query has no device field either. Its sensor screens (a motion, entry, water or smoke
-  sensor's events) add `"device_info": [{"device_sn": "<the sensor>"}]` on a station
-  outside the HomeBase 3 group, that is a 10017 station. The library
-  does the same: a camera-specific listing (the session's `device_sn`:
-  `async_list_history` behind `async_list_recordings`, a detection's recording match;
-  `async_list_history_by_day` behind `async_list_recordings_page`;
-  `async_find_history_record` behind a lookup by `ref`, with the ref's camera) and
-  `async_camera_image` ask station-wide and keep that camera's rows from the pages; a
-  `device_sn` whose catalogued kind is a sensor is named in `device_info`, and its rows
-  are still picked from the answer. A HomeBase 2 applies a `device_info` filter (fewer
+  sensor's events) send one query on a station outside the HomeBase 3 group, that is a
+  10017 station: `"device_info": [{"device_sn": "<the sensor>"}]`, `count` 100,
+  `start_date` the first day of the range and `end_date` the day after its last (15 days
+  back to today), `start_time` `"0"`, never paged; they add the cloud's event list of the
+  sensor to the answer. Whether a 10017 station answers every day of such a range, in
+  which order, and whether it honours `count` 100 (a HomeBase 2 was seen to accept 50)
+  is unmeasured, so the library does not send that form. A camera-specific listing (the
+  session's `device_sn`: `async_list_history` behind `async_list_recordings`, a
+  detection's recording match; `async_list_history_by_day` behind
+  `async_list_recordings_page`; `async_find_history_record` behind a lookup by `ref`,
+  with the ref's camera) and `async_camera_image` ask station-wide and keep that camera's
+  rows from the pages, as the app does; a `device_sn` whose catalogued kind is a sensor
+  is named in `device_info` on each day's pages, which are asked and paged like any
+  other day's, and its rows are still picked from the answer. The cloud's event list is
+  not added. A HomeBase 2 applies a `device_info` filter (fewer
   pages,
   [hardware verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011));
   whether other 10017 stations do is unmeasured, and the library does not rely on it.
+- **Stations the app never asks for local events [declared: app]:** a smart safe, a
+  smart lock without a camera, a smart drop and a tracker (the generated
+  `NO_LOCAL_EVENTS` list, `lists_local_events`); the app shows the cloud's event list
+  for them. The library sends them no history query: listing, `async_history_record`
+  and `async_find_history_record` raise `UnsupportedError` before anything is sent, as
+  `Station.async_history_record` does on a standalone device. Every hub (each kind-station
+  product and each station the app addresses as a hub) keeps its list.
 
   The next page passes the previous page's oldest `start_time` as `start_time`, separators stripped
   (`YYYYMMDDHHMMSS`); a page shorter than `count`, or one that starts with the row the
@@ -633,11 +646,12 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   the verb by the station's model (`history_query_verb`), from generated data: each
   product's `query_event_list_cmd` default and the HomeBase 3 group
   (`devices/_history_verb_data.py`, `scripts/gen_history_verb.py`).
-- **One day per query.** Asked for day D to day D+1, the station returned only D's
-  rows; asked for D+1 to D+2, or D+1 to D+1, D+1's. Whether it reads only
+- **One day per query.** Asked with 10011 for day D to day D+1, a HomeBase 3 returned
+  only D's rows; asked for D+1 to D+2, or D+1 to D+1, D+1's. Whether it reads only
   `start_date`, or treats `end_date` as exclusive unless it equals `start_date`, is
-  open — the app's one-day window satisfies both. The library therefore asks one day at
-  a time, newest day first, and pages each day: `async_list_history(start, end,
+  open — the app's one-day window satisfies both; a range of more than one day was never
+  asked, on either verb. The library therefore asks one day at a time, newest day first,
+  and pages each day, a sensor's list included: `async_list_history(start, end,
   count=None, page_size=50)` includes both dates and returns records newest first,
   up to `count`; `async_list_history_by_day` gives each row with the day its query
   named. `before=<record_id>` pages from that row in its day: the day the id carries,

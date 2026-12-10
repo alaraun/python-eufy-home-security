@@ -7101,6 +7101,49 @@ async def test_a_sensor_s_history_on_a_10017_station_names_the_sensor(
     assert all(q["device_info"] == [{"device_sn": sensor}] for q in fake.history_queries)
 
 
+async def test_a_sensor_s_rows_are_asked_per_day_and_their_refs_find_them() -> None:
+    """A sensor's list over two days asks each day apart (``start_date`` to the next day),
+    newest day first; each row's ref names the day it was listed under, and finding it by
+    that ref gives the same row back."""
+    fake = FakeStation(serial=LOCAL_STATION_SN, local_events_device_query="filter")
+    sensor = _SENSOR_MODELS[0] + SYNTHETIC.camera_sn[5:]
+    day = 20261025 * HISTORY_RECORD_COUNTER
+    fake.rows = [
+        {
+            "record_id": day + 1,
+            "device_sn": sensor,
+            "start_time": "2026-10-25 08:00:00",  # hygiene: ok
+        },
+        {
+            "record_id": day - HISTORY_RECORD_COUNTER + 1,
+            "device_sn": sensor,
+            "start_time": "2026-10-24 09:00:00",  # hygiene: ok
+        },
+    ]
+    await fake.start()
+    session = StationSession(
+        fake.serial, Provider(fake), host="127.0.0.1", port=fake.discovery_port
+    )
+    try:
+        listed = await session.async_list_history_by_day("20261024", "20261025", device_sn=sensor)
+        assert [(q["start_date"], q["end_date"]) for q in fake.history_queries] == [
+            ("20261025", "20261026"),
+            ("20261024", "20261025"),
+        ]
+        assert [(d, row.start_time) for d, row in listed] == [
+            (date(2026, 10, 25), "2026-10-25 08:00:00"),  # hygiene: ok
+            (date(2026, 10, 24), "2026-10-24 09:00:00"),  # hygiene: ok
+        ]
+        for d, row in listed:
+            ref = decode_ref(row.ref, station_sn=LOCAL_STATION_SN, device_sns=[sensor])
+            assert ref.day == d
+            found = await session.async_find_history_record(ref)
+            assert (found.record_id, found.ref) == (row.record_id, row.ref)
+    finally:
+        await session.async_close()
+        fake.stop()
+
+
 async def test_native_recording_rejects_unparsable_cipher_before_wire_send() -> None:
     fake = FakeStation(serial=LOCAL_STATION_SN)
     await fake.start()

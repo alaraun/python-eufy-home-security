@@ -12,7 +12,12 @@ from typing import cast
 
 from ...devices.types import DeviceKind, model_for_serial
 from ...events import HistoryRecord
-from ...exceptions import DeviceTimeoutError, RecordingRefError, RecordNotFoundError
+from ...exceptions import (
+    DeviceTimeoutError,
+    RecordingRefError,
+    RecordNotFoundError,
+    UnsupportedError,
+)
 from ...recordings import RecordingRef, encode_ref, issue_ref, row_started
 from .._json import json_int
 from ..messages import (
@@ -23,6 +28,7 @@ from ..messages import (
     history_cursor_time,
     history_query_payload,
     history_query_verb,
+    lists_local_events,
     local_events_query_payload,
     record_id_day,
 )
@@ -67,6 +73,7 @@ class HistoryQueries:
         timeout: float,
     ) -> list[tuple[date, HistoryRecord]]:
         """See :meth:`StationSession.async_list_history_by_day`."""
+        self._require_local_events()
         verb = history_query_verb(self._core.serial)
         named = _queried_device(verb, device_sn)
         if device_sn is not None:
@@ -109,6 +116,7 @@ class HistoryQueries:
 
     async def record(self, record_id: int, *, timeout: float) -> HistoryRecord | None:
         """See :meth:`StationSession.async_history_record`."""
+        self._require_local_events()
         day = _record_day(record_id)
         page, _ = await self._history_page(day, record_id, 2, timeout)
         row = next((r for r in page if r.record_id == record_id), None)
@@ -118,6 +126,7 @@ class HistoryQueries:
 
     async def find(self, ref: RecordingRef, *, timeout: float) -> HistoryRecord:
         """See :meth:`StationSession.async_find_history_record`."""
+        self._require_local_events()
         if history_query_verb(self._core.serial) == DB_QUERY_LOCAL_EVENTS:
             row = await self._find_local_event(ref, timeout)
         else:
@@ -155,6 +164,15 @@ class HistoryQueries:
             if len(page) < HISTORY_LOCAL_PAGE_SIZE or min(starts, default=cursors[1]) < cursors[1]:
                 return None
         return None
+
+    def _require_local_events(self) -> None:
+        """Refuse, before anything is sent, a station the app never asks for its local
+        events (:func:`~..messages.lists_local_events`)."""
+        if not lists_local_events(self._core.serial):
+            raise UnsupportedError(
+                "the app never asks this station for its local events"
+                " (it shows the cloud's event list)"
+            )
 
     def _with_ref(self, row: HistoryRecord, day: date, verb: int) -> HistoryRecord:
         """``row`` listed under the station ``day`` with its reference (see

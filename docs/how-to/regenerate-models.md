@@ -161,10 +161,12 @@ uv run python scripts/gen_lock_routes.py --check   # compare, write nothing
 
 The history verb table (`devices/_history_verb_data.py`, read by
 `p2p.messages.history_query_verb`) holds each product's `query_event_list_cmd` default from
-the settings files above and the app's HomeBase 3 group (the stations the app always lists
-with 10011, a table in the generator). The generator stops on a verb other than 10011 and
-10017 and when the group differs from the products whose default is 10011, so a new app
-release that changes either is looked at; run it after `gen_models.py`:
+the settings files above, the app's product lists behind its local-storage check (the
+stations it never asks for local events, tables in the generator) and the app's HomeBase 3
+group (the stations the app always lists with 10011, a table in the generator). The
+generator stops on a verb other than 10011 and 10017 and when the group differs from the
+products whose default is 10011, so a new app release that changes either is looked at; run
+it after `gen_models.py`:
 
 ```
 uv run python scripts/gen_history_verb.py           # rewrite the table

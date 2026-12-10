@@ -2498,30 +2498,32 @@ class StationSession:
         ``device_sn`` keeps only that device's rows, picked here from the station's
         answer, and ``count`` then counts them. A camera's list asks for every device's
         rows of the day (no ``device_info``), as the eufy app's camera screens do; under
-        ``DB_QUERY_LOCAL_EVENTS`` a sensor's list names the sensor in ``device_info``,
-        as its sensor screens do **[declared: app]** (the kind from the model catalogue).
+        ``DB_QUERY_LOCAL_EVENTS`` a sensor's list (the kind from the model catalogue)
+        names the sensor in ``device_info`` on each day's pages, as the app's sensor
+        screens do **[declared: app]**. The app asks those screens' list in one query over
+        a 15-day range; whether a station answers every day of such a range is
+        unmeasured, so the library pages one day at a time here too. A station the app
+        never asks for its local events (:func:`~..messages.lists_local_events`: a smart
+        safe, a lock without a camera, a smart drop, a tracker) is refused before
+        anything is sent: :class:`UnsupportedError`.
 
-        Uses the verb the app sends this station's model
-        (:func:`~..messages.history_query_verb`) the way the app does: one day at a
-        time (``start_date`` = the day, ``end_date`` = the next day), paging with
-        ``count`` = ``page_size`` (None: :data:`~.history.HISTORY_PAGE_SIZE`, or
-        :data:`~.history.HISTORY_LOCAL_PAGE_SIZE` under ``DB_QUERY_LOCAL_EVENTS``) until a
-        page comes back short. Under ``DB_QUERY_HISTORY`` (10011, the HomeBase 3 group)
-        the cursor is ``start_id`` = the previous page's oldest ``record_id``; under
-        ``DB_QUERY_LOCAL_EVENTS`` (10017, every other station, **[declared: app]**,
-        verified on a HomeBase 2) it is ``start_time`` = the previous page's oldest
-        ``start_time``, and a page whose first row repeats ends the day. The station
-        answers a query with the rows of a single day only, so a multi-day window
-        asked in one query misses every day after the first; a day with more rows
-        than one page is cut short without the paging. ``timeout`` bounds each query
-        (None:
-        :data:`HISTORY_QUERY_TIMEOUT`); a query left unanswered is sent once more with
-        the same cursor, and :class:`DeviceTimeoutError` is raised when that one times
-        out too. Raises :class:`ValueError`, before sending,
-        for a malformed date, a start after the end, a ``before`` without a day (none
-        carried, no ``before_day``), a ``before_day`` other than the day ``before``
-        carries or without ``before``, or a ``page_size`` below 2 (a page repeats the
-        cursor row, so a page of 1 cannot move).
+        Uses the verb the app sends this station's model (:func:`~..messages.history_query_verb`)
+        the way the app does: one day at a time (``start_date`` = the day, ``end_date`` = the next
+        day), paging with ``count`` = ``page_size`` (None: :data:`~.history.HISTORY_PAGE_SIZE`, or
+        :data:`~.history.HISTORY_LOCAL_PAGE_SIZE` under ``DB_QUERY_LOCAL_EVENTS``) until a page
+        comes back short. Under ``DB_QUERY_HISTORY`` (10011, the HomeBase 3 group) the cursor is
+        ``start_id`` = the previous page's oldest ``record_id``; under ``DB_QUERY_LOCAL_EVENTS``
+        (10017, every other station, **[declared: app]**, verified on a HomeBase 2) it is
+        ``start_time`` = the previous page's oldest ``start_time``, and a page whose first row
+        repeats ends the day. A HomeBase 3 answered a 10011 query with the rows of its
+        ``start_date`` only; a range of more than one day was never asked, on either verb, so every
+        query names one day. A day with more rows than one page is cut short without the paging.
+        ``timeout`` bounds each query (None: :data:`HISTORY_QUERY_TIMEOUT`); a query left unanswered
+        is sent once more with the same cursor, and :class:`DeviceTimeoutError` is raised when that
+        one times out too. Raises :class:`ValueError`, before sending, for a malformed date, a start
+        after the end, a ``before`` without a day (none carried, no ``before_day``), a
+        ``before_day`` other than the day ``before`` carries or without ``before``, or a
+        ``page_size`` below 2 (a page repeats the cursor row, so a page of 1 cannot move).
         """
         rows = await self.async_list_history_by_day(
             start_date,
@@ -2575,7 +2577,9 @@ class StationSession:
         record's day comes from the id (``YYYYMMDD`` and a five-digit counter), and a
         page asked from ``start_id`` starts with that row. Raises
         :class:`ValueError`, before sending, for an id that carries no valid day
-        (check it with :func:`~..messages.record_id_day`).
+        (check it with :func:`~..messages.record_id_day`), and
+        :class:`UnsupportedError` on a station the app never asks for its local events
+        (:func:`~..messages.lists_local_events`).
         """
         return await self._history.record(record_id, timeout=_or(timeout, HISTORY_QUERY_TIMEOUT))
 
@@ -2597,7 +2601,9 @@ class StationSession:
         it, unless a full page of rows of any device that started in its own second
         comes before it (the queries name no device).
 
-        Raises :class:`RecordingRefError`, before sending, under
+        Raises :class:`UnsupportedError`, before sending, on a station the app never
+        asks for its local events (:func:`~..messages.lists_local_events`);
+        :class:`RecordingRefError`, before sending, under
         ``DB_QUERY_LOCAL_EVENTS`` for a ref without a start time;
         :class:`RecordNotFoundError` when no page asked holds the row: the station no
         longer lists it (deleted), or lists that id for another camera.

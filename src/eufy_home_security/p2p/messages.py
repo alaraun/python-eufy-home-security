@@ -28,7 +28,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any, NamedTuple
 
-from ..devices._history_verb_data import HB3_GROUP, QUERY_EVENT_LIST_CMD
+from ..devices._history_verb_data import HB3_GROUP, NO_LOCAL_EVENTS, QUERY_EVENT_LIST_CMD
 from ..events import is_station_recording_path
 from ..exceptions import ProtocolError, UnsupportedError
 from ..models import STATION_CHANNEL, GuardMode
@@ -385,6 +385,14 @@ def history_query_verb(serial: str) -> int:
     if code in HB3_GROUP or QUERY_EVENT_LIST_CMD.get(code) == DB_QUERY_HISTORY:
         return DB_QUERY_HISTORY
     return DB_QUERY_LOCAL_EVENTS
+
+
+def lists_local_events(serial: str) -> bool:
+    """Whether the app asks the station ``serial`` for its local events
+    **[declared: app]**: every station but a smart safe, a smart lock without a camera, a
+    smart drop and a tracker (generated data, ``devices/_history_verb_data.py``), whose
+    events the app shows from the cloud only."""
+    return serial[:5] not in NO_LOCAL_EVENTS
 
 
 def local_events_query_payload(
