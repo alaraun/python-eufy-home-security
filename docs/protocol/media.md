@@ -430,10 +430,11 @@ routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` befor
 anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
 reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`)
 and `Station.preset_image_support`. The exception is a device behind a P2P station
-whose handler sends its open and stop on the WebRTC live call, with the consumer's
-opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live view opens there
-(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its
-live image is taken there too. A product the table does not list gets the defaults:
+whose handler's open and stop over WebRTC the library builds, with the consumer's opt-in
+(`EufySecurity(..., rtc=True)`, the `rtc` extra): its live view opens over WebRTC, each
+command on the call the station's command rule picks (`DECLARED`,
+[rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its live image is
+taken there too. A product the table does not list gets the defaults:
 `single` standalone, `station` behind a station.
 
 ### Which stop a device gets **[declared]**

@@ -122,10 +122,12 @@ the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its commands,
 guard mode, parameters, history and events over the library's WebRTC link: declared from the eufy
 app, not verified on hardware, no media yet. A camera the eufy app streams over WebRTC
 behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on HomeBase 3 firmware 3.7.4.3 to
-4.1.9.999, for example) opens its live view, and takes its live image, over a WebRTC live
-call with the same opt-in, where the library sends its handler's open and stop there
-(declared, not verified on hardware; `station.live_support` says which). The read-only
-`eufy-security diagnose rtc` helps build its support: see
+4.1.9.999, or a Video Doorbell T8223/T8224 there or behind a T8025, for example) opens its
+live view, and takes its live image, over a WebRTC live call with the same opt-in, where
+the library builds its handler's open and stop (each on the call the eufy app picks: the
+live call or the station's data call; declared, not verified on hardware;
+`station.live_support` says which). The read-only `eufy-security diagnose rtc` helps build
+its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).
 
 ### Library

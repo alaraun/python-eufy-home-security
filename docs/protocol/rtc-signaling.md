@@ -35,7 +35,7 @@ Per station prefix the app also decides **[app]**:
 | decision | rule (`rtc/config.py`) |
 |---|---|
 | data-channel KCP framing | `data_channel_kcp_type`: kcp_type 2 (32-byte datagram prefix) unless the prefix is T8223, T8224, T8030 or T8025 below `webrtc_sdk_version` x.1.3, or T8N00 or T9000 below x.1.2 (the first component is not compared); an unreadable version means 1 for T8030 and T8025, else 2 |
-| sealed commands | `commands_encrypted`: AES-GCM from firmware 4.1.0.0 on a T9000, 1.0.8.9-1.1.9.9 and from 1.2.0.9 on a T8N00, 3.7.4.3 on a T8030, 3.3.7.6 on a T8223, 3.4.7.6 on a T8224, 1.0.2.1 on a T8172; never on a T8025; always on any other prefix |
+| sealed commands | `commands_encrypted`: AES-GCM from firmware 4.1.0.0 on a T9000, 1.0.8.9-1.1.9.9 and from 1.2.0.9 on a T8N00, 3.7.4.3 on a T8030, 3.3.7.6 on a T8223, 3.4.7.6 on a T8224, 1.0.2.2 on a T8172; never on a T8025; always on any other prefix |
 
 ## Transport
 
@@ -418,8 +418,10 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
   app hangs up every call of the login on a 480, ends the other open streams on that
   client with `CommunicationError` (no live stop, also for a stream that already failed
-  unread, whose reader gets its own error; their calls end locally). The data call has its
-  own login and failover and is not ended by a live 480. The client stays open, and the
+  unread, whose reader gets its own error; their calls end locally). A WebRTC station's own
+  data call ([Session](#session)) has its own login and failover and is not ended by a live
+  480; the data call the live view places beside the live calls (below) shares their client
+  and is refused and ended with them. The client stays open, and the
   next open first ends any stream opened on it since, then logs it in again at the data
   call's pace ([Session](#session): at once on the same socket unless the live calls' last
   re-login began less than 9 s before, else a reset 9 s after it), with one reset at most:
@@ -439,15 +441,52 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   view is the layout the app's live page opens in for either transport, built as on P2P
   from the lens list the station holds (every lens stacked when the device lists lenses,
   else the fixed lens; `lens_view` picks another; [media.md § Multi-camera
-  open](media.md#multi-camera-open-13501003-with-the-view)). Which products send both on
-  the live call, and in which form the library builds them, is generated data
-  (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`): where the handler
-  routes either over the data channel, or sends a form the library does not build, the
-  device keeps its `UNKNOWN` grade and its refusal.
-- **Command route**: each command is an XZYH frame, subheader `01 00 <channel> 00 00 00`,
-  sealed under the media key of the device's answer ([Command
-  encryption](#command-encryption); a body-less one goes clear), sent as one DATA frame of
-  the [command channel](#command-channel) in an `AZWC`/0 RTCP APP packet with the client's
+  open](media.md#multi-camera-open-13501003-with-the-view)). Which products send both over
+  WebRTC, in which form the library builds them and the call the handler marks each with
+  (`rtcSendRoute`: 1 the live call, 0 the data channel), is generated data
+  (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`, `LIVE_ROUTE_RTC`): where
+  the handler sends a form the library does not build, the device keeps its `UNKNOWN`
+  grade and its refusal. The multi-camera open is the 1350/1003 command object; a T8223
+  or T8224 sends the 1700/1000 open in the WebRTC player's form (`single_rtc`: `extValue`
+  1000, `streamtype` 2, no `encryptkey`), body `{"commandType":1000,"data":{...}}`.
+- **Which call carries each command** (`devices/rtc_routes.py`): the app's command sender
+  decides per command and per station (the RTC client), from the handler's mark:
+
+  | command | live call | else |
+  |---|---|---|
+  | 1350, `cmd` 1003 or 1004 | marked, or a T8030, T8N00, T9000, T7000, T8040 station or one of the solo stations below | data call |
+  | other 1350 | marked | data call |
+  | 1700, sub-command 1000 to 1002 | marked, or a station that takes live commands there: T8030 above firmware 3742, T8223 above 3375, T8224 above 3475 (the version's digits read as one number) | data call |
+  | 1700, sub-command 6001 (event playback) | marked, or a T8N00, T9000 or T7000 station | data call |
+  | other 1700 | never | data call |
+  | bare 1004 | marked, or a solo station: T8180, T8172, T8215, T8170, T86C1, T8174, T8L60, T8217, T8404, and T8223/T8224 at the firmware from which they seal commands | data call |
+
+  So a T8223 or T8224 behind a HomeBase 3 (in its WebRTC window, from 3.7.4.3) opens on
+  the live call and stops on the data call; behind a T8025 both ride the data call. Every
+  other product the table lists sends both on the live call.
+- **Data call**: a private kind-5 (`priv1`) CALL to the station (channel 0) on the live
+  calls' signaling client, with the same server failover; the answer, the `file_candidate`
+  exchange, ICE and the KCP data channel as a WebRTC station's [Session](#session) runs
+  them (`rtc/data_call.py`). It is placed before the live call when a stream's open or
+  stop needs it, shared by the streams that need it, placed again by the next open that
+  needs it when it ended (the station hung up, its data channel or ICE failed), never by a
+  stop, and hung up when the last of those streams closed, with the signaling client, or
+  at the station's close. A command on it is a COMMAND message: the XZYH frame below (same
+  subheader, sealed under the data call's answer key where the station seals commands; a
+  body-less one clear), answered by the station's acknowledgement on the COMMAND channel:
+  an XZYH frame of the command's type whose body starts with the `int32le` result, read in
+  clear. A refused data call fails the open that placed it before any live call; a 480
+  there marks the client as a live call's does.
+- **Command route** (live call): each command is an XZYH frame, subheader
+  `01 00 <channel> 00 <stream> 00`, sealed under the media key of the device's answer
+  ([Command encryption](#command-encryption)) where the station seals commands at its
+  firmware (`commands_encrypted`, [Inputs](#inputs): a T8025 never does; a body-less
+  command goes clear on every station). Header byte 0x0e (`<stream>`) is 0 on every
+  command but a 1700 live open, where it is the signaling client's stream number: 10 on
+  its first open, one more on each, 10 again after 251, taken as the open goes out (an
+  open that fails before it sends takes none); a new client starts at 10 (the data call's
+  commands carry it the same way). The frame goes as one DATA frame of the
+  [command channel](#command-channel) in an `AZWC`/0 RTCP APP packet with the client's
   audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers
   with a DATA frame of its own: an XZYH frame of the command's type whose body starts with
   the `int32le` result (an empty body 0), read in clear whatever its header says, as the
@@ -456,17 +495,24 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   error (`CommandRejectedError`), and the call ends without a stop. A HomeBase 3
   acknowledges the DATA and answers a live open as DATA **[verified]**; an open that
   succeeds has not been seen.
-- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
-  P2P `MediaStream` is). Closing it sends the stop on the same route while the
-  connection is still read, waits at most 5 s for its answer (a library bound), then
-  ends the call (no HANGUP: a private call). The in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever
-  the firmware, as the app's player decides it.
+- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the P2P
+  `MediaStream` is). Closing it sends the stop on its call while the connection is still
+  read, waits at most 5 s for its answer (a library bound), then ends the call (no HANGUP:
+  a private call). A stop on the data call goes only on a data call still up: when it
+  ended, no stop is sent (DEBUG
+  `RTC live stop on channel <n> not sent: the data call is not up`). That is a library
+  bound: the close never places a data call, so it stays within the stop's 5 s, and the
+  station then ends the camera's stream only when it drops the ended live call. The
+  in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever the firmware,
+  as the app's player decides it.
 
 Not established: the CALL's channel for a camera behind a station (the camera's channel is
-sent), the station message id's first value after an app start, and whether a station
-other than those four seals the frames on its firmware. `wait`, `preset` and the media key
-of `async_open_live` do not apply to a live call (`preset` raises `UnsupportedError`). A
-live image (`ImageSource.LIVE`) comes from the live call. With a live view open on that
+sent), the station message id's first value after an app start, whether a station other
+than those four seals the frames on its firmware, and whether a T8025 wants the 1700 open
+on a second private data call (the app has a second-channel write for a 1700 open on the
+data channel; the library sends it on the one data call). `wait`, `preset` and the media
+key of `async_open_live` do not apply to a live call (`preset` raises `UnsupportedError`).
+A live image (`ImageSource.LIVE`) comes from the live call. With a live view open on that
 camera, it is the next keyframe of the newest such view, as the app takes its snapshot
 from the open live player (no second call; the view runs on). Without one, the library
 opens a call for the image, takes a fresh keyframe and ends the call, as for a P2P live
