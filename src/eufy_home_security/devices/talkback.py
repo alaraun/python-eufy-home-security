@@ -22,7 +22,7 @@ docs/protocol/media.md, *Talkback*. Pure lookups: no I/O.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
@@ -311,6 +311,8 @@ class Talkback:
     start: Recipe | None
     stop: Recipe | None
     format: TalkbackFormat | None
+    target: tuple[str, int] | None = field(default=None, repr=False)
+    """The station serial and camera channel named by Station.talkback, when known."""
 
     @property
     def supported_p2p_format(self) -> TalkbackFormat | None:

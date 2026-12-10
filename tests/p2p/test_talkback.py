@@ -96,16 +96,17 @@ async def station() -> AsyncIterator[_TalkbackStation]:
 
 @asynccontextmanager
 async def camera(
-    fake: _TalkbackStation, *, standalone: bool = False
+    fake: _TalkbackStation, *, standalone: bool = False, paired_channel: int = 1
 ) -> AsyncIterator[tuple[StreamBroadcast, Talkback]]:
-    channel = 0 if standalone else 1
+    channel = 0 if standalone else paired_channel
     station_sn = "T8214P2000054321" if standalone else SYNTHETIC.station_sn
     door = CloudDevice(
-        device_sn=station_sn if standalone else "T8210P2000054321",
+        device_sn=station_sn if standalone else f"T8210P200005432{channel}",
         device_type=5,
         station_sn=station_sn,
         channel=channel,
         name="Doorbell",
+        p2p_did=SYNTHETIC.did if standalone else None,
         main_sw_version="9.9.9.9",
     )
     hub = CloudDevice(device_sn=station_sn, device_type=18, name="Hub", main_sw_version="3.8.2.8")
@@ -460,3 +461,17 @@ async def test_send_waiting_for_its_slot_refuses_when_live_view_ends(
 
         assert [command for command, _, _ in station.commands] == [1005, 1006]
         assert len(station.audio_frames) == 1
+
+
+async def test_a_descriptor_for_another_camera_cannot_start_talkback(
+    station: _TalkbackStation,
+) -> None:
+    async with (
+        camera(station) as (broadcast, _),
+        camera(station, paired_channel=2) as (_, other_descriptor),
+        watching(broadcast),
+    ):
+        with pytest.raises(UnsupportedError, match="this live camera"):
+            async with broadcast.async_talkback(other_descriptor):
+                pytest.fail("A different camera's descriptor opened the speaker")
+        assert not station.commands

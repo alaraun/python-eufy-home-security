@@ -3031,6 +3031,8 @@ class StationSession:
         audio_format = talkback.supported_p2p_format
         if audio_format is None:
             raise UnsupportedError("This camera has no supported P2P talkback format")
+        if talkback.target != (self.serial, stream.channel):
+            raise UnsupportedError("Talkback needs the descriptor for this live camera")
         start, stop = talkback.start, talkback.stop
         if self._talking:
             raise DeviceBusyError("Talkback is already in use on this stream")

@@ -3313,12 +3313,17 @@ class Station:
         spec = talkback_spec(self._product_code(device_sn))
         if spec is None:
             return None
-        return talkback_of(
+        descriptor = talkback_of(
             spec,
             self._condition_unit(device_sn),
             self._connect_type_of(device_sn),
             over_webrtc=self.app_uses_webrtc(device_sn),
         )
+        try:
+            channel = self.channel_for(device_sn)
+        except UnsupportedError:
+            return descriptor
+        return replace(descriptor, target=(self.session.serial, channel))
 
     def talkback_support(self, device_sn: str) -> Evidence:
         """How well talkback to ``device_sn`` is described for the library (:meth:`talkback`).
