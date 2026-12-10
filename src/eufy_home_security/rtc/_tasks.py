@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+from collections.abc import Callable
 from typing import Any
 
 
@@ -18,3 +20,14 @@ async def cancel_and_wait(task: asyncio.Task[Any]) -> None:
         await task
     if current is not None and current.cancelling() > before:
         raise asyncio.CancelledError
+
+
+def log_failure(logger: logging.Logger, what: str) -> Callable[[asyncio.Task[Any]], None]:
+    """A done callback that reads the task's error and logs it at DEBUG as ``<what> failed``,
+    for a task whose error nobody else reads (a close that must not raise)."""
+
+    def done(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.debug("%s failed: %r", what, exc)
+
+    return done

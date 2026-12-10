@@ -41,6 +41,7 @@ from ..exceptions import CallRefusedError, CommunicationError, UnsupportedError
 from ..p2p.messages import device_msg
 from ..p2p.session import CommandIdentity
 from ..p2p.xzyh import FrameType
+from ._tasks import log_failure
 from .client import SignalingClient
 from .codec import ResponseCode
 from .config import QuickLogin, RtcConfig
@@ -477,7 +478,7 @@ class RtcLiveOpener:
         task = asyncio.get_running_loop().create_task(client.close())
         self._closing.add(task)
         task.add_done_callback(self._closing.discard)
-        task.add_done_callback(_closed)
+        task.add_done_callback(log_failure(_LOGGER, "closing the RTC live signaling client"))
 
     async def close(self) -> None:
         """Cancel the opens under way, end the open streams (no live stop; their calls
@@ -500,11 +501,6 @@ class RtcLiveOpener:
         client, self._client, self._users = self._client, None, 0
         if client is not None:  # a client no stream released
             await client.close()
-
-
-def _closed(task: asyncio.Task[None]) -> None:
-    if not task.cancelled() and (exc := task.exception()) is not None:
-        _LOGGER.debug("closing the RTC live signaling client failed: %r", exc)
 
 
 __all__ = [
