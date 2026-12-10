@@ -4,6 +4,7 @@ any of them does, naming it and showing its output."""
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 import time
 from pathlib import Path
@@ -77,6 +78,19 @@ def test_every_listed_generator_exists_and_has_a_check() -> None:
     for name in check.CHECKS:
         script = ROOT / "scripts" / f"{name}.py"
         assert "--check" in script.read_text(encoding="utf-8"), name
+
+
+def test_every_generator_with_a_check_is_listed() -> None:
+    """Every ``scripts/gen_*.py`` that offers ``--check`` runs here, except the model list,
+    which takes the app's input files (see the module docstring)."""
+    offered = {
+        path.stem
+        for path in (ROOT / "scripts").glob("gen_*.py")
+        if re.search(r"add_argument\(\s*\"--check\"", path.read_text(encoding="utf-8"))
+    }
+    assert "gen_app_models" in offered
+    assert "gen_app_models" not in check.CHECKS
+    assert offered - {"gen_app_models"} == set(check.CHECKS)
 
 
 def test_an_unknown_name_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:

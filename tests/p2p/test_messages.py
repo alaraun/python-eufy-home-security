@@ -180,14 +180,35 @@ def test_history_query_payload_matches_the_app_field_set() -> None:
     assert (inner["count"], inner["start_id"], inner["end_id"], inner["need_ai"]) == (30, 0, 1, 1)
 
 
-def test_the_history_verb_follows_the_models_thing_description() -> None:
-    """The HomeBase 3 family declares 10011; every other station gets the app's
-    default 10017."""
+def test_the_history_verb_follows_the_generated_data() -> None:
+    """The HomeBase 3 group (T7000 and T8040 among it) lists with 10011; a station whose
+    thing description names no verb gets the app's default 10017."""
     assert messages.history_query_verb(SYNTHETIC.station_sn) == messages.DB_QUERY_HISTORY
-    for code in ("T8030", "T8025", "T8N00", "T9000"):
+    for code in ("T8030", "T8025", "T8N00", "T9000", "T7000", "T8040"):
         assert messages.history_query_verb(f"{code}P2000000001") == 10011
-    for code in ("T8010", "T8001", "T8170", "T8410", "T9999"):
+    for code in ("T8010", "T8001", "T8170", "T8410", "T90H1", "T9999"):
         assert messages.history_query_verb(f"{code}P2000000001") == 10017
+
+
+@pytest.mark.parametrize(
+    ("declared", "group", "verb"),
+    [
+        ({}, frozenset({"T9990"}), 10011),  # the group needs no declaration
+        ({"T9990": 10017}, frozenset({"T9990"}), 10011),  # and overrides one
+        ({"T9990": 10011}, frozenset(), 10011),  # a declaration alone
+        ({"T9990": 10017}, frozenset(), 10017),
+        ({"T9990": 10099}, frozenset(), 10017),  # any verb but 10011 lists as 10017
+        ({}, frozenset(), 10017),  # neither: the app's default
+    ],
+)
+def test_the_history_verb_rule(
+    monkeypatch: pytest.MonkeyPatch, declared: dict[str, int], group: frozenset[str], verb: int
+) -> None:
+    """As the app decides: 10011 for its HomeBase 3 group or a thing description naming
+    10011 (``query_event_list_cmd``), else 10017."""
+    monkeypatch.setattr(messages, "QUERY_EVENT_LIST_CMD", declared)
+    monkeypatch.setattr(messages, "HB3_GROUP", group)
+    assert messages.history_query_verb("T9990P2000000001") == verb
 
 
 def test_local_events_query_payload_matches_the_app_field_set() -> None:

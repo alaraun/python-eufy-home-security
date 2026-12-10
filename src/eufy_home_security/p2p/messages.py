@@ -28,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any, NamedTuple
 
+from ..devices._history_verb_data import HB3_GROUP, QUERY_EVENT_LIST_CMD
 from ..events import is_station_recording_path
 from ..exceptions import ProtocolError, UnsupportedError
 from ..models import STATION_CHANNEL, GuardMode
@@ -62,23 +63,14 @@ DB_QUERY = 10000
 #: (:func:`history_query_payload`) it returns one page of ``count`` records of one
 #: day, newest first; ``start_id`` pages back from a ``record_id``.
 DB_QUERY_HISTORY = 10011
-#: The history-list verb the app uses for every station whose thing description does
-#: not name :data:`DB_QUERY_HISTORY` (a HomeBase 2, a standalone camera): with the
+#: The history-list verb the app uses for every station outside its HomeBase 3 group
+#: whose thing description does not name :data:`DB_QUERY_HISTORY` (a HomeBase 2, a
+#: standalone camera; :func:`history_query_verb`): with the
 #: app's field set (:func:`local_events_query_payload`) it returns one page of
 #: ``count`` records of one day, newest first; ``start_time`` pages back from the
 #: oldest row's start time **[declared: app; the reply and its ``start_time`` paging
 #: verified on a HomeBase 2]**.
 DB_QUERY_LOCAL_EVENTS = 10017
-HISTORY_VERB_BY_MODEL: Mapping[str, int] = {
-    "T8030": DB_QUERY_HISTORY,
-    "T8025": DB_QUERY_HISTORY,
-    "T8N00": DB_QUERY_HISTORY,
-    "T9000": DB_QUERY_HISTORY,
-}
-"""The history verb a station's thing description names (``query_event_list_cmd``),
-by serial prefix; every other model gets the app's default, :data:`DB_QUERY_LOCAL_EVENTS`
-**[declared: app]**. A HomeBase 3 the app recognises by serial gets
-:data:`DB_QUERY_HISTORY` either way."""
 #: The event-count verb: per device the number of events and the path of the newest
 #: event's still (``crop_hb3_path``). A standalone T8170 answers it and not 10011;
 #: its handler uses it for ``device_thumbnail_path`` and ``event_data_number``.
@@ -385,9 +377,14 @@ def history_query_payload(
 
 
 def history_query_verb(serial: str) -> int:
-    """The history-list verb the app sends the station ``serial``
-    (:data:`HISTORY_VERB_BY_MODEL`)."""
-    return HISTORY_VERB_BY_MODEL.get(serial[:5], DB_QUERY_LOCAL_EVENTS)
+    """The history-list verb the app sends the station ``serial`` **[declared: app]**:
+    :data:`DB_QUERY_HISTORY` for a station of the app's HomeBase 3 group or one whose thing
+    description names it (``query_event_list_cmd``), else :data:`DB_QUERY_LOCAL_EVENTS`.
+    Both inputs are generated data (``devices/_history_verb_data.py``)."""
+    code = serial[:5]
+    if code in HB3_GROUP or QUERY_EVENT_LIST_CMD.get(code) == DB_QUERY_HISTORY:
+        return DB_QUERY_HISTORY
+    return DB_QUERY_LOCAL_EVENTS
 
 
 def local_events_query_payload(
@@ -402,11 +399,12 @@ def local_events_query_payload(
 ) -> dict[str, Any]:
     """The inner CMD_DATABASE (1306) object for a history list, verb
     ``DB_QUERY_LOCAL_EVENTS`` (10017), with the field set the eufy app sends for
-    a station other than the HomeBase 3 family. ``device_info`` selects devices
-    when provided, otherwise the request is station-wide. Dates are ``YYYYMMDD``; the app asks
-    for one day as ``start_date`` = that day, ``end_date`` = the next, ``count`` 20.
-    ``start_time`` ``"0"`` asks for the newest rows; a later page passes the previous
-    page's oldest ``start_time`` as :func:`history_cursor_time` renders it.
+    a station outside the HomeBase 3 group. ``device_sns`` fills ``device_info``,
+    as the app's sensor screens send it; without them the query is station-wide, as
+    for a camera, whose rows the app picks from the answer. Dates are ``YYYYMMDD``;
+    the app asks for one day as ``start_date`` = that day, ``end_date`` = the next,
+    ``count`` 20. ``start_time`` ``"0"`` asks for the newest rows; a later page passes
+    the previous page's oldest ``start_time`` as :func:`history_cursor_time` renders it.
     """
     return {
         "cmd": DB_QUERY_LOCAL_EVENTS,
