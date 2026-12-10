@@ -159,6 +159,18 @@ uv run python scripts/gen_lock_routes.py           # rewrite the table
 uv run python scripts/gen_lock_routes.py --check   # compare, write nothing
 ```
 
+The history verb table (`devices/_history_verb_data.py`, read by
+`p2p.messages.history_query_verb`) holds each product's `query_event_list_cmd` default from
+the settings files above and the app's HomeBase 3 group (the stations the app always lists
+with 10011, a table in the generator). The generator stops on a verb other than 10011 and
+10017 and when the group differs from the products whose default is 10011, so a new app
+release that changes either is looked at; run it after `gen_models.py`:
+
+```
+uv run python scripts/gen_history_verb.py           # rewrite the table
+uv run python scripts/gen_history_verb.py --check   # compare, write nothing
+```
+
 The pan/tilt/zoom table (`devices/_ptz_data.py`: per product whose thing description
 declares a pan/tilt, preset or zoom action, the library recipe form that reproduces the
 handler's, per connect type; and per product declaring `set_picture_zoom`, the view-mode

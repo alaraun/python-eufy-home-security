@@ -12,7 +12,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -26,6 +26,7 @@ from eufy_home_security.devices.recipes import (
     query_preset_positions,
     set_default_preset,
 )
+from eufy_home_security.devices.types import MODELS, DeviceKind
 from eufy_home_security.events import (
     AccountMismatch,
     AlarmChanged,
@@ -87,6 +88,9 @@ from eufy_home_security.p2p.media import (
     generate_media_rsa_key,
 )
 from eufy_home_security.p2p.messages import (
+    DB_QUERY_HISTORY,
+    DB_QUERY_LOCAL_EVENTS,
+    HISTORY_RECORD_COUNTER,
     RECEIPT_NOT_HANDLED,
     STANDALONE_RECEIPT_LEN,
     history_cursor_time,
@@ -103,6 +107,7 @@ from eufy_home_security.p2p.session import (
     _scalar_result,
 )
 from eufy_home_security.p2p.session.core import Inbound, _receipt_error
+from eufy_home_security.p2p.session.history import _queried_device
 from eufy_home_security.p2p.session.media_stream import MediaStream
 from eufy_home_security.p2p.session.param_state import ParamOrigin
 from eufy_home_security.p2p.storage_info import CMD_SD_INFO
@@ -6998,22 +7003,102 @@ async def test_history_page_size_defaults_by_database_verb(local: bool, expected
         fake.stop()
 
 
-@pytest.mark.parametrize("serial", [LOCAL_STATION_SN, "T8410" + SYNTHETIC.station_sn[5:]])
-async def test_local_events_page_size_allows_explicit_override_and_device_filter(
-    serial: str,
-) -> None:
-    fake = FakeStation(serial=serial)
+@pytest.mark.parametrize(
+    "serial", [LOCAL_STATION_SN, "T8410" + SYNTHETIC.station_sn[5:], SYNTHETIC.station_sn]
+)
+async def test_a_device_s_history_is_asked_station_wide_and_picked_here(serial: str) -> None:
+    """A device's list asks the station for every device's rows of the day (no
+    ``device_info``, under either verb) and keeps the device's, as the app picks a
+    device's events; an explicit page size is sent as asked."""
+    fake = FakeStation(serial=serial, local_events_device_query="none")
+    day = 20261025 * HISTORY_RECORD_COUNTER
+    stamp = "2026-10-25 12:00"  # hygiene: ok
+    fake.rows = [
+        {"record_id": day + n, "device_sn": sn, "start_time": f"{stamp}:{n:02d}"}
+        for n, sn in ((3, "T8160P2000099999"), (2, SYNTHETIC.camera_sn), (1, "T8160P2000099999"))
+    ]
     await fake.start()
     session = StationSession(
         fake.serial, Provider(fake), host="127.0.0.1", port=fake.discovery_port
     )
     try:
-        await session.async_list_history("20261025", page_size=50, device_sn=SYNTHETIC.camera_sn)
+        rows = await session.async_list_history(
+            "20261025", page_size=50, device_sn=SYNTHETIC.camera_sn
+        )
+        assert [r.record_id for r in rows] == [day + 2]
         assert fake.history_queries[0]["count"] == 50
-        assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+        assert all("device_info" not in q for q in fake.history_queries)
     finally:
         await session.async_close()
         fake.stop()
+
+
+#: Every catalogued sensor model (the kind whose list the app's sensor screens ask by name).
+_SENSOR_MODELS = sorted(code for code, m in MODELS.items() if m.kind is DeviceKind.SENSOR)
+assert _SENSOR_MODELS
+
+
+#: One catalogued model per kind, and the keypad, which the app files under "Sensor".
+_ONE_PER_KIND = sorted(
+    {*{m.kind: code for code, m in sorted(MODELS.items(), reverse=True)}.values(), "T8960"}
+)
+
+
+@pytest.mark.parametrize("code", _ONE_PER_KIND)
+def test_only_a_sensor_s_10017_query_names_the_device(code: str) -> None:
+    """As the eufy app's screens: a sensor's list names the sensor in ``device_info``
+    under 10017; every other kind's list (a camera, a doorbell, a lock, a keypad) is
+    station-wide, and so is every 10011 query and a serial the catalogue does not know."""
+    sn = code + SYNTHETIC.camera_sn[5:]
+    sensor = MODELS[code].kind is DeviceKind.SENSOR
+    assert _queried_device(DB_QUERY_LOCAL_EVENTS, sn) == (sn if sensor else None)
+    assert _queried_device(DB_QUERY_HISTORY, sn) is None
+    assert _queried_device(DB_QUERY_LOCAL_EVENTS, None) is None
+
+
+def test_a_serial_outside_the_catalogue_is_asked_station_wide() -> None:
+    assert "TZZZZ" not in MODELS
+    assert _queried_device(DB_QUERY_LOCAL_EVENTS, "TZZZZ" + SYNTHETIC.camera_sn[5:]) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "queries", "kept"),
+    [("ignore", 2, [2, 1]), ("filter", 1, [2, 1]), ("none", 1, [])],
+)
+async def test_a_sensor_s_history_on_a_10017_station_names_the_sensor(
+    answer: Literal["ignore", "filter", "none"], queries: int, kept: list[int]
+) -> None:
+    """A sensor's list names the sensor in each 10017 query (``device_info``), as the
+    eufy app's sensor screens ask, and still keeps only the sensor's rows of the answer:
+    a station that ignores the field pages every device's rows, one that filters answers
+    the sensor's in one page, and one that answers nothing gives no rows."""
+    fake = FakeStation(serial=LOCAL_STATION_SN, local_events_device_query=answer)
+    sensor = _SENSOR_MODELS[0] + SYNTHETIC.camera_sn[5:]
+    day = 20261025 * HISTORY_RECORD_COUNTER
+    stamp = "2026-10-25 12:"  # hygiene: ok
+    fake.rows = [
+        {
+            "record_id": day + 30 + n,
+            "device_sn": SYNTHETIC.camera_sn,
+            "start_time": f"{stamp}{n:02d}:30",
+        }
+        for n in range(25)
+    ] + [
+        {"record_id": day + n, "device_sn": sensor, "start_time": f"{stamp}00:{n:02d}"}
+        for n in (2, 1)
+    ]
+    await fake.start()
+    session = StationSession(
+        fake.serial, Provider(fake), host="127.0.0.1", port=fake.discovery_port
+    )
+    try:
+        rows = await session.async_list_history("20261025", device_sn=sensor)
+    finally:
+        await session.async_close()
+        fake.stop()
+    assert [r.record_id - day for r in rows] == kept
+    assert len(fake.history_queries) == queries
+    assert all(q["device_info"] == [{"device_sn": sensor}] for q in fake.history_queries)
 
 
 async def test_native_recording_rejects_unparsable_cipher_before_wire_send() -> None:

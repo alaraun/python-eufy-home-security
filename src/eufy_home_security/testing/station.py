@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -640,9 +640,11 @@ class FakeStation:
     local_events_up_to_cursor: bool = False
     """A 10017 page lists the rows up to its ``start_time`` cursor, not only those
     before it (which reading the station follows is unobserved on hardware)."""
-    local_events_by_device: bool = False
-    """A 10017 page lists only the rows of the devices its ``device_info`` names, as a
-    HomeBase 2 answers (verification log); off, it ignores the field."""
+    local_events_device_query: Literal["ignore", "filter", "none"] = "ignore"
+    """How a 10017 page answers a query whose ``device_info`` names devices (the library
+    names a sensor's, as the eufy app's sensor screens do): ``"ignore"`` lists every
+    device's rows, ``"filter"`` only the named devices' rows (as a HomeBase 2 answers,
+    verification log), ``"none"`` no rows at all."""
     event_summaries: dict[str, dict[str, Any]] = field(default_factory=dict)
     """The event-count (10013) item ``payload`` by device serial, as the T8170 answers:
     ``{"event_count": 11, "crop_hb3_path": "…_snapshot.jpg", "crop_cloud_path": ""}``."""
@@ -1811,21 +1813,23 @@ class FakeStation:
         their ``start_time`` when the ``record_id`` carries no day, as on a HomeBase 2),
         newest first, at most ``count``, older than the ``start_time`` cursor
         (``YYYYMMDDHHMMSS``; or up to it, :attr:`local_events_up_to_cursor`) when it
-        is not ``"0"`` (with :attr:`local_events_by_device`, only the rows of the devices
-        ``device_info`` names). The reply is shaped like a 10011 page naming the verb, the
-        shape a HomeBase 2 answers in (verification log)."""
+        is not ``"0"`` (a query naming devices in ``device_info`` is answered as
+        :attr:`local_events_device_query` says). The reply is shaped like a 10011 page
+        naming the verb, the shape a HomeBase 2 answers in (verification log)."""
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
         day = str(query.get("start_date", ""))
         cursor = str(query.get("start_time") or "0")
-        devices = query.get("device_info") if self.local_events_by_device else None
+        devices = query.get("device_info")
         named = {d.get("device_sn") for d in devices or () if isinstance(d, dict)}
+        answer = self.local_events_device_query if named else "ignore"
         rows = sorted(
             (
                 row
                 for row in self._history_rows()
                 if _local_event_day(row) in (None, day)
-                and (not named or row.get("device_sn") in named)
+                and answer != "none"
+                and (answer == "ignore" or row.get("device_sn") in named)
             ),
             key=lambda row: _record_id(row) or 0,
             reverse=True,

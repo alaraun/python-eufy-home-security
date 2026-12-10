@@ -2305,14 +2305,17 @@ A "refresh image" button per camera calls `async_camera_image(device_sn, <the ch
 HD or thumbnail source>)` and never `LIVE` unless the live option is on. A press costs
 one history listing per day back to the camera's newest recording, then one still fetch
 or one playback; on a standalone camera a thumbnail press is its event-count query and
-one still fetch instead, with no history listing. On a station listing with verb 10017
-(a HomeBase 2 and every other station outside the HomeBase 3 family, standalone cameras
-excluded) each day's query names the camera, so the station sends only that camera's
-rows: measured on a HomeBase 2, where a two-day scan took 3 pages / 5.5 s this way
-against 11 pages / 13.5 s station-wide ([hardware
-verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011)),
-and declared from the app for the other stations. On the HomeBase 3 family (10011) the
-query carries no camera and pages every camera's rows of the day.
+one still fetch instead, with no history listing. Each day's query asks the station for
+every device's rows and the library picks the camera's, as the eufy app's camera screens
+do, on every station (verb 10011 on the app's HomeBase 3 group: the T8030, T8025,
+T8040 MindBase, T8N00, T9000 and T7000 NVR E5; 10017 on every other hub: a HomeBase 2, a
+Wi-Fi Bridge & Doorbell Chime, a MiniBase Chime). Rows come newest first,
+so the page holding the camera's newest usable row is the last one asked; only pages of
+other devices' newer rows before it cost more. A day without a usable row of the camera
+is read whole, and on a busy hub that costs more pages: on a HomeBase 2 a two-day scan
+took 11 pages / 13.5 s station-wide against 3 pages / 5.5 s with a camera filter
+(`device_info`), which the app's camera screens do not send ([hardware
+verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011)).
 
 **Decoding a keyframe to JPEG stays in the integration** (Home Assistant ships ffmpeg;
 the library has no native dependencies). Pipe `data` into ffmpeg with the image's codec
@@ -2335,7 +2338,7 @@ image.
   `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
   per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
   event history and stills*); the verb the app sends it and every station outside the
-  HomeBase 3 family, 10017 (`history_query_verb`), is declared from the app, answered by
+  HomeBase 3 group, 10017 (`history_query_verb`), is declared from the app, answered by
   a HomeBase 2 and not observed on a standalone camera. An unanswered 10017 query ends
   after one resend with `DeviceTimeoutError`, a reply without rows ends the listing
   empty; `THUMBNAIL` stays a standalone camera's only still until a log shows 10017
@@ -2860,7 +2863,7 @@ that does not keeps the cut.
   device_sn=None, timeout=None)` asks the station for that row on every station, a
   HomeBase 2 included (its ids carry no day: the ref carries the station day and the
   row's start time), and returns it with the same `ref`. A station paged by record id
-  (the HomeBase 3 family) gets one query and the row is matched by id and camera; a
+  (the HomeBase 3 group, verb 10011) gets one query and the row is matched by id and camera; a
   station paged by start time (a HomeBase 2) gets one query from the second after the
   row's start, and a second one from its start only when the first page is full and
   holds no older row; there the start time must match too. No query is resent;

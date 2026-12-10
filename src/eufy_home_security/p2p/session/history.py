@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from typing import cast
 
+from ...devices.types import DeviceKind, model_for_serial
 from ...events import HistoryRecord
 from ...exceptions import DeviceTimeoutError, RecordingRefError, RecordNotFoundError
 from ...recordings import RecordingRef, encode_ref, issue_ref, row_started
@@ -67,8 +68,10 @@ class HistoryQueries:
     ) -> list[tuple[date, HistoryRecord]]:
         """See :meth:`StationSession.async_list_history_by_day`."""
         verb = history_query_verb(self._core.serial)
-        # A camera's own list is filtered at the station (device_info), as the app does.
-        native_device_sn = device_sn if verb == DB_QUERY_LOCAL_EVENTS else None
+        named = _queried_device(verb, device_sn)
+        if device_sn is not None:
+            # The device's rows are picked here, whether or not the query names it.
+            keep = _of_device(device_sn, keep)
         if page_size is None:
             page_size = HISTORY_PAGE_SIZE if verb == DB_QUERY_HISTORY else HISTORY_LOCAL_PAGE_SIZE
         if page_size < 2:
@@ -93,7 +96,7 @@ class HistoryQueries:
                 start_id=before if day == cursor_day else None,
                 keep=keep,
                 stop=stop,
-                device_sn=native_device_sn,
+                device_sn=named,
                 page_size=page_size,
                 timeout=timeout,
             )
@@ -143,7 +146,6 @@ class HistoryQueries:
                 timeout,
                 verb=DB_QUERY_LOCAL_EVENTS,
                 start_time=cursor,
-                device_sn=ref.device_sn,
             )
             for row in page:
                 if (row.record_id, row.device_sn, row_started(row)) == names:
@@ -329,6 +331,24 @@ class HistoryQueries:
                     send, match, timeout=timeout, label="history query", send_only_under_lock=True
                 )
         return cast(tuple[list[HistoryRecord], int | None], result)
+
+
+def _queried_device(verb: int, device_sn: str | None) -> str | None:
+    """The device a history query names in ``device_info``: a sensor's own list under
+    ``DB_QUERY_LOCAL_EVENTS``, as the app's sensor screens ask **[declared: app]**. A
+    camera's list (and any other device's, or a serial the catalogue does not know) asks
+    station-wide, as the app's camera screens do; ``DB_QUERY_HISTORY`` names no device."""
+    if device_sn is None or verb != DB_QUERY_LOCAL_EVENTS:
+        return None
+    model = model_for_serial(device_sn)
+    return device_sn if model is not None and model.kind is DeviceKind.SENSOR else None
+
+
+def _of_device(
+    device_sn: str, keep: Callable[[HistoryRecord], bool] | None
+) -> Callable[[HistoryRecord], bool]:
+    """``keep`` narrowed to the rows of ``device_sn``."""
+    return lambda row: row.device_sn == device_sn and (keep is None or keep(row))
 
 
 def _record_day(record_id: int) -> date:

@@ -2495,17 +2495,18 @@ class StationSession:
         once a page holds a row ``stop`` accepts (one older than wanted), that page is
         the last one asked, of its day and of the window.
 
-        ``device_sn`` (a camera) filters a ``DB_QUERY_LOCAL_EVENTS`` (10017) query at
-        the station with ``device_info``, as the eufy app does **[declared: app]**,
-        measured on a HomeBase 2; ``keep`` still filters the rows, and a
-        ``DB_QUERY_HISTORY`` (10011) query stays station-wide.
+        ``device_sn`` keeps only that device's rows, picked here from the station's
+        answer, and ``count`` then counts them. A camera's list asks for every device's
+        rows of the day (no ``device_info``), as the eufy app's camera screens do; under
+        ``DB_QUERY_LOCAL_EVENTS`` a sensor's list names the sensor in ``device_info``,
+        as its sensor screens do **[declared: app]** (the kind from the model catalogue).
 
         Uses the verb the app sends this station's model
         (:func:`~..messages.history_query_verb`) the way the app does: one day at a
         time (``start_date`` = the day, ``end_date`` = the next day), paging with
         ``count`` = ``page_size`` (None: :data:`~.history.HISTORY_PAGE_SIZE`, or
         :data:`~.history.HISTORY_LOCAL_PAGE_SIZE` under ``DB_QUERY_LOCAL_EVENTS``) until a
-        page comes back short. Under ``DB_QUERY_HISTORY`` (10011, the HomeBase 3 family)
+        page comes back short. Under ``DB_QUERY_HISTORY`` (10011, the HomeBase 3 group)
         the cursor is ``start_id`` = the previous page's oldest ``record_id``; under
         ``DB_QUERY_LOCAL_EVENTS`` (10017, every other station, **[declared: app]**,
         verified on a HomeBase 2) it is ``start_time`` = the previous page's oldest
@@ -2593,7 +2594,8 @@ class StationSession:
         ``record_id``, camera and start time: the second page is asked only when the
         first is full, lacks the row and holds no row that started before it. That
         finds the row whether the station lists the rows before the cursor or up to
-        it, unless a full page of rows that started in its own second comes before it.
+        it, unless a full page of rows of any device that started in its own second
+        comes before it (the queries name no device).
 
         Raises :class:`RecordingRefError`, before sending, under
         ``DB_QUERY_LOCAL_EVENTS`` for a ref without a start time;

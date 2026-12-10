@@ -45,6 +45,7 @@ from eufy_home_security.p2p.media import VideoCodec, VideoVariant
 from eufy_home_security.p2p.messages import HISTORY_RECORD_COUNTER
 from eufy_home_security.p2p.mpegts import TS_PACKET_LEN
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
+from eufy_home_security.p2p.session.history import HISTORY_LOCAL_PAGE_SIZE
 from eufy_home_security.recordings import (
     DetectionRecording,
     DetectionRecordingState,
@@ -537,8 +538,8 @@ async def test_a_homebase_2_pages_its_sequential_ids_by_their_station_day(
         asked_first = _asked(fake)
         second = await hb2.async_list_recordings_page(sn, days=2, limit=3, cursor=first.next_cursor)
         assert fake.history_queries
-        assert all(q["device_info"] == [{"device_sn": sn}] for q in fake.history_queries), (
-            "both pages must filter at the station for this camera"
+        assert all("device_info" not in q for q in fake.history_queries), (
+            "both pages ask the station for every device; the camera's rows are picked here"
         )
     finally:
         await hb2.async_close()
@@ -595,13 +596,13 @@ async def test_a_homebase_2_recording_is_found_by_its_ref_with_one_query_of_its_
         assert row.ref is not None
         found = await hb2.async_history_record_by_ref(row.ref)
         assert (found, found.ref) == (row, row.ref)
-        assert fake.history_queries[-1]["device_info"] == [{"device_sn": row.device_sn}]
+        assert "device_info" not in fake.history_queries[-1]
         listed_day = today if row.record_id > 5 else today - timedelta(days=1)
         assert _asked(fake) == [_day(listed_day)]
     fake.history_queries.clear()
     camera_rows = await hb2.async_list_recordings(OTHER_SN)
     assert fake.history_queries
-    assert all(q["device_info"] == [{"device_sn": OTHER_SN}] for q in fake.history_queries)
+    assert all("device_info" not in q for q in fake.history_queries)
     assert camera_rows[0].ref == page.rows[1].ref
     found = await hb2.async_history_record_by_ref(camera_rows[0].ref or "", device_sn=OTHER_SN)
     assert found == camera_rows[0]
@@ -1009,21 +1010,29 @@ async def test_a_10011_station_does_not_offer_native_dat_clips(
     assert [r.record_id for r in page.rows] == [rows[0].record_id]
 
 
-async def test_local_events_station_filters_camera(
+async def test_a_local_events_camera_list_asks_station_wide_and_keeps_the_camera_s_rows(
     hb2: Station, fake: FakeStation, today: datetime
 ) -> None:
+    fake.local_events_device_query = "none"
     fake.rows = [
+        {
+            "record_id": 47052,
+            "device_sn": OTHER_SN,
+            "start_time": today.strftime(FORMAT),
+            "storage_path": "/media/mmcblk0p1/Camera06/20310203112234.dat",
+            "frame_num": 6,
+        },
         {
             "record_id": 47051,
             "device_sn": SYNTHETIC.camera_sn,
             "start_time": today.strftime(FORMAT),
             "storage_path": "/media/mmcblk0p1/Camera05/20310203112233.dat",
             "frame_num": 6,
-        }
+        },
     ]
     rows = await hb2.async_list_recordings(SYNTHETIC.camera_sn, days=1)
     assert [r.record_id for r in rows] == [47051]
-    assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+    assert "device_info" not in fake.history_queries[0]
 
 
 # ── the recording of a detection ─────────────────────────────────────────────
@@ -1240,9 +1249,30 @@ async def test_a_homebase_2_detection_finds_its_recording_through_paged_history(
     assert found.record is not None
     assert (found.record.record_id, found.record.video_path) == (99, path)
     assert len(fake.history_queries) > 1
-    assert all(
-        q["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}] for q in fake.history_queries
-    )
+    assert all("device_info" not in q for q in fake.history_queries)
+
+
+async def test_a_homebase_2_detection_stops_at_another_camera_s_older_row(
+    hb2: Station, fake: FakeStation, today: datetime
+) -> None:
+    """The queries ask for every device's rows, newest first: a page holding another
+    camera's row older than the search is the last one asked, though the camera's own
+    older rows lie on the next page."""
+    event = _whole(today, 600)
+    path = "/media/mmcblk0p1/Camera00/20260916120000.dat"  # hygiene: ok
+    before = event - timedelta(seconds=RECORDING_MATCH_GIVE_UP + 60)
+    fake.rows = [
+        _at(event + timedelta(seconds=1), SYNTHETIC.camera_sn, 200, storage_path=path),
+        *(
+            _at(before - timedelta(seconds=n), OTHER_SN, 199 - n)
+            for n in range(HISTORY_LOCAL_PAGE_SIZE - 1)
+        ),
+        *(_at(before - timedelta(seconds=60 + n), SYNTHETIC.camera_sn, 150 - n) for n in range(5)),
+    ]
+    found = await hb2.async_recording_for_detection(_detection(event, station_sn=HB2_SN))
+    assert found.record is not None
+    assert found.record.record_id == 200
+    assert len(fake.history_queries) == 1
 
 
 async def test_a_detection_naming_its_record_id_is_looked_up_by_it(
