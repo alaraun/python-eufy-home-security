@@ -68,6 +68,7 @@ from eufy_home_security.devices.radar_zones import encode_rows
 from eufy_home_security.devices.recipes import (
     BARE_OPEN_KEY_LEN,
     MAX_PRESET_SLOTS,
+    MAX_ZOOM,
     PARENT_CONNECT_TYPES,
     ConnectType,
     PanTilt,
@@ -4710,8 +4711,9 @@ async def test_concurrent_multi_camera_opens_share_one_parameter_read(
     hub = Station(station.device, station.session, sub_devices=[camera])
     views: list[LensView] = []
 
-    async def record_open(channel: int, **kwargs: Any) -> None:
+    async def record_open(channel: int, **kwargs: Any) -> SimpleNamespace:
         views.append(kwargs["live_view"].view)
+        return SimpleNamespace(closed=False)
 
     monkeypatch.setattr(station.session, "async_open_live", record_open)
     await asyncio.gather(*(hub.async_open_live(camera.device_sn) for _ in range(2)))
@@ -6133,9 +6135,10 @@ async def test_set_zoom_out_of_range_sends_nothing(
     assert fake.zoom_writes == []
 
 
-async def test_set_zoom_unsupported(station: Station, fake: FakeStation) -> None:
+@pytest.mark.parametrize("zoom", [2, 13])
+async def test_set_zoom_unsupported(station: Station, fake: FakeStation, zoom: float) -> None:
     with pytest.raises(UnsupportedError, match="has no picture zoom"):
-        await station.async_set_zoom(SYNTHETIC.camera_sn, 2)
+        await station.async_set_zoom(SYNTHETIC.camera_sn, zoom)
     assert fake.zoom_writes == []
 
 
@@ -6187,6 +6190,303 @@ async def test_set_zoom_refused_in_dual_view(
     with pytest.raises(UnsupportedError, match="dual view"):
         await standalone_station.async_set_zoom("T8170P2000054321", 2)
     assert fake.zoom_writes == []
+
+
+async def _paired(fake: FakeStation, camera: CloudDevice) -> Station:
+    """A T8030 with ``camera`` paired on its channel, relayed only under that subheader
+    channel."""
+    assert camera.channel is not None
+    fake.params[camera.channel] = fake.params.pop(0)
+    fake.relayed_channels = {camera.channel}
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
+    )
+    st = Station(STATION, session, sub_devices=[camera])
+    await st.async_update()
+    return st
+
+
+@pytest.mark.parametrize("view_mode", ["12", "0"])
+async def test_a_camera_whose_app_data_does_not_gate_zoom_zooms_in_dual_view(
+    fake: FakeStation, view_mode: str
+) -> None:
+    """A T8172 behind a HomeBase: its thing description and player config tie zoom to no
+    view mode, so the app offers it in dual view (6243 = 12) too."""
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8172P2000054321", device_type=89)
+    fake.params[0][6243] = view_mode
+    st = await _paired(fake, camera)
+    try:
+        await st.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == [3]
+        await _until(lambda: st.zoom(camera.device_sn) == 3.0)
+    finally:
+        await st.async_close()
+
+
+async def test_a_paired_camera_whose_app_data_gates_zoom_is_refused_in_dual_view(
+    fake: FakeStation,
+) -> None:
+    """A paired T8170 in dual view: its data ties zoom to single view, nothing is sent."""
+    fake.params[0][6243] = "12"
+    st = await _paired(fake, PAIRED_PTZ)
+    try:
+        with pytest.raises(UnsupportedError, match="dual view"):
+            await st.async_set_zoom(PAIRED_PTZ.device_sn, 3)
+        assert fake.zoom_writes == []
+    finally:
+        await st.async_close()
+
+
+@pytest.mark.parametrize(
+    ("code", "view_mode", "refusal"),
+    [
+        # the product's own read rule: an empty 6243 is dual on a T8170, single on a T8425
+        ("T8170", "", "dual view"),
+        ("T8425", "", None),
+        ("T8425", "12", "dual view"),
+        ("T8425", "0", None),
+        # a value the read rule cannot place
+        ("T8170", "7", "cannot read"),
+        # a view_mode without a read rule reads as not dual, a reported 6243 = 12 too
+        ("T8416", "12", None),
+        ("T8416", "0", None),
+    ],
+)
+async def test_the_dual_view_gate_reads_the_products_view_mode_setting(
+    fake: FakeStation, code: str, view_mode: str, refusal: str | None
+) -> None:
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn=f"{code}P2000054321")
+    fake.params[0][6243] = view_mode
+    st = await _paired(fake, camera)
+    try:
+        if refusal is None:
+            await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == [3]
+        else:
+            with pytest.raises(UnsupportedError, match=refusal):
+                await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == []
+    finally:
+        await st.async_close()
+
+
+@pytest.mark.parametrize(("view_mode", "refused"), [("12", True), ("0", False)])
+async def test_a_camera_without_the_products_data_keeps_zoom_to_single_view(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, view_mode: str, refused: bool
+) -> None:
+    """A product with no view gate recorded and no data offering dual view: 6243 = 12 is
+    refused."""
+    monkeypatch.setattr(station_ptz, "zooms_in_dual_view", lambda _code: False)
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8172P2000054321", device_type=89)
+    fake.params[0][6243] = view_mode
+    st = await _paired(fake, camera)
+    try:
+        if refused:
+            with pytest.raises(UnsupportedError, match="dual view"):
+                await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == []
+        else:
+            await st.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == [3]
+    finally:
+        await st.async_close()
+
+
+def test_a_zoom_gated_on_a_view_mode_without_a_read_rule_keeps_its_grade(
+    station: Station,
+) -> None:
+    """The T8416's view_mode has no read rule: the view gate leaves its zoom grade, the
+    handler's, as it is."""
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8416P2000054321")
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    grade = hub.ptz_support(camera.device_sn, Capability.PTZ_ZOOM)
+    assert grade.support is Support.DECLARED
+    assert grade.source.startswith("the T8416 handler's set_picture_zoom")
+
+
+async def test_an_unreported_view_mode_is_not_dual(fake: FakeStation) -> None:
+    """As in the app: a gated camera that has not reported its view mode zooms."""
+    fake.params[0].pop(6243, None)
+    st = await _paired(fake, PAIRED_PTZ)
+    try:
+        await st.async_set_zoom(PAIRED_PTZ.device_sn, 3)
+        assert fake.zoom_writes == [3]
+    finally:
+        await st.async_close()
+
+
+@pytest.mark.parametrize(
+    ("lens_list", "lens_view", "refused"),
+    [
+        (_LENS_LIST, LensView.MAIN, True),
+        (_LENS_LIST, LensView.SUB, False),
+        (_LENS_LIST, LensView.STACKED, False),
+        (_LENS_LIST, LensView.PIP, False),
+        # no lens listed: the lens rule does not apply
+        (None, LensView.MAIN, False),
+    ],
+)
+async def test_a_camera_listing_lenses_zooms_in_no_view_of_its_fixed_lens_alone(
+    station: Station,
+    fake: FakeStation,
+    lens_list: str | None,
+    lens_view: LensView,
+    refused: bool,
+) -> None:
+    camera = _two_lens_camera(lens_list)
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    async with await hub.async_open_live(camera.device_sn, lens_view=lens_view) as stream:
+        await anext(aiter(stream))
+        if refused:
+            with pytest.raises(UnsupportedError, match="fixed lens alone"):
+                await hub.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == []
+        else:
+            await hub.async_set_zoom(camera.device_sn, 3)
+            assert fake.zoom_writes == [3]
+
+
+async def test_a_later_view_closed_first_leaves_the_fixed_lens_view_in_force(
+    station: Station, fake: FakeStation
+) -> None:
+    """Two views on one channel: closing the later stacked view leaves the fixed lens's
+    view open, and the camera still gets no zoom."""
+    camera = _two_lens_camera()
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    async with await hub.async_open_live(camera.device_sn, lens_view=LensView.SUB) as stream:
+        await anext(aiter(stream))
+    async with await hub.async_open_live(camera.device_sn, lens_view=LensView.MAIN) as main:
+        await anext(aiter(main))
+        stacked = await hub.async_open_live(camera.device_sn, lens_view=LensView.STACKED)
+        assert [v[2] for v in hub._open_views[3]] == [LensView.MAIN, LensView.STACKED]
+        await hub.async_set_zoom(camera.device_sn, 2)
+        await stacked.aclose()
+        with pytest.raises(UnsupportedError, match="fixed lens alone"):
+            await hub.async_set_zoom(camera.device_sn, 3)
+    assert fake.zoom_writes == [2]
+
+
+@pytest.mark.parametrize(
+    ("sent", "refused"),
+    [((LensView.MAIN, LensView.STACKED), False), ((LensView.STACKED, LensView.MAIN), True)],
+)
+async def test_the_view_sent_last_counts_when_opens_complete_out_of_order(
+    station: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    sent: tuple[LensView, LensView],
+    refused: bool,
+) -> None:
+    """Two opens on one channel whose replies come back in reverse order: the layout of
+    the open sent last decides the lens rule."""
+    camera = _two_lens_camera()
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    entered = {view: asyncio.Event() for view in sent}
+    release = {view: asyncio.Event() for view in sent}
+
+    async def held_open(_channel: int, *, live_view: Any, **_kwargs: Any) -> SimpleNamespace:
+        entered[live_view.view].set()
+        await release[live_view.view].wait()
+        return SimpleNamespace(closed=False)
+
+    monkeypatch.setattr(hub.session, "async_open_live", held_open)
+    async with asyncio.timeout(5):
+        tasks = []
+        for view in sent:
+            tasks.append(asyncio.create_task(hub.async_open_live(camera.device_sn, lens_view=view)))
+            await entered[view].wait()
+        for view, task in zip(reversed(sent), reversed(tasks), strict=True):
+            release[view].set()
+            await task
+    if refused:
+        with pytest.raises(UnsupportedError, match="fixed lens alone"):
+            await hub.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == []
+    else:
+        await hub.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == [3]
+
+
+async def test_the_lens_rule_refuses_nothing_without_an_open_view(
+    station: Station, fake: FakeStation
+) -> None:
+    """With no live view open, or after the fixed lens's view closed, the camera zooms."""
+    camera = _two_lens_camera()
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    await hub.async_set_zoom(camera.device_sn, 2)
+    async with await hub.async_open_live(camera.device_sn, lens_view=LensView.MAIN) as stream:
+        await anext(aiter(stream))
+    await hub.async_set_zoom(camera.device_sn, 3)
+    assert fake.zoom_writes == [2, 3]
+
+
+@pytest.mark.parametrize(
+    ("code", "levels", "top"),
+    [
+        # the app's levels cap the zoom
+        ("T8172", (1, 3), 3.0),
+        ("T8180", (1, 3, 5), 5.0),
+        # verified on hardware over 1-12
+        ("T8170", (1, 3), MAX_ZOOM),
+        # on a T8170 serial, but another product: the app's levels
+        ("T8170E", (1, 3), 3.0),
+        # no zoom declared
+        ("T8410", (), MAX_ZOOM),
+    ],
+)
+def test_the_zoom_levels_and_the_largest_zoom(
+    station: Station, code: str, levels: tuple[int, ...], top: float
+) -> None:
+    camera = dataclasses.replace(
+        PAIRED_PTZ, device_sn=f"{code[:5]}P2000054321", raw={"device_new_pn": code}
+    )
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    assert hub.zoom_levels(camera.device_sn) == levels
+    assert hub.max_zoom(camera.device_sn) == top
+
+
+@pytest.mark.parametrize(
+    ("support", "top"), [(Support.VERIFIED, MAX_ZOOM), (Support.DECLARED, 3.0)]
+)
+def test_only_a_verified_zoom_grade_lifts_the_app_levels(
+    station: Station, monkeypatch: pytest.MonkeyPatch, support: Support, top: float
+) -> None:
+    camera = dataclasses.replace(PAIRED_PTZ, raw={"device_new_pn": "T8170"})
+    hub = Station(station.device, station.session, sub_devices=[camera])
+    monkeypatch.setattr(hub, "ptz_support", lambda *_: Evidence(support, "profile"))
+    assert hub.max_zoom(camera.device_sn) == top
+
+
+async def test_a_t8170e_zooms_up_to_its_app_levels_only(fake: FakeStation) -> None:
+    """A T8170E shares the T8170's serial prefix, not its verified 1-12 range."""
+    camera = dataclasses.replace(PAIRED_PTZ, raw={"device_new_pn": "T8170E"})
+    st = await _paired(fake, camera)
+    try:
+        assert st.ptz_support(camera.device_sn, Capability.PTZ_ZOOM).support is (Support.VERIFIED)
+        with pytest.raises(ValueError, match=r"1\.\.3 for this model"):
+            await st.async_set_zoom(camera.device_sn, 4)
+        assert fake.zoom_writes == []
+    finally:
+        await st.async_close()
+
+
+async def test_a_zoom_above_the_models_levels_sends_nothing(fake: FakeStation) -> None:
+    camera = dataclasses.replace(PAIRED_PTZ, device_sn="T8172P2000054321", device_type=89)
+    st = await _paired(fake, camera)
+    try:
+        for zoom in (3.5, 13):
+            with pytest.raises(ValueError, match=r"1\.\.3 for this model"):
+                await st.async_set_zoom(camera.device_sn, zoom)
+        assert fake.zoom_writes == []
+        await st.async_set_zoom(camera.device_sn, 1)
+        await st.async_set_zoom(camera.device_sn, 3)
+        assert fake.zoom_writes == [1, 3]
+    finally:
+        await st.async_close()
 
 
 async def test_pan_tilt_unsupported(station: Station, fake: FakeStation) -> None:

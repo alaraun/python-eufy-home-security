@@ -8,6 +8,7 @@ import dataclasses
 import json
 import struct
 import threading
+import types
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -374,3 +375,58 @@ async def test_the_asked_lens_view_reaches_the_live_calls_open(
     assert json.loads(body)["payload"]["chn_list"] == [
         {"cameraType": 0, "chn": 3, "index": 0, "sensor": 1}
     ]
+
+
+@pytest.mark.parametrize(
+    ("asked", "recorded"), [(None, LensView.MAIN), (LensView.SUB, LensView.SUB)]
+)
+async def test_a_live_call_records_the_layout_its_open_sent(
+    server: FakeRtcServer, asked: LensView | None, recorded: LensView
+) -> None:
+    """The zoom's lens rule reads the layout of a live call's open (the main lens when
+    none is asked) while the call runs, and nothing after it ends."""
+    station, channel = hub(server), DOORBELL.channel
+    assert channel is not None
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DOORBELL.device_sn, lens_view=asked)
+        assert station._open_lens_view(channel) is recorded
+        await stream.aclose()
+        assert station._open_lens_view(channel) is None
+        await station.async_close()
+
+
+async def test_live_calls_completing_out_of_order_record_the_layout_sent_last(
+    server: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two live calls on one channel whose opens return in reverse order: the layout of
+    the call opened last is the one in force."""
+    station, channel = hub(server), DOORBELL.channel
+    assert channel is not None
+    assert station._rtc_live is not None
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    calls: list[int] = []
+
+    async def held_open(**_kwargs: Any) -> Any:
+        index = len(calls)
+        calls.append(index)
+        entered[index].set()
+        await release[index].wait()
+        return types.SimpleNamespace(closed=False)
+
+    monkeypatch.setattr(station._rtc_live, "open", held_open)
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(
+            station.async_open_live(DOORBELL.device_sn, lens_view=LensView.SUB)
+        )
+        await entered[0].wait()
+        second = asyncio.create_task(
+            station.async_open_live(DOORBELL.device_sn, lens_view=LensView.MAIN)
+        )
+        await entered[1].wait()
+        release[1].set()
+        await second
+        release[0].set()
+        await first
+        assert station._open_lens_view(channel) is LensView.MAIN
+        await station.async_close()

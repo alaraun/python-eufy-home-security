@@ -3203,7 +3203,8 @@ have, or an empty one, stays a plain `UnsupportedError`.
 | `await station.async_delete_preset(device_sn, preset)` | clear slot `preset` (and its default flag); returns the re-read slots | **wakes it** |
 | `await station.async_preset_picture(device_sn, preset)` | the JPEG the camera stored for that slot, or `None` when it has none | **wakes it**, without moving it |
 | `station.zoom(device_sn)` | the picture zoom as last reported (1.0 = 1x), or `None` before the first report; no I/O | — |
-| `await station.async_set_zoom(device_sn, zoom)` | zoom the picture to `zoom` (`MIN_ZOOM` 1 .. `MAX_ZOOM` 12) about its centre | **wakes it** |
+| `await station.async_set_zoom(device_sn, zoom)` | zoom the picture to `zoom` (`MIN_ZOOM` 1 .. `station.max_zoom(device_sn)`) about its centre | **wakes it** |
+| `station.zoom_levels(device_sn)` / `station.max_zoom(device_sn)` | the zoom levels the eufy app offers (`(1, 3)` for most, `(1, 3, 5)` on a T8180) and the largest zoom `async_set_zoom` accepts; no I/O | — |
 
 **Build entities from the cached slots, never by waking the camera to look.** The
 slots are kept in the session cache, so they are there after a restart; the library
@@ -3464,7 +3465,7 @@ preset and switch presets while it runs:
 #### Zoom
 
 `PTZ_ZOOM` (a profile capability) covers the picture zoom: `async_set_zoom(device_sn,
-zoom)` with `MIN_ZOOM` ≤ `zoom` ≤ `MAX_ZOOM` (1 and 12, exported), and `zoom(device_sn)`,
+zoom)` with `MIN_ZOOM` ≤ `zoom` ≤ `max_zoom(device_sn)`, and `zoom(device_sn)`,
 the zoom the camera last reported. The camera reports it after every write, go-to and
 live open, and the library emits `ZoomChanged(station_sn, device_sn, zoom)` when it
 differs, so the entity follows the camera rather than what was last sent. It works the
@@ -3475,11 +3476,25 @@ same for a standalone T8170 and for one paired to a HomeBase 3.
   is back at 1x. Offer it next to the live view, not as a setting: closing a zoomed
   view and opening it again gives 1x. When the link drops, `zoom()` is set to 1.0 and
   `ZoomChanged` is emitted.
-- **A `number` entity fits** (slider 1–12, step 0.5, unit "×"): the camera honours
-  fractions and reaches the asked zoom within 10 %. Make it available only while the
-  camera is in single view: `async_set_zoom` raises `UnsupportedError` in dual view
-  (param 6243 = 12) and for models without the capability, `ValueError` outside the
-  range, and `DeviceBusyError` during a capture; it sends nothing then. Show
+- **A `number` entity fits** (slider 1 to `station.max_zoom(device_sn)`, step 0.5, unit
+  "×"): the camera honours fractions and reaches the asked zoom within 10 %. The maximum
+  is the largest level the eufy app offers (`station.zoom_levels(device_sn)`: 3x for
+  most models, 5x on a T8180), and 12 on the T8170, whose 1–12 range is verified on
+  hardware (a T8170E, on the same serial prefix, keeps 3x).
+- **Zoom depends on the view.** Where `devices.ptz.zooms_in_dual_view(product_code)` is
+  False (the T8170, T8170E, T8180, T8416 and T8425), make it available only while the
+  camera is in single view (its `view_mode` setting): `async_set_zoom` raises
+  `UnsupportedError` in dual view, and also when the camera reports a view mode the
+  library cannot read. A view mode not yet reported reads as not dual, as in the eufy
+  app; so does the T8416's, whose `view_mode` is write-only: the camera never reports a
+  view mode the library reads, so its zoom is sent in every view, and the zoom entity
+  stays available. Where it is True (the T8172 eufyCam S4, T8172E, T8174, T7100, T8E00
+  and T8E00E) zoom works in dual view too, as in the eufy app. A camera that lists lenses
+  (`station.lenses(device_sn)`) gets no zoom while the live view the integration opened
+  last among those still open shows its fixed lens alone (`lens_view=LensView.MAIN`);
+  the stacked, picture-in-picture and moving-lens views zoom. `async_set_zoom` also
+  raises `UnsupportedError` for models without the capability, `ValueError` outside
+  the range, and `DeviceBusyError` during a capture; it sends nothing then. Show
   `zoom()`, and `None` as unknown, not as 1x.
 - **Crossing 2x changes the stream's picture size.** From 2.5x up a T8170 streams at
   2304×1296 instead of 2880×1616 (at `live_streaming_resolution` 1080p: 1920×1080 →

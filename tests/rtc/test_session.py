@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import pytest
 
-from eufy_home_security._logging import LogThrottle
+from eufy_home_security._logging import LogThrottle, redact_serial
 from eufy_home_security.exceptions import (
     CallRefusedError,
     CommunicationError,
@@ -1942,6 +1942,99 @@ async def test_no_call_after_close_while_a_relogin_waits(
     await asyncio.sleep(0.4)
     assert _calls(fake) == calls
     assert own_tasks(fake) == set()
+
+
+@pytest.mark.parametrize(
+    ("on_cancel", "code"),
+    [(False, 480), (False, 486), (True, 480), (True, 486)],
+    ids=[
+        "before-the-run-resumes-480",
+        "before-the-run-resumes-486",
+        "on-cancel-480",
+        "on-cancel-486",
+    ],
+)
+async def test_a_refusal_that_lands_while_close_cancels_the_restart_is_read(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    handler_errors: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_cancel: bool,
+    code: int,
+) -> None:
+    """The connect steps of a restart end with a refusal after close() cancelled the run
+    that waits on them (before the run resumed, or as the run cancels the steps): the
+    refusal is read, nothing reaches the loop's exception handler."""
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 0.01)
+    session = make_session()
+    await session.start()
+    closing: list[asyncio.Task[None]] = []
+    refusal = CallRefusedError(f"RTC call refused with code {code}", code=code)
+
+    async def refused_as_close_lands(_attempt: Any) -> None:
+        closing.append(asyncio.create_task(session.close()))
+        if on_cancel:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise refusal from None
+        await asyncio.sleep(0)  # close() cancels the run's wait for these steps
+        raise refusal
+
+    monkeypatch.setattr(session, "_connect", refused_as_close_lands)
+    fake.hang_up()
+    await until(lambda: bool(closing))
+    async with asyncio.timeout(5):
+        await closing[0]
+    assert not session.connected
+    gc.collect()
+    await asyncio.sleep(0)
+    assert handler_errors == []
+    assert own_tasks(fake) == set()
+
+
+@pytest.mark.parametrize("site", ["drop-client", "close-attempt"])
+async def test_a_close_that_fails_is_logged_at_debug_not_left_unread(
+    handler_errors: list[dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+) -> None:
+    """A signaling client's or a call's close that fails is not raised; its error is read
+    and logged at DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=session_mod.__name__)
+
+    async def failing_close(*_args: Any) -> None:
+        await asyncio.sleep(0)
+        raise SignalingError("close failed")
+
+    try:
+        if site == "drop-client":
+            login = session_mod._Login()
+            login.client = cast(Any, SimpleNamespace(close=failing_close))
+            await session_mod._drop_client(login)
+            assert login.client is None
+        else:
+            session = RtcSession(rtc_config())
+            monkeypatch.setattr(session, "_close_parts", failing_close)
+            await session._close_attempt(cast(Any, None), keep_login=False)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        asyncio.get_running_loop().set_exception_handler(None)
+    assert handler_errors == []
+    lines = [r for r in caplog.records if "close failed" in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.DEBUG]
+    assert (
+        lines[0]
+        .getMessage()
+        .startswith(
+            "closing the RTC signaling client failed"
+            if site == "drop-client"
+            else f"{redact_serial(rtc_config().station_sn)}: closing the RTC call failed"
+        )
+    )
 
 
 async def test_a_restart_places_one_call_at_a_time(

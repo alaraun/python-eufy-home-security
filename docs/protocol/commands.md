@@ -1553,7 +1553,29 @@ mean 1x **[verified, T8170]**:
   keep 2880×1616.
 - The zoom does not last: a go-to sets the slot's own stored zoom, and a reopened view
   and the idle return are at 1x.
-- The handler's thing description offers it only in single view (6243 = 0).
+- In dual view (6243 = 12) the eufy app offers it only where the product's data does not
+  tie it to the view mode: the thing description's available conditions of
+  `set_picture_zoom` (`view_mode` = Single) and the view-mode property its player
+  configuration names (`player_model_config` `config.switchLandscape`, read as dual
+  when `view_mode` is Dual). The T8170, T8170E, T8180, T8416 and T8425 zoom only in single
+  view; the T7100, T8172, T8172E, T8174, T8E00 and T8E00E in dual view too, with the same
+  command **[declared: eufy app]**. The library follows the same data
+  (`devices.ptz.zoom_view_gate`) and reads `view_mode` through the product's own read
+  rule (an empty 6243 is Dual on a T8170, T8170E and T8180, Single on a T8425) and
+  refuses a value that rule cannot read. A view mode not yet reported reads as not dual,
+  as in the app, and so does one without a read rule: the T8416's `view_mode` is
+  write-only, the camera never reports a view mode the library reads, and its zoom is
+  sent in every view. A product without the data keeps single view.
+- A camera that lists lenses (9240; of the zoom products the T7100, T8E00 and T8E00E
+  declare the list) gets no zoom while its open live view shows the fixed lens alone
+  (stitch mode single, lens 0: `LensView.MAIN`); every other layout zooms, and with no
+  live view open this rule refuses nothing **[declared: eufy app]**. With several views
+  open on the channel, the library reads the one opened last among those still open.
+- The app offers the zoom levels of the player configuration's `config.pictureZoomItems`
+  (the T8180: 1x, 3x, 5x), else 1x and 3x, in every view where it offers zoom
+  **[declared: eufy app]**; `devices.ptz.zoom_levels`. The library accepts up to the
+  largest of them, and 1–12 on the T8170, whose range is verified on hardware (not on
+  the T8170E, which shares its serial prefix).
 - Behind a HomeBase 3 the same command reaches a paired T8170 when subheader byte 2
   names the camera's channel ([p2p-transport.md](p2p-transport.md#subheader)); the camera
   echoes it on that channel and zooms as standalone (`dstZoom` 4 → 3.95x, 8 → about

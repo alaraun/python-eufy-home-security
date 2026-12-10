@@ -4,9 +4,11 @@ command route, against the fake device end."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import struct
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -977,6 +979,38 @@ def test_a_marked_client_idles_the_relogin_interval() -> None:
     """A marked client idles one re-login interval: a sign-in after the idle close begins
     no sooner than the re-login pace allows, and the socket is held no longer."""
     assert live_call_mod.RELOGIN_IDLE == failover_mod.RELOGIN_INTERVAL
+
+
+async def test_a_dropped_client_whose_close_fails_is_logged_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A client the opener lets go closes in a task; a failing close is read and logged at
+    DEBUG, nothing reaches the loop's exception handler."""
+    caplog.set_level(logging.DEBUG, logger=live_call_mod.__name__)
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+
+    async def failing_close() -> None:
+        await asyncio.sleep(0)
+        raise CommunicationError("close failed")
+
+    opener = RtcLiveOpener(rtc_config(), identity)
+    try:
+        opener._drop(cast(SignalingClient, SimpleNamespace(close=failing_close)))
+        await opener.close()
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert seen == []
+    lines = [r for r in caplog.records if "close failed" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [
+        (
+            logging.DEBUG,
+            "closing the RTC live signaling client failed: CommunicationError('close failed')",
+        )
+    ]
 
 
 async def test_close_cancels_a_pending_idle_close(station: FakeRtcServer) -> None:
