@@ -191,6 +191,8 @@ if TYPE_CHECKING:
         UnsupportedConnInitError,
         UnsupportedError,
         VideoEncryptedPictureError,
+        ZoomRefusal,
+        ZoomRefusedError,
     )
     from .identity import StationClaims, entity_unique_id
     from .images import (
@@ -500,6 +502,8 @@ _EXPORTS: dict[str, str] = {
             "UnsupportedConnInitError",
             "UnsupportedError",
             "VideoEncryptedPictureError",
+            "ZoomRefusal",
+            "ZoomRefusedError",
         ),
         "exceptions",
     ),
@@ -836,6 +840,8 @@ __all__ = [
     "VideoEncryptedPictureError",
     "Weekday",
     "ZoomChanged",
+    "ZoomRefusal",
+    "ZoomRefusedError",
     "__version__",
     "async_forget_account",
     "entity_unique_id",

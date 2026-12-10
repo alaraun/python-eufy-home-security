@@ -434,12 +434,16 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   Closing the station (or the client) cancels a live open under way, ends the open
   streams without the live stop (their calls end) and closes the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and
-  `close_live_stream`, as run under the WebRTC player's input (stream type 2,
-  `extValue` 1000, the view's fields, no media key, the station's message id 1 to 255
-  then 1). Which products send both on the live call, and in which form the library
-  builds them, is generated data (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`,
-  `LIVE_STOP_RTC`): where the handler routes either over the data channel, or sends a
-  form the library does not build, the device keeps its `UNKNOWN` grade and its refusal.
+  `close_live_stream`, as run under the WebRTC player's input (stream type 2, `extValue`
+  1000, the view's fields, no media key, the station's message id 1 to 255 then 1). The
+  view is the layout the app's live page opens in for either transport, built as on P2P
+  from the lens list the station holds (every lens stacked when the device lists lenses,
+  else the fixed lens; `lens_view` picks another; [media.md § Multi-camera
+  open](media.md#multi-camera-open-13501003-with-the-view)). Which products send both on
+  the live call, and in which form the library builds them, is generated data
+  (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`): where the handler
+  routes either over the data channel, or sends a form the library does not build, the
+  device keeps its `UNKNOWN` grade and its refusal.
 - **Command route**: each command is an XZYH frame, subheader `01 00 <channel> 00 00 00`,
   sealed under the media key of the device's answer ([Command
   encryption](#command-encryption); a body-less one goes clear), sent as one DATA frame of

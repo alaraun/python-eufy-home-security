@@ -1580,6 +1580,10 @@ mean 1x **[verified, T8170]**:
   (stitch mode single, lens 0: `LensView.MAIN`); every other layout zooms, and with no
   live view open this rule refuses nothing **[declared: eufy app]**. With several views
   open on the channel, the library reads the one opened last among those still open.
+  `Station.zoom_refusal` answers whether the library refuses a zoom now and why, with no
+  I/O (`ZoomRefusal`: no zoom, dual view, an unreadable view mode, the fixed lens
+  alone), from the decision `Station.async_set_zoom` refuses with (`ZoomRefusedError`,
+  same `reason`); nothing is sent then.
 - The app offers the zoom levels of the player configuration's `config.pictureZoomItems`
   (the T8180: 1x, 3x, 5x), else 1x and 3x, in every view where it offers zoom
   **[declared: eufy app]**; `devices.ptz.zoom_levels`. The library accepts up to the

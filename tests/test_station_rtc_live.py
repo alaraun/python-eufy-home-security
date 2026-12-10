@@ -377,6 +377,60 @@ async def test_the_asked_lens_view_reaches_the_live_calls_open(
     ]
 
 
+_LENS_LIST = '[{"type":1,"id":0},{"type":1,"id":1}]'
+
+
+@pytest.mark.parametrize(
+    ("asked", "opened"),
+    [
+        # as on P2P: every listed lens stacked when no layout is asked
+        (None, (LensView.STACKED, 5, [0, 1])),
+        (LensView.MAIN, (LensView.MAIN, 1, [0])),
+        (LensView.PIP, (LensView.PIP, 7, [0, 1])),
+    ],
+)
+async def test_a_live_call_opens_a_camera_listing_lenses_as_the_live_page_does(
+    server: FakeRtcServer,
+    device: FakeLiveDevice,
+    asked: LensView | None,
+    opened: tuple[LensView, int, list[int]],
+) -> None:
+    """A camera that lists lenses opens on a live call in the layout the app's live page
+    picks for every transport (:func:`~..devices.live_view.default_lens_view`), naming
+    each lens the layout shows."""
+    recorded, stitch, sensors = opened
+    params = [{"param_type": 9240, "param_value": _LENS_LIST}]
+    camera = dataclasses.replace(DOORBELL, raw={"params": params})
+    station = hub(server, camera)
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(camera.device_sn, lens_view=asked)
+        assert station._open_lens_view(3) is recorded
+        await stream.aclose()
+        await station.async_close()
+    (body,) = [body for kind, _, body in device.commands if kind == 1350]
+    payload = json.loads(body)["payload"]
+    assert payload["stitch_mode"] == stitch
+    assert [c["sensor"] for c in payload["chn_list"]] == sensors
+
+
+async def test_a_live_call_reads_the_lens_list_the_station_reports(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """A lens list only the station reports (the cloud's copy has none) opens every lens
+    stacked on a live call too."""
+    station = hub(server)
+    station.session.apply_reported_params(3, {9240: _LENS_LIST})
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(DOORBELL.device_sn)
+        assert station._open_lens_view(3) is LensView.STACKED
+        await stream.aclose()
+        await station.async_close()
+    (body,) = [body for kind, _, body in device.commands if kind == 1350]
+    payload = json.loads(body)["payload"]
+    assert payload["stitch_mode"] == 5
+    assert [c["sensor"] for c in payload["chn_list"]] == [0, 1]
+
+
 @pytest.mark.parametrize(
     ("asked", "recorded"), [(None, LensView.MAIN), (LensView.SUB, LensView.SUB)]
 )
