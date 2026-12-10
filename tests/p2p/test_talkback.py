@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -381,3 +382,19 @@ async def test_pacing_keeps_its_clock_through_timer_jitter_and_resyncs_after_a_g
             await speaker.send(b"aac")
             assert now - resumed_at == pytest.approx(interval + lateness)
             await wait_until(lambda: len(station.audio_frames) == 302)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"offered": False}, {"offered": None}, {"format": None}, {"start": None}, {"stop": None}],
+    ids=["not-offered", "availability-unknown", "no-format", "no-start", "no-stop"],
+)
+async def test_unsupported_talkback_descriptor_sends_no_commands(
+    station: _TalkbackStation, changes: dict[str, Any]
+) -> None:
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        descriptor = replace(talkback, **changes)
+        with pytest.raises(UnsupportedError, match="no supported P2P talkback format"):
+            async with broadcast.async_talkback(descriptor):
+                pytest.fail("An unsupported talkback descriptor opened the speaker")
+        assert not station.commands
