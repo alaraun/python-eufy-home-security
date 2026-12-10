@@ -14,10 +14,13 @@ decides between its two forms. Behind a station, where the handler sends an open
 
 A second run gives the handler the app's WebRTC live player input behind each station
 kind, the station's firmware at or above every bound the handler compares
-(``RTC_STATION_FIRMWARE``). Where both its open and its close name the live call's
-command route (``rtcSendRoute`` 1) for every firmware version of the device, and the
-library builds both, the open and the stop are recorded in ``LIVE_OPEN_RTC`` and
-``LIVE_STOP_RTC``. Runs on a maintainer host only; nothing at runtime executes vendor
+(``RTC_STATION_FIRMWARE``). Where the library builds both its open and its close, the
+same for every firmware version of the device, the open and the stop are recorded in
+``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``, and the call each names (``rtcSendRoute``) in
+``LIVE_ROUTE_RTC``; the station's command rule
+(:func:`~eufy_home_security.devices.rtc_routes.command_route`) decides the final route
+from it at runtime. A mark the rule does not take, or a recorded command it does not
+decide, stops the run. Runs on a maintainer host only; nothing at runtime executes vendor
 code.
 
 The table is a Python module, so reading it is an import and never file I/O on the
@@ -57,6 +60,7 @@ from eufy_home_security.devices.recipes import (
     open_live_stream_single,
     open_live_stream_station,
 )
+from eufy_home_security.devices.rtc_routes import HANDLER_MARKS, command_route
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = ROOT / ".work" / "cache" / "things_all"
@@ -83,8 +87,8 @@ RTC_STATION_FIRMWARE = "9.9.9.9"
 """The station firmware of the WebRTC run: at or above every bound a handler compares
 for the live call's route."""
 RTC_MSG_ID = 1
-RTC_ROUTE_MEDIA_CALL = 1
-"""The handler's ``rtcSendRoute`` of the live call's command route."""
+RTC_STREAM_TYPE = 2
+"""The stream type of the WebRTC live player's input."""
 
 
 def rtc_player(channel: int) -> dict[str, Any]:
@@ -227,9 +231,47 @@ def _one(values: list[Any]) -> Any:
     return values[0] if values[0] is not None and len(set(values)) == 1 else None
 
 
-def on_media_call(handler_p2p: Mapping[str, Any]) -> bool:
-    """Whether the handler sends this command on the live call's command route."""
-    return handler_p2p.get("rtcSendRoute") == RTC_ROUTE_MEDIA_CALL
+def route_mark(handler_p2p: Mapping[str, Any]) -> int | None:
+    """The handler's ``rtcSendRoute`` for this command; None when it names none. Raises
+    :class:`ValueError` for a value the route rule does not take."""
+    mark = handler_p2p.get("rtcSendRoute")
+    if mark is None:
+        return None
+    if isinstance(mark, bool) or mark not in HANDLER_MARKS:
+        raise ValueError(f"rtcSendRoute {mark!r}: not a route the rule knows")
+    return int(mark)
+
+
+def _rtc_library(channel: int) -> dict[LiveOpen, dict[str, Any]]:
+    """The opens the library builds for the WebRTC live player."""
+    single = open_live_stream_single(
+        channel=channel, account_id=ACCOUNT, key_hex=None, stream_type=RTC_STREAM_TYPE
+    )
+    return {
+        **{
+            mode: r.as_handler_dict()
+            for mode, r in _nvr_recipes(channel, rtc_player(channel)).items()
+        },
+        LiveOpen.SINGLE_RTC: single.as_handler_dict(),
+    }
+
+
+def check_routes(
+    parent: str, open_p2p: Mapping[str, Any], close_p2p: Mapping[str, Any], marks: tuple[int, int]
+) -> None:
+    """Raise :class:`~eufy_home_security.exceptions.UnsupportedError` when the station
+    command rule does not decide the recorded open or close behind ``parent``."""
+    for p2p, mark in zip((open_p2p, close_p2p), marks, strict=True):
+        sub = p2p.get("subCmd")
+        if sub is None and isinstance(p2p.get("params"), Mapping):
+            sub = p2p["params"].get("cmd")
+        command_route(
+            station_sn=parent,
+            firmware=RTC_STATION_FIRMWARE,
+            cmd=int(p2p["cmd"]),
+            sub_cmd=None if sub is None else int(sub),
+            mark=mark,
+        )
 
 
 def _rtc_requests(serial: str, parents: Mapping[ConnectType, str]) -> list[dict[str, Any]]:
@@ -255,32 +297,36 @@ def _rtc_requests(serial: str, parents: Mapping[ConnectType, str]) -> list[dict[
 
 def generate_rtc(
     tm: ModuleType, cache: Path, code: str, serial: str, ctxs: Mapping[ConnectType, str | None]
-) -> tuple[dict[str, str | None], dict[str, str | None]]:
-    """The open and stop of ``code`` on the live call per station kind, where both go
-    on its command route and the library builds both (see the module docstring)."""
+) -> tuple[dict[str, str | None], dict[str, str | None], dict[str, tuple[int, int]]]:
+    """The open and stop of ``code`` over WebRTC per station kind, where the library
+    builds both, and the call each names (see the module docstring)."""
     parents = {kind: parent for kind, parent in ctxs.items() if parent is not None}
     p2ps = tm.run_handler(tm.handler_file(cache, code), _rtc_requests(serial, parents))
     width = len(parents)
     rows = [p2ps[i * width : (i + 1) * width] for i in range(2 * len(VERSIONS))]
-    library = {
-        mode: recipe.as_handler_dict()
-        for mode, recipe in _nvr_recipes(CHANNEL, rtc_player(CHANNEL)).items()
-    }
+    library = _rtc_library(CHANNEL)
     opens: dict[str, str | None] = {}
     stops: dict[str, str | None] = {}
-    for at, kind in enumerate(parents):
+    marks: dict[str, tuple[int, int]] = {}
+    for at, (kind, parent) in enumerate(parents.items()):
         open_rows = [row[at] for row in rows[: len(VERSIONS)]]
         close_rows = [row[at] for row in rows[len(VERSIONS) :]]
-        if not all(on_media_call(p) for p in (*open_rows, *close_rows)):
+        open_mark = _one([route_mark(p) for p in open_rows])
+        stop_mark = _one([route_mark(p) for p in close_rows])
+        if open_mark is None or stop_mark is None:
             continue
         mode = _one([classify(p, library, over_rtc=True) for p in open_rows])
         stop = _one([classify_stop(p, CHANNEL, over_rtc=True) for p in close_rows])
         if mode is not None and stop is not None:
+            check_routes(parent, open_rows[0], close_rows[0], (open_mark, stop_mark))
             opens[kind.value], stops[kind.value] = mode.value, stop.value
-    return opens, stops
+            marks[kind.value] = (open_mark, stop_mark)
+    return opens, stops, marks
 
 
-def generate(cache: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+def generate(
+    cache: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Per product: the open per connect type, and the stop per station connect type
     where the handler sends an open; then the open and the stop on the live call per
     station kind (:func:`generate_rtc`)."""
@@ -292,6 +338,7 @@ def generate(cache: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any
     stops: dict[str, dict[str, str | None]] = {}
     rtc_opens: dict[str, dict[str, str | None]] = {}
     rtc_stops: dict[str, dict[str, str | None]] = {}
+    rtc_marks: dict[str, dict[str, tuple[int, int]]] = {}
     for code in tm.cached_product_codes(cache):
         if "open_live_stream" not in tm.identifiers(tm.load_td(cache, code), "actions"):
             continue
@@ -333,10 +380,10 @@ def generate(cache: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any
         }
         if behind:
             stops[code] = behind
-        rtc_open, rtc_stop = generate_rtc(tm, cache, code, serial, ctxs)
+        rtc_open, rtc_stop, rtc_mark = generate_rtc(tm, cache, code, serial, ctxs)
         if rtc_open:
-            rtc_opens[code], rtc_stops[code] = rtc_open, rtc_stop
-    return products, stops, rtc_opens, rtc_stops
+            rtc_opens[code], rtc_stops[code], rtc_marks[code] = rtc_open, rtc_stop, rtc_mark
+    return products, stops, rtc_opens, rtc_stops, rtc_marks
 
 
 def _homebase3_views(
@@ -381,11 +428,22 @@ def _table(name: str, rows: Mapping[str, Mapping[str, str | None]]) -> list[str]
     return lines
 
 
+def _marks_table(rows: Mapping[str, Mapping[str, tuple[int, int]]]) -> list[str]:
+    lines = ["LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {"]
+    for code, values in rows.items():
+        lines.append(f"    {json.dumps(code)}: {{")
+        lines.extend(f"        {json.dumps(kind)}: ({a}, {b})," for kind, (a, b) in values.items())
+        lines.append("    },")
+    lines.append("}")
+    return lines
+
+
 def render(
     products: Mapping[str, Mapping[str, str | None]],
     stops: Mapping[str, Mapping[str, str | None]],
     rtc_opens: Mapping[str, Mapping[str, str | None]],
     rtc_stops: Mapping[str, Mapping[str, str | None]],
+    rtc_marks: Mapping[str, Mapping[str, tuple[int, int]]],
 ) -> str:
     """The module text: one line per product and connect type, in table order."""
     lines = [
@@ -394,8 +452,9 @@ def render(
         "reproduces the handler's ``open_live_stream``, or None; and behind a station,",
         "where the handler sends an open, the library stop (``LiveStop`` value) its",
         "``close_live_stream`` is, or None. ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``: per",
-        "product code and station kind, the open and the stop the handler sends on the",
-        'command route of a WebRTC live call, where the library builds both."""',
+        "product code and station kind, the open and the stop the handler sends over",
+        "WebRTC, where the library builds both; ``LIVE_ROUTE_RTC``: the ``rtcSendRoute``",
+        'the handler marks each with (open, stop)."""',
         "",
         "from typing import Final",
         "",
@@ -408,6 +467,8 @@ def render(
         *_table("LIVE_OPEN_RTC", rtc_opens),
         "",
         *_table("LIVE_STOP_RTC", rtc_stops),
+        "",
+        *_marks_table(rtc_marks),
     ]
     return "\n".join(lines) + "\n"
 
