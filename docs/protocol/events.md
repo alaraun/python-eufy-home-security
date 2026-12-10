@@ -73,7 +73,7 @@ The inner object is the same object the backend relays over FCM (long-key form):
 | field | use |
 |---|---|
 | `trigger_time` / `create_time` | **epoch milliseconds**. Use `trigger_time` as the event time, not arrival time. Both decoders take `SecurityEvent.event_time_ms` from them (`trigger_time`, else `create_time`; for a value outside the millisecond range the cloud decoder takes `event_time`, see *Which time* under [De-duplication across channels](#de-duplication-across-channels)). |
-| `unique_id` | a per-occurrence id, identical on the P2P and the FCM copy: `SecurityEvent.unique_id` (printable ASCII, at most 64 characters) and the de-duplication key |
+| `unique_id` | the id of the recording the push belongs to, identical on the P2P and the FCM copy: `SecurityEvent.unique_id` (printable ASCII, at most 64 characters) and the de-duplication key. A HomeBase 3 sends a doorbell press under the `unique_id` (and `record_id`) of the detection that opened the recording, with the press's own `session_id` |
 | `record_id` | the occurrence's event-database row (`SecurityEvent.record_id`; `0` = none): binds the attached records |
 | `device_sn`, `name`, `channel` | the camera. Trust these top-level fields for the event itself. |
 | `file_path` | the event's recording, for the 4K trigger frame ([media.md](media.md)) |
@@ -757,15 +757,36 @@ channels through one `EventDeduplicator` per account before emitting it
 (`EufySecurity(deduplicate=False)` turns this off). The ring outlives session
 reconnects. It holds at most 256 keys, each for one hour.
 
-**Key.** `SecurityEvent.dedupe_key` = `unique:<unique_id>` when the payload carries a
-`unique_id`; else `session:<device_sn>:<session_id>` when it carries a `session_id`;
-else `device_sn:event second:kind`. The last compares the event time in **seconds**,
-because a cloud time without an inner time is whole seconds while P2P `trigger_time` is
-milliseconds. `kind` is `detection` for a camera detection (motion, person, pet,
-vehicle, identified person, stranger) and the `event_type` for anything else, so pushes
-that classify one detection differently (a motion push, then the same detection with a
-face id or as 3102) are one occurrence, while a doorbell press in the same second is
-another.
+**Key.** `kind` is `detection` for a camera detection (motion, person, pet, vehicle,
+identified person, stranger, and a pet camera's dog, lick and poop) and the `event_type`
+for anything else, so pushes that classify one detection differently (a motion push,
+then the same detection with a face id or as 3102, a pet push then a dog push) are one
+occurrence. The kind is read as on a security push whatever the product line, because
+only the cloud copy names the line (*Product lines* above): the P2P and cloud copies of
+a pet camera's 3107 get one key. A line code that names no detection (a baby camera's
+3107 and 3108, leaving and entering the safety zone; a pet camera's 3107 moving, 3111
+barking, 3112 diary entry) is therefore keyed as a detection too: in the session or
+under the `unique_id` of the recording's detection, or in the same second as a detection
+push, it can be absorbed into that detection (an enrichment, or dropped). Every other
+kind (a doorbell press, crying, a sound, a code no enum names) is an occurrence of its
+own, also under the `unique_id` or `session_id` of a detection, keyed by its session
+alone as the eufy app's notification ids are for a HomeBase 3's devices (its doorbells
+included) and on the care lines: one notification per session, whatever kind it names (a
+baby camera's crying and sound in one session are one notification; a standalone
+doorbell's own path also adds the event type) **[app]**. A standalone doorbell's pushes
+(a `doorbell` body, without `unique_id` and `session_id`) are keyed by time in the
+library. A doorbell press is still a press in a merged session: the app shows every
+press push as a doorbell-press notification (ring sound chosen by `event_type` 3103),
+replacing its session's notification, so the first press of an occurrence is delivered
+with `enriches` False even when another kind of its own (a sound) came first in its
+session. `SecurityEvent.dedupe_key` = `unique:<unique_id>` for a detection when the
+payload carries a `unique_id`, and `unique:<unique_id>:own:<session_id>` for another
+kind (`unique:<unique_id>:<kind>` without a `session_id`), so a press in a new session
+of one recording is another occurrence while the two channels' copies of one press still
+match; else `session:<device_sn>:<session_id>` when it carries a `session_id` (`:own`
+appended for another kind); else `device_sn:event second:kind`. The last compares the
+event time in **seconds**, because a cloud time without an inner time is whole seconds
+while P2P `trigger_time` is milliseconds.
 
 **Several pushes per detection [app].** The eufy app treats the pushes of one session
 (`session_id`), or with one `event_time`, as one notification and lets the later one
@@ -778,7 +799,7 @@ kind (below); it does not reproduce the app's "latest wins" for a less specific 
 later than the inner payload's `create_time`, so a key built from the outer time lands
 in a later second than the P2P copy's and misses it. The inner payload of both copies is
 byte-identical and carries
-`create_time`/`trigger_time` in ms plus a per-event `unique_id`, `record_id` and
+`create_time`/`trigger_time` in ms plus the recording's `unique_id`, `record_id` and
 `session_id`. The cloud decoder therefore takes `event_time_ms` from the inner
 `trigger_time`/`create_time` when present, and the outer `event_time` only otherwise
 (arming and alarm pushes carry no inner time). An inner time outside the plausible
@@ -794,9 +815,10 @@ by its length (more than 10 digits = ms) **[app]**.
 | station scope (msg_type 9, 10, 16) | always delivered: an alarm stop can reuse its alarm's time |
 | no device or no event time | always delivered |
 | key not seen, or forgotten | delivered, a `push_count` > 1 repeat too (its first copy may have been lost while a channel was down) |
+| key seen, and the copy is the occurrence's first doorbell press (`event_type` 3103 carried by no earlier copy; another kind of its own came first in its session) | delivered as new, `enriches` False: a ring |
 | key seen, and the copy carries a media path (`thumb_path`, `crop_path`, `video_path`) no earlier copy had | delivered as an **enrichment**: `SecurityEvent.enriches` is True. Typically the P2P copy, with the thumbnail and crop, after the cloud copy. Update the occurrence already shown; do not count a new detection. |
 | key seen, and the copy names a picture source (`SecurityEvent.picture_sources`) no earlier copy named | delivered as an enrichment: fetch the push picture again ([Push pictures](#push-pictures)) |
-| key seen, and the copy's `detection` was not delivered yet and is at least as specific as the most specific so far (motion < person, pet, vehicle < stranger < identified person) | delivered as an enrichment: update the occurrence's kind (motion becomes person), do not count a new detection |
+| key seen, and the copy's `detection` was not delivered yet and is at least as specific as the most specific so far (motion < person, pet, dog, vehicle < stranger < identified person) | delivered as an enrichment: update the occurrence's kind (motion becomes person), do not count a new detection |
 | key seen, nothing new | dropped; counted in `dropped_repeats` when `push_count` > 1, else `dropped_duplicates` |
 
 The push listener also drops FCM redeliveries by `span_id` (`SecurityEvent.push_id`)

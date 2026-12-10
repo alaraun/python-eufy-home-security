@@ -2663,7 +2663,7 @@ async def test_both_channels_deliver_each_occurrence_once_across_reconnects(rig:
         await wait_for(lambda: not session.connected)
         await session.async_get_params()  # reconnected: the ring is the client's
         camera_push(rig.fake)
-        camera_push(rig.fake, event_type=3108)
+        camera_push(rig.fake, event_type=3103)
         await wait_for(lambda: len(detections()) == 4)
         dedupe = eufy.deduplicator
         await eufy.async_close()
@@ -2671,7 +2671,7 @@ async def test_both_channels_deliver_each_occurrence_once_across_reconnects(rig:
         (EventSource.CLOUD, 3102, False),
         (EventSource.P2P, 3102, True),
         (EventSource.P2P, 3107, True),
-        (EventSource.P2P, 3108, False),
+        (EventSource.P2P, 3103, False),
     ]
     assert detections()[1].thumb_path == "/zx/Camera00/thumb.jpg"
     assert dedupe is not None

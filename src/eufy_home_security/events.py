@@ -244,14 +244,18 @@ class PushPictureSource(StrEnum):
     """The push's ``pic_url``: an https URL, or a still on the station's disk."""
 
 
-#: The kinds one camera detection can be classified as; pushes of one detection that
-#: name different ones are the same occurrence (see :attr:`SecurityEvent.dedupe_key`).
+#: The kinds one camera detection can be classified as (a pet camera's dog kinds
+#: included); pushes of one detection that name different ones are the same occurrence.
+#: Every other kind is an occurrence of its own (see :attr:`SecurityEvent.dedupe_key`).
 DETECTION_KINDS: Final = frozenset(
     {
         DetectionType.MOTION,
         DetectionType.PERSON,
         DetectionType.PET,
         DetectionType.VEHICLE,
+        DetectionType.DOG,
+        DetectionType.DOG_LICK,
+        DetectionType.DOG_POOP,
         DetectionType.IDENTITY_PERSON,
         DetectionType.STRANGER_PERSON,
     }
@@ -267,6 +271,9 @@ _KIND_RANK: Final[Mapping[DetectionType, int]] = MappingProxyType(
         DetectionType.PERSON: 1,
         DetectionType.PET: 1,
         DetectionType.VEHICLE: 1,
+        DetectionType.DOG: 1,
+        DetectionType.DOG_LICK: 1,
+        DetectionType.DOG_POOP: 1,
         DetectionType.STRANGER_PERSON: 2,
         DetectionType.IDENTITY_PERSON: 3,
     }
@@ -280,10 +287,25 @@ def _kind_rank(event: SecurityEvent) -> int:
     return -1 if detection is None else _KIND_RANK.get(detection, -1)
 
 
+_DETECTION_KIND: Final = "detection"
+_SESSION_KIND: Final = "own"
+
+#: The kinds the eufy app shows on every push as a notification of that kind (a doorbell
+#: press, ring sound chosen by event_type 3103), replacing its session's notification: the
+#: first push of its code in an occurrence is delivered as new, never as an enrichment.
+_ALERT_KINDS: Final = frozenset({DetectionType.DOORBELL_PRESS})
+
+
+def _security_detection(event: SecurityEvent) -> DetectionType | None:
+    """The event's :attr:`~SecurityEvent.detection` read as on a security push: only the
+    cloud copy names the product line, so the key reads both copies alike."""
+    return replace(event, product_line=None).detection
+
+
 def _kind_token(event: SecurityEvent) -> str:
     """``detection`` for a camera detection, else the ``event_type`` (empty when None)."""
-    if event.detection in DETECTION_KINDS:
-        return "detection"
+    if _security_detection(event) in DETECTION_KINDS:
+        return _DETECTION_KIND
     return "" if event.event_type is None else str(event.event_type)
 
 
@@ -615,7 +637,7 @@ class PushFieldReader:
         return trigger if trigger is not None else coerce_int(inner.get("create_time"))
 
     def unique_id(self, value: object) -> str | None:
-        """The per-occurrence ``unique_id``: printable ASCII without spaces, at most
+        """The recording's ``unique_id``: printable ASCII without spaces, at most
         :data:`UNIQUE_ID_MAX` characters; None when absent or empty, rejected otherwise."""
         if value is None or value == "":
             return None
@@ -636,7 +658,7 @@ class PushFieldReader:
         return None
 
     def session_id(self, value: object) -> str | None:
-        """The detection's ``session_id``, checked like :meth:`unique_id`."""
+        """The push's ``session_id``, checked like :meth:`unique_id`."""
         text = coerce_str(value)
         if text is None:
             return None
@@ -812,15 +834,15 @@ class SecurityEvent:
     and :attr:`arming_source`, which apply the authentication rules.
 
     ``push_id`` is the cloud's ``span_id`` (None over P2P); the push listener
-    de-duplicates redeliveries on it. ``unique_id`` (the station's per-occurrence id)
-    and ``record_id`` (its event-database row) come from the inner payload, which is
-    identical on both channels; ``session_id`` is the detection's session, the same on
-    every push of one detection. :attr:`dedupe_key` names the occurrence across
-    both channels. ``enriches`` is True on a later copy of an occurrence already
-    delivered, admitted only because it adds something the earlier copies lacked (a
-    media path, a more specific :attr:`detection`, a picture source; see
-    :class:`EventDeduplicator`): update the existing occurrence, do not count a new
-    detection.
+    de-duplicates redeliveries on it. ``unique_id`` (the station's id of the recording
+    the push belongs to) and ``record_id`` (its event-database row) come from the inner
+    payload, which is identical on both channels; ``session_id`` is the push's session,
+    the same on every push of one detection (a doorbell press in the same recording has
+    its own). :attr:`dedupe_key` names the occurrence across both channels. ``enriches``
+    is True on a later copy of an occurrence already delivered, admitted only because it
+    adds something the earlier copies lacked (a media path, a more specific
+    :attr:`detection`, a picture source; see :class:`EventDeduplicator`): update the
+    existing occurrence, do not count a new detection.
 
     ``fetch_id`` is a short-key push's ``i``: the hex id of the face the station's AI
     matched (its picture: :meth:`~.client.EufySecurity.async_push_image`), or ``3106`` /
@@ -873,23 +895,40 @@ class SecurityEvent:
     def dedupe_key(self) -> str | None:
         """The occurrence's key, the same on both channels and on every push of it.
 
-        ``unique:<unique_id>`` when the payload carries a ``unique_id`` (both copies of a
-        detection do); else ``session:<device_sn>:<session_id>`` when it carries a
-        ``session_id``. Otherwise ``device_sn:event second:kind``, None without a device
-        or a time: seconds, because an FCM time without an inner time is whole seconds
-        while P2P ``trigger_time`` is milliseconds. ``kind`` is ``detection`` for a
-        camera detection (:data:`DETECTION_KINDS`), so a later push that classifies
-        the same detection differently is the same occurrence, else the ``event_type``.
+        ``kind`` is ``detection`` for a camera detection (:data:`DETECTION_KINDS`), so a
+        later push that classifies the same detection differently is the same occurrence,
+        else the ``event_type`` (empty when None). The kind is read as on a security push
+        whatever the product line: only the cloud copy names the line. A push of another
+        kind (a doorbell press, crying, a sound, a code no enum names) is its own
+        occurrence, also when it shares the recording's ``unique_id`` or the
+        ``session_id`` of a detection: one per session whatever it names, as the eufy
+        app's notifications are; the ``event_type`` only without a session.
+
+        ``unique:<unique_id>`` for a detection (or a push naming no kind) when the payload
+        carries a ``unique_id`` (both copies of a push do); for another kind
+        ``unique:<unique_id>:own:<session_id>`` (the push's own session, so a press in a new
+        session of one recording is another occurrence), and ``unique:<unique_id>:<kind>``
+        without a session. Else ``session:<device_sn>:<session_id>`` when it carries a
+        ``session_id``, with ``:own`` appended for another kind. Otherwise
+        ``device_sn:event second:kind``, None without a device or a time: seconds,
+        because an FCM time without an inner time is whole seconds while P2P
+        ``trigger_time`` is milliseconds.
         """
+        kind = _kind_token(self)
+        own = ""
+        if kind not in ("", _DETECTION_KIND):
+            own = f":{kind}" if self.session_id is None else f":{_SESSION_KIND}"
         if self.unique_id is not None:
-            return f"unique:{self.unique_id}"
+            if own and self.session_id is not None:
+                return f"unique:{self.unique_id}{own}:{self.session_id}"
+            return f"unique:{self.unique_id}{own}"
         if self.device_sn is None:
             return None
         if self.session_id is not None:
-            return f"session:{self.device_sn}:{self.session_id}"
+            return f"session:{self.device_sn}:{self.session_id}{own}"
         if self.event_time_ms is None:
             return None
-        return f"{self.device_sn}:{self.event_time_ms // 1000}:{_kind_token(self)}"
+        return f"{self.device_sn}:{self.event_time_ms // 1000}:{kind}"
 
     @property
     def media_paths(self) -> frozenset[str]:
@@ -1997,6 +2036,7 @@ class _Occurrence:
     pictures: frozenset[PushPictureSource]
     kinds: frozenset[DetectionType]
     rank: int
+    codes: frozenset[int | None]
 
 
 def _moment_key(event: SecurityEvent) -> str | None:
@@ -2012,7 +2052,9 @@ class EventDeduplicator:
     """Admits each real :class:`SecurityEvent` occurrence once, across channels.
 
     The key is :attr:`SecurityEvent.dedupe_key` (the payload's ``unique_id``, else its
-    ``session_id``, else device, event second and kind).
+    ``session_id``, else device, event second and kind; a kind outside
+    :data:`DETECTION_KINDS`, such as a doorbell press, keys apart from the detection it
+    shares an id with).
     A bounded ring remembers keys for ``max_age`` seconds of ``clock``, at most
     ``max_entries`` of them (oldest forgotten first); it lives as long as this object,
     so it survives session reconnects. Rules, in order:
@@ -2025,13 +2067,17 @@ class EventDeduplicator:
       path, at the first push's ``trigger_time``;
     * a key not seen (or forgotten) is admitted — a ``push_count > 1`` repeat too, as
       its first copy may have been lost while a channel was down;
+    * a seen key whose copy is the occurrence's first doorbell press (another kind of its
+      own, such as a sound, came first in the press's session) is admitted as new, with
+      ``enriches`` False: the eufy app shows every press push as a doorbell-press
+      notification, replacing its session's notification;
     * a seen key whose copy adds something none of the earlier copies had is admitted
       as an **enrichment**, with :attr:`SecurityEvent.enriches` True: media paths
       (:data:`MEDIA_PATH_FIELDS`; the typical case is the P2P copy, with
       ``thumb_path`` / ``crop_path``, arriving after the cloud copy), a picture source
       (:attr:`SecurityEvent.picture_sources`), or a :attr:`SecurityEvent.detection`
       not delivered yet that is at least as specific as the most specific one so far
-      (motion < person, pet, vehicle < stranger < identified person). A less specific
+      (motion < person, pet, dog, vehicle < stranger < identified person). A less specific
       kind adds nothing;
     * anything else is dropped, counted in :attr:`dropped_repeats` when
       ``push_count > 1`` and in :attr:`dropped_duplicates` otherwise.
@@ -2078,6 +2124,7 @@ class EventDeduplicator:
         pictures = frozenset(event.picture_sources)
         rank = _kind_rank(event)
         kinds = frozenset() if event.detection is None else frozenset({event.detection})
+        codes = frozenset({event.event_type})
         seen = self._seen.get(key)
         moment = _moment_key(event)
         if seen is None and moment is not None and (event.push_count or 0) > 1:
@@ -2085,12 +2132,20 @@ class EventDeduplicator:
             if seen is not None:
                 self._seen[key] = seen  # later copies under this key are the same occurrence
         if seen is None:
-            occurrence = _Occurrence(now, media, pictures, kinds, rank)
+            occurrence = _Occurrence(now, media, pictures, kinds, rank, codes)
             self._seen[key] = occurrence
             if moment is not None and moment != key:
                 self._seen[moment] = occurrence
             while len(self._seen) > self._max_entries:
                 self._seen.popitem(last=False)
+            return event
+        ring = event.detection in _ALERT_KINDS and not codes <= seen.codes
+        seen.codes |= codes
+        if ring:
+            seen.media |= media
+            seen.pictures |= pictures
+            seen.kinds |= kinds
+            _LOGGER.debug("admitting a %s copy as a new alert of its occurrence", event.source)
             return event
         news = [
             reason

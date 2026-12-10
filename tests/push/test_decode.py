@@ -302,7 +302,8 @@ def test_a_baby_monitor_sound_push_decodes_as_a_sound_detection() -> None:
     assert event.message_type is PushMessageType.INDOOR
     assert event.detection is DetectionType.SOUND
     assert event.event_time_ms == 1767323045000
-    assert event.dedupe_key == "unique:0123456789abcdef0123456789abcdef"
+    # a sound is an occurrence of its own inside the recording, one per session
+    assert event.dedupe_key == "unique:0123456789abcdef0123456789abcdef:own:20260102_030405"
     assert (event.video_path, event.pic_url) == (None, None)
     assert event.product_line is ProductLine.BABY_CARE
     zone = decode_push({**msg, "payload": _message({**inner, "event_type": 3107})["payload"]})

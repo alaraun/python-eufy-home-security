@@ -368,6 +368,46 @@ async def test_a_camera_push_reaches_the_subscriber(fake: FakeStation) -> None:
     assert (push.station_sn, push.device_sn) == (fake.serial, SYNTHETIC.camera_sn)
 
 
+async def test_a_press_under_the_detections_unique_id_reaches_the_subscriber(
+    fake: FakeStation,
+) -> None:
+    eufy = client_for(fake, FakeCloud.for_stations(fake))
+    events: list[Event] = []
+    eufy.subscribe(events.append)
+
+    def pushes() -> list[SecurityEvent]:
+        return [e for e in events if isinstance(e, SecurityEvent)]
+
+    try:
+        await eufy.async_discover()
+        assert await eufy.async_start(push=False) == {}
+        fake.push_camera_event(
+            3102, unique_id="u-rec", session_id="s-1", trigger_time=1_700_000_000_400
+        )
+        fake.push_camera_event(
+            3103, unique_id="u-rec", session_id="s-2", trigger_time=1_700_000_004_300
+        )
+        fake.push_camera_event(3103, unique_id="u-rec", session_id="s-2")  # a copy
+        fake.push_camera_event(3101)  # sent last: delivered once the copy was handled
+        await wait_until(lambda: len(pushes()) == 3)
+    finally:
+        await eufy.async_close()
+    person, press, last = pushes()
+    assert (person.unique_id, person.session_id, person.event_time_ms) == (
+        "u-rec",
+        "s-1",
+        1_700_000_000_400,
+    )
+    assert (press.event_type, press.session_id, press.event_time_ms) == (
+        3103,
+        "s-2",
+        1_700_000_004_300,
+    )
+    assert not press.enriches
+    assert (last.event_type, last.unique_id, last.session_id) == (3101, None, None)
+    assert last.event_time_ms == 1_700_000_000_000  # the default trigger_time
+
+
 async def test_a_second_clients_search_leaves_the_live_session_alone(fake: FakeStation) -> None:
     eufy = client_for(fake, FakeCloud.for_stations(fake))
     events: list[Event] = []
