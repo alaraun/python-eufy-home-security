@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
 from ..exceptions import CommunicationError, MissingDependencyError, ProtocolError
+from ._tasks import cancel_and_reap
 from .media import CANDIDATE_PREFIX, TurnServer, candidate_body
 
 if TYPE_CHECKING:
@@ -42,6 +43,8 @@ MAX_REMOTE_CANDIDATES: Final = 16
 
 #: aioice's own bound on gathering STUN and TURN candidates, in seconds.
 AIOICE_GATHER_TIMEOUT: Final = 5.0
+
+_CHECKS: Final = "RTC ICE checks"
 
 _CANDIDATE_TYPE: Final = re.compile(r"\btyp\s+([A-Za-z]+)")
 #: The candidate types :func:`candidate_type` names; any other reads ``other``.
@@ -171,8 +174,7 @@ class IceTransport:
         try:
             await asyncio.wait({checks})
         except asyncio.CancelledError:
-            checks.cancel()
-            await asyncio.wait({checks})
+            await cancel_and_reap([checks], _LOGGER, _CHECKS)
             raise
         finally:
             if self._checks is checks:
@@ -211,14 +213,13 @@ class IceTransport:
         """Close the connection, which stops its checks, and every socket; a running
         :meth:`connect` raises :class:`~.exceptions.CommunicationError`."""
         self._closed = True
-        checks = self._checks
-        tasks = list(self._tasks)
-        if checks is not None:
-            tasks.append(checks)
-        for task in tasks:
+        adds = list(self._tasks)  # read by _added
+        for task in adds:
             task.cancel()
-        if tasks:
-            await asyncio.wait(tasks)
+        if self._checks is not None:  # connect() does not read them once closed
+            await cancel_and_reap([self._checks], _LOGGER, _CHECKS)
+        if adds:
+            await asyncio.wait(adds)
         if self._connection is not None:
             await self._connection.close()
 
