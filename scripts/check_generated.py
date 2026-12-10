@@ -28,6 +28,7 @@ CHECKS: Mapping[str, tuple[str, ...]] = {
     "gen_live_open": ("--check",),
     "gen_model_names": ("--check",),
     "gen_ptz": ("--check",),
+    "gen_talkback": ("--check",),
     "gen_quick_response": ("--check",),
     "gen_chimes": ("--check",),
     "gen_device_alarm": ("--check",),

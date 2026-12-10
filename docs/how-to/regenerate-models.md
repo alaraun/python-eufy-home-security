@@ -179,6 +179,18 @@ uv run python scripts/gen_quick_response.py           # rewrite the table
 uv run python scripts/gen_quick_response.py --check   # compare, write nothing
 ```
 
+The talkback table (`devices/_talkback_data.py`: per product whose thing description
+declares `start_intercom`, the action's available conditions, whether the app skips the
+start and stop commands, the duplex and audio-type property entries and, per connect type,
+the library start and stop forms that reproduce the handler's, read by
+`devices.talkback`) is generated the same way; a request, condition type, model config,
+non-text default or conditioned stop it has no rule for stops it:
+
+```
+uv run python scripts/gen_talkback.py           # rewrite the table
+uv run python scripts/gen_talkback.py --check   # compare, write nothing
+```
+
 The MiniBase Chime table (`devices/_chime_data.py`, read by `devices.chimes`) lists every
 product whose thing description declares the doorbell chime list
 (`device_chime_minibase_chime_setting`) with its limit of enabled chimes, after running

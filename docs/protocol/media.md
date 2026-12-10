@@ -1174,6 +1174,38 @@ rejected path's masked layout is logged (see
 [debug-logging.md](../how-to/debug-logging.md)). The full name layout and a 1308
 fetch of one through the library are not verified.
 
+## Talkback **[declared: eufy app]**
+
+The eufy app offers talkback (its talk button) on every device whose thing description
+declares the `start_intercom` action, where that action's `available_conditions` pass
+(most name the account's country). The library keeps this per product in a table
+generated from the thing descriptions and handlers (`devices/_talkback_data.py`, see
+[regenerate-models.md](../how-to/regenerate-models.md)); `Station.talkback(device_sn)`
+reads it for a paired device and `Station.talkback_support(device_sn)` grades it. The
+library sends no talkback audio yet.
+
+- **Route:** as the live view's ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)).
+- **Start and stop:** the handler's `start_intercom` and `stop_intercom` per connect
+  type. Three starts occur: a bare 1005 (`START_TALK_BACK`), a 1005 with `{"value": 0}`
+  (the T8210 and others, standalone and behind any station) and a 1700 with
+  `commandType` 1001 (most products on their own, a few behind a station); the stops are
+  a bare 1006 (`STOP_TALK_BACK`) or a 1700 with `commandType` 1002. On P2P the app sends
+  the start and opens the speaker once the start succeeds; it closes the speaker before
+  the stop. A product whose `sdk_model_config` sets `mediaConfig.skipIntercomCmd` (the
+  T8420) gets neither command.
+- **Mode and codec:** `video_intercom_duplex` 0 is full duplex, 1 half duplex
+  (push-to-talk); `video_intercom_audio_type` 0 is AAC-LC, 1 AAC-ELD, 2 PCM. A missing
+  property reads 0; the `__v` variants and conditions are read as for the routing
+  properties. The app reads the audio type in half duplex only, where 2 forces PCM and 0
+  or 1 follow the live stream's audio.
+- **Full-duplex audio over P2P:** the app encodes as the live stream's audio: AAC-LC
+  (live audio codec 0) as below, AAC-ELD (7) as AAC-ELD, any other codec not at all
+  (nothing is sent); every frame carries audio type 0. For AAC-LC: the client's
+  microphone at 16 kHz mono, 32 kbit/s, one 1024-sample frame per `AUDIO_FRAME`, each
+  behind a 7-byte ADTS header `FF F9 60 40 …` (MPEG-2 id, no CRC, LC, 16 kHz, mono) that
+  carries the frame length; a frame over 640 bytes (header included) is dropped. Half
+  duplex and AAC-ELD are not described.
+
 ## Proven and not proven
 
 | item | status |
@@ -1193,6 +1225,7 @@ fetch of one through the library are not verified.
 | V2/V8 encrypted stills | **[app]**, not decoded |
 | ECC media key: AES-256-GCM keyframes and audio | **[verified]** as an ECC offer to a HomeBase 3 (T8160); not seen on a station whose param 1103 asks for it |
 | legacy snapshot (1028) | **[open]** |
+| talkback offered, route, start/stop, mode, codec ([Talkback](#talkback-declared-eufy-app)) | **[declared: eufy app]**, generated per product |
 | talkback (outbound audio, AUDIO_FRAME from client) | **[app]**, not attempted |
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
 | the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |

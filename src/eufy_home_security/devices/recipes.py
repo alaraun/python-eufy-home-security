@@ -61,6 +61,10 @@ class SubCommand(IntEnum):
     COMMAND_APP_SPAN_PTZ_PIC = 6097
     COMMAND_APP_SET_DEFAULT_POSITION = 6242
     COMMAND_DUAL_CAMERA_ZOOM = 6203
+    SUB_CMD_START_INTERCOM = 1001
+    """Talkback start on a standalone device (a 1700 recipe)."""
+    SUB_CMD_STOP_INTERCOM = 1002
+    """Talkback stop on a standalone device (a 1700 recipe)."""
 
 
 class PanTilt(IntEnum):

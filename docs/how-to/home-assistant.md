@@ -321,7 +321,8 @@ the integration is the device list:
   firmware-dependent calls answer from these records, so re-read them on a
   `DevicesChanged` with `firmware` (a reload does): `live_support`,
   `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
-  `quick_response_support`, `quick_response_list_support`, `config_support`,
+  `quick_response_support`, `quick_response_list_support`, `talkback`,
+  `talkback_support`, `config_support`,
   `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
   `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
   lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
@@ -3561,6 +3562,36 @@ plays by id only): offer no list there.
 A play returns when the station's result code is 0: the station took it. Nothing reports
 that the doorbell played it, so show no "played" state. A list the eufy app would show as
 empty (an entry without a usable id) reads as no responses, with one warning in the log.
+
+### Talkback
+
+The library describes talkback per device from the eufy app's own data
+([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)); it sends no
+talkback audio yet, so build no talk control on it alone.
+
+```python
+talk = station.talkback(device_sn)  # Talkback | None; no I/O
+evidence = station.talkback_support(device_sn)  # Evidence
+```
+
+`talkback` is None for a device not paired to the station or whose thing description
+declares no talkback. A `Talkback` carries `offered` (True, False, or None when the
+account's country is unknown and decides it), `route` (`TalkbackRoute.P2P` or `WEBRTC`, as
+the live view), `connect` (the station kind it is reached through), `skip_command`, `duplex`
+(`TalkbackDuplex.FULL` or `HALF`), `codec` (`TalkbackCodec`, the declared value, which the
+app reads in half duplex only: 2 forces PCM), the `start` and `stop` recipes the device's
+handler sends there (None where the app sends none), and `format`, the audio the app sends
+in full duplex over P2P when the live stream's audio is AAC-LC (`P2P_FORMAT`: AAC-LC, 16 kHz
+mono, 1024 samples a frame, 32 kbit/s, frames up to 640 bytes), else None. In full duplex
+the app encodes as the live stream's audio: AAC-LC (live audio codec 0) in this format,
+AAC-ELD (7) as AAC-ELD, any other codec not at all; every frame carries audio type 0. These
+types import from `eufy_home_security`.
+
+`talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in full
+duplex, with a start and stop the library has (or none, where the app skips them); else
+`UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC route,
+a start or stop without a library form, half duplex or an unknown mode. Nothing of it is
+verified on hardware.
 
 ### Arming groups
 
