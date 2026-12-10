@@ -1289,13 +1289,19 @@ def test_drop_empty_nals_removes_units_with_no_bytes(
 
 @pytest.mark.parametrize(
     ("size", "adts"),
-    [(1, "ff f9 60 40 01 1f fc"), (2, "ff f9 60 40 01 3f fc"), (633, "ff f9 60 40 50 1f fc")],
+    [
+        (1, "ff f9 60 40 01 1f fc"),
+        (2, "ff f9 60 40 01 3f fc"),
+        (5, "ff f9 60 40 01 9f fc"),
+        (633, "ff f9 60 40 50 1f fc"),
+    ],
 )
 def test_talkback_audio_header_round_trip(size: int, adts: str) -> None:
     access_unit = b"\x91" * size
     payload = media.build_talkback_audio(
         access_unit, P2P_FORMAT, counter=0xBEEF, timestamp_ms=0x89ABCDEF
     )
+    assert payload[4:6] == bytes(2)
     frame = media.parse_audio_frame(payload)
     assert frame.data == bytes.fromhex(adts) + access_unit
     assert (frame.counter, frame.timestamp_ms) == (0xBEEF, 0x89ABCDEF)
