@@ -4492,6 +4492,7 @@ async def test_a_two_lens_camera_behind_a_homebase_3_gets_the_multi_camera_open_
         await anext(aiter(stream))
     (payload,) = fake.live_open_payloads
     assert (payload["stitch_mode"], payload["chn_list"], payload["camera_type"]) == expected
+    assert "view_mode" not in payload  # a T8172's player adds none
     assert fake.live_opens == [3]
     assert fake.doorbell_payloads == []
     async with asyncio.timeout(3):
@@ -4513,6 +4514,31 @@ async def test_a_plain_multi_camera_product_names_no_camera_type_for_the_moving_
     (payload,) = fake.live_open_payloads
     assert (payload["stitch_mode"], payload["chn_list"]) == (1, [_entry(0, 1)])
     assert payload["camera_type"] == 0
+    assert payload["view_mode"] == -1  # the player's default view mode
+    async with asyncio.timeout(3):
+        while fake.bare_stops == 0:
+            await asyncio.sleep(0.02)
+    assert fake.bare_stop_frames == [(3, (3).to_bytes(4, "little"))]
+
+
+async def test_a_t8217_behind_a_homebase_3_gets_the_multi_camera_open_with_its_view_mode(
+    station: Station, fake: FakeStation
+) -> None:
+    # Below the firmware its WebRTC route starts at; its handler's open names a view mode.
+    camera = dataclasses.replace(_two_lens_camera(None), device_sn="T8217P2000067890")
+    hub_device = dataclasses.replace(station.device, main_sw_version="3.7.0.0")
+    hub = Station(hub_device, station.session, sub_devices=[camera])
+    assert not hub.app_uses_webrtc(camera.device_sn)
+    assert hub.live_support(camera.device_sn).support is Support.DECLARED
+    async with await hub.async_open_live(camera.device_sn) as stream:
+        await anext(aiter(stream))
+    (payload,) = fake.live_open_payloads
+    assert (payload["stitch_mode"], payload["chn_list"], payload["view_mode"]) == (
+        1,
+        [_entry(0, 0)],
+        -1,
+    )
+    assert fake.live_opens == [3]
     async with asyncio.timeout(3):
         while fake.bare_stops == 0:
             await asyncio.sleep(0.02)

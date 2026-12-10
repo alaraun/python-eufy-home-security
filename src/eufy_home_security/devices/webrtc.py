@@ -17,8 +17,9 @@ reads them for every device **[declared: eufy app]** (see docs/protocol/media.md
 A property is present when any property whose name starts with it has passing
 ``available_conditions``; its value is the default of the ``__v`` variant whose
 ``read_conditions`` pass with the most conditions (the base property when none does),
-and reads as empty, so 0, when the chosen property's ``read_conditions`` fail. Pure
-functions: no I/O.
+and reads as empty, so 0, when the chosen property's ``read_conditions`` fail. The live
+player's ``is_support_multi_live_stream`` is read the same way (:func:`app_multi_live`).
+Pure functions: no I/O.
 """
 
 from __future__ import annotations
@@ -38,6 +39,11 @@ if TYPE_CHECKING:
 
 ROUTE_PROPERTY: Final = "is_connect_webrtc"
 SUB_DEVICE_LIST: Final = "is_connect_webrtc_sub_device_list"
+MULTI_LIVE_PROPERTY: Final = "is_support_multi_live_stream"
+"""The property the app's live player reads to open a multi-live view
+(:func:`app_multi_live`)."""
+_TRUE: Final = frozenset({"1", "true", "TRUE"})
+"""Property values the app reads as a true boolean."""
 CONDITION_TYPES: Final = frozenset(
     {"device_version", "parent_version", "sdk_version", "device_sn", "parent_sn"}
 )
@@ -212,6 +218,20 @@ def app_uses_webrtc(serial: str, devices: Iterable[RouteDevice]) -> bool:
     graph = _Graph(devices)
     device = graph.devices.get(serial)
     return device is not None and graph.is_webrtc(device)
+
+
+def app_multi_live(serial: str, devices: Iterable[RouteDevice]) -> bool:
+    """Whether the eufy app reads the device ``serial``'s ``is_support_multi_live_stream``
+    as true, read as the route properties are (the module docstring), given ``devices``
+    (it and its station). False for a serial not in ``devices`` and for a product
+    without the property."""
+    graph = _Graph(devices)
+    device = graph.devices.get(serial)
+    return (
+        device is not None
+        and graph.has(device, MULTI_LIVE_PROPERTY)
+        and graph.value(device, MULTI_LIVE_PROPERTY) in _TRUE
+    )
 
 
 def app_webrtc_only(station: RouteDevice) -> bool:

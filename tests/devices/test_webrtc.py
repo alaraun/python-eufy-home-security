@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -15,6 +16,7 @@ from eufy_home_security.devices import webrtc
 from eufy_home_security.devices.conditions import Condition
 from eufy_home_security.devices.webrtc import (
     RouteDevice,
+    app_multi_live,
     app_uses_webrtc,
     app_webrtc_only,
     route_device,
@@ -268,6 +270,58 @@ def test_a_cloud_device_as_the_rule_reads_it() -> None:
         station_serial=SYNTHETIC.station_sn,
         firmware="3.4.3.0",
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "station_code", "firmware", "expected"),
+    [
+        ("T8174", "T8N00", "1.0.0.0", True),
+        ("T8174", "T8030", "1.0.0.0", False),  # the station is not one the flag names
+        ("T8172", "T9000", "0.0.6.0", True),  # the firmware bound is inclusive
+        ("T8172", "T9000", "0.0.5.9", False),
+        ("T8404", "T9000", "1.0.0.0", True),
+        ("T8404", "T8040", "1.0.0.0", False),  # its list names fewer stations
+        ("T8217", "T8N00", "1.0.0.0", False),  # its flag reads false
+        ("T8215", "T8N00", "1.0.0.0", False),  # no such flag
+    ],
+)
+def test_the_multi_live_flag_reads_as_the_app_reads_it(
+    code: str, station_code: str, firmware: str, expected: bool
+) -> None:
+    hub = station(station_code, None)
+    device = child(code, hub, firmware)
+    assert app_multi_live(device.serial, (device, hub)) is expected
+    assert not app_multi_live("T8174" + OTHER_TAIL, (device, hub))  # a serial not listed
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("true", True), ("TRUE", True), ("1", True), ("True", False), ("0", False), ("", False)],
+)
+def test_the_multi_live_flag_reads_as_a_boolean_as_the_app_does(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+) -> None:
+    props = (webrtc._Property(webrtc.MULTI_LIVE_PROPERTY, value, (), ()),)
+    monkeypatch.setattr(webrtc, "_PROPERTIES", {"T0000": props})
+    device = child("T0000", None)
+    assert app_multi_live(device.serial, (device,)) is expected
+
+
+@pytest.mark.parametrize(
+    ("available", "readable"),
+    [
+        (((firmware_from("9.0.0.0"),),), ()),
+        ((), ((firmware_from("9.0.0.0"),),)),
+    ],
+    ids=["not-available", "not-readable"],
+)
+def test_a_multi_live_flag_the_device_cannot_read_is_false(
+    monkeypatch: pytest.MonkeyPatch, available: tuple[Any, ...], readable: tuple[Any, ...]
+) -> None:
+    props = (webrtc._Property(webrtc.MULTI_LIVE_PROPERTY, "true", available, readable),)
+    monkeypatch.setattr(webrtc, "_PROPERTIES", {"T0000": props})
+    device = child("T0000", None, "1.0.0.0")
+    assert not app_multi_live(device.serial, (device,))
 
 
 @pytest.mark.skipif(not CACHE.is_dir(), reason="needs the private thing-model cache")

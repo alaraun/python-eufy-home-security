@@ -4,20 +4,25 @@ The app lists a camera's lenses from its parameter 9240 and opens a live view in
 of a few layouts: one lens, every lens stacked, or one lens with another inset. The
 layout reaches the station in the multi-camera live open
 (:func:`~.recipes.open_live_stream_nvr`) through the input the app's live player hands
-the handler (:func:`player_input`). See ``docs/protocol/media.md`` § Multi-camera open.
+the handler (:func:`player_input`), with the view mode the player adds
+(:func:`player_view`). See ``docs/protocol/media.md`` § Multi-camera open.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import IntEnum, StrEnum
 from types import MappingProxyType
 from typing import Any, Final
 
+from ..exceptions import UnsupportedError
 from ..p2p._json import json_int, parse_json
+from .app_models import APP_NO_VIEW_MODE
 from .recipes import PIP_CORD_KEYS, StitchMode
+from .types import serial_prefix
+from .webrtc import RouteDevice, app_multi_live
 
 LENS_LIST_PARAM: Final = 9240
 """The camera parameter that lists its lenses: a JSON list of ``{"type", "id"}``."""
@@ -123,6 +128,38 @@ class LiveView:
     audio_chn: int
     station_video_type: int
     pip_cord: tuple[float, float, float, float] | None
+    view_mode: int | None = None
+    """The view mode the player adds to the open's input (:func:`player_view`); None
+    for none."""
+
+
+class ViewMode(IntEnum):
+    """The view modes a live player names in a live open (``view_mode``)."""
+
+    DEFAULT = -1
+    SINGLE_MAIN = 0
+    """The fixed lens alone."""
+    SINGLE_SUB = 1
+    """The moving lens alone."""
+    PIP_SUB_BOTTOM_RIGHT = 5
+    """The moving lens inset at the bottom right."""
+    PIP_MAIN_BOTTOM_RIGHT = 9
+    """The fixed lens inset at the bottom right."""
+    STITCH_MAIN_TOP_SUB_BOTTOM = 12
+    """Both lenses stacked, the fixed one on top."""
+    STITCH_MAIN_BOTTOM_SUB_TOP = 13
+    """Both lenses stacked, the moving one on top."""
+
+
+_PIP_VIEW_MODES: Final[Mapping[int, ViewMode]] = MappingProxyType(
+    {
+        0: ViewMode.SINGLE_MAIN,
+        1: ViewMode.SINGLE_SUB,
+        5: ViewMode.PIP_MAIN_BOTTOM_RIGHT,
+        PIP_STATION_VIDEO_TYPE: ViewMode.PIP_SUB_BOTTOM_RIGHT,
+    }
+)
+"""A picture-in-picture view's mode by its ``station_video_type``; others DEFAULT."""
 
 
 def default_lens_view(lenses: Sequence[Lens]) -> LensView:
@@ -156,14 +193,49 @@ def live_view(channel: int, lenses: Sequence[Lens], view: LensView) -> LiveView:
     )
 
 
+def multi_live_view_mode(view: LiveView) -> ViewMode:
+    """The view mode of ``view`` in a multi-live open: a picture-in-picture view's by its
+    ``station_video_type``, one lens by the lens at index 0 (the fixed one: SINGLE_MAIN),
+    every lens stacked by the lens on top (the fixed one, or none listed:
+    STITCH_MAIN_TOP_SUB_BOTTOM). Raises :class:`~..exceptions.UnsupportedError` for a
+    view of several lenses none of which is at index 0, which names no view mode."""
+    if view.stitch_mode is StitchMode.PIP:
+        return _PIP_VIEW_MODES.get(view.station_video_type, ViewMode.DEFAULT)
+    if not view.chn_list:
+        single = view.stitch_mode is StitchMode.SINGLE
+        return ViewMode.DEFAULT if single else ViewMode.STITCH_MAIN_TOP_SUB_BOTTOM
+    top = next((e for e in view.chn_list if e["index"] == 0), None)
+    if top is None:
+        raise UnsupportedError("a live view with no lens at index 0 names no view mode")
+    fixed = top["sensor"] == CameraId.FIXED
+    if view.stitch_mode is StitchMode.SINGLE:
+        return ViewMode.SINGLE_MAIN if fixed else ViewMode.SINGLE_SUB
+    return ViewMode.STITCH_MAIN_TOP_SUB_BOTTOM if fixed else ViewMode.STITCH_MAIN_BOTTOM_SUB_TOP
+
+
+def player_view(view: LiveView, serial: str, devices: Iterable[RouteDevice]) -> LiveView:
+    """``view`` as the app's live player opens it on the device ``serial``, given
+    ``devices`` (it and its station, :func:`~.webrtc.app_multi_live`): where the device
+    reads as multi-live, as one lens (``stitch_mode`` SINGLE, the lens list kept) named by
+    :func:`multi_live_view_mode`; elsewhere unchanged with view mode DEFAULT, or none on
+    a serial of :data:`~.app_models.APP_NO_VIEW_MODE`. Declared (eufy app); see
+    docs/protocol/media.md § Multi-camera open."""
+    if app_multi_live(serial, devices):
+        return replace(
+            view, stitch_mode=StitchMode.SINGLE, view_mode=int(multi_live_view_mode(view))
+        )
+    none = serial_prefix(serial) in APP_NO_VIEW_MODE
+    return replace(view, view_mode=None if none else int(ViewMode.DEFAULT))
+
+
 def player_input(
     *, account_id: str, key_hex: str, view: LiveView, station_fields: bool
 ) -> dict[str, Any]:
     """The input the app's P2P live player hands a camera's handler for a live open.
 
     ``station_fields`` adds ``view``, which the player sends only to a HomeBase 3
-    (:attr:`~..p2p.session.StationSession.homebase3`). ``key_hex`` is the client's media
-    key.
+    (:attr:`~..p2p.session.StationSession.homebase3`), with its ``view_mode`` when it has
+    one (:func:`player_view`). ``key_hex`` is the client's media key.
     """
     out: dict[str, Any] = {
         "key": key_hex,
@@ -180,7 +252,7 @@ def player_input(
         if view.pip_cord is None
         else _compact(dict(zip(PIP_CORD_KEYS, view.pip_cord, strict=True)))
     )
-    return out | {
+    fields = {
         "extValue": 1000,
         "chn_list": _compact([dict(e) for e in view.chn_list]),
         "audio_chn": view.audio_chn,
@@ -188,6 +260,9 @@ def player_input(
         "station_video_type": view.station_video_type,
         "pip_cord": cord,
     }
+    if view.view_mode is not None:
+        fields["view_mode"] = view.view_mode
+    return out | fields
 
 
 def rtc_player_input(*, account_id: str, view: LiveView, msg_id: int) -> dict[str, Any]:

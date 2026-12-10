@@ -17,6 +17,8 @@ import pytest
 
 from eufy_home_security import station as station_mod
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices import webrtc
+from eufy_home_security.devices.conditions import Condition
 from eufy_home_security.devices.live_view import LensView
 from eufy_home_security.devices.recipes import LIVE_OPEN_TIMEOUT
 from eufy_home_security.devices.rtc_routes import RtcCommandRoute
@@ -123,16 +125,21 @@ def hub(
     return Station(device, session, sub_devices=list(children or (DOORBELL,)), rtc_live=opener)
 
 
-async def test_a_t8215_behind_a_homebase_3_streams_over_its_live_call(
-    server: FakeRtcServer, device: FakeLiveDevice
+@pytest.mark.parametrize(
+    "child",
+    [DOORBELL, dataclasses.replace(DOORBELL, device_sn="T8217P2000067890")],
+    ids=["T8215", "T8217"],
+)
+async def test_a_camera_behind_a_homebase_3_streams_over_its_live_call(
+    server: FakeRtcServer, device: FakeLiveDevice, child: CloudDevice
 ) -> None:
-    station = hub(server)
-    evidence = station.live_support(DOORBELL.device_sn)
+    station = hub(server, child)
+    evidence = station.live_support(child.device_sn)
     assert evidence.support is Support.DECLARED
     assert "over WebRTC" in evidence.source
     assert "nvr open and bare stop" in evidence.source
     async with asyncio.timeout(10):
-        stream = await station.async_open_live(DOORBELL.device_sn)
+        stream = await station.async_open_live(child.device_sn)
         assert isinstance(stream, RtcLiveStream)
         assert isinstance(stream, LiveStream)
         async with stream:
@@ -151,6 +158,7 @@ async def test_a_t8215_behind_a_homebase_3_streams_over_its_live_call(
     assert (sent["cmd"], sent["mChannel"], sent["account_id"]) == (1003, 3, SYNTHETIC.account_id)
     payload = sent["payload"]
     assert (payload["streamtype"], payload["extValue"], payload["msg_id"]) == (2, 1000, 1)
+    assert payload["view_mode"] == -1  # the player's default view mode
     assert "key" not in payload
     assert stop == struct.pack("<I", 3)
     assert device.refused == []
@@ -176,9 +184,8 @@ async def test_a_refused_open_raises_and_sends_no_stop(
     ("child", "firmware", "rtc"),
     [
         (DOORBELL, "3.8.7.4", False),  # no live-call opener (rtc off or the extra missing)
-        (dataclasses.replace(DOORBELL, device_sn="T8217P2000067890"), "3.8.7.4", True),
     ],
-    ids=["no-opener", "unbuilt-open"],
+    ids=["no-opener"],
 )
 async def test_without_a_live_call_the_open_stays_refused(
     child: CloudDevice, firmware: str, rtc: bool
@@ -880,6 +887,74 @@ async def test_a_live_call_reads_the_lens_list_the_station_reports(
     payload = json.loads(body)["payload"]
     assert payload["stitch_mode"] == 5
     assert [c["sensor"] for c in payload["chn_list"]] == [0, 1]
+
+
+class _CommandOpener:
+    """A live-call opener that keeps the open it is handed and returns an open stream."""
+
+    def __init__(self) -> None:
+        self.opens: list[bytes] = []
+
+    async def account_id(self) -> str:
+        return SYNTHETIC.account_id
+
+    async def open(self, *, open_command: Any, **_: Any) -> Any:
+        self.opens.append(open_command(1).body)
+        return types.SimpleNamespace(closed=False)
+
+
+async def _multi_live_open(asked: LensView | None) -> dict[str, Any]:
+    """The live-call open payload of a T8172 at firmware 0.0.6.0 behind a T8040 (at the
+    HomeBase 3 test firmware) for the layout ``asked``."""
+    homebase4 = dataclasses.replace(HUB, device_sn="T8040P2000012345")
+    params = [{"param_type": 9240, "param_value": _LENS_LIST}]
+    camera = dataclasses.replace(
+        DOORBELL,
+        device_sn="T8172P2000067890",
+        station_sn=homebase4.device_sn,
+        main_sw_version="0.0.6.0",
+        raw={"params": params},
+    )
+
+    async def credentials(**_: Any) -> Any:
+        raise AssertionError("the P2P session is not used")
+
+    opener: Any = _CommandOpener()
+    session = StationSession(homebase4.device_sn, credentials, host="127.0.0.1", port=9)
+    station = Station(homebase4, session, sub_devices=[camera], rtc_live=opener)
+    async with asyncio.timeout(5):
+        await station.async_open_live(camera.device_sn, lens_view=asked)
+    (body,) = opener.opens
+    payload: dict[str, Any] = json.loads(body)["payload"]
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("asked", "view_mode"), [(None, 12), (LensView.MAIN, 0)], ids=["stacked", "main"]
+)
+async def test_a_multi_live_camera_opens_its_layout_as_one_lens_named_by_its_view_mode(
+    asked: LensView | None, view_mode: int
+) -> None:
+    """A T8172 behind a T8040 (its multi-live flag reads true there from firmware 0.0.6.0)
+    opens on a live call with ``stitch_mode`` 1 and the layout's ``view_mode``, its lens
+    list kept."""
+    payload = await _multi_live_open(asked)
+    sensors = [c["sensor"] for c in payload["chn_list"]]
+    assert (payload["stitch_mode"], payload["view_mode"]) == (1, view_mode)
+    assert sensors == ([0, 1] if asked is None else [0])
+
+
+@pytest.mark.parametrize(("bound", "multi"), [("3.8.7.4", True), ("3.8.7.5", False)])
+async def test_the_multi_live_flag_reads_the_stations_own_entry(
+    monkeypatch: pytest.MonkeyPatch, bound: str, multi: bool
+) -> None:
+    """The flag's conditions read the station's firmware from the station's own entry."""
+    station_firmware = (Condition(kind="parent_version", qualifier=">=", value=bound),)
+    flag = webrtc._Property(webrtc.MULTI_LIVE_PROPERTY, "true", (station_firmware,), ())
+    monkeypatch.setattr(webrtc, "_PROPERTIES", {**webrtc._PROPERTIES, "T8172": (flag,)})
+    payload = await _multi_live_open(None)
+    expected = (1, 12) if multi else (5, None)  # a T8172's player adds no view mode
+    assert (payload["stitch_mode"], payload.get("view_mode")) == expected
 
 
 @pytest.mark.parametrize(

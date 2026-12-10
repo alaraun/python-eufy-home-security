@@ -481,17 +481,17 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   streams without the live stop (their calls end) and closes the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and
   `close_live_stream`, as run under the WebRTC player's input (stream type 2, `extValue`
-  1000, the view's fields, no media key, the station's message id 1 to 255 then 1). The
-  view is the layout the app's live page opens in for either transport, built as on P2P
-  from the lens list the station holds (every lens stacked when the device lists lenses,
-  else the fixed lens; `lens_view` picks another; [media.md § Multi-camera
+  1000, the view's fields and view mode, no media key, the station's message id 1 to 255
+  then 1). The view is the layout the app's live page opens in for either transport, built
+  as on P2P from the lens list the station holds (every lens stacked when the device lists
+  lenses, else the fixed lens; `lens_view` picks another; [media.md § Multi-camera
   open](media.md#multi-camera-open-13501003-with-the-view)). Which products send both over
   WebRTC, in which form the library builds them and the call the handler marks each with
   (`rtcSendRoute`: 1 the live call, 0 the data channel), is generated data
   (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`, `LIVE_ROUTE_RTC`): where
   the handler sends a form the library does not build, the device keeps its `UNKNOWN`
-  grade and its refusal. The multi-camera open is the 1350/1003 command object; a T8223
-  or T8224 sends the 1700/1000 open in the WebRTC player's form (`single_rtc`: `extValue`
+  grade and its refusal. The multi-camera open is the 1350/1003 command object; a T8223 or
+  T8224 sends the 1700/1000 open in the WebRTC player's form (`single_rtc`: `extValue`
   1000, `streamtype` 2, no `encryptkey`), body `{"commandType":1000,"data":{...}}`.
 - **Which call carries each command** (`devices/rtc_routes.py`): the app's command sender
   decides per command and per station (the RTC client), from the handler's mark:
