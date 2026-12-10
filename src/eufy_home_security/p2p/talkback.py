@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
+from .._logging import LogThrottle
 from ..exceptions import UnsupportedError
-from .media import MEDIA_CLOCK_HZ, build_talkback_audio
+from .media import ADTS_HEADER_LEN, MEDIA_CLOCK_HZ, build_talkback_audio
 from .xzyh import FrameType, encode_frame
 
 if TYPE_CHECKING:
@@ -14,6 +16,7 @@ if TYPE_CHECKING:
     from .session.media_stream import MediaStream
     from .transport import PPPPTransport
 
+_LOGGER = logging.getLogger(__name__)
 _MEDIA_CHANNEL = 1
 
 
@@ -28,6 +31,7 @@ class TalkbackSpeaker:
         self._format = audio_format
         self._interval = audio_format.samples_per_frame / audio_format.sample_rate
         self._send_lock = asyncio.Lock()
+        self._throttle = LogThrottle()
         self._next_frame_at = 0.0
         self._sequence = 0
         self._closed = False
@@ -43,10 +47,22 @@ class TalkbackSpeaker:
         return self._format
 
     async def send(self, aac: bytes) -> None:
-        """Send one raw access unit, waiting until the station is due the next frame."""
+        """Send one raw AAC-LC access unit at the station's frame rate.
+
+        Drop oversized access units. An empty access unit raises ValueError.
+        """
         async with self._send_lock:
             if not self.active:
                 raise UnsupportedError("The talkback stream has ended")
+            adts_size = len(aac) + ADTS_HEADER_LEN
+            if aac and adts_size > self._format.max_frame_bytes:
+                if self._throttle.should_log("oversize"):
+                    _LOGGER.debug(
+                        "Dropping oversized talkback frame (%d bytes with ADTS, limit %d)",
+                        adts_size,
+                        self._format.max_frame_bytes,
+                    )
+                return
             loop = asyncio.get_running_loop()
             remaining = self._next_frame_at - loop.time()
             if remaining > 0:

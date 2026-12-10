@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
@@ -312,3 +313,27 @@ async def test_stopping_discards_unacknowledged_audio(
         await asyncio.sleep(0.5)
         assert len(station.audio_chunks) == 1
         assert broadcast.talkback_ready
+
+
+async def test_an_oversized_access_unit_is_dropped_and_talkback_continues(
+    station: _TalkbackStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.talkback")
+    async with (
+        camera(station) as (broadcast, talkback),
+        watching(broadcast),
+        broadcast.async_talkback(talkback) as speaker,
+    ):
+        await speaker.send(bytes(634))  # 641 bytes with ADTS
+        await speaker.send(bytes(800))
+        with pytest.raises(ValueError, match="access unit"):
+            await speaker.send(b"")
+        assert speaker.active
+        await speaker.send(bytes(633))  # 640 bytes with ADTS
+        await wait_until(lambda: bool(station.audio_frames))
+
+    assert len(station.audio_frames) == 1
+    assert len(parse_audio_frame(station.audio_frames[0][1]).data) == 640
+    assert [r.levelno for r in caplog.records if "oversized talkback frame" in r.message] == [
+        logging.DEBUG
+    ]

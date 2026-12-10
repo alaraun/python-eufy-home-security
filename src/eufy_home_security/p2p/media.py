@@ -56,6 +56,7 @@ AUDIO_FRAME_TYPE = FrameType.AUDIO_FRAME
 VIDEO_HEADER_LEN = 22
 _AUDIO_HEADER = struct.Struct("<IHHI4x")
 AUDIO_HEADER_LEN = _AUDIO_HEADER.size
+ADTS_HEADER_LEN = 7
 
 #: Video codec codes carried in the video header's byte 5, matching the read-only
 #: ``support_video_codec`` enum of the thing description (``0:H264, 1:H265``).
@@ -725,7 +726,7 @@ def build_talkback_audio(
     aac: bytes, audio_format: TalkbackFormat, *, counter: int, timestamp_ms: int
 ) -> bytes:
     """Wrap one raw AAC-LC access unit in ADTS and the P2P audio header."""
-    length = len(aac) + 7
+    length = len(aac) + ADTS_HEADER_LEN
     if not aac or length > audio_format.max_frame_bytes:
         raise ValueError("Expected one AAC-LC access unit within the talkback frame size limit")
     # The format supplies sync, MPEG id, profile, sampling rate and the high channel bit.
