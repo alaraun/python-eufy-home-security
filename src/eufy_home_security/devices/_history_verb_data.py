@@ -2,7 +2,8 @@
 the eufy app's HomeBase 3 group; do not edit. :data:`QUERY_EVENT_LIST_CMD`: per
 product code, the history verb its thing description names (``query_event_list_cmd``).
 :data:`HB3_GROUP`: the serial prefixes the app lists with 10011 whatever their thing
-description names."""
+description names. :data:`NO_LOCAL_EVENTS`: the serial prefixes of the stations the
+app never asks for their local events (it shows the cloud's event list for them)."""
 
 from typing import Final
 
@@ -23,5 +24,38 @@ HB3_GROUP: Final[frozenset[str]] = frozenset(
         "T8040",
         "T8N00",
         "T9000",
+    }
+)
+
+NO_LOCAL_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "T7400",
+        "T7401",
+        "T7402",
+        "T8500",
+        "T8501",
+        "T8502",
+        "T8503",
+        "T8504",
+        "T8506",
+        "T8510",
+        "T8520",
+        "T85D0",
+        "T85D2",
+        "T85F0",
+        "T85F1",
+        "T85F2",
+        "T85F3",
+        "T85L0",
+        "T85L1",
+        "T85P0",
+        "T85P1",
+        "T8790",
+        "T87B0",
+        "T87B1",
+        "T87B2",
+        "T87B3",
+        "T87B4",
+        "T87B5",
     }
 )

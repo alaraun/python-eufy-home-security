@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from eufy_home_security.devices.types import MODELS
 from eufy_home_security.p2p import messages
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -127,8 +128,38 @@ def test_check_fails_on_a_stale_table_and_writes_nothing(tmp_path: Path) -> None
 
 
 def test_the_rendered_table_reads_back() -> None:
-    text = gen.render({"T9990": 10011}, ["T9991"])
+    text = gen.render({"T9990": 10011}, ["T9991"], ["T9992", "T9993"])
     namespace: dict[str, Any] = {}
     exec(compile(text, "<rendered>", "exec"), namespace)  # noqa: S102
     assert namespace["QUERY_EVENT_LIST_CMD"] == {"T9990": 10011}
     assert namespace["HB3_GROUP"] == frozenset({"T9991"})
+    assert namespace["NO_LOCAL_EVENTS"] == frozenset({"T9992", "T9993"})
+
+
+def test_no_local_events_are_the_safes_drops_trackers_and_locks_without_a_camera() -> None:
+    codes = gen.no_local_events(MODELS)
+    assert codes == sorted(codes)
+    assert {"T7400", "T7402", "T8520", "T8790", "T87B5"} <= set(codes)
+    assert not set(codes) & set(gen.VIDEO_LOCKS)
+    assert set(codes) == {
+        *gen.SMART_SAFES,
+        *gen.SMART_DROPS,
+        *gen.TRACKERS,
+        *(set(gen.SMART_LOCKS) - set(gen.VIDEO_LOCKS)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "extra", "message"),
+    [
+        ("VIDEO_LOCKS", "T9990", "video locks outside the lock list: T9990"),
+        ("SMART_SAFES", "T9990", "T9990 not catalogued"),
+        ("TRACKERS", "T8030", "T8030 in the HB3 group"),
+    ],
+)
+def test_a_no_local_events_list_without_a_rule_stops_the_generator(
+    monkeypatch: pytest.MonkeyPatch, name: str, extra: str, message: str
+) -> None:
+    monkeypatch.setattr(gen, name, (*getattr(gen, name), extra))
+    with pytest.raises(SystemExit, match=message):
+        gen.no_local_events(MODELS)
