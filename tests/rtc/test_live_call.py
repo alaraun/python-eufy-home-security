@@ -57,7 +57,7 @@ from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
 from eufy_home_security.testing.rtc_media import MEDIA_IV, MEDIA_KEY, FakeLiveDevice
 
 from .test__tasks import converts_its_cancel
-from .test_media_call import DEVICE, StubSignaling, offer, open_call, pair
+from .test_media_call import DEVICE, OTHER_SDP, StubSignaling, offer, open_call, pair
 
 OPEN_BODY = json.dumps({"cmd": 1003, "mChannel": 3, "payload": {"streamtype": 2}}).encode()
 OPEN = LiveCommand(1350, OPEN_BODY)
@@ -96,6 +96,25 @@ async def test_the_open_succeeds_on_the_answer_and_the_stop_goes_before_the_hang
     assert signaling.hangups == 1
     assert client.closed
     assert closed == ["x"]
+
+
+async def test_the_commands_and_frames_take_the_answers_crypto_key_and_iv() -> None:
+    """The answer's ``sdp_info`` names other secrets than the device uses; its
+    ``crypto_key`` / ``crypto_iv`` seal the open and stop and the video."""
+    device = FakeLiveDevice(VideoCodec.H264)
+    signaling = StubSignaling(
+        offer(OTHER_SDP, crypto_key=MEDIA_KEY.decode(), crypto_iv=MEDIA_IV.decode())
+    )
+    try:
+        async with asyncio.timeout(5):
+            stream, signaling, _client = await live(device, signaling=signaling)
+            first = await anext(stream)
+            await stream.aclose()
+    finally:
+        await device.close()
+    assert first.is_keyframe
+    assert [(t, ch) for t, ch, _ in device.commands] == [(1350, 3), (1004, 3)]
+    assert device.refused == []
 
 
 async def test_an_acknowledgement_alone_is_no_open() -> None:
@@ -159,13 +178,27 @@ def device_data(body: bytes, seq: int = 0, *, subtype: int = 0) -> bytes:
     return RtcpApp(subtype, 9, APP_NAME, encode_cc(FrameType.DATA, seq, body)).encode()
 
 
-async def commands_on(wire: Wire) -> MediaCommands:
+async def commands_on(wire: Wire, content_key: str = MEDIA_KEY.decode()) -> MediaCommands:
     return MediaCommands(
         cast("IceAgent", wire),
-        content_key=MEDIA_KEY.decode(),
+        content_key=content_key,
         ssrc=0x11223344,
         heartbeat_interval=0,
     )
+
+
+async def test_an_empty_call_key_refuses_a_sealed_command_before_sending_it() -> None:
+    """The live call's command route under a call key empty up to its first NUL: a
+    sealed command is refused with ``ProtocolError``, nothing is sent or awaited."""
+    wire = Wire()
+    commands = await commands_on(wire, "\x00" * 16)
+    try:
+        with pytest.raises(ProtocolError, match="call key is empty"):
+            await commands.request(1350, OPEN_BODY, channel=3, timeout=2)
+        assert wire.sent == []
+        assert all(not waiting for waiting in commands._waiting.values())
+    finally:
+        await commands.close()
 
 
 async def test_a_command_is_sealed_in_azwc_with_the_clients_audio_ssrc() -> None:
@@ -360,20 +393,36 @@ async def test_a_cancel_of_the_closer_during_close_reaches_it() -> None:
         waiting.result()  # the close still failed the waiting request
 
 
+async def test_a_short_crypto_key_is_the_command_routes_key_padded_with_zero_bytes() -> None:
+    """A short ``crypto_key`` keys the command route zero-padded to 16 bytes; the
+    ``sdp_info`` key is not used instead."""
+    signaling = StubSignaling(offer(DEVICE, crypto_key="short"))
+    client, _end = pair()
+    call = await open_call(signaling, client, encrypted=False)
+    commands = MediaCommands(
+        call.ice, content_key=call.answer.call_key, ssrc=1, heartbeat_interval=0
+    )
+    try:
+        assert commands._cipher._key == b"short" + bytes(11)
+    finally:
+        await commands.close()
+        await call.close()
+
+
 async def test_a_media_key_the_command_route_cannot_take_hangs_the_call_up() -> None:
     short = SdpInfo(
         audio_ssrc=1,
         video_ssrc=2,
         ice_ufrag=DEVICE.ice_ufrag,
         ice_pwd=DEVICE.ice_pwd,
-        content_key="short",
+        content_key="\x00" * 16,
         content_iv=DEVICE.content_iv,
     )
     signaling = StubSignaling(offer(short))
     client, _end = pair()
     call = await open_call(signaling, client, encrypted=False)
     closed: list[str] = []
-    with pytest.raises(ProtocolError):
+    with pytest.raises(ProtocolError, match="empty"):
         await start_live(
             call,
             channel=3,

@@ -5,10 +5,11 @@
 credentials, content key and IV), runs ICE as the controlled side with the candidates
 exchanged as INFO ``{"candidate": ...}``, and returns a :class:`MediaCall` whose
 :meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): SRTP under
-the template key, the in-frame layer under the answer's content key and IV when the
-station encrypts. Closing the stream runs the caller's stop and hangs the call up. A
-failure before the call is up hangs it up and closes the connection. Declared (eufy app);
-not run against a device yet.
+the template key, the in-frame layer under the answer's call key and IV
+(:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device INFO
+changes neither) when the station encrypts. Closing the stream runs the caller's stop and
+hangs the call up. A failure before the call is up hangs it up and closes the connection.
+Declared (eufy app); not run against a device yet.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ from .live_media import RtcMediaReceiver
 from .live_stream import FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, RtcLiveStream
 from .media import TurnServer
 from .sdp import SDES_INLINE_KEY, SdpInfo
-from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer
+from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, note_info_fields
 from .signaling import CallEventKind
 from .srtp import SrtpContext
 
@@ -109,24 +110,27 @@ class MediaCall:
 
 
 def media_cipher(answer: CallAnswer, *, encrypted: bool) -> MediaCipher | None:
-    """The in-frame cipher of the answer's content key and IV, None for a clear call.
-    Raises :class:`~..exceptions.ProtocolError` for a key or IV of another size."""
+    """The in-frame cipher of the answer's call key and IV, None for a clear call.
+    Raises :class:`~..exceptions.ProtocolError` for a key shorter than 16 bytes or an IV
+    shorter than 8 (:meth:`~.frame_crypto.MediaCipher.from_text`)."""
     if not encrypted:
         return None
-    info = answer.sdp_info
     try:
-        return MediaCipher.from_text(info.content_key, info.content_iv)
-    except (ValueError, UnicodeEncodeError) as err:
+        return MediaCipher.from_text(answer.call_key, answer.call_iv)
+    except ValueError as err:
         raise ProtocolError(f"the device's media key does not fit: {err}") from err
 
 
-async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent) -> None:
-    """Feed the device's candidates to ICE; a hang-up or error code closes the connection."""
+async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent, log_name: str) -> None:
+    """Feed the device's candidates to ICE (an INFO's answer fields are only noted:
+    :func:`~.session.note_info_fields`); a hang-up or error code closes the connection."""
     seen = 0
+    fields: set[str] = set()
     while not (call.ended and call.events.empty()):
         event = await call.events.get()
         if event.kind is not CallEventKind.INFO:
             continue
+        note_info_fields(fields, event.payload, log_name=log_name, call="live call")
         line = event.payload.get(MEDIA_CANDIDATE)
         if not isinstance(line, str) or not line or seen >= MAX_DEVICE_CANDIDATES:
             continue
@@ -158,7 +162,8 @@ async def open_media_call(
     characters); ``encrypted`` says whether the station seals the frames. Raises the
     answer's errors (:class:`~..exceptions.CallRefusedError`,
     :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an
-    answer that does not decode, and :class:`~..exceptions.DeviceTimeoutError` when ICE
+    answer that does not decode or whose key or IV the in-frame cipher cannot take (before
+    ICE gathers, :func:`media_cipher`), and :class:`~..exceptions.DeviceTimeoutError` when ICE
     does not connect within ``ice_timeout``; the call is then hung up and ``ice`` closed.
     ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
     """
@@ -178,11 +183,13 @@ async def open_media_call(
             on_call=placed.append,
         )
         answer = CallAnswer.parse(await failover.answer(call, deadline))
-        cipher = media_cipher(answer, encrypted=encrypted)
+        cipher = media_cipher(answer, encrypted=encrypted)  # before ICE: the call's key
         lines = await ice.gather(
             local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
         )
-        relay = asyncio.get_running_loop().create_task(_relay(signaling, call, ice))
+        relay = asyncio.get_running_loop().create_task(
+            _relay(signaling, call, ice, failover.log_name)
+        )
         for line in lines:
             signaling.send_info(call, {MEDIA_CANDIDATE: line})
         try:

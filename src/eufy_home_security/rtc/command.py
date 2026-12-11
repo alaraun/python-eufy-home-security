@@ -2,15 +2,15 @@
 
 Commands the client sends the station (in an RTCP APP packet or over the data
 channel) and the notifications the station sends back are AES-128-GCM with the AAD
-``b"eufy security"`` under the call's media key, the station's ``crypto_key``. A
-command is an XZYH frame whose body is replaced by ``tag | iv | counter | ciphertext``,
-a notification carries ``tag | iv | ciphertext`` after its frame header.
+``b"eufy security"`` under the call's media key (:func:`media_key`) of the CALL answer's
+``crypto_key`` when that is a non-empty text, else of its ``sdp_info`` content key
+(:attr:`~.session.CallAnswer.call_key`). A command is an XZYH frame whose body is
+replaced by ``tag | iv | counter | ciphertext``, a notification carries ``tag | iv |
+ciphertext`` after its frame header.
 
-Declared (eufy app); not verified on hardware. Where the key comes from is inferred,
-not established: a HomeBase 3's CALL 200 carries no ``crypto_key``, only its
-``sdp_info``, so the first 16 bytes of that answer's content key are the likely key
-(:func:`media_key`). See
-``docs/protocol/rtc-signaling.md`` § Command encryption.
+Declared (eufy app); the ``crypto_key`` rule is not verified on hardware. A HomeBase 3's
+CALL 200 carries no ``crypto_key`` (verified), so its calls take the ``sdp_info`` key.
+See ``docs/protocol/rtc-signaling.md`` § Command encryption.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from ..exceptions import ProtocolError
 from ..p2p.crypto import GCM_AAD
 from ..p2p.xzyh import HEADER_LEN as FRAME_HEADER_LEN
 
-#: The media key is an AES-128 key: the first 16 bytes of the key text.
+#: The media key is an AES-128 key: the first 16 bytes of the key text, zero-padded.
 MEDIA_KEY_LEN: Final = 16
 _GCM_IV_LEN: Final = 12
 _GCM_TAG_LEN: Final = 16
@@ -43,13 +43,15 @@ def is_sealed(frame: bytes) -> bool:
 
 
 def media_key(content_key: str | bytes) -> bytes:
-    """The 16-byte media key of a ``crypto_key`` or content key (the source is inferred;
-    see the module docstring). Raises :class:`~.exceptions.ProtocolError` for a shorter
-    one."""
+    """The 16-byte media key of a call key, as the eufy app keys its commands: the key
+    text up to its first NUL, cut to 16 bytes, a shorter one padded with zero bytes.
+    Raises :class:`~.exceptions.ProtocolError` for a key that is empty up to its first
+    NUL (the app seals no command under it)."""
     raw = content_key.encode() if isinstance(content_key, str) else bytes(content_key)
-    if len(raw) < MEDIA_KEY_LEN:
-        raise ProtocolError("RTC media key is shorter than 16 bytes")
-    return raw[:MEDIA_KEY_LEN]
+    raw = raw.split(b"\0", 1)[0]
+    if not raw:
+        raise ProtocolError("RTC media key is empty")
+    return raw[:MEDIA_KEY_LEN].ljust(MEDIA_KEY_LEN, b"\0")
 
 
 def encrypt_command(key: bytes, frame: bytes, counter: int, *, iv: bytes | None = None) -> bytes:
@@ -93,35 +95,50 @@ def _open(keys: tuple[bytes | None, ...], payload: bytes, skip: int, what: str) 
     raise ProtocolError(f"RTC {what} did not authenticate")
 
 
-def decrypt_notification(key: bytes, payload: bytes, *, previous_key: bytes | None = None) -> bytes:
+def decrypt_notification(
+    key: bytes | None, payload: bytes, *, previous_key: bytes | None = None
+) -> bytes:
     """A station notification's payload (``tag | iv | ciphertext``, after its frame
     header), opened with ``key``, else ``previous_key`` (the station keeps the previous
-    key usable across a key change). Raises :class:`~.exceptions.ProtocolError` when
-    neither authenticates it or it is too short."""
+    key usable across a key change; None: no such key). Raises
+    :class:`~.exceptions.ProtocolError` when neither authenticates it or it is too short."""
     return _open((key, previous_key), payload, 0, "notification")
 
 
 def decrypt_command_reply(
-    key: bytes, payload: bytes, *, previous_key: bytes | None = None
+    key: bytes | None, payload: bytes, *, previous_key: bytes | None = None
 ) -> bytes:
     """A station command reply's payload (``tag | iv | counter | ciphertext``, after its
     frame header), opened like :func:`decrypt_notification`."""
     return _open((key, previous_key), payload, _COUNTER_LEN, "command reply")
 
 
+def _call_key(content_key: str | bytes | None) -> bytes | None:
+    """:func:`media_key` of ``content_key``; None for None or a key empty up to its NUL."""
+    try:
+        return None if content_key is None else media_key(content_key)
+    except ProtocolError:
+        return None
+
+
 class CommandCipher:
     """A call's media key for commands, notifications and replies: counts the commands
-    and keeps the previous key usable across a :meth:`rotate`."""
+    and keeps the previous key usable across a :meth:`rotate`. A call key empty up to its
+    first NUL is taken: as in the eufy app, only sealing a command under it is refused."""
 
     def __init__(
         self, content_key: str | bytes, *, previous_key: str | bytes | None = None
     ) -> None:
-        self._key = media_key(content_key)
-        self._previous = media_key(previous_key) if previous_key is not None else None
+        self._key = _call_key(content_key)
+        self._previous = _call_key(previous_key)
         self._counter = 0
 
     def encrypt(self, frame: bytes, *, iv: bytes | None = None) -> bytes:
-        """Seal an XZYH command ``frame`` and advance the counter."""
+        """Seal an XZYH command ``frame`` and advance the counter. Raises
+        :class:`~.exceptions.ProtocolError` under an empty call key (the eufy app sends no
+        command under it)."""
+        if self._key is None:
+            raise ProtocolError("RTC call key is empty: the command cannot be sealed")
         packet = encrypt_command(self._key, frame, self._counter, iv=iv)
         self._counter = (self._counter + 1) & 0xFFFFFFFF
         return packet
@@ -136,4 +153,4 @@ class CommandCipher:
 
     def rotate(self, content_key: str | bytes) -> None:
         """Adopt a new media key, keeping the current one as the fallback."""
-        self._previous, self._key = self._key, media_key(content_key)
+        self._previous, self._key = self._key, _call_key(content_key)

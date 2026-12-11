@@ -43,6 +43,7 @@ from ..p2p.session import CommandIdentity
 from ..p2p.session.core import Inbound
 from ..p2p.session.keys import SessionKeys
 from ..p2p.session.link import CommandRoute, LinkHost, LinkStats
+from ..p2p.xzyh import HEADER_LEN as FRAME_HEADER_LEN
 from ..p2p.xzyh import Frame, FrameType, decode_frame, encode_frame
 from ._tasks import log_failure
 from .command import CommandCipher, is_sealed
@@ -65,6 +66,11 @@ NOTIFY_CHANNEL: Final = 2
 RECONNECT_WAIT: Final = 60.0
 #: The connect path :class:`~..p2p.session.stats.SessionStats` counts a link under.
 CONNECT_PATH: Final = "webrtc"
+#: Frame types whose last sealed command the link keeps for :meth:`RtcLink.stats`'
+#: ``commands_returned_unopened`` (a library bound; the oldest type is dropped).
+MAX_SENT_TAGS: Final = 32
+#: The GCM tag that leads a sealed command's body.
+_TAG_LEN: Final = 16
 
 
 def decode_ack(payload: bytes) -> int | None:
@@ -135,6 +141,9 @@ class RtcLink:
         self._closed = False
         self._sealed_seen = False
         """Whether a frame of the station authenticated under a media key (sticky)."""
+        self._sent_tags: dict[int, bytes] = {}
+        """Frame type -> the sealed body of its last sealed command (length and tag)."""
+        self._returned_unopened = 0
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -164,8 +173,12 @@ class RtcLink:
         return True
 
     def stats(self) -> LinkStats:
-        """The RTC session's connect record; the P2P counters stay at their defaults."""
-        return LinkStats(rtc=dataclasses.asdict(self._rtc.stats()))
+        """The RTC session's connect record plus ``commands_returned_unopened``
+        (acknowledgements that were a sealed command's own body: the station did not open
+        it, most likely a wrong command key); the P2P counters stay at their defaults."""
+        record = dataclasses.asdict(self._rtc.stats())
+        record["commands_returned_unopened"] = self._returned_unopened
+        return LinkStats(rtc=record)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -220,7 +233,7 @@ class RtcLink:
         conn = _Connection(
             self._rtc.link_generation,
             channel,
-            CommandCipher(answer.sdp_info.content_key),
+            CommandCipher(answer.call_key),
             sealed=True if self._sealed_seen else None,
         )
         conn.reader = asyncio.get_running_loop().create_task(
@@ -288,7 +301,9 @@ class RtcLink:
         this connection are clear or the body is empty; returns the KCP token for
         :meth:`acked`. Raises :class:`~..exceptions.UnsupportedError` for the RTCP route
         (it rides the media call) and an oversized frame,
-        :class:`~..exceptions.StationUnreachableError` without a connection."""
+        :class:`~..exceptions.StationUnreachableError` without a connection and
+        :class:`~..exceptions.ProtocolError` for a command to be sealed under an empty call
+        key (nothing sent)."""
         if route is not CommandRoute.DATA:
             raise UnsupportedError("the RTCP command route rides the WebRTC media call")
         conn = self._conn
@@ -300,6 +315,8 @@ class RtcLink:
         frame = encode_frame(frame_type, plaintext, subheader)
         sealed = bool(plaintext) and conn.sealed is not False
         data = conn.cipher.encrypt(frame) if sealed else frame
+        if sealed:
+            self._keep_tag(frame_type, data[FRAME_HEADER_LEN:])
         if _WIRE.isEnabledFor(logging.DEBUG):
             obj = decode_json_payload(plaintext)
             _WIRE.debug(
@@ -350,6 +367,7 @@ class RtcLink:
         try:
             if channel == COMMAND_CHANNEL:
                 frame = _ack(decode_frame(message.payload))
+                self._check_returned(frame)
             else:
                 frame = self._open_notify(conn, message.payload)
         except ProtocolError as exc:
@@ -358,6 +376,28 @@ class RtcLink:
                 _LOGGER.debug("%s: WebRTC frame dropped: %s", self._log_name, exc)
             return
         self._session._dispatch(Inbound(channel, frame, self._session))
+
+    def _keep_tag(self, frame_type: int, body: bytes) -> None:
+        self._sent_tags.pop(frame_type, None)
+        if len(self._sent_tags) >= MAX_SENT_TAGS:
+            del self._sent_tags[next(iter(self._sent_tags))]
+        self._sent_tags[frame_type] = body[:_TAG_LEN] + len(body).to_bytes(4, "little")
+
+    def _check_returned(self, frame: Frame) -> None:
+        """Count an acknowledgement whose body has the length of the last sealed command
+        of its type and starts with that command's tag: the command came back unopened."""
+        kept = self._sent_tags.get(frame.type)
+        body = frame.payload
+        if kept is None or len(body) < _TAG_LEN:
+            return
+        if body[:_TAG_LEN] + len(body).to_bytes(4, "little") != kept:
+            return
+        self._returned_unopened += 1
+        if self._throttle.should_log("returned unopened"):
+            _LOGGER.debug(
+                "%s: the station returned a command unopened (wrong command key?)",
+                self._log_name,
+            )
 
     def _open_notify(self, conn: _Connection, data: bytes) -> Frame:
         """A NOTIFY frame with its plaintext: a sealed one opened (GCM-tagged, the tag

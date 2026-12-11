@@ -210,13 +210,17 @@ client has run only against the library's loopback fake
 2. a kind-5 CALL on channel 0 whose `sdp_info` byte 2 has bit 0 set when the station's
    kcp_type is 2 and never bit 1. The eufy app also sets bit 1 when it offers QUIC; this
    client runs KCP only;
-3. the device's answer: its `sdp_info` (ICE username and password, content key, byte 2)
-   and `transport_caps`, read as the eufy app reads it: from `pbsdp` when the answer
-   carries a non-empty one (0 when it does not decode or lacks field 3.16), and from the
-   JSON `transport_caps` key only when it does not (`rtc/sdp.py` `read_pbsdp`, a bounded
-   reader). The data channel runs QUIC when bit 1 is set in both the
-   client's byte 2 and `transport_caps`, else KCP; with this client's byte it is always
-   KCP (a device that picked QUIC would raise `UnsupportedError`);
+3. the device's answer: its `sdp_info` (ICE username and password, content key, byte 2),
+   its `crypto_key` and `crypto_iv` when they are texts (each, when non-empty up to its
+   first NUL, replaces the `sdp_info` key or IV, [Command encryption](#command-encryption);
+   a call key that is empty up to its first NUL keeps the call, only a sealed command is
+   refused; a text that is no UTF-8 fails the answer) and `transport_caps`, read as the
+   eufy app reads it: from `pbsdp` when the answer carries a non-empty one (0 when it does
+   not decode or lacks field 3.16), and from the JSON `transport_caps` key only when it
+   does not (`rtc/sdp.py` `read_pbsdp`, a bounded reader). The data channel runs QUIC when
+   bit 1 is set in both the client's byte 2 and `transport_caps`, else KCP; with this
+   client's byte it is always KCP (a device that picked QUIC would raise
+   `UnsupportedError`);
 4. ICE as the controlled side over `aioice` (`rtc/ice.py`: UDP and IPv4 only, the call's
    TURN relay, at most 16 remote candidates), the candidates exchanged as above; the
    client's own are sent again after 0.3, 0.4, ... s (100 ms steps, 200 ms from the
@@ -293,9 +297,15 @@ later ones as `other`), the newest connect's candidate types on each side (`host
 `srflx`, `prflx`, `relay`, any other as `other`; the device's counted as they arrive,
 also those ICE then rejects), whether its CALL was accepted with a TURN relay (None
 while no 100 or 200 arrived), its selected pair's types, the time the newest successful
-connect took, and the last error's class and code, and how many signaling servers it
-knows, logged in to and marked failed. It holds no address, identifier or key. The
-station link hands it to the station session's `SessionStats.rtc`.
+connect took, and the last error's class and code, how many signaling servers it knows,
+logged in to and marked failed, and how the newest answer carried `crypto_key` and
+`crypto_iv` (`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as the
+`sdp_info` value, `differs`; None before an answer), and which of `sdp`, `crypto_key` and
+`crypto_iv` a device INFO on the newest connect's call carried as a text
+(`device_info_fields`, no values; such an INFO changes no key on the data call, as in the
+eufy app, and is logged at DEBUG once per 5 minutes per station). It holds no address,
+identifier or key. The station link hands it to the station session's `SessionStats.rtc`, adding its
+own `commands_returned_unopened` ([Station link](#station-link)).
 
 ### Server failover
 
@@ -389,9 +399,12 @@ unit. A call whose keyframes do not start with an opener (an SEI first, a PPS fi
 starts at its first keyframe, 0.1 s late. At most 16 SSRCs are ordered; audio and FEC
 packets are not.
 
-**In-frame encryption** (`rtc/frame_crypto.py`) **[app]**: AES-128-GCM under the content
-key and IV of the device's answer (16 and 12 ASCII bytes used as they are, the IV the same
-for every frame), no additional data, the 16-byte tag after the ciphertext:
+**In-frame encryption** (`rtc/frame_crypto.py`) **[app]**: AES-128-GCM under the call's key
+and IV (`CallAnswer.call_key`, `call_iv`), each read as a C string (UTF-8, up to its first
+NUL): the key's first 16 bytes and the IV's first 63 (the eufy app keeps 63), the same IV
+for every frame; no additional data, the 16-byte tag after the ciphertext. A key shorter
+than 16 bytes (the app reads past its end) or an IV shorter than 8 bytes fails the call
+with `ProtocolError` (library rules):
 
 | what | scope |
 |---|---|
@@ -432,13 +445,18 @@ is counted (`ReceiverStats`; `dropped_before_keyframe` includes the frames a los
 **The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
 station's logged-in signaling client (with the [server failover](#server-failover)), its
 channel the camera's, with a fresh `sdp_info` (data-channel flag clear); the device's
-answer gives its ICE credentials and the content key and IV of the in-frame layer (16 and
-12 characters, else `ProtocolError`); ICE runs as the controlled side, candidates going
-both ways as INFO `{"candidate": ...}` (at most 16 of the device's taken), within 20 s or
-`DeviceTimeoutError`. A refusal, an answer that does not decode or ICE that does not
-connect hangs the call up and closes the connection before the error is raised.
-`MediaCall.stream` is the live view (`rtc/live_stream.py` `RtcLiveStream`), with the
-surface of a P2P live stream: iterate it for `MediaFrame`s from the first keyframe on;
+answer gives its ICE credentials and the key and IV of the in-frame layer (a non-empty
+`crypto_key` / `crypto_iv` of the answer, each on its own, else the `sdp_info` content key
+and IV), checked before ICE gathers (a key or IV the in-frame layer cannot take raises
+`ProtocolError` with no candidate sent). The call takes its key with the answer, as the
+eufy app does **[app]**: a device INFO changes neither, also one that carries `sdp`,
+`crypto_key` or `crypto_iv` (one DEBUG line per 5 minutes per station names those fields).
+ICE runs as the controlled side,
+candidates going both ways as INFO `{"candidate": ...}` (at most 16 of the device's
+taken), within 20 s or `DeviceTimeoutError`. A refusal, an answer that does not decode or
+ICE that does not connect hangs the call up and closes the connection before the error is
+raised. `MediaCall.stream` is the live view (`rtc/live_stream.py` `RtcLiveStream`), with
+the surface of a P2P live stream: iterate it for `MediaFrame`s from the first keyframe on;
 RTCP packets go to the caller's command channel; `aclose` (or leaving `async with`) runs
 the caller's live stop, then hangs the call up and closes the connection, once, a failed
 stop logged rather than raised. It raises `DeviceTimeoutError` when no media arrives
@@ -571,18 +589,30 @@ image has no `width` or `height`, and `full_resolution` does not apply.
 
 ## Command encryption
 
-`rtc/command.py` **[app]**. Commands and the station's notifications are
-AES-128-GCM with the AAD `eufy security` under the call's media key, the station's
-`crypto_key`. Where that key comes from is **[open]**: a HomeBase 3's CALL 200 carries no
-`crypto_key`, only its `sdp_info`, so the first 16 bytes of that answer's content key
-are the inferred key (`media_key`). A command is the XZYH frame with header
-byte 0x0a set to 10, byte 0x0d to 1 and the length to the new body, the body replaced
-by `tag[16] | iv[12] | u32 counter | ciphertext`; the counter counts the call's commands
-and is not authenticated. A command without a body is not sealed: its 16-byte header
-goes alone, in clear. A notification carries `tag | iv | ciphertext` after its frame
-header; the station's acknowledgement of a command is not encrypted. A station keeps its
-previous key usable across a key change, so the client tries the current key, then the
-previous one.
+`rtc/command.py` **[app]**. Commands and the station's notifications are AES-128-GCM with
+the AAD `eufy security` under the call's media key (`media_key`): the call key read as a C
+string (up to its first NUL), its first 16 bytes, a shorter one padded with zero bytes
+**[app]**. The call key is the CALL answer's `crypto_key` when that is non-empty up to its
+first NUL, else the answer's `sdp_info` content key; the in-frame IV of a live call is
+likewise `crypto_iv` by the same rule, else the `sdp_info` IV, decided apart from the key
+(`CallAnswer.call_key`, `call_iv`) **[app]**. Any other JSON value of either field counts
+as absent. A text that does not encode as UTF-8 (a lone surrogate escape) fails the answer
+with `ProtocolError`, as the eufy app's JSON parser fails such a message, and as an
+unreadable `sdp_info` does. A call key that is empty up to its first NUL keeps the call,
+as in the eufy app: a command to be sealed under it fails with `ProtocolError` before it
+is sent (the app seals none under an empty key), a station that takes commands clear is
+served, and a sealed notification does not open. A HomeBase 3's CALL 200 carries neither
+field **[verified]**, so its calls take the `sdp_info` key; an answer that carries a
+`crypto_key` has not been seen on hardware. A device INFO changes no key on either call
+kind, as in the eufy app: the call takes its key with the answer (the session's stats name
+what such an INFO carried on the data call; [live call](#media-plane)). A command is the
+XZYH frame with header byte 0x0a set to 10, byte 0x0d to 1 and the length to the new body,
+the body replaced by `tag[16] | iv[12] | u32 counter | ciphertext`; the counter counts the
+call's commands and is not authenticated. A command without a body is not sealed: its
+16-byte header goes alone, in clear. A notification carries `tag | iv | ciphertext` after
+its frame header; the station's acknowledgement of a command is not encrypted. A station
+keeps its previous key usable across a key change, so the client tries the current key,
+then the previous one.
 
 ## Command channel
 
@@ -709,6 +739,12 @@ supervisor) is the same as over P2P; only the link differs:
   sealed frame authenticates (the eufy app decides it from a per-model list the library
   does not copy). A frame that does not decode or open is counted
   (`SessionStats.dropped_undecodable`) and dropped; any other message type is ignored.
+  An acknowledgement whose body has the length of the last sealed command of its frame
+  type and starts with that command's GCM tag is the command handed back unopened (most
+  likely a wrong command key): the link counts it (`commands_returned_unopened` in
+  `SessionStats.rtc`; the last sealed command of at most 32 frame types is kept) and logs
+  it at DEBUG, once per 5 minutes, and its code is read as any other (a library
+  diagnostic, no app counterpart).
 - **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
   of its message; that is transport delivery, never success: only the station's
   acknowledgement or result settles a command, as over P2P.
@@ -741,7 +777,8 @@ station link is declared from the eufy app and not verified on hardware.
   clear;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
-- the source of the command media key (the answer's `sdp_info` content key is inferred);
+- an answer carrying `crypto_key` or `crypto_iv` on hardware (their format, and which
+  stations send them);
 - this client and session against hardware (only a probe client has run the sequence);
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
   runs did);
