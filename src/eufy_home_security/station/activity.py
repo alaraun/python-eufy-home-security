@@ -59,7 +59,8 @@ class StationActivity:
             # may still report 1192/1193 and should not be excluded.
             if model is not None and not model.has_camera:
                 continue
-            current = (device.detected_events, device.recorded_events)
+            # Zero is not a usable activity baseline.
+            current = (device.detected_events or None, device.recorded_events or None)
             previous = self._previous.get(serial)
             next_values[serial] = current
             if previous is None:
