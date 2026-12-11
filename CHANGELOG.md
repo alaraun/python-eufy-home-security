@@ -4,6 +4,13 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.26](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.25...v0.4.26) (2026-12-11)
+
+
+### Bug Fixes
+
+* **rtc:** take the call key and IV from a non-empty crypto_key / crypto_iv of the CALL answer, read as C strings, a short command key padded with zero bytes and the in-frame cipher keyed by the key's first 16 bytes and the IV's first 63, as the eufy app does (else the sdp_info key and IV; a HomeBase 3 sends neither), and report how the answer and the device's INFOs carried them and commands the station returns unopened in the RTC diagnostics ([issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#328](https://github.com/alaraun/python-eufy-home-security/issues/328)) ([4d4115d](https://github.com/alaraun/python-eufy-home-security/commit/4d4115db4b1c6847117f5f134352a2401e3fb361))
+
 ## [0.4.25](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.24...v0.4.25) (2026-12-10)
 
 
