@@ -448,6 +448,16 @@ async def test_an_unreadable_answer_fails_step_three_with_its_keys_recorded(
     assert report.call.transport is None
 
 
+async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_step_three(
+    fake: FakeRtcServer, run: Any
+) -> None:
+    fake.answer_extra = {"crypto_key": "\ud800" + "k" * 16}
+    report = await run()
+    assert report.call.outcome.status is StepStatus.FAILED
+    assert report.call.outcome.error == "ProtocolError"
+    assert report.ice.outcome.status is StepStatus.SKIPPED
+
+
 async def test_the_caps_are_the_parsed_answers(
     fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -850,13 +860,14 @@ def test_the_sdp_unit_fields_are_recorded() -> None:
     assert reading.sdp_fields == (16,)
 
 
-def guard_mode_frame(sealed: bool) -> bytes:
-    """A PARAM_NOTIFY frame naming param 1224, clear or sealed as a station seals it."""
+def guard_mode_frame(sealed: bool, key: str = DEVICE_INFO.content_key) -> bytes:
+    """A PARAM_NOTIFY frame naming param 1224, clear or sealed under ``key`` as a station
+    seals it."""
     body = json.dumps({"params": [{"param_type": "1224", "param_value": "1"}]}).encode()
     if not sealed:
         return encode_frame(0x044F, body, bytes(6))
     iv = bytes(range(12))
-    sealed_body = AESGCM(DEVICE_INFO.content_key.encode()[:16]).encrypt(iv, body, b"eufy security")
+    sealed_body = AESGCM(key.encode()[:16]).encrypt(iv, body, b"eufy security")
     payload = sealed_body[-16:] + iv + sealed_body[:-16]  # tag | iv | ciphertext
     return encode_frame(0x044F, payload, bytes([10, 0, 0, 0, 0, 0]))
 
@@ -899,6 +910,19 @@ async def test_only_the_first_guard_mode_frame_is_timed(
     fake.unasked = [(DataMsgType.NOTIFY, guard_mode_frame(False))] * 2
     report = await run()
     assert report.data_channel.guard_mode_at == 0.5
+
+
+@pytest.mark.parametrize(("crypto_key", "opened"), [("q" * 16, (1, 0)), ("", (0, 1))])
+async def test_a_sealed_frame_opens_under_the_answers_crypto_key(
+    fake: FakeRtcServer, run: Any, crypto_key: str, opened: tuple[int, int]
+) -> None:
+    """A non-empty ``crypto_key`` is the key a sealed frame opens with; an empty one
+    leaves the ``sdp_info`` key, under which this frame does not open."""
+    fake.crypto_key = crypto_key
+    fake.unasked = [(DataMsgType.NOTIFY, guard_mode_frame(True, key="q" * 16))]
+    report = await run()
+    channel = report.data_channel
+    assert (channel.sealed_opened, channel.sealed_unread) == opened
 
 
 async def test_a_sealed_guard_mode_frame_counts_by_its_clear_type(

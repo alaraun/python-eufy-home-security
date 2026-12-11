@@ -205,7 +205,8 @@ class LinkStats:
     conn_init_reply: ConnInitShape | None = None
     key_probe: KeyProbe | None = None
     rtc: Mapping[str, Any] | None = None
-    """A WebRTC link's connect record (``RtcSessionStats`` as a dict); None on P2P."""
+    """A WebRTC link's connect record (``RtcSessionStats`` as a dict, plus the link's
+    ``commands_returned_unopened``); None on P2P."""
 
 
 class StationLink(Protocol):

@@ -1102,6 +1102,48 @@ async def test_a_t8223_opens_and_stops_on_the_calls_the_station_rule_picks(
     assert await left_running(device) == []
 
 
+@pytest.mark.parametrize(
+    ("base", "firmware", "open_route", "sealed"),
+    [(HUB, "3.8.7.4", LIVE, True), (M8025, "4.0.8.0", DATA, False)],
+    ids=["homebase-3", "t8025"],
+)
+async def test_a_t8223_takes_the_answers_crypto_key_on_both_calls(
+    device: FakeLiveDevice,
+    *,
+    base: CloudDevice,
+    firmware: str,
+    open_route: RtcCommandRoute,
+    sealed: bool,
+) -> None:
+    """Both answers carry a ``crypto_key`` and ``crypto_iv`` other than their ``sdp_info``
+    secrets, which the device does not use: the data call and the live call seal under the
+    ``crypto_key``, the video opens under it and the ``crypto_iv``."""
+    device.routes = {1000: open_route, 1004: DATA}
+    device.sealed = sealed
+    other = dataclasses.replace(DEVICE_INFO, content_key="s" * 16, content_iv="t" * 12)
+    fake = await FakeRtcServer(
+        device_info=other,
+        live_device=device,
+        data_device=device,
+        crypto_key=MEDIA_KEY.decode(),
+        crypto_iv=MEDIA_IV.decode(),
+    ).start()
+    try:
+        station = hub(fake, DUAL, firmware=firmware, base=base)
+        async with asyncio.timeout(10):
+            stream = await station.async_open_live(DUAL.device_sn)
+            async with stream:
+                frames = [await anext(stream) for _ in range(2)]
+            await device.stopped.wait()
+        await station.async_close()
+    finally:
+        await fake.close()
+    assert frames[0].data == annex_b(keyframe(VideoCodec.H264, seed=0))
+    assert sorted(fake.call_kinds()) == [5, 6]
+    assert device.taken == [(open_route, 1000), (DATA, 1004)]
+    assert (fake.refused, device.refused) == ([], [])
+
+
 async def test_a_t8223_behind_a_t8025_takes_its_live_image_with_the_open_on_the_data_call(
     both: FakeRtcServer, device: FakeLiveDevice
 ) -> None:

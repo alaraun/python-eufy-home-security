@@ -80,6 +80,11 @@ class CallFailover:
         self._relogin_at: float | None = None
         """When the last re-login after a 480 began (the loop's clock)."""
 
+    @property
+    def log_name(self) -> str:
+        """The station's name in log lines."""
+        return self._log_name
+
     def add_discovered(self, signaling: FailoverSignaling) -> None:
         """Keep the servers the client's last DISCOVER answer named."""
         for address in signaling.discovered:

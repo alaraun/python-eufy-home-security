@@ -178,7 +178,47 @@ def test_from_text_takes_the_answer_strings() -> None:
     assert cipher.parameter_set(VideoCodec.HEVC, sealed_ps(VPS)) == VPS
 
 
-@pytest.mark.parametrize(("key", "iv"), [(b"short", IV), (KEY, b"short")])
-def test_a_key_or_iv_of_another_size_is_refused(key: bytes, iv: bytes) -> None:
-    with pytest.raises(ValueError, match="16-byte key and a 12-byte IV"):
+def _opens(cipher: MediaCipher, key: bytes, iv: bytes) -> bool:
+    sealed = AESGCM(key).encrypt(iv, VPS[2:], None)
+    return cipher.parameter_set(VideoCodec.HEVC, VPS[:2] + sealed) == VPS
+
+
+@pytest.mark.parametrize(
+    ("key", "iv", "used_key", "used_iv"),
+    [
+        ("k" * 16 + "longer", "v" * 12, b"k" * 16, b"v" * 12),
+        ("k" * 16 + "\x00tail", "v" * 8 + "\x00tail", b"k" * 16, b"v" * 8),
+        ("é" * 8, "v" * 20, "é".encode() * 8, b"v" * 20),
+        ("k" * 16, "v" * 70, b"k" * 16, b"v" * 63),
+        ("é" * 10, "é" * 40, "é".encode() * 8, ("é" * 40).encode()[:63]),
+    ],
+    ids=["long-key", "nul-cut", "utf-8", "iv-cut-to-63", "cut-by-bytes"],
+)
+def test_from_text_takes_the_first_16_key_bytes_and_the_iv_up_to_63(
+    key: str, iv: str, used_key: bytes, used_iv: bytes
+) -> None:
+    """As the eufy app keys the in-frame cipher: the key text and the IV text read as C
+    strings (up to the first NUL, UTF-8), the key's first 16 bytes, the IV's first 63."""
+    assert _opens(MediaCipher.from_text(key, iv), used_key, used_iv)
+
+
+@pytest.mark.parametrize(
+    ("key", "iv"),
+    [("k" * 15, "v" * 12), ("k" * 15 + "\x00" + "k" * 8, "v" * 12), ("k" * 16, "v" * 7)],
+    ids=["short-key", "short-key-up-to-nul", "short-iv"],
+)
+def test_from_text_refuses_a_key_under_16_or_an_iv_under_8_bytes(key: str, iv: str) -> None:
+    with pytest.raises(ValueError, match="16-byte key and an 8- to 63-byte IV"):
+        MediaCipher.from_text(key, iv)
+
+
+@pytest.mark.parametrize(
+    ("key", "iv"),
+    [(b"k" * 15, IV), (b"k" * 17, IV), (KEY, b"v" * 7), (KEY, b"v" * 64)],
+    ids=["key-15", "key-17", "iv-7", "iv-64"],
+)
+def test_the_cipher_takes_a_16_byte_key_and_an_iv_of_8_to_63_bytes(key: bytes, iv: bytes) -> None:
+    with pytest.raises(ValueError, match="16-byte key and an 8- to 63-byte IV"):
         MediaCipher(key, iv)
+    assert _opens(MediaCipher(KEY, b"v" * 8), KEY, b"v" * 8)
+    assert _opens(MediaCipher(KEY, b"v" * 63), KEY, b"v" * 63)

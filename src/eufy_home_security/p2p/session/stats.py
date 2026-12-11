@@ -254,7 +254,9 @@ class SessionStats:
     rtc: Mapping[str, Any] | None = None
     """A WebRTC station's connect record (``rtc.session.RtcSessionStats`` as a dict:
     connects, the steps the newest one reached, answer codes, candidate types, selected
-    pair, time to connect, last error class and code); None on P2P."""
+    pair, time to connect, last error class and code, how the answer carried
+    ``crypto_key`` / ``crypto_iv``, plus the link's ``commands_returned_unopened``); None
+    on P2P."""
 
 
 class MediaCounters:

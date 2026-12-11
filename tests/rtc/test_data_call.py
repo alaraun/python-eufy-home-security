@@ -4,6 +4,7 @@ client and the fake device end."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import logging
 import struct
@@ -17,6 +18,7 @@ from eufy_home_security.exceptions import (
     CommandRejectedError,
     CommunicationError,
     DeviceTimeoutError,
+    ProtocolError,
 )
 from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
 from eufy_home_security.rtc import data_call as data_call_mod
@@ -30,7 +32,7 @@ from eufy_home_security.rtc.signaling import CallEventKind
 from eufy_home_security.testing.rtc_media import FakeLiveDevice
 
 from .test__tasks import converts_its_cancel
-from .test_media_call import DEVICE, StubSignaling, event, offer, pair
+from .test_media_call import DEVICE, OTHER_SDP, StubSignaling, event, offer, pair
 
 STOP = (1004, struct.pack("<I", 3))
 
@@ -80,6 +82,99 @@ async def test_the_data_call_is_a_private_kind_5_call_to_the_station() -> None:
     assert device.refused == []
     assert signaling.hangups == 1
     assert not call.usable
+
+
+async def test_the_commands_are_sealed_under_the_answers_crypto_key() -> None:
+    """The station opens commands under the answer's ``crypto_key`` only (its ``sdp_info``
+    carries another key): the data call seals under the ``crypto_key``."""
+    device = FakeLiveDevice(routes={1004: RtcCommandRoute.DATA_CALL})
+    signaling = StubSignaling(offer(OTHER_SDP, crypto_key=device.key.decode()))
+    client, end = pair()
+    try:
+        async with asyncio.timeout(5):
+            call = await open_call(signaling, client)
+            device.attach_data(end, prefixed=OTHER_SDP.data_channel)
+            await call.request(*STOP, channel=3, timeout=2)
+            await call.close()
+    finally:
+        await device.close()
+    assert device.commands == [(1004, 3, struct.pack("<I", 3))]
+    assert device.refused == []
+
+
+async def test_a_crypto_key_shorter_than_16_bytes_opens_the_data_call() -> None:
+    """A short ``crypto_key`` is the call's key zero-padded to 16 bytes, not refused."""
+    signaling = StubSignaling(offer(DEVICE, crypto_key="short"))
+    client, _end = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        assert call._cipher._key == b"short" + bytes(11)
+        await call.close()
+    assert signaling.hangups == 1
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+async def test_an_empty_call_key_refuses_only_a_sealed_command(sealed: bool) -> None:
+    """With a call key empty up to its first NUL the data call still opens, as in the eufy
+    app; a sealed command is refused with ``ProtocolError`` before anything is sent or
+    awaited, a station that takes commands clear (a T8025) is served."""
+    device = FakeLiveDevice(sealed=sealed)
+    signaling = StubSignaling(offer(dataclasses.replace(DEVICE, content_key="\x00" * 16)))
+    client, end = pair()
+    try:
+        async with asyncio.timeout(5):
+            call = await open_call(signaling, client, sealed=sealed)
+            device.attach_data(end, prefixed=DEVICE.data_channel)
+            if sealed:
+                with pytest.raises(ProtocolError, match="call key is empty"):
+                    await call.request(*STOP, channel=3, timeout=2)
+                assert all(not waiting for waiting in call._waiting.values())
+                assert usable(call)
+            else:
+                await call.request(*STOP, channel=3, timeout=2)
+            await call.close()
+    finally:
+        await device.close()
+    assert device.commands == ([] if sealed else [(1004, 3, STOP[1])])
+    assert device.refused == []
+
+
+def _pending_tasks() -> set[asyncio.Task[Any]]:
+    return {t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()}
+
+
+@pytest.mark.parametrize("field", ["crypto_key", "crypto_iv"])
+async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_the_call(field: str) -> None:
+    """An answer whose ``crypto_key`` / ``crypto_iv`` does not encode as UTF-8 fails the
+    data call with ``ProtocolError``: hung up, ICE closed, no task left."""
+    signaling = StubSignaling(offer(DEVICE, **{field: "\ud800" + "k" * 16}))
+    client, _end = pair()
+    before = _pending_tasks()
+    with pytest.raises(ProtocolError, match=f"{field} is no UTF-8 text"):
+        await open_call(signaling, client)
+    assert signaling.hangups == 1
+    assert client.closed
+    assert _pending_tasks() <= before
+
+
+async def test_an_error_building_the_data_call_hangs_it_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any error raised while the connected call is built ends it: hung up, ICE closed and
+    the candidate relay ended."""
+
+    def refuse(_key: object) -> Any:
+        raise ValueError("refused")
+
+    monkeypatch.setattr(data_call_mod, "CommandCipher", refuse)
+    signaling = StubSignaling(offer())
+    client, _end = pair()
+    before = _pending_tasks()
+    with pytest.raises(ValueError, match="refused"):
+        await open_call(signaling, client)
+    assert signaling.hangups == 1
+    assert client.closed
+    assert _pending_tasks() <= before
 
 
 async def test_a_multi_channel_station_gets_the_flag() -> None:

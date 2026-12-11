@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import json
 import logging
@@ -22,6 +23,7 @@ from eufy_home_security.exceptions import (
     CommunicationError,
     DeviceTimeoutError,
     EufySecurityError,
+    ProtocolError,
     StationUnreachableError,
     UnsupportedError,
 )
@@ -29,7 +31,7 @@ from eufy_home_security.models import FrameCipher, GuardMode
 from eufy_home_security.p2p.messages import string_command_body
 from eufy_home_security.p2p.session import CommandIdentity, CommandOutcome, StationSession
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
-from eufy_home_security.p2p.xzyh import FrameType, encode_frame
+from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
 from eufy_home_security.rtc import link as link_mod
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.command import encrypt_command, is_sealed
@@ -198,6 +200,166 @@ async def test_a_station_notify_reaches_the_session_authenticated(
     assert ciphers == [FrameCipher.GCM]
 
 
+CRYPTO_KEY = "q" * 16
+
+
+async def test_a_station_answering_with_a_crypto_key_is_served_under_that_key(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """The station seals its notifications and opens commands under the answer's
+    ``crypto_key`` only; the link takes that key over the ``sdp_info``'s."""
+    fake.crypto_key = CRYPTO_KEY
+    session = make()
+    fake.station.params[255][1224] = "1"
+    dump = await session.async_get_params(timeout=3.0)
+    assert dump.devices[255][1224] == "1"
+    assert session.state_authenticated is True
+    events: list[Event] = []
+    session.subscribe(events.append)
+
+    fake.station.push_camera_event(3102)
+    await _wait_until(lambda: any(isinstance(e, SecurityEvent) for e in events))
+
+    assert next(e for e in events if isinstance(e, SecurityEvent)).authenticated
+    assert [t for t, _, _ in fake.commands] == [FrameType.PARAM_NOTIFY]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"crypto_key": "", "crypto_iv": ""}, {"crypto_key": 10**16, "crypto_iv": 7}],
+    ids=["absent", "empty", "no-text"],
+)
+async def test_without_a_crypto_key_text_the_sdp_info_key_seals(
+    fake: FakeRtcStation, make: Callable[..., StationSession], extra: dict[str, Any]
+) -> None:
+    """A HomeBase 3's answer (no ``crypto_key``), an empty one and a non-text one: the
+    commands are sealed under the ``sdp_info`` content key as they are without the field."""
+    fake.answer_extra = extra
+    session = make()
+    await session.async_get_params(timeout=3.0)
+    assert session.state_authenticated is True  # the dump opened under the sdp_info key
+    # Taken sealed under that key (the fixture asserts nothing refused).
+    assert [t for t, _, _ in fake.commands] == [FrameType.PARAM_NOTIFY]
+
+
+async def test_a_crypto_key_shorter_than_16_bytes_seals_padded_with_zero_bytes(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A short ``crypto_key`` is the command key zero-padded to 16 bytes, never the
+    ``sdp_info`` key: the station opens the query and its dump authenticates."""
+    fake.crypto_key = "short"
+    session = make()
+    await session.async_get_params(timeout=3.0)
+    assert session.state_authenticated is True
+    assert [t for t, _, _ in fake.commands] == [FrameType.PARAM_NOTIFY]
+
+
+async def test_a_sealing_station_with_an_empty_call_key_refuses_the_command(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """With a call key empty up to its first NUL the link still connects; a command it
+    would seal is refused with ``ProtocolError`` at the seal (as the eufy app sends none
+    under an empty key), and nothing reaches the station."""
+    fake.device_info = dataclasses.replace(fake.device_info, content_key="\x00" * 16)
+    session = make()
+    await session.async_connect()
+    with pytest.raises(ProtocolError, match="call key is empty"):
+        await session.async_get_params(timeout=1.0)
+    assert fake.commands == []
+    assert session.connected
+
+
+@pytest.mark.parametrize("field", ["crypto_key", "crypto_iv"])
+async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_the_connect(
+    fake: FakeRtcStation, make: Callable[..., StationSession], field: str
+) -> None:
+    """An answer whose ``crypto_key`` / ``crypto_iv`` does not encode as UTF-8 fails the
+    link's connect with ``ProtocolError``; nothing stays up, and a readable answer connects."""
+    fake.answer_extra = {field: "\ud800" + CRYPTO_KEY}
+    session = make()
+    with pytest.raises(ProtocolError, match=f"{field} is no UTF-8 text"):
+        await session.async_connect()
+    assert not session.connected
+    assert fake.commands == []
+
+    fake.answer_extra = {}
+    await session.async_connect()
+    assert session.connected
+
+
+async def test_a_crypto_key_empty_up_to_its_first_nul_keys_the_fake_by_the_sdp_info_key(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """The fake station keys its frames as the client does: a ``crypto_key`` empty up to
+    its first NUL leaves the ``sdp_info`` key."""
+    fake.crypto_key = "\x00" + CRYPTO_KEY
+    session = make()
+    await session.async_get_params(timeout=3.0)
+    assert session.state_authenticated is True
+    assert [t for t, _, _ in fake.commands] == [FrameType.PARAM_NOTIFY]
+
+
+async def test_a_command_returned_unopened_is_counted_and_logged_once(
+    fake: FakeRtcStation, make: Callable[..., StationSession], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A station that does not take the client's key hands each sealed command back as its
+    acknowledgement; its code is still read as the first int32 as it came."""
+    fake.return_unopened = True
+    session = make()
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.link")
+    for _ in range(2):
+        with pytest.raises(EufySecurityError):
+            await session.async_get_params(timeout=0.5)
+    assert fake.returned == [FrameType.PARAM_NOTIFY] * 2
+    rtc = session.stats().rtc
+    assert rtc is not None
+    assert rtc["commands_returned_unopened"] == 2
+    lines = [r for r in caplog.records if "returned a command unopened" in r.getMessage()]
+    assert len(lines) == 1
+
+
+async def test_only_the_sealed_commands_own_tag_and_length_count_as_returned(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """An acknowledgement counts only with the length of the last sealed command of its
+    type and that command's tag first; a real code-0 acknowledgement counts nothing."""
+    session = make()
+    await session.async_get_params(timeout=3.0)  # acknowledged with code 0
+    link = _link(session)
+    (kept,) = link._sent_tags.values()
+    tag, length = kept[:16], int.from_bytes(kept[16:], "little")
+    for ftype, payload in [
+        (FrameType.PARAM_NOTIFY, tag + bytes(length - 15)),  # one byte longer
+        (FrameType.PARAM_NOTIFY, bytes(16) + bytes(length - 16)),  # another tag
+        (FrameType.PARAM_NOTIFY, tag[:15] + bytes([tag[15] ^ 1]) + bytes(length - 16)),
+        (FrameType.CMD_TRANSFER, tag + bytes(length - 16)),  # another type
+    ]:
+        link._check_returned(Frame(ftype, bytes(6), payload))
+    rtc = session.stats().rtc
+    assert rtc is not None
+    assert rtc["commands_returned_unopened"] == 0
+    link._check_returned(Frame(FrameType.PARAM_NOTIFY, bytes(6), tag + bytes(length - 16)))
+    assert _link(session).stats().rtc == {**rtc, "commands_returned_unopened": 1}
+
+
+async def test_the_tags_kept_for_returned_commands_are_bounded_by_frame_type(
+    make: Callable[..., StationSession],
+) -> None:
+    """The link keeps the last sealed command of at most ``MAX_SENT_TAGS`` frame types:
+    the type kept longest ago goes first, a type sent again counts as the newest."""
+    link = _link(make())
+    bound = link_mod.MAX_SENT_TAGS
+    for frame_type in range(bound - 1):
+        link._keep_tag(frame_type, bytes([frame_type]) * 40)
+    link._keep_tag(0, b"\xff" * 40)  # type 0 again: now the newest
+    link._keep_tag(bound - 1, b"\xee" * 40)  # full
+    link._keep_tag(bound, b"\xee" * 40)
+    assert len(link._sent_tags) == bound
+    assert 1 not in link._sent_tags
+    assert link._sent_tags[0][:16] == b"\xff" * 16
+    assert bound in link._sent_tags
+
+
 async def test_an_unasked_dump_updates_the_parameters(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
@@ -296,8 +458,15 @@ async def test_a_hang_up_fails_a_waiting_command_before_the_reconnect_wait(
             await task
 
 
-async def test_a_clear_station_gets_clear_commands(make: Callable[..., StationSession]) -> None:
+@pytest.mark.parametrize("content_key", [None, "\x00" * 16], ids=["sdp-key", "empty-key"])
+async def test_a_clear_station_gets_clear_commands(
+    make: Callable[..., StationSession], content_key: str | None
+) -> None:
+    """A station that takes commands clear needs no call key: one empty up to its first
+    NUL serves it, as in the eufy app."""
     clear = FakeRtcStation(sealed=False, dump_on_connect=True)
+    if content_key is not None:
+        clear.device_info = dataclasses.replace(clear.device_info, content_key=content_key)
     await clear.start()
     try:
         session = StationSession(
@@ -323,6 +492,46 @@ async def test_a_clear_station_gets_clear_commands(make: Callable[..., StationSe
     assert clear.refused == []  # the query went in clear, as the station's dump came
     assert dump.devices[255][1216] == "Home Base"
     assert session.state_authenticated is False  # nothing authenticates a clear frame
+
+
+async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
+    make: Callable[..., StationSession],
+) -> None:
+    """Only sealed commands are kept: an acknowledgement on a clear station that starts
+    with the clear command's own bytes is no command returned unopened."""
+    clear = FakeRtcStation(sealed=False, dump_on_connect=True)
+    await clear.start()
+    try:
+        session = StationSession(
+            SYNTHETIC.station_sn,
+            _no_credentials,
+            link_factory=lambda host: RtcLink(
+                host,
+                rtc_config(),
+                _identity,
+                ice_factory=clear.ice_factory,
+                signaling_port=clear.port,
+                tcp_ports=(clear.tcp_port,),
+            ),
+        )
+        try:
+            await session.async_connect()
+            await _wait_until(lambda: (255, 1216) in session.params)  # the clear dump came
+            await session.async_send_command(
+                1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}, timeout=3.0
+            )
+            link = _link(session)
+            assert link._sent_tags == {}
+            (body,) = [p for t, _, p in clear.commands if t == FrameType.CMD_TRANSFER]
+            assert len(body) > 16
+            link._check_returned(Frame(FrameType.CMD_TRANSFER, bytes(6), body))
+            rtc = session.stats().rtc
+            assert rtc is not None
+            assert rtc["commands_returned_unopened"] == 0
+        finally:
+            await session.async_close()
+    finally:
+        await clear.close()
 
 
 async def test_the_rtcp_route_is_refused(make: Callable[..., StationSession]) -> None:

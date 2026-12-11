@@ -1,19 +1,19 @@
 """A loopback eufy WebRTC signaling server and station for tests (``rtc`` code).
 
-:class:`FakeRtcServer` answers on UDP and TCP on 127.0.0.1 as eufy's signaling server
-and a station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401
-challenge carrying the public half of an RSA-1024 key made for the test process, the key
-exchange and the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then
-the device's 200 (a synthetic ``sdp_info``, optional ``request_id`` and
-``transport_caps``), after which it trickles the device's ``file_candidate`` INFOs until
-the client acknowledges them and acknowledges the client's. Its crypto is the real one,
-so every attachment the client sends is decrypted and recorded (:attr:`received`);
-:meth:`~FakeRtcServer.open_call_ports` names the private CALLs whose client socket is
-still open (a private call ends with no HANGUP). It takes the client's CALL, INFO, ACK,
-HANGUP and MESSAGE answer only with the header fields a station expects (a private
-CALL's mode, INFO sub_id 1, an ACK's or HANGUP's sub_id that of its CALL, a MESSAGE
-answer from the socket the request reached); any other form is recorded in
-:attr:`~FakeRtcServer.refused` and not acted on.
+:class:`FakeRtcServer` answers on UDP and TCP on 127.0.0.1 as eufy's signaling server and a
+station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401 challenge
+carrying the public half of an RSA-1024 key made for the test process, the key exchange and
+the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then the device's 200
+(a synthetic ``sdp_info``, optional ``request_id``, ``transport_caps``, ``crypto_key`` and
+``crypto_iv``), after which it trickles the device's ``file_candidate`` INFOs until the
+client acknowledges them and acknowledges the client's. Its crypto is the real one, so every
+attachment the client sends is decrypted and recorded (:attr:`received`);
+:meth:`~FakeRtcServer.open_call_ports` names the private CALLs whose client socket is still
+open (a private call ends with no HANGUP). It takes the client's CALL, INFO, ACK, HANGUP and
+MESSAGE answer only with the header fields a station expects (a private CALL's mode, INFO
+sub_id 1, an ACK's or HANGUP's sub_id that of its CALL, a MESSAGE answer from the socket the
+request reached); any other form is recorded in :attr:`~FakeRtcServer.refused` and not acted
+on.
 
 :meth:`FakeRtcServer.ice_factory` gives the session an in-memory ICE connection
 (:class:`PipeIce`) that connects only with the credentials of both ``sdp_info`` and after
@@ -93,6 +93,7 @@ from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
 from ..rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
 from ..rtc.media import TurnServer
 from ..rtc.sdp import SdpInfo
+from ..rtc.session import c_text
 from .station import FakeStation
 from .synthetic import SYNTHETIC
 
@@ -251,6 +252,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     transport_caps: int | None = None
     pbsdp: str | None = None
     """The 200's ``pbsdp`` text; None leaves it out."""
+    crypto_key: str | None = None
+    """The 200's ``crypto_key``; None leaves it out (as a HomeBase 3 does)."""
+    crypto_iv: str | None = None
+    """The 200's ``crypto_iv``; None leaves it out."""
     answer_extra: dict[str, Any] = field(default_factory=dict)
     """Fields added to (or replacing those of) the 200's answer."""
     turn: dict[str, Any] | None = field(default_factory=lambda: dict(TURN))
@@ -617,6 +622,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             answer["transport_caps"] = self.transport_caps
         if self.pbsdp is not None:
             answer["pbsdp"] = self.pbsdp
+        if self.crypto_key is not None:
+            answer["crypto_key"] = self.crypto_key
+        if self.crypto_iv is not None:
+            answer["crypto_iv"] = self.crypto_iv
         answer |= self.answer_extra
         for _ in range(self.answer_repeats):
             reply(
@@ -728,6 +737,12 @@ class FakeRtcStation(FakeRtcServer):
     ack_version: int = 10
     """Header byte 0x0a of an acknowledgement (its body is clear either way)."""
     empty_acks: bool = False
+    return_unopened: bool = False
+    """A station that does not take the client's key: each sealed command comes back
+    unopened, as an acknowledgement (header byte 0x0a 1) whose body is the command's sealed
+    body as it came; nothing else is done with it."""
+    returned: list[int] = field(default_factory=list)
+    """The frame type of every sealed command returned unopened."""
     station: FakeStation = field(default_factory=_RtcBrain)
     commands: list[tuple[int, int, bytes]] = field(default_factory=list)
     """Every command taken: (frame type, subheader dev_type, plaintext)."""
@@ -747,8 +762,10 @@ class FakeRtcStation(FakeRtcServer):
 
     @property
     def key(self) -> bytes:
-        """The media key every frame is sealed under (the answer's content key)."""
-        return media_key(self.device_info.content_key)
+        """The media key every frame is sealed under: the answer's :attr:`crypto_key` when
+        it is non-empty up to its first NUL, else its content key (the client's rule,
+        :attr:`~..rtc.session.CallAnswer.call_key`)."""
+        return media_key(c_text(self.crypto_key) or self.device_info.content_key)
 
     def _attach(self, device: PipeIce) -> None:
         if self._attach_live(device):
@@ -778,6 +795,11 @@ class FakeRtcStation(FakeRtcServer):
         try:
             frame = decode_frame(data)
             sealed = is_sealed(data)
+            if sealed and self.return_unopened:
+                self.returned.append(frame.type)
+                ack = encode_frame(frame.type, frame.payload, bytes([1, *frame.subheader[1:]]))
+                self.device_channels[-1].send_nowait(ack, msg_type=DataMsgType.COMMAND)
+                return
             if frame.subheader[1] != 0:
                 self.refused.append(f"command header byte 0x0b {frame.subheader[1]}, not 0")
                 return

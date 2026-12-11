@@ -225,7 +225,7 @@ async def start_live(
             raise UnsupportedError("a live command on the data call, and no data call")
         commands = MediaCommands(
             call.ice,
-            content_key=call.answer.sdp_info.content_key,
+            content_key=call.answer.call_key,
             ssrc=call.offer.audio_ssrc,
             sealed=sealed,
             **options,

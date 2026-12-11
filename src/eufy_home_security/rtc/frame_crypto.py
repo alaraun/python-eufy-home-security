@@ -1,13 +1,13 @@
 """The in-frame encryption of a live call's video, inside SRTP.
 
-AES-128-GCM under the call's content key and IV (the 16 and 12 ASCII bytes of the device's
-answer, used as they are: the IV is the same for every frame), no additional data, the
-16-byte tag after the ciphertext. Encrypted are the parameter sets, each in its own RTP
-payload (H.265 VPS, SPS, PPS; H.264 SPS, PPS; the first two bytes clear), and each
-keyframe from two bytes into its first IDR slice to the end of the access unit, as one
-message (later slices' start codes lie inside it). Other frames are clear, and so is a
-keyframe without such an IDR slice or shorter than :data:`MIN_SEALED_KEYFRAME`. Declared
-(eufy app); see docs/protocol/rtc-signaling.md § Media plane.
+AES-128-GCM under the call's key and IV (:attr:`~.session.CallAnswer.call_key` and ``call_iv``, read
+as C strings: the key's first 16 bytes, the IV's first 63, the same IV for every frame;
+:meth:`MediaCipher.from_text`), no additional data, the 16-byte tag after the ciphertext. Encrypted
+are the parameter sets, each in its own RTP payload (H.265 VPS, SPS, PPS; H.264 SPS, PPS; the first
+two bytes clear), and each keyframe from two bytes into its first IDR slice to the end of the access
+unit, as one message (later slices' start codes lie inside it). Other frames are clear, and so is a
+keyframe without such an IDR slice or shorter than :data:`MIN_SEALED_KEYFRAME`. Declared (eufy app);
+see docs/protocol/rtc-signaling.md § Media plane.
 """
 
 from __future__ import annotations
@@ -23,7 +23,11 @@ from ..exceptions import ProtocolError
 from ..p2p.media import VideoCodec
 
 KEY_LEN: Final = 16
-IV_LEN: Final = 12
+"""The in-frame key: the first 16 bytes of the call key (AES-128)."""
+MIN_IV_LEN: Final = 8
+"""The shortest IV the client takes (a library rule: the shortest AES-GCM nonce it uses)."""
+MAX_IV_LEN: Final = 63
+"""The longest IV: the call IV's first 63 bytes, as the eufy app keeps it."""
 TAG_LEN: Final = 16
 CLEAR_PREFIX: Final = 2
 """Bytes left clear at the start of an encrypted parameter set or IDR slice."""
@@ -67,15 +71,19 @@ class MediaCipher:
     """One call's in-frame cipher."""
 
     def __init__(self, key: bytes, iv: bytes) -> None:
-        if len(key) != KEY_LEN or len(iv) != IV_LEN:
-            raise ValueError("the in-frame cipher takes a 16-byte key and a 12-byte IV")
+        if len(key) != KEY_LEN or not MIN_IV_LEN <= len(iv) <= MAX_IV_LEN:
+            raise ValueError("the in-frame cipher takes a 16-byte key and an 8- to 63-byte IV")
         self._aead = AESGCM(key)
         self._iv = iv
 
     @classmethod
     def from_text(cls, key: str, iv: str) -> MediaCipher:
-        """A cipher for the answer's content key and IV strings."""
-        return cls(key.encode("ascii"), iv.encode("ascii"))
+        """A cipher for the call's key and IV texts as the eufy app keys it: each read as a C
+        string (UTF-8, up to its first NUL), the key's first 16 bytes, the IV's first 63.
+        Raises :class:`ValueError` for a key shorter than 16 bytes (the app reads past its
+        end) or an IV shorter than 8 bytes (library rules)."""
+        raw_key, raw_iv = (text.encode().split(b"\0", 1)[0] for text in (key, iv))
+        return cls(raw_key[:KEY_LEN], raw_iv[:MAX_IV_LEN])
 
     def _open(self, sealed: bytes) -> bytes:
         return self._aead.decrypt(self._iv, sealed, None)

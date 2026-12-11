@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
+import logging
 from collections.abc import Mapping
 from typing import Any
 
 import pytest
 
+from eufy_home_security._logging import LogThrottle
 from eufy_home_security.exceptions import (
     CallRefusedError,
     CommunicationError,
@@ -16,6 +19,7 @@ from eufy_home_security.exceptions import (
     ProtocolError,
 )
 from eufy_home_security.p2p.media import VideoCodec
+from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call, CallEvent
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
 from eufy_home_security.rtc.config import QuickLogin
@@ -91,8 +95,11 @@ class StubSignaling:
         raise AssertionError("one server: no switch")
 
 
-def offer(info: SdpInfo = DEVICE) -> CallEvent:
-    return event(CallEventKind.OFFER, {"sdp_info": base64.b64encode(info.encode()).decode()})
+def offer(info: SdpInfo = DEVICE, **extra: Any) -> CallEvent:
+    """The device's 200 with ``info`` as its ``sdp_info`` and the ``extra`` fields."""
+    return event(
+        CallEventKind.OFFER, {"sdp_info": base64.b64encode(info.encode()).decode(), **extra}
+    )
 
 
 class DeviceIce(PipeIce):
@@ -118,7 +125,7 @@ def pair(*, connects: bool = True) -> tuple[DeviceIce, PipeIce]:
 async def open_call(signaling: StubSignaling, ice: DeviceIce, **kwargs: Any) -> MediaCall:
     return await open_media_call(
         signaling,
-        CallFailover("127.0.0.1", log_name="station"),
+        CallFailover("127.0.0.1", log_name=kwargs.pop("log_name", "station")),
         channel=3,
         ice=ice,
         content_key="C" * 16,
@@ -172,6 +179,215 @@ async def test_a_clear_call_needs_no_key() -> None:
         assert (await anext(live)).data == annex_b(nals)
         await live.aclose()
     assert signaling.hangups == 1
+
+
+#: An answer whose ``sdp_info`` key and IV differ from the media key and IV the device uses.
+OTHER_SDP = SdpInfo(
+    audio_ssrc=1,
+    video_ssrc=2,
+    ice_ufrag=DEVICE.ice_ufrag,
+    ice_pwd=DEVICE.ice_pwd,
+    content_key="s" * 16,
+    content_iv="t" * 12,
+)
+
+
+@pytest.mark.parametrize(
+    ("info", "extra"),
+    [
+        (OTHER_SDP, {"crypto_key": MEDIA_KEY.decode(), "crypto_iv": MEDIA_IV.decode()}),
+        (
+            dataclasses.replace(OTHER_SDP, content_iv=DEVICE.content_iv),
+            {"crypto_key": MEDIA_KEY.decode()},
+        ),
+        (
+            dataclasses.replace(OTHER_SDP, content_key=DEVICE.content_key),
+            {"crypto_iv": MEDIA_IV.decode()},
+        ),
+        (DEVICE, {"crypto_key": "", "crypto_iv": ""}),
+    ],
+    ids=["both", "key-only", "iv-only", "empty"],
+)
+async def test_the_frames_open_under_the_answers_crypto_key_and_iv(
+    info: SdpInfo, extra: dict[str, Any]
+) -> None:
+    """The in-frame cipher takes a non-empty ``crypto_key`` / ``crypto_iv`` of the answer,
+    each on its own, over the ``sdp_info``'s."""
+    signaling = StubSignaling(offer(info, **extra))
+    client, device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        live = call.stream()
+        nals = keyframe(VideoCodec.HEVC)
+        for datagram in FakeRtcMediaSender(VideoCodec.HEVC).access_unit(nals, 0):
+            await device.send(datagram)
+        frame = await anext(live)
+        await live.aclose()
+    assert frame.data == annex_b(nals)
+
+
+class SlowIce(DeviceIce):
+    """Connects once the loop has run the call's relay over the INFOs queued so far."""
+
+    async def connect(self, *, remote_ufrag: str, remote_pwd: str) -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await super().connect(remote_ufrag=remote_ufrag, remote_pwd=remote_pwd)
+
+
+def slow_pair() -> tuple[SlowIce, PipeIce]:
+    client, device = SlowIce(), PipeIce()
+    client.peer, device.peer = device, client
+    return client, device
+
+
+def info(payload: Mapping[str, Any]) -> CallEvent:
+    return event(CallEventKind.INFO, payload)
+
+
+KEY, IV = MEDIA_KEY.decode(), MEDIA_IV.decode()
+OTHER_KEY, OTHER_IV = OTHER_SDP.content_key, OTHER_SDP.content_iv
+
+
+@pytest.mark.parametrize(
+    "infos",
+    [
+        [{"sdp": "v=0", "crypto_key": OTHER_KEY, "crypto_iv": OTHER_IV}],
+        [{"sdp": "v=0", "crypto_key": OTHER_KEY}],
+        [{"sdp": "v=0", "crypto_iv": OTHER_IV}],
+        [{"sdp": "v=0", "crypto_key": "short"}],
+        [{"sdp": "", "crypto_key": OTHER_KEY}, {"sdp": "v=0", "crypto_key": OTHER_KEY}],
+    ],
+    ids=["key-and-iv", "key-only", "iv-only", "short-key", "empty-sdp-first"],
+)
+async def test_a_device_info_never_changes_the_calls_key(infos: list[dict[str, Any]]) -> None:
+    """A device INFO's ``crypto_key`` / ``crypto_iv`` before the call connects leave the
+    answer's key and IV in place (the call takes its key with the answer, as the eufy app
+    does): the frames open under the answer's key."""
+    signaling = StubSignaling(offer(DEVICE), *(info(p) for p in infos))
+    client, device = slow_pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        live = call.stream()
+        nals = keyframe(VideoCodec.HEVC)
+        for datagram in FakeRtcMediaSender(VideoCodec.HEVC).access_unit(nals, 0):
+            await device.send(datagram)
+        frame = await anext(live)
+        await live.aclose()
+    assert (call.answer.call_key, call.answer.call_iv) == (KEY, IV)
+    assert frame.data == annex_b(nals)
+
+
+@pytest.mark.parametrize("field", ["crypto_key", "crypto_iv"])
+async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_the_live_call(
+    field: str,
+) -> None:
+    """An answer whose ``crypto_key`` / ``crypto_iv`` does not encode as UTF-8 fails the
+    live call with ``ProtocolError`` before ICE gathers: hung up, ICE closed, no task left."""
+    signaling = StubSignaling(offer(DEVICE, **{field: "\ud800" + "k" * 16}))
+    client, _device = pair()
+    before = {t for t in asyncio.all_tasks() if not t.done()}
+    with pytest.raises(ProtocolError, match=f"{field} is no UTF-8 text"):
+        await open_call(signaling, client)
+    assert signaling.hangups == 1
+    assert client.closed
+    assert signaling.infos == []  # no candidate sent
+    assert {t for t in asyncio.all_tasks() if not t.done()} <= before
+
+
+async def test_a_device_info_with_answer_fields_is_logged_once_per_station(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A device INFO on a live call that carries ``sdp`` / ``crypto_key`` / ``crypto_iv`` is
+    logged at DEBUG with the field names (no values), once per 5 minutes per station."""
+    monkeypatch.setattr(session_mod, "_INFO_THROTTLE", LogThrottle())
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
+    for name in ("north", "south", "north"):
+        signaling = StubSignaling(
+            offer(DEVICE),
+            info({"sdp": "v=0", "crypto_key": OTHER_KEY}),
+            info({"sdp": "v=1", "crypto_iv": OTHER_IV}),
+        )
+        client, _device = slow_pair()
+        async with asyncio.timeout(5):
+            call = await open_call(signaling, client, encrypted=False, log_name=name)
+            await call.close()
+    lines = [r.getMessage() for r in caplog.records if "device INFO" in r.getMessage()]
+    assert lines == [
+        f"{name}: RTC device INFO on the live call carried crypto_key, sdp (the call keeps its key)"
+        for name in ("north", "south")
+    ]
+
+
+async def test_a_live_call_logs_only_the_info_fields_it_has_not_logged(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the throttle, a live call logs a device INFO only when it carries an answer
+    field not yet seen on that call."""
+    monkeypatch.setattr(session_mod, "_INFO_THROTTLE", LogThrottle(interval=0))
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
+    signaling = StubSignaling(
+        offer(DEVICE),
+        info({"sdp": "v=0", "crypto_key": OTHER_KEY}),
+        info({"sdp": "v=1", "crypto_key": OTHER_KEY}),
+        info({"sdp": "v=2", "crypto_iv": OTHER_IV}),
+    )
+    client, _device = slow_pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client, encrypted=False)
+        await call.close()
+    lines = [r.getMessage() for r in caplog.records if "device INFO" in r.getMessage()]
+    assert [line.split(" carried ")[1] for line in lines] == [
+        "crypto_key, sdp (the call keeps its key)",
+        "crypto_iv, sdp (the call keeps its key)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "iv"),
+    [
+        ({"crypto_key": KEY + "tail"}, MEDIA_IV),
+        ({"crypto_iv": IV + "tail0123"}, MEDIA_IV + b"tail0123"),
+        ({"crypto_iv": "v" * 8}, b"v" * 8),
+    ],
+    ids=["long-key", "long-iv", "8-byte-iv"],
+)
+async def test_the_frames_open_under_a_longer_key_and_an_iv_of_another_length(
+    extra: dict[str, Any], iv: bytes
+) -> None:
+    """As the eufy app keys the in-frame cipher: a longer call key's first 16 bytes, the
+    whole call IV (8 to 63 bytes)."""
+    signaling = StubSignaling(offer(DEVICE, **extra))
+    client, device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        live = call.stream()
+        nals = keyframe(VideoCodec.HEVC)
+        for datagram in FakeRtcMediaSender(VideoCodec.HEVC, iv=iv).access_unit(nals, 0):
+            await device.send(datagram)
+        frame = await anext(live)
+        await live.aclose()
+    assert frame.data == annex_b(nals)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"crypto_key": "k" * 15}, {"crypto_iv": "v" * 7}],
+    ids=["key-15", "iv-7"],
+)
+async def test_a_key_under_16_or_an_iv_under_8_bytes_fails_the_call_before_ice(
+    extra: dict[str, Any],
+) -> None:
+    """A call key or IV the in-frame cipher cannot take fails the call before ICE gathers;
+    the fitting ``sdp_info`` key is not used instead."""
+    signaling = StubSignaling(offer(DEVICE, **extra))
+    client, _device = pair()
+    with pytest.raises(ProtocolError, match="media key"):
+        await open_call(signaling, client)
+    assert client.credentials is None  # ICE never gathered
+    assert signaling.infos == []
+    assert signaling.hangups == 1
+    assert client.closed
 
 
 async def test_device_candidates_reach_ice_and_a_hang_up_ends_the_stream() -> None:

@@ -352,11 +352,201 @@ def test_a_pbsdp_declaring_quic_picks_quic_for_a_client_that_offers_it() -> None
         {"sdp_info": "!!"},
         {"sdp_info": "AAAA"},
         {"sdp_info": "\u00e9AAAA"},  # not ASCII: base64 refuses it with a ValueError
+        {"sdp_info": "\ud800AAAA"},  # a lone surrogate: no text the client can read
     ],
 )
 def test_an_answer_without_a_readable_sdp_info_is_refused(payload: dict[str, Any]) -> None:
     with pytest.raises(ProtocolError):
         CallAnswer.parse(payload)
+
+
+CRYPTO_KEY = "q" * 16
+CRYPTO_IV = "r" * 12
+SDP_KEY, SDP_IV = DEVICE_INFO.content_key, DEVICE_INFO.content_iv
+#: A JSON text with a lone surrogate (``"\ud800kkk..."``): no UTF-8 text.
+NO_UTF8 = "\ud800" + "k" * 16
+
+
+@pytest.mark.parametrize("field", ["crypto_key", "crypto_iv"])
+def test_an_answer_whose_crypto_key_or_iv_is_no_utf_8_text_is_refused(field: str) -> None:
+    """A ``crypto_key`` / ``crypto_iv`` text that does not encode as UTF-8 (a lone
+    surrogate) fails the whole answer, as the eufy app's JSON parser fails it."""
+    with pytest.raises(ProtocolError, match=f"{field} is no UTF-8 text"):
+        CallAnswer.parse({"sdp_info": RAW_INFO, field: NO_UTF8})
+
+
+def test_a_device_info_line_is_throttled_per_station_and_call_kind(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A device INFO on the data call and one on a live call of the same station each log
+    their own line; a second INFO on the same call kind within 5 minutes logs none."""
+    monkeypatch.setattr(session_mod, "_INFO_THROTTLE", LogThrottle())
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
+    for call in ("data call", "live call", "data call"):
+        session_mod.note_info_fields(set(), {"sdp": "v=0"}, log_name="north", call=call)
+    lines = [r.getMessage() for r in caplog.records if "device INFO" in r.getMessage()]
+    assert lines == [
+        f"north: RTC device INFO on the {call} carried sdp (the call keeps its key)"
+        for call in ("data call", "live call")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "fields", "used"),
+    [
+        ({}, (None, None), (SDP_KEY, SDP_IV)),
+        ({"crypto_key": "", "crypto_iv": ""}, ("", ""), (SDP_KEY, SDP_IV)),
+        (
+            {"crypto_key": CRYPTO_KEY, "crypto_iv": CRYPTO_IV},
+            (CRYPTO_KEY, CRYPTO_IV),
+            (CRYPTO_KEY, CRYPTO_IV),
+        ),
+        ({"crypto_key": CRYPTO_KEY}, (CRYPTO_KEY, None), (CRYPTO_KEY, SDP_IV)),
+        ({"crypto_key": CRYPTO_KEY, "crypto_iv": ""}, (CRYPTO_KEY, ""), (CRYPTO_KEY, SDP_IV)),
+        ({"crypto_iv": CRYPTO_IV}, (None, CRYPTO_IV), (SDP_KEY, CRYPTO_IV)),
+        ({"crypto_key": "", "crypto_iv": CRYPTO_IV}, ("", CRYPTO_IV), (SDP_KEY, CRYPTO_IV)),
+        ({"crypto_key": 10**16, "crypto_iv": ["r"]}, (None, None), (SDP_KEY, SDP_IV)),
+        ({"crypto_key": {"k": CRYPTO_KEY}, "crypto_iv": True}, (None, None), (SDP_KEY, SDP_IV)),
+    ],
+    ids=[
+        "absent",
+        "empty",
+        "both",
+        "key-only",
+        "key-empty-iv",
+        "iv-only",
+        "empty-key-iv",
+        "numbers",
+        "objects",
+    ],
+)
+def test_a_non_empty_crypto_key_and_iv_each_replace_the_sdp_infos(
+    extra: dict[str, Any], fields: tuple[str | None, str | None], used: tuple[str, str]
+) -> None:
+    """The call's key and IV: the answer's ``crypto_key`` / ``crypto_iv`` when a non-empty
+    text, each on its own, else the ``sdp_info``'s; any other JSON value counts as absent."""
+    answer = CallAnswer.parse({"sdp_info": RAW_INFO, **extra})
+    assert (answer.crypto_key, answer.crypto_iv) == fields
+    assert (answer.call_key, answer.call_iv) == used
+    assert answer.sdp_info == DEVICE_INFO  # the sdp_info itself stays as sent
+
+
+@pytest.mark.parametrize(
+    ("key", "iv", "states"),
+    [
+        (None, None, ("absent", "absent")),
+        ("", "", ("empty", "empty")),
+        (SDP_KEY, SDP_IV, ("same", "same")),
+        (CRYPTO_KEY, CRYPTO_IV, ("differs", "differs")),
+        (CRYPTO_KEY, None, ("differs", "absent")),
+        (None, CRYPTO_IV, ("absent", "differs")),
+        ("", SDP_IV, ("empty", "same")),
+    ],
+)
+async def test_the_stats_say_how_the_answer_carried_crypto_key_and_iv(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    key: str | None,
+    iv: str | None,
+    states: tuple[str, str],
+) -> None:
+    fake.crypto_key, fake.crypto_iv = key, iv
+    session = make_session()
+    assert (session.stats().answer_crypto_key, session.stats().answer_crypto_iv) == (None, None)
+    await session.start()
+    stats = session.stats()
+    assert (stats.answer_crypto_key, stats.answer_crypto_iv) == states
+    assert CRYPTO_KEY not in json.dumps(dataclasses.asdict(stats))  # no key bytes
+
+
+async def test_a_crypto_key_shorter_than_16_bytes_is_the_calls_key(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    """A short ``crypto_key`` is still the call's key (zero-padded to 16 bytes for the
+    commands): the connect comes up, the ``sdp_info`` key is not used."""
+    fake.crypto_key = "short"
+    session = make_session()
+    await session.start()
+    stats = session.stats()
+    assert (stats.answer_crypto_key, stats.last_error) == ("differs", None)
+    assert session.connected
+    assert session._attempt is not None
+    assert session._attempt.answer is not None
+    assert session._attempt.answer.call_key == "short"
+
+
+@pytest.mark.parametrize(
+    ("key", "used", "state"),
+    [
+        ("ab\x00" + CRYPTO_KEY, "ab", "differs"),
+        ("\x00" + CRYPTO_KEY, SDP_KEY, "empty"),
+        (SDP_KEY + "\x00x", SDP_KEY, "same"),
+    ],
+    ids=["cut", "nul-first", "same-up-to-nul"],
+)
+def test_a_crypto_key_is_read_up_to_its_first_nul(key: str, used: str, state: str) -> None:
+    """``crypto_key`` / ``crypto_iv`` are C strings: a NUL ends them, and one that is empty
+    up to it counts as empty (the ``sdp_info`` value stays)."""
+    answer = CallAnswer.parse({"sdp_info": RAW_INFO, "crypto_key": key, "crypto_iv": key})
+    assert answer.call_key == used
+    assert answer.call_iv == (SDP_IV if state == "empty" else used)
+    assert answer.secret_states[0] == state
+
+
+async def test_a_call_key_empty_up_to_its_first_nul_keeps_the_call(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    """With no command key at all (an ``sdp_info`` key empty up to its first NUL and no
+    ``crypto_key``) the call still connects, as in the eufy app: only a sealed command is
+    refused (see the link and data-call tests)."""
+    fake.device_info = dataclasses.replace(fake.device_info, content_key="\x00" * 16)
+    session = make_session()
+    await session.start()
+    assert session.connected
+    assert "ice" in session.stats().last_steps
+    assert session.stats().last_error is None
+
+
+async def test_the_stats_name_the_answer_fields_a_device_info_carried(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A device INFO on the data call that carries ``sdp`` / ``crypto_key`` / ``crypto_iv``
+    is named in the stats (no values) and logged at DEBUG once; the call keeps its key."""
+    monkeypatch.setattr(session_mod, "_INFO_THROTTLE", LogThrottle())
+    session = make_session()
+    await session.start()
+    assert session.stats().device_info_fields == ()
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
+    for _ in range(2):
+        fake.send_info({"sdp": "v=0", "crypto_key": CRYPTO_KEY, "crypto_iv": 7})
+    await until(lambda: session.stats().device_info_fields != ())
+    assert session.stats().device_info_fields == ("crypto_key", "sdp")  # 7 is no text
+    fake.send_info({"crypto_iv": CRYPTO_IV})
+    await until(lambda: len(session.stats().device_info_fields) == 3)
+    stats = session.stats()
+    assert stats.device_info_fields == ("crypto_iv", "crypto_key", "sdp")
+    assert CRYPTO_KEY not in json.dumps(dataclasses.asdict(stats))
+    lines = [r for r in caplog.records if "device INFO" in r.getMessage()]
+    assert len(lines) == 1
+    assert CRYPTO_KEY not in lines[0].getMessage()
+    assert session._attempt is not None
+    assert session._attempt.answer is not None
+    assert session._attempt.answer.call_key == SDP_KEY  # no key from an INFO on this call
+
+
+async def test_a_crypto_key_that_is_no_text_reads_as_absent_in_the_stats(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.answer_extra = {"crypto_key": 1234567890123456, "crypto_iv": None}
+    session = make_session()
+    await session.start()
+    assert (session.stats().answer_crypto_key, session.stats().answer_crypto_iv) == (
+        "absent",
+        "absent",
+    )
 
 
 # ── connect ──────────────────────────────────────────────────────────────────

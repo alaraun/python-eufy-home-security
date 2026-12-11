@@ -12,14 +12,13 @@ offers KCP only), as :class:`~.session.RtcSession` does for a station reached ov
 only.
 
 :meth:`DataCall.request` sends one command as a COMMAND message: an XZYH frame whose
-subheader is ``01 00 <channel> 00 <flag> 00``, sealed under the answer's content key where
-the station seals commands (:class:`~.command.CommandCipher`,
-:func:`~..devices.rtc_routes.seals_commands`; a command without a body goes clear), and
-waits for the
-station's acknowledgement on the COMMAND channel: an XZYH frame of the command's type whose
-body starts with the ``int32le`` result (an empty body: 0), read in clear. A failure before
-the call is up hangs it up and closes the connection. Declared (eufy app); not run against
-a device yet.
+subheader is ``01 00 <channel> 00 <flag> 00``, sealed under the answer's call key
+(:attr:`~.session.CallAnswer.call_key`) where the station seals commands
+(:class:`~.command.CommandCipher`, :func:`~..devices.rtc_routes.seals_commands`; a command
+without a body goes clear), and waits for the station's acknowledgement on the COMMAND
+channel: an XZYH frame of the command's type whose body starts with the ``int32le`` result
+(an empty body: 0), read in clear. A failure before the call is up hangs it up and closes
+the connection. Declared (eufy app); not run against a device yet.
 """
 
 from __future__ import annotations
@@ -34,7 +33,6 @@ from dataclasses import dataclass, field
 from ..exceptions import (
     CommunicationError,
     DeviceTimeoutError,
-    EufySecurityError,
     ProtocolError,
     SignalingError,
 )
@@ -80,7 +78,7 @@ class DataCall:
     _closed: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        self._cipher = CommandCipher(self.answer.sdp_info.content_key)
+        self._cipher = CommandCipher(self.answer.call_key)
         self._reader = asyncio.get_running_loop().create_task(self._read())
 
     @property
@@ -96,8 +94,9 @@ class DataCall:
         acknowledgement. Raises
         :class:`~..exceptions.CommandRejectedError` (or a subclass) for a non-zero
         result, :class:`~..exceptions.DeviceTimeoutError` when none comes within
-        ``timeout``, and :class:`~..exceptions.CommunicationError` when the call is no
-        longer :attr:`usable` or ends meanwhile."""
+        ``timeout``, :class:`~..exceptions.CommunicationError` when the call is no
+        longer :attr:`usable` or ends meanwhile, and :class:`~..exceptions.ProtocolError`
+        for a command to be sealed under an empty call key (nothing sent)."""
         if not self.usable:
             raise CommunicationError("the RTC data call is not up")
         frame = command_frame(frame_type, plaintext, channel, flag)
@@ -192,12 +191,13 @@ async def open_data_call(
     (:func:`~.config.data_channel_kcp_type`), ``sealed`` whether the station seals
     commands (:func:`~..devices.rtc_routes.seals_commands`). Raises what
     :func:`~.session.connect_data_call` raises (``answer_timeout`` and ``ice_timeout``
-    are its bounds); the call is then hung up and ``ice`` closed.
+    are its bounds); on that or any error building the call it is hung up, its candidate
+    relay ended and its data channel and ``ice`` closed.
     """
     parts = DataCallParts()
     relays: list[asyncio.Task[None]] = []
     try:
-        up = await connect_data_call(
+        call, answer, channel = await connect_data_call(
             parts,
             signaling,
             failover,
@@ -211,17 +211,21 @@ async def open_data_call(
             ice_timeout=ice_timeout,
             log_name=log_name,
         )
-    except (EufySecurityError, asyncio.CancelledError):
+        return DataCall(
+            signaling, call, channel, answer, relays[0], sealed=sealed, log_name=log_name
+        )
+    except BaseException:  # the connect or the build: nothing of the call stays up
         try:
             await cancel_and_reap(relays, _LOGGER, f"{log_name}: an RTC data call task")
         finally:
             if parts.call is not None:  # the failover hung up every earlier CALL
                 with contextlib.suppress(SignalingError, OSError):
                     signaling.hangup(parts.call)
-            await ice.close()
+            if parts.channel is not None:
+                await parts.channel.close()  # closes the ICE connection too
+            else:
+                await ice.close()
         raise
-    call, answer, channel = up
-    return DataCall(signaling, call, channel, answer, relays[0], sealed=sealed, log_name=log_name)
 
 
 __all__ = ["DATA_CALL_KIND", "DataCall", "open_data_call"]

@@ -4475,5 +4475,10 @@ candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
 `relay`, any other as `other`), whether the call was accepted with a TURN relay (None
 while no answer accepted it), the time to connect, the last error's class and code and
 how many signaling servers the session knows, logged in to and marked failed (it fails
-over between them as the eufy app does); no address, serial, contact id or key. Dump it
-as it is.
+over between them as the eufy app does), how the newest CALL answer carried `crypto_key`
+and `crypto_iv` (`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as
+the `sdp_info` value, `differs`; a non-empty one is the call's key or IV), which answer
+fields a device INFO on the call carried (`device_info_fields`: `sdp`, `crypto_key`,
+`crypto_iv`; names only) and `commands_returned_unopened` (acknowledgements that were a
+sealed command handed back unopened: the station does not take the client's command
+key); no address, serial, contact id or key. Dump it as it is.

@@ -127,16 +127,47 @@ def test_command_cipher_starts_with_a_previous_key() -> None:
     assert CommandCipher(KEY, previous_key="o" * 16).decrypt_notification(payload) == b"x"
 
 
-def test_a_short_media_key_is_refused() -> None:
-    with pytest.raises(ProtocolError, match="shorter than 16"):
-        CommandCipher("tooshort")
-    with pytest.raises(ProtocolError, match="shorter than 16"):
-        CommandCipher(KEY, previous_key=b"k" * 15)
+def test_a_short_media_key_is_padded_with_zero_bytes() -> None:
+    assert media_key("tooshort") == b"tooshort" + bytes(8)
+    assert media_key(b"k" * 15) == b"k" * 15 + bytes(1)
+    sealed = AESGCM(b"short" + bytes(11)).encrypt(IV, b"x", GCM_AAD)
+    assert CommandCipher("short").decrypt_notification(sealed[-16:] + IV + sealed[:-16]) == b"x"
+
+
+def test_the_media_key_ends_at_the_first_nul() -> None:
+    assert media_key("0123\x00456789abcdefXYZ") == b"0123" + bytes(12)
+    assert media_key(b"0123456789abcdef\x00") == KEY
+
+
+@pytest.mark.parametrize("key", ["", "\x000123456789abcdef", b"\x00"])
+def test_an_empty_media_key_is_refused(key: str | bytes) -> None:
+    with pytest.raises(ProtocolError, match="empty"):
+        media_key(key)
+
+
+@pytest.mark.parametrize("key", ["", "\x000123456789abcdef", b"\x00"])
+def test_an_empty_call_key_refuses_only_the_seal(key: str | bytes) -> None:
+    """As the eufy app: the cipher of an empty call key is made, a command sealed under it
+    is refused, and nothing it would open authenticates."""
+    cipher = CommandCipher(key)
+    with pytest.raises(ProtocolError, match="call key is empty"):
+        cipher.encrypt(FRAME, iv=IV)
+    sealed = encrypt_command(KEY, FRAME, 0, iv=IV)[HEADER_LEN:]
+    with pytest.raises(ProtocolError, match="did not authenticate"):
+        cipher.decrypt_reply(sealed)
+    cipher.rotate(KEY)
+    assert cipher.decrypt_reply(sealed) == FRAME[HEADER_LEN:]
+    assert CommandCipher(KEY, previous_key=key).decrypt_reply(sealed) == FRAME[HEADER_LEN:]
 
 
 def test_the_media_key_is_the_first_16_bytes() -> None:
     assert media_key("0123456789abcdefXYZ") == KEY
     assert media_key(KEY) == KEY
+
+
+def test_the_media_key_is_the_first_16_bytes_of_the_texts_utf_8() -> None:
+    assert media_key("é" * 10) == ("é" * 10).encode()[:16]
+    assert media_key("é" * 5) == ("é" * 5).encode() + bytes(6)
 
 
 def test_decrypt_command_reply_opens_the_command_wrapper() -> None:
