@@ -618,10 +618,12 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   detection's recording match; `async_list_history_by_day` behind
   `async_list_recordings_page`; `async_find_history_record` behind a lookup by `ref`,
   with the ref's camera) and `async_camera_image` name the device on HomeBase 2,
-  where the native filter is hardware-verified. Other 10017 stations name sensors only;
-  10011 queries and listings without a device are station-wide. The library still
-  picks the requested device's rows from the answer. The cloud's event list is
-  not added. A HomeBase 2 applies a `device_info` filter (fewer pages,
+  where the native filter is hardware-verified. Other camera queries ask station-wide,
+  as the app's camera screens do; a sensor's own list under 10017 names it in
+  `device_info`, as the app's sensor screens do, and its days are paged like any
+  other day's. 10011 queries and listings without a device are station-wide.
+  The library still picks the requested device's rows from the answer. The cloud's
+  event list is not added. A HomeBase 2 applies a `device_info` filter (fewer pages,
   [hardware verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011));
   whether other 10017 stations do is unmeasured, and the library does not rely on it
   for camera queries there. The shared `history_query_device` policy is separate from

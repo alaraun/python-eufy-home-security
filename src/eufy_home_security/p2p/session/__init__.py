@@ -2577,6 +2577,25 @@ class StationSession:
             timeout=_or(timeout, HISTORY_QUERY_TIMEOUT),
         )
 
+    async def async_scan_camera_history(
+        self, day: str, device_sn: str, *, keep: Callable[[HistoryRecord], bool]
+    ) -> HistoryRecord | None:
+        """The newest usable camera row on one day, or None.
+
+        Use the station's camera query policy. The diagnostic predicate inspects
+        every fresh row returned, even if the station ignores the native filter;
+        only rows of the requested camera can be returned.
+        """
+        rows = await self._history.list_by_day(
+            day,
+            count=1,
+            device_sn=device_sn,
+            keep=keep,
+            camera_scan=True,
+            timeout=HISTORY_QUERY_TIMEOUT,
+        )
+        return rows[0][1] if rows else None
+
     async def async_history_record(
         self, record_id: int, *, timeout: float | None = None
     ) -> HistoryRecord | None:
@@ -2607,8 +2626,9 @@ class StationSession:
         ``record_id``, camera and start time: the second page is asked only when the
         first is full, lacks the row and holds no row that started before it. That
         finds the row whether the station lists the rows before the cursor or up to
-        it, unless a full page of rows of any device that started in its own second
-        comes before it (the queries name no device).
+        it, unless a full page of rows that started in its own second comes before
+        it. HomeBase 2 names the ref's camera; other stations ask station-wide, so
+        other devices' rows can fill that page there (or when a filter is ignored).
 
         Raises :class:`UnsupportedError`, before sending, on a station the app never
         asks for its local events (:func:`~..messages.lists_local_events`);

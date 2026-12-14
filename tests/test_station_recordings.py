@@ -1330,11 +1330,13 @@ async def test_a_recording_matches_only_within_the_window_bounds_included(
         assert found.offset_s == offset
 
 
+@pytest.mark.parametrize("ignores_filter", [False, True])
 async def test_a_homebase_2_detection_finds_its_recording_through_paged_history(
-    hb2: Station, fake: FakeStation, today: datetime
+    hb2: Station, fake: FakeStation, today: datetime, ignores_filter: bool
 ) -> None:
     """Ids without a day, paged by start time: newer recordings of the camera fill more
     than one page before the detection's own."""
+    fake.local_events_device_query = "ignore" if ignores_filter else "filter"
     event = _whole(today, 600)
     newer = [
         _at(event + timedelta(seconds=60 + 10 * n), SYNTHETIC.camera_sn, 100 + n) for n in range(25)

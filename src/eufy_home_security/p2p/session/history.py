@@ -71,14 +71,19 @@ class HistoryQueries:
         device_sn: str | None = None,
         page_size: int | None = None,
         timeout: float,
+        camera_scan: bool = False,
     ) -> list[tuple[date, HistoryRecord]]:
-        """See :meth:`StationSession.async_list_history_by_day`."""
+        """See :meth:`StationSession.async_list_history_by_day`.
+
+        A camera-image scan uses the camera query policy and lets its predicate
+        inspect all fresh rows, including those rejected by the local device filter.
+        """
         self._require_local_events()
         verb = history_query_verb(self._core.serial)
-        named = history_query_device(self._core.serial, device_sn)
+        named = history_query_device(self._core.serial, device_sn, sensor_list=not camera_scan)
         if device_sn is not None:
             # The device's rows are picked here, whether or not the query names it.
-            keep = _of_device(device_sn, keep)
+            keep = _of_device(device_sn, keep, inspect_all=camera_scan)
         if page_size is None:
             page_size = HISTORY_PAGE_SIZE if verb == DB_QUERY_HISTORY else HISTORY_LOCAL_PAGE_SIZE
         if page_size < 2:
@@ -147,6 +152,7 @@ class HistoryQueries:
         if cursors is None:
             raise RecordingRefError("the recording reference names no start time to ask by")
         names = (ref.record_id, ref.device_sn, ref.started)
+        named = history_query_device(self._core.serial, ref.device_sn, sensor_list=False)
         for cursor in cursors:
             page, _ = await self._history_page(
                 ref.day,
@@ -155,7 +161,7 @@ class HistoryQueries:
                 timeout,
                 verb=DB_QUERY_LOCAL_EVENTS,
                 start_time=cursor,
-                device_sn=history_query_device(self._core.serial, ref.device_sn, sensor_list=False),
+                device_sn=named,
             )
             for row in page:
                 if (row.record_id, row.device_sn, row_started(row)) == names:
@@ -353,9 +359,18 @@ class HistoryQueries:
 
 
 def _of_device(
-    device_sn: str, keep: Callable[[HistoryRecord], bool] | None
+    device_sn: str,
+    keep: Callable[[HistoryRecord], bool] | None,
+    *,
+    inspect_all: bool = False,
 ) -> Callable[[HistoryRecord], bool]:
-    """``keep`` narrowed to the rows of ``device_sn``."""
+    """``keep`` narrowed to the rows of ``device_sn``.
+
+    A diagnostic scan inspects every fresh row before rejecting another device.
+    Ordinary listings still call the predicate only for the requested device.
+    """
+    if inspect_all and keep is not None:
+        return lambda row: keep(row) and row.device_sn == device_sn
     return lambda row: row.device_sn == device_sn and (keep is None or keep(row))
 
 

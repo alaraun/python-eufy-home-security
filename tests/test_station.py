@@ -3285,6 +3285,54 @@ async def test_a_camera_image_lookup_that_finds_nothing_says_what_the_history_he
             assert needle not in text
 
 
+@pytest.mark.parametrize("ignores_filter", [False, True])
+@pytest.mark.parametrize(
+    ("source", "path_field", "ext"),
+    [
+        (ImageSource.TRIGGER_FRAME, "storage_path", ".zxvideo"),
+        (ImageSource.THUMBNAIL, "thumb_path", ".jpg"),
+    ],
+)
+async def test_homebase_2_image_scan_preserves_returned_row_diagnostics(
+    *,
+    fake: FakeStation,
+    caplog: pytest.LogCaptureFixture,
+    source: ImageSource,
+    path_field: str,
+    ext: str,
+    ignores_filter: bool,
+) -> None:
+    """Count every returned row, but never select another device's media."""
+    fake.local_events_device_query = "ignore" if ignores_filter else "filter"
+    station = _homebase2(fake)
+    today = int(datetime.now().astimezone().date().strftime("%Y%m%d"))
+    fake.rows = _hb2_shaped_rows(today, path_field, ext)
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger="eufy_home_security.station"),
+            pytest.raises(RecordNotFoundError) as caught,
+        ):
+            await station.async_camera_image(SYNTHETIC.camera_sn, source=source, days=1)
+    finally:
+        await station.async_close()
+
+    expected_read = 6 if ignores_filter else 4
+    counts = f"{expected_read} record(s) read, 4 of the camera"
+    [line] = [r.getMessage() for r in caplog.records if "day(s) of history:" in r.getMessage()]
+    assert counts in str(caught.value)
+    assert counts in line
+    assert f"{path_field} of another shape 3" in line
+    assert f"no {path_field} 1" in line
+    assert ("other device 1" in line) == ignores_filter
+    assert ("no device 1" in line) == ignores_filter
+    assert ("of other records none" in line) != ignores_filter
+    for needle in (SYNTHETIC.camera_sn, SYNTHETIC.station_sn, str(today)):
+        assert needle not in line
+        assert needle not in str(caught.value)
+    assert len(fake.history_queries) == 1
+    assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+
+
 async def test_a_repeated_fruitless_camera_image_lookup_is_logged_again_only_when_it_differs(
     station: Station, fake: FakeStation, caplog: pytest.LogCaptureFixture
 ) -> None:
