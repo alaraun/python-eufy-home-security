@@ -343,6 +343,7 @@ class EufySecurity:
         local_ports: Mapping[str, int] | None = None,
         claims: StationClaims | None = None,
         stations: Mapping[str, Reach] | None = None,
+        station_filter: Callable[[CloudDevice], bool] | None = None,
         install: InstallState | None = None,
         deduplicate: bool = True,
         cloud_state_refresh: float = CLOUD_STATE_REFRESH,
@@ -404,6 +405,12 @@ class EufySecurity:
         ``Reach.LOCAL`` builds a :class:`Station`, ``Reach.REMOTE`` a
         :class:`RemoteStation`; a station not listed is left out, and push events for
         it are dropped. None includes every station locally.
+
+        ``station_filter`` optionally narrows the station selection using each
+        station's cloud device record. False leaves the station out, together
+        with its paired devices, without removing them from ``listed_devices``.
+        The filter must be synchronous, free of I/O and stable for the client's
+        lifetime. Rebuild the client to change which existing stations it serves.
 
         ``deduplicate`` (default) passes every :class:`SecurityEvent` from both channels
         through one :class:`~.events.EventDeduplicator` (:attr:`deduplicator`) before
@@ -511,6 +518,7 @@ class EufySecurity:
         self._credentials_lock = asyncio.Lock()
         self._claims = claims
         self._included = dict(stations) if stations is not None else None
+        self._station_filter = station_filter
         self.stations: dict[str, Station] = {}
         self.remote_stations: dict[str, RemoteStation] = {}
         # Stations on the account this instance does not serve: their pushes are dropped.
@@ -827,7 +835,12 @@ class EufySecurity:
         # account holds: served without it); a lock paired to a station the inclusion
         # leaves out is claimed by nobody here.
         stations = {d.device_sn for d in candidates}
-        included = [d for d in candidates if self._reach(d.device_sn) is not None]
+        included = [
+            d
+            for d in candidates
+            if self._reach(d.device_sn) is not None
+            and (self._station_filter is None or self._station_filter(d))
+        ]
         left_out = stations - {d.device_sn for d in included}
         self._left_out = frozenset(left_out)
         locks = [

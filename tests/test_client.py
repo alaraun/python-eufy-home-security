@@ -3037,6 +3037,115 @@ async def test_stations_are_included_locally_remotely_or_not_at_all() -> None:
     assert received == [SYNTHETIC.station_sn, "T8030P2000099999"]
 
 
+async def test_station_filter_leaves_out_a_standalone_station(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    disabled = "T8170P0000000001"
+    enabled = "T8170P0000000002"
+    cloud = FakeCloud(
+        devices=[
+            station_device(),
+            camera_device(),
+            standalone_device(disabled),
+            standalone_device(enabled),
+        ]
+    )
+    claims = StationClaims()
+    started: list[str] = []
+
+    async def start(station: Station) -> None:
+        started.append(station.serial)
+
+    monkeypatch.setattr(Station, "async_start", start)
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            cloud,
+            claims=claims,
+            station_filter=lambda device: (
+                not (device.is_standalone and device.device_sn == disabled)
+            ),
+        )
+        try:
+            await eufy.async_discover()
+
+            assert set(eufy.stations) == {
+                SYNTHETIC.station_sn,
+                enabled,
+            }
+            assert disabled in eufy.listed_devices
+            assert disabled not in eufy.remote_stations
+            assert claims.holder(disabled) is None
+
+            assert [d.device_sn for d in eufy.stations[SYNTHETIC.station_sn].sub_devices] == [
+                SYNTHETIC.camera_sn
+            ]
+
+            # New stations remain discoverable.
+            cloud.devices.append(garage_device())
+            await eufy.async_discover(refresh=True)
+
+            assert OTHER_STATION_SN in eufy.stations
+            assert disabled not in eufy.stations
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+
+            assert await eufy.async_start() == {}
+
+            assert set(started) == {
+                SYNTHETIC.station_sn,
+                enabled,
+                OTHER_STATION_SN,
+            }
+
+            push = StubPush.instances[-1]
+            for serial in (disabled, enabled):
+                push.callback(
+                    SecurityEvent(
+                        source=EventSource.CLOUD,
+                        station_sn=serial,
+                    )
+                )
+
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == [
+                enabled
+            ]
+        finally:
+            await eufy.async_close()
+
+        # A rebuilt client without the exclusion serves the station again.
+        rebuilt = account(http, cloud, claims=claims)
+        try:
+            await rebuilt.async_discover()
+            assert disabled in rebuilt.stations
+            assert claims.holder(disabled) == SYNTHETIC.email
+        finally:
+            await rebuilt.async_close()
+
+
+@pytest.mark.parametrize("reach", [Reach.LOCAL, Reach.REMOTE])
+async def test_station_filter_narrows_explicit_inclusion(
+    reach: Reach,
+) -> None:
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            stations={
+                SYNTHETIC.station_sn: Reach.REMOTE,
+                OTHER_STATION_SN: reach,
+            },
+            station_filter=lambda device: device.device_sn != OTHER_STATION_SN,
+        )
+        try:
+            assert await eufy.async_discover() == []
+            assert set(eufy.remote_stations) == {SYNTHETIC.station_sn}
+            assert OTHER_STATION_SN in eufy.listed_devices
+        finally:
+            await eufy.async_close()
+
+
 async def test_station_choices_offer_every_station_with_its_reach(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
