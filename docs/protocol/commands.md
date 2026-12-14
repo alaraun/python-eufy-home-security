@@ -1706,3 +1706,23 @@ played the response.
 | 1700 receipt, preset commands | 1 | the camera is still moving; the same command succeeds once it stops **[verified, T8170]** |
 | media / download | −104 | INVALID_ACCOUNT: the owner-id gate (`AccountRejectedError`) |
 | (none) | — | silence after an ACK: wrong `account_id`, or a database query missing its paging fields |
+
+## T8910 motion sensor operations
+
+**[Reported by a contributor, T8910 fw 2.0.1.1 behind HomeBase 2]**
+
+| Operation | Wire form | Confirmation |
+|---|---|---|
+| Status LED | ECB channel/value scalar 1607, value 0 or 1 | Independent parameter dump of 1607 on the sensor channel |
+| Enter walk-test | 1350 command, sub-command 1613, `mValue3=1613`, payload `{"channel": channel}` | Fresh 1612 work-mode notification with `workmode: 1` |
+| Exit walk-test | ECB channel/value scalar 1610, value `0x30303000` | Fresh 1612 work-mode notification with `workmode: 0` |
+
+The frame addresses the paired sensor's channel. Walk-test entry requires
+a fresh disarmed-mode read; exit is allowed in other guard modes. Alarm
+suppression has not been independently characterised.
+
+Status LED is an explicit reported operation, not a generated vendor
+setting. Other station families remain uncharacterised.
+
+See [parameter notifications](events.md#parameter-notifies) and
+[hardware verification](../reference/hardware-verification.md).

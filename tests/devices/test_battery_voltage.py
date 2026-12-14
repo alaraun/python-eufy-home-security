@@ -8,7 +8,11 @@ from eufy_home_security.devices.battery_voltage import (
     battery_voltage_raw,
     battery_voltage_scale,
 )
-from eufy_home_security.devices.model_settings import bundled_codes, settings_of
+from eufy_home_security.devices.model_settings import (
+    battery_reads,
+    bundled_codes,
+    settings_of,
+)
 from eufy_home_security.devices.support import Support
 from eufy_home_security.models import PARAM_BATTERY
 
@@ -50,7 +54,7 @@ def test_an_unreported_param_gives_neither() -> None:
 
 @pytest.mark.parametrize("code", [None, "T8960", "T8920", "T8160", "t8970x", "T89"])
 def test_a_model_without_a_recorded_scale_has_no_voltage(code: str | None) -> None:
-    """Other models whose 1101 is a raw value stay raw: only the T8970 was measured."""
+    """Models without a recorded conversion keep their raw value."""
     assert battery_voltage_scale(code) is None
     assert battery_voltage(code, {PARAM_BATTERY: "53"}) is None
     assert battery_voltage_raw(code, {PARAM_BATTERY: "53"}) is None
@@ -68,11 +72,16 @@ def test_the_scale_is_graded_reported_never_declared_or_verified() -> None:
     assert "#284" in scale.evidence.source
 
 
-def test_every_scale_is_for_a_bundled_model_declaring_no_battery_level() -> None:
-    """A scale reads a value the app shows as no level: never a model with a level."""
-    for code in BATTERY_VOLTAGE_SCALES:
+def test_every_scale_is_for_a_bundled_model_without_a_conflicting_level_read() -> None:
+    """A voltage parameter must not simultaneously be interpreted as a percentage."""
+    for code, scale in BATTERY_VOLTAGE_SCALES.items():
         assert code in bundled_codes()
-        assert "battery_value" not in settings_of(code)
+        assert all(read.param != scale.param for read in battery_reads(code))
+
+
+def test_t8910_preserves_the_vendor_battery_property() -> None:
+    assert "battery_value" in settings_of("T8910")
+    assert "battery_value" not in settings_of("T8970")
 
 
 def test_every_scale_has_a_reported_by_users_row() -> None:
@@ -81,3 +90,37 @@ def test_every_scale_has_a_reported_by_users_row() -> None:
         matches = [r for area, r in rows.items() if code in area and "battery voltage" in area]
         assert matches, code
         assert all(mark == "\u2013" for mark, _ in matches)
+
+
+@pytest.mark.parametrize(
+    ("raw", "volts"),
+    [
+        ("26", 2.6),
+        ("30", 3.0),
+        ("32", 3.2),
+        ("34", 3.4),
+    ],
+)
+def test_t8910_voltage_conversion(raw: str, volts: float) -> None:
+    assert battery_voltage("T8910", {PARAM_BATTERY: raw}) == volts
+    assert battery_voltage_raw("T8910", {PARAM_BATTERY: raw}) == int(raw)
+
+
+@pytest.mark.parametrize("raw", ["0", "25", "35", "100", "255"])
+def test_t8910_outside_voltage_window_preserves_raw_value(raw: str) -> None:
+    assert battery_voltage("T8910", {PARAM_BATTERY: raw}) is None
+    assert battery_voltage_raw("T8910", {PARAM_BATTERY: raw}) == int(raw)
+
+
+@pytest.mark.parametrize("raw", [None, "", "invalid", "3.2", "-32"])
+def test_t8910_invalid_voltage(raw: str | None) -> None:
+    assert battery_voltage("T8910", {PARAM_BATTERY: raw}) is None
+    assert battery_voltage_raw("T8910", {PARAM_BATTERY: raw}) is None
+
+
+def test_t8910_voltage_evidence_is_reported() -> None:
+    scale = battery_voltage_scale("T8910")
+    assert scale is not None
+    assert scale.evidence.support is Support.REPORTED
+    assert scale.step_mv == 100
+    assert scale.offset_mv == 0

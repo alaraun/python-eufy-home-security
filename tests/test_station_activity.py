@@ -6,16 +6,20 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC
+from time import time
 
 import pytest
 
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices.recipes import ConnectType
+from eufy_home_security.devices.support import Evidence, Support
 from eufy_home_security.devices.types import model_for_serial
 from eufy_home_security.events import (
     ConnectionChanged,
     DetectedEventsCounted,
     DisconnectCause,
     Event,
+    MotionActivity,
     RecordedEventsCounted,
     StationStateChanged,
 )
@@ -24,7 +28,7 @@ from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.messages import STANDALONE_RECEIPT_LEN
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.station import Station, StationState, SubDeviceState
-from eufy_home_security.station.activity import StationActivity
+from eufy_home_security.station.activity import StationActivity, motion_activity_support
 from eufy_home_security.testing import SYNTHETIC, FakeStation
 
 CAMERA = SYNTHETIC.camera_sn
@@ -33,6 +37,22 @@ STATION = SYNTHETIC.homebase2_station_sn
 
 class FakeActivityStation:
     serial = STATION
+
+    def motion_activity_support(self, device_sn: str) -> Evidence:
+        model = model_for_serial(device_sn)
+        return motion_activity_support(None if model is None else model.model, ConnectType.HB2)
+
+
+def counter_observer(
+    emitted: list[DetectedEventsCounted | RecordedEventsCounted],
+) -> StationActivity:
+    def emit(event: DetectedEventsCounted | RecordedEventsCounted | MotionActivity) -> None:
+        if isinstance(event, MotionActivity):
+            pytest.fail("unexpected motion activity in counter test")
+        else:
+            emitted.append(event)
+
+    return StationActivity(FakeActivityStation(), emit)
 
 
 def state(
@@ -65,7 +85,7 @@ def state(
 
 def test_both_counters_emit_one_aggregate_event_each() -> None:
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(state(100, 50))
     activity.observe(state(103, 52))
     activity.observe(state(103, 52))
@@ -94,7 +114,7 @@ def test_two_cameras_on_the_same_station_keep_independent_counter_deltas() -> No
         )
 
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(both(10, 5, 20, 7))  # both baselines
     assert emitted == []
 
@@ -112,7 +132,7 @@ def test_two_cameras_on_the_same_station_keep_independent_counter_deltas() -> No
 
 def test_single_counter_change_does_not_trigger_other_event() -> None:
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(state(1, 1))
     activity.observe(state(2, 1))
     assert [type(event) for event in emitted] == [DetectedEventsCounted]
@@ -122,7 +142,7 @@ def test_single_counter_change_does_not_trigger_other_event() -> None:
 
 def test_resets_offline_missing_and_startup_do_not_fire() -> None:
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(state(10, 10))
     activity.observe(state(1, 1))  # counter reset; rebaseline
     activity.observe(state(None, None))
@@ -137,7 +157,7 @@ def test_resets_offline_missing_and_startup_do_not_fire() -> None:
 
 def test_disappearing_and_unidentified_devices_do_not_create_events() -> None:
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(state(10, 10))
     activity.observe(state(11, 11, serial=None))
     activity.observe(state(20, 20))  # missing device first reappears; baseline
@@ -154,7 +174,7 @@ def test_only_camera_capable_devices_produce_counted_activity(
     """Existing model categories include video doorbells, but exclude PIR sensors."""
     serial = prefix + CAMERA[5:]  # use a synthetic serial's fictitious suffix
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
 
     activity.observe(state(10, 5, serial=serial))
     activity.observe(state(11, 6, serial=serial))
@@ -169,7 +189,7 @@ def test_uncatalogued_device_reporting_camera_counters_is_observed() -> None:
     assert model_for_serial(serial) is None
 
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
 
     activity.observe(state(10, None, serial=serial))
     activity.observe(state(13, None, serial=serial))
@@ -182,7 +202,7 @@ def test_uncatalogued_device_reporting_camera_counters_is_observed() -> None:
 def test_unknown_online_status_is_eligible_but_explicit_offline_is_not() -> None:
     """No parameter 1131 is not the same as a reported-offline camera."""
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(state(10, 2, online=None))
     activity.observe(state(12, 3, online=None))
     assert [(type(e), e.count) for e in emitted] == [
@@ -204,7 +224,7 @@ def test_unknown_online_status_is_eligible_but_explicit_offline_is_not() -> None
 async def test_a_closed_observer_ignores_counters_until_reopened() -> None:
     """Closing disables counter observation; reopening establishes a new baseline."""
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
 
     activity.observe(state(10, 10))
     await activity.close()
@@ -224,7 +244,7 @@ async def test_a_closed_observer_ignores_counters_until_reopened() -> None:
 
 def test_synchronous_observation_needs_no_running_loop() -> None:
     emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
-    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity = counter_observer(emitted)
     activity.observe(state(5, 5))  # synchronous: no running event loop needed
     activity.observe(state(6, 6))
     assert [(type(e), e.count) for e in emitted] == [
@@ -472,6 +492,195 @@ async def test_an_idle_close_of_an_on_demand_link_keeps_the_baselines(
         station.apply_cloud_device(solo_snapshot(13, 1_600_000_100.0))
         counted = [e for e in events if isinstance(e, DetectedEventsCounted)]
         assert [(e.station_sn, e.device_sn, e.count) for e in counted] == [(SOLO, SOLO, 3)]
+    finally:
+        await station.async_close()
+        fake.stop()
+
+
+PIR_SENSOR = "T8910" + CAMERA[5:]
+PIR_BASELINE = 1_780_000_000_000
+
+
+def pir_state(
+    timestamp: int | None,
+    *,
+    online: bool | None = True,
+    serial: str = PIR_SENSOR,
+) -> StationState:
+    snapshot = state(None, None, online=online, serial=serial)
+    return replace(
+        snapshot,
+        devices={0: replace(snapshot.devices[0], pir_event_ms=timestamp)},
+    )
+
+
+def observe_pir(activity: StationActivity, snapshot: StationState) -> None:
+    activity.observe(snapshot, pir_report_times={0: time()})
+
+
+def test_motion_activity_support_is_scoped() -> None:
+    assert motion_activity_support("T8910", ConnectType.HB2).support is Support.REPORTED
+    assert motion_activity_support("T8910", ConnectType.HB3).support is Support.UNKNOWN
+    assert motion_activity_support("T8113", ConnectType.HB2).support is Support.UNKNOWN
+
+
+def test_motion_activity_emits_only_for_advancing_timestamp() -> None:
+    emitted: list[Event] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+
+    observe_pir(activity, pir_state(PIR_BASELINE))
+    assert emitted == []
+
+    observe_pir(activity, pir_state(PIR_BASELINE + 5000))
+    observe_pir(activity, pir_state(PIR_BASELINE + 5000))
+
+    assert len(emitted) == 1
+    event = emitted[0]
+    assert isinstance(event, MotionActivity)
+    assert event.station_sn == STATION
+    assert event.device_sn == PIR_SENSOR
+    assert event.event_time_ms == PIR_BASELINE + 5000
+    assert event.observed_at.tzinfo is UTC
+
+
+def test_motion_activity_rebaselines_missing_offline_and_backward_values() -> None:
+    emitted: list[Event] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+
+    observe_pir(activity, pir_state(PIR_BASELINE + 5000))
+    observe_pir(activity, pir_state(PIR_BASELINE))
+    observe_pir(activity, pir_state(None))
+    observe_pir(activity, pir_state(PIR_BASELINE + 10000))
+    observe_pir(activity, pir_state(PIR_BASELINE + 15000, online=False))
+    observe_pir(activity, pir_state(PIR_BASELINE + 20000))
+
+    assert emitted == []
+
+    observe_pir(activity, pir_state(PIR_BASELINE + 25000))
+    assert len(emitted) == 1
+
+
+def test_motion_activity_reconnect_ignores_old_cached_reports() -> None:
+    emitted: list[Event] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+
+    observe_pir(activity, pir_state(PIR_BASELINE))
+
+    activity.reopen()
+
+    activity.observe(
+        pir_state(PIR_BASELINE),
+        pir_report_times={0: time() - 60},
+    )
+
+    observe_pir(activity, pir_state(PIR_BASELINE + 5000))
+    assert emitted == []
+
+    observe_pir(activity, pir_state(PIR_BASELINE + 10000))
+    assert len(emitted) == 1
+
+
+def test_motion_activity_excludes_unsupported_models() -> None:
+    emitted: list[Event] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+
+    observe_pir(activity, pir_state(PIR_BASELINE, serial=CAMERA))
+    observe_pir(activity, pir_state(PIR_BASELINE + 5000, serial=CAMERA))
+
+    assert emitted == []
+
+
+def test_motion_activity_keeps_independent_sensor_baselines() -> None:
+    emitted: list[Event] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+    second = "T8910" + SYNTHETIC.station_sn[5:]
+
+    def both(first: int, other: int) -> StationState:
+        snapshot = pir_state(first)
+        return replace(
+            snapshot,
+            devices={
+                0: snapshot.devices[0],
+                1: replace(
+                    pir_state(other, serial=second).devices[0],
+                    channel=1,
+                ),
+            },
+        )
+
+    activity.observe(
+        both(PIR_BASELINE, PIR_BASELINE),
+        pir_report_times={0: time(), 1: time()},
+    )
+    activity.observe(
+        both(PIR_BASELINE + 5000, PIR_BASELINE),
+        pir_report_times={0: time(), 1: time()},
+    )
+    activity.observe(
+        both(PIR_BASELINE + 5000, PIR_BASELINE + 10000),
+        pir_report_times={0: time(), 1: time()},
+    )
+
+    assert [(e.device_sn, e.event_time_ms) for e in emitted if isinstance(e, MotionActivity)] == [
+        (PIR_SENSOR, PIR_BASELINE + 5000),
+        (second, PIR_BASELINE + 10000),
+    ]
+
+
+async def test_motion_activity_uses_existing_parameter_reads() -> None:
+    fake = FakeStation(
+        serial=STATION,
+        params={
+            255: {1216: "Synthetic HomeBase"},
+            35: {1131: "1", 1605: str(PIR_BASELINE)},
+        },
+    )
+    await fake.start()
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(STATION, credentials, host="127.0.0.1", port=fake.discovery_port)
+
+    station = Station(
+        CloudDevice(
+            device_sn=STATION,
+            device_type=0,
+            name="Synthetic HomeBase 2",
+            p2p_did=SYNTHETIC.did,
+        ),
+        session,
+        sub_devices=[
+            CloudDevice(
+                device_sn=PIR_SENSOR,
+                device_type=10,
+                name="Synthetic motion sensor",
+                station_sn=STATION,
+                channel=35,
+            )
+        ],
+    )
+
+    emitted: list[Event] = []
+    station.subscribe(emitted.append)
+
+    try:
+        assert station.motion_activity_support(PIR_SENSOR).support is Support.REPORTED
+
+        await station.async_update()
+        assert not any(isinstance(e, MotionActivity) for e in emitted)
+
+        fake.params[35][1605] = str(PIR_BASELINE + 5000)
+
+        await station.async_update()
+        await station.async_update()
+
+        events = [e for e in emitted if isinstance(e, MotionActivity)]
+        assert len(events) == 1
+        assert events[0].device_sn == PIR_SENSOR
+        assert events[0].event_time_ms == PIR_BASELINE + 5000
+        assert fake.history_queries == []
+
     finally:
         await station.async_close()
         fake.stop()

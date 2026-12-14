@@ -135,3 +135,33 @@ def test_malformed_status_items_are_skipped_and_counted(
 )
 def test_a_notify_without_a_usable_value_is_counted_as_skipped(obj: dict[str, Any]) -> None:
     assert decode_param_notify(obj) == ParamNotify(values={}, skipped=1)
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_motion_sensor_work_mode(mode: int) -> None:
+    """1612: the T8910's reported test mode."""
+    assert decode_param_notify({"cmd": 1612, "payload": {"workmode": mode}}) == ParamNotify(
+        values={1612: str(mode)}
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"workmode": -1},
+        {"workmode": 2},
+        {"workmode": True},
+        {"workmode": 1.5},
+        {"workmode": "invalid"},
+        {},
+        None,
+    ],
+)
+def test_invalid_motion_sensor_work_mode(payload: Any) -> None:
+    assert decode_param_notify({"cmd": 1612, "payload": payload}) == ParamNotify(skipped=1)
+
+
+def test_motion_sensor_work_mode_json_string() -> None:
+    assert decode_param_notify(
+        {"cmd": "1612", "payload": json.dumps({"workmode": "1"})}
+    ) == ParamNotify(values={1612: "1"})

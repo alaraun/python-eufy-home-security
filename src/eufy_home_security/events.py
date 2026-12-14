@@ -1694,6 +1694,22 @@ class RecordedEventsCounted:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MotionActivity:
+    """An observed advance of a motion sensor's last PIR timestamp (1605).
+
+    This is an observation of the latest reported motion, not a SecurityEvent
+    push or a count of every motion occurrence. Intermediate timestamps may
+    be missed between parameter reads. First readings, unavailable values,
+    offline devices and backward timestamps do not emit activity.
+    """
+
+    station_sn: str
+    device_sn: str
+    event_time_ms: int
+    observed_at: datetime
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class StationStateChanged:
     """A completed parameter dump changed a station's built state.
 
@@ -2202,6 +2218,7 @@ type Event = (
     | StationStateChanged
     | DetectedEventsCounted
     | RecordedEventsCounted
+    | MotionActivity
     | StationConfigChanged
     | StorageChanged
     | CameraBusyChanged

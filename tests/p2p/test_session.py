@@ -7187,3 +7187,37 @@ async def test_station_family_selects_recording_route_even_for_zxvideo(
     finally:
         await session.async_close()
         fake.stop()
+
+
+async def test_ecb_scalar_before_send_hook(station: FakeStation) -> None:
+    session = make_session(station, Provider(station))
+    called = False
+
+    def before_send() -> None:
+        nonlocal called
+        assert session._op_lock.locked()
+        assert not station.ecb_received
+        called = True
+
+    try:
+        await session.async_send_ecb_scalar(1250, 30, channel=0, before_send=before_send)
+        assert called
+        assert station.ecb_received == [(1250, 0, 30)]
+    finally:
+        await session.async_close()
+
+
+async def test_ecb_scalar_before_send_hook_can_refuse(
+    station: FakeStation,
+) -> None:
+    session = make_session(station, Provider(station))
+
+    def before_send() -> None:
+        raise UnsupportedError("pre-send refusal")
+
+    try:
+        with pytest.raises(UnsupportedError, match="pre-send refusal"):
+            await session.async_send_ecb_scalar(1250, 30, channel=0, before_send=before_send)
+        assert not station.ecb_received
+    finally:
+        await session.async_close()

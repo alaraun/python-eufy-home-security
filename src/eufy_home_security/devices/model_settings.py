@@ -41,6 +41,7 @@ from ..exceptions import ModelDataError, UnsupportedError
 from ..models import PARAM_BATTERY
 from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
+from .battery_voltage import battery_voltage_scale
 from .conditions import Groups, groups_of
 from .labels import setting_name
 from .radar_zones import ANGLES, DISTANCES, MODES, parse_zone, zone_distance, zone_mode
@@ -1831,7 +1832,9 @@ def battery_reads(product_code: str | None) -> tuple[BatteryRead, ...]:
     one first: ``()`` when its file declares no :data:`BATTERY_PROPERTY` (no level, as
     the eufy app shows none), else the file's ``battery``; :data:`DEFAULT_BATTERY_READS`
     without a code, a file or a ``battery`` in it. Reads like :func:`settings_of` (same
-    memo) and raises like it."""
+    memo) and raises like it. Parameters with a reported voltage
+    conversion are excluded from percentage reads.
+    """
     if product_code is None or not _PRODUCT_CODE.fullmatch(product_code):
         return DEFAULT_BATTERY_READS
     model = _load(product_code.upper())
@@ -1839,7 +1842,11 @@ def battery_reads(product_code: str | None) -> tuple[BatteryRead, ...]:
         return DEFAULT_BATTERY_READS
     if BATTERY_PROPERTY not in model.entries:
         return ()
-    return model.battery or DEFAULT_BATTERY_READS
+    reads = model.battery or DEFAULT_BATTERY_READS
+    scale = battery_voltage_scale(product_code)
+    if scale is not None:
+        return tuple(read for read in reads if read.param != scale.param)
+    return reads
 
 
 def battery_level(product_code: str | None, params: Mapping[int, str | None]) -> int | None:

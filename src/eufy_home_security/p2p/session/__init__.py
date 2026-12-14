@@ -2064,12 +2064,16 @@ class StationSession:
         *,
         channel: int = STATION_CHANNEL,
         timeout: float | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         """Send a legacy scalar setting (frame type = command id, AES-ECB body).
 
         Over WebRTC the same body goes in clear inside the link's seal
         (:func:`~..messages.ecb_scalar_body`, no ECB) and the station's acknowledgement
         of it is its result (declared, eufy app).
+
+        ``before_send``, when supplied, runs under the command lock before
+        transmission. An exception from the hook prevents the command being sent.
 
         Raises :class:`CommandRejectedError` with the station's result code
         (:class:`CommandUnsupportedError` for -103, a command it takes in no scalar
@@ -2080,6 +2084,8 @@ class StationSession:
         """
         await self.async_connect()
         async with self._op("ECB command"):
+            if before_send is not None:
+                before_send()
             await self._send_ecb_scalar(
                 command, value, channel=channel, timeout=_or(timeout, COMMAND_TIMEOUT)
             )

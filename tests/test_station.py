@@ -1913,7 +1913,7 @@ def test_has_battery_follows_the_models_thing_description() -> None:
     assert hub.has_battery(SYNTHETIC.camera_sn) is True
     assert hub.has_battery("T8425P2000000005") is False
     assert hub.has_battery("T8200P2000000006") is False
-    assert hub.has_battery(SENSOR_SN) is True
+    assert hub.has_battery(SENSOR_SN) is False
     assert hub.has_battery(_SIREN_SN) is False
     assert hub.has_battery("T9999P0000000002") is None
     assert hub.has_battery() is False
@@ -8187,3 +8187,272 @@ def test_lights_for_resolves_the_context_as_settings_for() -> None:
     (own,) = _standalone_t8170().lights_for()
     assert own.on_off_writable
     assert own.evidence.support is Support.VERIFIED
+
+
+def _motion_test_hub() -> Station:
+    serial = SYNTHETIC.homebase2_station_sn
+    sensor = dataclasses.replace(MOTION_SENSOR, station_sn=serial)
+    return _station_of(serial, 0, sub_devices=(sensor,))
+
+
+def test_motion_test_mode_support_and_state() -> None:
+    hub = _motion_test_hub()
+    assert hub.motion_test_mode_support(SENSOR_SN).support is Support.DECLARED
+    assert hub.motion_test_mode(SENSOR_SN) is None
+
+    hub.session.apply_reported_params(16, {1612: "1"})
+    assert hub.motion_test_mode(SENSOR_SN) is True
+
+    hub.session.apply_reported_params(16, {1612: "0"})
+    assert hub.motion_test_mode(SENSOR_SN) is False
+
+    assert hub.motion_test_mode_support(SYNTHETIC.camera_sn).support is Support.UNKNOWN
+    assert _hub_with(MOTION_SENSOR).motion_test_mode_support(SENSOR_SN).support is Support.UNKNOWN
+
+
+async def test_motion_test_mode_enter_and_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+
+    async def read(**kwargs: Any) -> ParamDump:
+        assert kwargs == {"expect_channels": (16,)}
+        hub.session.note_guard_mode(GuardMode.DISARMED)
+        return _dump_of({255: {1224: "63", 1151: "63"}})
+
+    async def enter(command: int, **kwargs: Any) -> CommandOutcome:
+        assert command == 1613
+        assert kwargs["channel"] == 16
+        assert kwargs["value3"] == 1613
+        assert kwargs["payload"] == {"channel": 16}
+        confirmation = kwargs["confirm"]()
+        hub.session.apply_reported_params(16, {1612: "1"})
+        assert confirmation.done()
+        return CommandOutcome.DELIVERED
+
+    async def leave(command: int, value: int, **kwargs: Any) -> None:
+        assert command == 1610
+        assert value == 0x30303000
+        assert kwargs["channel"] == 16
+        kwargs["before_send"]()
+        hub.session.apply_reported_params(16, {1612: "0"})
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+    assert hub.motion_test_mode(SENSOR_SN) is True
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
+    assert hub.motion_test_mode(SENSOR_SN) is False
+
+
+async def test_motion_test_mode_refuses_armed_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+
+    async def read(**kwargs: Any) -> ParamDump:
+        return _dump_of({255: {1224: "2", 1151: "1"}})
+
+    async def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("command must not be sent")
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", forbidden)
+
+    with pytest.raises(UnsupportedError, match="disarmed"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, True)
+
+
+@pytest.mark.parametrize("other_report", [False, True])
+async def test_motion_test_mode_rejects_stale_confirmation(
+    monkeypatch: pytest.MonkeyPatch, other_report: bool
+) -> None:
+    hub = _motion_test_hub()
+    hub.session.apply_reported_params(16, {1612: "0"})
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        if other_report:
+            hub.session.apply_reported_params(17, {1612: "0"})
+
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    with pytest.raises(CommandNotAppliedError, match="fresh"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, False, timeout=0.05)
+
+
+async def test_motion_test_mode_accepts_fresh_unchanged_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+    hub.session.apply_reported_params(16, {1612: "0"})
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        await asyncio.sleep(0.001)
+        hub.session.apply_reported_params(16, {1612: "0"})
+
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
+
+
+@pytest.mark.parametrize(
+    ("raw", "volts", "low"),
+    [
+        ("30", 3.0, False),
+        ("32", 3.2, False),
+        ("26", 2.6, True),
+        ("25", None, True),
+    ],
+)
+def test_t8910_battery_voltage_state(raw: str, volts: float | None, low: bool) -> None:
+    sensor = _sub(SENSOR_SN, 10, 35)
+    device = _state_of(
+        {35: {1101: raw, 1601: str(int(low))}},
+        sub_devices=(sensor,),
+    ).devices[35]
+
+    assert device.battery is None
+    assert device.battery_voltage == volts
+    assert device.battery_voltage_raw == int(raw)
+    assert device.low_battery is low
+    assert device.params[1101] == raw
+
+
+def test_t8910_battery_voltage_support_and_logging() -> None:
+    base = _unconnected_station(host=None, local_ip=None, local_port=0)
+    sensor = _sub(SENSOR_SN, 10, 35)
+    hub = Station(base.device, base.session, sub_devices=(sensor,))
+
+    state = hub._state(_dump_of({35: {1101: "32", 1601: "0"}}))
+
+    assert hub.has_battery(SENSOR_SN) is False
+    assert hub.battery_voltage_support(SENSOR_SN).support is Support.REPORTED
+    assert state.devices[35].battery_voltage == 3.2
+    assert hub.session._param(1101, 35).describe("32") == ("battery (battery value) = 32")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_motion_test_mode_ignores_reports_before_send(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    hub = _motion_test_hub()
+    expected = str(int(enabled))
+
+    async def read(**kwargs: Any) -> ParamDump:
+        hub.session.note_guard_mode(GuardMode.DISARMED)
+        return _dump_of({255: {1224: "63", 1151: "63"}})
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        # An external report arrives while our command is queued.
+        hub.session.apply_reported_params(16, {1612: expected})
+        confirmation = kwargs["confirm"]()
+        assert not confirmation.done()
+        # The command gets no subsequent work-mode report.
+        return CommandOutcome.DELIVERED
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        hub.session.apply_reported_params(16, {1612: expected})
+        kwargs["before_send"]()
+        # No work-mode report after transmission.
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    with pytest.raises(CommandNotAppliedError, match="fresh"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=0.05)
+
+
+async def test_motion_test_mode_refuses_entry_if_armed_while_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+
+    async def read(**kwargs: Any) -> ParamDump:
+        hub.session.note_guard_mode(GuardMode.DISARMED)
+        return _dump_of({255: {1224: "63", 1151: "63"}})
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        hub.session.note_guard_mode(GuardMode.HOME)
+        kwargs["confirm"]()
+        pytest.fail("command must not be sent after arming")
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+
+    with pytest.raises(UnsupportedError, match="disarmed"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, True)
+
+
+def _loopback_motion_hub(fake: FakeStation) -> Station:
+    serial = SYNTHETIC.homebase2_station_sn
+    fake.serial = serial
+    fake.static_key = static_key(serial, fake.did)
+    fake.guard_mode = 63
+    fake.params[255].update({1224: "63", 1151: "63"})
+    fake.params[16] = {1131: "1", 1607: "0", 1609: "18"}
+    fake.motion_test_channels.add(16)
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(serial, credentials, host="127.0.0.1", port=fake.discovery_port)
+    device = dataclasses.replace(STATION, device_sn=serial)
+    sensor = dataclasses.replace(MOTION_SENSOR, station_sn=serial, name="Synthetic motion sensor")
+    return Station(device, session, sub_devices=(sensor,))
+
+
+async def test_motion_test_mode_loopback(fake: FakeStation) -> None:
+    hub = _loopback_motion_hub(fake)
+    try:
+        assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+        assert hub.motion_test_mode(SENSOR_SN) is True
+
+        sent = next(obj for obj in fake.received if obj["cmd"] == 1613)
+        assert sent["mChannel"] == 16
+        assert sent["mValue3"] == 1613
+        assert set(sent["payload"]) == {"channel", "transaction"}
+        assert sent["payload"]["channel"] == 16
+        assert sent["payload"]["transaction"].isdigit()
+
+        assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
+        assert hub.motion_test_mode(SENSOR_SN) is False
+        assert (1610, 16, 0x30303000) in fake.ecb_received
+    finally:
+        await hub.async_close()
+
+
+def test_motion_sensor_status_led_support() -> None:
+    hub = _motion_test_hub()
+    assert hub.status_led_support(SENSOR_SN).support is Support.REPORTED
+    assert hub.status_led(SENSOR_SN) is None
+    assert hub.status_led_support(SYNTHETIC.camera_sn).support is Support.UNKNOWN
+    assert _hub_with(MOTION_SENSOR).status_led_support(SENSOR_SN).support is Support.UNKNOWN
+    assert "led_on_off" not in settings_of("T8910")
+
+
+async def test_motion_sensor_status_led_loopback(fake: FakeStation) -> None:
+    hub = _loopback_motion_hub(fake)
+    try:
+        await hub.async_update()
+        assert hub.status_led(SENSOR_SN) is False
+
+        assert await hub.async_set_status_led(SENSOR_SN, True) is CommandOutcome.APPLIED
+        assert hub.status_led(SENSOR_SN) is True
+        assert (1607, 16, 1) in fake.ecb_received
+
+        assert await hub.async_set_status_led(SENSOR_SN, False) is CommandOutcome.APPLIED
+        assert hub.status_led(SENSOR_SN) is False
+        assert (1607, 16, 0) in fake.ecb_received
+
+        fake.apply_settings = False
+        with pytest.raises(CommandNotAppliedError, match="independent"):
+            await hub.async_set_status_led(SENSOR_SN, True)
+        assert hub.status_led(SENSOR_SN) is False
+    finally:
+        await hub.async_close()

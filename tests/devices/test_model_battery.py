@@ -114,7 +114,7 @@ def _declares_battery_value(code: str) -> bool:
 
 @pytest.mark.parametrize("code", bundled_codes())
 def test_every_bundled_model_has_a_level_only_where_it_declares_battery_value(code: str) -> None:
-    declared = _declares_battery_value(code)
+    declared = _declares_battery_value(code) and code != "T8910"
     reads = battery_reads(code)
     assert bool(reads) is declared
     params = {read.param: "49" for read in (*reads, *DEFAULT_BATTERY_READS)}
@@ -132,6 +132,8 @@ def test_every_bundled_model_has_a_level_only_where_it_declares_battery_value(co
         ("T8160", {1101: "255"}, 255),  # 1101 as reported
         ("T8160", {6001: "40"}, None),
         ("T90C0", {1101: "57"}, 57),  # declares battery_value, names no read: 1101
+        ("T8910", {1101: "30", 1601: "0"}, None),
+        ("T8910", {1101: "32", 1601: "0"}, None),
         ("T8970", {1101: "49", 1601: "0"}, None),  # declares no battery_value
         ("T8030", {1101: "49"}, None),
     ],

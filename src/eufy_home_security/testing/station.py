@@ -599,6 +599,8 @@ class FakeStation:
     siren_frames: bool = False
     """Answer SET_DEVS_TONE_FILE (1202) with a device-siren frame on the payload's channel
     (no result): ``[type, seconds]`` on, ``[0, 0]`` off."""
+    motion_test_channels: set[int] = field(default_factory=set)
+    """Sensor channels that answer walk-test actions with work-mode notifications."""
     alarm_test_end: float | None = None
     """Seconds after an accessory's alarm test start (1826) before the station reports the
     test ended, a device-siren frame ``[0, 0]`` on the request's channel, as a HomeBase 2
@@ -1563,7 +1565,24 @@ class FakeStation:
         if cmd in LOCK_COMMANDS and (lock := self.locks.get(obj.get("mChannel", -1))) is not None:
             lock.on_command(self, cmd, obj)
             return
-        if cmd == 1224:
+        if cmd == 1613:
+            channel = obj.get("mChannel")
+            if (
+                channel in self.motion_test_channels
+                and channel == subheader[2]
+                and obj.get("mValue3") == 1613
+                and isinstance(payload := obj.get("payload"), dict)
+                and set(payload) == {"channel", "transaction"}
+                and payload["channel"] == channel
+                and isinstance(payload["transaction"], str)
+                and payload["transaction"].isdigit()
+            ):
+                self.send_json(
+                    FrameType.NOTIFY_PAYLOAD,
+                    {"cmd": 1612, "payload": {"workmode": 1}},
+                    device_channel=channel,
+                )
+        elif cmd == 1224:
             if self._arm(obj["payload"]["mode_type"]):
                 result = {"cmd": 1224, "code": 0}
                 asyncio.get_running_loop().call_later(
@@ -2050,7 +2069,14 @@ class FakeStation:
         elif self.ecb_apply_late and code == 0:
             self._late_writes.append((channel, ftype, value))
             return  # taken, never answered: the session reports it as not acted on
-        if code == 0 and ftype == 1224:
+        if code == 0 and ftype == 1610 and channel in self.motion_test_channels:
+            if value == 0x30303000:
+                self.send_json(
+                    FrameType.NOTIFY_PAYLOAD,
+                    {"cmd": 1612, "payload": {"workmode": 0}},
+                    device_channel=channel,
+                )
+        elif code == 0 and ftype == 1224:
             self._arm(value)
         elif code == 0 and self.apply_settings and ftype != FrameType.DEVICE_PING:
             self.params.setdefault(channel, {})[ftype] = str(value)
