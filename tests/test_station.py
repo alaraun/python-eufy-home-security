@@ -8210,15 +8210,16 @@ def test_motion_test_mode_support_and_state() -> None:
     assert _hub_with(MOTION_SENSOR).motion_test_mode_support(SENSOR_SN).support is Support.UNKNOWN
 
 
+@pytest.mark.parametrize("guard_mode", [None, GuardMode.DISARMED, GuardMode.HOME])
 async def test_motion_test_mode_enter_and_exit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, guard_mode: GuardMode | None
 ) -> None:
     hub = _motion_test_hub()
+    if guard_mode is not None:
+        hub.session.note_guard_mode(guard_mode)
 
     async def read(**kwargs: Any) -> ParamDump:
-        assert kwargs == {"expect_channels": (16,)}
-        hub.session.note_guard_mode(GuardMode.DISARMED)
-        return _dump_of({255: {1224: "63", 1151: "63"}})
+        pytest.fail("walk-test must not require a parameter read")
 
     async def enter(command: int, **kwargs: Any) -> CommandOutcome:
         assert command == 1613
@@ -8246,24 +8247,6 @@ async def test_motion_test_mode_enter_and_exit(
 
     assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
     assert hub.motion_test_mode(SENSOR_SN) is False
-
-
-async def test_motion_test_mode_refuses_armed_entry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    hub = _motion_test_hub()
-
-    async def read(**kwargs: Any) -> ParamDump:
-        return _dump_of({255: {1224: "2", 1151: "1"}})
-
-    async def forbidden(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("command must not be sent")
-
-    monkeypatch.setattr(hub.session, "async_get_params", read)
-    monkeypatch.setattr(hub.session, "async_send_command", forbidden)
-
-    with pytest.raises(UnsupportedError, match="disarmed"):
-        await hub.async_set_motion_test_mode(SENSOR_SN, True)
 
 
 @pytest.mark.parametrize("other_report", [False, True])
@@ -8344,8 +8327,7 @@ async def test_motion_test_mode_ignores_reports_before_send(
     expected = str(int(enabled))
 
     async def read(**kwargs: Any) -> ParamDump:
-        hub.session.note_guard_mode(GuardMode.DISARMED)
-        return _dump_of({255: {1224: "63", 1151: "63"}})
+        pytest.fail("walk-test must not require a parameter read")
 
     async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
         # An external report arrives while our command is queued.
@@ -8368,25 +8350,28 @@ async def test_motion_test_mode_ignores_reports_before_send(
         await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=0.05)
 
 
-async def test_motion_test_mode_refuses_entry_if_armed_while_queued(
+async def test_motion_test_mode_does_not_gate_on_queued_guard_mode_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hub = _motion_test_hub()
+    hub.session.note_guard_mode(GuardMode.DISARMED)
 
     async def read(**kwargs: Any) -> ParamDump:
-        hub.session.note_guard_mode(GuardMode.DISARMED)
-        return _dump_of({255: {1224: "63", 1151: "63"}})
+        pytest.fail("walk-test must not require a parameter read")
 
     async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
         hub.session.note_guard_mode(GuardMode.HOME)
-        kwargs["confirm"]()
-        pytest.fail("command must not be sent after arming")
+        confirmation = kwargs["confirm"]()
+        assert not confirmation.done()
+        hub.session.apply_reported_params(16, {1612: "1"})
+        assert confirmation.done()
+        return CommandOutcome.DELIVERED
 
     monkeypatch.setattr(hub.session, "async_get_params", read)
     monkeypatch.setattr(hub.session, "async_send_command", enter)
 
-    with pytest.raises(UnsupportedError, match="disarmed"):
-        await hub.async_set_motion_test_mode(SENSOR_SN, True)
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+    assert hub.motion_test_mode(SENSOR_SN) is True
 
 
 def _loopback_motion_hub(fake: FakeStation) -> Station:

@@ -1717,12 +1717,11 @@ played the response.
 | Enter walk-test | 1350 command, sub-command 1613, `mValue3=1613`, payload `{"channel": channel}` | Fresh 1612 work-mode notification with `workmode: 1` |
 | Exit walk-test | ECB channel/value scalar 1610, value `0x30303000` | Fresh 1612 work-mode notification with `workmode: 0` |
 
-The frame addresses the paired sensor's channel. Walk-test entry requires
-a fresh disarmed-mode read; exit is allowed in other guard modes. Alarm
-suppression has not been independently characterised.
+The frame addresses the paired sensor's channel. Walk-test operation was tested in
+Disarmed, Home and Custom modes. It does not depend on the React to motion setting.
 
-Status LED is an explicit reported operation, not a generated vendor
-setting. Other station families remain uncharacterised.
+Status LED is an explicit reported operation, not a generated vendor setting. Other
+station families remain uncharacterised.
 
 See [parameter notifications](events.md#parameter-notifies) and
 [hardware verification](../reference/hardware-verification.md).

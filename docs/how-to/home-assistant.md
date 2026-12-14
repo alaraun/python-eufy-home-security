@@ -1464,35 +1464,34 @@ A closed session (`async_close`) never reconnects on its own — build a new
       attributes at most.
   - Sensor or siren: `low_battery` (param 1601) is the device's own low-battery flag, a
     battery binary sensor beside `battery` (or alone, where `has_battery` is False). It
-    does not follow `has_battery`. `pir_sensitivity_raw` (1609) is raw; the
-    use the model's `sensor_motion_detection_sensitivity_level` setting instead.
-  - `battery_voltage` (V) where `station.battery_voltage_support(device_sn)`
-    is not `Support.UNKNOWN`: the T8970 siren's raw battery value (1101) read as 2.56 V +
-    0.01 V per unit, graded *reported* (a user's multimeter readings on two sirens behind
-    a HomeBase 2, [§ Reported by
-    users](../reference/hardware-verification.md#reported-by-users)); the eufy app shows
-    no voltage and no level for it. None outside 2.6-3.4 V and without the param;
-    `battery_voltage_raw` keeps the raw value in either case. The window's lower end
-    leaves out the encoding's floor (raw 0-3, 2.56-2.59 V), where a cell at or below 2.56
-    V cannot be expressed: a raw value below 4 means a cell below 2.6 V. When the
-    low-battery flag (1601) sets is not measured. Rechargeable Li-ion cells (3.6-4.2 V)
-    read above the window. A diagnostic sensor (device class voltage, unit V, state class
-    measurement) with `battery_voltage_raw` as an attribute, beside `low_battery`, never a
-    Battery level sensor; say in its description that the conversion is a user's
-    measurement.
+    does not follow `has_battery`. For sensitivity, use the model's
+    `sensor_motion_detection_sensitivity_level` setting, not `pir_sensitivity_raw`
+    (1609), which is the raw parameter value.
+  - `battery_voltage` (V) where `station.battery_voltage_support(device_sn).support`
+    is not `Support.UNKNOWN`. Both conversions below are graded *reported*, based on
+    multimeter readings on devices paired to a HomeBase 2 (see [§ Reported by
+    users](../reference/hardware-verification.md#reported-by-users)).
 
-    The T8910 motion sensor has a separate reported conversion:
-    raw 1101 multiplied by 0.1 V. Six multimeter observations,
-    including a battery replacement on the same sensor, support
-    this interpretation. Its resolution is 0.1 V, not 0.01 V.
-    The library uses a conservative 2.6-3.4 V window; the actual
-    low-battery threshold and encoding limits remain unmeasured.
+    - T8970 siren: 2.56 V + 0.01 V per raw unit of param 1101. The eufy app shows
+      neither voltage nor battery level. The conversion window excludes the encoding's
+      floor (raw 0-3, 2.56-2.59 V), where a cell at or below 2.56 V cannot be expressed.
+      A raw value below 4 means a cell below 2.6 V. Rechargeable Li-ion cells
+      (3.6-4.2 V) read above the window.
+    - T8910 motion sensor: 0.1 V per raw unit of param 1101. Six multimeter observations,
+      including a battery replacement on the same sensor, support this interpretation.
+      Although the model declares `battery_value`, the library excludes this voltage
+      parameter from percentage readings. Its resolution is 0.1 V; the exact rounding
+      and encoding limits remain unmeasured.
 
-    Although the T8910 vendor description declares battery_value,
-    the library excludes its voltage parameter from percentage
-    readings. Its raw value and low-battery flag remain available.
-    Use the existing battery voltage diagnostic entity.
-    Models without a recorded scale keep both voltage fields None.
+    Both conversions use a conservative 2.6-3.4 V window. `battery_voltage` is None
+    outside that window or without the parameter; `battery_voltage_raw` retains a
+    usable raw value even outside the window. The low-battery threshold has not been
+    measured. Models without a recorded conversion keep both voltage fields None.
+
+    Expose the existing diagnostic sensor (device class voltage, unit V, state class
+    measurement), with `battery_voltage_raw` as an attribute, beside `low_battery`.
+    Do not present the voltage as a battery percentage. Describe the conversion as
+    based on contributor measurements.
   - `upgrading` (`SubDeviceState` param 1134; `StationState` 1133, or 1134 on a
     standalone device): True while a firmware update is being installed, the flag the
     eufy app's device card shows as upgrading (*declared*). The `update` entity's
@@ -1835,57 +1834,53 @@ retry the restart meanwhile. Wire formats:
 
 ### Motion Activity
 
-Expose a Motion Activity event entity for devices whose
-`station.motion_activity_support(device_sn)` is not UNKNOWN.
-Subscribe to the library's `MotionActivity` event rather than
-tracking raw parameters in the integration.
+React to motion must be enabled in the eufy app for local motion activity.
+Push notifications are not required.
 
-`event_time_ms` is the reported motion timestamp; `observed_at`
-is the library's observation time. The event is distinct from
-Detection, Detection Activity and Recording Activity.
+Expose a Motion Activity event entity where
+`station.motion_activity_support(device_sn).support` is not `Support.UNKNOWN`.
+Subscribe to the library's `MotionActivity` event rather than tracking raw parameters
+in the integration. `event_time_ms` is the reported motion timestamp; `observed_at` is
+the library's observation time. This event is distinct from `SecurityEvent`,
+`DetectedEventsCounted` and `RecordedEventsCounted`.
 
-Motion Activity uses existing station parameter snapshots.
-Reuse the integration's existing activity polling interval;
-do not start an additional polling task. A shorter interval
+Motion Activity uses existing station parameter snapshots. Reuse the integration's
+activity polling interval without starting another polling task. A shorter interval
 can reduce observation latency but increases station traffic.
 
-The event represents the latest observed motion occurrence,
-not continuous occupancy or a complete count of detections.
+The event represents the latest observed motion occurrence, not continuous occupancy
+or a complete count of detections.
 
 ### Motion sensor status LED
 
-T8910 behind HomeBase 2 has contributor-reported LED control, separate
-from vendor-generated settings.
+The T8910 behind a HomeBase 2 has contributor-reported LED control, separate from
+vendor-generated settings.
 
 - `station.status_led_support(device_sn)` gives its evidence grade.
 - `station.status_led(device_sn)` reads the last local report, or None.
-- `await station.async_set_status_led(device_sn, enabled)` is an explicit
-  write requiring independent read-back.
+- `await station.async_set_status_led(device_sn, enabled)` is an explicit write
+  requiring independent read-back.
 
-The evidence is reported, not vendor-declared. Do not automatically
-expose a writable entity merely because the sensor reports 1607.
+The evidence is reported, not vendor-declared. Do not automatically expose a writable
+entity merely because the sensor reports param 1607.
 
 ### Motion sensor walk-test mode
 
-The T8910 behind a HomeBase 2 supports the app's user test
-mode, reported by a contributor on real hardware.
+The T8910 behind a HomeBase 2 supports the app's user test mode, with entry and exit
+tested by a contributor on hardware.
 
 - `station.motion_test_mode_support(device_sn)` describes support.
-- `station.motion_test_mode(device_sn)` returns the last reported
-  state, or None before a usable notification.
-- `await station.async_set_motion_test_mode(device_sn, True)`
-  enters test mode.
-- `await station.async_set_motion_test_mode(device_sn, False)`
-  exits test mode.
+- `station.motion_test_mode(device_sn)` returns the last reported state, or None
+  before a usable notification.
+- `await station.async_set_motion_test_mode(device_sn, True)` enters test mode.
+- `await station.async_set_motion_test_mode(device_sn, False)` exits test mode.
 
-These are alarm-affecting actions. Entry requires a fresh
-disarmed-mode read. Exit is permitted in other guard modes.
-Both require a fresh matching 1612 work-mode report.
+Both operations are confirmed by a fresh matching 1612 work-mode report.
+Operation was tested in Disarmed, Home and Custom modes, independently of the
+React to motion setting.
 
-Consumers must require explicit opt-in and user intent, warn about the
-effect on alarm protection and provide an exit action.
-Do not enable test mode automatically or substitute it for
-normal motion event delivery. Cached state is not a live query.
+Walk-test mode is separate from normal motion event delivery. The library does not
+change the guard mode or its action settings. Cached state is not a live query.
 
 ### Device sirens and the camera switch
 

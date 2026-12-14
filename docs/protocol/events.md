@@ -443,11 +443,10 @@ battery warning) moves at once:
 | `{"cmd": 1550, "payload": {"status": s}}` (an entry sensor's door: 1 open, 0 closed) | 1550 := `s` |
 | `{"cmd": t, "payload": {"type": "updateCameraInfo", "value": v}}` | `t` := `v` |
 
-A T8910 behind a HomeBase 2 also reports its walk-test mode
-as `{"cmd": 1612, "payload": {"workmode": s}}`, where `s`
-is 1 for enabled and 0 for disabled **[reported by a contributor]**.
-The frame subheader identifies the sensor channel. Other
-work-mode values are not interpreted.
+A T8910 behind a HomeBase 2 also reports its walk-test mode as
+`{"cmd": 1612, "payload": {"workmode": s}}`, where `s` is 1 for enabled and 0 for
+disabled **[reported by a contributor]**. The frame subheader identifies the sensor
+channel. Other work-mode values are not interpreted.
 
 What the library does with them:
 
@@ -892,25 +891,25 @@ tested models; do not assume identical reporting on other devices or firmware.
 
 ## Motion sensor activity
 
+React to motion must be enabled in the eufy app for local motion activity.
+Push notifications are not required.
+
 **[Reported by a contributor: T8910 behind HomeBase 2]**
 
-Parameter 1605 contains the last PIR motion timestamp in epoch
-milliseconds (`SubDeviceState.pir_event_ms`). It advances during
-normal operation, including with notifications and the status LED
-disabled. No walk-test mode is required.
+Parameter 1605 contains the last PIR motion timestamp in epoch milliseconds
+(`SubDeviceState.pir_event_ms`). It advances during normal operation, including with
+notifications and the status LED disabled. No walk-test mode is required.
 
-`StationActivity` observes advancing timestamps in the existing
-local station parameter snapshots and emits `MotionActivity` with
-`station_sn`, `device_sn`, `event_time_ms` and `observed_at`.
+`StationActivity` observes advancing timestamps in the existing local station
+parameter snapshots and emits `MotionActivity` with `station_sn`, `device_sn`,
+`event_time_ms` and `observed_at`.
 
-The event requires no additional station requests or cloud reads.
-First readings, duplicate timestamps, offline devices, unavailable
-values and backward timestamps do not emit activity. Reconnection
-establishes a new baseline from a local report.
+The event requires no additional station requests or cloud reads. First readings,
+duplicate timestamps, offline devices, unavailable values and backward timestamps
+do not emit activity. Reconnection establishes a new baseline from a local report.
 
-This is an observation of the latest reported motion, not an
-unsolicited `SecurityEvent` or an occupancy state. Intermediate
-motion occurrences may be missed between parameter reads.
-Notification settings need not permit a cloud push for the
-timestamp to advance. Other security-mode action combinations
-and station families have not been fully characterised.
+This is an observation of the latest reported motion, not an unsolicited
+`SecurityEvent` or an occupancy state. Intermediate motion occurrences may be missed
+between parameter reads. Notification settings need not permit a cloud push for the
+timestamp to advance. Other security-mode action combinations and station families
+have not been fully characterised.

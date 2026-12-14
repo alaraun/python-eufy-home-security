@@ -8,7 +8,6 @@ from typing import Final, Protocol
 from ..devices.recipes import ConnectType
 from ..devices.support import Evidence, Support
 from ..exceptions import CommandNotAppliedError, UnsupportedError
-from ..models import GuardMode
 from ..p2p.param_notify import CMD_MOTION_SENSOR_WORK_MODE
 from ..p2p.session import CommandOutcome, StationSession
 from ..p2p.session.param_state import ParamOrigin
@@ -44,7 +43,7 @@ class StationMotionSensor:
         self._lock = asyncio.Lock()
 
     def motion_test_mode_support(self, device_sn: str) -> Evidence:
-        """Support for the motion sensor's alarm-affecting walk-test mode. Sync, no I/O."""
+        """Support for the motion sensor's walk-test mode. Sync, no I/O."""
         if not self._station._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
         if (
@@ -66,7 +65,7 @@ class StationMotionSensor:
             Support.DECLARED,
             "eufy app walk-test actions; contributor confirmed both commands "
             "and work-mode notifications on T8910 behind HomeBase 2",
-            "alarm-affecting: enter only while disarmed; exit after testing",
+            "tested in Disarmed, Home and Custom modes",
         )
 
     def motion_test_mode(self, device_sn: str) -> bool | None:
@@ -90,15 +89,14 @@ class StationMotionSensor:
         *,
         timeout: float = 15.0,
     ) -> CommandOutcome:
-        """Enter or exit a motion sensor's walk-test mode. Alarm-affecting.
+        """Enter or exit a motion sensor's walk-test mode.
 
         Enter uses 1613 with the sensor channel in the payload. Exit uses
         ECB scalar 1610 with the captured value 0x30303000. Both require
         a fresh 1612 notification on the addressed channel.
 
-        Entry requires a fresh disarmed-mode read. Exit remains available
-        in other guard modes. A successful entry leaves test mode enabled;
-        callers must exit after testing, including after an unconfirmed entry.
+        Operation was tested in Disarmed, Home and Custom modes.
+        Neither guard mode nor React to motion is a prerequisite.
         """
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a bool")
@@ -110,12 +108,6 @@ class StationMotionSensor:
 
         async with self._lock:
             channel = self._station.channel_for(device_sn)
-            disarmed = (GuardMode.OFF, GuardMode.DISARMED)
-            if enabled:
-                dump = await self._station.session.async_get_params(expect_channels=(channel,))
-                if dump.guard_mode not in disarmed or dump.active_mode not in disarmed:
-                    raise UnsupportedError("walk-test entry requires a disarmed station")
-
             key = (channel, CMD_MOTION_SENSOR_WORK_MODE)
             expected = "1" if enabled else "0"
             command = (
@@ -139,11 +131,6 @@ class StationMotionSensor:
 
             def begin_report() -> None:
                 nonlocal before, accepting_reports
-                if enabled and (
-                    self._station.session.guard_mode not in disarmed
-                    or self._station.session.active_mode not in disarmed
-                ):
-                    raise UnsupportedError("walk-test entry requires a disarmed station")
                 before = self._station.session.param_time(key)
                 accepting_reports = True
 

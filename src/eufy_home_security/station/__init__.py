@@ -3558,7 +3558,7 @@ class Station:
         )
 
     def motion_test_mode_support(self, device_sn: str) -> Evidence:
-        """Support for alarm-affecting walk-test mode. Sync, no I/O."""
+        """Support for walk-test mode. Sync, no I/O."""
         return self._motion_sensor.motion_test_mode_support(device_sn)
 
     def motion_test_mode(self, device_sn: str) -> bool | None:
@@ -3570,8 +3570,8 @@ class Station:
     ) -> CommandOutcome:
         """Enter or exit walk-test mode with fresh work-mode confirmation.
 
-        Entry requires disarm. Exit remains available in other modes.
-        The caller must exit after testing, including after an unconfirmed entry.
+        Operation was tested in Disarmed, Home and Custom modes.
+        Neither guard mode nor React to motion is a prerequisite.
         """
         return await self._motion_sensor.async_set_motion_test_mode(
             device_sn, enabled, timeout=timeout
