@@ -2505,11 +2505,11 @@ class StationSession:
         the last one asked, of its day and of the window.
 
         ``device_sn`` keeps only that device's rows, picked here from the station's
-        answer, and ``count`` then counts them. A camera's list asks for every device's
-        rows of the day (no ``device_info``), as the eufy app's camera screens do; under
-        ``DB_QUERY_LOCAL_EVENTS`` a sensor's list (the kind from the model catalogue)
-        names the sensor in ``device_info`` on each day's pages, as the app's sensor
-        screens do **[declared: app]**. The app asks those screens' list in one query over
+        answer, and ``count`` then counts them. Under ``DB_QUERY_LOCAL_EVENTS`` a
+        HomeBase 2 names the requested device in ``device_info`` **[verified]**.
+        Other 10017 stations name only sensors **[declared: app]**, and 10011 names
+        no device (see :func:`~..messages.history_query_device`). The app asks the
+        sensor screens' list in one query over
         a 15-day range; whether a station answers every day of such a range is
         unmeasured, so the library pages one day at a time here too. A station the app
         never asks for its local events (:func:`~..messages.lists_local_events`: a smart

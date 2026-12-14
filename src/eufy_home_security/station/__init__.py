@@ -215,6 +215,7 @@ from ..p2p.messages import (
     JSON_TEXT_CALLER_CHANNEL_CMDS,
     RECEIPT_NOT_HANDLED,
     SOUND_ALARM_SECONDS,
+    history_query_device,
     record_id_day,
 )
 from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField
@@ -4098,9 +4099,8 @@ class Station:
     ) -> HistoryRecord:
         """The newest history record of ``device_sn`` carrying ``source``'s media path.
 
-        Each day is asked for every device's rows and the camera's are picked here, as
-        the app's camera screens pick a device's events from the station's whole day;
-        the rows of other devices are counted for the diagnostics. Rows come newest
+        Use the station's native device filter where supported. Otherwise ask for
+        every device's rows and count other devices for diagnostics. Rows come newest
         first, so the page holding the first usable row is the last one asked.
 
         When there is none, a DEBUG line (once per 5 minutes for the same counts) says
@@ -4111,9 +4111,10 @@ class Station:
         else:
             scan = _HistoryScan(device_sn, "storage_path")
         today = datetime.now().astimezone().date()  # the host's day; stations keep local time
+        named = history_query_device(self.serial, device_sn, sensor_list=False)
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
-            rows = await self.async_list_history(day, keep=scan.usable, count=1)
+            rows = await self.async_list_history(day, keep=scan.usable, count=1, device_sn=named)
             if rows:
                 return rows[0]
         summary = scan.summary()

@@ -617,14 +617,15 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   session's `device_sn`: `async_list_history` behind `async_list_recordings`, a
   detection's recording match; `async_list_history_by_day` behind
   `async_list_recordings_page`; `async_find_history_record` behind a lookup by `ref`,
-  with the ref's camera) and `async_camera_image` ask station-wide and keep that camera's
-  rows from the pages, as the app does; a `device_sn` whose catalogued kind is a sensor
-  is named in `device_info` on each day's pages, which are asked and paged like any
-  other day's, and its rows are still picked from the answer. The cloud's event list is
-  not added. A HomeBase 2 applies a `device_info` filter (fewer
-  pages,
+  with the ref's camera) and `async_camera_image` name the device on HomeBase 2,
+  where the native filter is hardware-verified. Other 10017 stations name sensors only;
+  10011 queries and listings without a device are station-wide. The library still
+  picks the requested device's rows from the answer. The cloud's event list is
+  not added. A HomeBase 2 applies a `device_info` filter (fewer pages,
   [hardware verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011));
-  whether other 10017 stations do is unmeasured, and the library does not rely on it.
+  whether other 10017 stations do is unmeasured, and the library does not rely on it
+  for camera queries there. The shared `history_query_device` policy is separate from
+  the generated history-verb rule.
 - **Stations the app never asks for local events [declared: app]:** a smart safe, a
   smart lock without a camera, a smart drop and a tracker (the generated
   `NO_LOCAL_EVENTS` list, `lists_local_events`); the app shows the cloud's event list

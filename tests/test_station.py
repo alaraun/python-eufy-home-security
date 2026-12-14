@@ -3063,13 +3063,12 @@ assert _LOCAL_EVENTS_HUBS
 
 @pytest.mark.parametrize("hub", _LOCAL_EVENTS_HUBS)
 @pytest.mark.parametrize("source", [ImageSource.THUMBNAIL, ImageSource.TRIGGER_FRAME])
-async def test_a_10017_station_s_camera_image_asks_for_the_whole_day_and_picks_the_camera(
+async def test_a_10017_station_s_camera_image_uses_its_native_filter_if_supported(
     fake: FakeStation, source: ImageSource, hub: str
 ) -> None:
-    """As the eufy app's camera screens read a device's events: each day is asked
-    station-wide (no ``device_info``) and the camera's rows are picked from the answer,
-    so the image is the camera's newest recording a day back, past another camera's
-    newer rows."""
+    """Only HomeBase 2 is verified to filter camera rows in its 10017 replies."""
+    native = hub == "T8010"
+    fake.local_events_device_query = "filter" if native else "none"
     station = _homebase2(fake, _HB2_OTHER_CAMERA, hub_sn=hub + SYNTHETIC.station_sn[5:])
     today = datetime.now().astimezone().date()
     _homebase2_image_rows(fake, camera_day=today - timedelta(days=1), other_day=today)
@@ -3077,12 +3076,13 @@ async def test_a_10017_station_s_camera_image_asks_for_the_whole_day_and_picks_t
         image = await station.async_camera_image(SYNTHETIC.camera_sn, source=source, days=2)
     finally:
         await station.async_close()
+    expected_days = [today] if native else [today, today]
+    expected_days.append(today - timedelta(days=1))
     assert [q["start_date"] for q in fake.history_queries] == [
-        today.strftime("%Y%m%d"),
-        today.strftime("%Y%m%d"),  # another camera's rows fill a page: the day is paged on
-        (today - timedelta(days=1)).strftime("%Y%m%d"),
+        day.strftime("%Y%m%d") for day in expected_days
     ]
-    assert all("device_info" not in q for q in fake.history_queries)
+    expected = [{"device_sn": SYNTHETIC.camera_sn}] if native else None
+    assert all(q.get("device_info") == expected for q in fake.history_queries)
     _assert_homebase2_image(fake, image, source)
 
 
@@ -3090,8 +3090,8 @@ async def test_a_10017_station_s_camera_image_asks_for_the_whole_day_and_picks_t
 async def test_a_10017_hub_image_lookup_stops_at_the_page_holding_the_camera_s_usable_row(
     fake: FakeStation, source: ImageSource
 ) -> None:
-    """Rows come newest first, so the first page holding the camera's usable row is the
-    last one asked, while another camera's older rows fill more than a page behind it."""
+    """Even if HomeBase 2 ignores the device filter, stop at the first usable row."""
+    fake.local_events_device_query = "ignore"
     station = _homebase2(fake, _HB2_OTHER_CAMERA)
     today = datetime.now().astimezone().date()
     _homebase2_image_rows(fake, camera_day=today, other_day=today)
