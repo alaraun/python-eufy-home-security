@@ -21,14 +21,16 @@ _PACKAGE = "eufy_home_security"
 SHORT_TIMEOUTS: Final[Mapping[str, tuple[str, Any]]] = {
     # name: (defining module, loopback value). Discovery spans one repeated search
     # (a station ignores the first after a close); handshake, parameter and database
-    # queries outlast one DRW retransmit (1.5 s). COMMAND_TIMEOUT does not: a test that drops
-    # a command frame sets it per test.
+    # queries outlast one DRW retransmit (1.5 s). The command waits do not: a test that drops
+    # a command frame sets them per test.
     "DISCOVERY_ATTEMPTS": ("p2p.session", 1),
     "DISCOVERY_TIMEOUT": ("p2p.session", 2.5),
     "DISCOVERY_RETRY_DELAY": ("p2p.session", 0.05),
     "HANDSHAKE_TIMEOUT": ("p2p.session", 2.5),
     "COMMAND_TIMEOUT": ("p2p.session", 0.5),
-    "COMMAND_RECEIPT_TIMEOUT": ("p2p.session", 1.0),
+    "COMMAND_RESULT_TIMEOUT": ("p2p.session", 1.0),
+    "LONG_COMMAND_RESULT_TIMEOUT": ("p2p.session", 1.0),
+    "REQUEST_TIMEOUT": ("p2p.session", 1.5),
     "PARAM_QUERY_TIMEOUT": ("p2p.session", 2.5),
     "MODE_REPORT_GRACE": ("p2p.session", 0.3),
     "MODE_TABLE_READBACK_DELAY": ("p2p.session", 0.05),

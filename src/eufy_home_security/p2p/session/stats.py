@@ -248,7 +248,7 @@ class SessionStats:
     answer waited for the command lock share it, so this can stay below the pings."""
     device_ping_answers_failed: int = 0
     """Answers to device pings that ended in an error: not sent (the link went), refused, or
-    no result within the command timeout."""
+    no result within its result wait."""
     lens_lists_by_channel: Mapping[str, LensReport] = field(default_factory=dict)
     """The lens list of each camera sent a layout (a HomeBase 3's multi-camera open), by
     channel in channel order: count and source (:class:`~...devices.live_view.LensReport`).

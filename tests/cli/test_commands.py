@@ -1038,7 +1038,7 @@ async def test_device_alarm_without_a_receipt_prints_the_library_error_and_exits
     as every CLI error is, and the wire-dump command line that shows what the station
     sent."""
     monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     monkeypatch.setattr(session_module, "TONE_CONFIRM_TIMEOUT", 0.3)
     fake.unanswered_commands = {1826}
     _pair_siren()

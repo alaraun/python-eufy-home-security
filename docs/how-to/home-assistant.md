@@ -908,6 +908,10 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   arm the station only acknowledged or took off its queue (a receipt 0, which is no
   result) raises `CommandNotAppliedError`. The request takes the form the eufy app uses
   for the station's model (`commands.md` § Arming); nothing to choose in the integration.
+  The arm waits for its result up to 20 s (`COMMAND_RESULT_TIMEOUT`), as every command,
+  and a busy one (1 to 20) is sent once more; after a receipt 0 the library waits its own
+  6 s (`COMMAND_TIMEOUT`) for the reply or a report, then reads the mode back. Budget a
+  service call for about 30 s plus the read-back.
 - A mode set to the one already in force sends no report; its result settles it (a
   station that sends no result is read back), so `async_set_guard_mode` still returns
   the applied mode.
@@ -3283,8 +3287,10 @@ re-reads them whenever the camera is awake anyway (any live or preset image) and
 the image's own stream before it closes, so it adds no wait for that stream's stop
 (`MEDIA_STOP_RECEIPT_WAIT`); the stream is kept open meanwhile (`MediaStream.keep_open()`),
 so the session does not reclaim it as unread while the read waits. The read takes up to
-`2 x COMMAND_TIMEOUT` (12 s: a busy answer and its one resend) on top of the image. Its
-failure is logged at DEBUG and the image is returned. So:
+30 s on top of the image: the request's timeout (`REQUEST_TIMEOUT`, 30 s from its start),
+which also covers a busy answer within `RESULT_RESEND_WINDOW` (10 s) and its one resend's
+result wait (`COMMAND_RESULT_TIMEOUT`, 20 s). Its failure is logged at DEBUG and the image
+is returned. So:
 
 - at setup, create per enabled slot a **button** "Capture preset *n*" and an **image**
   entity showing that preset's last capture (`image` platform, `image_last_updated` =
@@ -3652,7 +3658,7 @@ plays by id only): offer no list there.
 | `UnsupportedError`, otherwise | a device no station of this client serves (`EufySecurity` calls only); nothing sent | `ServiceValidationError` |
 | `ValueError` | a `voice_id` that is no 32-bit int; nothing sent | `ServiceValidationError` |
 | `CommandUnsupportedError` / `AccountRejectedError` / `CommandRejectedError` | the station refused the play (result code -103 / -104 / other) or the list query (receipt code) | `HomeAssistantError` naming the code |
-| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play, or no list within the command timeout | `HomeAssistantError`; retry later |
+| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play within its result wait (20 s), or no list within the request's timeout (30 s) | `HomeAssistantError`; retry later |
 
 A play returns when the station's result code is 0: the station took it. Nothing reports
 that the doorbell played it, so show no "played" state. A list the eufy app would show as

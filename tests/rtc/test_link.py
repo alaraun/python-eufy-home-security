@@ -149,7 +149,7 @@ async def test_a_receipt_result_takes_the_acknowledgement_whatever_channel_it_na
     """Over WebRTC a ``receipt_result`` request (an accessory's alarm test) takes the
     station's acknowledgement on the request channel even when its byte 2 names another
     channel: only a P2P GCM session binds it to the request's channel."""
-    monkeypatch.setattr(session_mod, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 0.5)
     fake.station.receipt_channel = 0xFF
     session = make()
     async with asyncio.timeout(5):
@@ -655,7 +655,7 @@ async def test_an_empty_acknowledgement_is_code_0(
 async def test_a_receipt_shaped_notify_does_not_settle_a_command(
     fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "COMMAND_RECEIPT_TIMEOUT", 1.5)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 1.5)
     fake.station.unanswered_commands = {1234}
     session = make()
     await session.async_get_params()
@@ -877,6 +877,7 @@ async def test_an_unanswered_arm_is_sent_once(
     fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(session_mod, "COMMAND_RESEND_AFTER", 0.2)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 1.0)  # no result comes
     fake.station.unanswered_commands = {1224}
     session = make()
     await session.async_get_params()
@@ -1014,7 +1015,7 @@ async def test_a_forged_command_frame_settles_no_arm(
     monkeypatch: pytest.MonkeyPatch,
     forged: bytes,
 ) -> None:
-    monkeypatch.setattr(session_mod, "COMMAND_RECEIPT_TIMEOUT", 1.0)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 1.0)
     fake.station.unanswered_commands = {1224}
     session = make()
     await session.async_get_params()

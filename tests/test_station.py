@@ -564,7 +564,7 @@ async def test_a_1350_write_whose_body_names_the_owner_fills_it_when_sent(
 async def test_a_json_text_write_without_a_receipt_is_delivered_not_applied(
     paired_t8170: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 0.3)
     fake.unanswered_commands = {1271}
     outcome = await paired_t8170.async_set_setting("device_snooze_time", 0, device_sn=_T8170_SN)
     assert fake.json_frames_received[-1][:2] == (1271, 1)

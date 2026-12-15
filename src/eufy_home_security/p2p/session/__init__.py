@@ -223,6 +223,26 @@ DISCOVERY_RETRY_DELAY = 0.5
 """Pause (seconds) before the next discovery attempt after one failed; none after the last."""
 HANDSHAKE_TIMEOUT = 6.0
 COMMAND_TIMEOUT = 6.0
+"""The library's own wait (seconds from the send) for a reply the channel-0 result does not
+carry: a command object's 0x0547 reply (``DELIVERED`` on its receipt 0 without one) and a
+guard-mode write's reply or mode report after its receipt 0 (then the read-back). The
+receipt itself is waited for :func:`result_timeout`; one that comes after this wait ends
+it at once."""
+COMMAND_RESULT_TIMEOUT = 20.0
+"""How long (seconds from the send) a command waits for its channel-0 result: the eufy
+app's wait for one (declared). A HomeBase that holds its channel-0 queue sends a rejected
+command's -108 11 to 17 s after the send: inside the wait, so it answers its own command."""
+LONG_COMMAND_RESULT_TIMEOUT = 35.0
+"""The same wait for a frame whose type is in :data:`LONG_RESULT_COMMANDS` (declared, eufy
+app)."""
+LONG_RESULT_COMMANDS: Final = frozenset({1001, 1003, 1054, 1060})
+"""Frame types whose channel-0 result the eufy app waits :data:`LONG_COMMAND_RESULT_TIMEOUT`
+for: ``BIND_SYNC_ACCOUNT_INFO``, ``START_REALTIME_MEDIA``, ``BIND_SYNC_ACCOUNT_INFO_EX``,
+``SET_BIND_HB_PAYLOAD``."""
+REQUEST_TIMEOUT = 30.0
+"""How long (seconds from a request's start) a command answered by a notify waits for that
+notify when its handler names no timeout: the eufy app's request timeout (declared). Its
+channel-0 result is still waited for :func:`result_timeout` from the send."""
 TONE_CONFIRM_TIMEOUT = 10.0
 """How long (seconds from the call) a SET_TONE_FILE write left without a result waits
 for the alarm-tone frame."""
@@ -244,16 +264,9 @@ COMMAND_RESEND_AFTER = 1.5
 #: every station. A 1350 command to the station itself names the session's
 #: :attr:`StationSession.command_channel` instead (see docs/protocol/p2p-transport.md).
 STATION_HEADER_CHANNEL: Final = STATION_CHANNEL
-RSA_RESULT_WINDOW = 35.0
+RSA_RESULT_WINDOW = LONG_COMMAND_RESULT_TIMEOUT
 """How long (seconds) after a send on an RSA session a channel-0 frame of the sent type
 is read as its result: the longest the eufy app waits for one (declared)."""
-COMMAND_RECEIPT_TIMEOUT = 20.0
-"""How long after sending a command acknowledged without a result waits for its receipt.
-
-The station works through channel-0 frames one at a time; a rejected command holds
-that queue until its -108 receipt, 11 to 17 s after it was sent. Waiting (under
-the op lock) attributes the receipt to its own command and keeps the next request
-from queueing behind the stall."""
 PARAM_QUERY_RESEND_AFTER = 2.0
 PARAM_SETTLE = 1.0
 """After the station block arrives, keep collecting sub-device blocks this long."""
@@ -1356,6 +1369,12 @@ class StationSession:
           classic case is an ``account_id`` that is not the owner's), or
           :class:`DeviceTimeoutError` when not even the datagram was acknowledged.
 
+        The arm waits for its channel-0 result up to :func:`result_timeout` from the send,
+        as every command does; after a receipt 0 it waits ``timeout`` (default
+        :data:`COMMAND_TIMEOUT`, the library's own window) from the send for the reply or a
+        report, then reads the mode back. A busy result is resent once
+        (:func:`~.core.resend_busy`).
+
         A later report or dump still moves the mode. :attr:`GuardMode.OFF` is report-only
         and raises :class:`UnsupportedError` before anything is sent: disarm with
         :attr:`GuardMode.DISARMED`.
@@ -1419,6 +1438,7 @@ class StationSession:
                         return None  # the result of a send before the arm
                     if slot is None and code == RECEIPT_TAKEN:
                         taken = True  # a GCM receipt: off the queue, not applied
+                        receipt.set()
                         return None
             if code is not None:
                 if code != 0:
@@ -1437,11 +1457,15 @@ class StationSession:
 
         indices: list[int] = []
 
+        result_wait = result_timeout(CMD_SET_ARMING if scalar else FrameType.CMD_TRANSFER)
+        receipt = asyncio.Event()
+
         def reset() -> None:  # each send of the arm reads its own answer
             nonlocal applied, taken, processed_at
             applied, taken, processed_at = False, False, None
             reported.clear()
             slots.clear()
+            receipt.clear()
 
         async def attempt() -> None:
             reset()
@@ -1450,18 +1474,29 @@ class StationSession:
             self._arming_to = mode
             try:
                 indices[:] = [send()]
-                deadline = time.monotonic() + timeout
+                sent = time.monotonic()
                 resent = not self._resends_commands()
                 while not waiter.future.done():
                     now = time.monotonic()
-                    remaining = deadline - now
+                    # The channel-0 result is waited for as long as any command's; after a
+                    # receipt 0 the library's own window for the reply or report.
+                    end = sent + (timeout if taken else max(timeout, result_wait))
+                    remaining = end - now
                     if processed_at is not None:
                         # The station took it; give its result a moment.
                         remaining = min(remaining, processed_at + MODE_REPORT_GRACE - now)
                     if remaining <= 0:
                         break
                     step = remaining if resent else min(remaining, COMMAND_RESEND_AFTER)
-                    await asyncio.wait({waiter.future}, timeout=step)
+                    flag = None if taken else asyncio.ensure_future(receipt.wait())
+                    waits: set[asyncio.Future[Any]] = {waiter.future}
+                    if flag is not None:
+                        waits.add(flag)
+                    try:
+                        await asyncio.wait(waits, timeout=step, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        if flag is not None:
+                            flag.cancel()
                     if not (waiter.future.done() or resent or taken or processed_at is not None):
                         _LOGGER.debug("%s: no answer to the arm yet; resending", self._log_name)
                         indices.append(send())
@@ -1563,17 +1598,17 @@ class StationSession:
         ``APPLIED`` needs a 0x0547 reply naming ``command`` with a zero code; a
         non-zero code raises :class:`CommandRejectedError`. ``DELIVERED`` means the
         station acknowledged the datagram (and usually sent receipt code 0, "taken off
-        the queue") but no result within ``timeout``. Raises
-        :class:`DeviceTimeoutError` when not even the datagram was acknowledged.
+        the queue") but no reply within ``timeout`` (default :data:`COMMAND_TIMEOUT`).
+        Raises :class:`DeviceTimeoutError` when neither a receipt nor an ACK came within
+        the command's result wait (:func:`result_timeout`).
 
         The station's command receipt decides two things. A receipt with code -108
         raises :class:`CommandUnsupportedError` (the firmware does not handle the
         command), -104 :class:`AccountRejectedError`, any other non-zero code
         :class:`CommandRejectedError`. The command is resent once only when neither a
         receipt nor an ACK came back: resending into the station's queue would queue a
-        second copy. A command acknowledged but without a receipt by ``timeout`` waits
-        for it up to :data:`COMMAND_RECEIPT_TIMEOUT` after sending, still holding the op
-        lock.
+        second copy. A command without a receipt by ``timeout`` waits for it up to
+        :func:`result_timeout` after sending, still holding the op lock.
 
         Receipts carry no command id. One arriving while this command is in flight is
         taken as its receipt: commands are serialised, but a media open, still fetch,
@@ -1721,16 +1756,17 @@ class StationSession:
                 )
                 indices.append(self._send_secure(body, dev_type=target))
             await self._wait_until(waiter.future, started + timeout, label, clock=clock)
-            if not waiter.future.done() and not receipt.is_set() and self._link.acked(indices):
+            if not waiter.future.done() and not receipt.is_set():
                 _LOGGER.debug(
-                    "%s: cmd %d (%s) acknowledged without a receipt; waiting for it",
+                    "%s: cmd %d (%s) %s, no receipt yet; waiting for it",
                     self._log_name,
                     command,
                     self._param(command, channel).label,
+                    "acknowledged" if self._link.acked(indices) else "no ACK",
                 )
                 await self._wait_until(
                     waiter.future,
-                    started + COMMAND_RECEIPT_TIMEOUT,
+                    started + result_timeout(FrameType.CMD_TRANSFER),
                     label,
                     clock=clock,
                     event=receipt,
@@ -1763,7 +1799,8 @@ class StationSession:
                 "0" if receipt.is_set() else "none",
             )
             return CommandOutcome.DELIVERED
-        raise DeviceTimeoutError(f"no reply from the station within {timeout:.0f}s")
+        waited = max(timeout, result_timeout(FrameType.CMD_TRANSFER))
+        raise DeviceTimeoutError(f"no reply from the station within {waited:.0f}s")
 
     async def async_set_mode_table(
         self, table: ModeTable, *, verify: bool = True, timeout: float | None = None
@@ -1808,14 +1845,15 @@ class StationSession:
         byte (:data:`~..messages.JSON_TEXT_CALLER_CHANNEL_CMDS`: the device's channel).
 
         Returns True for receipt code 0 and False when the station acknowledged the
-        datagram but sent no receipt within ``timeout``. Neither is a read-back: the
+        datagram but sent no receipt within ``timeout`` (default :func:`result_timeout`).
+        Neither is a read-back: the
         caller confirms the write. A non-zero receipt raises
         :class:`CommandRejectedError`; no acknowledgement :class:`DeviceTimeoutError`.
         No resend: the station queues channel-0 frames, so a resend would queue a
         second copy.
         """
         started = time.monotonic()
-        timeout = _or(timeout, COMMAND_TIMEOUT)
+        timeout = _or(timeout, result_timeout(command))
         await self.async_connect()
         plaintext = body(self._require_creds().account_id)
 
@@ -2001,14 +2039,26 @@ class StationSession:
         sub-command. One answered by a notify returns that notify's payload as above (a
         non-zero command receipt raises as above). Any other goes through
         :meth:`async_send_command`; a standalone T8170 receipts it and sends no result, so
-        it returns ``DELIVERED`` after ``timeout`` (confirm by read-back).
+        it returns ``DELIVERED`` after ``timeout`` (default :data:`COMMAND_TIMEOUT`;
+        confirm by read-back).
+
+        Without a ``timeout`` any other recipe waits for its channel-0 result up to
+        :func:`result_timeout` of its frame type from the send; one answered by a notify then
+        waits for the notify until the request's timeout from the call (the handler's, else
+        :data:`REQUEST_TIMEOUT`) or the result wait's end, whichever is later, as the eufy app
+        does. A ``timeout`` given bounds the whole wait from the send.
         """
         started = time.monotonic()
-        timeout = _or(timeout, COMMAND_TIMEOUT)
+        # A notify is waited for until the request's timeout, unless ``timeout`` is given.
+        answer_by = None if timeout is not None else started + _request_timeout(recipe)
         if recipe.cmd == RecipeCommand.SET_PAYLOAD and recipe.sub_cmd is not None:
             if recipe.result_from is not ResultFrom.CALLBACK:
                 return await self._run_notify_command(
-                    recipe, channel=channel, timeout=timeout, started=started
+                    recipe,
+                    channel=channel,
+                    timeout=_or(timeout, result_timeout(recipe.cmd)),
+                    started=started,
+                    answer_by=answer_by,
                 )
             outcome = await self.async_send_command(
                 recipe.sub_cmd,
@@ -2017,15 +2067,24 @@ class StationSession:
                 timeout=timeout,
             )
             return RecipeReply(outcome)
+        timeout = _or(timeout, result_timeout(recipe.cmd))
         async with self._recipe_lock:  # held across a busy resend: recipes stay in order
             return await resend_busy(
-                lambda: self._run_recipe(recipe, channel=channel, timeout=timeout),
+                lambda: self._run_recipe(
+                    recipe, channel=channel, timeout=timeout, answer_by=answer_by
+                ),
                 started=started,
                 log_name=self._log_name,
             )
 
     async def _run_notify_command(
-        self, recipe: Recipe, *, channel: int, timeout: float, started: float
+        self,
+        recipe: Recipe,
+        *,
+        channel: int,
+        timeout: float,
+        started: float,
+        answer_by: float | None,
     ) -> RecipeReply:
         """Send the 1350 command of a notify-answered ``recipe`` to ``channel`` (the station
         itself, 255: :attr:`command_channel`) and take the first 1351 notify naming its
@@ -2046,10 +2105,13 @@ class StationSession:
             transaction=str(int(time.time() * 1000)),
         )
 
+        taken = asyncio.Event()
+
         def match(inbound: Inbound) -> RecipeReply | None:
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
+                taken.set()
                 return None
             if inbound.type != FrameType.NOTIFY_PAYLOAD or (obj := inbound.json()) is None:
                 return None
@@ -2085,24 +2147,30 @@ class StationSession:
                     match,
                     timeout=timeout,
                     label=f"recipe {recipe.identifier}",
+                    result=None if answer_by is None else taken,
+                    answer_by=answer_by or 0.0,
                 ),
                 started=started,
                 log_name=self._log_name,
             )
         return cast(RecipeReply, reply)
 
-    async def _run_recipe(self, recipe: Recipe, *, channel: int, timeout: float) -> RecipeReply:
+    async def _run_recipe(
+        self, recipe: Recipe, *, channel: int, timeout: float, answer_by: float | None
+    ) -> RecipeReply:
         if channel == STATION_CHANNEL:
             channel = self._command_channel
         await self.async_connect()
         plaintext = recipe.plaintext()
         command = recipe.sub_cmd if recipe.sub_cmd is not None else recipe.cmd
         wants_notify = recipe.result_from is not ResultFrom.CALLBACK
+        taken = asyncio.Event()
 
         def match(inbound: Inbound) -> RecipeReply | None:
             if inbound.type == recipe.cmd and (code := inbound.receipt()) is not None:
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
+                taken.set()
                 return None if wants_notify else RecipeReply(CommandOutcome.DELIVERED)
             if not wants_notify or inbound.type != FrameType.NOTIFY_PAYLOAD:
                 return None
@@ -2128,6 +2196,8 @@ class StationSession:
             timeout=timeout,
             label=f"recipe {recipe.identifier}",
             send_only_under_lock=True,
+            result=taken if wants_notify and answer_by is not None else None,
+            answer_by=answer_by or 0.0,
         )
         return cast(RecipeReply, reply)
 
@@ -2153,7 +2223,7 @@ class StationSession:
         :class:`ValueError` before anything is sent, like any out-of-domain argument.
         """
         started = time.monotonic()
-        timeout = _or(timeout, COMMAND_TIMEOUT)
+        timeout = _or(timeout, result_timeout(command))
         await self.async_connect()
         async with self._op("ECB command"):
             await resend_busy(
@@ -2264,7 +2334,7 @@ class StationSession:
         app), and a recording's playback (1025) raises :class:`UnsupportedError` first.
         """
         started = time.monotonic()
-        timeout = _or(timeout, COMMAND_TIMEOUT)
+        timeout = _or(timeout, result_timeout(command))
         rtc = self._p2p_link is None
         if rtc and command == CMD_RECORD_VIEW:
             raise UnsupportedError("a recording's playback is not sent over the WebRTC link")
@@ -3760,7 +3830,10 @@ class StationSession:
                 async with self._op("device ping answer", use=False):
                     self._device_ping_owed = False
                     await self._send_ecb_scalar(
-                        FrameType.DEVICE_PING, 0, channel=0, timeout=COMMAND_TIMEOUT
+                        FrameType.DEVICE_PING,
+                        0,
+                        channel=0,
+                        timeout=result_timeout(FrameType.DEVICE_PING),
                     )
             except Exception as err:
                 self._health.device_ping_failures += 1
@@ -4098,6 +4171,8 @@ class StationSession:
         resend_after: float | None = None,
         label: str = "request",
         send_only_under_lock: bool = False,
+        result: asyncio.Event | None = None,
+        answer_by: float = 0.0,
     ) -> object:
         """Register ``match`` BEFORE sending, then wait for its first non-None result.
 
@@ -4105,6 +4180,10 @@ class StationSession:
         for the reply outside it, so a guard-mode write is not held up by a slow
         reply. Only for a request whose ``match`` binds its own reply (a path or a
         transaction) and that is serialised against its own kind by the caller.
+
+        ``result``, for a request answered after its channel-0 result (a notify): ``match``
+        sets it on that result, ``timeout`` bounds the wait for it, and the answer is then
+        waited for until ``answer_by`` (monotonic) or that bound, whichever is later.
         """
         if send_only_under_lock and resend_after is not None:
             raise ValueError("a request that waits outside the lock is never resent")
@@ -4127,9 +4206,16 @@ class StationSession:
                         resend_after,
                     )
                     send()
-            if not await self._wait_until(waiter.future, deadline, label, clock=clock):
-                _LOGGER.debug("%s: %s: no reply within %.0fs", self._log_name, label, timeout)
-                raise DeviceTimeoutError(f"no reply from the station within {timeout:.0f}s")
+            answered = await self._wait_until(
+                waiter.future, deadline, label, clock=clock, event=result
+            )
+            if not answered and result is not None and result.is_set():
+                deadline = max(deadline, answer_by)
+                answered = await self._wait_until(waiter.future, deadline, label, clock=clock)
+            if not answered:
+                waited = deadline - started
+                _LOGGER.debug("%s: %s: no reply within %.0fs", self._log_name, label, waited)
+                raise DeviceTimeoutError(f"no reply from the station within {waited:.0f}s")
             _LOGGER.debug(
                 "%s: %s answered in %.0f ms",
                 self._log_name,
@@ -4489,6 +4575,21 @@ class _StallClock:
 
     def __init__(self) -> None:
         self.credited = 0.0
+
+
+def result_timeout(frame_type: int) -> float:
+    """How long (seconds from the send) a frame of type ``frame_type`` waits for its
+    channel-0 result, on every link: :data:`LONG_COMMAND_RESULT_TIMEOUT` for
+    :data:`LONG_RESULT_COMMANDS`, else :data:`COMMAND_RESULT_TIMEOUT` (declared, eufy app)."""
+    if frame_type in LONG_RESULT_COMMANDS:
+        return LONG_COMMAND_RESULT_TIMEOUT
+    return COMMAND_RESULT_TIMEOUT
+
+
+def _request_timeout(recipe: Recipe) -> float:
+    """How long (seconds from its start) ``recipe`` waits for a notify that answers it: the
+    handler's timeout when it names one, else :data:`REQUEST_TIMEOUT` (declared, eufy app)."""
+    return REQUEST_TIMEOUT if recipe.timeout is None else recipe.timeout
 
 
 def _or(value: float | None, default: float) -> float:

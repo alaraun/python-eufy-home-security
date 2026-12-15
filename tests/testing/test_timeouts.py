@@ -74,6 +74,14 @@ def test_the_camera_motion_and_live_image_waits_are_shortened(name: str) -> None
     assert value < getattr(importlib.import_module(f"eufy_home_security.{module}"), name)
 
 
+@pytest.mark.parametrize(
+    "name", ["COMMAND_RESULT_TIMEOUT", "LONG_COMMAND_RESULT_TIMEOUT", "REQUEST_TIMEOUT"]
+)
+def test_the_command_result_waits_are_shortened(name: str) -> None:
+    module, value = SHORT_TIMEOUTS[name]
+    assert value < getattr(importlib.import_module(f"eufy_home_security.{module}"), name)
+
+
 @pytest.mark.parametrize("name", ["RENDEZVOUS_PROBE_TIMEOUT", "RENDEZVOUS_PROBE_BUDGET"])
 def test_the_setup_rendezvous_probe_waits_are_shortened(name: str) -> None:
     module, value = SHORT_TIMEOUTS[name]
@@ -89,6 +97,7 @@ async def test_a_patched_command_timeout_bounds_a_call_without_a_timeout(
     fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     fake.unanswered_commands = {1224}  # the arm gets no result and no report
     session = _session(fake)
     try:
@@ -96,7 +105,7 @@ async def test_a_patched_command_timeout_bounds_a_call_without_a_timeout(
         started = time.monotonic()
         with pytest.raises(CommandNotAppliedError):
             await session.async_set_guard_mode(GuardMode.HOME)
-        assert time.monotonic() - started < 2.0  # not the 6 s default
+        assert time.monotonic() - started < 2.0  # not the 20 s default
     finally:
         await session.async_close()
 

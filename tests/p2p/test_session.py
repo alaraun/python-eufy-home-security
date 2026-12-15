@@ -1490,7 +1490,7 @@ async def test_a_recording_open_names_no_camera_in_the_subheader(station: FakeSt
 async def test_a_late_not_handled_receipt_is_awaited_and_raised(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 3.0)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 3.0)
     station.unhandled_commands.add(1107)
     station.rejection_delay = 1.0  # after the command's own timeout, as on the real station
     session = make_session(station, Provider(station))
@@ -5748,7 +5748,7 @@ async def test_an_rsa_sessions_receipt_result_is_bound_by_its_slot_not_its_chann
 ) -> None:
     """On an RSA session a ``receipt_result`` request takes the result of its own send
     whatever channel the frame's byte 2 names (a GCM session would skip it)."""
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.5)
     station.receipt_channel = STATION_HEADER_CHANNEL
     session = make_rsa_session(station)
     try:
@@ -5769,7 +5769,7 @@ async def test_a_receipt_result_to_the_station_takes_the_receipt_naming_its_head
     """On a GCM session a ``receipt_result`` request to the station itself goes out on
     the session's command channel (-1 as 255) and takes the receipt naming that channel;
     with the receipts naming another channel it has none."""
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     session = make_session(station, Provider(station), command_channel=command_channel)
     try:
         async with asyncio.timeout(3):
@@ -7732,3 +7732,392 @@ async def test_station_family_selects_recording_route_even_for_zxvideo(
     finally:
         await session.async_close()
         fake.stop()
+
+
+# ── the command result wait ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("frame_type", "wait"),
+    [
+        (1001, 35.0),
+        (1003, 35.0),
+        (1054, 35.0),
+        (1060, 35.0),
+        (1000, 20.0),
+        (1002, 20.0),
+        (1004, 20.0),
+        (1053, 20.0),
+        (1055, 20.0),
+        (1059, 20.0),
+        (1061, 20.0),
+        (FrameType.DEVICE_PING, 20.0),
+        (FrameType.CMD_TRANSFER, 20.0),
+        (FrameType.DOORBELL_PAYLOAD, 20.0),
+    ],
+)
+def test_a_frame_waits_the_apps_result_wait_for_its_type(frame_type: int, wait: float) -> None:
+    """At the real constants: 35 s for the four long-wait types, 20 s for every other one
+    (their neighbours included); the RSA result window is the longest wait."""
+    assert session_module.result_timeout(frame_type) == wait
+    assert {1001, 1003, 1054, 1060} == session_module.LONG_RESULT_COMMANDS
+    assert (
+        session_module.COMMAND_TIMEOUT,
+        session_module.RSA_RESULT_WINDOW,
+        session_module.REQUEST_TIMEOUT,
+    ) == (6.0, 35.0, 30.0)
+
+
+_LIVE_OPEN = Recipe(identifier="open", cmd=1003, params={"cryptoKey": "k"})
+_LIVE_STOP = Recipe(identifier="stop", cmd=1004)
+_NOTIFY_QUERY = Recipe(
+    identifier="query", cmd=RecipeCommand.SET_PAYLOAD, sub_cmd=1234, result_from=ResultFrom.NOTIFY
+)
+# a long-wait sub-command inside a frame of another type waits that frame type's wait
+_NOTIFY_1003 = replace(_NOTIFY_QUERY, sub_cmd=1003)
+_DOORBELL_1003 = Recipe(identifier="sub", cmd=RecipeCommand.DOORBELL_PAYLOAD, sub_cmd=1003)
+_DOORBELL_1001 = Recipe(identifier="sub", cmd=RecipeCommand.DOORBELL_PAYLOAD, sub_cmd=1001)
+
+
+@pytest.mark.parametrize(
+    ("call", "wait"),
+    [
+        (lambda s: s.async_run_recipe(pan_tilt(PanTilt.LEFT)), 20.0),
+        (lambda s: s.async_run_recipe(_LIVE_STOP), 20.0),
+        (lambda s: s.async_run_recipe(_LIVE_OPEN), 35.0),
+        (lambda s: s.async_run_recipe(_NOTIFY_QUERY), 20.0),
+        (lambda s: s.async_run_recipe(_NOTIFY_1003), 20.0),
+        (lambda s: s.async_run_recipe(_DOORBELL_1003), 20.0),
+        (lambda s: s.async_run_recipe(_DOORBELL_1001), 20.0),
+        (lambda s: s.async_send_ecb_scalar(1250, 0), 20.0),
+        (lambda s: s.async_send_string_command(1202, "x"), 20.0),
+        (lambda s: s.async_send_string_command(1060, "x"), 35.0),
+        (lambda s: s.async_send_json_frame(1271, lambda _owner: b"{}"), 20.0),
+        (lambda s: s.async_send_json_frame(1001, lambda _owner: b"{}"), 35.0),
+    ],
+    ids=[
+        "recipe-1700",
+        "recipe-1004",
+        "recipe-1003",
+        "notify-command",
+        "notify-command-1003",
+        "recipe-1700-1003",
+        "recipe-1700-1001",
+        "scalar",
+        "string",
+        "string-1060",
+        "json-frame",
+        "json-frame-1001",
+    ],
+)
+async def test_each_command_path_waits_its_frame_types_result_wait(
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[StationSession], Any],
+    wait: float,
+) -> None:
+    """Without a ``timeout``, every command path waits the app's result wait of the frame
+    type it sends (the wait is recorded, then cut short so the test does not sit it out)."""
+    session = make_session(station, Provider(station))
+    waits: list[float] = []
+    request = session._request
+
+    async def recorded(*args: Any, timeout: float, answer_by: float = 0.0, **kwargs: Any) -> object:
+        waits.append(timeout)
+        return await request(*args, timeout=0.05, **kwargs)
+
+    try:
+        await session.async_connect()
+        monkeypatch.setattr(session, "_request", recorded)
+        with contextlib.suppress(EufySecurityError):
+            await call(session)
+    finally:
+        await session.async_close()
+    assert waits[:1] == [wait]
+
+
+async def test_a_receipt_after_the_command_timeout_answers_its_own_step(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step whose receipt comes later than the command timeout but inside the result
+    wait takes it as its own, and the next step takes its own receipt at once: a late
+    receipt does not answer the next command."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 2.0)
+    send_receipt = station.send_receipt
+    delays = [0.5]
+
+    def late_first(
+        ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
+    ) -> None:
+        if ftype == FrameType.DOORBELL_PAYLOAD and delays:
+            delay = delays.pop()
+        send_receipt(ftype, code, dev_type=dev_type, delay=delay)
+
+    monkeypatch.setattr(station, "send_receipt", late_first)
+    session = _standalone_gcm_session(station, length=STANDALONE_RECEIPT_LEN, noise=True)
+    try:
+        await session.async_start()
+        async with asyncio.timeout(3.0):
+            started = time.monotonic()
+            first = await session.async_run_recipe(pan_tilt(PanTilt.LEFT))
+            between = time.monotonic()
+            second = await session.async_run_recipe(pan_tilt(PanTilt.RIGHT))
+            took = time.monotonic() - between
+        stats = session.stats()
+    finally:
+        await session.async_close()
+    assert (first.outcome, second.outcome) == (CommandOutcome.DELIVERED,) * 2
+    assert between - started >= 0.45
+    assert took < 0.4
+    assert station.pan_tilts == [int(PanTilt.LEFT), int(PanTilt.RIGHT)]
+    assert stats.receipts_by_code.get("0", 0) >= 2
+
+
+async def test_a_late_receipt_without_an_ack_is_awaited_within_the_result_wait(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither a receipt nor an ACK by the command's ``timeout``: the command still waits
+    for its receipt up to the result wait, and the late -108 is its own."""
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 3.0)
+    station.unhandled_commands.add(1107)
+    station.rejection_delay = 1.0
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        monkeypatch.setattr(session._link, "acked", lambda *_args, **_kwargs: False)
+        async with asyncio.timeout(3.0):
+            with pytest.raises(CommandUnsupportedError) as rejected:
+                await session.async_send_command(1107, timeout=0.5)
+    finally:
+        await session.async_close()
+    assert (rejected.value.command, rejected.value.code) == (1107, -108)
+
+
+async def test_a_command_without_a_receipt_or_an_ack_names_its_result_wait(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command left without a receipt and an ACK raises after its result wait, and the
+    error names that wait, not the shorter reply wait."""
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.6)
+    station.unanswered_commands.add(1277)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        monkeypatch.setattr(session._link, "acked", lambda *_args, **_kwargs: False)
+        with pytest.raises(DeviceTimeoutError, match=r"^no reply from the station within 1s$"):
+            await session.async_send_command(1277, payload={"value": 1}, timeout=0.2)
+    finally:
+        await session.async_close()
+
+
+async def test_a_command_object_recipe_without_a_reply_is_delivered_after_the_command_timeout(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 1350 recipe answered by its receipt alone waits the command timeout for a reply,
+    not the result wait: the receipt came, so the wait for a reply ends at the timeout."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.2)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 5.0)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        started = time.monotonic()
+        async with asyncio.timeout(3.0):
+            reply = await session.async_run_recipe(set_default_preset(2))
+        took = time.monotonic() - started
+    finally:
+        await session.async_close()
+    assert reply.outcome is CommandOutcome.DELIVERED
+    assert took < 1.0
+
+
+async def test_a_command_objects_receipt_wait_is_its_frame_types(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 0x0546 command object naming a long-wait command (1003) waits for its receipt as a
+    1350 frame does, not as a bare 1003."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "LONG_COMMAND_RESULT_TIMEOUT", 3.0)
+    station.unanswered_commands.add(1003)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        started = time.monotonic()
+        outcome = await session.async_send_command(1003, payload={"key": "k"})
+        took = time.monotonic() - started
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED  # acknowledged, never receipted
+    assert 0.25 <= took < 1.5
+
+
+async def test_a_receipt_after_the_reply_wait_ends_the_receipt_wait(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A receipt 0 that comes after the command's reply wait ends the wait for it at once:
+    ``DELIVERED`` then, not at the end of the result wait."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.2)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 5.0)
+    send_receipt = station.send_receipt
+
+    def late(ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0) -> None:
+        send_receipt(ftype, code, dev_type=dev_type, delay=0.5)
+
+    monkeypatch.setattr(station, "send_receipt", late)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        started = time.monotonic()
+        async with asyncio.timeout(4.0):
+            outcome = await session.async_send_command(1214, payload={"channel": 0, "value": 1})
+        took = time.monotonic() - started
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED
+    assert 0.45 <= took < 1.5
+
+
+def _late_notify(station: FakeStation, delay: float | None, *, receipt: bool = True) -> None:
+    """Answer the probe command (9999) or a preset read (6034) with its receipt at once (or
+    none) and its notify ``delay`` seconds later (``None``: never)."""
+    if not receipt:
+        station.unanswered_commands.add(9999)
+        return
+    real = station.send_json
+
+    def later(ftype: int, obj: dict[str, Any], *args: Any, **kwargs: Any) -> None:
+        if obj.get("cmd") not in (9999, 6034):
+            real(ftype, obj, *args, **kwargs)
+        elif delay is not None:
+            asyncio.get_running_loop().call_later(delay, lambda: real(ftype, obj, *args, **kwargs))
+
+    station.send_json = later  # type: ignore[method-assign]
+    station.reply_to_settings = True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # the notify after the result wait, inside the request's timeout: taken
+        (_notify_write(1), 0.6, True, True, (0.55, 1.0)),
+        # the same for a 1700 recipe answered by a 1351
+        (query_preset_positions(), 0.6, True, True, (0.55, 1.0)),
+        # none: the request ends at its timeout from the call
+        (_notify_write(1), None, True, False, (0.95, 1.4)),
+        # the handler's own timeout replaces the default
+        (replace(_notify_write(1), timeout=0.5), None, True, False, (0.45, 0.9)),
+        # no channel-0 result: the request ends at the result wait
+        (_notify_write(1), 0.6, False, False, (0.25, 0.6)),
+    ],
+    ids=["notify-late", "recipe-1700-notify-late", "notify-none", "handler-timeout", "no-result"],
+)
+async def test_a_notify_answered_command_waits_for_its_notify_until_the_request_timeout(
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[Recipe, float | None, bool, bool, tuple[float, float]],
+) -> None:
+    """A command answered by a notify waits for its channel-0 result up to the result wait
+    from the send, then for the notify until the request's timeout from the call (the
+    handler's, else ``REQUEST_TIMEOUT``), as the eufy app does."""
+    recipe, delay, receipt, answered, ends = case
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "REQUEST_TIMEOUT", 1.0)
+    _late_notify(station, delay, receipt=receipt)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        started = time.monotonic()
+        if answered:
+            reply = await session.async_run_recipe(recipe)
+            assert reply.outcome is CommandOutcome.APPLIED
+        else:
+            with pytest.raises(DeviceTimeoutError) as err:
+                await session.async_run_recipe(recipe)
+            if receipt and recipe.timeout is None:  # the message names the whole wait
+                assert "within 1s" in str(err.value)
+        took = time.monotonic() - started
+    finally:
+        await session.async_close()
+    assert ends[0] <= took < ends[1]
+
+
+async def test_a_queued_notify_command_waits_for_its_notify_until_its_result_waits_end(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notify-answered command queued behind another until its request's timeout has
+    nearly run out waits for the notify until its result wait's end from the send, the
+    later of the two."""
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.6)
+    monkeypatch.setattr(session_module, "REQUEST_TIMEOUT", 0.8)
+    _late_notify(station, 0.4)  # at ~1.0 s from the call: after 0.8, before ~1.2
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        async with session._op("held"):
+            query = asyncio.create_task(session.async_run_recipe(_notify_write(1)))
+            await asyncio.sleep(0.6)
+        reply = await query
+    finally:
+        await session.async_close()
+    assert reply.outcome is CommandOutcome.APPLIED
+
+
+@pytest.mark.parametrize("late", [True, False], ids=["result-after-6s", "receipt-then-nothing"])
+async def test_an_arm_waits_for_its_result_as_every_command_and_its_reply_after_a_receipt(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
+    """The arm's receipt and reply that come after ``COMMAND_TIMEOUT`` but inside the result
+    wait answer it (no read-back); after a receipt 0 at once, the reply or report is
+    waited for ``COMMAND_TIMEOUT`` from the send, then the mode is read back."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.2)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 3.0)
+    station.mode_reports = False
+    if late:
+        station.arm_result_delay = 0.5  # the receipt and the reply
+    else:
+        station.reply_codes[1224] = 0
+        send_json = station.send_json
+        monkeypatch.setattr(  # no reply: only the receipt answers
+            station,
+            "send_json",
+            lambda ftype, obj, **kw: (
+                None if obj.get("cmd") == 1224 else send_json(ftype, obj, **kw)
+            ),
+        )
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_get_params()
+        queries = station.param_queries
+        started = time.monotonic()
+        async with asyncio.timeout(2.5):
+            armed = await session.async_set_guard_mode(GuardMode.HOME)
+        took = time.monotonic() - started
+    finally:
+        await session.async_close()
+    assert armed is GuardMode.HOME
+    if late:
+        assert 0.45 <= took < 1.5
+        assert station.param_queries == queries  # the result answered it
+    else:
+        assert took < 1.5
+        assert station.param_queries == queries + 1  # read back after the window
+
+
+async def test_an_arm_leaves_no_receipt_wait_pending(station: FakeStation) -> None:
+    """Every wait the arm starts for its receipt ends with the arm, also when no receipt
+    wakes it (an RSA session's result answers it): no task is left pending."""
+    session = make_rsa_session(station)
+    try:
+        await session.async_connect()
+        before = asyncio.all_tasks()
+        assert await session.async_set_guard_mode(GuardMode.HOME) is GuardMode.HOME
+        await asyncio.sleep(0)  # a cancelled task ends on the next loop turn
+        left = [
+            task
+            for task in asyncio.all_tasks() - before
+            if getattr(task.get_coro(), "__qualname__", "") == "Event.wait"
+        ]
+    finally:
+        await session.async_close()
+    assert left == []

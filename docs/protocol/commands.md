@@ -82,6 +82,24 @@ with the id at the command object's top level.
   the recipe lock: a recipe queued behind it is sent after it, while other commands are
   not held, as a recipe holds the command lock for its send only. Live opens and talkback
   are not resent.
+- **The result wait** **[declared, app]**: a command waits for its channel-0 result up
+  to 20 s from the send (`p2p.session.COMMAND_RESULT_TIMEOUT`), 35 s for the frame types
+  1001, 1003, 1054 and 1060 (`LONG_COMMAND_RESULT_TIMEOUT`; `result_timeout(frame_type)`
+  gives a type's wait). The library waits that long, on every link, for a 1700 recipe's
+  result, an ECB scalar's result, a string command's and a JSON frame's receipt, a
+  device-ping answer's result, a `0x0546` command's receipt and the guard-mode write's
+  result. A result that comes within the wait answers its own command, never the next one
+  of its type.
+- **The notify wait** **[declared, app]**: a command answered by a notify (a 1350 notify
+  command, a 1700 recipe answered by a 1351) waits for its channel-0 result as above,
+  then for the notify until the request's timeout, 30 s from the request's start
+  (`p2p.session.REQUEST_TIMEOUT`; the handler's own when it names one), or the result
+  wait's end if that is later. A caller's `timeout` bounds the whole wait from the send.
+- **The library's own waits** (`COMMAND_TIMEOUT`, 6 s from the send), for a reply the
+  channel-0 result does not carry: a `0x0546` command's `0x0547` reply (without one the
+  command is `DELIVERED` on its receipt 0) and a guard-mode write's reply or mode report
+  after its receipt 0 (then the read-back). A receipt that comes after the 6 s ends the
+  wait at once. The eufy app ends such a request at its receipt and reads nothing back.
 
 ### Command receipt **[verified]**
 
@@ -148,10 +166,10 @@ that serves reads, and do not resend into a stall — each resend queues again.
   `CommandRejectedError`. Code 0 only means taken: the outcome is still `APPLIED` on a
   `0x0547` result, else `DELIVERED`.
 - The command is resent once, after 1.5 s, only when neither a receipt nor a DRW ACK
-  came back. A command that was acknowledged but has no receipt when its timeout
-  runs out keeps the session's request lock until the receipt arrives, at most 20 s
-  after sending (`COMMAND_RECEIPT_TIMEOUT`). That way a late −108 is attributed to its
-  own command, and the next request does not queue behind the stall.
+  came back. A command that has no receipt when its timeout runs out, acknowledged or
+  not, keeps the session's request lock until the receipt arrives, at most its result
+  wait after sending (20 s, [above](#what-counts-as-success)). That way a late −108 is
+  attributed to its own command, and the next request does not queue behind the stall.
 - **Stills and history pages wait outside the lock.** A still fetch (1308) and a
   history query (10011) take the request lock only to send; their replies are bound
   by path and by transaction, and they wait for them after releasing the lock. Each
@@ -240,7 +258,10 @@ that serves reads, and do not resend into a stall — each resend queues again.
   which the library files as the station's parameters. A cloud value dated after that
   local value wins again. A station whose dump carries the mode keeps the dump's.
 - Resend once if neither a receipt, a result nor a report comes back. The library
-  resends after 1.5 s within a 6 s deadline.
+  resends after 1.5 s. It waits for the arm's channel-0 result (its receipt, or the
+  scalar's result) up to 20 s from the send, as for every command; after a receipt 0, its
+  own 6 s from the send for the `0x0547` or the report, then reads the mode back
+  ([What counts as success](#what-counts-as-success)).
 - GET commands do **not** read guard mode on this firmware: `1107`, `1108` and
   `1151` are rejected with receipt −108
   ([GET commands](#get-commands-not-served-verified)).
@@ -1497,7 +1518,7 @@ The library answers the same way, on the link the ping came on:
 
 - Through the command lock, as any command, so the answer's result binds to it and never
   to another command's. The commands queued before it delay the answer, each by at most its
-  own timeout; an answer without a result holds the lock for the command timeout (6 s).
+  own timeout; an answer without a result holds the lock for its result wait (20 s).
 - At most one answer in flight: pings that arrive before an answer goes out share it, and a
   ping that arrives after it gets one more answer, once the first one ends.
 - It never connects. A ping that comes during the handshake (with the CONN_INIT answer,
