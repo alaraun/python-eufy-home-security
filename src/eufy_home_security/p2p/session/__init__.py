@@ -145,8 +145,8 @@ from ..messages import (
     arm_payload,
     database_query_payload,
     decode_alarm_mode_notify,
+    decode_command_result,
     decode_database_rows,
-    decode_ecb_scalar_result,
     decode_image_content,
     decode_json_payload,
     device_msg,
@@ -358,6 +358,11 @@ STILL_LATE_REPLY_WINDOW = 30.0
 taken as its late answer and discarded, so it cannot answer a later request."""
 
 _MEDIA_FRAME_TYPES = frozenset({FrameType.VIDEO_FRAME, FrameType.AUDIO_FRAME})
+_DATA_ANSWER_TYPES = frozenset({CMD_SD_INFO})
+"""Commands whose channel-0 answer is their data, not a command result: the eufy app reads
+it with that command's own reader. Its first bytes read as a code are a status, so it is
+not counted in :attr:`SessionStats.receipts_by_code` nor logged as a result; its own
+request reads it."""
 _STATE_FRAME_TYPES = frozenset(
     {FrameType.PARAM_NOTIFY, FrameType.ALARM_MODE_NOTIFY, *ALARM_FRAME_VALUES}
 )
@@ -3551,7 +3556,8 @@ class StationSession:
             return
         receipt = inbound.receipt()
         if receipt is not None:
-            self._note_receipt(inbound, receipt)
+            if inbound.type not in _DATA_ANSWER_TYPES:
+                self._note_receipt(inbound, receipt)
             self._media_slot.take_stop_receipt(inbound)
             if receipt in CAMERA_WAKE_CODES and self._media_slot.take_wake_failure(
                 stream, inbound, receipt
@@ -4321,12 +4327,12 @@ def _checked_command_channel(value: object) -> int:
 
 def _scalar_result(inbound: Inbound, command: int) -> int | None:
     """The result code of an ECB scalar reply to ``command``, else None: frame type
-    ``command`` on the request channel (0), the code in clear at ``payload[0:4]`` on every
-    session, as the eufy app reads it. A frame of the same type on the notify channel is
-    the station's state report (the light frame 1400), not the result."""
-    if inbound.channel != 0 or inbound.type != command or len(inbound.frame.payload) < 4:
+    ``command`` on the request channel (0), read on every session as the eufy app reads
+    it (:func:`~..messages.decode_command_result`). A frame of the same type on the notify
+    channel is the station's state report (the light frame 1400), not the result."""
+    if inbound.channel != 0 or inbound.type != command:
         return None
-    return decode_ecb_scalar_result(inbound.frame.payload)
+    return decode_command_result(inbound.frame.payload)
 
 
 def _lost_cause(exc: Exception, *, asleep: bool) -> DisconnectCause:

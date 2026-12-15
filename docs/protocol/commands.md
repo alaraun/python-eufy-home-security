@@ -80,8 +80,8 @@ request's own subheader channel: `08 00 FF 00 01 00` for the query and a command
 HomeBase itself). It is **not ciphertext**: an `int32le` code
 followed by a 128-byte data area, zero on a HomeBase 3. A T8170 standalone camera (fw
 3.3.5.4) answers the query with the same code in **36 bytes** (32 zero bytes, subheader
-`08 02 FF 08 01 00`); the library takes both lengths (`RECEIPT_LENS`). The eufy app reads
-only the code and ignores the data area, whatever it holds **[declared, app]**.
+`08 02 FF 08 01 00`). The eufy app reads only the code and ignores the data area,
+whatever it holds, and takes a reply of any length up to 132 bytes **[declared, app]**.
 
 | code | seen for |
 |---|---|
@@ -115,13 +115,14 @@ that serves reads, and do not resend into a stall — each resend queues again.
 
 **In the library** (`decode_command_receipt` in `p2p/messages.py`, `p2p/session/`):
 
-- A frame on channel 0 that is GCM-tagged and 132 (or 36) bytes long is taken as a
-  receipt before any decrypt attempt, its code the `int32le` at bytes 0..3 whatever the
-  bytes after it, as the eufy app reads every channel-0 result. On an RSA session
-  the result is the first channel-0 frame of the request's type after the send, 4 to
-  132 bytes, its `int32le` code read in clear at bytes 0..3 whatever its encryption
-  type and the bytes after the code (`decode_command_result`;
-  [session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)).
+- A frame on channel 0 that is GCM-tagged and at most 132 bytes long is taken as a
+  receipt before any decrypt attempt. On an RSA session the result is the first
+  channel-0 frame of the request's type after the send, at most 132 bytes, whatever its
+  encryption type. Both are read as the eufy app reads every channel-0 result
+  (`decode_command_result`;
+  [session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)):
+  the `int32le` code in clear at bytes 0..3, the bytes after it ignored; a body shorter
+  than 4 bytes gives the code's low bytes, the rest 0 (an empty body: 0).
   Receipts are counted by code in `SessionStats.receipts_by_code` and never in
   `dropped_undecodable`; each is logged at DEBUG with its frame type, channel,
   encryption type, payload length, code and whether its tail is zero.
@@ -957,7 +958,9 @@ T8023 (see the table above); its layout there is not verified.
 instead (`session.async_get_sd_info()`): a bare `1144` frame, its answer bound by frame
 type on channel 0 and parsed from the 12-byte body. Any 12-byte answer is final,
 whatever its content (`[0, 0, 0]` included: `state` `normal`, `usable` False); a frame
-with a shorter body is not an answer. Unanswered, the query is resent every 2 s
+with a shorter body is not an answer. The answer is the command's data, not a command
+result: it is not counted in `SessionStats.receipts_by_code`, as the eufy app reads it
+with this command's own reader. Unanswered, the query is resent every 2 s
 (`SD_INFO_RESEND`) and raises `DeviceTimeoutError("no SDINFO_EX answer within 15s")`
 after `SD_INFO_TIMEOUT`. It returns a `StorageInfo` with only `emmc` set: an `EmmcInfo`
 (`size_mib` = total, `used_mib` = `total − free`, `work_status` = the raw status code,

@@ -143,6 +143,7 @@ from eufy_home_security.testing.station import (
     video_record,
 )
 from tests.p2p.codec_frames import readable_nal_units, video_pes_payloads
+from tests.p2p.test_messages import RESULT_LENGTHS
 
 
 class Provider:
@@ -5490,11 +5491,14 @@ async def test_probably_asleep_is_false_while_media_stream_is_open(station: Fake
     await session.async_close()
 
 
-async def test_async_get_sd_info_returns_and_keeps_storage(station: FakeStation) -> None:
-    session = make_session(station, Provider(station))
-    station.sd_info = (0, 8000, 2000)
+@pytest.mark.parametrize("rsa", [False, True], ids=["gcm", "rsa"])
+async def test_async_get_sd_info_returns_and_keeps_storage(station: FakeStation, rsa: bool) -> None:
+    """The answer is the command's data: kept as storage, never counted as a result."""
+    session = make_rsa_session(station) if rsa else make_session(station, Provider(station))
+    station.sd_info = (4, 8000, 2000)
     try:
         info = await session.async_get_sd_info()
+        assert session.stats().receipts_by_code == {}
         assert info.disk is None
         assert info.external is None
         assert info.emmc is not None
@@ -6037,11 +6041,9 @@ async def test_an_rsa_session_reads_a_result_in_clear_as_the_app_does(
     [
         (1, FrameType.CMD_TRANSFER, 132, 0.0),  # not the request channel
         (0, FrameType.DOORBELL_PAYLOAD, 132, 0.0),  # a type not sent
-        (0, FrameType.CMD_TRANSFER, 133, 0.0),  # longer than any result
-        (0, FrameType.CMD_TRANSFER, 3, 0.0),  # too short for a code
         (0, FrameType.CMD_TRANSFER, 132, session_module.RSA_RESULT_WINDOW + 1.0),  # too late
     ],
-    ids=["channel-1", "other-type", "133", "3", "expired"],
+    ids=["channel-1", "other-type", "expired"],
 )
 async def test_an_rsa_session_reads_no_result_from_another_frame(
     station: FakeStation, channel: int, ftype: int, length: int, ago: float
@@ -6052,6 +6054,24 @@ async def test_an_rsa_session_reads_no_result_from_another_frame(
         _sent(session, FrameType.CMD_TRANSFER, ago=ago)
         frame = _result_frame(FRAME_PLAIN, bytes(length), ftype=ftype)
         assert Inbound(channel, frame, session).receipt() is None
+    finally:
+        await session.async_close()
+
+
+async def test_an_rsa_reply_too_long_for_a_result_leaves_the_send_its_own(
+    station: FakeStation,
+) -> None:
+    """A channel-0 frame of a sent type longer than 132 bytes is no result and does not
+    take the send's slot: the send's real result after it still answers it."""
+    session = make_rsa_session(station)
+    try:
+        await session.async_connect()
+        _sent(session, FrameType.CMD_TRANSFER)
+        slot = session._p2p._result_slot
+        long = _result_frame(FRAME_PLAIN, bytes(RECEIPT_LEN + 1))
+        assert Inbound(0, long, session).receipt() is None
+        result = Inbound(0, _result_frame(FRAME_PLAIN, _NOT_HANDLED + bytes(32)), session)
+        assert (result.receipt(), result.result_slot()) == (RECEIPT_NOT_HANDLED, slot)
     finally:
         await session.async_close()
 
@@ -6115,7 +6135,7 @@ async def test_an_rsa_session_forgets_only_the_send_given_up(station: FakeStatio
 
 
 async def test_a_gcm_session_keeps_its_receipt_rule(station: FakeStation) -> None:
-    """A GCM session takes only a GCM-tagged channel-0 frame of a receipt's length as a
+    """A GCM session takes only a GCM-tagged channel-0 frame of up to 132 bytes as a
     receipt, its code the clear int32 whatever the bytes after it."""
     station.conn_init_version = CONN_INIT_ECC_VERSION
     gcm = make_session(station, Provider(station))
@@ -6281,6 +6301,43 @@ async def test_a_receipt_sized_notify_off_the_request_channel_is_decrypted(
     assert reply.outcome is CommandOutcome.APPLIED
     assert reply.payload == {"points": [point]}
     assert _messages(caplog, f"rx frame 0x0547 ch2 v8 enc8 ({RECEIPT_LEN} bytes)")
+
+
+@pytest.mark.parametrize("length", RESULT_LENGTHS)
+@pytest.mark.parametrize("cipher", ["gcm", "rsa"])
+async def test_a_command_takes_a_result_of_any_length_the_app_reads(
+    station: FakeStation, cipher: str, length: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On either session cipher a channel-0 result of up to 132 bytes answers its 1700
+    recipe with its code (code 0x1FF here): a body shorter than the code carries its low
+    bytes, the rest 0, so an empty one is 0 and a 1-byte one 0xFF; a longer body answers
+    nothing and the recipe times out."""
+    if cipher == "gcm":
+        session = _standalone_gcm_session(station, length=RECEIPT_LEN, noise=True)
+    else:
+        station.answer_encryption = FRAME_PLAIN
+        session = make_rsa_session(station)
+    station.receipt_len = length
+    station.answer_tail = (_NOISE + _NOISE)[: length - 4] if length > 4 else None
+    monkeypatch.setattr(station, "doorbell_receipt_code", lambda: 0x1FF)
+    expected = {0: 0, 1: 0xFF}.get(length, 0x1FF)
+    try:
+        await session.async_connect()
+        if length > RECEIPT_LEN:
+            with pytest.raises(DeviceTimeoutError):
+                await session.async_run_recipe(goto_preset(2), timeout=0.3)
+        elif expected == 0:
+            reply = await session.async_run_recipe(goto_preset(2), timeout=1.0)
+            assert reply.outcome is CommandOutcome.DELIVERED
+        else:
+            with pytest.raises(CommandRejectedError) as err:
+                await session.async_run_recipe(goto_preset(2), timeout=1.0)
+            assert err.value.code == expected
+        stats = session.stats()
+    finally:
+        await session.async_close()
+    if expected != 0:  # the 1700 result, counted by its code once, or not at all
+        assert stats.receipts_by_code.get(str(expected), 0) == (length <= RECEIPT_LEN)
 
 
 @pytest.mark.parametrize("late", [True, False], ids=["late-reply", "lost-reply"])
@@ -6506,15 +6563,18 @@ async def test_an_arm_as_the_station_scalar(
     assert session.guard_mode is GuardMode.DISARMED
 
 
-def test_a_scalar_result_needs_its_type_and_four_bytes(station: FakeStation) -> None:
+def test_a_scalar_result_needs_its_type_and_the_apps_length(station: FakeStation) -> None:
+    """Read as every channel-0 result: a body shorter than the code is its low bytes, one
+    longer than 132 bytes no result."""
     session = make_session(station, Provider(station))
     replies = [
-        Frame(1224, b"", b"\x00\x00\x00"),  # too short for a result code
+        Frame(1224, b"", b"\x05\x00\x00"),
         Frame(1224, b"", struct.pack("<i", -103)),
+        Frame(1224, b"", struct.pack("<i", -103) + bytes(129)),  # longer than any result
         Frame(1225, b"", struct.pack("<i", 0)),  # another command's
     ]
     codes = [_scalar_result(Inbound(0, frame, session), 1224) for frame in replies]
-    assert codes == [None, -103, None]
+    assert codes == [5, -103, None, None]
 
 
 def test_a_scalar_result_is_read_on_the_request_channel_only(station: FakeStation) -> None:

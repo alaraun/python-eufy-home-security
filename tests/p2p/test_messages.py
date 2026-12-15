@@ -578,13 +578,9 @@ def test_json_int(value: object, expected: int | None) -> None:
     assert _json.json_int(value) == expected
 
 
-def test_decode_ecb_scalar_result() -> None:
-    assert messages.decode_ecb_scalar_result(struct.pack("<i", 0)) == 0
-    assert messages.decode_ecb_scalar_result(struct.pack("<i", -104)) == -104
+def test_ecb_result_codes() -> None:
     assert messages.ECB_RESULT_CODES[-104] == "INVALID_ACCOUNT"
     assert messages.ECB_RESULT_CODES[-110] == "INVALID_PARAM"
-    with pytest.raises(ProtocolError):
-        messages.decode_ecb_scalar_result(b"\x00")
 
 
 @pytest.mark.parametrize(
@@ -594,9 +590,6 @@ def test_decode_ecb_scalar_result() -> None:
         (FrameType.PARAM_NOTIFY, FrameCipher.GCM, bytes(132), 0),  # the query's receipt
         (0x04E7, FrameCipher.GCM, bytes(132), 0),  # a command-id frame's receipt
         (FrameType.CMD_TRANSFER, FrameCipher.ECB, bytes(132), None),
-        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(131), None),
-        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(133), None),
-        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(35), None),
         (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(131) + b"\x01", 0),  # filled data area
         (
             FrameType.CMD_TRANSFER,
@@ -619,25 +612,58 @@ def test_decode_ecb_scalar_result() -> None:
     ],
 )
 def test_decode_command_receipt(ftype: int, cipher: int, payload: bytes, code: int | None) -> None:
-    assert {132, 36} == messages.RECEIPT_LENS
     frame = Frame(type=ftype, subheader=bytes([cipher, 0, 0, 0, 1, 0]), payload=payload)
     assert messages.decode_command_receipt(frame) == code
+
+
+RESULT_LENGTHS = (0, 1, 3, 4, 35, 36, 37, 131, 132, 133)
+"""Channel-0 reply lengths at each boundary of the result read: empty, shorter than the
+code, the code alone, around a T8170's 36, around the longest 132."""
+
+
+def _result_body(code: int, length: int) -> bytes:
+    """``length`` bytes: ``int32le code`` then a filled data area, or the code's first
+    bytes when shorter."""
+    return (struct.pack("<i", code) + bytes(range(1, 130)))[:length]
+
+
+def _expected_code(code: int, length: int) -> int | None:
+    """What the eufy app reads from a ``length``-byte result body carrying ``code``."""
+    if length > messages.RECEIPT_LEN:
+        return None
+    return int.from_bytes(struct.pack("<i", code)[:length], "little", signed=length >= 4)
+
+
+@pytest.mark.parametrize("length", RESULT_LENGTHS)
+@pytest.mark.parametrize("code", [0, -108, 0x1FF])
+def test_a_result_of_any_length_the_app_reads_carries_its_code(code: int, length: int) -> None:
+    """Up to 132 bytes a channel-0 reply is a result, GCM receipt and RSA result alike: the
+    int32 at bytes 0..3, or a shorter body's bytes as the code's low bytes and the rest 0
+    (an empty body: 0). A longer one is none; an ECB-tagged frame is no GCM receipt."""
+    payload = _result_body(code, length)
+    assert len(payload) == length
+    expected = _expected_code(code, length)
+    assert messages.decode_command_result(payload) == expected
+    gcm = Frame(
+        type=FrameType.DOORBELL_PAYLOAD, subheader=bytes([8, 0, 0, 8, 1, 0]), payload=payload
+    )
+    assert messages.decode_command_receipt(gcm) == expected
+    ecb = Frame(type=gcm.type, subheader=bytes([1, 0, 0, 0, 1, 0]), payload=payload)
+    assert messages.decode_command_receipt(ecb) is None
 
 
 @pytest.mark.parametrize(
     ("payload", "code"),
     [
-        (struct.pack("<i", -1), -1),  # the shortest: the code alone
-        (struct.pack("<i", 0) + bytes(range(128)), 0),  # the longest, any tail
-        (bytes.fromhex("94ffffff") + bytes(32), -108),  # a T8170's
-        (bytes(3), None),
-        (bytes(133), None),
-        (b"", None),
+        (bytes.fromhex("94ffffff") + bytes(32), -108),  # a T8170's, zero after the code
+        (b"\xff", 0xFF),  # a short body's high bytes are 0, so it is never negative
+        (b"\xff\xff\xff", 0xFFFFFF),
+        (b"\xff" * 4, -1),
     ],
-    ids=["4", "132", "36", "3", "133", "empty"],
+    ids=["t8170", "ff-1", "ff-3", "ff-4"],
 )
-def test_decode_command_result(payload: bytes, code: int | None) -> None:
-    """An RSA session's result: the clear int32 at payload[0:4] of a 4..132-byte body."""
+def test_decode_command_result(payload: bytes, code: int) -> None:
+    """Vectors beside the length matrix below: a zero data area, and the sign."""
     assert messages.decode_command_result(payload) == code
 
 
@@ -757,11 +783,11 @@ def test_row_decoders_accept_any_json(data: Any, as_text: bool) -> None:
     assert all(isinstance(row, dict) for row in messages.flatten_history_rows(obj))
 
 
-@given(data=st.binary(max_size=64))
+@given(data=st.binary(max_size=200))
 @settings(max_examples=150)
-def test_scalar_result_only_raises_protocol_error(data: bytes) -> None:
-    with contextlib.suppress(ProtocolError):
-        messages.decode_ecb_scalar_result(data)
+def test_a_result_is_read_from_any_body_without_raising(data: bytes) -> None:
+    code = messages.decode_command_result(data)
+    assert (code is None) == (len(data) > messages.RECEIPT_LEN)
 
 
 @pytest.mark.parametrize(

@@ -750,7 +750,8 @@ class FakeStation:
     """The cipher CONN_INIT names (a HomeBase 3: 40; a T8170: 98). The fake unwraps with
     one key whatever the id; the cloud fake serves that key under any id."""
     receipt_len: int = RECEIPT_LEN
-    """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``)."""
+    """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``); below 4, the code's
+    first bytes."""
     receipt_channel: int | None = None
     """Subheader byte 2 of the receipts :meth:`send_receipt` sends without its own
     ``dev_type``; None: the last request's subheader channel, as a HomeBase echoes it."""
@@ -1046,7 +1047,7 @@ class FakeStation:
         (whole blocks; the rest clear)."""
         tail = self.answer_tail
         if tail is None:
-            tail = bytes(length - 4)
+            tail = bytes(max(length - 4, 0))
             if encryption != FRAME_PLAIN:
                 key = self.static_key if encryption == FRAME_STATIC_ECB else self.rsa_key
                 aligned = len(tail) // 16 * 16
@@ -2457,13 +2458,14 @@ class FakeStation:
             dev_type = (
                 self._request_channel if self.receipt_channel is None else self.receipt_channel
             )
-        tail = bytes(self.receipt_len - 4) if self.answer_tail is None else self.answer_tail
+        tail = bytes(max(self.receipt_len - 4, 0)) if self.answer_tail is None else self.answer_tail
         body = struct.pack("<i", code) + tail
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:
             if self.answer_encryption is not None:
                 cipher, encryption = FrameCipher.ECB, self.answer_encryption
             body = self._result_body(code, self.receipt_len, encryption)
+        body = body[: self.receipt_len]  # a shorter receipt: the code's first bytes
         subheader = bytes([cipher, 0, dev_type, encryption, 1, 0])
         if delay > 0:
             asyncio.get_running_loop().call_later(
