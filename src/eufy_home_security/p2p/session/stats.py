@@ -125,8 +125,9 @@ class SessionStats:
     are never counted here."""
     receipts_by_code: Mapping[str, int]
     """Command receipts and results by code: on a GCM session the channel-0 receipts
-    (not ciphertext; see :data:`~..messages.RECEIPT_LENS`), on an RSA session each
-    channel-0 reply to a send of its type (:func:`~..messages.decode_command_result`).
+    (not ciphertext, whatever their data area; see :data:`~..messages.RECEIPT_LENS`), on
+    an RSA session each channel-0 reply to a send of its type
+    (:func:`~..messages.decode_command_result`).
     ``"0"`` taken (on an RSA session: done), ``"-108"`` a command the station does not
     handle."""
     wrong_port_drops: int

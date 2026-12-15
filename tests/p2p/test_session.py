@@ -22,7 +22,9 @@ import eufy_home_security.p2p.session.link as link_module
 import eufy_home_security.p2p.session.media_stream as media_stream_module
 from eufy_home_security._logging import set_secret_logging, set_wire_logging
 from eufy_home_security.devices.recipes import (
+    PanTilt,
     goto_preset,
+    pan_tilt,
     query_preset_positions,
     set_default_preset,
 )
@@ -91,6 +93,8 @@ from eufy_home_security.p2p.messages import (
     DB_QUERY_HISTORY,
     DB_QUERY_LOCAL_EVENTS,
     HISTORY_RECORD_COUNTER,
+    RECEIPT_CODES,
+    RECEIPT_LEN,
     RECEIPT_NOT_HANDLED,
     STANDALONE_RECEIPT_LEN,
     history_cursor_time,
@@ -6111,7 +6115,8 @@ async def test_an_rsa_session_forgets_only_the_send_given_up(station: FakeStatio
 
 
 async def test_a_gcm_session_keeps_its_receipt_rule(station: FakeStation) -> None:
-    """A GCM session takes only a GCM-tagged clear int32 + zero bytes as a receipt."""
+    """A GCM session takes only a GCM-tagged channel-0 frame of a receipt's length as a
+    receipt, its code the clear int32 whatever the bytes after it."""
     station.conn_init_version = CONN_INIT_ECC_VERSION
     gcm = make_session(station, Provider(station))
     try:
@@ -6128,7 +6133,8 @@ async def test_a_gcm_session_keeps_its_receipt_rule(station: FakeStation) -> Non
         )
         noisy = Frame(type=receipt.type, subheader=receipt.subheader, payload=bytes(4) + _NOISE)
         assert Inbound(0, receipt, gcm).receipt() == 0
-        assert Inbound(0, noisy, gcm).receipt() is None
+        assert Inbound(0, noisy, gcm).receipt() == 0
+        assert Inbound(2, noisy, gcm).receipt() is None
     finally:
         await gcm.async_close()
 
@@ -6196,6 +6202,123 @@ async def test_an_rsa_session_takes_command_results_in_clear(
         f"{session._log_name}: result 0x06a4 ch0 enc{encryption} len 132: code 0 TAKEN, tail {label}"
     ]
     assert _messages(caplog, f"rx frame 0x06a4 ch0 v1 enc{encryption} (132 bytes)")
+
+
+def _standalone_gcm_session(station: FakeStation, *, length: int, noise: bool) -> StationSession:
+    """A GCM session to ``station`` as a standalone camera whose receipts are ``length``
+    bytes, the bytes after the code filled (``noise``) or zero."""
+
+    async def provider(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", station.ecc_private_key_hex)
+
+    station.serial = "T8170P2000054321"
+    station.static_key = static_key("T8170P2000054321", station.did)
+    station.receipt_len = length
+    station.answer_tail = _NOISE[: length - 4] if noise else None
+    return StationSession(
+        "T8170P2000054321", provider, host="127.0.0.1", port=station.discovery_port
+    )
+
+
+@pytest.mark.parametrize("length", [STANDALONE_RECEIPT_LEN, RECEIPT_LEN])
+@pytest.mark.parametrize("noise", [False, True], ids=["zero-area", "noise"])
+async def test_a_gcm_session_takes_receipts_whatever_their_data_area(  # noqa: PLR0917
+    station: FakeStation,
+    length: int,
+    noise: bool,
+    short_settle: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A GCM receipt's code answers its command whether or not the bytes after the code
+    are zero, as the eufy app reads every channel-0 result: two pan/tilt steps in a row,
+    a busy refusal and the parameter query each take their receipt, none is counted
+    undecodable, and each 1700 receipt gets one DEBUG line naming its tail."""
+    caplog.set_level(logging.DEBUG, logger=session_module.__name__)
+    session = _standalone_gcm_session(station, length=length, noise=noise)
+    try:
+        await session.async_get_params()
+        first = await session.async_run_recipe(pan_tilt(PanTilt.LEFT), timeout=1.0)
+        second = await session.async_run_recipe(pan_tilt(PanTilt.LEFT), timeout=1.0)
+        monkeypatch.setattr(station, "doorbell_receipt_code", lambda: 1)
+        with pytest.raises(CommandRejectedError) as err:
+            await session.async_run_recipe(pan_tilt(PanTilt.UP), timeout=1.0)
+        stats = session.stats()
+    finally:
+        await session.async_close()
+    assert (first.outcome, second.outcome) == (CommandOutcome.DELIVERED,) * 2
+    assert station.pan_tilts == [PanTilt.LEFT, PanTilt.LEFT]
+    assert err.value.code == 1
+    assert stats.receipts_by_code == {"0": 3, "1": 1}  # the query's, two steps, the refusal
+    assert stats.dropped_undecodable == 0
+    label = "nonzero" if noise else "zero"
+    name = session._log_name
+    assert _messages(caplog, "result 0x06a4") == [
+        f"{name}: result 0x06a4 ch0 enc0 len {length}: code 0 TAKEN, tail {label}",
+        f"{name}: result 0x06a4 ch0 enc0 len {length}: code 0 TAKEN, tail {label}",
+        f"{name}: result 0x06a4 ch0 enc0 len {length}: code 1 {RECEIPT_CODES.get(1, '')}, "
+        f"tail {label}",
+    ]
+
+
+async def test_a_receipt_sized_notify_off_the_request_channel_is_decrypted(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only a channel-0 frame is a receipt: a GCM notify on channel 2 whose body has a
+    receipt's length is decrypted and answers its request."""
+    caplog.set_level(logging.DEBUG, logger=session_module.__name__)
+    point: dict[str, Any] = {"index": 1, "enable": 1, "pad": ""}
+    notify = {"cmd": 6034, "payload": {"points": [point]}}
+    # the fake seals JSON + 2 NULs behind a 28-byte GCM header
+    point["pad"] = "x" * (RECEIPT_LEN - 28 - 2 - len(json.dumps(notify)))
+    station.preset_points = [point]
+    session = _standalone_gcm_session(station, length=RECEIPT_LEN, noise=True)
+    try:
+        await session.async_start()
+        reply = await session.async_run_recipe(query_preset_positions(), timeout=1.0)
+    finally:
+        await session.async_close()
+    assert reply.outcome is CommandOutcome.APPLIED
+    assert reply.payload == {"points": [point]}
+    assert _messages(caplog, f"rx frame 0x0547 ch2 v8 enc8 ({RECEIPT_LEN} bytes)")
+
+
+@pytest.mark.parametrize("late", [True, False], ids=["late-reply", "lost-reply"])
+async def test_a_step_after_an_unanswered_one_takes_the_next_receipt_at_once(
+    station: FakeStation, late: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Receipts carry no command id: after a step that got no receipt in time, the next
+    step takes the next 1700 receipt at once, the first step's late one or its own, as
+    the eufy app takes the first channel-0 frame of the sent type. Nothing is held back
+    for the given-up step, so a lost receipt never costs the next step its timeout."""
+    send_receipt = station.send_receipt
+    held: list[int] = []
+
+    def hold_first(
+        ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
+    ) -> None:
+        if ftype == FrameType.DOORBELL_PAYLOAD and not station.pan_tilts:
+            held.append(code)  # the first step's receipt: withheld
+            return
+        if ftype == FrameType.DOORBELL_PAYLOAD and late and held:
+            send_receipt(ftype, held.pop(), dev_type=dev_type)
+        send_receipt(ftype, code, dev_type=dev_type, delay=delay)
+
+    monkeypatch.setattr(station, "send_receipt", hold_first)
+    session = _standalone_gcm_session(station, length=STANDALONE_RECEIPT_LEN, noise=True)
+    try:
+        await session.async_start()
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_run_recipe(pan_tilt(PanTilt.LEFT), timeout=0.3)
+        started = time.monotonic()
+        async with asyncio.timeout(2.0):
+            reply = await session.async_run_recipe(pan_tilt(PanTilt.RIGHT), timeout=5.0)
+        took = time.monotonic() - started
+    finally:
+        await session.async_close()
+    assert reply.outcome is CommandOutcome.DELIVERED
+    assert took < 1.0
+    assert held == ([] if late else [0])  # a lost receipt stays lost
 
 
 @pytest.mark.parametrize(

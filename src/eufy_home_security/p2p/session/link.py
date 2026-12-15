@@ -1012,8 +1012,6 @@ class P2PLink:
         if frame.cipher == FrameCipher.GCM:
             if self._keys.session_key is None or len(payload) < 29:
                 return None
-            if decode_command_receipt(frame) is not None:
-                return None  # a command receipt: GCM-tagged, but not ciphertext
             try:
                 return self._counted_json(gcm_decrypt_broadcast(self._keys.session_key, payload))
             except ProtocolError:

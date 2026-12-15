@@ -78,9 +78,10 @@ parameter query — is answered on channel 0 with one frame **of the request's o
 type**, 132 bytes, GCM-tagged (subheader `08 00 <dev_type> 00 01 00`, byte 2 the
 request's own subheader channel: `08 00 FF 00 01 00` for the query and a command to a
 HomeBase itself). It is **not ciphertext**: an `int32le` code
-followed by 128 zero bytes. A T8170 standalone camera (fw 3.3.5.4) answers the query
-with the same code in **36 bytes** (32 zero bytes, subheader `08 02 FF 08 01 00`); the
-library takes both lengths (`RECEIPT_LENS`).
+followed by a 128-byte data area, zero on a HomeBase 3. A T8170 standalone camera (fw
+3.3.5.4) answers the query with the same code in **36 bytes** (32 zero bytes, subheader
+`08 02 FF 08 01 00`); the library takes both lengths (`RECEIPT_LENS`). The eufy app reads
+only the code and ignores the data area, whatever it holds **[declared, app]**.
 
 | code | seen for |
 |---|---|
@@ -114,8 +115,9 @@ that serves reads, and do not resend into a stall — each resend queues again.
 
 **In the library** (`decode_command_receipt` in `p2p/messages.py`, `p2p/session/`):
 
-- A frame on channel 0 that is GCM-tagged, 132 (or 36) bytes long and zero after its
-  first four bytes is taken as a receipt before any decrypt attempt. On an RSA session
+- A frame on channel 0 that is GCM-tagged and 132 (or 36) bytes long is taken as a
+  receipt before any decrypt attempt, its code the `int32le` at bytes 0..3 whatever the
+  bytes after it, as the eufy app reads every channel-0 result. On an RSA session
   the result is the first channel-0 frame of the request's type after the send, 4 to
   132 bytes, its `int32le` code read in clear at bytes 0..3 whatever its encryption
   type and the bytes after the code (`decode_command_result`;

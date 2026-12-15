@@ -595,7 +595,9 @@ def test_decode_ecb_scalar_result() -> None:
         (0x04E7, FrameCipher.GCM, bytes(132), 0),  # a command-id frame's receipt
         (FrameType.CMD_TRANSFER, FrameCipher.ECB, bytes(132), None),
         (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(131), None),
-        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(131) + b"\x01", None),  # ciphertext
+        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(133), None),
+        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(35), None),
+        (FrameType.CMD_TRANSFER, FrameCipher.GCM, bytes(131) + b"\x01", 0),  # filled data area
         (
             FrameType.CMD_TRANSFER,
             FrameCipher.GCM,
@@ -606,14 +608,14 @@ def test_decode_ecb_scalar_result() -> None:
             FrameType.CMD_TRANSFER,
             FrameCipher.GCM,
             bytes.fromhex("94ffffff") + bytes(31) + b"\x01",
-            None,
-        ),  # 36-byte with non-zero trailing
+            -108,
+        ),  # 36-byte, the data area filled at its end
         (
-            FrameType.CMD_TRANSFER,
+            FrameType.DOORBELL_PAYLOAD,
             FrameCipher.GCM,
-            bytes.fromhex("94ffffff") + b"\x01" + bytes(31),
-            None,
-        ),  # 36-byte with non-zero trailing
+            struct.pack("<i", 1) + bytes(range(1, 33)),
+            1,
+        ),  # 36-byte, the data area filled throughout
     ],
 )
 def test_decode_command_receipt(ftype: int, cipher: int, payload: bytes, code: int | None) -> None:

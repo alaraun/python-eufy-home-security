@@ -105,10 +105,10 @@ MAX_IMAGE_BYTES = 1024 * 1024
 _MAX_IMAGE_B64_LEN = (MAX_IMAGE_BYTES + 2) // 3 * 4
 _URLSAFE_TO_STD = str.maketrans("-_", "+/")
 
-#: A command receipt's body length on a HomeBase 3: ``int32le code`` + 128 zero bytes;
-#: also the longest channel-0 reply read as a command result.
+#: A command receipt's body length on a HomeBase 3: ``int32le code`` + a 128-byte data
+#: area (zero there); also the longest channel-0 reply read as a command result.
 RECEIPT_LEN = 132
-#: The same receipt from a T8170 standalone camera: ``int32le code`` + 32 zero bytes.
+#: The same receipt from a standalone camera (a T8170): ``int32le code`` + 32 bytes.
 STANDALONE_RECEIPT_LEN = 36
 RECEIPT_LENS = frozenset({RECEIPT_LEN, STANDALONE_RECEIPT_LEN})
 #: Receipt code: the station took the frame off its channel-0 queue (not "applied").
@@ -831,13 +831,14 @@ def decode_command_receipt(frame: Frame) -> int | None:
     The station answers every GCM frame it takes from channel 0 (a ``0x0546``
     command, the ``0x044F`` parameter query, a command-id frame) with one frame of
     the request's own type on channel 0: GCM-tagged but **not ciphertext**, an
-    ``int32le`` code followed by zero bytes, :data:`RECEIPT_LENS` long (128 zero bytes
-    on a HomeBase 3, 32 on a standalone T8170). Check for it before any decrypt
-    attempt. It carries no command id, and the channel is the caller's to check. An
-    RSA session reads its replies with :func:`decode_command_result`.
+    ``int32le`` code followed by a data area, :data:`RECEIPT_LENS` long. The data area
+    is ignored, as the eufy app reads every channel-0 result: zero on a HomeBase 3 and
+    a T8170, not on every camera. It carries no command id, and the channel is the
+    caller's to check: only a channel-0 frame is a receipt. An RSA session reads its
+    replies with :func:`decode_command_result`.
     """
     payload = frame.payload
-    if frame.cipher != FrameCipher.GCM or len(payload) not in RECEIPT_LENS or any(payload[4:]):
+    if frame.cipher != FrameCipher.GCM or len(payload) not in RECEIPT_LENS:
         return None
     return int(struct.unpack_from("<i", payload, 0)[0])
 

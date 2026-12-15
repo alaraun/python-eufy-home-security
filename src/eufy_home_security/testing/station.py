@@ -778,8 +778,9 @@ class FakeStation:
     The code stays clear at ``payload[0:4]``; the zero bytes after it go under the key
     the type names (1 the static key, 2 the session's key; whole blocks only)."""
     answer_tail: bytes | None = None
-    """The bytes after an RSA station's result code when set, whatever the encryption
-    type (a T8414 sends 128 that are not zero)."""
+    """The bytes after a result code when set: an RSA station's, whatever the encryption
+    type (a T8414 sends 128 that are not zero), and a GCM station's receipt (a camera
+    that fills its data area)."""
     answer_conn_init: bool = True
     answer_params: bool = True
     params_cipher: int = FrameCipher.GCM
@@ -2447,8 +2448,8 @@ class FakeStation:
     def send_receipt(
         self, ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
     ) -> None:
-        """A command receipt on channel 0: the request's frame type, ``int32le code`` + zeros,
-        GCM-tagged clear (an RSA session: :meth:`_result_body` under
+        """A command receipt on channel 0: the request's frame type, ``int32le code`` +
+        :attr:`answer_tail` or zeros, GCM-tagged clear (an RSA session: :meth:`_result_body` under
         :attr:`answer_encryption`, clear by default). Subheader byte 2 is ``dev_type``,
         else :attr:`receipt_channel`, else the last request's subheader channel, as a
         HomeBase 3 echoes it."""
@@ -2456,7 +2457,8 @@ class FakeStation:
             dev_type = (
                 self._request_channel if self.receipt_channel is None else self.receipt_channel
             )
-        body = struct.pack("<i", code) + bytes(self.receipt_len - 4)
+        tail = bytes(self.receipt_len - 4) if self.answer_tail is None else self.answer_tail
+        body = struct.pack("<i", code) + tail
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:
             if self.answer_encryption is not None:
