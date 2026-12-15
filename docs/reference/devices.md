@@ -475,7 +475,7 @@ Models whose raw battery value reads as a voltage (`SubDeviceState.battery_volta
 
 | model | param | voltage | window | support | source |
 |---|---|---|---|---|---|
-| T8910 | 1101 | 0 V + 0.1 V per unit | 2.6..3.4 V | reported | six multimeter observations on five T8910 motion sensors fw 2.0.1.1 behind HomeBase 2, including a battery replacement on the same sensor with raw 1101 advancing from 30 to 32 (consistent with 100 mV per raw unit; exact quantisation and low-voltage behaviour are not established; 2.6-3.4 V is a conservative library window) |
+| T8910 | 1101 | 0 V + 0.1 V per unit | 2.6..3.4 V | reported | six multimeter observations on T8910 motion sensors fw 2.0.1.1 behind HomeBase 2, including a battery replacement on the same sensor with raw 1101 advancing from 30 to 32 (consistent with 100 mV per raw unit; exact quantisation and low-voltage behaviour are not established; 2.6-3.4 V is a conservative library window) |
 | T8970 | 1101 | 2.56 V + 0.01 V per unit | 2.6..3.4 V | reported | multimeter readings against param 1101 on two T8970 sirens fw 2.0.6.2 behind a HomeBase 2 (T8010) fw 3.4.2.6h with CR123A lithium cells, four points within 8 mV (issue #284) (the eufy app reads 1101 as a raw value and shows no voltage; the window 2.6-3.4 V is the library's) |
 
 ## Station configuration

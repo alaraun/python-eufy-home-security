@@ -48,7 +48,7 @@ BATTERY_VOLTAGE_SCALES: Final[Mapping[str, BatteryVoltageScale]] = MappingProxyT
             max_mv=3400,
             evidence=Evidence(
                 Support.REPORTED,
-                "six multimeter observations on five T8910 motion sensors "
+                "six multimeter observations on T8910 motion sensors "
                 "fw 2.0.1.1 behind HomeBase 2, including a battery replacement "
                 "on the same sensor with raw 1101 advancing from 30 to 32",
                 "consistent with 100 mV per raw unit; exact quantisation "

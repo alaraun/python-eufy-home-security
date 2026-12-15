@@ -26,6 +26,8 @@ from eufy_home_security.models import PARAM_DETECTED_EVENTS, PARAM_RECORDED_EVEN
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.messages import STANDALONE_RECEIPT_LEN
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
+from eufy_home_security.p2p.session.param_state import ParamOrigin
+from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station, StationState, SubDeviceState
 from eufy_home_security.station.activity import StationActivity, motion_activity_support
 from eufy_home_security.testing import SYNTHETIC, FakeStation
@@ -774,14 +776,45 @@ async def test_motion_activity_uses_existing_parameter_reads() -> None:
         assert events[0].device_sn == PIR_SENSOR
         assert events[0].event_time_ms == PIR_BASELINE + 5000
 
-        # Same advance through a notify and a cloud refresh: no duplicate.
-        session.apply_reported_params(35, {1605: str(PIR_BASELINE + 5000)})
+        async def notify(timestamp: int, *, status_list: bool) -> None:
+            key = (35, 1605)
+            before = session.param_time(key)
+            if status_list:
+                fake.send_json(
+                    FrameType.NOTIFY_PAYLOAD,
+                    {
+                        "cmd": 1829,
+                        "payload": {"params": [{"param_type": 1605, "param_value": timestamp}]},
+                    },
+                    device_channel=35,
+                )
+            else:
+                fake.send_json(
+                    FrameType.NOTIFY_PAYLOAD,
+                    {"cmd": 1605, "payload": {"type": "updateCameraInfo", "value": timestamp}},
+                    device_channel=35,
+                )
+            async with asyncio.timeout(5):
+                while (
+                    session.param_time(key) == before
+                    or session.param_origins.get(key) is not ParamOrigin.NOTIFY
+                    or session.params.get(key) != str(timestamp)
+                ):
+                    await asyncio.sleep(0.01)
+
+        # Same advance through an actual parameter notify and cloud refresh: no duplicate.
+        await notify(PIR_BASELINE + 5000, status_list=True)
         assert session.ingest_cloud_params(35, [(1605, str(PIR_BASELINE + 5000), time())]) == 1
         assert len([e for e in emitted if isinstance(e, MotionActivity)]) == 1
 
         # A later cloud reading and then a later notify each emit once.
         assert session.ingest_cloud_params(35, [(1605, str(PIR_BASELINE + 10000), time())]) == 1
-        session.apply_reported_params(35, {1605: str(PIR_BASELINE + 15000)})
+        await notify(PIR_BASELINE + 15000, status_list=False)
+        assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
+            PIR_BASELINE + 5000,
+            PIR_BASELINE + 10000,
+            PIR_BASELINE + 15000,
+        ]
         fake.params[35][1605] = str(PIR_BASELINE + 15000)
         await station.async_update()
         assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
