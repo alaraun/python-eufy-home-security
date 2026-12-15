@@ -1,9 +1,16 @@
 """Camera counter and motion timestamp observations; no additional I/O.
 
 A rising counter emits one aggregate observation (with its delta), not one event
-per counted item. First usable values and reconnects establish baselines.
-Missing counter values rebaseline counters; missing or backward PIR times do not
-replace a motion baseline. SecurityEvent pushes are separate.
+per counted item. First positive values, reconnects and missing values rebaseline.
+Zero holds an established positive baseline until the next positive reading.
+A lower recovery is treated as a reset to zero; an initial zero never establishes
+a baseline.
+SecurityEvent pushes are separate and never generate counted-events observations.
+
+Motion activity observes advances in reported PIR timestamps. The first usable
+reading after startup or reconnect establishes a baseline; missing, zero and
+backward timestamps do not replace it. Reports from different origins share
+the same baseline.
 """
 
 from __future__ import annotations
@@ -20,6 +27,23 @@ from ..events import DetectedEventsCounted, MotionActivity, RecordedEventsCounte
 
 if TYPE_CHECKING:
     from . import StationState
+
+
+_Baseline = tuple[int, bool] | None
+
+
+def _step(old: _Baseline, new: int | None) -> tuple[_Baseline, int]:
+    """Return the next baseline and observed rise for one counter."""
+    if new is None:
+        return None, 0
+    if new == 0:
+        return (None if old is None else (old[0], True)), 0
+    if old is None:
+        return (new, False), 0
+    value, held = old
+    if held and new < value:
+        return (new, False), new
+    return (new, False), max(new - value, 0)
 
 
 def motion_activity_support(product_code: str | None) -> Evidence:
@@ -50,7 +74,7 @@ class StationActivity:
     ) -> None:
         self._station = station
         self._emit = emit
-        self._previous: dict[str, tuple[int | None, int | None]] = {}
+        self._previous: dict[str, tuple[_Baseline, _Baseline]] = {}
         self._previous_motion: dict[str, int] = {}
         self._motion_since = time()
         self._closed = False
@@ -74,7 +98,7 @@ class StationActivity:
         """
         if self._closed:
             return
-        next_values: dict[str, tuple[int | None, int | None]] = {}
+        next_values: dict[str, tuple[_Baseline, _Baseline]] = {}
         next_motion: dict[str, int] = {}
         now = datetime.now(UTC)
         for device in state.devices.values():
@@ -111,36 +135,25 @@ class StationActivity:
             # may still report 1192/1193 and should not be excluded.
             if model is not None and not model.has_camera:
                 continue
-            current = (device.detected_events, device.recorded_events)
-            previous = self._previous.get(serial)
-            next_values[serial] = current
-            if previous is None:
-                continue  # first sighting after startup or reconnection
-            detected_old, recorded_old = previous
-            detected_new, recorded_new = current
-            if (
-                detected_old is not None
-                and detected_new is not None
-                and detected_new > detected_old
-            ):
+            detected_old, recorded_old = self._previous.get(serial, (None, None))
+            detected_base, detected_delta = _step(detected_old, device.detected_events)
+            recorded_base, recorded_delta = _step(recorded_old, device.recorded_events)
+            next_values[serial] = (detected_base, recorded_base)
+            if detected_delta:
                 self._emit(
                     DetectedEventsCounted(
                         station_sn=self._station.serial,
                         device_sn=serial,
-                        count=detected_new - detected_old,
+                        count=detected_delta,
                         observed_at=now,
                     )
                 )
-            if (
-                recorded_old is not None
-                and recorded_new is not None
-                and recorded_new > recorded_old
-            ):
+            if recorded_delta:
                 self._emit(
                     RecordedEventsCounted(
                         station_sn=self._station.serial,
                         device_sn=serial,
-                        count=recorded_new - recorded_old,
+                        count=recorded_delta,
                         observed_at=now,
                     )
                 )

@@ -6,18 +6,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from eufy_home_security import EufySecurity, redact_serial
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.api import _SessionExpiredError
-from eufy_home_security.cloud.models import CAMERA_INFO_PARAM, CipherRecord
+from eufy_home_security.cloud.models import CAMERA_INFO_PARAM, CipherRecord, CloudDevice
 from eufy_home_security.diagnostics import (
     HOUSE,
     INVITES,
     SECURITY_DEVICES,
     SECURITY_STATIONS,
     AccountReport,
+    _owner_id,
     async_account_report,
     house_source,
 )
@@ -437,3 +439,46 @@ async def test_a_session_another_client_took_over_stops_the_report() -> None:
     assert report.stopped.startswith(SessionReplacedError.__name__)
     assert cloud.calls == ["client_country"]
     assert all(r.error is not None and r.error.startswith("not asked") for r in report.listings)
+
+
+_OWN = "own-user"
+_ADMIN = "owner-user"
+_SHARED = {"admin_user_id": _ADMIN, "member_type": 1, "member_user_id": _OWN}
+_OWN_KEY = {**_SHARED, "member_type": 2}
+_SHARED_2 = {**_SHARED, "admin_user_id": "second-owner"}
+
+
+def _entry(member: dict[str, Any] | None) -> CloudDevice:
+    data: dict[str, Any] = {"device_sn": SYNTHETIC.station_sn, "device_type": 18}
+    if member is not None:
+        data["member"] = member
+    return CloudDevice.from_api(data)
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        ([], None),
+        ([None], _OWN),
+        ([_SHARED], _ADMIN),
+        ([None, _SHARED], _ADMIN),
+        ([_SHARED, None], _ADMIN),
+        ([_SHARED, {}], _ADMIN),
+        ([_OWN_KEY, None], _OWN),
+        ([_SHARED, _SHARED_2], _ADMIN),
+    ],
+    ids=[
+        "none",
+        "own",
+        "shared",
+        "own-then-shared",
+        "shared-then-own",
+        "shared-then-empty",
+        "own-key",
+        "two-owners",
+    ],
+)
+def test_the_report_sweeps_the_table_of_the_first_entry_naming_another_owner(
+    members: list[dict[str, Any] | None], expected: str | None
+) -> None:
+    assert _owner_id([_entry(m) for m in members], _OWN) == expected
