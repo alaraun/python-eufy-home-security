@@ -496,3 +496,33 @@ def test_zero_counters_do_not_establish_baselines() -> None:
         (DetectedEventsCounted, 1),
         (RecordedEventsCounted, 1),
     ]
+
+
+@pytest.mark.parametrize(
+    ("readings", "expected"),
+    [
+        ([(100, 50), (0, 0), (100, 50)], []),
+        ([(100, 50), (0, 0), (103, 52)], [3, 2]),
+        ([(100, 50), (0, 0), (0, 0), (103, 52)], [3, 2]),
+        ([(100, 50), (0, 0), (1, 1)], [1, 1]),
+    ],
+)
+def test_zero_dip_preserves_activity(readings: list[tuple[int, int]], expected: list[int]) -> None:
+    emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+    for detected, recorded in readings:
+        activity.observe(state(detected, recorded))
+    assert [event.count for event in emitted] == expected
+
+
+def test_reconnect_with_repeated_zeros_rebaselines() -> None:
+    emitted: list[DetectedEventsCounted | RecordedEventsCounted] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity.observe(state(100, 50))
+    activity.reopen()
+    activity.observe(state(0, 0))
+    activity.observe(state(0, 0))
+    activity.observe(state(103, 52))
+    assert emitted == []
+    activity.observe(state(104, 53))
+    assert [event.count for event in emitted] == [1, 1]

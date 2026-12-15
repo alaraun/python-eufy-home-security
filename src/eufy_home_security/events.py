@@ -1666,8 +1666,10 @@ class DetectedEventsCounted:
     Counter 1192 includes triggers the camera subsequently discards, so this is
     NOT an accepted or classified detection. A delta of N emits one event with
     ``count=N``, not N individually timestamped events. ``observed_at`` is
-    the host observation time, not the actual trigger time. First readings,
-    unavailable counters, offline devices and resets do not emit events.
+    the host observation time, not the actual trigger time. First positive readings after startup or loss of a baseline emit nothing.
+    Zero holds a previous positive baseline; recovery reports the difference,
+    or the new count if below the held baseline. Initial zero-to-positive
+    transitions are not counted.
     """
 
     station_sn: str
@@ -1683,8 +1685,10 @@ class RecordedEventsCounted:
     A delta of N emits one event with ``count=N``, not N individually
     timestamped recording events. ``observed_at`` is the host observation
     time. This is not proof that media has finished recording or is available
-    for playback. First readings, unavailable counters, offline devices and
-    resets do not emit events.
+    for playback. First positive readings after startup or loss of a baseline emit nothing.
+    Zero holds a previous positive baseline; recovery reports the difference,
+    or the new count if below the held baseline. Initial zero-to-positive
+    transitions are not counted.
     """
 
     station_sn: str
