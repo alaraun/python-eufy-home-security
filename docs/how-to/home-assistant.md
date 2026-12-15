@@ -2908,13 +2908,18 @@ that does not keeps the cut.
   back from today: an `until` before the window lists nothing, a day after today lists
   from today. Size `days` to reach the chosen day (`(today - until).days + n`).
 - **Slow pages:** `timeout` bounds each history query (None:
-  `p2p.session.HISTORY_QUERY_TIMEOUT`, 15 s). An idle HomeBase 3 answers a query of
-  50 rows in 0.5-3 s (median 0.7 s); a busy one takes several seconds and sometimes
-  leaves a query unanswered that it answers when asked again. So a listing asks an
-  unanswered page once more with the same cursor (logged at INFO), and a late answer
-  to the first query is taken too; `DeviceTimeoutError` follows only when the second
-  query times out as well, so one page may take up to twice `timeout`. A single
-  `async_history_record` lookup is not resent.
+  `p2p.session.HISTORY_QUERY_TIMEOUT`, 15 s). An idle HomeBase 3 answers a query of 50
+  rows in 0.5-3 s (median 0.7 s); a busy one takes several seconds and sometimes leaves
+  a query unanswered that it answers when asked again. So a listing asks an unanswered
+  page once more with the same cursor (logged at INFO), and a late answer to the first
+  query is taken too; `DeviceTimeoutError` follows only when the second query times out
+  as well, so one page may take up to twice `timeout`. A single `async_history_record`
+  lookup is not resent. Listings of one station started together with the same `timeout`
+  (camera cards loading at once) share one walk of each day, each query under that
+  bound; listings one after another each walk it, as the eufy app's screens do; nothing
+  is cached in the library (see
+  [commands.md](../protocol/commands.md#event-database-1306-verified), *Shared day
+  walks*).
 - `HistoryRecord` carries what a media browser needs: `video_path` (the validated
   recording path: a `/zx/…/….zxvideo` path, or a HomeBase 2 camera's `.dat` file; else
   None), `started_at`/`ended_at` (aware, in the row's own UTC

@@ -657,6 +657,30 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   named. `before=<record_id>` pages from that row in its day: the day the id carries,
   else `before_day` (a HomeBase 2's sequential ids carry none). Under 10017 the day is
   then paged from its newest row and the rows from that id up are left out.
+- **Shared day walks [declared: app].** The app fetches a station day one fetch at a
+  time per station and day: a request for a day whose fetch has not had its first page
+  yet, and began less than 8 s ago, is dropped in favour of the running one; a request
+  after that starts the fetch over; nothing keeps a fetched day from being fetched again
+  (its screens ask on every open, the newest day always anew). The library does the same
+  per station session for every request that walks days (`async_list_history`,
+  `async_list_history_by_day` and what calls them: recording listings and pages, a
+  detection's recording match, `async_camera_image`'s day scan; 10011 and 10017 alike):
+  a request for a day whose walk of the same pages (the same verb, page size,
+  `device_info`, under 10011 start cursor, and `timeout`) waits for its first page, less
+  than `HISTORY_JOIN_WINDOW` (8 s) after it began, reads that walk's pages instead of
+  sending its own. A later request walks the day again and the running walk goes on for
+  its readers (the app cancels it; the library cannot take the pages from callers
+  already reading them). The app's other form, an unconditional restart for the newest
+  day, has no counterpart: a joiner before the first page gets the same answer a restart
+  would. The walk asks a page when its furthest reader needs it, so each reader still
+  stops at its own `count` or `stop`; a request with another `timeout` walks on its own,
+  so each request's queries run under its own bound; the walk's error
+  (`DeviceTimeoutError`) is raised to every reader, and the next request walks again; a
+  cancelled reader leaves the walk to the others, and the last one leaving cancels the
+  page still asked. So listings started together (camera cards loading at once) cost one
+  walk per day; listings one after another cost a walk each, as the app's camera screens
+  do. A lookup by `ref` and `async_history_record` ask one page by an id or time cursor,
+  not a day walk, and are not shared.
 - **Every page carries other tables** in `data` next to the `history_record_info`
   wrapper: the AI crops, relations and head positions of that page's records, and the
   whole `person_basic_info`, `face_feature_info` and `reid_feature_info` libraries
