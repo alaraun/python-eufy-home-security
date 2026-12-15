@@ -1709,7 +1709,7 @@ played the response.
 
 ## T8910 motion sensor operations
 
-**[Reported by a contributor, T8910 fw 2.0.1.1 behind HomeBase 2]**
+**[Declared: eufy app command forms; reported by a contributor on T8910 fw 2.0.1.1 behind HomeBase 2]**
 
 | Operation | Wire form | Confirmation |
 |---|---|---|
