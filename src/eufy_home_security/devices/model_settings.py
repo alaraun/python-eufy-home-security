@@ -92,6 +92,7 @@ __all__ = [
     "bundled_td_version",
     "canonical_code",
     "declares_battery",
+    "declares_motion_test",
     "decode_object",
     "derived_form",
     "json_frame_text",
@@ -1744,6 +1745,12 @@ STANDALONE_CONTEXT: Final = "standalone"
 """The context name of a device that is its own station (``parent_sn`` = its serial)."""
 
 
+def declares_motion_test(product_code: str | None) -> bool:
+    """Whether both walk-test actions are declared in the bundled model data."""
+    code = canonical_code(product_code)
+    return code is not None and _load(code).motion_test
+
+
 def settings_of(
     product_code: str, connect: ConnectType | None = None, *, standalone: bool = False
 ) -> Mapping[str, Setting]:
@@ -1995,6 +2002,7 @@ class _Model:
     sd_status: SdStatusGroups | None = None
     lock: LockStateRead | None = None
     garage: GarageParams | None = None
+    motion_test: bool = False
     contexts: Mapping[str | None, Mapping[str, Setting]] = field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -2025,6 +2033,9 @@ def _load(code: str) -> _Model:
         )
         lock = None if "lock" not in data else _lock_of(data["lock"])
         garage = None if "garage" not in data else _garage_of(data["garage"])
+        motion_test = data.get("motion_test", False)
+        if type(motion_test) is not bool:
+            raise TypeError("motion_test is not a bool")
     except (KeyError, TypeError, ValueError) as err:
         raise ModelDataError(f"{name}: {err}") from err
     return _Model(
@@ -2034,6 +2045,7 @@ def _load(code: str) -> _Model:
         sd_status,
         lock,
         garage,
+        motion_test,
         MappingProxyType(contexts),
     )
 

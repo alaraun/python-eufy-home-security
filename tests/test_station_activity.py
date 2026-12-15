@@ -11,7 +11,6 @@ from time import time
 import pytest
 
 from eufy_home_security.cloud.models import CloudDevice
-from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.support import Evidence, Support
 from eufy_home_security.devices.types import model_for_serial
 from eufy_home_security.events import (
@@ -40,7 +39,7 @@ class FakeActivityStation:
 
     def motion_activity_support(self, device_sn: str) -> Evidence:
         model = model_for_serial(device_sn)
-        return motion_activity_support(None if model is None else model.model, ConnectType.HB2)
+        return motion_activity_support(None if model is None else model.model)
 
 
 def counter_observer(
@@ -518,10 +517,19 @@ def observe_pir(activity: StationActivity, snapshot: StationState) -> None:
     activity.observe(snapshot, pir_report_times={0: time()})
 
 
-def test_motion_activity_support_is_scoped() -> None:
-    assert motion_activity_support("T8910", ConnectType.HB2).support is Support.REPORTED
-    assert motion_activity_support("T8910", ConnectType.HB3).support is Support.UNKNOWN
-    assert motion_activity_support("T8113", ConnectType.HB2).support is Support.UNKNOWN
+@pytest.mark.parametrize(
+    ("code", "support"),
+    [
+        ("T8910", Support.DECLARED),
+        ("T90M0", Support.DECLARED),
+        ("T8113", Support.UNKNOWN),
+        (None, Support.UNKNOWN),
+    ],
+)
+def test_motion_activity_support_follows_the_generated_property(
+    code: str | None, support: Support
+) -> None:
+    assert motion_activity_support(code).support is support
 
 
 def test_motion_activity_emits_only_for_advancing_timestamp() -> None:
@@ -543,41 +551,73 @@ def test_motion_activity_emits_only_for_advancing_timestamp() -> None:
     assert event.observed_at.tzinfo is UTC
 
 
-def test_motion_activity_rebaselines_missing_offline_and_backward_values() -> None:
+def test_motion_activity_preserves_baseline_on_invalid_or_backward_values() -> None:
     emitted: list[Event] = []
     activity = StationActivity(FakeActivityStation(), emitted.append)
 
+    for invalid in (0, None):
+        observe_pir(activity, pir_state(invalid))
     observe_pir(activity, pir_state(PIR_BASELINE + 5000))
-    observe_pir(activity, pir_state(PIR_BASELINE))
-    observe_pir(activity, pir_state(None))
+    assert emitted == []
+    for invalid in (PIR_BASELINE, 0, None):
+        observe_pir(activity, pir_state(invalid))
+        observe_pir(activity, pir_state(PIR_BASELINE + 5000))
+        assert emitted == []
+    activity.observe(pir_state(PIR_BASELINE + 10000))  # no fresh report
     observe_pir(activity, pir_state(PIR_BASELINE + 10000))
-    observe_pir(activity, pir_state(PIR_BASELINE + 15000, online=False))
+    assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
+        PIR_BASELINE + 10000
+    ]
+
+
+def test_motion_activity_rebaselines_after_offline_or_missing_device() -> None:
+    emitted: list[Event] = []
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+    observe_pir(activity, pir_state(PIR_BASELINE))
+    observe_pir(activity, pir_state(PIR_BASELINE + 5000, online=False))
+    observe_pir(activity, pir_state(PIR_BASELINE + 10000))
+    assert emitted == []
+    activity.observe(replace(pir_state(None), devices={}))
+    observe_pir(activity, pir_state(PIR_BASELINE + 15000))
+    assert emitted == []
     observe_pir(activity, pir_state(PIR_BASELINE + 20000))
+    assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
+        PIR_BASELINE + 20000
+    ]
 
+
+def test_motion_activity_reconnect_ignores_old_cached_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emitted: list[Event] = []
+    clock = 100.0
+    monkeypatch.setattr("eufy_home_security.station.activity.time", lambda: clock)
+    activity = StationActivity(FakeActivityStation(), emitted.append)
+    activity.observe(pir_state(PIR_BASELINE), pir_report_times={0: 101.0})
+    clock = 110.0
+    activity.reopen()
+    # A cached report from after construction but before reconnect must not
+    # become the new baseline. An advance on the first fresh report is silent.
+    activity.observe(pir_state(PIR_BASELINE), pir_report_times={0: 105.0})
+    activity.observe(pir_state(PIR_BASELINE + 5000), pir_report_times={0: 111.0})
     assert emitted == []
+    activity.observe(pir_state(PIR_BASELINE + 10000), pir_report_times={0: 112.0})
+    assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
+        PIR_BASELINE + 10000
+    ]
 
-    observe_pir(activity, pir_state(PIR_BASELINE + 25000))
-    assert len(emitted) == 1
 
-
-def test_motion_activity_reconnect_ignores_old_cached_reports() -> None:
+def test_motion_activity_reconnect_clears_previous_baseline() -> None:
     emitted: list[Event] = []
     activity = StationActivity(FakeActivityStation(), emitted.append)
-
     observe_pir(activity, pir_state(PIR_BASELINE))
-
     activity.reopen()
-
-    activity.observe(
-        pir_state(PIR_BASELINE),
-        pir_report_times={0: time() - 60},
-    )
-
     observe_pir(activity, pir_state(PIR_BASELINE + 5000))
     assert emitted == []
-
     observe_pir(activity, pir_state(PIR_BASELINE + 10000))
-    assert len(emitted) == 1
+    assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
+        PIR_BASELINE + 10000
+    ]
 
 
 def test_motion_activity_excludes_unsupported_models() -> None:
@@ -632,7 +672,7 @@ async def test_motion_activity_uses_existing_parameter_reads() -> None:
         serial=STATION,
         params={
             255: {1216: "Synthetic HomeBase"},
-            35: {1131: "1", 1605: str(PIR_BASELINE)},
+            35: {1131: "1"},
         },
     )
     await fake.start()
@@ -665,9 +705,12 @@ async def test_motion_activity_uses_existing_parameter_reads() -> None:
     station.subscribe(emitted.append)
 
     try:
-        assert station.motion_activity_support(PIR_SENSOR).support is Support.REPORTED
+        assert station.motion_activity_support(PIR_SENSOR).support is Support.DECLARED
 
         await station.async_update()
+        assert not any(isinstance(e, MotionActivity) for e in emitted)
+        # The first usable value may arrive via the cloud device list.
+        assert session.ingest_cloud_params(35, [(1605, str(PIR_BASELINE), None)]) == 1
         assert not any(isinstance(e, MotionActivity) for e in emitted)
 
         fake.params[35][1605] = str(PIR_BASELINE + 5000)
@@ -679,6 +722,22 @@ async def test_motion_activity_uses_existing_parameter_reads() -> None:
         assert len(events) == 1
         assert events[0].device_sn == PIR_SENSOR
         assert events[0].event_time_ms == PIR_BASELINE + 5000
+
+        # Same advance through a notify and a cloud refresh: no duplicate.
+        session.apply_reported_params(35, {1605: str(PIR_BASELINE + 5000)})
+        assert session.ingest_cloud_params(35, [(1605, str(PIR_BASELINE + 5000), time())]) == 1
+        assert len([e for e in emitted if isinstance(e, MotionActivity)]) == 1
+
+        # A later cloud reading and then a later notify each emit once.
+        assert session.ingest_cloud_params(35, [(1605, str(PIR_BASELINE + 10000), time())]) == 1
+        session.apply_reported_params(35, {1605: str(PIR_BASELINE + 15000)})
+        fake.params[35][1605] = str(PIR_BASELINE + 15000)
+        await station.async_update()
+        assert [e.event_time_ms for e in emitted if isinstance(e, MotionActivity)] == [
+            PIR_BASELINE + 5000,
+            PIR_BASELINE + 10000,
+            PIR_BASELINE + 15000,
+        ]
         assert fake.history_queries == []
 
     finally:

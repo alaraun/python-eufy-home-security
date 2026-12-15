@@ -1979,7 +1979,7 @@ class Station:
             channel: stamp
             for channel in state.devices
             if self.session.param_origins.get((channel, PARAM_PIR_EVENT_MS))
-            not in (ParamOrigin.CLOUD, ParamOrigin.LOCAL_WRITE)
+            is not ParamOrigin.LOCAL_WRITE
             and (stamp := self.session.param_time((channel, PARAM_PIR_EVENT_MS))) is not None
         }
         self._activity.observe(state, pir_report_times=pir_report_times)
@@ -2170,9 +2170,10 @@ class Station:
         name) emits :class:`~..events.StationStateChanged` once the station has a state;
         another firmware or second firmware in the record also emits
         :class:`~..events.DevicesChanged` naming this station in ``firmware``.
-        Only this station's own entry counts (a hub's paired devices report through the hub,
-        :meth:`update_sub_devices` takes their records); an entry of another serial changes
-        nothing.
+        Only this station's own entry counts (an entry of another serial changes nothing).
+        Paired devices normally report through the hub; after taking their records with
+        :meth:`update_sub_devices`, also admit their declared last-motion timestamps from
+        the device list, without merging their other cloud parameters.
 
         The record also sets the session's
         :attr:`~..p2p.session.StationSession.command_channel` (:func:`~.base.command_channel`).
@@ -2204,8 +2205,52 @@ class Station:
                 dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
             )
         self._on_dump_complete()
+        news += self._apply_paired_motion_reports(now)
         if refirmed:
             self._bus.emit(DevicesChanged(station_sn=self.serial, firmware=(self.serial,)))
+        return news
+
+    def _apply_paired_motion_reports(self, observed_at: float) -> int:
+        """File the paired sensors' reported last-motion times from this device list.
+
+        The occurrence timestamp itself orders these reports: a cloud copy can carry a
+        later occurrence even when its update_time predates a local read, or is absent.
+        Use the list's observation time as the freshness stamp for this parameter only,
+        so a fresh report can establish a new baseline after a reconnect. Do not replace
+        a usable held timestamp with an older or invalid one. The normal dump observer
+        deduplicates advances from every origin; no other child parameters are merged.
+        """
+        news = 0
+        by_channel = self._cloud_by_channel()
+        for child in self.sub_devices:
+            channel = child.channel
+            if (
+                channel is None
+                or channel == STATION_CHANNEL
+                or by_channel.get(channel) is not child
+                or self.motion_activity_support(child.device_sn).support is Support.UNKNOWN
+            ):
+                continue
+            values = [
+                value
+                for param in child.cloud_params
+                if param.param_id == PARAM_PIR_EVENT_MS
+                and (value := _epoch_ms_or_none(param.value)) is not None
+            ]
+            if not values:
+                continue
+            current = max(values)
+            key = (channel, PARAM_PIR_EVENT_MS)
+            held = _epoch_ms_or_none(self.session.params.get(key))
+            if held is not None and current < held:
+                continue
+            # A repeated fresh value may be the first reading after reconnect, but
+            # is not news and cannot emit another activity event.
+            accepted = self.session.ingest_cloud_params(
+                channel, [(PARAM_PIR_EVENT_MS, str(current), observed_at)]
+            )
+            if current != held:
+                news += accepted
         return news
 
     @property
@@ -3551,11 +3596,9 @@ class Station:
 
     def motion_activity_support(self, device_sn: str) -> Evidence:
         """Support for local motion timestamp observations. Sync, no I/O."""
-        if not self._is_paired(device_sn) or device_sn == self.serial:
+        if not self._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
-        return motion_activity_support(
-            self._product_code(device_sn), self._connect_type_of(device_sn)
-        )
+        return motion_activity_support(self._product_code(device_sn))
 
     def motion_test_mode_support(self, device_sn: str) -> Evidence:
         """Support for walk-test mode. Sync, no I/O."""
@@ -3570,30 +3613,13 @@ class Station:
     ) -> CommandOutcome:
         """Enter or exit walk-test mode with fresh work-mode confirmation.
 
-        Operation was tested in Disarmed, Home and Custom modes.
-        Neither guard mode nor React to motion is a prerequisite.
+        The timeout covers the send and confirmation together after the
+        motion-sensor operation lock is acquired. Neither guard mode nor
+        React to motion is a prerequisite.
         """
         return await self._motion_sensor.async_set_motion_test_mode(
             device_sn, enabled, timeout=timeout
         )
-
-    def status_led_support(self, device_sn: str) -> Evidence:
-        """Evidence for the motion sensor LED, separate from generated settings."""
-        return self._motion_sensor.status_led_support(device_sn)
-
-    def status_led(self, device_sn: str) -> bool | None:
-        """Last locally reported motion sensor LED state; None when unknown."""
-        return self._motion_sensor.status_led(device_sn)
-
-    async def async_set_status_led(
-        self, device_sn: str, enabled: bool, *, timeout: float = 15.0
-    ) -> CommandOutcome:
-        """Explicit motion sensor LED write with independent read-back.
-
-        This contributor-reported operation is not a vendor-declared setting.
-        Consumers must respect its evidence grade.
-        """
-        return await self._motion_sensor.async_set_status_led(device_sn, enabled, timeout=timeout)
 
     def config_support(self, feature: StationFeature) -> Evidence:
         """How well the station configuration ``feature`` is supported on this station:

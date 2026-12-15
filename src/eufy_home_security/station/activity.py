@@ -1,8 +1,9 @@
 """Camera counter and motion timestamp observations; no additional I/O.
 
 A rising counter emits one aggregate observation (with its delta), not one event
-per counted item. First usable values, reconnects and missing values rebaseline.
-SecurityEvent pushes are separate and never generate counted-events observations.
+per counted item. First usable values and reconnects establish baselines.
+Missing counter values rebaseline counters; missing or backward PIR times do not
+replace a motion baseline. SecurityEvent pushes are separate.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from datetime import UTC, datetime
 from time import time
 from typing import TYPE_CHECKING, Protocol
 
-from ..devices.recipes import ConnectType
+from ..devices.model_settings import settings_of
 from ..devices.support import Evidence, Support
 from ..devices.types import model_for_serial
 from ..events import DetectedEventsCounted, MotionActivity, RecordedEventsCounted
@@ -21,18 +22,15 @@ if TYPE_CHECKING:
     from . import StationState
 
 
-def motion_activity_support(product_code: str | None, connect: ConnectType) -> Evidence:
-    """Evidence for observing a model's last PIR timestamp locally."""
-    if product_code == "T8910" and connect is ConnectType.HB2:
+def motion_activity_support(product_code: str | None) -> Evidence:
+    """Support for observing the last-motion property declared by the eufy app."""
+    if "sensor_motion_trigger_time" in settings_of(product_code or ""):
         return Evidence(
-            Support.REPORTED,
-            "contributor observed advancing param 1605 on T8910 behind HomeBase 2",
-            "local parameter reads, not unsolicited motion pushes",
+            Support.DECLARED,
+            "eufy app declares sensor_motion_trigger_time",
+            "library observes advances of the reported timestamp",
         )
-    return Evidence(
-        Support.UNKNOWN,
-        "no motion timestamp activity observation recorded for this combination",
-    )
+    return Evidence(Support.UNKNOWN, "model does not declare sensor_motion_trigger_time")
 
 
 class ActivityStation(Protocol):
@@ -83,6 +81,9 @@ class StationActivity:
             serial = device.serial
             if serial is None or device.online is False:
                 continue
+            previous_motion = self._previous_motion.get(serial)
+            if previous_motion is not None:
+                next_motion[serial] = previous_motion
             if pir_report_times is not None:
                 reported_at = pir_report_times.get(device.channel)
                 current_motion = device.pir_event_ms
@@ -90,11 +91,12 @@ class StationActivity:
                     reported_at is not None
                     and reported_at >= self._motion_since
                     and current_motion is not None
+                    and current_motion > 0
+                    and (previous_motion is None or current_motion > previous_motion)
                     and self._station.motion_activity_support(serial).support is not Support.UNKNOWN
                 ):
                     next_motion[serial] = current_motion
-                    previous_motion = self._previous_motion.get(serial)
-                    if previous_motion is not None and current_motion > previous_motion:
+                    if previous_motion is not None:
                         self._emit(
                             MotionActivity(
                                 station_sn=self._station.serial,
@@ -142,7 +144,8 @@ class StationActivity:
                         observed_at=now,
                     )
                 )
-        # A missing/offline device or missing counter never causes a false delta.
+        # A missing/offline device rebaselines on its return. Invalid motion values
+        # on a present, eligible device leave its last usable baseline intact.
         self._previous = next_values
         self._previous_motion = next_motion
 

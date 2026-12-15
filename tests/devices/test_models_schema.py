@@ -408,7 +408,7 @@ def test_model_file_matches_the_schema(code: str) -> None:
     assert path.is_file()
     text = path.read_text(encoding="utf-8")
     doc = json.loads(text, object_pairs_hook=dict)
-    optional = {"battery", "sd_status_groups", "lock", "garage"}
+    optional = {"battery", "sd_status_groups", "lock", "garage", "motion_test"}
     assert set(doc) - optional == {"schema_version", "product_code", "source", "settings"}
     assert doc["schema_version"] == 3
     assert doc["product_code"] == code
@@ -446,6 +446,8 @@ def test_model_file_matches_the_schema(code: str) -> None:
         _check_lock(doc["lock"], settings)
     if "garage" in doc:
         _check_garage(doc["garage"], settings)
+    if "motion_test" in doc:
+        assert doc["motion_test"] is True
     assert text == codec.dump(doc)
     assert [s for s in _strings(doc) if SERIAL.search(s)] == []
 

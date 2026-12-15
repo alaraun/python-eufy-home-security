@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from eufy_home_security.devices import model_settings
+from eufy_home_security.devices.battery_voltage import battery_voltage_scale
 from eufy_home_security.devices.model_settings import (
     BATTERY_PROPERTY,
     DEFAULT_BATTERY_READS,
@@ -105,20 +106,27 @@ def test_a_file_declaring_no_battery_value_has_no_level(data_root: Path, battery
     assert battery_level("T0001", {1101: "49", 6001: "40"}) is None
 
 
-def _declares_battery_value(code: str) -> bool:
-    """Whether the bundled file of ``code`` lists ``battery_value``, read from the JSON."""
+def _declared_battery_params(code: str) -> tuple[int, ...]:
+    """The percentage reads declared in the bundled model before voltage conversion."""
     root = importlib.resources.files("eufy_home_security.devices.data.models")
     data = json.loads(root.joinpath(f"{code}.json").read_text(encoding="utf-8"))
-    return "battery_value" in data["settings"]
+    if "battery_value" not in data["settings"]:
+        return ()
+    return tuple(entry["param"] for entry in data.get("battery") or [{"param": 1101}])
 
 
 @pytest.mark.parametrize("code", bundled_codes())
 def test_every_bundled_model_has_a_level_only_where_it_declares_battery_value(code: str) -> None:
-    declared = _declares_battery_value(code) and code != "T8910"
+    scale = battery_voltage_scale(code)
+    expected = tuple(
+        param for param in _declared_battery_params(code) if scale is None or param != scale.param
+    )
     reads = battery_reads(code)
-    assert bool(reads) is declared
+    assert tuple(read.param for read in reads) == expected
     params = {read.param: "49" for read in (*reads, *DEFAULT_BATTERY_READS)}
-    assert (battery_level(code, params) is not None) is declared
+    assert (battery_level(code, params) is not None) is bool(expected)
+    if scale is not None:
+        assert battery_level(code, {scale.param: "30"}) is None
 
 
 @pytest.mark.parametrize(

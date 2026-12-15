@@ -1844,30 +1844,19 @@ in the integration. `event_time_ms` is the reported motion timestamp; `observed_
 the library's observation time. This event is distinct from `SecurityEvent`,
 `DetectedEventsCounted` and `RecordedEventsCounted`.
 
-Motion Activity uses existing station parameter snapshots. Reuse the integration's
-activity polling interval without starting another polling task. A shorter interval
-can reduce observation latency but increases station traffic.
+Motion Activity uses the reported last-motion timestamp from existing station
+reads, parameter notifications and reports from the existing cloud device-list refresh. All
+paths share the same baseline and deduplication. Reuse the integration's activity
+polling interval without starting another polling task. A shorter interval can
+reduce observation latency but increases station traffic.
 
 The event represents the latest observed motion occurrence, not continuous occupancy
 or a complete count of detections.
 
-### Motion sensor status LED
-
-The T8910 behind a HomeBase 2 has contributor-reported LED control, separate from
-vendor-generated settings.
-
-- `station.status_led_support(device_sn)` gives its evidence grade.
-- `station.status_led(device_sn)` reads the last local report, or None.
-- `await station.async_set_status_led(device_sn, enabled)` is an explicit write
-  requiring independent read-back.
-
-The evidence is reported, not vendor-declared. Do not automatically expose a writable
-entity merely because the sensor reports param 1607.
-
 ### Motion sensor walk-test mode
 
-The T8910 behind a HomeBase 2 supports the app's user test mode, with entry and exit
-tested by a contributor on hardware.
+Models declaring both walk-test actions support the app's user test mode. Entry
+and exit were tested by a contributor on T8910 behind HomeBase 2.
 
 - `station.motion_test_mode_support(device_sn)` describes support.
 - `station.motion_test_mode(device_sn)` returns the last reported state, or None
@@ -1879,8 +1868,11 @@ Both operations are confirmed by a fresh matching 1612 work-mode report.
 Operation was tested in Disarmed, Home and Custom modes, independently of the
 React to motion setting.
 
-Walk-test mode is separate from normal motion event delivery. The library does not
-change the guard mode or its action settings. Cached state is not a live query.
+Walk-test mode is separate from normal motion event delivery. On the tested
+T8910/HomeBase 2, the red LED flashed on movement during walk-test and ordinary
+app motion notifications stopped, including in a mode with React to motion and
+notifications enabled. The library does not change guard mode or its action
+settings. Cached state is not a live query.
 
 ### Device sirens and the camera switch
 

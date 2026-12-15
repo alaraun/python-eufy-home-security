@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Final, Protocol
 
-from ..devices.recipes import ConnectType
+from ..devices.model_settings import declares_motion_test
 from ..devices.support import Evidence, Support
 from ..exceptions import CommandNotAppliedError, UnsupportedError
 from ..p2p.param_notify import CMD_MOTION_SENSOR_WORK_MODE
@@ -15,8 +15,7 @@ from .base import _NOT_PAIRED
 
 CMD_MOTION_SENSOR_ENTER_TEST_MODE: Final = 1613
 CMD_MOTION_SENSOR_EXIT_TEST_MODE: Final = 1610
-MOTION_TEST_EXIT_VALUE: Final = 0x30303000
-CMD_MOTION_SENSOR_LED: Final = 1607
+MOTION_TEST_EXIT_VALUE: Final = 0
 
 
 class MotionSensorOwner(Protocol):
@@ -27,8 +26,6 @@ class MotionSensorOwner(Protocol):
     def _is_paired(self, device_sn: str) -> bool: ...
 
     def _product_code(self, serial: str) -> str | None: ...
-
-    def _connect_type_of(self, device_sn: str) -> ConnectType: ...
 
     def _over_webrtc(self, device_sn: str, sends: str) -> str | None: ...
 
@@ -46,14 +43,8 @@ class StationMotionSensor:
         """Support for the motion sensor's walk-test mode. Sync, no I/O."""
         if not self._station._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
-        if (
-            self._station._product_code(device_sn) != "T8910"
-            or self._station._connect_type_of(device_sn) is not ConnectType.HB2
-        ):
-            return Evidence(
-                Support.UNKNOWN,
-                "walk-test commands are recorded only for T8910 behind HomeBase 2",
-            )
+        if not declares_motion_test(self._station._product_code(device_sn)):
+            return Evidence(Support.UNKNOWN, "model does not declare both walk-test actions")
         reason = self._station._over_webrtc(device_sn, "sends walk-test commands to")
         if reason is not None:
             return Evidence(Support.UNKNOWN, reason)
@@ -63,9 +54,7 @@ class StationMotionSensor:
             return Evidence(Support.UNKNOWN, "no channel reported for the sensor")
         return Evidence(
             Support.DECLARED,
-            "eufy app walk-test actions; contributor confirmed both commands "
-            "and work-mode notifications on T8910 behind HomeBase 2",
-            "tested in Disarmed, Home and Custom modes",
+            "eufy app declares sensor_entry_test_mode and sensor_exit_test_mode",
         )
 
     def motion_test_mode(self, device_sn: str) -> bool | None:
@@ -91,12 +80,12 @@ class StationMotionSensor:
     ) -> CommandOutcome:
         """Enter or exit a motion sensor's walk-test mode.
 
-        Enter uses 1613 with the sensor channel in the payload. Exit uses
-        ECB scalar 1610 with the captured value 0x30303000. Both require
-        a fresh 1612 notification on the addressed channel.
-
-        Operation was tested in Disarmed, Home and Custom modes.
-        Neither guard mode nor React to motion is a prerequisite.
+        Enter uses 1350 sub-command 1613 with value3=0 and the sensor channel
+        in the payload; exit uses ECB scalar 1610 with value 0. Both require
+        a fresh matching 1612 notification on the addressed channel.
+        The timeout covers sending and confirmation together after acquiring
+        the motion-sensor operation lock. Neither guard mode nor React to
+        motion is a prerequisite.
         """
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a bool")
@@ -140,25 +129,26 @@ class StationMotionSensor:
 
             unsubscribe = self._station.session.add_dump_listener(reported)
             try:
-                if enabled:
-                    await self._station.session.async_send_command(
-                        command,
-                        channel=channel,
-                        value3=command,
-                        payload={"channel": channel},
-                        timeout=timeout,
-                        confirm=begin,
-                    )
-                else:
-                    await self._station.session.async_send_ecb_scalar(
-                        command,
-                        MOTION_TEST_EXIT_VALUE,
-                        channel=channel,
-                        timeout=timeout,
-                        before_send=begin_report,
-                    )
                 try:
-                    await asyncio.wait_for(confirmed, timeout=timeout)
+                    async with asyncio.timeout(timeout):
+                        if enabled:
+                            await self._station.session.async_send_command(
+                                command,
+                                channel=channel,
+                                value3=0,
+                                payload={"channel": channel},
+                                timeout=timeout,
+                                confirm=begin,
+                            )
+                        else:
+                            await self._station.session.async_send_ecb_scalar(
+                                command,
+                                MOTION_TEST_EXIT_VALUE,
+                                channel=channel,
+                                timeout=timeout,
+                                before_send=begin_report,
+                            )
+                        await confirmed
                 except TimeoutError as err:
                     raise CommandNotAppliedError(
                         command,
@@ -176,74 +166,3 @@ class StationMotionSensor:
                 unsubscribe()
                 if not confirmed.done():
                     confirmed.cancel()
-
-    def status_led_support(self, device_sn: str) -> Evidence:
-        """Evidence for the separately reported motion sensor LED control."""
-        station = self._station
-        if not station._is_paired(device_sn):
-            return Evidence(Support.UNKNOWN, _NOT_PAIRED)
-        if (
-            station._product_code(device_sn) != "T8910"
-            or station._connect_type_of(device_sn) is not ConnectType.HB2
-        ):
-            return Evidence(
-                Support.UNKNOWN,
-                "LED control reported only on T8910 behind HomeBase 2",
-            )
-        reason = station._over_webrtc(device_sn, "sends LED commands to")
-        if reason is not None:
-            return Evidence(Support.UNKNOWN, reason)
-        try:
-            station.channel_for(device_sn)
-        except UnsupportedError:
-            return Evidence(Support.UNKNOWN, "no channel reported for the sensor")
-        return Evidence(
-            Support.REPORTED,
-            "contributor write, independent read-back and physical LED observation "
-            "on T8910 fw 2.0.1.1 behind HomeBase 2",
-            "not a vendor-declared setting; no default writable entity implied",
-        )
-
-    def status_led(self, device_sn: str) -> bool | None:
-        """Last locally reported LED state, without inventing a default."""
-        if self.status_led_support(device_sn).support is Support.UNKNOWN:
-            return None
-        station = self._station
-        key = (station.channel_for(device_sn), CMD_MOTION_SENSOR_LED)
-        if station.session.param_origins.get(key) in (ParamOrigin.CLOUD, ParamOrigin.LOCAL_WRITE):
-            return None
-        value = station.session.params.get(key)
-        return value == "1" if value in ("0", "1") else None
-
-    async def async_set_status_led(
-        self, device_sn: str, enabled: bool, *, timeout: float = 15.0
-    ) -> CommandOutcome:
-        """Explicit LED write, confirmed by an independent parameter read."""
-        if not isinstance(enabled, bool):
-            raise ValueError("enabled must be a bool")
-        if not 0 < timeout < float("inf"):
-            raise ValueError("timeout must be finite and positive")
-        evidence = self.status_led_support(device_sn)
-        if evidence.support is Support.UNKNOWN:
-            raise UnsupportedError(evidence.source)
-
-        async with self._lock:
-            station = self._station
-            channel = station.channel_for(device_sn)
-            await station.session.async_send_ecb_scalar(
-                CMD_MOTION_SENSOR_LED,
-                int(enabled),
-                channel=channel,
-                timeout=timeout,
-            )
-            dump = await station.session.async_get_params(
-                expect_channels=(channel,), timeout=timeout
-            )
-            raw = dump.devices.get(channel, {}).get(CMD_MOTION_SENSOR_LED)
-            if raw != str(int(enabled)):
-                raise CommandNotAppliedError(
-                    CMD_MOTION_SENSOR_LED,
-                    "LED state not confirmed by an independent parameter read",
-                    device_sn=device_sn,
-                )
-            return CommandOutcome.APPLIED

@@ -1697,10 +1697,10 @@ class RecordedEventsCounted:
 class MotionActivity:
     """An observed advance of a motion sensor's last PIR timestamp (1605).
 
-    This is an observation of the latest reported motion, not a SecurityEvent
-    push or a count of every motion occurrence. Intermediate timestamps may
-    be missed between parameter reads. First readings, unavailable values,
-    offline devices and backward timestamps do not emit activity.
+    Derived from the sensor's last-motion time in existing reads, notifications
+    or cloud parameter reports, not an eufy detection notification or a count of
+    occurrences between reads. First readings and reconnects establish baselines.
+    Duplicate, missing, zero and backward times do not emit or replace a baseline.
     """
 
     station_sn: str

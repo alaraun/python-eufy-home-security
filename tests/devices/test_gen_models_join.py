@@ -779,3 +779,17 @@ def test_finish_domains_writes_the_screens_labels_and_the_read_fallback() -> Non
     assert settings["other"]["labels"] == {"2": "x"}
     assert "fallback" not in settings["other"]["read"]
     assert counts == {"domain:read fallback": 2}
+
+
+@pytest.mark.parametrize(
+    ("actions", "expected"),
+    [
+        ([], {}),
+        (["sensor_entry_test_mode"], {}),
+        (["sensor_exit_test_mode"], {}),
+        (["unrelated", "sensor_entry_test_mode", "sensor_exit_test_mode"], {"motion_test": True}),
+    ],
+)
+def test_motion_test_block(actions: list[str], expected: dict[str, bool]) -> None:
+    td = {"actions": [{"identifier": action} for action in actions]}
+    assert join.motion_test_block(td) == expected

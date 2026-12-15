@@ -1570,7 +1570,7 @@ class FakeStation:
             if (
                 channel in self.motion_test_channels
                 and channel == subheader[2]
-                and obj.get("mValue3") == 1613
+                and obj.get("mValue3") == 0
                 and isinstance(payload := obj.get("payload"), dict)
                 and set(payload) == {"channel", "transaction"}
                 and payload["channel"] == channel
@@ -2070,7 +2070,7 @@ class FakeStation:
             self._late_writes.append((channel, ftype, value))
             return  # taken, never answered: the session reports it as not acted on
         if code == 0 and ftype == 1610 and channel in self.motion_test_channels:
-            if value == 0x30303000:
+            if value == 0:
                 self.send_json(
                     FrameType.NOTIFY_PAYLOAD,
                     {"cmd": 1612, "payload": {"workmode": 0}},

@@ -57,6 +57,7 @@ from eufy_home_security.events import (
     GuardModeChanged,
     GuardModeOrigin,
     LockStateChanged,
+    MotionActivity,
     PushChanged,
     PushPictureSource,
     SecurityEvent,
@@ -6204,3 +6205,78 @@ async def test_the_live_call_opener_takes_the_clients_rtc_options(
         (4243,),
         0.5,
     )
+
+
+@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
+async def test_paired_motion_activity_from_device_list(refresh: str) -> None:
+    """A real device-list refresh delivers paired PIR reports, not other child params."""
+    serial = "T8910P0000000035"
+    baseline = 1_780_000_000_000
+    fake = FakeStation(
+        serial=SYNTHETIC.homebase2_station_sn,
+        params={255: {1216: "Synthetic HomeBase"}, 35: {1131: "1", 1101: "30"}},
+    )
+    await fake.start()
+    cloud = FakeCloud.for_stations(fake)
+    sensor = camera_device(serial, station_sn=fake.serial, channel=35, name="Motion sensor")
+    cloud.devices[1] = sensor
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=store, cloud=cloud, stations={fake.serial: fake}
+    )
+    events: list[Event] = []
+
+    def motion_times() -> list[int]:
+        return [event.event_time_ms for event in events if isinstance(event, MotionActivity)]
+
+    async def report(value: str, *, dated: bool = False) -> None:
+        param: dict[str, Any] = {"param_type": 1605, "param_value": value}
+        if dated:
+            # The occurrence can advance despite the cloud record predating a local read.
+            param["update_time"] = 1_780_000_000.0
+        sensor["params"] = [param, {"param_type": 1101, "param_value": "99"}]
+        before = cloud.calls.count("devices")
+        if refresh == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_refresh_cloud_state()
+        assert cloud.calls.count("devices") == before + 1
+
+    try:
+        await eufy.async_discover()
+        home = eufy.stations[fake.serial]
+        eufy.subscribe(events.append)
+        await home.async_update()
+        assert motion_times() == []
+        await report(str(baseline), dated=True)
+        assert motion_times() == []
+        assert home.session.params[(35, 1605)] == str(baseline)
+        assert home.session.params[(35, 1101)] == "30"
+
+        fake.params[35][1605] = str(baseline + 5000)
+        await home.async_update()
+        assert motion_times() == [baseline + 5000]
+        await report(str(baseline + 5000))
+        await report(str(baseline), dated=True)
+        await report("0")
+        assert motion_times() == [baseline + 5000]
+        assert home.session.params[(35, 1605)] == str(baseline + 5000)
+
+        await report(str(baseline + 10000), dated=True)
+        assert motion_times() == [baseline + 5000, baseline + 10000]
+        await report(str(baseline + 15000))
+        home.session.apply_reported_params(35, {1605: str(baseline + 15000)})
+        fake.params[35][1605] = str(baseline + 15000)
+        await home.async_update()
+        assert motion_times() == [baseline + 5000, baseline + 10000, baseline + 15000]
+        assert all(
+            event.device_sn == serial for event in events if isinstance(event, MotionActivity)
+        )
+        # No paired-device parameter persistence or extra cloud fetch was introduced.
+        assert store.data is not None
+        cached = next(d for d in store.data["devices"] if d["device_sn"] == serial)
+        assert "params" not in cached
+        assert fake.history_queries == []
+    finally:
+        await eufy.async_close()
+        fake.stop()

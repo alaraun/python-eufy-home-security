@@ -900,16 +900,19 @@ Parameter 1605 contains the last PIR motion timestamp in epoch milliseconds
 (`SubDeviceState.pir_event_ms`). It advances during normal operation, including with
 notifications and the status LED disabled. No walk-test mode is required.
 
-`StationActivity` observes advancing timestamps in the existing local station
-parameter snapshots and emits `MotionActivity` with `station_sn`, `device_sn`,
-`event_time_ms` and `observed_at`.
+For models declaring `sensor_motion_trigger_time`, `StationActivity` observes
+advances of the reported timestamp and emits `MotionActivity` with `station_sn`,
+`device_sn`, `event_time_ms` and `observed_at`. Existing parameter reads,
+parameter notifications and cloud device-list values for paired sensors
+share the same observer. No additional polling, station requests or cloud reads
+are required; cloud notifications are not a prerequisite.
 
-The event requires no additional station requests or cloud reads. First readings,
-duplicate timestamps, offline devices, unavailable values and backward timestamps
-do not emit activity. Reconnection establishes a new baseline from a local report.
+The first usable reading and the first fresh reading after reconnect or rebuild
+establish baselines without emitting. Duplicate, zero, missing and backward times
+neither emit nor replace the last usable baseline. A missing or explicitly offline
+device establishes a new baseline on return.
 
-This is an observation of the latest reported motion, not an unsolicited
-`SecurityEvent` or an occupancy state. Intermediate motion occurrences may be missed
-between parameter reads. Notification settings need not permit a cloud push for the
-timestamp to advance. Other security-mode action combinations and station families
-have not been fully characterised.
+This is a library-derived observation of the sensor's latest reported motion,
+not an eufy detection notification or an occupancy state. It cannot count motion
+occurrences between reads. Hardware observations are listed in the
+[hardware-verification matrix](../reference/hardware-verification.md).
