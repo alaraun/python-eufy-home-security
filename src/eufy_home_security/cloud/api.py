@@ -2595,10 +2595,11 @@ class EufyCloudApi:
         ]
 
     async def async_get_station_owner_id(self, station_sn: str, *, refresh: bool = False) -> str:
-        """The owner id (``member.admin_user_id``) commands to ``station_sn`` must carry.
+        """The user id commands to ``station_sn`` must carry and its cipher fetch names:
+        the owner's ``member.admin_user_id`` or this account's own id, by the eufy app's
+        rule (:meth:`CloudDevice.user_id_choice`).
 
-        Cached per station. Falls back to this account's own user id only when the
-        station has no member relation at all — i.e. only for the literal owner.
+        Cached per station.
         ``refresh`` re-reads the device list from the cloud, at most once per
         cooldown; inside it, the cached owner id (or cached list) is used instead.
         """
@@ -2621,11 +2622,7 @@ class EufyCloudApi:
         for device in devices:
             if device.device_sn != station_sn:
                 continue
-            owner = device.owner_user_id
-            origin = "member.admin_user_id"
-            if not owner and not device.has_member_relation:
-                # No member relation at all means this account is the literal owner.
-                owner, origin = self.user_id, "own user id (no member relation)"
+            owner, origin = device.user_id_choice(self.user_id)
             if owner:
                 _check_owner_id(owner, station_sn)
                 _LOGGER.debug(

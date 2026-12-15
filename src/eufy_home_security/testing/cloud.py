@@ -302,7 +302,8 @@ class FakeCloud:
     """The eufy cloud as a test controls it; shared by every client built on it.
 
     ``devices`` are raw device-list entries. ``owner_ids`` names each station's owner
-    (sent as ``member.admin_user_id``; a station without one is the account's own).
+    (sent as a shared member's record: ``member.admin_user_id`` the owner, ``member_user_id``
+    this account; a station without one is the account's own).
     ``cipher_keys`` holds each station's P2P ECC private key (hex) and
     ``rsa_cipher_keys`` its RSA one (the cloud's ``private_key``), served for every id
     in ``cipher_ids_held`` (None: any id); a station with neither, or a request naming
@@ -729,7 +730,11 @@ class FakeCloud:
         entry = dict(device)
         owner = self.owner_ids.get(str(entry.get(key)))
         if owner is not None and owner != self.user_id:
-            entry["member"] = {"admin_user_id": owner, "member_type": 1}
+            entry["member"] = {
+                "admin_user_id": owner,
+                "member_type": 1,
+                "member_user_id": self.user_id,
+            }
         return entry
 
 

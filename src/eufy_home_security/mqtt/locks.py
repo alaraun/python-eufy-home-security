@@ -1,15 +1,14 @@
 """Lock and unlock over the eufy security MQTT broker (:class:`MqttLocks`; needs the ``mqtt``
 extra), confirmed by the lock's state.
 
-A Wi-Fi lock the route marks MQTT (:func:`~..devices.lock_routes.lock_route`) takes the
-station path's 1940 payload object ``{apiCommand: 6018, lock_payload, seq_num, time}``,
-keyed and named by the key user id (:func:`~..lock_commands.cm2.key_user_id`), as the
-``trans`` of a command message whose payload carries only ``account_id`` (that user id),
-``device_sn`` and ``trans``, as the eufy app's lock card sends it (declared, eufy app;
-docs/protocol/mqtt.md § Lock commands). The publish has 15 s, the answer 20 s from the
-broker's acknowledgement. The lock answers in a device message on its response topic with
-the frame encrypted under the key its own ``time`` names, and reports its state in a status
-report the same way, which goes into the lock's one merged reading
+A Wi-Fi lock the route marks MQTT (:func:`~..devices.lock_routes.lock_route`) takes the station
+path's 1940 payload object ``{apiCommand: 6018, lock_payload, seq_num, time}``, keyed and named by
+the key user id (:meth:`~..cloud.models.CloudDevice.station_user_id`), as the ``trans`` of a command
+message whose payload carries only ``account_id`` (that user id), ``device_sn`` and ``trans``, as
+the eufy app's lock card sends it (declared, eufy app; docs/protocol/mqtt.md § Lock commands). The
+publish has 15 s, the answer 20 s from the broker's acknowledgement. The lock answers in a device
+message on its response topic with the frame encrypted under the key its own ``time`` names, and
+reports its state in a status report the same way, which goes into the lock's one merged reading
 (:class:`~..station.locks.LockStates`).
 The same refusals and waits as the station path apply (:mod:`~..lock_commands.control`).
 """
@@ -135,12 +134,7 @@ class MqttLocks:
         account_user_id = self._user.user_id
         if not account_user_id:
             return None
-        return cm2.key_user_id(
-            account_user_id=account_user_id,
-            admin_user_id=device.owner_user_id,
-            member_type=device.member_type,
-            member_user_id=device.member_user_id,
-        )
+        return device.station_user_id(account_user_id)
 
     def _on_message(self, message: MqttMessage) -> None:
         payload = _through_data(message)

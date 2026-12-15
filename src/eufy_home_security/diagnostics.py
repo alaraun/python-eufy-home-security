@@ -459,14 +459,11 @@ class _ReportBuilder:
 
 
 def _owner_id(devices: Sequence[CloudDevice], user_id: str | None) -> str | None:
-    """The owner id of a device's entries: the first ``member.admin_user_id``, else the
-    account's own id when an entry carries no member relation (the literal owner)."""
-    for device in devices:
-        if device.owner_user_id:
-            return device.owner_user_id
-    if any(not device.has_member_relation for device in devices):
-        return user_id
-    return None
+    """The owner id of a device's entries: the first entry's id that names another account
+    (:meth:`CloudDevice.station_user_id`), else the first entry's (the account's own);
+    None without entries."""
+    ids = [device.station_user_id(user_id) for device in devices]
+    return next((i for i in ids if i and i != user_id), ids[0] if ids else None)
 
 
 def _owners(

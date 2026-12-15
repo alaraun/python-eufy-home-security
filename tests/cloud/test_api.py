@@ -17,7 +17,7 @@ from aioresponses import CallbackResult, aioresponses
 from eufy_home_security._logging import set_secret_logging
 from eufy_home_security.cloud import const, crypto
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi, _check_owner_id, _Identity
-from eufy_home_security.cloud.models import CloudFace
+from eufy_home_security.cloud.models import CloudFace, UserIdSource
 from eufy_home_security.cloud.status import LoginNeed, SessionState
 from eufy_home_security.exceptions import (
     AuthenticationError,
@@ -762,7 +762,10 @@ async def test_device_list_is_cached_and_refresh_forces_a_fetch(
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_name": "Home Base",
-            "member": {"admin_user_id": SYNTHETIC.account_id},
+            "member": {
+                "admin_user_id": SYNTHETIC.account_id,
+                "member_user_id": SYNTHETIC.account_id,
+            },
             "params": [{"param_type": 1101, "param_value": "87"}] * 50,  # the heavy snapshot
         }
     ]
@@ -1068,35 +1071,40 @@ async def test_a_failed_take_over_leaves_the_latch_set(
                 await _api(session, reloaded).async_login()
 
 
-async def test_owner_id_prefers_member_admin_id(fake_mega: FakeMega, cache: SessionCache) -> None:
-    fake_mega.devices = [
-        {
-            "device_sn": SYNTHETIC.station_sn,
-            "device_type": 18,
-            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
-        },
-    ]
-    with aioresponses() as mock:
-        fake_mega.install(mock)
-        async with aiohttp.ClientSession() as session:
-            api = _api(session, cache)
-            await api.async_login()
-            owner = await api.async_get_station_owner_id(SYNTHETIC.station_sn)
-    assert owner == FAKE_OWNER_ID
-    assert cache.station_account_id(SYNTHETIC.station_sn) == FAKE_OWNER_ID
-
-
-async def test_owner_id_falls_back_to_own_id_without_a_member_relation(
-    fake_mega: FakeMega, cache: SessionCache
+@pytest.mark.parametrize(
+    ("member", "want"),
+    [
+        ({"admin_user_id": FAKE_OWNER_ID}, (FAKE_OWNER_ID, UserIdSource.ADMIN)),
+        ({"admin_user_id": ""}, (SYNTHETIC.account_id, UserIdSource.NO_ADMIN)),
+    ],
+    ids=["admin", "admin-empty"],
+)
+async def test_the_cipher_is_fetched_and_filed_under_the_user_id_the_app_picks(
+    fake_mega: FakeMega,
+    cache: SessionCache,
+    caplog: pytest.LogCaptureFixture,
+    member: dict[str, Any],
+    want: tuple[str, UserIdSource],
 ) -> None:
-    fake_mega.devices = [{"device_sn": SYNTHETIC.station_sn, "device_type": 18}]  # no member
+    owner_id, origin = want
+    entry: dict[str, Any] = {"device_sn": SYNTHETIC.station_sn, "device_type": 18}
+    entry["member"] = {"member_user_id": SYNTHETIC.account_id, "member_type": 1, **member}
+    fake_mega.devices = [entry]
+    fake_mega.cipher_objects = [{"cipher_id": 40, "ecc_private_key": FAKE_ECC_KEY}]
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.cloud.api")
     with aioresponses() as mock:
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
             api = _api(session, cache)
             await api.async_login()
-            owner = await api.async_get_station_owner_id(SYNTHETIC.station_sn)
-    assert owner == SYNTHETIC.account_id  # the literal owner uses its own id
+            assert await api.async_get_station_owner_id(SYNTHETIC.station_sn) == owner_id
+            assert await api.async_get_cipher_key(SYNTHETIC.station_sn, 40) == FAKE_ECC_KEY
+    assert cache.station_account_id(SYNTHETIC.station_sn) == owner_id
+    assert cache.cipher_key(SYNTHETIC.station_sn, 40) == FAKE_ECC_KEY
+    cipher_body = next(payload for name, payload in fake_mega.calls if name == "ciphers")
+    assert cipher_body["user_id"] == owner_id
+    assert cipher_body["station_sn"] == SYNTHETIC.station_sn
+    assert any(r.getMessage().endswith(f"({origin})") for r in caplog.records)
 
 
 async def test_owner_id_for_an_unknown_station_is_an_error(
@@ -1126,7 +1134,11 @@ async def test_an_owner_id_that_cannot_fit_a_command_is_refused_and_not_cached(
     fake_mega: FakeMega, cache: SessionCache, owner: str, accepted: bool
 ) -> None:
     fake_mega.devices = [
-        {"device_sn": SYNTHETIC.station_sn, "device_type": 18, "member": {"admin_user_id": owner}}
+        {
+            "device_sn": SYNTHETIC.station_sn,
+            "device_type": 18,
+            "member": {"admin_user_id": owner, "member_user_id": SYNTHETIC.account_id},
+        }
     ]
     with aioresponses() as mock:
         fake_mega.install(mock)
@@ -1142,7 +1154,8 @@ async def test_an_owner_id_that_cannot_fit_a_command_is_refused_and_not_cached(
 
 
 def test_the_owner_id_check_refuses_an_empty_id() -> None:
-    # Unreachable through the device list ("" becomes None there, "has no owner id").
+    # The device list cannot yield one: an empty admin id picks the account's own id, and
+    # without an own id the lookup raises CloudApiError ("has no owner id") first.
     with pytest.raises(ProtocolError):
         _check_owner_id("", SYNTHETIC.station_sn)
 
@@ -1161,7 +1174,7 @@ async def test_a_request_throttle_holds_off_every_account_sharing_the_install(
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 18,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         }
     ]
     install = InstallState()
@@ -1224,14 +1237,12 @@ async def test_a_login_hold_off_is_not_shared_with_the_install(
     assert fake_mega.login_calls == 2
 
 
-async def test_cipher_fetch_uses_the_owner_id_and_caches(
-    fake_mega: FakeMega, cache: SessionCache
-) -> None:
+async def test_a_fetched_cipher_is_cached(fake_mega: FakeMega, cache: SessionCache) -> None:
     fake_mega.devices = [
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 18,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     fake_mega.cipher_objects = [{"cipher_id": 40, "ecc_private_key": FAKE_ECC_KEY}]
@@ -1246,9 +1257,6 @@ async def test_cipher_fetch_uses_the_owner_id_and_caches(
             calls_before = len(fake_mega.calls)
             assert await api.async_get_cipher_key(SYNTHETIC.station_sn) == FAKE_ECC_KEY
             assert len(fake_mega.calls) == calls_before
-    cipher_body = next(payload for name, payload in fake_mega.calls if name == "ciphers")
-    assert cipher_body["user_id"] == FAKE_OWNER_ID  # never the caller's own id
-    assert cipher_body["station_sn"] == SYNTHETIC.station_sn
 
 
 async def test_the_cipher_fetch_runs_on_a_security_realm_identity(
@@ -1259,7 +1267,7 @@ async def test_the_cipher_fetch_runs_on_a_security_realm_identity(
     without ``category`` (the fake refuses anything else)."""
     fake_mega.devices = [
         {"device_sn": SYNTHETIC.station_sn, "device_type": 18,
-         "member": {"admin_user_id": FAKE_OWNER_ID}},
+         "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id}},
     ]  # fmt: skip
     fake_mega.cipher_objects = [{"cipher_id": 40, "ecc_private_key": FAKE_ECC_KEY}]
     with aioresponses() as mock:
@@ -1338,7 +1346,10 @@ async def test_a_cipher_entry_is_read_as_the_cipher_table_reads_it(
 @pytest.mark.parametrize(
     ("member", "source"),
     [
-        ({"member": {"admin_user_id": FAKE_OWNER_ID}}, "member.admin_user_id"),
+        (
+            {"member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id}},
+            "member.admin_user_id",
+        ),
         ({}, "own user id"),
     ],
 )
@@ -1370,7 +1381,7 @@ async def test_an_empty_cipher_answer_is_not_asked_again_during_the_back_off(
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 18,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     fake_mega.cipher_objects = None
@@ -1409,7 +1420,12 @@ async def test_the_empty_cipher_back_off_ends_when_the_owner_changes(
 ) -> None:
     """A key asked under a stale owner id is asked again once the owner id is refreshed."""
     station = {"device_sn": SYNTHETIC.station_sn, "device_type": 18}
-    fake_mega.devices = [{**station, "member": {"admin_user_id": FAKE_OWNER_ID}}]
+    fake_mega.devices = [
+        {
+            **station,
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
+        }
+    ]
     fake_mega.cipher_objects = None
     new_owner = "0123456789abcdef0123456789abcdef01234567"
     with aioresponses() as mock:
@@ -1419,7 +1435,12 @@ async def test_the_empty_cipher_back_off_ends_when_the_owner_changes(
             await api.async_login()
             with pytest.raises(CipherUnavailableError):
                 await api.async_get_cipher_keys(SYNTHETIC.station_sn, 98)
-            fake_mega.devices = [{**station, "member": {"admin_user_id": new_owner}}]
+            fake_mega.devices = [
+                {
+                    **station,
+                    "member": {"admin_user_id": new_owner, "member_user_id": SYNTHETIC.account_id},
+                }
+            ]
             fake_mega.cipher_objects = [{"cipher_id": 98, "ecc_private_key": FAKE_ECC_KEY}]
             assert await api.async_get_station_owner_id(SYNTHETIC.station_sn, refresh=True) == (
                 new_owner
@@ -1437,7 +1458,7 @@ async def test_cipher_refresh_honours_the_cooldown(
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 18,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     fake_mega.cipher_objects = [{"cipher_id": 40, "ecc_private_key": FAKE_ECC_KEY}]
@@ -1475,7 +1496,7 @@ async def test_register_push_token(fake_mega: FakeMega, cache: SessionCache) -> 
 _STATION_OF_OWNER = {
     "device_sn": SYNTHETIC.station_sn,
     "device_type": 18,
-    "member": {"admin_user_id": FAKE_OWNER_ID},
+    "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
 }
 
 
@@ -1729,7 +1750,15 @@ async def test_owner_id_refresh_rereads_the_device_list_once_per_cooldown(
             api = _api(session, cache)
             await api.async_login()
             assert await api.async_get_station_owner_id(SYNTHETIC.station_sn) == FAKE_OWNER_ID
-            fake_mega.devices = [{**_STATION_OF_OWNER, "member": {"admin_user_id": "new-owner"}}]
+            fake_mega.devices = [
+                {
+                    **_STATION_OF_OWNER,
+                    "member": {
+                        "admin_user_id": "new-owner",
+                        "member_user_id": SYNTHETIC.account_id,
+                    },
+                }
+            ]
             owner = await api.async_get_station_owner_id(SYNTHETIC.station_sn, refresh=True)
             assert owner == "new-owner"
             fetches = _device_fetches(fake_mega)
@@ -1946,7 +1975,11 @@ async def test_a_cipher_cooldown_does_not_block_another_station(
 ) -> None:
     other_sn = "T8030P2000067890"
     fake_mega.devices = [
-        {"device_sn": sn, "device_type": 18, "member": {"admin_user_id": FAKE_OWNER_ID}}
+        {
+            "device_sn": sn,
+            "device_type": 18,
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
+        }
         for sn in (SYNTHETIC.station_sn, other_sn)
     ]
     fake_mega.cipher_objects = [{"cipher_id": 40, "ecc_private_key": FAKE_ECC_KEY}]
@@ -2098,7 +2131,7 @@ async def test_dsk_fetch_caches_until_it_expires(fake_mega: FakeMega, cache: Ses
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 48,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     fake_mega.dsk_objects = [
@@ -2134,7 +2167,7 @@ async def test_dsk_refresh_passes_the_stale_key_as_invalid(
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 48,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     fake_mega.dsk_objects = [
@@ -2164,7 +2197,7 @@ async def test_dsk_expired_cache_is_refetched(fake_mega: FakeMega, cache: Sessio
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 48,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     cache.set_dsk_key(SYNTHETIC.station_sn, "stale", time.time() + 60)  # inside the margin
@@ -2186,7 +2219,7 @@ async def test_empty_dsk_response_is_an_empty_response_error(
         {
             "device_sn": SYNTHETIC.station_sn,
             "device_type": 48,
-            "member": {"admin_user_id": FAKE_OWNER_ID},
+            "member": {"admin_user_id": FAKE_OWNER_ID, "member_user_id": SYNTHETIC.account_id},
         },
     ]
     fake_mega.dsk_objects = None  # code 0, empty device_dsks
