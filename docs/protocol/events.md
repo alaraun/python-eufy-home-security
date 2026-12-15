@@ -858,14 +858,22 @@ after a trigger, potentially up to one polling interval later. Counter steps
 between reads merge into one observation. The counted events from a read are
 emitted before that read's `StationStateChanged`.
 
-The first usable counter value after startup, after an actual station link loss
+The first positive counter value after startup, after an actual station link loss
 (not a normal on-demand idle close), after a device disappears or is explicitly
 offline, or after a counter becomes unavailable
 establishes a baseline. Known non-camera models are excluded; uncatalogued
 devices can also emit events if their activity counters increase. An absent
 online flag (`online=None`) is unknown, not offline; an
-explicit offline report (`online=False`) excludes the device. Only a **positive**
-change emits an event; a reset or decrease does not. A jump by N emits
+explicit offline report (`online=False`) excludes the device. Zero never establishes a new baseline. When a positive baseline exists,
+zero holds it until the next positive reading. Recovery at or above the held
+value reports only the difference; recovery below it is treated as a reset
+to zero and reports the new count. A decrease without an intervening zero
+rebaselines without emitting an event.
+
+This avoids false cumulative-count bursts and preserves activity across
+temporary zero dips. Initial zero-to-positive transitions are deliberately
+not counted, including on new cameras. A genuine reset followed by a rise
+to or above the held value cannot be distinguished from a temporary dip. A jump by N emits
 **one observation with `count=N`**, not N invented timestamps. `observed_at` is
 the UTC time the host noticed the counter
 change, not the time of any particular motion or recording.
