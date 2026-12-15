@@ -233,6 +233,7 @@ NAT. No firewall rule for the camera.
 | Unicast LAN_SEARCH from another subnet | – | With a temporary gateway rule admitting the camera's UDP, a unicast `LAN_SEARCH` to the camera's LAN address was answered from its session port; without the rule, the answer is dropped as a new flow. The address is the one the camera reports in parameter 1176, which the library searches when nothing else names one. |
 | Station header channel, read-only families | ✓ | Library, read-only, over a rendezvous link: the parameter query, SDINFO_EX (1144) and the event database (events and history) sent with subheader byte 2 = 0 and then 255 got the same answers under both (receipts 0, the same `0x0478` body, the same rows; the event query failed the same way under both). The event database queries with byte 2 and the body's `mChannel` both 0 (the camera's own channel) and both 255 got the same answers too: receipts 0 in 40–160 ms, the receipt's byte 2 repeating the request's, the same rows in three runs each. |
 | Storage via SDINFO_EX (1144) | – | Library, read-only `storage` over a rendezvous link: the bare `0x0478` query was answered within ~10 ms by a 12-byte body `[4, 0, 0]` (status 4, total 0, free 0), the same answer to each query. `async_get_storage()` returned it at once as a medium that is not usable: `state` `no_card` (app group 2), `usable` False, sizes None; the whole CLI run took 3.4 s. Whether the camera holds a card was not checked, so the meaning of status 4 stays *declared*. |
+| ECIES cipher of a camera shared with this account | ✓ | Library, read-only, on a member account (the camera shared from its owner's account), cached session: the CONN_INIT (version 8) named the cipher id, `get_ciphers` for that id under the member record's `admin_user_id` (the owner's id) answered one record with that id and the owner's `user_id`, and its ECC key was the key that opened the session (`status`). |
 
 ## T8134 (SoloCam C20) battery camera, firmware 3.3.6.0, at another site
 
@@ -243,6 +244,7 @@ No port forwarding at either end.
 |---|---|---|
 | Rendezvous connect off the LAN (wake included) | ✓ | Library, read-only `status`: the first attempt broadcast LAN discovery and sent HELLO + P2P_REQ_DSK to the 3 servers of `app_conn`; a PUNCH_TO for the camera's public address arrived 2.0 s in, the client punched it, the camera's `PUNCH_PKT` came from that address 50 ms later (path `rendezvous`), and the session was up 2.4 s after the attempt started (6.5 s for the whole command, cloud restore included). Battery 93 % read back. |
 | Setup probe sends a battery station nothing | ✓ | Library, the same `async_station_choices()` call: the camera did not answer the LAN probe and, as a station reached on demand, got no DSK fetch and no rendezvous request, so nothing could wake it. Offered remote, `rendezvous` None. |
+| ECIES cipher of a camera shared by a second owner | ✓ | Library, read-only, the member account of the T817L row above, this camera shared from another owner: the same check, the same result (one record, the named id, the owner's `user_id`, the key that opened the session). |
 
 ## Reported by users
 

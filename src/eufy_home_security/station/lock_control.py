@@ -298,12 +298,7 @@ class StationLockControl:
 
     def _key_user(self, device: CloudDevice) -> str:
         account = (self._cloud.user_id if self._cloud is not None else None) or ""
-        return cm2.key_user_id(
-            account_user_id=account,
-            admin_user_id=device.owner_user_id,
-            member_type=device.member_type,
-            member_user_id=device.member_user_id,
-        )
+        return device.station_user_id(account) or ""
 
     async def _build(self, device: CloudDevice, form: LockForm, action: LockAction) -> _Sent:
         serial = device.device_sn

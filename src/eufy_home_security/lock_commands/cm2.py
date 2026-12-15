@@ -62,7 +62,6 @@ _HKDF_KEY_LEN: Final = 16
 _TIME_FIELD_KEY: Final = b"ANKER_SMARTLOCK_"
 _TIME_FIELD_IV: Final = b"OCK_WORLD'S_NO.1"
 _TIME_FIELD_USER_LEN: Final = 40
-_MEMBER_TYPE_OWN_KEY: Final = 2
 _MAX_NOISE: Final = 99
 _SIGNED_HEX: Final = re.compile(r"[+-]?[0-9a-fA-F]+")
 _TAG_BATTERY: Final = 0xA1
@@ -76,29 +75,11 @@ _RESULTS: Final = {
 }
 
 
-def key_user_id(
-    *,
-    account_user_id: str,
-    admin_user_id: str | None,
-    member_type: int | None,
-    member_user_id: str | None,
-) -> str:
-    """The user id a 1940 frame names and keys with, by the app's rule.
-
-    The lock's member record's ``admin_user_id`` when the record names this account
-    (``member_user_id``), holds an admin id and its ``member_type`` is not 2; the
-    account's own user id otherwise.
-    """
-    if admin_user_id and member_type != _MEMBER_TYPE_OWN_KEY and member_user_id == account_user_id:
-        return admin_user_id
-    return account_user_id
-
-
 @dataclass(frozen=True, slots=True)
 class Cm2User:
-    """Who a 1940 command names: the key user id (:func:`key_user_id`), the account's
-    nickname and the member's ``short_user_id`` (hex text; absent or empty sends an empty
-    entry)."""
+    """Who a 1940 command names: the key user id
+    (:meth:`~..cloud.models.CloudDevice.station_user_id`), the account's nickname and the
+    member's ``short_user_id`` (hex text; absent or empty sends an empty entry)."""
 
     user_id: str
     user_name: str
@@ -350,7 +331,8 @@ def parse_status_report(
     """The status report of the lock ``serial`` in its 1940 through-data object, None when
     the object names another lock or carries another command.
 
-    ``user_id`` is the key user id (:func:`key_user_id`), ``hkdf`` whether the lock's
+    ``user_id`` is the key user id
+    (:meth:`~..cloud.models.CloudDevice.station_user_id`), ``hkdf`` whether the lock's
     route keys by HKDF; the report opens with the key its own ``time`` names. The body is
     a code byte followed by ``[tag, length, value]`` entries: ``A1`` the battery level,
     ``A2`` the lock-state code.

@@ -300,7 +300,7 @@ The device entries:
 | `device_channel` | the sub-device slot: `mChannel` in commands, `channel` in events, `dev_type` in the parameter dump |
 | `p2p_did` | the DID. Discovery also returns it, so LAN use does not strictly need this field. |
 | `local_ip` | LAN address for unicast discovery |
-| `member.admin_user_id` | **the station owner's user id = the P2P `account_id`** |
+| `member.admin_user_id` | **the station owner's user id**, the P2P `account_id` by the rule in [Owner account_id](#owner-account_id) |
 | `member.member_type` | 0 guest, 1 admin, 2 owner (super-admin). Only the app's UI enforces it; the station does not **[app]**. |
 | `main_sw_version`, `sec_sw_version` | firmware. The command set is firmware-dependent. |
 | `app_conn` | the PPPP **rendezvous servers** (obfuscated), which wake a battery station and connect a station LAN discovery does not reach ([p2p-transport.md](p2p-transport.md#waking-a-battery-station-verified)). Decoded by `pppp.decode_init_string` **[verified]**. `p2p_conn` is the same list plus relay host names. |
@@ -473,14 +473,24 @@ other than `update_guard`'s 10000 are **[open]**.
 ## Owner account_id
 
 The station accepts commands only from the id it is bound to: the **owner's** cloud
-user id. Take it from `devices[].member.admin_user_id` and never from the session.
-If an entry has no `member` object at all, the logged-in account is the literal
-owner, and its own id applies. The app resolves the id with exactly this rule
-**[app]**, and a shared member arms, writes settings and streams with the owner's id
-**[verified]**. A wrong id is acknowledged at the transport level and silently
-ignored, with no error ([commands.md](commands.md)). The id only changes when the
-sharing changes, so cache it per station. A station event push also carries the id
-(`rec_content[].account`, [events.md](events.md)).
+user id, never the session's. The eufy app picks the id from the device's
+`devices[].member` record with one rule **[app]**, which the library applies to P2P
+commands, the cipher fetch ([Station ciphers](#station-ciphers-security-realm)), the
+account report's cipher sweep and lock commands ([locks.md](locks.md)):
+
+- `member.admin_user_id` (the owner's id) when the record names this account
+  (`member_user_id` equals the logged-in account's `user_id`), holds an
+  `admin_user_id` and its `member_type` is not 2;
+- the logged-in account's own `user_id` otherwise: no `member` record (the literal
+  owner), an `admin_user_id` that is missing or `""`, `member_type` 2, or a
+  `member_user_id` that is missing or names another account.
+
+The record's values are compared as the cloud sends them: an `admin_user_id` of
+whitespace only counts as one. A shared member arms, writes settings and streams
+with the owner's id **[verified]**. A wrong id is acknowledged at the transport
+level and silently ignored, with no error ([commands.md](commands.md)). The id only
+changes when the sharing changes, so cache it per station. A station event push also
+carries the id (`rec_content[].account`, [events.md](events.md)).
 
 ## Station ciphers (security realm)
 
