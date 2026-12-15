@@ -611,7 +611,8 @@ class FakeStation:
     alarm-tone frame, as a HomeBase 2 reports such a siren."""
     reply_codes: dict[int, int] = field(default_factory=dict)
     """Command → the non-zero ``code`` its 0x0547 reply carries under :attr:`reply_to_settings`
-    (the command is then still recorded, as a station that rejects it after reading it)."""
+    (the command is then still recorded, as a station that rejects it after reading it);
+    for the arm (1224), the code of its result reply."""
     params: dict[int, dict[int, str]] = field(
         default_factory=lambda: {
             0: {1101: "87", 1142: "-52", 1217: "Front"},
@@ -798,7 +799,8 @@ class FakeStation:
     """Commands answered with receipt -108 and nothing else, as the real station answers
     ``DOWNLOAD_CANCEL`` (1051) and the ``GET_*`` commands."""
     refused_commands: dict[int, int] = field(default_factory=dict)
-    """Command → the non-zero receipt code it is answered with, and nothing else."""
+    """Command (a command object's, or a string command's frame type) → the non-zero
+    receipt code it is answered with, applying nothing."""
     refused_scalars: dict[int, int] = field(default_factory=dict)
     """ECB scalar command → the non-zero result code it is answered with, applying nothing."""
     scalar_state_frames: bool = False
@@ -1567,7 +1569,7 @@ class FakeStation:
             return
         if cmd == 1224:
             if self._arm(obj["payload"]["mode_type"]):
-                result = {"cmd": 1224, "code": 0}
+                result = {"cmd": 1224, "code": self.reply_codes.get(1224, 0)}
                 asyncio.get_running_loop().call_later(
                     self.arm_result_delay, self.send_json, FrameType.NOTIFY_PAYLOAD, result
                 )
@@ -1939,6 +1941,7 @@ class FakeStation:
         self.string_commands_received.append((ftype, channel, value))
         self.string_numbers.append(string_command_number(plain))
         code = 0 if account == self.account_id else RESULT_INVALID_ACCOUNT
+        code = self.refused_commands.get(ftype, code)
         if code == 0 and self.apply_settings:
             self.params.setdefault(channel, {})[ftype] = value
         self.send_receipt(ftype, code)

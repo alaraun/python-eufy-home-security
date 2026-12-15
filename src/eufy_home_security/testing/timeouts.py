@@ -44,7 +44,6 @@ SHORT_TIMEOUTS: Final[Mapping[str, tuple[str, Any]]] = {
     "PRESET_STREAM_IDLE_SECONDS": ("station", 1.0),
     "PRESET_SETTLE_SECONDS": ("station", 0.05),
     "PTZ_SETTLE_SECONDS": ("station", 0.05),
-    "PTZ_BUSY_DELAY": ("station", 0.05),
     "DEFAULT_PRESET_RESULT_WAIT": ("station", 0.1),
     "FULL_RESOLUTION_TIMEOUT": ("station", 1.0),
     "LIVE_OPEN_TIMEOUT": ("devices.recipes", 2.0),

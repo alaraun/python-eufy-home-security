@@ -184,7 +184,14 @@ from ..talkback import TalkbackSpeaker
 from ..transport import ConnectPath, PPPPTransport, SilentLinkError, StationClosedLinkError, Wake
 from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
-from .core import _RECORDING_COMMANDS, Inbound, Matcher, _receipt_error, _rejection
+from .core import (
+    _RECORDING_COMMANDS,
+    Inbound,
+    Matcher,
+    _receipt_error,
+    _rejection,
+    resend_busy,
+)
 from .history import HistoryQueries
 from .link import HeldKeys, LinkHost, LinkTuning, P2PLink, StationLink
 from .media_slot import MediaSlot, MediaWaits
@@ -1353,6 +1360,7 @@ class StationSession:
         and raises :class:`UnsupportedError` before anything is sent: disarm with
         :attr:`GuardMode.DISARMED`.
         """
+        request_started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
         if mode is GuardMode.OFF:
             raise UnsupportedError("guard mode OFF (6) is report-only; disarm with DISARMED (63)")
@@ -1401,8 +1409,10 @@ class StationSession:
         def match(inbound: Inbound) -> int | None:
             nonlocal applied, taken, processed_at
             code = self._arm_result(inbound, scalar=scalar)
+            from_result = scalar  # a scalar's code is its channel-0 result, a reply's is not
             if code is None and inbound.type == FrameType.CMD_TRANSFER and not scalar:
                 code = inbound.receipt()
+                from_result = True
                 if code is not None:
                     slot = inbound.result_slot()
                     if slot is not None and slot not in slots:
@@ -1412,7 +1422,7 @@ class StationSession:
                         return None
             if code is not None:
                 if code != 0:
-                    raise _receipt_error(CMD_SET_ARMING, code)
+                    raise _receipt_error(CMD_SET_ARMING, code, from_result=from_result)
                 applied = True
                 return int(mode)
             if inbound.type == FrameType.ALARM_MODE_NOTIFY:
@@ -1425,18 +1435,21 @@ class StationSession:
                     processed_at = processed_at or time.monotonic()
             return None
 
-        async with self._op("guard mode write"):
-            _LOGGER.info(
-                "%s: setting guard mode %s%s",
-                self._log_name,
-                mode.name,
-                " (station scalar)" if scalar else "",
-            )
+        indices: list[int] = []
+
+        def reset() -> None:  # each send of the arm reads its own answer
+            nonlocal applied, taken, processed_at
+            applied, taken, processed_at = False, False, None
+            reported.clear()
+            slots.clear()
+
+        async def attempt() -> None:
+            reset()
             waiter = self._add_waiter(match)
             started = time.monotonic()
             self._arming_to = mode
             try:
-                indices = [send()]
+                indices[:] = [send()]
                 deadline = time.monotonic() + timeout
                 resent = not self._resends_commands()
                 while not waiter.future.done():
@@ -1456,15 +1469,24 @@ class StationSession:
             finally:
                 self._arming_to = None
                 self._remove_waiter(waiter)
-        _LOGGER.debug(
-            "%s: arm settled after %.0f ms: result %s, receipt %s, mode reports %s",
-            self._log_name,
-            (time.monotonic() - started) * 1000,
-            "code 0" if applied else "none",
-            "0" if taken else "none",
-            reported or "none",
-        )
-        _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
+            _LOGGER.debug(
+                "%s: arm settled after %.0f ms: result %s, receipt %s, mode reports %s",
+                self._log_name,
+                (time.monotonic() - started) * 1000,
+                "code 0" if applied else "none",
+                "0" if taken else "none",
+                reported or "none",
+            )
+            _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
+
+        async with self._op("guard mode write"):
+            _LOGGER.info(
+                "%s: setting guard mode %s%s",
+                self._log_name,
+                mode.name,
+                " (station scalar)" if scalar else "",
+            )
+            await resend_busy(attempt, started=request_started, log_name=self._log_name)
 
         if applied:
             self._param_state.set_modes(mode, None if schedule else mode)
@@ -1560,11 +1582,11 @@ class StationSession:
         (code 0), so the effect is at most a skipped resend; a ``receipt_result``
         request leaves those naming another channel.
 
-        ``confirm``, for a command whose effect the station reports in another frame, is called
-        under the command lock just before the send; the future it returns counts as the result once
-        done (``APPLIED``), ending the wait like a 0x0547 reply. ``head`` holds fields the command
-        object carries before ``account_id`` and ``transaction_on_bean`` keeps the request's
-        ``transaction`` on the command object (:func:`~..messages.device_msg`).
+        ``confirm``, for a command whose effect the station reports in another frame, is called once
+        under the command lock just before the first send; the future it returns counts as the
+        result once done (``APPLIED``), ending the wait like a 0x0547 reply. ``head`` holds fields
+        the command object carries before ``account_id`` and ``transaction_on_bean`` keeps the
+        request's ``transaction`` on the command object (:func:`~..messages.device_msg`).
 
         ``receipt_result`` takes receipt code 0 as the request's result, the app's result for an
         accessory's alarm test: it returns ``DELIVERED`` at the receipt (``APPLIED`` when a 0x0547
@@ -1576,6 +1598,7 @@ class StationSession:
         the station took the request; an error it raises is logged and the receipt still ends the
         wait.
         """
+        request_started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
         creds = self._require_creds()
@@ -1590,6 +1613,40 @@ class StationSession:
             head=head,
             transaction_on_bean=transaction_on_bean,
         )
+        async with self._op("command"):
+            # Called once, before the first send: only frames after it count.
+            confirmed = None if confirm is None else confirm()
+            return await resend_busy(
+                lambda: self._command_attempt(
+                    command,
+                    body,
+                    channel=channel,
+                    target=target,
+                    value3=value3,
+                    timeout=timeout,
+                    confirmed=confirmed,
+                    receipt_result=receipt_result,
+                    on_receipt=on_receipt,
+                ),
+                started=request_started,
+                log_name=self._log_name,
+            )
+
+    async def _command_attempt(
+        self,
+        command: int,
+        body: bytes,
+        *,
+        channel: int,
+        target: int,
+        value3: int,
+        timeout: float,
+        confirmed: asyncio.Future[Any] | None,
+        receipt_result: bool,
+        on_receipt: Callable[[], None] | None,
+    ) -> CommandOutcome:
+        """One send of :meth:`async_send_command`'s ``body`` and its wait; the caller holds
+        the command lock."""
         receipt = asyncio.Event()
 
         def match(inbound: Inbound) -> object | None:
@@ -1622,69 +1679,66 @@ class StationSession:
             _raise_for_code(command, code)
             return True
 
-        async with self._op("command"):
-            _LOGGER.debug(
-                "%s: cmd %d ch%d value3=%d / %s",
-                self._log_name,
-                command,
-                channel,
-                value3,
-                self._param(command, channel).describe(),
+        _LOGGER.debug(
+            "%s: cmd %d ch%d value3=%d / %s",
+            self._log_name,
+            command,
+            channel,
+            value3,
+            self._param(command, channel).describe(),
+        )
+        waiter = self._add_waiter(match)
+
+        def settle(_: asyncio.Future[Any]) -> None:
+            if not waiter.future.done():
+                waiter.future.set_result(True)
+
+        try:
+            if confirmed is not None:
+                confirmed.add_done_callback(settle)
+            indices = [self._send_secure(body, dev_type=target)]
+            started = time.monotonic()
+            clock, label = _StallClock(), f"cmd {command}"
+            await self._wait_until(
+                waiter.future,
+                started + min(COMMAND_RESEND_AFTER, timeout),
+                label,
+                clock=clock,
+                event=receipt,
             )
-            waiter = self._add_waiter(match)
-
-            def settle(_: asyncio.Future[Any]) -> None:
-                if not waiter.future.done():
-                    waiter.future.set_result(True)
-
-            confirmed: asyncio.Future[Any] | None = None
-            try:
-                if confirm is not None:
-                    confirmed = confirm()
-                    confirmed.add_done_callback(settle)
-                indices = [self._send_secure(body, dev_type=target)]
-                started = time.monotonic()
-                clock, label = _StallClock(), f"cmd {command}"
+            if (
+                self._resends_commands()
+                and not waiter.future.done()
+                and not receipt.is_set()
+                and not self._link.acked(indices)
+            ):
+                _LOGGER.debug(
+                    "%s: cmd %d (%s): no receipt or ACK after %.1fs; resending",
+                    self._log_name,
+                    command,
+                    self._param(command, channel).label,
+                    COMMAND_RESEND_AFTER,
+                )
+                indices.append(self._send_secure(body, dev_type=target))
+            await self._wait_until(waiter.future, started + timeout, label, clock=clock)
+            if not waiter.future.done() and not receipt.is_set() and self._link.acked(indices):
+                _LOGGER.debug(
+                    "%s: cmd %d (%s) acknowledged without a receipt; waiting for it",
+                    self._log_name,
+                    command,
+                    self._param(command, channel).label,
+                )
                 await self._wait_until(
                     waiter.future,
-                    started + min(COMMAND_RESEND_AFTER, timeout),
+                    started + COMMAND_RECEIPT_TIMEOUT,
                     label,
                     clock=clock,
                     event=receipt,
                 )
-                if (
-                    self._resends_commands()
-                    and not waiter.future.done()
-                    and not receipt.is_set()
-                    and not self._link.acked(indices)
-                ):
-                    _LOGGER.debug(
-                        "%s: cmd %d (%s): no receipt or ACK after %.1fs; resending",
-                        self._log_name,
-                        command,
-                        self._param(command, channel).label,
-                        COMMAND_RESEND_AFTER,
-                    )
-                    indices.append(self._send_secure(body, dev_type=target))
-                await self._wait_until(waiter.future, started + timeout, label, clock=clock)
-                if not waiter.future.done() and not receipt.is_set() and self._link.acked(indices):
-                    _LOGGER.debug(
-                        "%s: cmd %d (%s) acknowledged without a receipt; waiting for it",
-                        self._log_name,
-                        command,
-                        self._param(command, channel).label,
-                    )
-                    await self._wait_until(
-                        waiter.future,
-                        started + COMMAND_RECEIPT_TIMEOUT,
-                        label,
-                        clock=clock,
-                        event=receipt,
-                    )
-            finally:
-                if confirmed is not None:
-                    confirmed.remove_done_callback(settle)
-                self._remove_waiter(waiter)
+        finally:
+            if confirmed is not None:
+                confirmed.remove_done_callback(settle)
+            self._remove_waiter(waiter)
         _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
         if waiter.future.done() and not waiter.future.cancelled():
             if waiter.future.result() is not _RECEIPT_RESULT:
@@ -1760,6 +1814,7 @@ class StationSession:
         No resend: the station queues channel-0 frames, so a resend would queue a
         second copy.
         """
+        started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
         plaintext = body(self._require_creds().account_id)
@@ -1767,7 +1822,7 @@ class StationSession:
         def match(inbound: Inbound) -> int | None:
             return inbound.receipt() if inbound.type == command else None
 
-        async with self._op(f"cmd {command} write"):
+        async def attempt() -> bool:
             _LOGGER.debug(
                 "%s: tx JSON frame %d ch%d (%d bytes): %s",
                 self._log_name,
@@ -1796,8 +1851,11 @@ class StationSession:
                 if isinstance(error, DeviceTimeoutError):
                     raise error from None
                 return False
-        _raise_for_code(command, code)
-        return True
+            _raise_for_code(command, code, from_result=True)
+            return True
+
+        async with self._op(f"cmd {command} write"):
+            return await resend_busy(attempt, started=started, log_name=self._log_name)
 
     async def _confirm_params(
         self, command: int, expected: Mapping[int, Mapping[int, int]]
@@ -1945,10 +2003,13 @@ class StationSession:
         :meth:`async_send_command`; a standalone T8170 receipts it and sends no result, so
         it returns ``DELIVERED`` after ``timeout`` (confirm by read-back).
         """
+        started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
         if recipe.cmd == RecipeCommand.SET_PAYLOAD and recipe.sub_cmd is not None:
             if recipe.result_from is not ResultFrom.CALLBACK:
-                return await self._run_notify_command(recipe, channel=channel, timeout=timeout)
+                return await self._run_notify_command(
+                    recipe, channel=channel, timeout=timeout, started=started
+                )
             outcome = await self.async_send_command(
                 recipe.sub_cmd,
                 channel=channel,
@@ -1956,11 +2017,15 @@ class StationSession:
                 timeout=timeout,
             )
             return RecipeReply(outcome)
-        async with self._recipe_lock:
-            return await self._run_recipe(recipe, channel=channel, timeout=timeout)
+        async with self._recipe_lock:  # held across a busy resend: recipes stay in order
+            return await resend_busy(
+                lambda: self._run_recipe(recipe, channel=channel, timeout=timeout),
+                started=started,
+                log_name=self._log_name,
+            )
 
     async def _run_notify_command(
-        self, recipe: Recipe, *, channel: int, timeout: float
+        self, recipe: Recipe, *, channel: int, timeout: float, started: float
     ) -> RecipeReply:
         """Send the 1350 command of a notify-answered ``recipe`` to ``channel`` (the station
         itself, 255: :attr:`command_channel`) and take the first 1351 notify naming its
@@ -2014,11 +2079,15 @@ class StationSession:
             channel,
         )
         async with self._op(f"recipe {recipe.identifier}"):
-            reply = await self._request(
-                lambda: self._send_secure(body, dev_type=target),
-                match,
-                timeout=timeout,
-                label=f"recipe {recipe.identifier}",
+            reply = await resend_busy(
+                lambda: self._request(
+                    lambda: self._send_secure(body, dev_type=target),
+                    match,
+                    timeout=timeout,
+                    label=f"recipe {recipe.identifier}",
+                ),
+                started=started,
+                log_name=self._log_name,
             )
         return cast(RecipeReply, reply)
 
@@ -2083,10 +2152,14 @@ class StationSession:
         back. A ``channel`` or account id the frame cannot carry raises
         :class:`ValueError` before anything is sent, like any out-of-domain argument.
         """
+        started = time.monotonic()
+        timeout = _or(timeout, COMMAND_TIMEOUT)
         await self.async_connect()
         async with self._op("ECB command"):
-            await self._send_ecb_scalar(
-                command, value, channel=channel, timeout=_or(timeout, COMMAND_TIMEOUT)
+            await resend_busy(
+                lambda: self._send_ecb_scalar(command, value, channel=channel, timeout=timeout),
+                started=started,
+                log_name=self._log_name,
             )
 
     async def _send_ecb_scalar(
@@ -2167,7 +2240,7 @@ class StationSession:
                 self._log_name,
                 command,
             )
-        _raise_for_code(command, code)
+        _raise_for_code(command, code, from_result=True)
 
     async def async_send_string_command(
         self,
@@ -2190,6 +2263,7 @@ class StationSession:
         Over WebRTC the body carries the public-key field, zero-filled (declared, eufy
         app), and a recording's playback (1025) raises :class:`UnsupportedError` first.
         """
+        started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
         rtc = self._p2p_link is None
         if rtc and command == CMD_RECORD_VIEW:
@@ -2203,7 +2277,7 @@ class StationSession:
         def match(inbound: Inbound) -> int | None:
             return inbound.receipt() if inbound.type == command else None
 
-        async with self._op("string command"):
+        async def attempt() -> None:
             _LOGGER.debug(
                 "%s: tx string cmd %d ch%d number %d: %s",
                 self._log_name,
@@ -2229,8 +2303,11 @@ class StationSession:
                 )
             except DeviceTimeoutError:
                 raise self._unanswered_error(command, 0, indices) from None
-        _LOGGER.debug("%s: string cmd %d receipt %d", self._log_name, command, code)
-        _raise_for_code(command, code)
+            _LOGGER.debug("%s: string cmd %d receipt %d", self._log_name, command, code)
+            _raise_for_code(command, code, from_result=True)
+
+        async with self._op("string command"):
+            await resend_busy(attempt, started=started, log_name=self._log_name)
 
     async def async_get_storage(self, *, timeout: float | None = None) -> StorageInfo:
         """Read the station's storage record (``1307`` / ``11001``): disk and eMMC figures.
@@ -4387,10 +4464,11 @@ def _frame_camera(frame: Frame) -> int | None:
     return frame.subheader[2] if len(frame.subheader) > 2 else None
 
 
-def _raise_for_code(command: int, code: int) -> None:
-    """Raise the :func:`_rejection` of a non-zero result code."""
+def _raise_for_code(command: int, code: int, *, from_result: bool = False) -> None:
+    """Raise the :func:`_rejection` of a non-zero result code (``from_result``: the
+    command's channel-0 result)."""
     if code != 0:
-        raise _rejection(command, code, ECB_RESULT_CODES.get(code, ""))
+        raise _rejection(command, code, ECB_RESULT_CODES.get(code, ""), from_result=from_result)
 
 
 _RECEIPT_RESULT: Final = object()

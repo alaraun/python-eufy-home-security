@@ -352,8 +352,8 @@ reads it as the eufy app does:
 - Code 0 is done (for a recipe without a notify answer, the app's final result);
   −108 and −103 raise `CommandUnsupportedError`, −104 `AccountRejectedError`, any other
   non-zero code `CommandRejectedError`.
-  The app retries codes 1 to 20 for up to 10 s; the library raises at once (a station
-  call may retry, as a preset go-to on a busy camera does).
+  A result of 1 to 20 (busy) sends the command once more, at once, if it came within
+  10 s of the command's start; the second answer is final, as in the eufy app.
 - A result is never JSON: it is counted in `SessionStats.receipts_by_code`, never in
   `dropped_undecodable`, and logged at DEBUG as
   `result 0x06a4 ch0 enc1 len 132: code 0 TAKEN, tail nonzero` (frame type, channel,

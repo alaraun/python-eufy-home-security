@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import gc
 import json
@@ -18,11 +19,15 @@ import pytest
 
 import eufy_home_security.p2p.session as session_mod
 import eufy_home_security.p2p.session as session_module
+import eufy_home_security.p2p.session.core as session_core
 import eufy_home_security.p2p.session.link as link_module
 import eufy_home_security.p2p.session.media_stream as media_stream_module
 from eufy_home_security._logging import set_secret_logging, set_wire_logging
 from eufy_home_security.devices.recipes import (
     PanTilt,
+    Recipe,
+    RecipeCommand,
+    ResultFrom,
     goto_preset,
     pan_tilt,
     query_preset_positions,
@@ -90,6 +95,8 @@ from eufy_home_security.p2p.media import (
     generate_media_rsa_key,
 )
 from eufy_home_security.p2p.messages import (
+    CMD_SET_ARMING,
+    CMD_SET_DEVS_TONE_FILE,
     DB_QUERY_HISTORY,
     DB_QUERY_LOCAL_EVENTS,
     HISTORY_RECORD_COUNTER,
@@ -6269,15 +6276,17 @@ async def test_a_gcm_session_takes_receipts_whatever_their_data_area(  # noqa: P
     assert (first.outcome, second.outcome) == (CommandOutcome.DELIVERED,) * 2
     assert station.pan_tilts == [PanTilt.LEFT, PanTilt.LEFT]
     assert err.value.code == 1
-    assert stats.receipts_by_code == {"0": 3, "1": 1}  # the query's, two steps, the refusal
+    # the query's, two steps, the busy refusal and its one resend's
+    assert stats.receipts_by_code == {"0": 3, "1": 2}
     assert stats.dropped_undecodable == 0
     label = "nonzero" if noise else "zero"
     name = session._log_name
+    busy = f"{name}: result 0x06a4 ch0 enc0 len {length}: code 1 {RECEIPT_CODES.get(1, '')}, "
     assert _messages(caplog, "result 0x06a4") == [
         f"{name}: result 0x06a4 ch0 enc0 len {length}: code 0 TAKEN, tail {label}",
         f"{name}: result 0x06a4 ch0 enc0 len {length}: code 0 TAKEN, tail {label}",
-        f"{name}: result 0x06a4 ch0 enc0 len {length}: code 1 {RECEIPT_CODES.get(1, '')}, "
-        f"tail {label}",
+        f"{busy}tail {label}",
+        f"{busy}tail {label}",
     ]
 
 
@@ -6338,6 +6347,359 @@ async def test_a_command_takes_a_result_of_any_length_the_app_reads(
         await session.async_close()
     if expected != 0:  # the 1700 result, counted by its code once, or not at all
         assert stats.receipts_by_code.get(str(expected), 0) == (length <= RECEIPT_LEN)
+
+
+_BUSY_PATHS: dict[str, tuple[Callable[[FakeStation, int], None], Any, Any]] = {
+    # path → (make the station answer ``code``, send once, count what the station got)
+    "recipe": (
+        lambda st, code: setattr(st, "doorbell_receipt_code", lambda: code),
+        lambda s: s.async_run_recipe(goto_preset(2), timeout=1.0),
+        lambda st: len(st.doorbell_payloads),
+    ),
+    "notify-recipe": (
+        lambda st, code: st.refused_commands.update({9999: code}),
+        lambda s: s.async_run_recipe(
+            Recipe(
+                identifier="probe",
+                cmd=RecipeCommand.SET_PAYLOAD,
+                sub_cmd=9999,
+                notify_cmd=9999,
+                result_from=ResultFrom.NOTIFY,
+            ),
+            timeout=1.0,
+        ),
+        lambda st: sum(o.get("cmd") == 9999 for o in st.received),
+    ),
+    "command": (
+        lambda st, code: st.refused_commands.update({1214: code}),
+        lambda s: s.async_send_command(1214, payload={"value": 1}, timeout=1.0),
+        lambda st: sum(o.get("cmd") == 1214 for o in st.received),
+    ),
+    "arm": (
+        lambda st, code: st.refused_commands.update({1224: code}),
+        lambda s: s.async_set_guard_mode(GuardMode.HOME, timeout=1.0),
+        lambda st: sum(o.get("cmd") == 1224 for o in st.received),
+    ),
+    "arm-scalar": (
+        lambda st, code: st.refused_scalars.update({1224: code}),
+        lambda s: s.async_set_guard_mode(GuardMode.HOME, timeout=1.0, scalar=True),
+        lambda st: sum(t == 1224 for t, _, _ in st.ecb_received),
+    ),
+    "scalar": (
+        lambda st, code: st.refused_scalars.update({1400: code}),
+        lambda s: s.async_send_ecb_scalar(1400, 1, channel=0, timeout=1.0),
+        lambda st: sum(t == 1400 for t, _, _ in st.ecb_received),
+    ),
+    "string": (
+        lambda st, code: st.refused_commands.update({1215: code}),
+        lambda s: s.async_send_string_command(1215, "JST-9|1.1307", channel=0, timeout=1.0),
+        lambda st: len(st.string_commands_received),
+    ),
+    "json-frame": (
+        lambda st, code: setattr(st, "config_receipt_code", code),
+        lambda s: s.async_send_json_frame(
+            1256, lambda account: json.dumps({"account_id": account}).encode(), timeout=1.0
+        ),
+        lambda st: len(st.config_frames_received),
+    ),
+}
+
+
+@pytest.mark.parametrize("path", list(_BUSY_PATHS))
+@pytest.mark.parametrize(("code", "sends"), [(1, 2), (20, 2), (21, 1), (-1, 1)])
+async def test_a_busy_result_is_sent_once_more_on_every_command_path(
+    station: FakeStation, path: str, code: int, sends: int
+) -> None:
+    """A channel-0 result of 1 to 20 sends the command once more at once, as the eufy app
+    resends such a request, and the second answer is final; any other code ends it."""
+    answer, send, count = _BUSY_PATHS[path]
+    answer(station, code)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        with pytest.raises(CommandRejectedError) as err:
+            await send(session)
+    finally:
+        await session.async_close()
+    assert (err.value.code, err.value.from_result) == (code, True)
+    assert err.value.__context__ is None  # the caller sees the final answer alone
+    assert count(station) == sends
+
+
+class _BusyOnce(dict[int, int]):
+    """A refusal table whose every entry answers its command once."""
+
+    def get(self, key: int, default: int | None = None) -> int | None:  # type: ignore[override]
+        return self.pop(key) if key in self else default
+
+
+def _busy_first_doorbell(st: FakeStation) -> None:
+    answers = iter([1])
+    st.doorbell_receipt_code = lambda: next(answers, 0)  # type: ignore[method-assign]
+
+
+def _busy_first_config(st: FakeStation) -> None:
+    real = st._on_config_frame
+    answers = iter([1])
+
+    def once(ftype: int, obj: dict[str, Any], plain: bytes) -> None:
+        st.config_receipt_code = next(answers, 0)
+        real(ftype, obj, plain)
+
+    st._on_config_frame = once  # type: ignore[method-assign]
+
+
+def _busy_first_notify(st: FakeStation) -> None:
+    st.refused_commands = _BusyOnce({9999: 1})
+    st.reply_to_settings = True  # the notify that answers the recipe
+
+
+def _notify_write(value: int) -> Recipe:
+    return Recipe(
+        identifier="probe",
+        cmd=RecipeCommand.SET_PAYLOAD,
+        sub_cmd=9999,
+        params={"channel": 0, "value": value},
+        notify_cmd=9999,
+        result_from=ResultFrom.NOTIFY,
+    )
+
+
+def _json_value(plain: bytes) -> Any:
+    return json.loads(plain.split(b"\0")[0])["value"]
+
+
+def _config_body(value: int) -> Callable[[str], bytes]:
+    return lambda account: json.dumps({"account_id": account, "value": value}).encode()
+
+
+_ORDER_PATHS: dict[str, tuple[int, Callable[[FakeStation], None], Any, Any, Any]] = {
+    # path → (busy frame type, answer the first send busy, write v, sent values, stored)
+    "recipe": (
+        FrameType.DOORBELL_PAYLOAD,
+        _busy_first_doorbell,
+        lambda s, v: s.async_run_recipe(goto_preset(v), timeout=1.0),
+        lambda st: [o["data"]["value"] for o in st.doorbell_payloads],
+        lambda st: st.preset_gotos[-1],
+    ),
+    "notify-recipe": (
+        FrameType.CMD_TRANSFER,
+        _busy_first_notify,
+        lambda s, v: s.async_run_recipe(_notify_write(v), timeout=1.0),
+        lambda st: [o["payload"]["value"] for o in st.received if o.get("cmd") == 9999],
+        lambda st: int(st.params[0][9999]),
+    ),
+    "command": (
+        FrameType.CMD_TRANSFER,
+        lambda st: setattr(st, "refused_commands", _BusyOnce({1214: 1})),
+        lambda s, v: s.async_send_command(1214, payload={"channel": 0, "value": v}, timeout=1.0),
+        lambda st: [o["payload"]["value"] for o in st.received if o.get("cmd") == 1214],
+        lambda st: int(st.params[0][1214]),
+    ),
+    "arm": (
+        FrameType.CMD_TRANSFER,
+        lambda st: setattr(st, "refused_commands", _BusyOnce({1224: 1})),
+        lambda s, v: s.async_set_guard_mode(GuardMode(v), timeout=1.0),
+        lambda st: [o["payload"]["mode_type"] for o in st.received if o.get("cmd") == 1224],
+        lambda st: st.guard_mode,
+    ),
+    "arm-scalar": (
+        CMD_SET_ARMING,
+        lambda st: setattr(st, "refused_scalars", _BusyOnce({1224: 1})),
+        lambda s, v: s.async_set_guard_mode(GuardMode(v), timeout=1.0, scalar=True),
+        lambda st: [v for t, _, v in st.ecb_received if t == 1224],
+        lambda st: st.guard_mode,
+    ),
+    "scalar": (
+        1400,
+        lambda st: setattr(st, "refused_scalars", _BusyOnce({1400: 1})),
+        lambda s, v: s.async_send_ecb_scalar(1400, v, channel=0, timeout=1.0),
+        lambda st: [v for t, _, v in st.ecb_received if t == 1400],
+        lambda st: int(st.params[0][1400]),
+    ),
+    "string": (
+        1215,
+        lambda st: setattr(st, "refused_commands", _BusyOnce({1215: 1})),
+        lambda s, v: s.async_send_string_command(1215, str(v), channel=0, timeout=1.0),
+        lambda st: [int(v) for _, _, v in st.string_commands_received],
+        lambda st: int(st.params[0][1215]),
+    ),
+    "json-frame": (
+        1256,
+        _busy_first_config,
+        lambda s, v: s.async_send_json_frame(1256, _config_body(v), timeout=1.0),
+        lambda st: [_json_value(b) for t, b in st.config_frames_received if t == 1256],
+        lambda st: _json_value(base64.b64decode(st.stored_config[1256])),
+    ),
+}
+
+
+@pytest.mark.parametrize("path", list(_ORDER_PATHS))
+async def test_a_busy_resend_goes_out_before_a_queued_write(
+    station: FakeStation, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The busy resend is sent before a write queued behind it, as the eufy app keeps a
+    request queued until its final answer: two writes of one setting, the first answered
+    busy once, reach the station as the first, its resend, the second, and the second's
+    value stays."""
+    busy_type, busy_first, write, sent, stored = _ORDER_PATHS[path]
+    first, second = (GuardMode.HOME, GuardMode.AWAY) if path.startswith("arm") else (50, 60)
+    busy_first(station)
+    real_send = station.send_frame
+
+    def slow_busy(ftype: int, payload: bytes, **kwargs: Any) -> None:
+        if ftype == busy_type and payload[:4] == struct.pack("<i", 1):
+            # the busy answer comes once the second write is queued
+            asyncio.get_running_loop().call_later(0.3, lambda: real_send(ftype, payload, **kwargs))
+            return
+        real_send(ftype, payload, **kwargs)
+
+    monkeypatch.setattr(station, "send_frame", slow_busy)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        older = asyncio.create_task(write(session, first))
+        await asyncio.sleep(0.05)
+        newer = asyncio.create_task(write(session, second))
+        await asyncio.gather(older, newer)
+    finally:
+        await session.async_close()
+    assert sent(station) == [first, first, second]
+    assert stored(station) == second
+
+
+async def test_a_busy_resent_alarm_leaves_no_frame_waiter(station: FakeStation) -> None:
+    """An alarm command answered busy once watches its alarm frame once, and nothing of
+    that watch is left once it returns."""
+    station.refused_commands = _BusyOnce({CMD_SET_DEVS_TONE_FILE: 1})
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        outcome = await session.async_send_alarm(
+            CMD_SET_DEVS_TONE_FILE, {"channel": 0, "time_out": 5}, channel=0, on=True, timeout=0.3
+        )
+        waiters = (list(session._siren_waiters), list(session._tone_waiters))
+    finally:
+        await session.async_close()
+    assert outcome is CommandOutcome.DELIVERED
+    assert sum(o.get("cmd") == CMD_SET_DEVS_TONE_FILE for o in station.received) == 2
+    assert waiters == ([], [])
+
+
+async def test_a_busy_result_after_the_apps_window_is_final(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The resend goes out only within 10 s of the command's start, as in the app."""
+    monkeypatch.setattr(session_core, "RESULT_RESEND_WINDOW", 0.0)
+    station.refused_scalars[1400] = 1
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        with pytest.raises(CommandRejectedError):
+            await session.async_send_ecb_scalar(1400, 1, channel=0, timeout=1.0)
+    finally:
+        await session.async_close()
+    assert [t for t, _, _ in station.ecb_received] == [1400]
+
+
+async def test_a_busy_results_window_counts_the_wait_for_the_command_lock(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The resend window runs from the call, the time queued for the command lock included,
+    as the eufy app counts it from the request's creation."""
+    monkeypatch.setattr(session_core, "RESULT_RESEND_WINDOW", 0.3)
+    station.refused_commands = _BusyOnce({1214: 1})
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        async with session._op("held"):
+            command = asyncio.create_task(
+                session.async_send_command(1214, payload={"value": 1}, timeout=1.0)
+            )
+            await asyncio.sleep(0.4)
+        with pytest.raises(CommandRejectedError) as rejected:
+            await command
+    finally:
+        await session.async_close()
+    assert rejected.value.code == 1
+    assert sum(o.get("cmd") == 1214 for o in station.received) == 1
+
+
+_REPLY_PATHS: dict[int, Callable[[StationSession], Any]] = {
+    1214: lambda s: s.async_send_command(1214, payload={"value": 1}, timeout=1.0),
+    # a schedule arm is decided by its reply, not by the mode report
+    1224: lambda s: s.async_set_guard_mode(GuardMode.SCHEDULE, timeout=1.0),
+}
+
+
+@pytest.mark.parametrize("command", list(_REPLY_PATHS), ids=["command", "arm"])
+async def test_a_busy_code_in_a_reply_body_is_not_resent(
+    station: FakeStation, command: int
+) -> None:
+    """Only the command's channel-0 result is resent on; a code in its 0x0547 reply is
+    the reply's, as the app's request client sees it."""
+    station.reply_to_settings = True
+    station.reply_codes[command] = 1
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        with pytest.raises(CommandRejectedError) as err:
+            await _REPLY_PATHS[command](session)
+    finally:
+        await session.async_close()
+    assert (err.value.code, err.value.from_result) == (1, False)
+    assert sum(o.get("cmd") == command for o in station.received) == 1
+
+
+async def test_a_mode_report_naming_another_mode_is_not_resent(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A guard-mode report naming another mode than the one asked (Home, 1, inside the
+    busy range) is the station's state, not the arm's result: raised, never resent."""
+    station.arm_result_delay = 0.3  # the report comes first
+    report = station.send_alarm_mode
+    monkeypatch.setattr(station, "send_alarm_mode", lambda mode, **kw: report(GuardMode.HOME, **kw))
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        with pytest.raises(CommandRejectedError) as err:
+            await session.async_set_guard_mode(GuardMode.DISARMED, timeout=1.0)
+    finally:
+        await session.async_close()
+    assert (err.value.code, err.value.from_result) == (GuardMode.HOME, False)
+    assert sum(o.get("cmd") == 1224 for o in station.received) == 1
+
+
+async def test_a_resent_schedule_arm_reads_its_own_answer(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slot's mode report during the busy first send does not cut the resend's wait
+    short: the resend waits for its own result, with no read-back."""
+    monkeypatch.setattr(session_module, "MODE_REPORT_GRACE", 0.2)
+    station.params[255] |= {1224: "0", 1151: "0"}
+    station.refused_commands = _BusyOnce({1224: 1})
+    station.arm_result_delay = 0.1
+    real_send = station.send_frame
+
+    def slow_busy(ftype: int, payload: bytes, **kwargs: Any) -> None:
+        if ftype == FrameType.CMD_TRANSFER and payload[:4] == struct.pack("<i", 1):
+            # a slot's report first, then the busy answer
+            station.send_alarm_mode(GuardMode.HOME)
+            asyncio.get_running_loop().call_later(0.5, lambda: real_send(ftype, payload, **kwargs))
+            return
+        real_send(ftype, payload, **kwargs)
+
+    monkeypatch.setattr(station, "send_frame", slow_busy)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_get_params()
+        queries = station.param_queries
+        armed = await session.async_set_guard_mode(GuardMode.SCHEDULE, timeout=3.0)
+    finally:
+        await session.async_close()
+    assert armed is GuardMode.SCHEDULE
+    assert sum(o.get("cmd") == 1224 for o in station.received) == 2
+    assert station.param_queries == queries
 
 
 @pytest.mark.parametrize("late", [True, False], ids=["late-reply", "lost-reply"])

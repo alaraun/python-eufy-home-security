@@ -70,6 +70,18 @@ with the id at the command object's top level.
   reads as success. Frames that do not decode (and `0x04B1`/`0x04B2`) are not
   counted as results: they cannot be attributed to a command.
 - GCM settings commands send **no** command result. Only read-back confirms them.
+- **A busy result is sent once more** **[declared, app]**: a command whose channel-0
+  result (receipt) is 1 to 20 is sent again at once, once, if that result came within 10 s
+  of the command's start; the second answer is final. A code in a `0x0547` reply's body is
+  not resent on. The library does this for every command it sends this way (1700 recipes,
+  `0x0546` command objects and 1350 notify commands, the guard-mode write, ECB scalars,
+  string commands and JSON frames), raising the final code as `CommandRejectedError` with
+  `from_result` True. The resend goes out under the same command lock, so a command queued
+  behind it is sent after it and two writes of one setting keep their order, as the eufy
+  app keeps a request queued until its final answer. A 1700 recipe's resend goes out under
+  the recipe lock: a recipe queued behind it is sent after it, while other commands are
+  not held, as a recipe holds the command lock for its send only. Live opens and talkback
+  are not resent.
 
 ### Command receipt **[verified]**
 
@@ -1545,8 +1557,9 @@ distinguishes them; 6033 frees a slot and the next store then takes
 
 **A preset command sent while the camera is still moving is rejected with receipt
 code 1** — a 6034 read right after a 6032 store got code 1 and the same read succeeded
-seconds later. Code 1 here means "busy", not "bad command", so it is worth re-sending
-**[verified, T8170]**.
+seconds later. Code 1 here means "busy", not "bad command" **[verified, T8170]**. The
+library resends it once, at once, as it does every command whose result is 1 to 20
+([What counts as success](#what-counts-as-success)).
 
 **6249 `device_thumbnail_path` is a HomeBase (T8030) command, not a camera one**: it is
 `cmd 1350 / subCmd 6249` (notify `1351/6249`) in the T8030 handler and absent from the

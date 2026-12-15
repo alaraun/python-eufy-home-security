@@ -212,7 +212,7 @@ attempts. A test that meets such a wait on purpose shortens it.
 | the next command's wait for a live stop's receipt | `p2p.session.MEDIA_STOP_RECEIPT_WAIT` | 1 s |
 | preset image stream idle, capture start | `station.PRESET_STREAM_IDLE_SECONDS`, `p2p.broadcast.CAPTURE_START_TIMEOUT` | 1 s, 2 s |
 | preset turn, pan/tilt step settle | `station.PRESET_SETTLE_SECONDS`, `PTZ_SETTLE_SECONDS` | 0.05 s each |
-| re-send while the camera moves; default-preset write result | `station.PTZ_BUSY_DELAY`, `DEFAULT_PRESET_RESULT_WAIT` | 0.05 s, 0.1 s |
+| default-preset write result | `station.DEFAULT_PRESET_RESULT_WAIT` | 0.1 s |
 | full-resolution live image, live open (1700) | `station.FULL_RESOLUTION_TIMEOUT`, `devices.recipes.LIVE_OPEN_TIMEOUT` | 1 s, 2 s |
 | LAN search (`async_probe_lan`, `async_station_choices`) | `p2p.pppp.LAN_DISCOVERY_TIMEOUT` | 0.5 s |
 | rendezvous probe of `async_station_choices`: per station, all | `client.RENDEZVOUS_PROBE_TIMEOUT`, `RENDEZVOUS_PROBE_BUDGET` | 0.5 s, 2 s |

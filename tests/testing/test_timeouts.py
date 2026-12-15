@@ -64,7 +64,6 @@ def test_short_timeouts_sets_every_listed_wait_on_its_module() -> None:
     [
         "PRESET_SETTLE_SECONDS",
         "PTZ_SETTLE_SECONDS",
-        "PTZ_BUSY_DELAY",
         "DEFAULT_PRESET_RESULT_WAIT",
         "FULL_RESOLUTION_TIMEOUT",
         "LIVE_OPEN_TIMEOUT",

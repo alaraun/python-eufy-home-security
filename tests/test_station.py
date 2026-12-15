@@ -7074,45 +7074,18 @@ async def test_preset_picture_of_an_empty_slot_is_none(
     assert await standalone_station.async_preset_picture("T8170P2000054321", 4) is None
 
 
-async def test_preset_command_retries_while_the_camera_moves(
+async def test_a_busy_preset_command_is_sent_once_more_at_once(
     standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Receipt code 1 means "still moving", so the recipe is re-sent, not given up on."""
-    monkeypatch.setattr(station_mod, "PTZ_BUSY_DELAY", 0.0)
-    codes = iter([1, 1, 0])
+    """Receipt code 1 ("still moving"): the recipe is sent once more, and its answer is
+    taken."""
+    codes = iter([1, 0])
     monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: next(codes, 0))
 
-    async with asyncio.timeout(2):  # the real delay would wait 3 s per re-send
-        slots = await standalone_station.async_refresh_presets("T8170P2000054321")
+    slots = await standalone_station.async_refresh_presets("T8170P2000054321")
 
     assert len(slots) == 10
-    assert len([b for b in fake.doorbell_payloads if b.get("commandType") == 6034]) == 3
-
-
-async def test_preset_command_gives_up_after_too_many_busy_answers(
-    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(station_mod, "PTZ_BUSY_DELAY", 0.0)
-    monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: 1)
-
-    with pytest.raises(CommandRejectedError) as err:
-        await standalone_station.async_refresh_presets("T8170P2000054321")
-
-    assert err.value.code == 1
-    sent = [b for b in fake.doorbell_payloads if b.get("commandType") == 6034]
-    assert len(sent) == station_mod.PTZ_BUSY_ATTEMPTS
-
-
-async def test_preset_command_does_not_retry_another_code(
-    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: -1)
-
-    with pytest.raises(CommandRejectedError) as err:
-        await standalone_station.async_refresh_presets("T8170P2000054321")
-
-    assert err.value.code == -1
-    assert len([b for b in fake.doorbell_payloads if b.get("commandType") == 6034]) == 1
+    assert len([b for b in fake.doorbell_payloads if b.get("commandType") == 6034]) == 2
 
 
 async def test_live_camera_image_rereads_presets_ptz(
