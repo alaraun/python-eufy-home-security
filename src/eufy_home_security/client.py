@@ -342,8 +342,7 @@ class EufySecurity:
         station_hosts: Mapping[str, str] | None = None,
         local_ports: Mapping[str, int] | None = None,
         claims: StationClaims | None = None,
-        stations: Mapping[str, Reach] | None = None,
-        station_filter: Callable[[CloudDevice], bool] | None = None,
+        stations: Mapping[str, Reach] | Callable[[CloudDevice], Reach | None] | None = None,
         install: InstallState | None = None,
         deduplicate: bool = True,
         cloud_state_refresh: float = CLOUD_STATE_REFRESH,
@@ -401,16 +400,19 @@ class EufySecurity:
         ``install`` (:class:`~.install.InstallState`) to every account, so a request
         throttle the cloud answers one account with holds off the others too.
 
-        ``stations`` includes stations by serial (see :mod:`.inclusion`):
+        ``stations`` selects stations (see :mod:`.inclusion`): a mapping by serial
+        or a synchronous callable taking a station's :class:`CloudDevice` record.
         ``Reach.LOCAL`` builds a :class:`Station`, ``Reach.REMOTE`` a
-        :class:`RemoteStation`; a station not listed is left out, and push events for
-        it are dropped. None includes every station locally.
+        :class:`RemoteStation`; a missing mapping entry or a callable returning
+        None leaves the station out, together with its paired devices, without
+        removing them from ``listed_devices``. Its push events are dropped.
+        None as the argument includes every station locally.
 
-        ``station_filter`` optionally narrows the station selection using each
-        station's cloud device record. False leaves the station out, together
-        with its paired devices, without removing them from ``listed_devices``.
-        The filter must be synchronous, free of I/O and stable for the client's
-        lifetime. Rebuild the client to change which existing stations it serves.
+        The callable must be free of I/O. Its first answer for each station serial
+        is retained for the client's lifetime, including None. Newly discovered
+        stations receive their own selection. Rebuild the client to change an
+        existing selection. An exception from the callable propagates from
+        ``async_discover`` after ``listed_devices`` has been replaced.
 
         ``deduplicate`` (default) passes every :class:`SecurityEvent` from both channels
         through one :class:`~.events.EventDeduplicator` (:attr:`deduplicator`) before
@@ -517,8 +519,8 @@ class EufySecurity:
         # would otherwise each fetch the device list, owner id and security realm.
         self._credentials_lock = asyncio.Lock()
         self._claims = claims
-        self._included = dict(stations) if stations is not None else None
-        self._station_filter = station_filter
+        self._included = stations if stations is None or callable(stations) else dict(stations)
+        self._station_reaches: dict[str, Reach | None] = {}
         self.stations: dict[str, Station] = {}
         self.remote_stations: dict[str, RemoteStation] = {}
         # Stations on the account this instance does not serve: their pushes are dropped.
@@ -835,12 +837,7 @@ class EufySecurity:
         # account holds: served without it); a lock paired to a station the inclusion
         # leaves out is claimed by nobody here.
         stations = {d.device_sn for d in candidates}
-        included = [
-            d
-            for d in candidates
-            if self._reach(d.device_sn) is not None
-            and (self._station_filter is None or self._station_filter(d))
-        ]
+        included = [d for d in candidates if self._reach(d) is not None]
         left_out = stations - {d.device_sn for d in included}
         self._left_out = frozenset(left_out)
         locks = [
@@ -870,7 +867,7 @@ class EufySecurity:
             sub_devices = tuple(children.get(serial, ()))
             if serial in built_now or serial not in served or serial in self.remote_stations:
                 continue
-            if self._reach(serial) is Reach.REMOTE:
+            if self._reach(device) is Reach.REMOTE:
                 self.remote_stations[serial] = RemoteStation(device=device, sub_devices=sub_devices)
                 continue
             session = self._station_session(
@@ -1376,7 +1373,12 @@ class EufySecurity:
             error = None
         self._bus.emit(PushChanged(running=running, error=error))
 
-    def _reach(self, serial: str) -> Reach | None:
+    def _reach(self, device: CloudDevice) -> Reach | None:
+        serial = device.device_sn
+        if callable(self._included):
+            if serial not in self._station_reaches:
+                self._station_reaches[serial] = self._included(device)
+            return self._station_reaches[serial]
         return Reach.LOCAL if self._included is None else self._included.get(serial)
 
     def _search_host(self, device: CloudDevice) -> str | None:

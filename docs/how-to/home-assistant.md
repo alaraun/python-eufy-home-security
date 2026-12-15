@@ -565,6 +565,33 @@ the flow before the user enables one.
   takes no command on this entry (`served_by` `none`).
 - Then the network step, for the local stations only.
 
+**Selection by policy:** Instead of a fixed serial map, `stations` may be a
+synchronous callable taking a station's `CloudDevice` and returning `Reach.LOCAL`,
+`Reach.REMOTE` or `None`. For example, to leave out user-disabled standalone
+devices while including newly discovered stations locally:
+
+```python
+stations = lambda device: (
+    None if device.is_standalone and device.device_sn in disabled_serials else Reach.LOCAL
+)
+```
+
+The callable receives station records, not their paired devices. Returning `None`
+leaves out the station and its paired devices: no station is built or claimed by
+this account, its push events are dropped, and a lock paired to it has no state
+or command path on this entry (`served_by` `none`). The devices remain in
+`listed_devices`.
+
+The callable must not perform I/O. The first answer for each serial, including
+`None`, is retained for the client's lifetime. Newly discovered stations receive
+their own selection. Rebuild the client to change an existing selection. An
+exception from the callable propagates from `async_discover` after
+`listed_devices` has been replaced.
+
+With several accounts, a station excluded by one account can still be claimed
+by another account that includes it. Apply the same exclusion policy to every
+account when a station must not be served anywhere in the integration.
+
 **Options flow:** the same step, run again with a fresh `async_station_choices()`.
 Changing it reloads the entry. The probe is safe on a loaded entry: it never sends a
 `LAN_SEARCH` or a rendezvous request for a station that has a connected session, and reports that station as local
