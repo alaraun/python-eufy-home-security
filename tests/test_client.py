@@ -3037,6 +3037,218 @@ async def test_stations_are_included_locally_remotely_or_not_at_all() -> None:
     assert received == [SYNTHETIC.station_sn, "T8030P2000099999"]
 
 
+async def test_station_selection_leaves_out_a_standalone_station(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    disabled = "T8170P0000000001"
+    enabled = "T8170P0000000002"
+    cloud = FakeCloud(
+        devices=[
+            station_device(),
+            camera_device(),
+            standalone_device(disabled),
+            standalone_device(enabled),
+        ]
+    )
+    claims = StationClaims()
+    started: list[str] = []
+
+    async def start(station: Station) -> None:
+        started.append(station.serial)
+
+    monkeypatch.setattr(Station, "async_start", start)
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            cloud,
+            claims=claims,
+            stations=lambda device: (
+                None if device.is_standalone and device.device_sn == disabled else Reach.LOCAL
+            ),
+        )
+        try:
+            await eufy.async_discover()
+
+            assert set(eufy.stations) == {
+                SYNTHETIC.station_sn,
+                enabled,
+            }
+            assert disabled in eufy.listed_devices
+            assert disabled not in eufy.remote_stations
+            assert claims.holder(disabled) is None
+
+            assert [d.device_sn for d in eufy.stations[SYNTHETIC.station_sn].sub_devices] == [
+                SYNTHETIC.camera_sn
+            ]
+
+            # New stations remain discoverable.
+            cloud.devices.append(garage_device())
+            await eufy.async_discover(refresh=True)
+
+            assert OTHER_STATION_SN in eufy.stations
+            assert disabled not in eufy.stations
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+
+            assert await eufy.async_start() == {}
+
+            assert set(started) == {
+                SYNTHETIC.station_sn,
+                enabled,
+                OTHER_STATION_SN,
+            }
+
+            push = StubPush.instances[-1]
+            for serial in (disabled, enabled):
+                push.callback(
+                    SecurityEvent(
+                        source=EventSource.CLOUD,
+                        station_sn=serial,
+                    )
+                )
+
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == [
+                enabled
+            ]
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize("reach", [Reach.LOCAL, Reach.REMOTE])
+async def test_station_selection_callable_selects_reach(
+    reach: Reach,
+) -> None:
+    claims = StationClaims()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            claims=claims,
+            stations=lambda device: reach if device.device_sn == SYNTHETIC.station_sn else None,
+        )
+        try:
+            await eufy.async_discover()
+            assert set(eufy.stations) == ({SYNTHETIC.station_sn} if reach is Reach.LOCAL else set())
+            assert set(eufy.remote_stations) == (
+                {SYNTHETIC.station_sn} if reach is Reach.REMOTE else set()
+            )
+            assert OTHER_STATION_SN in eufy.listed_devices
+            assert claims.holder(OTHER_STATION_SN) is None
+            assert claims.holder(SYNTHETIC.station_sn) == SYNTHETIC.email
+        finally:
+            await eufy.async_close()
+
+
+async def test_station_selection_leaves_out_a_homebase_and_its_camera() -> None:
+    claims = StationClaims()
+    seen: list[str] = []
+
+    def select(device: CloudDevice) -> Reach | None:
+        seen.append(device.device_sn)
+        return None if device.device_sn == SYNTHETIC.station_sn else Reach.LOCAL
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, claims=claims, stations=select)
+        try:
+            await eufy.async_discover()
+            assert set(seen) == {SYNTHETIC.station_sn, OTHER_STATION_SN}
+            assert len(seen) == 2
+            assert set(eufy.stations) == {OTHER_STATION_SN}
+            assert eufy.remote_stations == {}
+            assert SYNTHETIC.station_sn in eufy.listed_devices
+            assert SYNTHETIC.camera_sn in eufy.listed_devices
+            assert eufy.station_for(SYNTHETIC.camera_sn) is None
+            assert claims.holder(SYNTHETIC.station_sn) is None
+            assert claims.holder(OTHER_STATION_SN) == SYNTHETIC.email
+            unserved = served_by(eufy)
+            assert unserved[SYNTHETIC.station_sn] == "none"
+            assert unserved[SYNTHETIC.camera_sn] == "none"
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+            await eufy.async_start(p2p=False)
+            push = StubPush.instances[-1]
+            for serial in (SYNTHETIC.station_sn, OTHER_STATION_SN):
+                push.callback(SecurityEvent(source=EventSource.CLOUD, station_sn=serial))
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == [
+                OTHER_STATION_SN
+            ]
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize(
+    ("initial", "changed"),
+    [
+        (Reach.LOCAL, None),
+        (Reach.LOCAL, Reach.REMOTE),
+        (Reach.REMOTE, Reach.LOCAL),
+        (Reach.REMOTE, None),
+        (None, Reach.LOCAL),
+        (None, Reach.REMOTE),
+    ],
+)
+async def test_station_selection_keeps_first_answer_per_serial(
+    initial: Reach | None,
+    changed: Reach | None,
+) -> None:
+    claims = StationClaims()
+    selection = [initial]
+    calls: list[str] = []
+
+    def select(device: CloudDevice) -> Reach | None:
+        calls.append(device.device_sn)
+        return selection[0] if device.device_sn == SYNTHETIC.station_sn else None
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, claims=claims, stations=select)
+        try:
+            await eufy.async_discover()
+            local_before = eufy.stations.get(SYNTHETIC.station_sn)
+            remote_before = eufy.remote_stations.get(SYNTHETIC.station_sn)
+            assert (local_before is not None) == (initial is Reach.LOCAL)
+            assert (remote_before is not None) == (initial is Reach.REMOTE)
+
+            selection[0] = changed
+            await eufy.async_discover(refresh=True)
+            assert eufy.stations.get(SYNTHETIC.station_sn) is local_before
+            assert eufy.remote_stations.get(SYNTHETIC.station_sn) is remote_before
+            assert claims.holder(SYNTHETIC.station_sn) == (
+                SYNTHETIC.email if initial is not None else None
+            )
+            assert SYNTHETIC.station_sn in eufy.listed_devices
+            assert calls.count(SYNTHETIC.station_sn) == 1
+            assert calls.count(OTHER_STATION_SN) == 1
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+            await eufy.async_start(p2p=False)
+            push = StubPush.instances[-1]
+            push.callback(SecurityEvent(source=EventSource.CLOUD, station_sn=SYNTHETIC.station_sn))
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == (
+                [SYNTHETIC.station_sn] if initial is not None else []
+            )
+        finally:
+            await eufy.async_close()
+
+
+async def test_station_selection_exception_propagates_from_discovery() -> None:
+    def select(device: CloudDevice) -> Reach | None:
+        raise ValueError("selection failed")
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, stations=select)
+        try:
+            with pytest.raises(ValueError, match="selection failed"):
+                await eufy.async_discover()
+            assert SYNTHETIC.station_sn in eufy.listed_devices
+            assert eufy.stations == {}
+            assert eufy.remote_stations == {}
+        finally:
+            await eufy.async_close()
+
+
 async def test_station_choices_offer_every_station_with_its_reach(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
