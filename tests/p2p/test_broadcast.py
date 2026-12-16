@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -359,6 +359,29 @@ async def test_a_clean_run_reports_no_error() -> None:
     delivered = [chunk async for chunk in broadcast.subscribe()]
     assert delivered, "the run really did deliver frames"
     assert broadcast.error is None
+
+
+class _Breaking(FakeStream):
+    """A stream that raises ``failure`` after its frames."""
+
+    def __init__(self, frames: list[MediaFrame], failure: Exception) -> None:
+        super().__init__(frames)
+        self.failure = failure
+
+    async def _iter(self) -> AsyncIterator[MediaFrame]:
+        async for frame in super()._iter():
+            yield frame
+        raise self.failure
+
+
+async def test_the_error_says_why_a_running_stream_ended() -> None:
+    failure = StationUnreachableError("the camera went away")
+    stream = _Breaking(settled(4), failure)
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
+    delivered = [chunk async for chunk in broadcast.subscribe()]
+    assert delivered, "the stream ran before it failed"
+    assert broadcast.error is failure
+    assert stream.closed
 
 
 async def _as_stream(frames: list[MediaFrame], *, hold: bool = False) -> FakeStream:
@@ -916,6 +939,575 @@ async def test_a_cancel_while_the_last_capture_waits_for_the_close_reaches_the_c
     assert order == ["hook"]
 
 
+class _Gated(FakeStream):
+    """A stream that holds its frames until ``go`` is set."""
+
+    def __init__(self, frames: list[MediaFrame]) -> None:
+        super().__init__(frames, hold=True)
+        self.go = asyncio.Event()
+
+    async def _iter(self) -> AsyncIterator[MediaFrame]:
+        await self.go.wait()
+        async for frame in super()._iter():
+            yield frame
+
+
+async def test_a_viewer_joining_while_the_camera_closes_gets_the_next_stream() -> None:
+    """The closing stream ends only its own viewers: one that joins during the close is
+    served by the next open, whose stream the leave leaves open; the hook runs per open."""
+    closing = _SlowClose(settled(40), delay=0.2)
+    following = _Gated(settled(40))
+    opened: list[FakeStream] = []
+    hooks: list[int] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else closing)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(
+        open_stream, settle=0.0, on_stream_closed=lambda: hooks.append(len(opened)), name="test"
+    )
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    leave = asyncio.create_task(first.aclose())
+    await asyncio.wait_for(closing.closing.wait(), 2)
+    async with contextlib.aclosing(broadcast.subscribe()) as second:
+        reader = asyncio.create_task(anext(second))
+        await leave
+        assert closing.closed
+        following.go.set()
+        assert await asyncio.wait_for(reader, 3), "the next stream's data, not its end"
+        assert opened == [closing, following]
+        assert broadcast.running
+        assert not following.closed, "the leave closes only the stream it stopped"
+        assert hooks == [2], "the closed stream's hook only"
+    await broadcast.aclose()
+    await _until_closed(following, 1)
+    assert len(hooks) == 2
+
+
+class _AbandonedOpen:
+    """An opener whose first open waits until cancelled, then fails 0.1 s later
+    (``abandoned`` is set as it begins to); every later open returns ``following``."""
+
+    def __init__(self, following: FakeStream) -> None:
+        self.following = following
+        self.opens = 0
+        self.entered, self.abandoned = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self) -> FakeStream:
+        self.opens += 1
+        if self.opens == 1:
+            self.entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.abandoned.set()
+                await asyncio.sleep(0.1)
+                raise StationUnreachableError("the open was abandoned") from None
+        return self.following
+
+    async def abandon(self, broadcast: StreamBroadcast) -> asyncio.Task[bytes]:
+        """Start the first open for a viewer, cancel the viewer; return its task."""
+        first = asyncio.create_task(anext(broadcast.subscribe()))
+        await asyncio.wait_for(self.entered.wait(), 2)
+        first.cancel()
+        await asyncio.wait_for(self.abandoned.wait(), 2)
+        return first
+
+
+async def test_an_open_failing_after_its_viewer_left_leaves_the_next_viewer_streaming() -> None:
+    """An open that fails while it is being cancelled has no viewer left: the viewer that
+    joined meanwhile keeps the next stream, and :attr:`error` stays the next stream's."""
+    following = _Gated(settled(40))
+    opener = _AbandonedOpen(following)
+    broadcast = StreamBroadcast(opener, settle=0.0, name="test")
+    first = await opener.abandon(broadcast)
+    async with contextlib.aclosing(broadcast.subscribe()) as second:
+        reader = asyncio.create_task(anext(second))
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        following.go.set()
+        assert await asyncio.wait_for(reader, 3), "the next stream's data, not its end"
+        assert opener.opens == 2
+        assert broadcast.error is None, "the abandoned open's error is no stream's"
+    await broadcast.aclose()
+
+
+async def test_an_open_failing_after_the_next_stream_failed_keeps_that_error() -> None:
+    """The next stream ends with its own error before the abandoned open fails:
+    :attr:`error` stays the next stream's."""
+    own = StationUnreachableError("went away")
+    following = _Breaking(settled(4), own)
+    opener = _AbandonedOpen(following)
+    broadcast = StreamBroadcast(opener, settle=0.0, name="test")
+    first = await opener.abandon(broadcast)
+    delivered = [chunk async for chunk in broadcast.subscribe()]
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first, 2)
+    assert delivered
+    assert opener.opens == 2
+    assert following.closed
+    assert broadcast.error is own
+
+
+@contextlib.contextmanager
+def _eager_tasks() -> Iterator[None]:
+    """Run new tasks eagerly on the test's loop: a task's first step runs in create_task."""
+    loop = asyncio.get_running_loop()
+    old = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(old)
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["first-open", "reopen"])
+async def test_an_open_failing_at_once_under_eager_tasks_releases_its_viewer(
+    reopen: bool,
+) -> None:
+    """Under an eager task factory the stream's open starts inside the join: one that
+    raises before it suspends still ends its viewer and sets :attr:`error`."""
+    failure = StationUnreachableError("asleep")
+    opens: list[int] = []
+    hooks: list[int] = []
+
+    async def open_stream() -> FakeStream:
+        opens.append(1)
+        if reopen and len(opens) == 1:
+            return FakeStream(settled(4))
+        raise failure
+
+    broadcast = StreamBroadcast(
+        open_stream, settle=0.0, on_stream_closed=lambda: hooks.append(1), name="test"
+    )
+    with _eager_tasks():
+        if reopen:
+            assert [chunk async for chunk in broadcast.subscribe()]
+        async with asyncio.timeout(1):
+            assert [chunk async for chunk in broadcast.subscribe()] == []
+    assert broadcast.error is failure
+    await asyncio.sleep(0)
+    assert len(hooks) == len(opens) == 1 + reopen, "one hook per open"
+
+
+class _SlowStop(FakeStream):
+    """A stream whose reader takes ``delay`` seconds to stop when cancelled, then raises
+    ``fail`` instead of the cancel when given; ``stopping`` is set when it begins."""
+
+    def __init__(
+        self, frames: list[MediaFrame], *, delay: float, fail: Exception | None = None
+    ) -> None:
+        super().__init__(frames, hold=True)
+        self.delay = delay
+        self.fail = fail
+        self.stopping = asyncio.Event()
+
+    async def _iter(self) -> AsyncIterator[MediaFrame]:
+        try:
+            async for frame in super()._iter():
+                yield frame
+        except asyncio.CancelledError:
+            self.stopping.set()
+            await asyncio.sleep(self.delay)
+            if self.fail is not None:
+                raise self.fail from None
+            raise
+
+
+async def test_a_stream_still_stopping_leaves_the_next_stream_to_the_viewer_who_joined() -> None:
+    """The last leave's stream takes a moment to stop reading: a viewer joining meanwhile
+    keeps the next open's stream, open and offering its speaker, after the old one closed."""
+    stopping = _SlowStop(settled(40), delay=0.1)
+    following = _SpeakerStream(settled(40), hold=True)
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else stopping)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    leave = asyncio.create_task(first.aclose())
+    await asyncio.wait_for(stopping.stopping.wait(), 2)
+    async with contextlib.aclosing(broadcast.subscribe()) as second:
+        assert await asyncio.wait_for(anext(second), 3)
+        await leave
+        assert stopping.closed
+        assert opened == [stopping, following]
+        assert not following.closed, "the old stream's end closes only itself"
+        assert broadcast.talkback_ready, "the next stream's speaker stays in use"
+    await broadcast.aclose()
+
+
+async def test_a_stream_failing_as_it_stops_leaves_error_to_the_next_stream() -> None:
+    """A stream that turns its cancel into an error after its viewer left: the viewer who
+    joined meanwhile streams on, and :attr:`error` stays the next stream's."""
+    stopping = _SlowStop(settled(40), delay=0.1, fail=StationUnreachableError("gave up"))
+    following = FakeStream(settled(40), hold=True)
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else stopping)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    leave = asyncio.create_task(first.aclose())
+    await asyncio.wait_for(stopping.stopping.wait(), 2)
+    async with contextlib.aclosing(broadcast.subscribe()) as second:
+        assert await asyncio.wait_for(anext(second), 3)
+        await leave
+        assert stopping.closed
+        assert broadcast.running
+        assert broadcast.error is None, "the stopped stream's error is no stream's"
+    await broadcast.aclose()
+
+
+async def test_a_stream_failing_as_it_stops_with_nobody_back_reports_its_error() -> None:
+    """A stream that turns its cancel into an error after the last viewer left, with no
+    viewer joining meanwhile: :attr:`error` is that error."""
+    failure = StationUnreachableError("gave up")
+    stream = _SlowStop(settled(40), delay=0.05, fail=failure)
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    await first.aclose()
+    assert stream.closed
+    assert broadcast.error is failure
+
+
+async def test_a_stream_failing_as_it_stops_after_the_next_one_failed_keeps_that_error() -> None:
+    """The next stream ends with its own error before the older one, still stopping, raises:
+    :attr:`error` stays the next stream's."""
+    late, own = StationUnreachableError("gave up"), StationUnreachableError("went away")
+    stopping = _SlowStop(settled(40), delay=0.1, fail=late)
+    following = _Breaking(settled(4), own)
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else stopping)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    leave = asyncio.create_task(first.aclose())
+    await asyncio.wait_for(stopping.stopping.wait(), 2)
+    delivered = [chunk async for chunk in broadcast.subscribe()]
+    await asyncio.wait_for(leave, 2)
+    assert delivered
+    assert stopping.closed
+    assert following.closed
+    assert broadcast.error is own
+
+
+async def test_a_stream_failing_as_it_stops_after_the_next_one_stopped_reports_no_error() -> None:
+    """The next stream stops cleanly at its viewer's leave before the older one, still
+    stopping, raises: :attr:`error` stays clear, as the last stream ended cleanly."""
+    stopping = _SlowStop(settled(40), delay=0.1, fail=StationUnreachableError("gave up"))
+    following = FakeStream(settled(40), hold=True)
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else stopping)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    leave = asyncio.create_task(first.aclose())
+    await asyncio.wait_for(stopping.stopping.wait(), 2)
+    async with contextlib.aclosing(broadcast.subscribe()) as second:
+        assert await asyncio.wait_for(anext(second), 3)
+    await asyncio.wait_for(leave, 2)
+    assert stopping.closed
+    assert following.closed
+    assert broadcast.error is None, "the older stream's error is no stream's"
+
+
+async def test_a_viewer_joining_as_the_grace_expires_gets_the_next_stream() -> None:
+    """A join that runs right after the grace expired finds the kept stream released and
+    starts the next one, instead of attaching to the closing stream and getting its end."""
+    kept = FakeStream(_resize_run(), hold=True)
+    following = FakeStream(settled(40), hold=True)
+    opened: list[FakeStream] = []
+    hooks: list[int] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else kept)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(
+        open_stream,
+        settle=0.0,
+        on_resize="end",
+        resize_grace=5.0,
+        on_stream_closed=lambda: hooks.append(1),
+        name="test",
+    )
+    assert [chunk async for chunk in broadcast.subscribe()]
+    assert broadcast._grace_handle is not None
+    async with contextlib.aclosing(broadcast.subscribe()) as joiner:
+
+        async def two_chunks() -> list[bytes]:
+            return [await anext(joiner), await anext(joiner)]
+
+        reader = asyncio.create_task(two_chunks())  # runs before anything the expiry queues
+        broadcast._grace_handle.cancel()
+        broadcast._grace_expired()
+        assert all(await asyncio.wait_for(reader, 3)), "the next stream's data, not an end"
+        await _until_closed(kept, 1)
+        assert opened == [kept, following]
+        assert broadcast.running
+        assert not following.closed
+    await broadcast.aclose()
+    await _until_closed(following, 1)
+    assert len(hooks) == 2, "once per open"
+
+
+async def test_a_viewer_aclose_released_in_a_grace_waits_for_the_close_as_it_leaves() -> None:
+    """``aclose`` ends a reconnect grace: a viewer still attached when it is called (its
+    stream ended at a resize) is the last to leave, and its leave waits for the close."""
+    kept = _SlowClose(_resize_run(), delay=0.2)
+    order: list[str] = []
+    broadcast = StreamBroadcast(
+        lambda: _wrap(kept),
+        settle=0.0,
+        on_resize="end",
+        resize_grace=0.3,
+        on_stream_closed=lambda: order.append("hook"),
+        name="test",
+    )
+    viewer = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(viewer), 3)
+    async with asyncio.timeout(2):
+        while broadcast._grace_handle is None:
+            await asyncio.sleep(0.005)
+    closer = asyncio.create_task(broadcast.aclose())
+    await asyncio.sleep(0)
+    await asyncio.wait_for(_chunks(viewer), 2)
+    order.append("leave returned")
+    await asyncio.wait_for(closer, 1)
+    assert kept.closed
+    assert order == ["hook", "leave returned"], "the leave waits for the close"
+    await asyncio.sleep(0.35)  # past the grace
+    assert order == ["hook", "leave returned"], "the grace's expiry closes nothing"
+
+
+async def test_a_viewer_joining_while_aclose_waits_gets_the_next_stream() -> None:
+    """``aclose`` releases the viewers attached when it is called and waits for that close
+    only: a viewer joining meanwhile starts the next stream, which stays open for it."""
+    closing = _SlowClose(settled(40), delay=0.2)
+    following = _Gated(settled(40))
+    opened: list[FakeStream] = []
+    order: list[str] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(following if opened else closing)
+        return opened[-1]
+
+    broadcast = StreamBroadcast(
+        open_stream, settle=0.0, on_stream_closed=lambda: order.append("hook"), name="test"
+    )
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    closer = asyncio.create_task(broadcast.aclose())
+    await asyncio.wait_for(closing.closing.wait(), 2)
+    async with contextlib.aclosing(broadcast.subscribe()) as joiner:
+        reader = asyncio.create_task(anext(joiner))
+        await asyncio.wait_for(closer, 1)
+        order.append("aclose returned")
+        assert closing.closed
+        assert order == ["hook", "aclose returned"], "the closed stream's hook only"
+        await asyncio.wait_for(_chunks(first), 1)  # the viewer attached at the call is released
+        following.go.set()
+        assert await asyncio.wait_for(reader, 3), "the next stream's data, not its end"
+        assert opened == [closing, following]
+        assert broadcast.running
+        assert not following.closed, "aclose leaves the joiner's stream to it"
+    await _until_closed(following, 1)
+    assert order == ["hook", "aclose returned", "hook"], "the last leave closes it"
+
+
+async def test_viewers_that_resubscribe_at_once_cannot_hold_aclose() -> None:
+    """Two viewers that subscribe again as soon as their stream ends: ``aclose`` returns
+    after the one close it waits for, and their next stream opens once."""
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(_SlowClose(settled(40), delay=0.2))
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    stop = asyncio.Event()
+
+    async def viewer() -> None:
+        while not stop.is_set():
+            async for _ in broadcast.subscribe():
+                pass
+
+    viewers = [asyncio.create_task(viewer()) for _ in range(2)]
+    try:
+        async with asyncio.timeout(2):
+            while broadcast.subscribers < 2 or not broadcast.header:
+                await asyncio.sleep(0.01)
+        async with asyncio.timeout(1):
+            await broadcast.aclose()
+        assert opened[0].closed
+        assert len(opened) == 2, "one stream opened for the viewers during aclose"
+        assert broadcast.running, "the viewers keep the next stream"
+    finally:
+        stop.set()
+        for task in viewers:
+            task.cancel()
+        await asyncio.gather(*viewers, return_exceptions=True)
+    await broadcast.aclose()
+    assert all(stream.closed for stream in opened)
+
+
+@pytest.mark.parametrize("consumers", [3, 4])
+async def test_viewers_that_leave_and_rejoin_at_once_cannot_hold_aclose(consumers: int) -> None:
+    """Viewers that each read a chunk or give up, leave and subscribe again at once keep
+    opening and stopping streams: ``aclose`` still returns."""
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        await asyncio.sleep(0.02)
+        opened.append(_SlowClose(settled(400), delay=0.05))
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    stop = asyncio.Event()
+
+    async def viewer() -> None:
+        while not stop.is_set():
+            async with contextlib.aclosing(broadcast.subscribe()) as live:
+                with contextlib.suppress(TimeoutError, StopAsyncIteration):
+                    async with asyncio.timeout(0.03):
+                        await anext(live)
+            await asyncio.sleep(0)  # a join on a started stream does not suspend
+
+    viewers = [asyncio.create_task(viewer()) for _ in range(consumers)]
+    try:
+        async with asyncio.timeout(2):
+            while len(opened) < 3:
+                await asyncio.sleep(0.01)
+        async with asyncio.timeout(1):
+            await broadcast.aclose()
+    finally:
+        stop.set()
+        for task in viewers:
+            task.cancel()
+        await asyncio.gather(*viewers, return_exceptions=True)
+    await broadcast.aclose()
+    assert all(stream.closed for stream in opened)
+
+
+class _HeldClose(_SlowClose):
+    """A stream whose close waits for ``go``."""
+
+    def __init__(self, frames: list[MediaFrame]) -> None:
+        super().__init__(frames, delay=0.0)
+        self.go = asyncio.Event()
+
+    async def aclose(self) -> None:
+        self.closing.set()
+        await self.go.wait()
+        self.closed = True
+
+
+async def test_aclose_leaves_a_stream_stopped_during_its_second_wait_to_its_own_close() -> None:
+    """``aclose`` waits for the streams being stopped at its call, then once for those
+    another leave stopped during that wait, and returns: a stream stopped during the
+    second wait closes after it."""
+    held = _HeldClose(settled(40))
+    streams = [_SlowClose(settled(40), delay=0.1), _SlowClose(settled(40), delay=0.3), held]
+    opened: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(streams[len(opened)])
+        return opened[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    closer = asyncio.create_task(broadcast.aclose())
+    first_left = asyncio.create_task(_chunks(first))
+    await asyncio.wait_for(streams[0].closing.wait(), 1)
+    await asyncio.sleep(0)
+    assert broadcast.subscribers == 0, "the released viewer has left"
+    joiner = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(joiner), 2)
+    joiner_left = asyncio.create_task(joiner.aclose())  # stops the joiner's stream
+    await asyncio.wait_for(streams[1].closing.wait(), 1)
+    await _until_closed(streams[0], 1)
+    await asyncio.sleep(0.02)  # aclose wakes for its second wait
+    assert not closer.done()
+    assert [stream.closed for stream in opened] == [True, False]
+    late = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(late), 2)
+    late_left = asyncio.create_task(late.aclose())  # stops the late viewer's stream
+    await asyncio.wait_for(held.closing.wait(), 1)
+    await asyncio.wait_for(closer, 1)
+    assert [stream.closed for stream in opened] == [True, True, False], "two waits, no third"
+    held.go.set()
+    await asyncio.wait_for(asyncio.gather(first_left, joiner_left, late_left), 1)
+    assert opened == streams
+    assert held.closed
+    assert not broadcast.running
+
+
+async def test_aclose_waits_for_a_stream_a_viewer_opened_and_left_during_it() -> None:
+    """A viewer that joins while ``aclose`` waits for the last leave's close and leaves
+    before that close ends stops its own stream: ``aclose`` returns once that stream has
+    closed too, with its hook run."""
+    streams = [_SlowClose(settled(40), delay=0.2), _SlowClose(settled(40), delay=0.4)]
+    opened: list[FakeStream] = []
+    order: list[str] = []
+
+    async def open_stream() -> FakeStream:
+        opened.append(streams[len(opened)])
+        return opened[-1]
+
+    broadcast = StreamBroadcast(
+        open_stream, settle=0.0, on_stream_closed=lambda: order.append("hook"), name="test"
+    )
+    first = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(first), 3)
+    first_leave = asyncio.create_task(first.aclose())
+    await asyncio.wait_for(streams[0].closing.wait(), 2)
+    closer = asyncio.create_task(broadcast.aclose())
+    await asyncio.sleep(0)  # aclose waits for the leave's close
+    joiner = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(joiner), 2), "the next stream's data"
+    joiner_leave = asyncio.create_task(joiner.aclose())
+    await asyncio.wait_for(streams[1].closing.wait(), 1)
+    assert not streams[0].closed, "the joiner left before the first close ended"
+    await asyncio.wait_for(closer, 2)
+    order.append("aclose returned")
+    assert opened == streams
+    assert not broadcast.running
+    assert all(stream.closed for stream in streams)
+    assert order == ["hook", "hook", "aclose returned"]
+    await asyncio.wait_for(asyncio.gather(first_leave, joiner_leave), 1)
+
+
+async def _chunks(gen: AsyncIterator[bytes]) -> list[bytes]:
+    return [chunk async for chunk in gen]
+
+
+async def test_a_stream_that_ends_finishes_its_close_before_its_viewers_are_released() -> None:
+    """The viewers' end follows the stream's close: their leave does not cut it short."""
+    stream = _SlowClose(settled(4), delay=0.1, hold=False)
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
+    assert [chunk async for chunk in broadcast.subscribe()]
+    assert stream.closed, "the close ran to its end"
+
+
 async def test_an_async_close_hook_is_not_awaited_and_warned_about_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1075,4 +1667,83 @@ async def test_talkback_ready_and_live_audio_follow_the_subscribed_stream(
     async with contextlib.aclosing(broadcast.subscribe()) as live:
         assert await asyncio.wait_for(anext(live), 3)
         assert (broadcast.talkback_ready, broadcast.live_audio) == (ready, audio)
+    await broadcast.aclose()
+
+
+async def test_a_closed_streams_speaker_is_not_offered_while_the_next_one_opens() -> None:
+    """A viewer waiting for the next open has no speaker: the closed stream's is gone."""
+    first = _SpeakerStream(settled(4))
+    entered = asyncio.Event()
+    calls = 0
+
+    async def open_stream() -> FakeStream:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError  # pragma: no cover
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    assert [chunk async for chunk in broadcast.subscribe()]
+    assert first.closed
+    async with contextlib.aclosing(broadcast.subscribe()) as live:
+        reader = asyncio.create_task(anext(live))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert broadcast.subscribers == 1
+        assert not broadcast.talkback_ready, "the closed stream's speaker is gone"
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader
+    await broadcast.aclose()
+
+
+class _SlowSpeaker(_SpeakerStream):
+    """A speaker stream whose close takes 0.2 s; ``closing`` is set when it begins."""
+
+    def __init__(self) -> None:
+        super().__init__(settled(40), hold=True)
+        self.closing = asyncio.Event()
+
+    async def aclose(self) -> None:
+        self.closing.set()
+        await asyncio.sleep(0.2)
+        self.closed = True
+
+
+async def test_a_closing_streams_speaker_is_not_offered_while_it_closes() -> None:
+    """A viewer joining while the last leave still closes a speaker stream, its own open
+    pending, gets no speaker from the stream being closed."""
+    first = _SlowSpeaker()
+    entered = asyncio.Event()
+    calls = 0
+
+    async def open_stream() -> FakeStream:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError  # pragma: no cover
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, name="test")
+    viewer = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(viewer), 3)
+    leave = asyncio.create_task(viewer.aclose())
+    await asyncio.wait_for(first.closing.wait(), 2)
+    async with contextlib.aclosing(broadcast.subscribe()) as live:
+        reader = asyncio.create_task(anext(live))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not first.closed, "still closing"
+        assert not broadcast.talkback_ready, "the closing stream's speaker is not offered"
+        talk: Any = _FULL
+        assert broadcast.talkback_unready_reason(talk) == (
+            "Open the live view before starting talkback"
+        )
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader
+    await asyncio.wait_for(leave, 2)
     await broadcast.aclose()

@@ -2650,9 +2650,11 @@ async for chunk in broadcast.subscribe():  # muxed MPEG-TS bytes
 ```
 
 `StreamBroadcast` opens the camera on the first subscriber, muxes once, fans the bytes
-to every subscriber, and closes the camera when the last one leaves. **Two viewers of
-one camera cost one station session**, which matters: a HomeBase 3 holds 9 sessions
-across all clients, a T8170 4, and a live open wakes a battery camera.
+to every subscriber, and closes the camera when the last one leaves. A subscriber that
+joins while that close (or the close at the end of a reconnect grace, or `aclose()`) is
+still running gets the next camera stream; the closing one does not end it. **Two
+viewers of one camera cost one station session**, which matters: a HomeBase 3 holds 9
+sessions across all clients, a T8170 4, and a live open wakes a battery camera.
 
 | member | what |
 |---|---|
@@ -2666,7 +2668,7 @@ across all clients, a T8170 4, and a live open wakes a battery camera.
 | `resizes` | size changes the running stream followed (`on_resize="continue"`) |
 | `subscribers` | how many readers are attached |
 | `running` | whether the camera stream is open |
-| `aclose()` | stop the camera and release every subscriber; returns once the stream is closed, and a caller's timeout or cancel ends only the wait (the close goes on) |
+| `aclose()` | stop the camera and release the subscribers attached when it is called; one that joins while it waits gets the next stream, as after the last leave; returns once the streams being stopped at the call are closed and then those another leave stopped during that wait (a stream stopped after that closes on its own), and a caller's timeout or cancel ends only the wait (the close goes on) |
 
 **Knowing when the camera stream closed.** `on_stream_closed` (a plain callable, no
 arguments) is called once per open the broadcast made, after that open failed or was
@@ -2720,12 +2722,19 @@ class EufyStreamView(HomeAssistantView):
         response = web.StreamResponse(headers={"Content-Type": "video/mp2t"})
         await response.prepare(request)
         try:
-            async for chunk in broadcast.subscribe():
-                await response.write(chunk)
-        except (ConnectionResetError, asyncio.CancelledError):
-            pass
+            async with contextlib.aclosing(broadcast.subscribe()) as stream:
+                async for chunk in stream:
+                    await response.write(chunk)
+        except ConnectionResetError:
+            pass  # the client went away
         return response
 ```
+
+`aclosing` runs the subscriber's leave as soon as the loop ends, so the last viewer's
+leave stops the camera at once instead of when the generator is collected. Let
+`asyncio.CancelledError` propagate: aiohttp cancels the handler when the client
+disconnects or HA shuts down, and a handler that swallows the cancel returns as if
+nothing had asked it to stop, which defeats the caller's timeout or shutdown.
 
 Then hand the URL to HA:
 
