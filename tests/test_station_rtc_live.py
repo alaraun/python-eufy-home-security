@@ -903,6 +903,22 @@ async def test_a_live_images_own_call_without_a_keyframe_ends_at_its_bound_with_
     assert station._rtc_image_calls == {}
 
 
+async def test_a_timeout_of_a_live_images_own_step_keeps_its_own_error(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station = hub(server)
+
+    async def no_keyframe(_stream: Any) -> Any:
+        raise DeviceTimeoutError("the stream ended before a keyframe arrived")
+
+    monkeypatch.setattr(station_mod, "_fresh_keyframe_frame", no_keyframe)
+    async with asyncio.timeout(5):
+        with pytest.raises(DeviceTimeoutError, match="ended before a keyframe"):
+            await station.async_camera_image(DOORBELL.device_sn, ImageSource.LIVE)
+        await station.async_close()
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
 async def test_a_live_image_waiting_on_a_view_that_never_opens_ends_at_its_bound(
     server: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
