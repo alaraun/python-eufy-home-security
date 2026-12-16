@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import logging
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from ...exceptions import (
     AccountRejectedError,
@@ -25,6 +27,8 @@ from ..xzyh import Frame, FrameType
 
 if TYPE_CHECKING:
     from . import CommandIdentity
+
+_LOGGER = logging.getLogger(__name__)
 
 _RECORDING_COMMANDS = frozenset({CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW})
 
@@ -139,24 +143,69 @@ class RequestCore(Protocol):
     ) -> object: ...
 
 
-def _rejection(command: int, code: int, message: str = "") -> CommandRejectedError:
+def _rejection(
+    command: int, code: int, message: str = "", *, from_result: bool = False
+) -> CommandRejectedError:
     """The error a non-zero result or receipt code raises on every command path: -104
     :class:`AccountRejectedError`, -103 :class:`CommandUnsupportedError`, any other
-    :class:`CommandRejectedError`."""
+    :class:`CommandRejectedError`. ``from_result``: the code is the command's channel-0
+    result, not a code in a reply's body."""
     if code == RESULT_INVALID_ACCOUNT:
-        return AccountRejectedError(command, code, message)
+        return AccountRejectedError(command, code, message, from_result=from_result)
     if code == RESULT_INVALID_COMMAND:
-        return CommandUnsupportedError(command, code, message)
-    return CommandRejectedError(command, code, message)
+        return CommandUnsupportedError(command, code, message, from_result=from_result)
+    return CommandRejectedError(command, code, message, from_result=from_result)
 
 
-def _receipt_error(command: int, code: int) -> CommandRejectedError:
+def _receipt_error(command: int, code: int, *, from_result: bool = True) -> CommandRejectedError:
     """The error a non-zero command receipt or result raises: -108
     :class:`CommandUnsupportedError`, a camera wake failure :class:`CameraWakeError`,
     any other code as :func:`_rejection` maps it."""
     name = RECEIPT_CODES.get(code, "")
     if code == RECEIPT_NOT_HANDLED:
-        return CommandUnsupportedError(command, code, name)
+        return CommandUnsupportedError(command, code, name, from_result=from_result)
     if code in CAMERA_WAKE_CODES:
-        return CameraWakeError(command, code, f"the station could not wake the camera ({name})")
-    return _rejection(command, code, f"command receipt {name}".rstrip())
+        return CameraWakeError(
+            command,
+            code,
+            f"the station could not wake the camera ({name})",
+            from_result=from_result,
+        )
+    return _rejection(command, code, f"command receipt {name}".rstrip(), from_result=from_result)
+
+
+RESULT_RESEND_CODES: Final = range(1, 21)
+"""Result codes on which a command is sent once more at once: the eufy app resends a
+request whose channel-0 result is 1 to 20 (busy), once (declared, eufy app)."""
+RESULT_RESEND_WINDOW: Final = 10.0
+"""Seconds from a command's start within which that resend is still sent (the app's)."""
+
+
+async def resend_busy[R](
+    attempt: Callable[[], Awaitable[R]], *, started: float, log_name: str
+) -> R:
+    """Run ``attempt``, and once more at once when it fails with a channel-0 result code in
+    :data:`RESULT_RESEND_CODES` within :data:`RESULT_RESEND_WINDOW` of ``started`` (the
+    request's start), as the eufy app resends such a request; the second answer is final.
+
+    The caller holds its command lock across both runs, so a command queued behind this
+    one is sent after the resend, as the app keeps a request queued until its final answer.
+    A 1700 recipe's caller holds the recipe lock: it orders the resend against other
+    recipes only, as a recipe holds the command lock for its send alone.
+    """
+    try:
+        return await attempt()
+    except CommandRejectedError as err:
+        if (
+            not err.from_result
+            or err.code not in RESULT_RESEND_CODES
+            or time.monotonic() - started >= RESULT_RESEND_WINDOW
+        ):
+            raise
+        _LOGGER.debug(
+            "%s: command %d answered %d (busy); sending it once more",
+            log_name,
+            err.command,
+            err.code,
+        )
+    return await attempt()

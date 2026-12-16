@@ -289,7 +289,7 @@ async def test_a_contradicted_write_is_read_back_the_patched_delay_apart(
 async def test_an_unanswered_write_the_dump_cannot_confirm_is_not_applied(
     station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     fake.config_receipt_code = None
     with pytest.raises(CommandNotAppliedError, match="nothing confirms the write"):
         await station.async_create_custom_mode("Garden")

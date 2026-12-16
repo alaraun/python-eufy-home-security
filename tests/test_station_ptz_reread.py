@@ -220,12 +220,9 @@ async def test_a_busy_reread_keeps_its_unread_stream_open(
     ptz: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch, job: str
 ) -> None:
     """A supervised session (as in Home Assistant) and a camera answering the read busy
-    three times: nobody reads the stream meanwhile and its queue fills, yet the session
-    does not reclaim it, so no live stop goes out during the read and the busy retries
-    wait for no stop's receipt."""
+    once: the session does not reclaim the unread stream, so no live stop goes out during
+    the read and its one resend waits for no stop's receipt."""
     await ptz.session.async_start(probe_every=60.0, stale_after=120.0)
-    delay = 0.8
-    monkeypatch.setattr(station_mod, "PTZ_BUSY_DELAY", delay)
     monkeypatch.setattr(session_mod, "MEDIA_STOP_RECEIPT_WAIT", 6.0)
     monkeypatch.setattr(media_stream_mod, "MEDIA_QUEUE_FRAMES", 20)
     fake.stop_receipt_delay = None
@@ -239,8 +236,8 @@ async def test_a_busy_reread_keeps_its_unread_stream_open(
     def code() -> int:
         if fake.doorbell_payloads[-1].get("commandType") == 6034:
             log.append("query")
-            if log.count("query") <= 3:
-                return station_mod.PTZ_BUSY_CODE
+            if log.count("query") == 1:
+                return 1  # busy
         return real_code()
 
     monkeypatch.setattr(fake, "_stop_receipt", stop)
@@ -252,12 +249,11 @@ async def test_a_busy_reread_keeps_its_unread_stream_open(
     elapsed = time.monotonic() - started
 
     assert image.source is ImageSource.LIVE
-    assert log == ["query"] * 4 + ["stop"]
+    assert log == ["query"] * 2 + ["stop"]
     assert fake.preset_queries_while_streaming == [True]  # the one taken
-    assert ptz.session._media_counters.dropped_for_reader > 0  # the queue did fill
     assert ptz.presets(SN) is not None
-    # three busy pauses and the round trips, no MEDIA_STOP_RECEIPT_WAIT among them
-    assert elapsed < 3 * delay + 2.0, f"job took {elapsed:.2f}s"
+    # the round trips, no MEDIA_STOP_RECEIPT_WAIT among them
+    assert elapsed < 2.0, f"job took {elapsed:.2f}s"
 
 
 @pytest.mark.parametrize("job", ["camera-live", "camera-live-full", "event-live"])

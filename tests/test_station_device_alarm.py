@@ -560,7 +560,7 @@ def _accessory_alarm(cmd: int) -> dict[str, Any]:
 @pytest.fixture
 def short_receipt_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """An acknowledged request waits 0.5 s for its receipt."""
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.5)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.5)
 
 
 @pytest.fixture
@@ -969,8 +969,9 @@ async def test_an_alarm_test_started_again_after_it_ended_reads_on(
 async def test_an_accessory_alarm_without_even_an_ack_times_out(
     siren: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Neither receipt nor transport ACK: ``DeviceTimeoutError`` for start and stop (not
-    the acknowledged-without-receipt error), the state unchanged."""
+    """Neither receipt nor transport ACK within the result wait: ``DeviceTimeoutError`` for
+    start and stop (not the acknowledged-without-receipt error), the state unchanged."""
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     fake.unanswered_commands = {1826, 1871}
     await siren.session.async_connect()
     monkeypatch.setattr(siren.session._link, "acked", lambda _indices, _channel=0: False)

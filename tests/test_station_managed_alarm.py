@@ -74,7 +74,7 @@ SLOT = 4 * INTERVAL
 def short_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     """Spacing down to 0.01 s, so a run takes a fraction of a second."""
     monkeypatch.setattr(station_module, "MANAGED_ALARM_MIN_INTERVAL_S", 0.01)
-    for name in ("COMMAND_RECEIPT_TIMEOUT", "COMMAND_TIMEOUT", "TONE_CONFIRM_TIMEOUT"):
+    for name in ("COMMAND_RESULT_TIMEOUT", "COMMAND_TIMEOUT", "TONE_CONFIRM_TIMEOUT"):
         monkeypatch.setattr(session_module, name, 0.3)
 
 

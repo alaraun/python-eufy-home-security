@@ -493,13 +493,25 @@ class CommandError(EufySecurityError):
 
 
 class CommandRejectedError(CommandError):
-    """The station answered a command with an error code."""
+    """The station answered a command with an error code.
+
+    ``from_result``: the code is the command's own result on the request channel (a
+    receipt), not a code inside a reply's body; a busy result there (1 to 20) has been
+    sent once more before this is raised, as the eufy app does.
+    """
 
     def __init__(
-        self, command: int, code: int, message: str = "", *, device_sn: str | None = None
+        self,
+        command: int,
+        code: int,
+        message: str = "",
+        *,
+        device_sn: str | None = None,
+        from_result: bool = False,
     ) -> None:
         self.command = command
         self.code = code
+        self.from_result = from_result
         super().__init__(
             f"command {command} rejected with code {code}" + (f": {message}" if message else ""),
             device_sn=device_sn,
@@ -894,7 +906,13 @@ class CameraWakeError(CommandRejectedError, CommunicationError):
     """
 
     def __init__(
-        self, command: int, code: int, message: str = "", *, retry_after: float | None = None
+        self,
+        command: int,
+        code: int,
+        message: str = "",
+        *,
+        retry_after: float | None = None,
+        from_result: bool = False,
     ) -> None:
         self.retry_after = retry_after
-        super().__init__(command, code, message)
+        super().__init__(command, code, message, from_result=from_result)
