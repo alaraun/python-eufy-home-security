@@ -29,6 +29,7 @@ import eufy_home_security.station.ptz as station_ptz
 from eufy_home_security import MediumState, ZoomRefusal, ZoomRefusedError
 from eufy_home_security._logging import LogThrottle, redact_serial
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices import live_open as live_open_module
 from eufy_home_security.devices import model_settings
 from eufy_home_security.devices._live_open_data import LIVE_OPEN
 from eufy_home_security.devices._ptz_data import PTZ, ZOOM_VIEW_GATES
@@ -43,6 +44,7 @@ from eufy_home_security.devices.capabilities import (
 from eufy_home_security.devices.live_open import (
     NVR_OPENS,
     LiveOpen,
+    LiveRoute,
     LiveStop,
     has_live_open,
     live_open,
@@ -4534,9 +4536,10 @@ async def test_a_standalone_bare_1003_open_is_not_held_by_a_wake_backoff(fake: F
 
 
 async def test_a_camera_whose_handler_open_is_not_implemented_is_refused_before_sending(
-    station: Station, fake: FakeStation
+    station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # the T8530 handler sends its bare open behind a HomeBase 1 too, where the library sends none
+    # the T8530 handler sends its bare open behind a HomeBase 1, with a stop the table lacks here
+    monkeypatch.setattr(live_open_module, "_STOPS", {})
     hb1_sn = "T8001" + SYNTHETIC.station_sn[5:]
     lock = dataclasses.replace(CAMERA, device_sn="T8530P2000067890", station_sn=hb1_sn)
     hub_device = dataclasses.replace(station.device, device_sn=hb1_sn)
@@ -4964,6 +4967,37 @@ async def test_a_wifi_camera_behind_a_homebase_3_gets_its_handlers_1700_open_and
     assert fake.bare_stop_frames == ([(3, (3).to_bytes(4, "little"))] if bare_stop else [])
 
 
+async def test_a_wifi_camera_behind_a_homebase_mini_gets_its_handlers_1700_open_and_stop() -> None:
+    fake = FakeStation(serial="T8025P2000012345")
+    await fake.start()
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(fake.serial, credentials, host="127.0.0.1", port=fake.discovery_port)
+    mini = dataclasses.replace(
+        STATION, device_sn=fake.serial, station_sn=fake.serial, main_sw_version="4.0.0.0"
+    )
+    camera = dataclasses.replace(
+        CAMERA, device_sn="T8400P2000067890", station_sn=fake.serial, channel=3
+    )
+    hub = Station(mini, session, sub_devices=[camera])
+    try:
+        async with await hub.async_open_live(camera.device_sn) as stream:
+            await anext(aiter(stream))
+        (body,) = fake.doorbell_payloads
+        assert body["data"]["mChannel"] == 3
+        assert "extValue" not in body["data"]
+        assert fake.doorbell_subheaders[0][2] == 3
+        async with asyncio.timeout(3):
+            while 1004 not in [o.get("cmd") for o in fake.received]:
+                await asyncio.sleep(0.02)
+        assert fake.bare_stops == 0
+    finally:
+        await hub.async_close()
+        fake.stop()
+
+
 async def test_a_camera_with_the_station_open_gets_its_handlers_stop_behind_a_homebase_3(
     station: Station, fake: FakeStation
 ) -> None:
@@ -5196,9 +5230,10 @@ def test_pan_tilt_of_a_standalone_camera_the_app_reaches_over_webrtc_is_unknown(
 async def test_a_preset_image_is_refused_before_the_turn_where_the_open_would_be(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A T8172 behind a HomeBase mini has presets the library sends, but a live open it
-    does not: the preset image and a live open at a preset raise before the camera
-    turns, and the capture's grade says why."""
+    """A T8172 behind a HomeBase mini has presets the library sends; without a recorded
+    stop there it gets no live open: the preset image and a live open at a preset raise
+    before the camera turns, and the capture's grade says why."""
+    monkeypatch.setattr(live_open_module, "_STOPS", {})
     serial = "T8172P2000067890"
     hub = _routed_hub("T8025", "4.0.8.0", serial)
     sent: list[Recipe] = []
@@ -5481,7 +5516,7 @@ def test_a_routed_camera_declaring_one_preset_action_keeps_the_missing_ones_reas
 @pytest.mark.parametrize(
     "station",
     [
-        pytest.param(lambda: _routed_hub("T8025", "4.0.8.0", "T8172P2000067890"), id="hb-mini"),
+        pytest.param(lambda: _routed_hub("T8025", "4.0.8.0", "T8223P2000067890"), id="hb-mini"),
         pytest.param(lambda: _standalone_at(_ROUTED_T8170, "3.3.9.9"), id="standalone-t8170"),
     ],
 )
@@ -5489,8 +5524,8 @@ def test_the_live_grade_of_a_device_not_paired_here_says_so_first(
     station: Callable[[], Station],
 ) -> None:
     """A serial not paired to the station is ``UNKNOWN`` for that reason, as every other
-    grade is, before its model's refusal (a T8172 behind a HomeBase mini) or its verified
-    profile (a T8170)."""
+    grade is, before its model's refusal (a T8223 the eufy app streams over WebRTC behind a
+    HomeBase mini) or its verified profile (a T8170)."""
     hub = station()
     other = hub.devices[-1].device_sn[:10] + "999999"
     assert hub.live_support(other) == Evidence(
@@ -5610,6 +5645,34 @@ def test_live_support_behind_a_homebase_3(serial: str, support: Support, mode: s
     assert evidence.support is support
     if mode is not None:
         assert f"library's {mode} open" in evidence.source
+
+
+@pytest.mark.parametrize(
+    ("hub_code", "firmware", "serial", "mode"),
+    [
+        ("T8025", "4.0.0.0", "T8400P2000067890", LiveOpen.SINGLE_NO_EXT),
+        ("T8025", "4.0.0.0", "T8223P2000067890", LiveOpen.SINGLE),
+        ("T8025", "4.0.0.0", "T8172P2000067890", LiveOpen.NVR),
+        ("T8025", "4.0.0.0", "T8530P2000067890", LiveOpen.BARE),
+        ("T8025", "4.0.0.0", "T8217P2000067890", LiveOpen.NVR_VIEW_MODE),
+        ("T8010", "3.2.0.0", "T8217P2000067890", LiveOpen.NVR_VIEW_MODE),
+        ("T8025", "4.0.8.0", "T8223P2000067890", None),  # the eufy app streams it over WebRTC
+        ("T8025", "4.0.8.3", "T8217P2000067890", None),
+    ],
+)
+def test_behind_a_station_the_handlers_open_goes_on_its_session_where_the_app_uses_p2p(
+    hub_code: str, firmware: str, serial: str, mode: LiveOpen | None
+) -> None:
+    hub = _routed_hub(hub_code, firmware, serial)
+    assert hub._live_open_of(serial) is mode
+    evidence = hub.live_support(serial)
+    if mode is None:
+        assert hub.live_route(serial) is LiveRoute.NONE
+        assert evidence.support is Support.UNKNOWN
+        return
+    assert hub.live_route(serial) is LiveRoute.P2P
+    assert evidence.support is Support.DECLARED
+    assert f"library's {mode.value} open" in evidence.source
 
 
 def test_live_support_of_a_standalone_camera_follows_its_handler() -> None:

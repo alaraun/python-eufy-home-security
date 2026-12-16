@@ -362,8 +362,16 @@ _NVR_INPUT_KEYS: Final = frozenset(
 is copied into its payload as given."""
 
 
+DEFAULT_VIEW_MODE: Final = -1
+"""The view mode a live player names by default (``view_mode``)."""
+
+
 def open_live_stream_nvr(
-    *, channel: int, player: Mapping[str, Any], camera_type_from_lens: bool = False
+    *,
+    channel: int,
+    player: Mapping[str, Any],
+    camera_type_from_lens: bool = False,
+    default_view_mode: bool = False,
 ) -> Recipe:
     """Open live video with the multi-camera payload (the handler's multi-camera live form): a
     command object of cmd 1003 built from ``player``, the input the app's live player hands the
@@ -373,7 +381,9 @@ def open_live_stream_nvr(
     fields) and keeps the player's other keys. ``camera_type`` is 0 unless ``chn_list``
     has exactly one entry: then that entry's ``cameraType``, or with
     ``camera_type_from_lens`` its ``sensor`` when that is 1 or more
-    (:attr:`~.live_open.LiveOpen.NVR_LENS`).
+    (:attr:`~.live_open.LiveOpen.NVR_LENS`). ``default_view_mode`` sets the payload's
+    ``view_mode`` to -1 where ``player`` names none, or 0
+    (:attr:`~.live_open.LiveOpen.NVR_VIEW_MODE`).
     """
     chn_list = _json_list(player.get("chn_list"))
     camera_type: Any = 0
@@ -398,6 +408,8 @@ def open_live_stream_nvr(
         if payload["station_video_type"] not in (0, 1) and player.get("pip_cord"):
             cord = parse_json(player["pip_cord"])
             payload["pip_cord"] = {k: math.floor(1000 * cord[k] + 0.5) for k in PIP_CORD_KEYS}
+    if default_view_mode and not player.get("view_mode"):
+        payload["view_mode"] = DEFAULT_VIEW_MODE
     return Recipe(
         identifier="open_live_stream",
         cmd=RecipeCommand.SET_PAYLOAD,
