@@ -128,6 +128,9 @@ _SUMMARISED_LISTS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
+# Endpoints whose answer carries a picture in this ``data`` field: logged as its length only.
+_PICTURE_FIELDS: Final[Mapping[str, str]] = MappingProxyType({const.CAPTCHA_PATH: "item"})
+
 type PasswordSource = str | Callable[[], Awaitable[str]]
 """The account password, or a coroutine function that produces it.
 
@@ -828,7 +831,7 @@ class EufyCloudApi:
                         first,
                         login_id,
                         Credential(verify_code),
-                        captcha_id,
+                        Credential(captcha_id),
                         Credential(captcha_answer),
                     )
                 await self._do_login(
@@ -2076,7 +2079,7 @@ class EufyCloudApi:
         cid = str(data.get("captcha_id") or "")
         item = str(data.get("item") or "")
         image = item if item.startswith("data:") else f"data:image/png;base64,{item}"
-        _LOGGER.debug("fetched captcha %s (%d-char image)", cid, len(image))
+        _LOGGER.debug("fetched captcha %s (%d-char image)", Credential(cid), len(image))
         return cid, image
 
     def _kept_captcha(self, region: str) -> _Identity | None:
@@ -4009,7 +4012,8 @@ class EufyCloudApi:
         self, parsed: Mapping[str, Any], code: int, path: str, identity: _Identity, started: float
     ) -> Any:
         """The decrypted ``data`` of an accepted answer (:meth:`_decode_data`), logged
-        (the summarised lists as counts, in full on the wire logger)."""
+        (the summarised lists as counts, in full on the wire logger; a picture as its
+        length only)."""
         data = self._decode_data(parsed, identity)
         listed = _SUMMARISED_LISTS.get(path)
         _LOGGER.debug(
@@ -4018,7 +4022,9 @@ class EufyCloudApi:
             code,
             _ms(started),
             # Lists of devices, homes and invitations as counts (full in the wire dump).
-            Payload({**parsed, "data": data}) if listed is None else _list_summary(data, listed),
+            Payload({**parsed, "data": _without_picture(data, path)})
+            if listed is None
+            else _list_summary(data, listed),
         )
         if listed is not None:
             _WIRE.debug("← %s data %s", path, Payload(data, limit=1_000_000))
@@ -4308,6 +4314,15 @@ def _list_summary(data: object, key: str) -> str:
     listed = data.get(key) if isinstance(data, Mapping) else data
     count = 0 if listed is None else len(listed) if isinstance(listed, list) else "?"
     return f"<{count} {key}>"
+
+
+def _without_picture(data: object, path: str) -> object:
+    """``data`` for a log line: ``path``'s picture field (:data:`_PICTURE_FIELDS`) as
+    ``<image N chars>``, whatever the secrets switch."""
+    field = _PICTURE_FIELDS.get(path)
+    if field is None or not isinstance(data, Mapping) or field not in data:
+        return data
+    return {**data, field: f"<image {len(str(data[field]))} chars>"}
 
 
 def _count(value: object) -> int:

@@ -838,6 +838,73 @@ async def test_a_new_captcha_is_fetched_under_the_kept_identity_without_a_login(
     assert _exchanges(fake_mega) == exchanges
 
 
+async def test_the_debug_log_carries_no_captcha_picture_and_no_captcha_id(
+    fake_mega: FakeMega, cache: SessionCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The challenge's fetch, a new picture and the answer, each through the client's
+    calls at DEBUG: a fetch's answer shows its picture as a length only, and no line
+    shows a captcha id."""
+    first_picture, second_picture = "iVBORw0KGgo" + "A" * 240, "iVBORw0KGgo" + "B" * 120
+    fake_mega.captcha = {"captcha_id": "cap-first-7", "item": first_picture}
+    _captcha_challenged(fake_mega, "login")
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError) as exc:
+                await api.async_login()
+            fake_mega.captcha = {"captcha_id": "cap-second-8", "item": second_picture}
+            new = await api.async_new_captcha()
+            fake_mega.login_code = 0
+            await api.async_login(captcha_id=new.captcha_id, captcha_answer="WXYZ")
+    assert (exc.value.captcha_id, new.captcha_id) == ("cap-first-7", "cap-second-8")
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    for secret in ("cap-first-7", "cap-second-8", "iVBORw0KGgo", "AAAA", "BBBB", "WXYZ"):
+        assert secret not in logged
+    shapes = [r.getMessage() for r in caplog.records if const.CAPTCHA_PATH in r.getMessage()]
+    assert [line for line in shapes if "<image" in line] == [
+        line for line in shapes if line.startswith("←")
+    ]
+    assert f"<image {len(first_picture)} chars>" in logged
+    assert f"<image {len(second_picture)} chars>" in logged
+
+
+async def test_a_captcha_picture_is_logged_as_its_length_with_secret_logging_on(
+    cache: SessionCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.cloud.api")
+    parsed = {"code": 0, "data": {"captcha_id": "cap-1", "item": "iVBORw0KGgoAAAA"}}
+    async with aiohttp.ClientSession() as session:
+        api = _api(session, cache)
+        set_secret_logging(True)
+        try:
+            api._accepted_data(parsed, 0, const.CAPTCHA_PATH, _Identity("k", "s"), time.monotonic())
+        finally:
+            set_secret_logging(False)
+    assert "iVBORw0KGgo" not in caplog.text
+    assert '"item": "<image 15 chars>"' in caplog.text
+
+
+@pytest.mark.parametrize("data", [{"captcha_id": "cap-123"}, None], ids=["no-picture", "no-data"])
+async def test_a_captcha_answer_without_a_picture_is_logged_and_still_raises_the_challenge(
+    fake_mega: FakeMega,
+    cache: SessionCache,
+    caplog: pytest.LogCaptureFixture,
+    data: dict[str, str] | None,
+) -> None:
+    fake_mega.captcha = cast(Any, data)
+    _captcha_challenged(fake_mega, "login")
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.cloud.api")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(LoginChallengeError) as exc:
+                await _api(session, cache).async_login()
+    assert exc.value.captcha_image == "data:image/png;base64,"
+    assert f"← {const.CAPTCHA_PATH} HTTP 200 code 0" in caplog.text
+
+
 async def test_a_new_captcha_after_a_rekey_answer_is_fetched_under_a_new_identity(
     fake_mega: FakeMega, cache: SessionCache
 ) -> None:

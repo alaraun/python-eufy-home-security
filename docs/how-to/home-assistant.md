@@ -241,14 +241,16 @@ session means another login, and a lost hold-off means calling a throttled cloud
   with that picture, so the answer goes under its identity instead of a new login
   counted in the budget. While the scope waits for an e-mailed code,
   `async_new_captcha()` raises that `verify_code` challenge again and fetches nothing.
-  Pass `login_id` only if you hold one; it is not part of the challenge.
-  `LoginVerificationError` on the answer: the code was refused and the pending login
-  dropped; show the first step again (a plain login e-mails a new code). The password
-  stays cached. With extra countries each scope logs in on its own, so an account with
-  two-step verification answers one challenge per scope: after an answer, `async_login`
-  may raise the next scope's challenge; show the form again. Two logins per scope count
-  in that cluster's budget (3 per 6 h), so the last answer can meet `LoginLimitedError`;
-  after its `retry_after`, `async_login()` asks that scope again with a new code.
+  Pass `login_id` only if you hold one; it is not part of the challenge. The library's
+  debug log shows a captcha picture as its length only and a captcha id or answer as
+  `***`, so a log of a failed sign-in can be shared. `LoginVerificationError` on the
+  answer: the code was refused and the pending login dropped; show the first step again
+  (a plain login e-mails a new code). The password stays cached. With extra countries
+  each scope logs in on its own, so an account with two-step verification answers one
+  challenge per scope: after an answer, `async_login` may raise the next scope's
+  challenge; show the form again. Two logins per scope count in that cluster's budget (3
+  per 6 h), so the last answer can meet `LoginLimitedError`; after its `retry_after`,
+  `async_login()` asks that scope again with a new code.
 - **Reauth / reconfigure:** these carry a new password. If the entry is still loaded,
   unload it first. Build an instance on the store and call
   `await eufy.async_reauthenticate(password)`, then close, then
