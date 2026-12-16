@@ -205,7 +205,8 @@ class HistoryQueries:
         self._native_camera_filter_disabled = False
 
     def _is_native_camera_query(self, device_sn: str | None) -> bool:
-        """Whether this device uses the verified native camera query policy."""
+        """Whether ``device_sn`` is a camera named under a station's recorded camera filter
+        (:func:`~..messages.history_query_device`), which a foreign row can turn off."""
         if device_sn is None:
             return False
         model = model_for_serial(device_sn)

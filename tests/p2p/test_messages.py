@@ -220,7 +220,8 @@ _ONE_PER_KIND = sorted(
 
 @pytest.mark.parametrize("code", _ONE_PER_KIND)
 def test_history_query_device_depends_on_the_station_family(code: str) -> None:
-    """A verified HomeBase 2 names the device; other 10017 hubs name sensors only."""
+    """A HomeBase 2 (a recorded camera filter) names the device; other 10017 hubs name
+    sensors only."""
     sn = code + SYNTHETIC.camera_sn[5:]
     sensor = MODELS[code].kind is DeviceKind.SENSOR
     chime = "T8021" + SYNTHETIC.station_sn[5:]
@@ -234,7 +235,7 @@ def test_history_query_device_depends_on_the_station_family(code: str) -> None:
     assert messages.history_query_device(SYNTHETIC.homebase2_station_sn, None) is None
 
 
-def test_unknown_device_is_named_only_on_a_verified_homebase_2() -> None:
+def test_unknown_device_is_named_only_on_a_homebase_2() -> None:
     assert "TZZZZ" not in MODELS
     sn = "TZZZZ" + SYNTHETIC.camera_sn[5:]
     assert messages.history_query_device(SYNTHETIC.homebase2_station_sn, sn) == sn

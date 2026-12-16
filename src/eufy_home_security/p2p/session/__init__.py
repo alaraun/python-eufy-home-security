@@ -2666,17 +2666,17 @@ class StationSession:
         once a page holds a row ``stop`` accepts (one older than wanted), that page is
         the last one asked, of its day and of the window.
 
-        ``device_sn`` keeps only that device's rows, picked here from the station's
-        answer, and ``count`` then counts them. Under ``DB_QUERY_LOCAL_EVENTS`` a
-        HomeBase 2 names the requested device in ``device_info`` **[verified]**.
-        Other 10017 stations name only sensors **[declared: app]**, and 10011 names
-        no device (see :func:`~..messages.history_query_device`). The app asks the
-        sensor screens' list in one query over
-        a 15-day range; whether a station answers every day of such a range is
-        unmeasured, so the library pages one day at a time here too. A station the app
-        never asks for its local events (:func:`~..messages.lists_local_events`: a smart
-        safe, a lock without a camera, a smart drop, a tracker) is refused before
-        anything is sent: :class:`UnsupportedError`.
+        ``device_sn`` keeps only that device's rows, picked here from the station's answer, and
+        ``count`` then counts them. Under ``DB_QUERY_LOCAL_EVENTS`` a HomeBase 2 gets the requested
+        device named in ``device_info`` (the library's choice, a camera filter **[reported]** by a
+        user; dropped for the station once an answer carries another device's row); other 10017
+        stations get only a sensor named, as the app's sensor screens do **[declared: app]**, and
+        10011 names no device (see :func:`~..messages.history_query_device`). The app asks the
+        sensor screens' list in one query over a 15-day range; whether a station answers every day
+        of such a range is unmeasured, so the library pages one day at a time here too. A station
+        the app never asks for its local events (:func:`~..messages.lists_local_events`: a smart
+        safe, a lock without a camera, a smart drop, a tracker) is refused before anything is sent:
+        :class:`UnsupportedError`.
 
         Uses the verb the app sends this station's model (:func:`~..messages.history_query_verb`)
         the way the app does: one day at a time (``start_date`` = the day, ``end_date`` = the next

@@ -298,7 +298,7 @@ async def test_hb2_fallback_is_station_scoped_and_restores_sharing() -> None:
         assert all("device_info" not in q for q in fake.history_queries)
         assert session._history._walks == {}
 
-    # A newly created session starts with the verified capability.
+    # A newly created session starts with the recorded capability.
     fresh = _station(HB2)
     fresh.local_events_device_query = "filter"
 
