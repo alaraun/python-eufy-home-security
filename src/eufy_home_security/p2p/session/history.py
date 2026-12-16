@@ -225,7 +225,7 @@ class HistoryQueries:
 
         Inspect the physical response, not the rows kept by individual readers.
         Missing device identifiers alone are not evidence of filter rejection.
-        Active walks retain their original query parameters and cursors.
+        Affected native walks restart from the beginning of their day.
         """
         if self._native_camera_filter_disabled or not self._is_native_camera_query(device_sn):
             return
@@ -329,8 +329,24 @@ class HistoryQueries:
         cursors = ref.time_cursors()
         if cursors is None:
             raise RecordingRefError("the recording reference names no start time to ask by")
-        names = (ref.record_id, ref.device_sn, ref.started)
         named = self._query_device(ref.device_sn, sensor_list=False)
+        row = await self._find_local_event_pages(ref, timeout, named)
+        if (
+            row is None
+            and self._native_camera_filter_disabled
+            and self._is_native_camera_query(named)
+        ):
+            return await self._find_local_event_pages(ref, timeout, None)
+        return row
+
+    async def _find_local_event_pages(
+        self, ref: RecordingRef, timeout: float, named: str | None
+    ) -> HistoryRecord | None:
+        """Find an exact reference under one fixed wire-filter policy."""
+        cursors = ref.time_cursors()
+        if cursors is None:
+            raise RecordingRefError("the recording reference names no start time to ask by")
+        names = (ref.record_id, ref.device_sn, ref.started)
         for cursor in cursors:
             page, _ = await self._history_page(
                 ref.day,
@@ -344,6 +360,8 @@ class HistoryQueries:
             for row in page:
                 if (row.record_id, row.device_sn, row_started(row)) == names:
                     return row
+            if self._native_camera_filter_disabled and self._is_native_camera_query(named):
+                return None
             starts = [s for r in page if (s := row_started(r)) is not None]
             # a full page with no row started before the ref may hide it: ask on once
             if len(page) < HISTORY_LOCAL_PAGE_SIZE or min(starts, default=cursors[1]) < cursors[1]:
@@ -395,23 +413,59 @@ class HistoryQueries:
         if start_id:
             seen.add(start_id)  # the first page starts with the cursor row
         key = _WalkKey(day, verb, device_sn, page_size, 0 if local else start_id or 0, timeout)
+        native = self._is_native_camera_query(device_sn)
+        initial_count = len(records)
+        initial_seen = seen.copy() if native else set()
+        replaying = False
+
+        # Retain predicate decisions for unchanged rows replayed after a
+        # downgrade, including the camera-image diagnostic predicate.
+        keep_results: dict[HistoryRecord, tuple[HistoryRecord, bool]] = {}
+        stop_results: dict[HistoryRecord, tuple[HistoryRecord, bool]] = {}
+
+        def evaluate(
+            predicate: Callable[[HistoryRecord], bool],
+            row: HistoryRecord,
+            results: dict[HistoryRecord, tuple[HistoryRecord, bool]],
+        ) -> bool:
+            if replaying:
+                previous = results.get(row)
+                if previous is not None and previous[0].raw == row.raw:
+                    return previous[1]
+            accepted = predicate(row)
+            if native:
+                results[row] = (row, accepted)
+            return accepted
+
         walk = self._walk(key)
         try:
             number = 0
             while True:
                 page = await walk.page(number)
+                if native and key.device_sn is not None and self._native_camera_filter_disabled:
+                    # A selective reply is no longer authoritative. Restore
+                    # this reader's state and join a fresh station-wide walk.
+                    walk.leave()
+                    key = replace(key, device_sn=None)
+                    walk = self._walk(key)
+                    del records[initial_count:]
+                    seen.clear()
+                    seen.update(initial_seen)
+                    number = 0
+                    replaying = True
+                    continue
                 number += 1
                 wanted = page.rows
                 if local and start_id:
                     wanted = [r for r in wanted if not r.record_id or r.record_id < start_id]
                 fresh = [r for r in wanted if not r.record_id or r.record_id not in seen]
                 seen.update(r.record_id for r in fresh)
-                kept = [r for r in fresh if keep is None or keep(r)]
+                kept = [r for r in fresh if keep is None or evaluate(keep, r, keep_results)]
                 records.extend((day, self._with_ref(r, day, verb)) for r in kept)
                 ending = page.ending
                 if count is not None and len(records) >= count:
                     ending = "enough rows"
-                elif stop is not None and any(stop(r) for r in page.rows):
+                elif stop is not None and any(evaluate(stop, r, stop_results) for r in page.rows):
                     ending = "older rows not wanted"
                 shared = page.readers > 0
                 page.readers += 1

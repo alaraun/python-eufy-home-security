@@ -2038,7 +2038,12 @@ async def test_a_reference_whose_row_is_gone_raises_not_found(
     finally:
         await session.async_close()
         station.stop()
-    assert len(station.history_queries) == 1
+    foreign = any(row.get("device_sn") != ref.device_sn for row in rows)
+    assert len(station.history_queries) == (2 if foreign else 1)
+    assert station.history_queries[0]["device_info"] == [{"device_sn": ref.device_sn}]
+    if foreign:
+        assert "device_info" not in station.history_queries[1]
+        assert station.history_queries[1]["start_time"] == station.history_queries[0]["start_time"]
 
 
 @pytest.mark.parametrize(
@@ -2142,7 +2147,7 @@ async def test_a_homebase_2_row_behind_a_full_page_of_later_rows_is_found(
     )
     assert found is not None
     assert (found.record_id, found.ref) == (1000, encode_ref(_TARGET, station_sn=_HB2_SN))
-    assert cursors == asked
+    assert cursors == (asked[:1] + asked if len(asked) == 2 else asked)
 
 
 @pytest.mark.parametrize("up_to", [False, True], ids=["before-cursor", "up-to-cursor"])
@@ -2155,19 +2160,19 @@ async def test_a_homebase_2_row_behind_a_full_page_of_its_own_second_is_not_reac
     found, cursors = await _find_on_hb2(
         FakeStation(serial=_HB2_SN, local_events_up_to_cursor=up_to), rows
     )
-    assert (found, cursors) == (None, ["20260916120231", "20260916120230"])
+    assert (found, cursors) == (None, ["20260916120231", "20260916120231", "20260916120230"])
 
 
 async def test_a_homebase_2_full_page_reaching_older_rows_ends_the_lookup() -> None:
     found, cursors = await _find_on_hb2(FakeStation(serial=_HB2_SN), _crowd(900, 149, 30))
-    assert (found, cursors) == (None, ["20260916120231"])
+    assert (found, cursors) == (None, ["20260916120231", "20260916120231"])
 
 
 async def test_a_homebase_2_full_page_without_start_times_asks_from_the_rows_start() -> None:
     """A full page whose rows carry no start time shows no older row: one more page."""
     rows = [{**_timeless_row(n), "device_sn": _OTHER_CAMERA_SN} for n in range(1, 26)]
     found, cursors = await _find_on_hb2(FakeStation(serial=_HB2_SN), rows)
-    assert (found, cursors) == (None, ["20260916120231", "20260916120230"])
+    assert (found, cursors) == (None, ["20260916120231", "20260916120231", "20260916120230"])
 
 
 class _CursorIgnoringStation(FakeStation):
@@ -2181,7 +2186,7 @@ async def test_a_homebase_2_station_repeating_its_page_ends_the_lookup() -> None
     found, cursors = await _find_on_hb2(
         _CursorIgnoringStation(serial=_HB2_SN), _crowd(1100, 160, 25)
     )
-    assert (found, len(cursors)) == (None, 2)
+    assert (found, len(cursors)) == (None, 3)
 
 
 async def test_a_reference_without_a_start_is_refused_where_rows_page_by_start_time() -> None:

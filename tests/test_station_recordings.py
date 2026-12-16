@@ -1348,9 +1348,9 @@ async def test_a_homebase_2_detection_finds_its_recording_through_paged_history(
     assert found.state is DetectionRecordingState.SETTLED
     assert found.record is not None
     assert (found.record.record_id, found.record.video_path) == (99, path)
-    assert len(fake.history_queries) > 1
-    assert all(
-        q["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}] for q in fake.history_queries
+    named = [{"device_sn": SYNTHETIC.camera_sn}]
+    assert [q.get("device_info") for q in fake.history_queries] == (
+        [named, named, None, None] if ignores_filter else [named, named]
     )
 
 
@@ -1374,7 +1374,9 @@ async def test_a_homebase_2_detection_stops_at_another_camera_s_older_row(
     found = await hb2.async_recording_for_detection(_detection(event, station_sn=HB2_SN))
     assert found.record is not None
     assert found.record.record_id == 200
-    assert len(fake.history_queries) == 1
+    assert len(fake.history_queries) == 2
+    assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+    assert "device_info" not in fake.history_queries[1]
 
 
 async def test_a_detection_naming_its_record_id_is_looked_up_by_it(

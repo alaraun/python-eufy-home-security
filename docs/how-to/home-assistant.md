@@ -2374,8 +2374,10 @@ on the app's HomeBase 3 group (T8030, T8025, T8040 MindBase, T8N00, T9000 and T7
 and 10017 on other hubs (a HomeBase 2, a Wi-Fi Bridge & Doorbell Chime, a MiniBase Chime).
 HomeBase 2 names the camera in `device_info` (hardware-verified); other hubs ask
 station-wide and pick the camera's rows, as the eufy app's camera screens do.
-If a native camera query returns another device's rows, subsequent camera walks
-and reference lookups on that station session use station-wide retrieval instead.
+If a native camera query returns another device's rows, the affected day is
+retrieved again station-wide to recover potentially omitted recordings.
+An unsuccessful native recording-reference lookup also retries station-wide.
+Subsequent camera requests on that station session use the downgraded policy.
 Compatible concurrent queries can share a day walk under either policy.
 Rows come newest first, so the page holding the camera's newest usable row is the
 last one asked; on a station-wide query, pages of other devices' newer rows cost

@@ -702,10 +702,13 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   native filter remain station-wide. Returned rows are still validated locally.
   If a native camera query returns a row identifying another device, the library
   disables native camera filtering for that station session and logs a warning.
-  Subsequent day walks and recording-reference lookups use station-wide queries.
-  An existing walk retains its original query parameters and cursor until it
-  completes. Empty replies, missing device identifiers and communication failures
-  alone do not disable filtering. Existing sensor query behaviour is unchanged.
+  Affected native day walks restart from the newest page using station-wide
+  queries, discarding provisional results for that day. Compatible readers may
+  share the replacement walk. If a native recording-reference lookup has not
+  found its exact row when the filter is rejected, it retries station-wide.
+  Subsequent camera walks and lookups use the downgraded policy.
+  Empty replies, missing device identifiers and communication failures alone
+  do not disable filtering. Existing sensor query behaviour is unchanged.
 - **Shared day walks [declared: app].** The app fetches a station day one fetch at a
   time per station and day: a request for a day whose fetch has not had its first page
   yet, and began less than 8 s ago, is dropped in favour of the running one; a request

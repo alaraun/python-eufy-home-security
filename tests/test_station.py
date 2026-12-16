@@ -3198,7 +3198,9 @@ async def test_a_10017_hub_image_lookup_stops_at_the_page_holding_the_camera_s_u
         image = await station.async_camera_image(SYNTHETIC.camera_sn, source=source, days=2)
     finally:
         await station.async_close()
-    assert [q["start_date"] for q in fake.history_queries] == [today.strftime("%Y%m%d")]
+    assert [q["start_date"] for q in fake.history_queries] == [today.strftime("%Y%m%d")] * 2
+    assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+    assert "device_info" not in fake.history_queries[1]
     _assert_homebase2_image(fake, image, source)
 
 
@@ -3425,8 +3427,11 @@ async def test_homebase_2_image_scan_preserves_returned_row_diagnostics(
     for needle in (SYNTHETIC.camera_sn, SYNTHETIC.station_sn, str(today)):
         assert needle not in line
         assert needle not in str(caught.value)
-    assert len(fake.history_queries) == 1
+    assert len(fake.history_queries) == (2 if ignores_filter else 1)
     assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+    if ignores_filter:
+        assert "device_info" not in fake.history_queries[1]
+        assert fake.history_queries[1]["start_time"] == "0"
 
 
 async def test_a_repeated_fruitless_camera_image_lookup_is_logged_again_only_when_it_differs(
