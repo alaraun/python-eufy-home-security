@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import inspect
 import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -418,15 +419,18 @@ class EufySecurity:
         The callable must be free of I/O. Its first answer for each station serial
         is retained for the client's lifetime, including None. Newly discovered
         stations receive their own selection. Rebuild the client to change an
-        existing selection. An exception from the callable propagates from
-        ``async_discover`` after ``listed_devices`` has been replaced.
+        existing selection. A non-None answer is converted to ``Reach``; invalid
+        values and coroutine answers raise ValueError. An exception from the
+        callable propagates from ``async_discover`` after ``listed_devices`` has
+        been replaced.
 
         ``deduplicate`` (default) passes every :class:`SecurityEvent` from both channels
-        through one :class:`~.events.EventDeduplicator` (:attr:`deduplicator`) before
-        it is emitted, so an occurrence that arrives over P2P and over the cloud, or
-        is re-announced, is emitted once (plus enrichment copies that add media paths, a
-        picture or a more specific kind, see :attr:`SecurityEvent.enriches`). False
-        emits every decoded copy.
+        through one :class:`~.events.EventDeduplicator` (:attr:`deduplicator`) before it is
+        emitted, so an occurrence that arrives over P2P and over the cloud, or is
+        re-announced, is emitted once (plus enrichment copies that add media paths, a
+        picture or a more specific kind, see :attr:`SecurityEvent.enriches`; in a session's
+        occurrence of kinds of their own, also the first push of each further kind, with
+        ``enriches`` False under the same ``dedupe_key``). False emits every decoded copy.
 
         Guard mode, whatever ``deduplicate`` says, passes one account-wide
         :class:`~.events.GuardModeTracker` for both channels: a guard-mode push (cloud,
@@ -1406,7 +1410,16 @@ class EufySecurity:
         serial = device.device_sn
         if callable(self._included):
             if serial not in self._station_reaches:
-                self._station_reaches[serial] = self._included(device)
+                answer: object = self._included(device)
+                if inspect.iscoroutine(answer):
+                    answer.close()
+                    raise ValueError("stations callable must be synchronous")
+                if answer is None:
+                    self._station_reaches[serial] = None
+                elif isinstance(answer, str):
+                    self._station_reaches[serial] = Reach(answer)
+                else:
+                    raise ValueError(f"{answer!r} is not a valid Reach")
             return self._station_reaches[serial]
         return Reach.LOCAL if self._included is None else self._included.get(serial)
 

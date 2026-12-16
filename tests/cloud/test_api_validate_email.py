@@ -17,6 +17,7 @@ from eufy_home_security.exceptions import (
     AuthenticationError,
     CloudApiError,
     CommunicationError,
+    KeyExchangeRefusedError,
     LoginChallengeError,
     LoginLimitedError,
     RateLimitedError,
@@ -334,9 +335,9 @@ async def test_a_lapsed_key_on_an_extra_country_check_is_no_refusal(
     with aioresponses() as mock:
         fake_mega.install(mock)
         await _api(http, cache, country="DE", region=None).async_login()
-        fake_mega.error_bodies["validate_email"] = [(463, {"code": rekey, "msg": "x"})]
+        fake_mega.error_bodies["validate_email"] = [(463, {"code": rekey, "msg": "x"})] * 2
         api = _api(http, cache, country=("DE", "FR"), region=None)
-        with pytest.raises(CloudApiError) as exc:
+        with pytest.raises(KeyExchangeRefusedError) as exc:
             await api.async_login()
     assert exc.value.code == rekey
     assert api.refused_regions() == []

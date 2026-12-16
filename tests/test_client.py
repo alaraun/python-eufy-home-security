@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -3164,30 +3165,6 @@ async def test_station_selection_leaves_out_a_standalone_station(
             await eufy.async_close()
 
 
-@pytest.mark.parametrize("reach", [Reach.LOCAL, Reach.REMOTE])
-async def test_station_selection_callable_selects_reach(
-    reach: Reach,
-) -> None:
-    claims = StationClaims()
-    async with aiohttp.ClientSession() as http:
-        eufy = account(
-            http,
-            claims=claims,
-            stations=lambda device: reach if device.device_sn == SYNTHETIC.station_sn else None,
-        )
-        try:
-            await eufy.async_discover()
-            assert set(eufy.stations) == ({SYNTHETIC.station_sn} if reach is Reach.LOCAL else set())
-            assert set(eufy.remote_stations) == (
-                {SYNTHETIC.station_sn} if reach is Reach.REMOTE else set()
-            )
-            assert OTHER_STATION_SN in eufy.listed_devices
-            assert claims.holder(OTHER_STATION_SN) is None
-            assert claims.holder(SYNTHETIC.station_sn) == SYNTHETIC.email
-        finally:
-            await eufy.async_close()
-
-
 async def test_station_selection_leaves_out_a_homebase_and_its_camera() -> None:
     claims = StationClaims()
     seen: list[str] = []
@@ -3255,8 +3232,19 @@ async def test_station_selection_keeps_first_answer_per_serial(
             await eufy.async_discover()
             local_before = eufy.stations.get(SYNTHETIC.station_sn)
             remote_before = eufy.remote_stations.get(SYNTHETIC.station_sn)
+            assert set(eufy.stations) == (
+                {SYNTHETIC.station_sn} if initial is Reach.LOCAL else set()
+            )
+            assert set(eufy.remote_stations) == (
+                {SYNTHETIC.station_sn} if initial is Reach.REMOTE else set()
+            )
             assert (local_before is not None) == (initial is Reach.LOCAL)
             assert (remote_before is not None) == (initial is Reach.REMOTE)
+            assert OTHER_STATION_SN in eufy.listed_devices
+            assert claims.holder(OTHER_STATION_SN) is None
+            assert claims.holder(SYNTHETIC.station_sn) == (
+                SYNTHETIC.email if initial is not None else None
+            )
 
             selection[0] = changed
             await eufy.async_discover(refresh=True)
@@ -3268,6 +3256,7 @@ async def test_station_selection_keeps_first_answer_per_serial(
             assert SYNTHETIC.station_sn in eufy.listed_devices
             assert calls.count(SYNTHETIC.station_sn) == 1
             assert calls.count(OTHER_STATION_SN) == 1
+            assert claims.holder(OTHER_STATION_SN) is None
 
             events: list[Event] = []
             eufy.subscribe(events.append)
@@ -3279,6 +3268,60 @@ async def test_station_selection_keeps_first_answer_per_serial(
             )
         finally:
             await eufy.async_close()
+
+
+@pytest.mark.parametrize("value", ["local", "remote"])
+async def test_station_selection_normalizes_string_reach(value: str) -> None:
+    # A dynamically typed consumer may return the enum's string value.
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            stations=lambda device: value if device.device_sn == SYNTHETIC.station_sn else None,
+        )
+        try:
+            await eufy.async_discover()
+            assert set(eufy.stations) == ({SYNTHETIC.station_sn} if value == "local" else set())
+            assert set(eufy.remote_stations) == (
+                {SYNTHETIC.station_sn} if value == "remote" else set()
+            )
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize("value", ["invalid", False])
+async def test_station_selection_rejects_invalid_answer(value: object) -> None:
+    claims = StationClaims()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, claims=claims, stations=lambda device: value)
+        try:
+            with pytest.raises(ValueError, match="is not a valid Reach"):
+                await eufy.async_discover()
+            assert eufy.stations == {}
+            assert eufy.remote_stations == {}
+            assert claims.holder(SYNTHETIC.station_sn) is None
+        finally:
+            await eufy.async_close()
+
+
+async def test_station_selection_rejects_coroutine_answer() -> None:
+    # The result of an accidentally asynchronous selector. Retain the coroutine
+    # so the RED test can close it without emitting an unawaited-coroutine warning.
+    answer = asyncio.sleep(0, result=Reach.REMOTE)
+    claims = StationClaims()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, claims=claims, stations=lambda device: answer)
+            try:
+                with pytest.raises(ValueError, match="synchronous"):
+                    await eufy.async_discover()
+                assert inspect.getcoroutinestate(answer) == inspect.CORO_CLOSED
+                assert eufy.stations == {}
+                assert eufy.remote_stations == {}
+                assert claims.holder(SYNTHETIC.station_sn) is None
+            finally:
+                await eufy.async_close()
+    finally:
+        answer.close()
 
 
 async def test_station_selection_exception_propagates_from_discovery() -> None:

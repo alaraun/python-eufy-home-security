@@ -170,7 +170,7 @@ provides where it lives.
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
 | `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then) | on that refusal; cleared by a rescan, a later login there, or a change of the extra countries |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
-| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer. `async_forget_account` removes both |
+| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer (the answer then goes once more under a new key exchange, and a new picture its 100033 brings is kept under that one). `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
@@ -236,19 +236,23 @@ session means another login, and a lost hold-off means calling a throttled cloud
   a new picture; show the form again with it. For an unreadable picture, `await
   eufy.async_new_captcha()` returns a new `LoginCaptcha` (`captcha_id`, `captcha_image`,
   `region`, named as on the challenge) without a login and without counting in the
-  budget. A `CloudApiError` on a captcha answer (the cloud no longer knew the picture's
-  key identity, which is dropped): call `async_new_captcha()` and show the form again
-  with that picture, so the answer goes under its identity instead of a new login
-  counted in the budget. While the scope waits for an e-mailed code,
-  `async_new_captcha()` raises that `verify_code` challenge again and fetches nothing.
-  Pass `login_id` only if you hold one; it is not part of the challenge.
-  `LoginVerificationError` on the answer: the code was refused and the pending login
-  dropped; show the first step again (a plain login e-mails a new code). The password
-  stays cached. With extra countries each scope logs in on its own, so an account with
-  two-step verification answers one challenge per scope: after an answer, `async_login`
-  may raise the next scope's challenge; show the form again. Two logins per scope count
-  in that cluster's budget (3 per 6 h), so the last answer can meet `LoginLimitedError`;
-  after its `retry_after`, `async_login()` asks that scope again with a new code.
+  budget. When the cloud no longer knows the picture's key identity (HTTP 463), the
+  library sends the same answer once more under a new key exchange, as the app does, and
+  its answer decides as above: a session, or `LoginChallengeError` with a new picture. A
+  second refusal raises `KeyExchangeRefusedError`; show it as an error, not a new
+  picture. Any other `CloudApiError` on an answer is an error too. While the scope waits
+  for an e-mailed code, `async_new_captcha()` raises that `verify_code` challenge again
+  and fetches nothing. Pass `login_id` only if you hold one; it is not part of the
+  challenge. The library's debug log shows a captcha picture as its length only and,
+  unless secret logging is on (`set_secret_logging(True)`), a captcha id or answer as
+  `***`, so such a log of a failed sign-in can be shared. `LoginVerificationError` on
+  the answer: the code was refused and the pending login dropped; show the first step
+  again (a plain login e-mails a new code). The password stays cached. With extra
+  countries each scope logs in on its own, so an account with two-step verification
+  answers one challenge per scope: after an answer, `async_login` may raise the next
+  scope's challenge; show the form again. Two logins per scope count in that cluster's
+  budget (3 per 6 h), so the last answer can meet `LoginLimitedError`; after its
+  `retry_after`, `async_login()` asks that scope again with a new code.
 - **Reauth / reconfigure:** these carry a new password. If the entry is still loaded,
   unload it first. Build an instance on the store and call
   `await eufy.async_reauthenticate(password)`, then close, then
@@ -334,7 +338,7 @@ the integration is the device list:
   `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
   `quick_response_support`, `quick_response_list_support`, `talkback`,
   `talkback_support`, `config_support`,
-  `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
+  `setting_in_use`, `app_uses_webrtc`, `live_route`, `lock_control`, and a paired device's
   `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
   lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
   station, `served_by` `mqtt`; a device of a remote station) whose record lists another
@@ -1009,17 +1013,20 @@ push and across reconnects, so the integration never de-duplicates:
   with `enriches` False, in either order; its own two copies and its `push_count` > 1
   repeats are merged and dropped as usual. Such a push is one occurrence per session
   whatever it names: a press, crying, a sound and any other such kind of one session are
-  one occurrence together (a baby camera's sound after its crying arrives as an
-  enrichment or not at all), and a press in a new session is a new one. The first press
-  of such an occurrence is always delivered with `enriches` False, also after a sound or
-  crying of its session, as the eufy app shows every press push as a doorbell-press
-  notification (ring sound chosen by `event_type` 3103), replacing its session's
-  notification: ring on it as on any press, no tracking of kinds needed. A pet or baby
-  camera's line codes that name no detection (a baby's safety-zone 3107/3108; a pet's
-  moving 3107, barking 3111, diary entry 3112) are keyed as detections, because the P2P
-  copy does not name the product line: one in the session or under the `unique_id` of
-  the recording's detection, or in the same second as a detection push, can arrive as an
-  enrichment of that detection or not at all.
+  one occurrence together, and a press in a new session is a new one. Inside it the
+  kinds are not ranked: the first push of each `event_type` is delivered with `enriches`
+  False, in any order (a baby camera's crying after its sound and its sound after its
+  crying, a press after a sound), as the eufy app shows every push of a session as a
+  notification of its own kind (a press with the ring sound chosen by `event_type`
+  3103), replacing the session's notification (on a HomeBase 3's devices the app
+  replaces the text without a new alert, so there the new event is the library's rule):
+  turn on the Crying or Sound sensor, or ring, on each such event, no tracking of kinds
+  needed. One `dedupe_key` then carries several events with `enriches` False. A pet or
+  baby camera's line codes that name no detection (a baby's safety-zone 3107/3108; a
+  pet's moving 3107, barking 3111, diary entry 3112) are keyed as detections, because
+  the P2P copy does not name the product line: one in the session or under the
+  `unique_id` of the recording's detection, or in the same second as a detection push,
+  can arrive as an enrichment of that detection or not at all.
 - A standalone camera's cloud push that names no device (empty `device_sn`, no inner
   `s`) arrives with the camera's serial in `device_sn`, as the eufy app reads it; any
   other push without a device keeps `device_sn` None.
@@ -2532,11 +2539,11 @@ open the library does not implement, or a device the eufy app streams over WebRT
 station and the firmware as well as the model: a Wi-Fi camera linked to a HomeBase is
 opened differently from the same camera on its own, the library implements only some of
 those opens, and the app streams some devices over WebRTC from a firmware on (most T8170
-units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the rule),
-which the library does not implement, except the live view of a camera behind a HomeBase 3
-or T8025 whose handler's open and stop the library builds (the T8215, the T8223/T8224
-doorbells and others; the library sends each on the WebRTC call the eufy app picks: the
-live call or the station's data call, opened beside it on the same login): with
+units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the app's
+rule), which the library does not implement, except the live view of a camera behind a
+HomeBase 3 or T8025 whose handler's open and stop the library builds (the T8215, the
+T8223/T8224 doorbells and others; the library sends each on the WebRTC call the eufy app
+picks: the live call or the station's data call, opened beside it on the same login): with
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
@@ -2544,15 +2551,34 @@ the client's close ends it, no live stop sent). Its live image (`ImageSource.LIV
 declared) is the next keyframe of the newest live view open on that camera (no second
 call), else a fresh keyframe of a live call opened for the image and ended after it, which
 wakes a battery camera as a P2P live image does; that image has no `width` or `height`. A
-live image never places a call beside a live view of that camera: an image asked while a
-view opens takes its keyframe from that view, and a view asked while an image's own call
-runs opens after that call ends (a few seconds; after 180 s at most it raises
-`DeviceTimeoutError`). Two live views of one camera still place two calls. Where the stop
-or the open rides the data call, the open places that call first and fails with its error
-(as a live call's below); closing the last stream that needs it hangs it up, and a stream
-closed after its data call ended sends no stop. That is a library bound: the close never
-places a data call, so it stays within the stop's 5 s bound; the station ends the camera's
-stream only when it drops the ended live call. A live or data call the station's signaling
+live snapshot (`async_snapshot` without `recording`) is that keyframe too, as the eufy
+app's live player takes its snapshot from the call. A live image never places a call
+beside a live view of that camera: an image asked while a view opens takes its keyframe
+from that view, and a view asked while an image's own call runs opens after that call ends
+(a few seconds; `RTC_IMAGE_CALL_WAIT`, 290 s, at most, then `DeviceTimeoutError`). The
+image's own call ends at `RTC_IMAGE_CALL_TIMEOUT` (270 s) without a keyframe, and one live
+image takes `eufy_home_security.station.RTC_LIVE_IMAGE_TIMEOUT` (540 s) at most from the
+ask to its image or `DeviceTimeoutError`, its waits for views, taps and own call together
+(also where views keep ending before their keyframe): cap a live image job with that one
+name. Unlike a P2P live snapshot, a live snapshot of such a camera is a capture as the
+`LIVE` image is: it joins a `LIVE` image running for that camera, emits
+`CameraBusyChanged`, makes PTZ commands and preset captures raise `DeviceBusyError` while
+it runs, and a caller's cancel does not stop it (a live view asked meanwhile waits for its
+own call), so cap it with `RTC_LIVE_IMAGE_TIMEOUT` too, not with a P2P snapshot's cap. A
+view's wait for an image's call and the image's own bound end once that call has closed
+its connection after the hang-up: closing a TURN allocation on an unreachable TURN server
+can take 30 s and more, which neither bound covers (the view then raises
+`DeviceTimeoutError` although the call ends later). `station.live_route(device_sn)` says
+how the library carries a device's live stream (`LiveRoute.P2P`, `RTC_CALL` on a live
+call, `NONE`); use it rather than `app_uses_webrtc`, which is the app's route. The eufy
+app runs one WebRTC live player per station (opening one releases the previous), so it
+never places two live calls to one station at once; whether a station takes more than one
+is not measured. Two live views of one camera still place two calls. Where the stop or the
+open rides the data call, the open places that call first and fails with its error (as a
+live call's below); closing the last stream that needs it hangs it up, and a stream closed
+after its data call ended sends no stop. That is a library bound: the close never places a
+data call, so it stays within the stop's 5 s bound; the station ends the camera's stream
+only when it drops the ended live call. A live or data call the station's signaling
 refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
 other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs up
 every call of that login; the next open logs the signaling in again first, at most once
@@ -2605,6 +2631,7 @@ broadcast = StreamBroadcast(
     audio=True,  # carry the camera's AAC; silence until it arrives
     standalone=station.is_standalone,  # the settle window, for on_resize="end"
     name=device_sn,  # for log messages
+    on_stream_closed=on_closed,  # optional: once per camera stream, after it closed
 )
 
 async for chunk in broadcast.subscribe():  # muxed MPEG-TS bytes
@@ -2628,7 +2655,22 @@ across all clients, a T8170 4, and a live open wakes a battery camera.
 | `resizes` | size changes the running stream followed (`on_resize="continue"`) |
 | `subscribers` | how many readers are attached |
 | `running` | whether the camera stream is open |
-| `aclose()` | stop the camera and release every subscriber |
+| `aclose()` | stop the camera and release every subscriber; returns once the stream is closed, and a caller's timeout or cancel ends only the wait (the close goes on) |
+
+**Knowing when the camera stream closed.** `on_stream_closed` (a plain callable, no
+arguments) is called once per open the broadcast made, after that open failed or was
+cancelled or its stream was closed, P2P or WebRTC alike: re-read what follows the live
+views open (`station.zoom_refusal`) there instead of wrapping the stream `open_stream`
+returns. It runs on the event loop once the stream's task has ended; `running` is False
+by then and `error` says why, unless a new subscriber already started the next stream.
+When `aclose()` or the last subscriber's leave stops the camera, it has run by the time
+that returns, also when another stop was already closing the stream. A subscribers' end
+that keeps the camera open for a reconnect (a codec change, `resize_grace`) does not
+call it; the later close does. An awaitable it returns is not awaited (the library
+closes a coroutine and logs a warning). An exception it raises is logged by the library
+and does not affect the broadcast. An `open_stream` cancelled after its own open
+succeeded (a zoom sent after the open) closes that stream itself before re-raising; the
+hook then reports the cancelled open.
 
 **Keep one broadcast per camera for the life of the config entry.** It reopens cleanly
 on the next subscriber after a stream ends, with a fresh encoder; discarding and
@@ -3642,8 +3684,9 @@ same for a standalone T8170 and for one paired to a HomeBase 3.
   live views open, with no I/O; `async_set_zoom` raises `ZoomRefusedError` (an
   `UnsupportedError`) with the same value in `err.reason`, from the same decision, so
   map the error by `err.reason`, not by its message. Ask it again on each
-  `StationStateChanged` and after each live open and close. Its values: `NO_ZOOM`
-  (`ptz_support` grades `PTZ_ZOOM` `UNKNOWN`); `DUAL_VIEW` where
+  `StationStateChanged` and after each live open and close (a broadcast's
+  `on_stream_closed` tells the close). Its values: `NO_ZOOM` (`ptz_support` grades
+  `PTZ_ZOOM` `UNKNOWN`); `DUAL_VIEW` where
   `devices.ptz.zooms_in_dual_view(product_code)` is False (the T8170, T8170E, T8180,
   T8416 and T8425) and the camera is in dual view (its `view_mode` setting);
   `UNREADABLE_VIEW_MODE` when such a camera reports a view mode the library cannot read;
@@ -3778,8 +3821,11 @@ With a subscriber already watching `broadcast`, wait for `broadcast.talkback_rea
 pass the descriptor from `Station.talkback` for that camera: a descriptor whose `target`
 is not the live stream's station serial and channel is refused.
 `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same
-operations for the raw P2P stream. The context leases one speaker on that stream's station
-session.
+operations for the raw P2P stream. The broadcast checks what its stream offers (those
+two members, the `TalkbackStream` protocol, exported from the package root), not its
+type: a stream wrapped by `open_stream` keeps talkback when the wrapper forwards both. A
+WebRTC live stream offers no speaker. The context leases one speaker on that stream's
+station session.
 
 ```python
 async with broadcast.async_talkback(talk) as speaker:
@@ -4177,7 +4223,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
-| `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it. Not a reauth and not a kick-out: no login was attempted and none helps by itself. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
+| `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it (also on a login or a captcha answer, which the library sends once more under a new key exchange first). Not a reauth and not a kick-out: no login reached eufy and none helps by itself. In a config flow show it as a cloud error, not a new captcha picture. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |
 | any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, or for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
 

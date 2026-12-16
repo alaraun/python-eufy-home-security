@@ -51,6 +51,7 @@ from ..devices.lights import Light, lights_from
 from ..devices.live_open import (
     NVR_OPENS,
     LiveOpen,
+    LiveRoute,
     LiveStop,
     has_live_open,
     library_live_open,
@@ -337,11 +338,31 @@ FRESH_KEYFRAME_WINDOW: Final = 0.5
 """After a live stream's first keyframe, wait this long for a second one and prefer it:
 a T8170 woken again may first replay its last keyframe of the previous stream (minutes
 old) and follow it with a fresh one about 0.2 s later."""
-RTC_IMAGE_CALL_WAIT: Final = 180.0
+RTC_IMAGE_CALL_TIMEOUT: Final = 270.0
+"""Seconds a live call a live image opens for itself may take from its start to its
+keyframe, then :class:`~..exceptions.DeviceTimeoutError` (library bound, above the sum of
+its steps' bounds: a slow but working sign-in or the re-login after a 480, the station's
+data call where the open rides it, the live call's answer, candidates and ICE, the open,
+the first frame and the fresh-keyframe window). It also cuts the steps without a short
+bound of their own: the owner id's cloud read, the LOGIN retries, another open's sign-in
+or data call, and a second data call the open places when the first one ended before it.
+The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
+RTC_IMAGE_CALL_WAIT: Final = 290.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
-opened for itself on that camera to end (library choice, above the sum of that call's own
-bounds: answer, ICE connect, open, first frame, fresh keyframe, stop and one re-login after
-a 480). The bound covers only that wait, not the view's own open after it."""
+opened for itself on that camera to end (library choice, above
+:data:`RTC_IMAGE_CALL_TIMEOUT` and that call's live stop). The bound covers only that
+wait, not the view's own open after it. That call ends once its connection is closed:
+closing a TURN allocation on an unreachable TURN server can take 30 s and more, which this
+bound does not cover (the view then raises although the call ends later)."""
+RTC_LIVE_IMAGE_TIMEOUT: Final = 540.0
+"""Seconds one live image of a camera on a WebRTC live call takes at most, from the ask to
+its image or error (:meth:`Station.async_camera_image` with ``LIVE``, a live
+:meth:`Station.async_snapshot`): the wait for a live view still opening there, a keyframe
+from an open view and the image's own call (:data:`RTC_IMAGE_CALL_TIMEOUT`) with its live
+stop, together (library bound: one of each at its own bound). Past it the image raises
+:class:`~..exceptions.DeviceTimeoutError`, also where views keep ending before their
+keyframe. The hang-up after it is local, except that closing a TURN allocation on an
+unreachable TURN server can take 30 s and more."""
 FULL_RESOLUTION_TIMEOUT: Final = 30.0
 """Seconds after the first keyframe a ``full_resolution`` live image waits at most for the
 picture size to hold: a woken T8170 climbs 1280x720 -> 1920x1080 -> 2880x1616 at about
@@ -1085,6 +1106,20 @@ class _HistoryScan:
 async def _fresh_keyframe(stream: MediaStream) -> bytes:
     """The data of :func:`_fresh_keyframe_frame`."""
     return (await _fresh_keyframe_frame(stream)).data
+
+
+async def _within[T](
+    deadline: float, step: Awaitable[T], late: Callable[[], DeviceTimeoutError]
+) -> T:
+    """``step``'s result; cancelled at ``deadline`` (the loop's clock), which raises
+    ``late()``. Errors of ``step`` itself pass unchanged."""
+    try:
+        async with asyncio.timeout_at(deadline) as bound:
+            return await step
+    except TimeoutError:
+        if bound.expired():
+            raise late() from None
+        raise
 
 
 async def _fresh_keyframe_frame(stream: AsyncIterator[MediaFrame]) -> MediaFrame:
@@ -3002,7 +3037,9 @@ class Station:
         not apply to it, and ``preset`` raises :class:`~..exceptions.UnsupportedError`.
         It opens after a live call a live image opened for itself on that camera ends,
         or raises :class:`~..exceptions.DeviceTimeoutError` when that call outlasts
-        :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`).
+        :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`), which also counts the
+        close of that call's connection (a TURN allocation on an unreachable TURN server
+        can take 30 s and more to close).
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
@@ -3190,8 +3227,26 @@ class Station:
         """Whether the eufy app reaches ``device_sn`` (this station or a device paired to
         it) over WebRTC rather than P2P (:func:`~..devices.webrtc.app_uses_webrtc`, from
         the thing descriptions, the serials and the firmware of this station and its
-        devices). The library has no WebRTC transport: it sends no live open there."""
+        devices). That is the app's route, not the library's: :meth:`live_route` says how
+        the library carries the device's live stream."""
         return app_uses_webrtc(device_sn, map(route_device, (self.device, *self.sub_devices)))
+
+    def live_route(self, device_sn: str) -> LiveRoute:
+        """How the library carries a live stream of ``device_sn`` here (live view,
+        ``LIVE`` image, live snapshot): :attr:`~..devices.live_open.LiveRoute.RTC_CALL` on
+        a WebRTC live call (:meth:`_rtc_route`), else
+        :attr:`~..devices.live_open.LiveRoute.P2P` on this station's session.
+        :attr:`~..devices.live_open.LiveRoute.NONE` where it opens none: a device not
+        paired here, an open the library refuses (:meth:`live_support` then says why) or a
+        session whose link carries no media (a WebRTC station link). A paired device with
+        no live stream of its own (a sensor, the station itself) reads ``P2P``, as
+        :meth:`live_support` treats a model without a recorded open: the library still
+        tries its open."""
+        if not self._is_paired(device_sn) or self._live_refusal(device_sn, rtc=True) is not None:
+            return LiveRoute.NONE
+        if self._rtc_route(device_sn) is not None:
+            return LiveRoute.RTC_CALL
+        return LiveRoute.P2P if self.session.carries_media else LiveRoute.NONE
 
     def _live_open_of(self, device_sn: str) -> LiveOpen | None:
         """The live open the library sends ``device_sn``."""
@@ -3801,10 +3856,25 @@ class Station:
         a stream to end instead. On a station whose session carries no media (a WebRTC
         station link, :attr:`~..p2p.session.StationSession.carries_media`) both forms raise
         :class:`~..exceptions.UnsupportedError` before anything is sent.
+
+        A camera streamed over a WebRTC live call (:meth:`live_route`) gives its live
+        snapshot from that call, as the eufy app's live player takes one: the keyframe a
+        ``LIVE`` :meth:`async_camera_image` returns (from the open live view, else from a
+        call opened for it), with no picture size to it; ``wait`` and the other options do
+        not apply. It is then a capture as that image is: it joins a ``LIVE`` image
+        running for the camera, emits :class:`~..events.CameraBusyChanged`, makes a PTZ
+        command or a preset capture of the camera raise
+        :class:`~..exceptions.DeviceBusyError` while it runs, and a live view asked
+        meanwhile opens after its own call ends. A cancel of the caller does not stop it:
+        it runs on up to :data:`RTC_LIVE_IMAGE_TIMEOUT`, so cap such a snapshot with that
+        bound, not a P2P snapshot's.
         """
         ch = self._media_channel(device_sn, channel)
         if recording is not None:
             return await self.session.async_trigger_frame(recording, ch, **kwargs)
+        device = self._device_on_channel(ch)
+        if device is not None and self._rtc_route(device.device_sn) is not None:
+            return (await self._rtc_capture(device, ch)).data
         stream = await self._session_live(ch, wait=wait, **kwargs)
         async with stream:
             return await _fresh_keyframe(stream)
@@ -4062,7 +4132,8 @@ class Station:
         live view of that camera: an image asked while a view opens waits for that view, and
         a view asked while the image's own call runs opens after it ends. Its frames carry
         no picture size: no ``width`` and ``height``, and ``wait`` and ``full_resolution``
-        do not apply.
+        do not apply. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
+        :class:`~..exceptions.DeviceTimeoutError` (:meth:`live_route` names the route).
 
         Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a
         source :meth:`image_sources` does not list for it (before anything is sent), and
@@ -4229,9 +4300,7 @@ class Station:
     ) -> CameraImage:
         device = self._device_on_channel(channel)
         if device is not None and self._rtc_route(device.device_sn) is not None:
-            return await self._ptz.run_capture(
-                device_sn, None, lambda: self._rtc_live_image(device, channel)
-            )
+            return await self._rtc_capture(device, channel)
 
         async def capture() -> CameraImage:
             stream = await self._session_live(channel, wait=wait)
@@ -4262,6 +4331,12 @@ class Station:
         self._refuse_live(device_sn)
         return await self._ptz.run_capture(device_sn, None, capture)
 
+    async def _rtc_capture(self, device: CloudDevice, channel: int) -> CameraImage:
+        """:meth:`_rtc_live_image` as the one capture holding ``device``."""
+        return await self._ptz.run_capture(
+            device.device_sn, None, lambda: self._rtc_live_image(device, channel)
+        )
+
     async def _rtc_live_image(self, device: CloudDevice, channel: int) -> CameraImage:
         """A live image of ``device`` from its WebRTC live call (:meth:`_rtc_route`): the
         next keyframe of the newest live view open on ``channel``, as the app takes one
@@ -4270,8 +4345,20 @@ class Station:
         leaves the image to the next choice. Without a view, a fresh keyframe of a live
         call opened for the image and ended after it, as a P2P live image is taken; a
         view asked meanwhile opens after that call (:meth:`_rtc_view`). The frames of a
-        live call carry no picture size, so the image has none."""
+        live call carry no picture size, so the image has none. The whole image takes at
+        most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
+        :class:`~..exceptions.DeviceTimeoutError`."""
+        from ..rtc.live_call import STOP_TIMEOUT  # noqa: PLC0415 - the rtc package, on use only
         from ..rtc.live_stream import RtcLiveStream  # noqa: PLC0415 - the rtc package, on use only
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + RTC_LIVE_IMAGE_TIMEOUT - STOP_TIMEOUT  # the own call's stop
+
+        def late() -> DeviceTimeoutError:
+            return DeviceTimeoutError(
+                f"no live image on channel {channel} within {RTC_LIVE_IMAGE_TIMEOUT:g}s",
+                device_sn=device.device_sn,
+            )
 
         frame: MediaFrame | None = None
         while frame is None:
@@ -4280,11 +4367,11 @@ class Station:
             ]
             if views:
                 with views[-1].keyframes() as tap:
-                    frame = await anext(tap, None)
+                    frame = await _within(deadline, anext(tap, None), late)
             elif opens := self._rtc_view_opens.get(channel):
-                await opens[0].wait()
+                await _within(deadline, opens[0].wait(), late)
             else:
-                frame = await self._rtc_own_call_keyframe(device, channel)
+                frame = await self._rtc_own_call_keyframe(device, channel, deadline, late)
         _LOGGER.debug(
             "%s: live image of %s from %s live call",
             self._log_name,
@@ -4295,14 +4382,34 @@ class Station:
             source=ImageSource.LIVE, device_sn=device.device_sn, data=frame.data, codec=frame.codec
         )
 
-    async def _rtc_own_call_keyframe(self, device: CloudDevice, channel: int) -> MediaFrame:
+    async def _rtc_own_call_keyframe(
+        self,
+        device: CloudDevice,
+        channel: int,
+        deadline: float,
+        late: Callable[[], DeviceTimeoutError],
+    ) -> MediaFrame:
         """A fresh keyframe of a live call opened on ``channel`` for a live image and ended
-        after it; a live view asked meanwhile waits for its end (:meth:`_rtc_view`)."""
+        after it; a live view asked meanwhile waits for its end (:meth:`_rtc_view`). The
+        open and the keyframe take at most :data:`RTC_IMAGE_CALL_TIMEOUT`, and end at
+        ``deadline`` (the loop's clock) with ``late()`` when it comes first; the live stop
+        follows either way."""
+        call_deadline = asyncio.get_running_loop().time() + RTC_IMAGE_CALL_TIMEOUT
+
+        def call_late() -> DeviceTimeoutError:
+            return DeviceTimeoutError(
+                f"a live image's call on channel {channel} took more than "
+                f"{RTC_IMAGE_CALL_TIMEOUT:g}s",
+                device_sn=device.device_sn,
+            )
+
+        if call_deadline < deadline:
+            deadline, late = call_deadline, call_late
         ended = self._rtc_image_calls[channel] = asyncio.Event()
         try:
-            stream = await self._rtc_open(device, channel, None)
+            stream = await _within(deadline, self._rtc_open(device, channel, None), late)
             async with stream:
-                return await _fresh_keyframe_frame(stream)
+                return await _within(deadline, _fresh_keyframe_frame(stream), late)
         finally:
             del self._rtc_image_calls[channel]
             ended.set()

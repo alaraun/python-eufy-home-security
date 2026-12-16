@@ -599,11 +599,29 @@ opens a call for the image, takes a fresh keyframe and ends the call, as for a P
 image (it wakes a battery camera). A live image never places a call beside a live view of
 that camera, as the app takes its snapshot from the one player it runs per camera: an
 image asked while a view's call opens waits for it and takes its keyframe there; a view
-asked while an image's own call runs opens after that call ends (waited for at most 180 s,
-then `DeviceTimeoutError`); a view that ends before its keyframe, closed or hung up,
-leaves the image to the next choice (another open view, else its own call). Two live views
-of one camera still place two calls. A live call's frames carry no picture size, so that
-image has no `width` or `height`, and `full_resolution` does not apply.
+asked while an image's own call runs opens after that call ends (waited for at most
+`RTC_IMAGE_CALL_WAIT`, 290 s, then `DeviceTimeoutError`); a view that ends before its
+keyframe, closed or hung up, leaves the image to the next choice (another open view, else
+its own call). The library bounds the image (`DeviceTimeoutError` past each bound): its
+own call gets `RTC_IMAGE_CALL_TIMEOUT` (270 s) from its start to its keyframe, above the
+sum of its steps' bounds (a slow but working sign-in of 52 s or the re-login after a 480
+of at most 18 s, the station's data call and the live call at 60 s answer, 5 s candidate
+gather and 20 s ICE each, the 15 s open, the 20 s first frame and the fresh-keyframe
+window), and cuts what has no short bound of its own (the owner id's cloud read, the LOGIN
+retries, another open's sign-in or data call, a second data call the open places when the
+first one ended before it); its live stop follows (5 s at most). The whole image gets
+`RTC_LIVE_IMAGE_TIMEOUT` (540 s): one wait for a view still opening, one keyframe tap on
+an open view and the own call with its stop, each at its own bound, so views that keep
+ending before their keyframe end it too. The hang-up after a bound is local, except that
+closing a TURN allocation on an unreachable TURN server can take 30 s and more; the
+image's call ends only once its connection is closed, so a view waiting for it can then
+raise after `RTC_IMAGE_CALL_WAIT` although the call ends later. A live snapshot
+(`async_snapshot` without a recording) of such a camera is the same keyframe, as the app's
+live player takes its snapshot from the call. The eufy app runs one WebRTC live player per
+station (opening one releases the previous) **[app]**, so it places no two live calls to
+one station at once; whether a station accepts more than one is not measured. Two live
+views of one camera still place two calls. A live call's frames carry no picture size, so
+that image has no `width` or `height`, and `full_resolution` does not apply.
 
 ## Command encryption
 
