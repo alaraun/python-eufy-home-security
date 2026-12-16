@@ -279,6 +279,19 @@ def _ipv4_networks(networks: Iterable[object]) -> tuple[IPv4Network, ...]:
     return tuple(found)
 
 
+def _mapped_reaches(stations: Mapping[str, Reach | None]) -> dict[str, Reach]:
+    """``stations`` converted to ``Reach``, None values left out; ValueError names the entry."""
+    reaches: dict[str, Reach] = {}
+    for serial, reach in stations.items():
+        if reach is None:
+            continue
+        try:
+            reaches[serial] = Reach(reach)
+        except ValueError as exc:
+            raise ValueError(f"stations[{redact_serial(serial)}]: {exc}") from None
+    return reaches
+
+
 def _account_codes(devices: Sequence[CloudDevice]) -> tuple[str, ...]:
     """The product codes of ``devices`` (canonical), deduplicated and sorted."""
     codes = {d.product_code for d in devices}
@@ -350,7 +363,7 @@ class EufySecurity:
         station_hosts: Mapping[str, str] | None = None,
         local_ports: Mapping[str, int] | None = None,
         claims: StationClaims | None = None,
-        stations: Mapping[str, Reach] | Callable[[CloudDevice], Reach | None] | None = None,
+        stations: Mapping[str, Reach | None] | Callable[[CloudDevice], Reach | None] | None = None,
         install: InstallState | None = None,
         deduplicate: bool = True,
         cloud_state_refresh: float = CLOUD_STATE_REFRESH,
@@ -411,18 +424,20 @@ class EufySecurity:
         ``stations`` selects stations (see :mod:`.inclusion`): a mapping by serial
         or a synchronous callable taking a station's :class:`CloudDevice` record.
         ``Reach.LOCAL`` builds a :class:`Station`, ``Reach.REMOTE`` a
-        :class:`RemoteStation`; a missing mapping entry or a callable returning
-        None leaves the station out, together with its paired devices, without
-        removing them from ``listed_devices``. Its push events are dropped.
-        None as the argument includes every station locally.
+        :class:`RemoteStation`; a missing mapping entry, a None value or a callable
+        returning None leaves the station out, together with its paired devices,
+        without removing them from ``listed_devices``. Its push events are dropped.
+        None as the argument includes every station locally. Every non-None mapping value
+        and callable answer is converted to ``Reach``, so ``"local"`` and ``"remote"`` work
+        too. An invalid mapping value raises ValueError here, at construction, naming its
+        entry by the redacted serial.
 
         The callable must be free of I/O. Its first answer for each station serial
         is retained for the client's lifetime, including None. Newly discovered
         stations receive their own selection. Rebuild the client to change an
-        existing selection. A non-None answer is converted to ``Reach``; invalid
-        values and coroutine answers raise ValueError. An exception from the
-        callable propagates from ``async_discover`` after ``listed_devices`` has
-        been replaced.
+        existing selection. An invalid answer or a coroutine answer raises ValueError
+        from ``async_discover``, and an exception from the callable propagates from
+        it, both after ``listed_devices`` has been replaced.
 
         ``deduplicate`` (default) passes every :class:`SecurityEvent` from both channels
         through one :class:`~.events.EventDeduplicator` (:attr:`deduplicator`) before it is
@@ -536,7 +551,9 @@ class EufySecurity:
         # would otherwise each fetch the device list, owner id and security realm.
         self._credentials_lock = asyncio.Lock()
         self._claims = claims
-        self._included = stations if stations is None or callable(stations) else dict(stations)
+        self._included = (
+            stations if stations is None or callable(stations) else _mapped_reaches(stations)
+        )
         self._station_reaches: dict[str, Reach | None] = {}
         self.stations: dict[str, Station] = {}
         self.remote_stations: dict[str, RemoteStation] = {}
@@ -1410,16 +1427,11 @@ class EufySecurity:
         serial = device.device_sn
         if callable(self._included):
             if serial not in self._station_reaches:
-                answer: object = self._included(device)
+                answer: Any = self._included(device)
                 if inspect.iscoroutine(answer):
                     answer.close()
                     raise ValueError("stations callable must be synchronous")
-                if answer is None:
-                    self._station_reaches[serial] = None
-                elif isinstance(answer, str):
-                    self._station_reaches[serial] = Reach(answer)
-                else:
-                    raise ValueError(f"{answer!r} is not a valid Reach")
+                self._station_reaches[serial] = None if answer is None else Reach(answer)
             return self._station_reaches[serial]
         return Reach.LOCAL if self._included is None else self._included.get(serial)
 

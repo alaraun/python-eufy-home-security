@@ -577,7 +577,8 @@ the flow before the user enables one.
   it back as `EufySecurity(stations={sn: Reach(value) for sn, value in …})`. A station
   missing from it is left out: the library builds nothing for it, does not claim it
   from other accounts, and drops its push events; a lock paired to it keeps no state and
-  takes no command on this entry (`served_by` `none`).
+  takes no command on this entry (`served_by` `none`). A value other than a `Reach`, its
+  string or `None` raises `ValueError` when the client is built.
 - Then the network step, for the local stations only.
 
 **Selection by policy:** Instead of a fixed serial map, `stations` may be a
@@ -600,7 +601,8 @@ or command path on this entry (`served_by` `none`). The devices remain in
 The callable must not perform I/O. The first answer for each serial, including
 `None`, is retained for the client's lifetime. Newly discovered stations receive
 their own selection. Rebuild the client to change an existing selection. An
-exception from the callable propagates from `async_discover` after
+invalid answer or a coroutine answer raises `ValueError` from `async_discover`,
+and an exception from the callable propagates from it, both after
 `listed_devices` has been replaced.
 
 With several accounts, a station excluded by one account can still be claimed
