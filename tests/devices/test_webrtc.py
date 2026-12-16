@@ -141,6 +141,59 @@ def test_other_stations_are_not_webrtc_only(hub: RouteDevice) -> None:
     assert not app_webrtc_only(hub)
 
 
+def own_route(monkeypatch: pytest.MonkeyPatch, value: str, *, sub_list: bool) -> RouteDevice:
+    """A standalone device of a synthetic product whose own route value is ``value``, with
+    or without a sub-device list."""
+    props = [webrtc._Property("is_connect_webrtc", value, (), ())]
+    if sub_list:
+        props.append(webrtc._Property("is_connect_webrtc_sub_device_list", "T8160", (), ()))
+    monkeypatch.setattr(webrtc, "_PROPERTIES", {"T0000": tuple(props)})
+    return child("T0000", None)
+
+
+@pytest.mark.parametrize(
+    ("value", "sub_list", "expected"),
+    [
+        ("1", False, True),  # routed over WebRTC, no hub exception
+        ("1", True, False),  # a hub with a sub-device list keeps P2P at 1
+        ("2", False, True),
+        ("2", True, True),  # 2 routes every device, sub-device list or not
+        ("3", True, True),  # the hub exception is the value 1 alone
+        ("0", False, False),
+    ],
+)
+def test_a_station_is_webrtc_only_by_its_own_value_and_sub_device_list(
+    monkeypatch: pytest.MonkeyPatch, value: str, sub_list: bool, expected: bool
+) -> None:
+    assert app_webrtc_only(own_route(monkeypatch, value, sub_list=sub_list)) is expected
+
+
+@pytest.mark.parametrize(
+    ("firmware", "tail", "expected"),
+    [
+        ("3.4.0.0", OTHER_TAIL, True),
+        ("3.3.9.9", OTHER_TAIL, False),  # below its firmware condition
+        ("3.4.0.0", TAIL, False),  # its serial condition
+        (None, OTHER_TAIL, False),
+    ],
+)
+def test_a_standalone_t8170_is_webrtc_only_in_its_window(
+    firmware: str | None, tail: str, expected: bool
+) -> None:
+    assert app_webrtc_only(child("T8170", None, firmware, tail)) is expected
+
+
+@pytest.mark.parametrize("code", ["T8172", "T8174", "T8404"])
+def test_a_standalone_camera_the_app_routes_over_webrtc_is_webrtc_only(code: str) -> None:
+    """Routed by its generated data alone: no serial prefix decides it."""
+    assert app_webrtc_only(child(code, None, "1.0.0.0", OTHER_TAIL))
+    assert not app_webrtc_only(child("T8160", None, "9.9.9.9", OTHER_TAIL))
+
+
+def test_the_homebase_mini_keeps_p2p() -> None:
+    assert not app_webrtc_only(station("T8025", "4.0.8.2"))
+
+
 @pytest.mark.parametrize(
     ("code", "firmware", "tail", "expected"),
     [

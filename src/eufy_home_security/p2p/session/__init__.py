@@ -696,8 +696,9 @@ class StationSession:
         self._log_name = redact_serial(self.serial)
         self._p2p_link: P2PLink | None = None
         """The P2P link, None for another link (see :meth:`_require_p2p`)."""
-        self._listed_did = Did.parse(did) if isinstance(did, str) else did
-        """The station's P2P id as given (a still's key when no link learned one)."""
+        self._listed_did = _listed_did(did)
+        """The station's P2P id as given (a still's key when no link learned one); None
+        for one local P2P cannot use (a P2P link refuses it, another takes it as given)."""
         if link_factory is not None:
             self._link: StationLink = link_factory(self)
         else:
@@ -4484,6 +4485,16 @@ def _session_budget(value: object) -> int:
             f"{STATION_SESSION_LIMIT}, not {value!r}"
         )
     return value
+
+
+def _listed_did(did: Did | str | None) -> Did | None:
+    """``did`` (a listed P2P id) parsed; None for one that does not parse."""
+    if not isinstance(did, str):
+        return did
+    try:
+        return Did.parse(did)
+    except ProtocolError:
+        return None
 
 
 def _checked_command_channel(value: object) -> int:
