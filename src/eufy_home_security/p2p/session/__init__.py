@@ -2681,10 +2681,16 @@ class StationSession:
         query names one day. A day with more rows than one page is cut short without the paging.
         ``timeout`` bounds each query (None: :data:`HISTORY_QUERY_TIMEOUT`); a query left unanswered
         is sent once more with the same cursor, and :class:`DeviceTimeoutError` is raised when that
-        one times out too. Raises :class:`ValueError`, before sending, for a malformed date, a start
-        after the end, a ``before`` without a day (none carried, no ``before_day``), a
-        ``before_day`` other than the day ``before`` carries or without ``before``, or a
-        ``page_size`` below 2 (a page repeats the cursor row, so a page of 1 cannot move).
+        one times out too. A day asked while another request's walk of it (the same verb, page size,
+        ``device_info``, 10011 cursor and ``timeout``) still waits for its first page, less than
+        :data:`~.history.HISTORY_JOIN_WINDOW` seconds after it began, reads that walk's pages
+        instead of sending its own, as the eufy app joins a fetch of the same station and day: the
+        walk asks a page when its furthest reader needs it, and its error is raised to every reader.
+        Nothing is kept once a walk ends: a later request asks the day again. Raises
+        :class:`ValueError`, before sending, for a malformed date, a start after the end, a
+        ``before`` without a day (none carried, no ``before_day``), a ``before_day`` other than the
+        day ``before`` carries or without ``before``, or a ``page_size`` below 2 (a page repeats the
+        cursor row, so a page of 1 cannot move).
         """
         rows = await self.async_list_history_by_day(
             start_date,

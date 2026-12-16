@@ -638,6 +638,9 @@ class FakeStation:
     library), by ``table_name``."""
     history_queries: list[dict[str, Any]] = field(default_factory=list)
     """The inner ``payload`` of every history (10011 or 10017) query received."""
+    history_ignored: int = 0
+    """History queries (10011 or 10017) left unanswered before the next one is answered,
+    as a busy station leaves one (they are recorded in :attr:`history_queries`)."""
     local_events_up_to_cursor: bool = False
     """A 10017 page lists the rows up to its ``start_time`` cursor, not only those
     before it (which reading the station follows is unobserved on hardware)."""
@@ -1785,6 +1788,8 @@ class FakeStation:
         """
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
+        if self._history_unanswered():
+            return
         day = str(query.get("start_date", ""))
         start_id = int(query.get("start_id") or 0)
         rows = sorted(
@@ -1822,6 +1827,8 @@ class FakeStation:
         naming the verb, the shape a HomeBase 2 answers in (verification log)."""
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
+        if self._history_unanswered():
+            return
         day = str(query.get("start_date", ""))
         cursor = str(query.get("start_time") or "0")
         devices = query.get("device_info")
@@ -1858,6 +1865,13 @@ class FakeStation:
                 "transaction": inner.get("transaction"),
             },
         )
+
+    def _history_unanswered(self) -> bool:
+        """Whether this history query is left unanswered (:attr:`history_ignored`)."""
+        if self.history_ignored <= 0:
+            return False
+        self.history_ignored -= 1
+        return True
 
     def _answer_event_count(self, inner: dict[str, Any]) -> None:
         """An event-count reply (10013): one item per device of :attr:`event_summaries`,
