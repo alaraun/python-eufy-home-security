@@ -376,7 +376,8 @@ def test_an_undecodable_stored_table_without_a_dump_table_is_none_and_says_why()
 @pytest.mark.parametrize(
     "blocks",
     [
-        {0: {1225: "-1"}},  # not a mask
+        {0: {1225: "-129"}},  # not a mask
+        {0: {1225: "-1"}},  # no value
         {300: {1225: "1"}},  # not a sub-device channel
     ],
 )
@@ -386,6 +387,16 @@ def test_a_dump_table_that_cannot_be_built_is_none_and_says_why(
     config = config_of({1224: "0"}, blocks=blocks)
     assert config.mode_tables[GuardMode.HOME] is None
     assert "mode_tables.home" in config.unreadable
+
+
+def test_a_dump_table_reads_an_action_reported_as_a_signed_byte() -> None:
+    config = config_of({1224: "0"}, blocks={0: {1225: "-119"}})
+    home = config.mode_tables[GuardMode.HOME]
+    assert home is not None
+    assert [(d.action, d.flags) for d in home.devices] == [
+        (137, frozenset({"record", "notification", "light_alarm"}))
+    ]
+    assert "mode_tables.home" not in config.unreadable
 
 
 def pro_alarm_table(mode: int, actions: dict[int, int], *, alarm: tuple[list[int], int]) -> str:
