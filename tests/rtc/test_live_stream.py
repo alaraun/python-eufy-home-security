@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 
 import pytest
 
@@ -18,6 +20,8 @@ from eufy_home_security.testing.rtc import PipeIce
 from eufy_home_security.testing.rtc_media import (
     MEDIA_IV,
     MEDIA_KEY,
+    STREAM_HEARTBEAT,
+    VIDEO_SSRC,
     FakeRtcMediaSender,
     annex_b,
     delta_frame,
@@ -43,7 +47,14 @@ def pair() -> tuple[PipeIce, PipeIce]:
 
 
 def stream(
-    ice: PipeIce, stop: Stops, *, first: float = 2.0, idle: float = 2.0, queue: int = 250
+    ice: PipeIce,
+    stop: Callable[[], Awaitable[None]],
+    *,
+    first: float = 2.0,
+    idle: float = 2.0,
+    queue: int = 250,
+    log_name: str = "station",
+    channel: int | None = None,
 ) -> RtcLiveStream:
     receiver = RtcMediaReceiver(
         SrtpContext.from_inline(SDES_INLINE_KEY), MediaCipher(MEDIA_KEY, MEDIA_IV)
@@ -55,6 +66,8 @@ def stream(
         first_frame_timeout=first,
         idle_timeout=idle,
         queue_frames=queue,
+        log_name=log_name,
+        channel=channel,
     )
 
 
@@ -165,6 +178,110 @@ async def test_media_without_a_keyframe_is_a_protocol_error() -> None:
         with pytest.raises(ProtocolError, match="no keyframe"):
             await anext(live)
     assert stop.count == 1
+
+
+async def test_heartbeats_alone_are_no_media() -> None:
+    """The station's stream heartbeat arrives from the call's start; without media the
+    stream ends as one that got nothing."""
+    client, device = pair()
+    live = stream(client, Stops(), first=0.2)
+    async with asyncio.timeout(1):
+        await send(device, [STREAM_HEARTBEAT] * 3)
+        with pytest.raises(DeviceTimeoutError, match="no RTC media"):
+            await anext(live)
+    assert live.receive_stats.heartbeats == 3
+
+
+async def test_plain_rtp_video_is_media_that_decodes_no_keyframe() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264, srtp=False)
+    live = stream(client, Stops(), first=0.2)
+    async with asyncio.timeout(1):
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        with pytest.raises(ProtocolError, match="no keyframe"):
+            await anext(live)
+
+
+async def test_the_end_of_a_call_logs_its_receive_counts_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops(), log_name="T8030***0001")
+    with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
+        async with asyncio.timeout(5):
+            await send(device, [STREAM_HEARTBEAT, *tx.access_unit(keyframe(VideoCodec.H264), 0)])
+            assert (await anext(live)).is_keyframe
+            await device.send(RtcpApp(0, 7, b"AZWC", b"\0" * 20).encode())
+            await asyncio.sleep(0.05)
+            await live.aclose()
+            await live.aclose()
+    lines = [r for r in caplog.records if r.name == "eufy_home_security.rtc.live_stream"]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [
+        (logging.INFO, f"T8030***0001: RTC live call ended: {live.receive_stats.summary()}")
+    ]
+    assert live.receive_stats.rtcp == 1
+    assert str(VIDEO_SSRC) not in lines[0].getMessage()
+
+
+def ended_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "eufy_home_security.rtc.live_stream" and r.levelno == logging.INFO
+    ]
+
+
+async def test_a_call_whose_stop_fails_after_no_media_logs_its_counts_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, device = pair()
+    stop = Stops(fail=True)
+    live = stream(client, stop, first=0.2)
+    with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
+        async with asyncio.timeout(1):
+            await send(device, [STREAM_HEARTBEAT])
+            with pytest.raises(DeviceTimeoutError, match="no RTC media"):
+                await anext(live)
+            await live.aclose()
+    assert stop.count == 1
+    assert ended_lines(caplog) == [f"station: RTC live call ended: {live.receive_stats.summary()}"]
+    assert "1 heartbeats" in ended_lines(caplog)[0]
+
+
+async def test_a_close_cancelled_during_the_stop_logs_the_counts_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, device = pair()
+    entered, held = asyncio.Event(), asyncio.Event()
+
+    async def held_stop() -> None:
+        entered.set()
+        await held.wait()
+
+    live = stream(client, held_stop, first=0.2)
+    with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
+        async with asyncio.timeout(1):
+            await send(device, [STREAM_HEARTBEAT])
+            await asyncio.sleep(0.05)
+            closing = asyncio.create_task(live.aclose())
+            await entered.wait()
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+            await live.aclose()
+    assert ended_lines(caplog) == [f"station: RTC live call ended: {live.receive_stats.summary()}"]
+    assert client.closed
+
+
+async def test_the_end_line_names_channel_0(caplog: pytest.LogCaptureFixture) -> None:
+    client, _device = pair()
+    live = stream(client, Stops(), channel=0)
+    with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
+        async with asyncio.timeout(1):
+            await live.aclose()
+    expected = f"station: RTC live call on channel 0 ended: {live.receive_stats.summary()}"
+    assert ended_lines(caplog) == [expected]
 
 
 async def test_a_quiet_stream_ends() -> None:

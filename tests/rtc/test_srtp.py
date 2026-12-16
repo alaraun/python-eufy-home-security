@@ -17,7 +17,9 @@ from eufy_home_security.rtc.srtp import (
     MAX_SSRCS,
     SessionKeys,
     SrtpContext,
+    SrtpDrop,
     derive_session_keys,
+    drop_text,
 )
 
 # RFC 3711 appendix B.3.
@@ -120,21 +122,34 @@ def test_another_key_is_refused() -> None:
 
 
 @pytest.mark.parametrize(
-    ("packet", "message"),
+    ("packet", "reason"),
     [
-        (b"", "shorter than an RTP header"),
-        (b"\x80" * (12 + AUTH_TAG_LEN - 1), "shorter than an RTP header"),
-        (struct.pack("!BBHII", 0x40, 99, 1, 1, 1) + b"\x00" * 20, "version 1"),
+        (b"", SrtpDrop.SHORT),
+        (b"\x80" * (12 + AUTH_TAG_LEN - 1), SrtpDrop.SHORT),
+        (struct.pack("!BBHII", 0x40, 99, 1, 1, 1) + b"\x00" * 20, SrtpDrop.VERSION),
         # CSRC count 15 claims 60 header bytes the packet lacks.
-        (struct.pack("!BBHII", 0x8F, 99, 1, 1, 1) + b"\x00" * 20, "shorter than its header"),
+        (struct.pack("!BBHII", 0x8F, 99, 1, 1, 1) + b"\x00" * 20, SrtpDrop.HEADER),
+        # An extension bit with no room for the extension's own header.
+        (struct.pack("!BBHII", 0x90, 99, 1, 1, 1) + b"\x00" * 12, SrtpDrop.EXTENSION),
     ],
-    ids=["empty", "short", "version", "header"],
+    ids=["empty", "short", "version", "header", "extension"],
 )
-def test_malformed_packets_are_refused(packet: bytes, message: str) -> None:
-    with pytest.raises(ProtocolError, match=message):
+def test_malformed_packets_are_refused_with_their_reason(packet: bytes, reason: SrtpDrop) -> None:
+    """:meth:`open` names the reason, :meth:`receive` and :meth:`protect` raise it."""
+    assert SrtpContext(_MASTER_KEY, _MASTER_SALT).open(packet) is reason
+    with pytest.raises(ProtocolError, match=drop_text(reason)):
         SrtpContext(_MASTER_KEY, _MASTER_SALT).unprotect(packet)
-    with pytest.raises(ProtocolError, match=message):
+    with pytest.raises(ProtocolError, match=drop_text(reason)):
         SrtpContext(_MASTER_KEY, _MASTER_SALT).protect(packet[:-AUTH_TAG_LEN] or packet)
+
+
+def test_open_returns_the_packet_receive_returns_or_the_failed_tag() -> None:
+    sender = SrtpContext(_MASTER_KEY, _MASTER_SALT)
+    wire = sender.protect(rtp(b"x", seq=7))
+    receiver = SrtpContext(_MASTER_KEY, _MASTER_SALT)
+    assert receiver.open(rtp(b"plain payload, no tag")) is SrtpDrop.AUTH
+    assert receiver.open(rtp(b"") + bytes(AUTH_TAG_LEN)) is SrtpDrop.AUTH  # a header and a tag
+    assert receiver.open(wire) == (rtp(b"x", seq=7), True, 7)
 
 
 def test_the_tag_covers_the_rollover_counter() -> None:
