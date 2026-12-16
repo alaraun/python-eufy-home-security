@@ -167,8 +167,8 @@ async def test_warm_start_needs_no_cloud() -> None:
   received, and a CLOSE stops that session's streams.
 - **Push.** Cloud push (FCM) is not faked: start with `async_start(push=False)`.
 - **Other client options.** Extra keyword arguments go to `EufySecurity` as they are.
-  The inclusion map is `include=` (the fakes use `stations=`), and `password=` defaults
-  to the synthetic one.
+  The station selection (map or callable) is `include=` (the fakes use `stations=`),
+  and `password=` defaults to the synthetic one.
 
 ## Timing
 
