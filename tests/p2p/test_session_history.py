@@ -962,7 +962,7 @@ async def test_hb2_fallback_does_not_double_count_replayed_rows(
         _row(
             DAY + n,
             other if n == 3 else camera,
-            f"2026-10-25 08:00:{n:02d}",
+            f"2026-10-25 08:00:{n:02d}",  # hygiene: ok
         )
         for n in range(1, 24)
     ]
