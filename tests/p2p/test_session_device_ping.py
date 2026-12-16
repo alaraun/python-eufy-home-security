@@ -310,7 +310,7 @@ async def test_a_ping_after_the_answer_went_out_gets_one_more(
     after it; any number of them share that one answer. An answer without a result is
     counted as failed and logged once per throttle window, never raised, without the
     generic no-result text's hint at the account."""
-    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.4)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.4)
     caplog.set_level(logging.DEBUG, logger="eufy_home_security.p2p.session")
     station.device_ping_reply_code = None
     session = _gcm(station)
@@ -340,7 +340,7 @@ async def test_a_ping_owed_after_a_throttled_failure_is_answered_at_once(
 ) -> None:
     """A failure whose log line the throttle holds back does not end the answering: a ping
     that came while that answer waited is answered at once, not with the next ping."""
-    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     station.device_ping_reply_code = None
     session = _gcm(station)
     try:

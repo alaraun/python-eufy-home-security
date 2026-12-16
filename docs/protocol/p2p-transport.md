@@ -52,9 +52,11 @@ off 12..19  suffix, 1..7 ASCII capitals, NUL-padded   "ABCDE\0\0\0"
 text form   EUPRAMA-123456-ABCDE (the number at least six digits, zero-padded)
 ```
 
-These are the bounds the eufy app's P2P stack accepts **[declared]**; it refuses any
-other id (a longer prefix or suffix, digits in the suffix) before sending a packet. The
-library skips a station with such an id (`skipped_devices`, reason `bad_did`).
+These are the bounds the eufy app's P2P stack accepts **[declared]**; it refuses any other
+id (a longer prefix or suffix, digits in the suffix) before sending a packet. The library
+skips a station it reaches over P2P with such an id (`skipped_devices`, reason `bad_did`);
+a station the eufy app reaches only over WebRTC is never checked: its WebRTC link takes
+the id as given.
 
 ## Discovery and punch
 
@@ -467,7 +469,7 @@ station uses both values within one session ([session-crypto.md](session-crypto.
 | client ECB scalar (type = command id) | `01 <seq> <channel> 01 00 00` | ECB tag, seq u8, **sub-device channel** (0..50, 255 = station; anything else is refused with −110), "encrypted" flag | **[verified]** |
 | station, any frame | `01 ...` or `08 ...` | `0x01` = AES-128-ECB under the static key, `0x08` = AES-256-GCM under the session key. The remaining bytes are not needed to decode. | **[verified]** byte 0, **[open]** bytes 1..5 |
 | RSA session (CONN_INIT version ≠ 8), both directions | `01 <seq> <dev_type> <enc> <flag> 00` | byte 3 is the encryption type: `02` AES-128-ECB under the key the RSA CONN_INIT carried, `01` the static key, `00` clear. A command result carries its code in clear whatever byte 3 says ([session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)). The app sends every command `02` ([session-crypto.md](session-crypto.md#rsa-conn_init-declared-app-legacy)) | **[declared: app]** |
-| station, receipt (request type on channel 0) | `08 00 <dev_type> 00 01 00` | byte 2 repeats the request's subheader channel (`FF` for the parameter query and a command to a HomeBase itself; a HomeBase 2 likewise repeats a siren accessory's channel on its receipts to 1826 and 1871 **[reporter logs]**, [hardware-verification.md](../reference/hardware-verification.md#reported-by-users)). An accessory's alarm test takes only a receipt whose byte 2 names its own channel, on a GCM session; every other request takes any receipt ([commands.md](commands.md#command-receipt-verified)); a 132-byte body (36 bytes on a T8170) that is not ciphertext: `int32le` code (0 taken, −108 not handled) + zero bytes ([commands.md](commands.md#command-receipt-verified)) | **[verified]** |
+| station, receipt (request type on channel 0) | `08 00 <dev_type> 00 01 00` | byte 2 repeats the request's subheader channel (`FF` for the parameter query and a command to a HomeBase itself; a HomeBase 2 likewise repeats a siren accessory's channel on its receipts to 1826 and 1871 **[reporter logs]**, [hardware-verification.md](../reference/hardware-verification.md#reported-by-users)). An accessory's alarm test takes only a receipt whose byte 2 names its own channel, on a GCM session; every other request takes any receipt ([commands.md](commands.md#command-receipt-verified)); a 132-byte body (36 bytes on a T8170) that is not ciphertext: `int32le` code (0 taken, −108 not handled) + a data area, zero on a HomeBase 3 and a T8170, ignored ([commands.md](commands.md#command-receipt-verified)) | **[verified]** |
 
 For the image request (`1308`), neither the subheader dev_type byte nor `mChannel`
 changes the reply **[verified]**.

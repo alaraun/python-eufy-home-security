@@ -245,8 +245,12 @@ class RtcLink:
         """Close an adopted connection: the RTC session stops whole and the next
         :meth:`connect` starts it again. A session reconnecting by itself (nothing
         adopted) keeps running."""
-        conn = self._forget()
-        if conn is None or not self._running:
+        if self._forget() is not None:
+            self._stop(reason)
+
+    def _stop(self, reason: str) -> None:
+        """Stop the running RTC session (the next :meth:`connect` starts it again)."""
+        if not self._running:
             return
         _LOGGER.debug("%s: closing the WebRTC session: %s", self._log_name, reason)
         self._running = False
@@ -256,8 +260,12 @@ class RtcLink:
         )
 
     def lost(self) -> None:
-        """Forget the connection that went down; the RTC session reconnects by itself."""
+        """Forget the connection that went down. The RTC session reconnects by itself,
+        except on a session reached on demand (:attr:`LinkHost.on_demand`), which holds
+        nothing: there it stops until the next :meth:`connect`."""
         self._forget()
+        if self._session.on_demand:
+            self._stop("lost on an on-demand session")
 
     def _forget(self) -> _Connection | None:
         conn, self._conn = self._conn, None

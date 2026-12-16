@@ -272,7 +272,8 @@ class LoginChallengeError(AuthenticationError):
     credential, not part of the challenge: the library fills it only from a login
     answer that carries one (none is declared) and sends it only when the caller
     passes it back. ``captcha_image`` is a data URI when the challenge is a
-    captcha. For a verification code the library has asked the cloud to e-mail one
+    captcha (``async_new_captcha`` fetches another one without a login). For a
+    verification code the library has asked the cloud to e-mail one
     (``code_requested``); False when the login answer gave it no session to ask with.
     ``region`` is the login scope whose login asked (a region, or an extra country's
     ``<region>:<country>``); the answer goes there, also from a new client on the
@@ -493,13 +494,25 @@ class CommandError(EufySecurityError):
 
 
 class CommandRejectedError(CommandError):
-    """The station answered a command with an error code."""
+    """The station answered a command with an error code.
+
+    ``from_result``: the code is the command's own result on the request channel (a
+    receipt), not a code inside a reply's body; a busy result there (1 to 20) has been
+    sent once more before this is raised, as the eufy app does.
+    """
 
     def __init__(
-        self, command: int, code: int, message: str = "", *, device_sn: str | None = None
+        self,
+        command: int,
+        code: int,
+        message: str = "",
+        *,
+        device_sn: str | None = None,
+        from_result: bool = False,
     ) -> None:
         self.command = command
         self.code = code
+        self.from_result = from_result
         super().__init__(
             f"command {command} rejected with code {code}" + (f": {message}" if message else ""),
             device_sn=device_sn,
@@ -894,7 +907,13 @@ class CameraWakeError(CommandRejectedError, CommunicationError):
     """
 
     def __init__(
-        self, command: int, code: int, message: str = "", *, retry_after: float | None = None
+        self,
+        command: int,
+        code: int,
+        message: str = "",
+        *,
+        retry_after: float | None = None,
+        from_result: bool = False,
     ) -> None:
         self.retry_after = retry_after
-        super().__init__(command, code, message)
+        super().__init__(command, code, message, from_result=from_result)

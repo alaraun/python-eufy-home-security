@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
+from types import TracebackType
 from typing import cast
 
 from ...devices.types import DeviceKind, model_for_serial
@@ -44,19 +45,162 @@ HISTORY_LOCAL_PAGE_SIZE = 20
 HISTORY_MAX_PAGES = 1000
 """Pages read for one day before giving up on a station that never runs out."""
 HISTORY_DATE_FORMAT = "%Y%m%d"
+HISTORY_JOIN_WINDOW = 8.0
+"""Seconds after a day's walk began during which a request for the same day joins it, as
+long as its first page has not arrived **[declared: app]**. Later requests walk the day
+again (see docs/protocol/commands.md § Shared day walks)."""
+
+_Ask = Callable[[int, str], Awaitable[tuple[list[HistoryRecord], int | None]]]
+"""One page of a walk's day from a ``start_id`` and a ``start_time`` cursor."""
+
+
+@dataclass(frozen=True, slots=True)
+class _WalkKey:
+    """What a request shares with a walk of a day it joins: the same pages, the same bound."""
+
+    day: date
+    verb: int
+    device_sn: str | None
+    """The device named in ``device_info`` (a sensor's list), None: station-wide."""
+    page_size: int
+    start_id: int
+    """The ``DB_QUERY_HISTORY`` cursor the walk starts at (0: the newest row)."""
+    timeout: float
+    """The bound of each query: a request joins only a walk asked under its own."""
+
+
+@dataclass(slots=True)
+class _Page:
+    """A page of a walk and why the day ends after it (None: it does not)."""
+
+    rows: list[HistoryRecord]
+    ending: str | None
+    readers: int = 0
+    """Callers that have read it: the first one logs it as asked, the rest as shared."""
+
+
+class _DayWalk:
+    """One walk of a station day's pages, read by every request that joined it.
+
+    A page is asked when a reader needs it and no reader has asked it yet, so the walk goes
+    as far as its furthest reader. It ends at the day's end, on an error (every reader that
+    needs a page it has not got raises it) or when its last reader leaves while a page is
+    asked (that query is cancelled).
+    """
+
+    def __init__(
+        self,
+        ask: _Ask,
+        key: _WalkKey,
+        *,
+        log_name: str,
+        settled: Callable[[_DayWalk], None],
+    ) -> None:
+        self.started = time.monotonic()
+        self._ask = ask
+        self._key = key
+        self._log_name = log_name
+        self._settled = settled
+        self._pages: list[_Page] = []
+        self._local = key.verb == DB_QUERY_LOCAL_EVENTS
+        self._cursor = key.start_id
+        self._time_cursor = "0"
+        self._first_id: int | None = None
+        self._seen: set[int] = {key.start_id} if key.start_id else set()
+        self._next: asyncio.Task[None] | None = None
+        self._error: Exception | None = None
+        self._error_tb: TracebackType | None = None
+        self._readers = 0
+
+    def joinable(self) -> bool:
+        """Whether a request for the same day joins this walk, held as the day's walk
+        (until its first page, error or abandonment): it began less than
+        :data:`HISTORY_JOIN_WINDOW` seconds ago."""
+        return time.monotonic() - self.started < HISTORY_JOIN_WINDOW
+
+    def enter(self) -> None:
+        """A reader starts reading the walk."""
+        self._readers += 1
+
+    def leave(self) -> None:
+        """A reader is done (or cancelled); the last one cancels a page still asked."""
+        self._readers -= 1
+        if self._readers == 0 and self._next is not None:
+            self._next.cancel()
+            self._settled(self)
+
+    async def page(self, number: int) -> _Page:
+        """Page ``number`` (from 0; never past a page that ends the day), asked when no
+        reader has asked it yet."""
+        while number >= len(self._pages):
+            if self._error is not None:
+                # the walk's own traceback for every reader, not one grown by the others
+                raise self._error.with_traceback(self._error_tb)
+            if self._next is None:
+                self._next = asyncio.create_task(self._ask_next())
+            # asyncio.wait: a cancelled reader leaves the page asked for the others
+            await asyncio.wait((self._next,))
+        return self._pages[number]
+
+    async def _ask_next(self) -> None:
+        """Ask the walk's next page; an error is kept for every reader, not raised here."""
+        try:
+            rows, oldest = await self._ask(0 if self._local else self._cursor, self._time_cursor)
+        except Exception as err:  # raised to the readers by page()
+            self._error = err
+            self._error_tb = err.__traceback__
+            self._settled(self)
+            return
+        finally:
+            self._next = None
+        self._pages.append(_Page(rows, self._ending(rows, oldest)))
+        if len(self._pages) == 1:
+            self._settled(self)
+
+    def _ending(self, rows: list[HistoryRecord], oldest: int | None) -> str | None:
+        """Why the day ends after ``rows`` (None: ask the next page), the next cursor set."""
+        fresh = [r for r in rows if not r.record_id or r.record_id not in self._seen]
+        self._seen.update(r.record_id for r in fresh)
+        if len(rows) < self._key.page_size:
+            return "short page"
+        if self._local:
+            # The app's paging: the oldest start_time of the page, and a page that starts
+            # with the same row as the last one ends the day.
+            times = [r.start_time for r in rows if r.start_time]
+            if rows[0].record_id and rows[0].record_id == self._first_id:
+                return "first row repeats"
+            if not times:
+                return "no start_time to page from"
+            self._first_id = rows[0].record_id
+            self._time_cursor = history_cursor_time(min(times))
+        elif not fresh or oldest is None or oldest == self._cursor:
+            return "no new cursor"
+        else:
+            self._cursor = oldest
+        if len(self._pages) + 1 >= HISTORY_MAX_PAGES:
+            _LOGGER.warning(
+                "%s: history of %s still had rows after %d pages; the rest is left out",
+                self._log_name,
+                self._key.day.isoformat(),
+                HISTORY_MAX_PAGES,
+            )
+            return "page limit"
+        return None
 
 
 class HistoryQueries:
     """A station's event history over its session: day pages, one record, a reference.
 
-    Queries are serialised: a reply without a ``transaction`` binds to any. Every
-    ``timeout`` is a number; the session resolves the default
-    (``p2p.session.HISTORY_QUERY_TIMEOUT``) before calling.
+    Queries are serialised: a reply without a ``transaction`` binds to any. Requests for
+    the same day's pages under the same ``timeout`` while its walk waits for its first page
+    share that walk (:data:`HISTORY_JOIN_WINDOW`). Every ``timeout`` is a number; the
+    session resolves the default (``p2p.session.HISTORY_QUERY_TIMEOUT``) before calling.
     """
 
     def __init__(self, core: RequestCore) -> None:
         self._core = core
         self._lock = asyncio.Lock()
+        self._walks: dict[_WalkKey, _DayWalk] = {}
 
     async def list_by_day(
         self,
@@ -203,72 +347,84 @@ class HistoryQueries:
         ``start_id`` the day is paged from that row, which is left out (under
         ``DB_QUERY_LOCAL_EVENTS`` the day is paged from its newest row and the rows
         from ``start_id`` up are left out); only rows ``keep`` accepts are added.
-        Returns True when a page held a row ``stop`` accepts (no older page is asked)."""
-        cursor = start_id or 0
+        The pages come from the day's walk (:meth:`_walk`), shared with the requests
+        that joined it. Returns True when a page held a row ``stop`` accepts (no older
+        page is asked)."""
+        local = verb == DB_QUERY_LOCAL_EVENTS
         if start_id:
             seen.add(start_id)  # the first page starts with the cursor row
-        local = verb == DB_QUERY_LOCAL_EVENTS
-        time_cursor = "0"
-        first_id: int | None = None
-        for number in range(1, HISTORY_MAX_PAGES + 1):
-            page, oldest = await self._history_page(
-                day,
-                cursor if not local else 0,
-                page_size,
-                timeout,
-                resend=True,
-                verb=verb,
-                start_time=time_cursor,
-                device_sn=device_sn,
-            )
-            wanted = page
-            if local and start_id:
-                wanted = [r for r in page if not r.record_id or r.record_id < start_id]
-            fresh = [r for r in wanted if not r.record_id or r.record_id not in seen]
-            seen.update(r.record_id for r in fresh)
-            kept = [r for r in fresh if keep is None or keep(r)]
-            records.extend((day, self._with_ref(r, day, verb)) for r in kept)
-            ending: str | None = None
-            if count is not None and len(records) >= count:
-                ending = "enough rows"
-            elif stop is not None and any(stop(r) for r in page):
-                ending = "older rows not wanted"
-            elif len(page) < page_size:
-                ending = "short page"
-            elif local:
-                # The app's paging: the oldest start_time of the page, and a page that
-                # starts with the same row as the last one ends the day.
-                times = [r.start_time for r in page if r.start_time]
-                if page[0].record_id and page[0].record_id == first_id:
-                    ending = "first row repeats"
-                elif not times:
-                    ending = "no start_time to page from"
-                else:
-                    first_id = page[0].record_id
-                    time_cursor = history_cursor_time(min(times))
-            elif not fresh or oldest is None or oldest == cursor:
-                ending = "no new cursor"
-            else:
-                cursor = oldest
+        key = _WalkKey(day, verb, device_sn, page_size, 0 if local else start_id or 0, timeout)
+        walk = self._walk(key)
+        try:
+            number = 0
+            while True:
+                page = await walk.page(number)
+                number += 1
+                wanted = page.rows
+                if local and start_id:
+                    wanted = [r for r in wanted if not r.record_id or r.record_id < start_id]
+                fresh = [r for r in wanted if not r.record_id or r.record_id not in seen]
+                seen.update(r.record_id for r in fresh)
+                kept = [r for r in fresh if keep is None or keep(r)]
+                records.extend((day, self._with_ref(r, day, verb)) for r in kept)
+                ending = page.ending
+                if count is not None and len(records) >= count:
+                    ending = "enough rows"
+                elif stop is not None and any(stop(r) for r in page.rows):
+                    ending = "older rows not wanted"
+                shared = page.readers > 0
+                page.readers += 1
+                _LOGGER.debug(
+                    "%s: history of %s, page %d%s: %d row(s), %d new, %d kept; %s",
+                    self._core._log_name,
+                    day.isoformat(),
+                    number,
+                    " (shared)" if shared else "",
+                    len(page.rows),
+                    len(fresh),
+                    len(kept),
+                    f"last page ({ending})" if ending else "asking the next",
+                )
+                if ending:
+                    return ending == "older rows not wanted"
+        finally:
+            walk.leave()
+
+    def _walk(self, key: _WalkKey) -> _DayWalk:
+        """The walk of ``key``'s day a request reads, entered: the running one while it
+        takes joiners (:meth:`_DayWalk.joinable`), else a new one."""
+        walk = self._walks.get(key)
+        if walk is not None and walk.joinable():
             _LOGGER.debug(
-                "%s: history of %s, page %d: %d row(s), %d new, %d kept; %s",
+                "%s: history of %s: joining the walk asked %.1fs ago",
                 self._core._log_name,
-                day.isoformat(),
-                number,
-                len(page),
-                len(fresh),
-                len(kept),
-                f"last page ({ending})" if ending else "asking the next",
+                key.day.isoformat(),
+                time.monotonic() - walk.started,
             )
-            if ending:
-                return ending == "older rows not wanted"
-        _LOGGER.warning(
-            "%s: history of %s still had rows after %d pages; the rest is left out",
-            self._core._log_name,
-            day.isoformat(),
-            HISTORY_MAX_PAGES,
-        )
-        return False
+        else:
+
+            async def ask(cursor: int, time_cursor: str) -> tuple[list[HistoryRecord], int | None]:
+                return await self._history_page(
+                    key.day,
+                    cursor,
+                    key.page_size,
+                    key.timeout,
+                    resend=True,
+                    verb=key.verb,
+                    start_time=time_cursor,
+                    device_sn=key.device_sn,
+                )
+
+            walk = _DayWalk(ask, key, log_name=self._core._log_name, settled=self._settled)
+            self._walks[key] = walk
+        walk.enter()
+        return walk
+
+    def _settled(self, walk: _DayWalk) -> None:
+        """Forget ``walk`` once it takes no joiners (first page, error, abandoned)."""
+        for key, held in list(self._walks.items()):
+            if held is walk:
+                del self._walks[key]
 
     async def _history_page(
         self,

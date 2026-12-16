@@ -44,7 +44,9 @@ class StationMotionSensor:
         if not self._station._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
         if not declares_motion_test(self._station._product_code(device_sn)):
-            return Evidence(Support.UNKNOWN, "model does not declare both walk-test actions")
+            return Evidence(
+                Support.UNKNOWN, "model does not declare motion-sensor walk-test support"
+            )
         reason = self._station._over_webrtc(device_sn, "sends walk-test commands to")
         if reason is not None:
             return Evidence(Support.UNKNOWN, reason)
@@ -54,7 +56,8 @@ class StationMotionSensor:
             return Evidence(Support.UNKNOWN, "no channel reported for the sensor")
         return Evidence(
             Support.DECLARED,
-            "eufy app declares sensor_entry_test_mode and sensor_exit_test_mode",
+            "eufy app declares both test actions and sensor_motion_trigger_time; "
+            "1612 confirmation reported on T8910 only",
         )
 
     def motion_test_mode(self, device_sn: str) -> bool | None:
@@ -82,7 +85,8 @@ class StationMotionSensor:
 
         Enter uses 1350 sub-command 1613 with value3=0 and the sensor channel
         in the payload; exit uses ECB scalar 1610 with value 0. Both require
-        a fresh matching 1612 notification on the addressed channel.
+        a fresh matching 1612 notification on the addressed channel
+        (reported on T8910 only).
         The timeout covers sending and confirmation together after acquiring
         the motion-sensor operation lock. Neither guard mode nor React to
         motion is a prerequisite.

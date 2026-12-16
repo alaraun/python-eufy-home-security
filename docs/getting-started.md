@@ -33,12 +33,13 @@ uv add eufy-home-security                            # or: pip install eufy-home
 uv add "eufy-home-security[mqtt]"                    # with the MQTT transport (Wi-Fi locks)
 ```
 
-A station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040) is served
-only on request: install the `rtc` extra (`uv add "eufy-home-security[rtc]"`) and pass
-`EufySecurity(..., rtc=True)` (CLI `--rtc`). Its commands, settings, guard mode, parameters,
-history and events then run over the library's WebRTC link (no media yet); that link is declared
-from the eufy app and not verified on hardware. Otherwise the station is skipped
-(`eufy.skipped_devices`, reason `rtc_unavailable`);
+A station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040, or a camera
+or doorbell on its own such as the eufyCam S4 T8172 or the Video Doorbell S4 T8215) is
+served only on request: install the `rtc` extra (`uv add "eufy-home-security[rtc]"`) and
+pass `EufySecurity(..., rtc=True)` (CLI `--rtc`). Its commands, settings, guard mode,
+parameters, history and events then run over the library's WebRTC link (no media yet);
+that link is declared from the eufy app and not verified on hardware. Otherwise the
+station is skipped (`eufy.skipped_devices`, reason `rtc_unavailable`);
 [how-to/diagnose-rtc.md](how-to/diagnose-rtc.md) shows how to help test it.
 
 ## Log in and read a station
@@ -145,7 +146,10 @@ Run both. Sessions reconnect on their own; `ConnectionChanged` reports it.
   `async_save` shape the library expects.
 - List `"loggers": ["eufy_home_security"]` in `manifest.json`.
 - Map `AuthenticationError` → reauth, `CommunicationError` → retry/unavailable,
-  `LoginChallengeError` → a config-flow step asking for the code.
+  `LoginChallengeError` → a config-flow step asking for the e-mailed code (`kind`
+  `verify_code`) or for the characters of a captcha picture (`kind` `captcha`: show
+  `captcha_image`, answer with `captcha_id` and `captcha_answer`;
+  `async_new_captcha()` fetches another picture without a login).
 
 ## Command line
 

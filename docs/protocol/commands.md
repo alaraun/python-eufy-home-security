@@ -70,6 +70,36 @@ with the id at the command object's top level.
   reads as success. Frames that do not decode (and `0x04B1`/`0x04B2`) are not
   counted as results: they cannot be attributed to a command.
 - GCM settings commands send **no** command result. Only read-back confirms them.
+- **A busy result is sent once more** **[declared, app]**: a command whose channel-0
+  result (receipt) is 1 to 20 is sent again at once, once, if that result came within 10 s
+  of the command's start; the second answer is final. A code in a `0x0547` reply's body is
+  not resent on. The library does this for every command it sends this way (1700 recipes,
+  `0x0546` command objects and 1350 notify commands, the guard-mode write, ECB scalars,
+  string commands and JSON frames), raising the final code as `CommandRejectedError` with
+  `from_result` True. The resend goes out under the same command lock, so a command queued
+  behind it is sent after it and two writes of one setting keep their order, as the eufy
+  app keeps a request queued until its final answer. A 1700 recipe's resend goes out under
+  the recipe lock: a recipe queued behind it is sent after it, while other commands are
+  not held, as a recipe holds the command lock for its send only. Live opens and talkback
+  are not resent.
+- **The result wait** **[declared, app]**: a command waits for its channel-0 result up
+  to 20 s from the send (`p2p.session.COMMAND_RESULT_TIMEOUT`), 35 s for the frame types
+  1001, 1003, 1054 and 1060 (`LONG_COMMAND_RESULT_TIMEOUT`; `result_timeout(frame_type)`
+  gives a type's wait). The library waits that long, on every link, for a 1700 recipe's
+  result, an ECB scalar's result, a string command's and a JSON frame's receipt, a
+  device-ping answer's result, a `0x0546` command's receipt and the guard-mode write's
+  result. A result that comes within the wait answers its own command, never the next one
+  of its type.
+- **The notify wait** **[declared, app]**: a command answered by a notify (a 1350 notify
+  command, a 1700 recipe answered by a 1351) waits for its channel-0 result as above,
+  then for the notify until the request's timeout, 30 s from the request's start
+  (`p2p.session.REQUEST_TIMEOUT`; the handler's own when it names one), or the result
+  wait's end if that is later. A caller's `timeout` bounds the whole wait from the send.
+- **The library's own waits** (`COMMAND_TIMEOUT`, 6 s from the send), for a reply the
+  channel-0 result does not carry: a `0x0546` command's `0x0547` reply (without one the
+  command is `DELIVERED` on its receipt 0) and a guard-mode write's reply or mode report
+  after its receipt 0 (then the read-back). A receipt that comes after the 6 s ends the
+  wait at once. The eufy app ends such a request at its receipt and reads nothing back.
 
 ### Command receipt **[verified]**
 
@@ -78,9 +108,10 @@ parameter query — is answered on channel 0 with one frame **of the request's o
 type**, 132 bytes, GCM-tagged (subheader `08 00 <dev_type> 00 01 00`, byte 2 the
 request's own subheader channel: `08 00 FF 00 01 00` for the query and a command to a
 HomeBase itself). It is **not ciphertext**: an `int32le` code
-followed by 128 zero bytes. A T8170 standalone camera (fw 3.3.5.4) answers the query
-with the same code in **36 bytes** (32 zero bytes, subheader `08 02 FF 08 01 00`); the
-library takes both lengths (`RECEIPT_LENS`).
+followed by a 128-byte data area, zero on a HomeBase 3. A T8170 standalone camera (fw
+3.3.5.4) answers the query with the same code in **36 bytes** (32 zero bytes, subheader
+`08 02 FF 08 01 00`). The eufy app reads only the code and ignores the data area,
+whatever it holds, and takes a reply of any length up to 132 bytes **[declared, app]**.
 
 | code | seen for |
 |---|---|
@@ -114,12 +145,14 @@ that serves reads, and do not resend into a stall — each resend queues again.
 
 **In the library** (`decode_command_receipt` in `p2p/messages.py`, `p2p/session/`):
 
-- A frame on channel 0 that is GCM-tagged, 132 (or 36) bytes long and zero after its
-  first four bytes is taken as a receipt before any decrypt attempt. On an RSA session
-  the result is the first channel-0 frame of the request's type after the send, 4 to
-  132 bytes, its `int32le` code read in clear at bytes 0..3 whatever its encryption
-  type and the bytes after the code (`decode_command_result`;
-  [session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)).
+- A frame on channel 0 that is GCM-tagged and at most 132 bytes long is taken as a
+  receipt before any decrypt attempt. On an RSA session the result is the first
+  channel-0 frame of the request's type after the send, at most 132 bytes, whatever its
+  encryption type. Both are read as the eufy app reads every channel-0 result
+  (`decode_command_result`;
+  [session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)):
+  the `int32le` code in clear at bytes 0..3, the bytes after it ignored; a body shorter
+  than 4 bytes gives the code's low bytes, the rest 0 (an empty body: 0).
   Receipts are counted by code in `SessionStats.receipts_by_code` and never in
   `dropped_undecodable`; each is logged at DEBUG with its frame type, channel,
   encryption type, payload length, code and whether its tail is zero.
@@ -133,10 +166,10 @@ that serves reads, and do not resend into a stall — each resend queues again.
   `CommandRejectedError`. Code 0 only means taken: the outcome is still `APPLIED` on a
   `0x0547` result, else `DELIVERED`.
 - The command is resent once, after 1.5 s, only when neither a receipt nor a DRW ACK
-  came back. A command that was acknowledged but has no receipt when its timeout
-  runs out keeps the session's request lock until the receipt arrives, at most 20 s
-  after sending (`COMMAND_RECEIPT_TIMEOUT`). That way a late −108 is attributed to its
-  own command, and the next request does not queue behind the stall.
+  came back. A command that has no receipt when its timeout runs out, acknowledged or
+  not, keeps the session's request lock until the receipt arrives, at most its result
+  wait after sending (20 s, [above](#what-counts-as-success)). That way a late −108 is
+  attributed to its own command, and the next request does not queue behind the stall.
 - **Stills and history pages wait outside the lock.** A still fetch (1308) and a
   history query (10011) take the request lock only to send; their replies are bound
   by path and by transaction, and they wait for them after releasing the lock. Each
@@ -225,7 +258,10 @@ that serves reads, and do not resend into a stall — each resend queues again.
   which the library files as the station's parameters. A cloud value dated after that
   local value wins again. A station whose dump carries the mode keeps the dump's.
 - Resend once if neither a receipt, a result nor a report comes back. The library
-  resends after 1.5 s within a 6 s deadline.
+  resends after 1.5 s. It waits for the arm's channel-0 result (its receipt, or the
+  scalar's result) up to 20 s from the send, as for every command; after a receipt 0, its
+  own 6 s from the send for the `0x0547` or the report, then reads the mode back
+  ([What counts as success](#what-counts-as-success)).
 - GET commands do **not** read guard mode on this firmware: `1107`, `1108` and
   `1151` are rejected with receipt −108
   ([GET commands](#get-commands-not-served-verified)).
@@ -657,6 +693,30 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   named. `before=<record_id>` pages from that row in its day: the day the id carries,
   else `before_day` (a HomeBase 2's sequential ids carry none). Under 10017 the day is
   then paged from its newest row and the rows from that id up are left out.
+- **Shared day walks [declared: app].** The app fetches a station day one fetch at a
+  time per station and day: a request for a day whose fetch has not had its first page
+  yet, and began less than 8 s ago, is dropped in favour of the running one; a request
+  after that starts the fetch over; nothing keeps a fetched day from being fetched again
+  (its screens ask on every open, the newest day always anew). The library does the same
+  per station session for every request that walks days (`async_list_history`,
+  `async_list_history_by_day` and what calls them: recording listings and pages, a
+  detection's recording match, `async_camera_image`'s day scan; 10011 and 10017 alike):
+  a request for a day whose walk of the same pages (the same verb, page size,
+  `device_info`, under 10011 start cursor, and `timeout`) waits for its first page, less
+  than `HISTORY_JOIN_WINDOW` (8 s) after it began, reads that walk's pages instead of
+  sending its own. A later request walks the day again and the running walk goes on for
+  its readers (the app cancels it; the library cannot take the pages from callers
+  already reading them). The app's other form, an unconditional restart for the newest
+  day, has no counterpart: a joiner before the first page gets the same answer a restart
+  would. The walk asks a page when its furthest reader needs it, so each reader still
+  stops at its own `count` or `stop`; a request with another `timeout` walks on its own,
+  so each request's queries run under its own bound; the walk's error
+  (`DeviceTimeoutError`) is raised to every reader, and the next request walks again; a
+  cancelled reader leaves the walk to the others, and the last one leaving cancels the
+  page still asked. So listings started together (camera cards loading at once) cost one
+  walk per day; listings one after another cost a walk each, as the app's camera screens
+  do. A lookup by `ref` and `async_history_record` ask one page by an id or time cursor,
+  not a day walk, and are not shared.
 - **Every page carries other tables** in `data` next to the `history_record_info`
   wrapper: the AI crops, relations and head positions of that page's records, and the
   whole `person_basic_info`, `face_feature_info` and `reid_feature_info` libraries
@@ -955,7 +1015,9 @@ T8023 (see the table above); its layout there is not verified.
 instead (`session.async_get_sd_info()`): a bare `1144` frame, its answer bound by frame
 type on channel 0 and parsed from the 12-byte body. Any 12-byte answer is final,
 whatever its content (`[0, 0, 0]` included: `state` `normal`, `usable` False); a frame
-with a shorter body is not an answer. Unanswered, the query is resent every 2 s
+with a shorter body is not an answer. The answer is the command's data, not a command
+result: it is not counted in `SessionStats.receipts_by_code`, as the eufy app reads it
+with this command's own reader. Unanswered, the query is resent every 2 s
 (`SD_INFO_RESEND`) and raises `DeviceTimeoutError("no SDINFO_EX answer within 15s")`
 after `SD_INFO_TIMEOUT`. It returns a `StorageInfo` with only `emmc` set: an `EmmcInfo`
 (`size_mib` = total, `used_mib` = `total − free`, `work_status` = the raw status code,
@@ -1030,6 +1092,16 @@ by a receipt (code 0) and no `0x0547`.
   HomeBase alarm, light) raised the camera siren (`0x04B2`), the HomeBase tone
   (`0x04B1`) and its light (`0x0578`) when it triggered in Away, while a camera at 9
   (record, notify) raised nothing. Its bit names are **[app]**.
+
+  A station can report the mask as a signed byte: on a HomeBase 2 a camera's Home action
+  was reported as -119, the byte of 137 (record, notification, light alarm) ([reported by
+  users](../reference/hardware-verification.md#reported-by-users)). The eufy app tests
+  the bits of the value as reported. The library reads -128..-2 as the unsigned byte
+  (value + 256), so it writes 137 back, and a read-back of the same byte in either form
+  confirms a write. It refuses -1, which the eufy app reads as no value, a value below
+  -128 and one that is not an integer. The app's test of a negative value also finds bit
+  256 (`BIT_PRIVACY_ON_NEW`) set, a bit no device's action flags name, which the library
+  reads clear: a byte does not carry it. Delays stay non-negative integers.
 - **Notification (8) gates the detection pushes [observed: HomeBase 3].** The bit is
   the device's Notification switch in the eufy app's mode editor **[declared: app]**.
   While a mode was in force, the station sent a device's detection pushes (the P2P
@@ -1480,7 +1552,7 @@ The library answers the same way, on the link the ping came on:
 
 - Through the command lock, as any command, so the answer's result binds to it and never
   to another command's. The commands queued before it delay the answer, each by at most its
-  own timeout; an answer without a result holds the lock for the command timeout (6 s).
+  own timeout; an answer without a result holds the lock for its result wait (20 s).
 - At most one answer in flight: pings that arrive before an answer goes out share it, and a
   ping that arrives after it gets one more answer, once the first one ends.
 - It never connects. A ping that comes during the handshake (with the CONN_INIT answer,
@@ -1540,8 +1612,9 @@ distinguishes them; 6033 frees a slot and the next store then takes
 
 **A preset command sent while the camera is still moving is rejected with receipt
 code 1** — a 6034 read right after a 6032 store got code 1 and the same read succeeded
-seconds later. Code 1 here means "busy", not "bad command", so it is worth re-sending
-**[verified, T8170]**.
+seconds later. Code 1 here means "busy", not "bad command" **[verified, T8170]**. The
+library resends it once, at once, as it does every command whose result is 1 to 20
+([What counts as success](#what-counts-as-success)).
 
 **6249 `device_thumbnail_path` is a HomeBase (T8030) command, not a camera one**: it is
 `cmd 1350 / subCmd 6249` (notify `1351/6249`) in the T8030 handler and absent from the
@@ -1707,9 +1780,13 @@ played the response.
 | media / download | −104 | INVALID_ACCOUNT: the owner-id gate (`AccountRejectedError`) |
 | (none) | — | silence after an ACK: wrong `account_id`, or a database query missing its paging fields |
 
-## T8910 motion sensor operations
+## Motion sensor walk-test operations
 
 **[Declared: eufy app command forms; reported by a contributor on T8910 fw 2.0.1.1 behind HomeBase 2]**
+
+The walk-test capability follows the model's two test actions and its
+`sensor_motion_trigger_time` property (T8910 and T90M0). The 1612
+confirmation has been reported on T8910 only.
 
 | Operation | Wire form | Confirmation |
 |---|---|---|

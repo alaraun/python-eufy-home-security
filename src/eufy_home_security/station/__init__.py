@@ -145,7 +145,6 @@ from ..events import (
 )
 from ..exceptions import (
     CommandNotAppliedError,
-    CommandRejectedError,
     CommandUnsupportedError,
     CommunicationError,
     DeviceTimeoutError,
@@ -217,7 +216,7 @@ from ..p2p.messages import (
     SOUND_ALARM_SECONDS,
     record_id_day,
 )
-from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField
+from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField, action_mask
 from ..p2p.params import (
     ACTIVE_MODE_PARAM,
     GUARD_MODE_PARAM,
@@ -334,12 +333,6 @@ PTZ_SETTLE_SECONDS: Final = 1.5
 """How long a one-step pan/tilt (6030) takes to finish: a T8170's view moves for about
 0.7 s, ending about 1.0 s after the send. A step sent 1.0 s after the previous one moves
 a full step; one sent 0.5 s after it shortens the pair."""
-PTZ_BUSY_CODE: Final = 1
-"""The receipt code a moving camera answers a preset command with (it is busy, not broken)."""
-PTZ_BUSY_ATTEMPTS: Final = 4
-"""How often a preset command is re-sent while the camera answers :data:`PTZ_BUSY_CODE`."""
-PTZ_BUSY_DELAY: Final = 3.0
-"""Wait between those attempts: a T8170 settles within a few seconds of a turn."""
 FRESH_KEYFRAME_WINDOW: Final = 0.5
 """After a live stream's first keyframe, wait this long for a second one and prefer it:
 a T8170 woken again may first replay its last keyframe of the previous stream (minutes
@@ -447,7 +440,7 @@ def _read(
     if setting._mode_table is not None:
         if raw is None and stored is not None:
             raw = stored.get(setting.read_param)
-        return report_value(raw)
+        return report_value(raw) if setting._mode_table.flags is None else action_mask(raw)
     value = setting.decode(raw, params)
     if value is None and raw is not None and not raw.lstrip("-").isdigit():
         quality = report_value(raw, params.get(VIEW_MODE_PARAM))
@@ -507,8 +500,9 @@ class SubDeviceState:
     device-list refreshes."""
     pir_event_ms: int | None = None
     """Param 1605 in epoch ms, which the app names ``MOTION_SENSOR_PIR_EVT``: read
-    as the time of the last PIR event (observed on T8910 behind HomeBase 2). It is
-    not a last-seen time. None when absent or outside :data:`EPOCH_MS_RANGE`."""
+    as the time of the last PIR event (declared; reported to advance on motion on
+    a T8910 behind a HomeBase 2). It is not a last-seen time.
+    None when absent or outside :data:`EPOCH_MS_RANGE`."""
     online: bool | None = None
     """Whether the station still reaches this device (param 1131). None when the
     block omits it, which is never a default: no answer is not the same as offline.
@@ -2063,7 +2057,8 @@ class Station:
     def stats(self) -> SessionStats:
         """Health counters of this station's session, JSON-safe and identifier-free, with
         the lens list of each camera sent a layout (a HomeBase 3's multi-camera open),
-        by channel (:attr:`~..p2p.session.SessionStats.lens_lists_by_channel`)."""
+        by channel (:attr:`~..p2p.session.SessionStats.lens_lists_by_channel`), and what the
+        newest WebRTC live call received (:attr:`~..p2p.session.SessionStats.rtc_live_call`)."""
         sent = sorted(
             (
                 (d.channel, d)
@@ -2077,7 +2072,10 @@ class Station:
             for channel, device in sent
             for lenses, source in (self._lens_list(device),)
         }
-        return replace(self.session.stats(), lens_lists_by_channel=lens_lists)
+        live_call = None if self._rtc_live is None else self._rtc_live.last_call_stats()
+        return replace(
+            self.session.stats(), lens_lists_by_channel=lens_lists, rtc_live_call=live_call
+        )
 
     # ── reads ────────────────────────────────────────────────────────────────
 
@@ -4443,8 +4441,8 @@ class Station:
 
         Raises ``UnsupportedError`` for a model without pan/tilt control,
         :class:`~..exceptions.DeviceBusyError` while a capture holds the camera, and
-        :class:`~..exceptions.CommandRejectedError` when the camera is still moving
-        after :data:`PTZ_BUSY_ATTEMPTS` tries.
+        :class:`~..exceptions.CommandRejectedError` when the camera refuses the step (a
+        camera still moving answers code 1 to the step and to its one resend).
         """
         return await self._ptz.async_pan_tilt(
             device_sn, direction, settle=PTZ_SETTLE_SECONDS if settle is None else settle
@@ -4465,8 +4463,9 @@ class Station:
 
         Raises ``UnsupportedError`` for a model without presets or a slot the last read
         showed empty, :class:`~..exceptions.DeviceBusyError` while a capture holds the
-        camera, and :class:`~..exceptions.CommandRejectedError` when the camera is still
-        moving after :data:`PTZ_BUSY_ATTEMPTS` tries; nothing is sent for the first two.
+        camera, and :class:`~..exceptions.CommandRejectedError` when the camera refuses the
+        turn (code 1 while it still moves, to the turn and its one resend); nothing is sent
+        for the first two.
         """
         return await self._ptz.async_goto_preset(
             device_sn, preset, settle=PRESET_SETTLE_SECONDS if settle is None else settle
@@ -4558,27 +4557,9 @@ class Station:
         return await self._ptz.async_preset_picture(device_sn, preset)
 
     async def _ptz_recipe(self, recipe: Recipe, channel: int) -> RecipeReply:
-        """Run a preset/pan-tilt recipe, re-sending while the camera answers "busy".
-
-        A camera that is still moving rejects the next preset command with receipt
-        code :data:`PTZ_BUSY_CODE` (verified on a T8170: a 6034 read right after a
-        6032 store). That is a transient state, not a failure, so it is retried;
-        anything else propagates.
-        """
-        for attempt in range(PTZ_BUSY_ATTEMPTS):
-            try:
-                return await self.session.async_run_recipe(recipe, channel=channel)
-            except CommandRejectedError as err:
-                if err.code != PTZ_BUSY_CODE or attempt + 1 == PTZ_BUSY_ATTEMPTS:
-                    raise
-                _LOGGER.debug(
-                    "%s: %s: the camera is still moving (code %d), retrying",
-                    self._log_name,
-                    recipe.identifier,
-                    err.code,
-                )
-                await asyncio.sleep(PTZ_BUSY_DELAY)
-        raise AssertionError("unreachable")  # pragma: no cover
+        """Run a preset/pan-tilt recipe. A busy result (a camera still moving answers code
+        1, verified on a T8170) is sent once more by the session, as for every command."""
+        return await self.session.async_run_recipe(recipe, channel=channel)
 
     async def async_preset_image(
         self, device_sn: str, preset: int, *, settle: float | None = None, wait: bool = False

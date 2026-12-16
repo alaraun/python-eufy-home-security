@@ -1,9 +1,8 @@
 """A device's battery voltage from a raw battery value, where a user measured the scale.
 
 Where a user compared a device's raw battery value (1101) against a multimeter,
-the conversion is
-recorded here per product code as data, graded :attr:`~.support.Support.REPORTED`; every
-other product keeps its raw value only. See docs/how-to/home-assistant.md and
+the conversion is recorded here per product code as data, graded
+:attr:`~.support.Support.REPORTED`; every other product keeps its raw value only. See docs/how-to/home-assistant.md and
 docs/reference/hardware-verification.md § Reported by users.
 """
 

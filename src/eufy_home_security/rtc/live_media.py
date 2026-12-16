@@ -2,42 +2,50 @@
 
 :class:`RtcMediaReceiver` takes the datagrams of one live call's ICE connection and returns
 :class:`~..p2p.media.MediaFrame` video frames, the type
-:class:`~..p2p.session.media_stream.MediaStream` yields: RTCP ignored, SRTP opened
-(:mod:`.srtp`), the codec named by the RTP payload type (97 H.265, 99 H.264), parameter sets
-opened before depacketizing and keyframes after (:mod:`.frame_crypto`), nothing before the
-first keyframe. A video SSRC's packets are put back in sequence order first
-(:mod:`.reorder`: duplicates and packets behind the last one taken dropped); a gap given up
-drops the packets before it of the frame it cuts, the next packet's frame when that packet
-continues a NAL unit, and every delta frame after them until the next keyframe. A frame not
-after the last one delivered is dropped, unless it is a keyframe: that one restarts the
-clock (a sender's restart, a new SSRC). A keyframe that does not open is dropped with every
-frame after it until the next keyframe, and so is a keyframe without its parameter sets and
-one whose first slice does not begin the picture (its head lost behind a gap). An H.265
-keyframe carries its VPS, SPS and PPS in its first :data:`PARAMETER_SET_SCAN` bytes (the
-eufy app's check); in H.264 the receiver keeps the SPS and PPS the call sent by id; a
-keyframe whose PPS or that PPS's SPS was not received is dropped, as the eufy app's receiver
-checks; the PPS its first slice names and that PPS's SPS are put in front of a keyframe that
-does not carry them, so a consumer can start at any keyframe (library rule); sets sent only
-out of band are not used (library rule). Timestamps come from the 90 kHz RTP clock in
-milliseconds from the first frame. Audio is counted and dropped (its framing is not
-established). Declared (eufy app); no media has been received from a device yet.
+:class:`~..p2p.session.media_stream.MediaStream` yields: RTCP ignored, the station's stream
+heartbeat (payload type 44 with the marker bit masked, as the eufy app takes it) counted and
+skipped before SRTP (library rule), SRTP opened (:mod:`.srtp`), the codec named by the RTP
+payload type (97 H.265, 99 H.264), parameter sets opened before depacketizing and keyframes
+after (:mod:`.frame_crypto`), nothing before the first keyframe.
+A video SSRC's packets are put back in sequence order first (:mod:`.reorder`: duplicates and
+packets behind the last one taken dropped); a gap given up drops the packets before it of
+the frame it cuts, the next packet's frame when that packet continues a NAL unit, and every
+delta frame after them until the next keyframe. A frame not after the last one delivered is
+dropped, unless it is a keyframe: that one restarts the clock (a sender's restart, a new
+SSRC). A keyframe that does not open is dropped with every frame after it until the next
+keyframe, and so is a keyframe without its parameter sets and one whose first slice does not
+begin the picture (its head lost behind a gap). An H.265 keyframe carries its VPS, SPS and
+PPS in its first :data:`PARAMETER_SET_SCAN` bytes (the eufy app's check); in H.264 the
+receiver keeps the SPS and PPS the call sent by id; a keyframe whose PPS or that PPS's SPS
+was not received is dropped, as the eufy app's receiver checks; the PPS its first slice
+names and that PPS's SPS are put in front of a keyframe that does not carry them, so a
+consumer can start at any keyframe (library rule); sets sent only out of band are not used
+(library rule). Timestamps come from the 90 kHz RTP clock in milliseconds from the first
+frame. Audio is counted and dropped (its framing is not established). Every packet but RTCP is
+also counted by payload type and SSRC (:attr:`ReceiverStats.groups`), and each drop reason is
+logged once per call. Declared (eufy app); no media has been received from a device yet.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import struct
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Final
+from typing import Any, Final
 
 from .._logging import LogThrottle
 from ..exceptions import ProtocolError
 from ..p2p.media import MediaFrame, MediaKind, VideoCodec
 from .frame_crypto import MediaCipher, nal_type
 from .media import (
+    MEDIA_PAYLOAD_TYPES,
+    RTP_HEADER_LEN,
+    RTP_VERSION,
     START_CODE,
     AccessUnit,
     H264Depacketizer,
@@ -47,7 +55,7 @@ from .media import (
     is_rtcp,
 )
 from .reorder import ReorderStats, RtpReorderBuffer
-from .srtp import MAX_SSRCS, SrtpContext
+from .srtp import MAX_SSRCS, SrtpContext, SrtpDrop, drop_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,17 +91,74 @@ _NAL_HEADER: Final[Mapping[VideoCodec, int]] = MappingProxyType(
 )
 PARAMETER_SET_SCAN: Final = 0x400
 """An H.265 keyframe's parameter sets are looked for in its first bytes only."""
+MAX_GROUPS: Final = MAX_SSRCS
+"""Payload type and SSRC pairs counted apart; later pairs count together under
+:data:`OTHER_GROUP`."""
+OTHER_GROUP: Final = "other"
+UNREAD_GROUP: Final = "unread"
+"""The group of packets whose RTP header does not read (too short, another version)."""
+MALFORMED: Final = "malformed"
+"""The drop reason of an opened packet that does not parse as RTP."""
+
+
+@dataclass(slots=True)
+class PacketGroup:
+    """The packets of one payload type and SSRC on a live call (sizes as received)."""
+
+    packets: int = 0
+    authenticated: int = 0
+    dropped: dict[str, int] = field(default_factory=dict)
+    """Packets dropped, by reason (:class:`~.srtp.SrtpDrop` values, :data:`MALFORMED`)."""
+    nal_headers: int = 0
+    """Packets SRTP did not open whose payload, read as plain RTP, begins with a payload
+    header of the payload type's codec (``reads_as_payload_header`` of its depacketizer):
+    nearly all of them for unprotected video, a share for encrypted video (another key or
+    another SRTP profile)."""
+    min_size: int | None = None
+    max_size: int | None = None
+
+    def count(self, size: int) -> None:
+        self.packets += 1
+        self.min_size = size if self.min_size is None else min(self.min_size, size)
+        self.max_size = size if self.max_size is None else max(self.max_size, size)
+
+    def summary(self) -> str:
+        parts = [f"{self.packets} packets", f"{self.authenticated} authenticated"]
+        if self.dropped:
+            parts.append(f"dropped {_reasons(self.dropped)}")
+        if self.nal_headers:
+            parts.append(f"{self.nal_headers} with a NAL header")
+        parts.append(f"{self.min_size}-{self.max_size} bytes")
+        return ", ".join(parts)
+
+
+def _reasons(dropped: Mapping[str, int]) -> str:
+    return ", ".join(f"{reason} {count}" for reason, count in dropped.items())
+
+
+_HEADLINE: Final = ("media_packets", "heartbeats", "frames")
+"""The counts the summary always names, after the packet total."""
+_NOT_COUNTS: Final = frozenset({*_HEADLINE, "dropped", "groups"})
 
 
 @dataclass(slots=True)
 class ReceiverStats(ReorderStats):
     """Counts of what a :class:`RtcMediaReceiver` took and dropped (the video packets'
-    order: :class:`~.reorder.ReorderStats`)."""
+    order: :class:`~.reorder.ReorderStats`); JSON-safe through :meth:`as_dict`, without
+    payload bytes or SSRCs (a group names its SSRC by arrival order)."""
 
     frames: int = 0
     rtcp: int = 0
-    unauthenticated: int = 0
-    malformed: int = 0
+    heartbeats: int = 0
+    """The station's stream heartbeats (:attr:`~.media.PayloadType.STREAM_HEARTBEAT`)."""
+    media_packets: int = 0
+    """Packets of a media payload type (:data:`~.media.MEDIA_PAYLOAD_TYPES`), opened or
+    not."""
+    dropped: dict[str, int] = field(default_factory=dict)
+    """Packets dropped, by reason (:class:`~.srtp.SrtpDrop` values, :data:`MALFORMED`)."""
+    groups: dict[str, PacketGroup] = field(default_factory=dict)
+    """Every packet but RTCP by payload type and SSRC (``"pt99 ssrc#1"``: the first SSRC
+    of the call), :data:`UNREAD_GROUP` and :data:`OTHER_GROUP`."""
     audio: int = 0
     other: int = 0
     """Packets of another payload type (FEC included)."""
@@ -110,6 +175,38 @@ class ReceiverStats(ReorderStats):
     dropped_before_keyframe: int = 0
     """Frames dropped while waiting for a keyframe (the first, or the next after a loss
     or a keyframe that did not open), the frames a loss cut included."""
+
+    @property
+    def unauthenticated(self) -> int:
+        """Packets SRTP did not open, every reason together."""
+        return sum(n for reason, n in self.dropped.items() if reason != MALFORMED)
+
+    @property
+    def malformed(self) -> int:
+        """Opened packets that do not parse as RTP."""
+        return self.dropped.get(MALFORMED, 0)
+
+    def as_dict(self) -> dict[str, Any]:
+        """The counts as a JSON-safe dict."""
+        return dataclasses.asdict(self)
+
+    def summary(self) -> str:
+        """The counts on one line: packets, media, heartbeats and frames, the other
+        counts that are not 0, the drops by reason, then each group."""
+        total = sum(group.packets for group in self.groups.values())
+        parts = [f"{total} packets"]
+        parts += [f"{getattr(self, name)} {name.split('_')[0]}" for name in _HEADLINE]
+        parts += [
+            f"{f.name} {value}"
+            for f in dataclasses.fields(self)
+            if f.name not in _NOT_COUNTS and (value := getattr(self, f.name))
+        ]
+        line = ", ".join(parts)
+        if self.dropped:
+            line += f"; dropped {_reasons(self.dropped)}"
+        for label, group in self.groups.items():
+            line += f"; {label}: {group.summary()}"
+        return line
 
 
 def _head(codec: VideoCodec, unit: bytes) -> Iterator[tuple[int, int, int]]:
@@ -263,6 +360,25 @@ def _ticks(earlier: int, later: int) -> int:
     return delta - _TS_MOD if delta >= _TS_HALF else delta
 
 
+def _clear_header(datagram: bytes) -> tuple[int, int] | None:
+    """The payload type and SSRC of an RTP or SRTP datagram (its header is clear in both);
+    None when the header does not read."""
+    if len(datagram) < RTP_HEADER_LEN or datagram[0] >> 6 != RTP_VERSION:
+        return None
+    return datagram[1] & 0x7F, struct.unpack_from("!I", datagram, 8)[0]
+
+
+def _reads_as_nal(datagram: bytes) -> bool:
+    """Whether ``datagram``, read as plain RTP of a video payload type, begins its payload
+    with a payload header of that codec."""
+    try:
+        packet = RtpPacket.parse(datagram)
+    except ProtocolError:
+        return False
+    codec = _CODECS.get(packet.payload_type)
+    return codec is not None and _FORMATS[codec].reads_as_payload_header(packet.payload)
+
+
 class RtcMediaReceiver:
     """One live call's video, datagram by datagram (not thread-safe; one caller)."""
 
@@ -286,23 +402,34 @@ class RtcMediaReceiver:
         self._elapsed = 0
         self.stats = ReceiverStats()
         self._throttle = LogThrottle()
+        self._ssrcs: dict[int, int] = {}
+        """The SSRCs seen, each with its place in arrival order (from 1)."""
+        self._groups: dict[tuple[int, int], PacketGroup] = {}
 
     def feed(self, datagram: bytes) -> list[MediaFrame]:
         """Take one datagram; returns the frames it completes."""
         if is_rtcp(datagram):
             self.stats.rtcp += 1
             return []
-        try:
-            received = self._srtp.receive(datagram)
-        except ProtocolError as err:
-            self.stats.unauthenticated += 1
-            self._log("srtp", "RTC media packet dropped: %s", err)
+        header = _clear_header(datagram)
+        group = self._group(header)
+        group.count(len(datagram))
+        if header is not None and header[0] == PayloadType.STREAM_HEARTBEAT:
+            self.stats.heartbeats += 1
             return []
+        if header is not None and header[0] in MEDIA_PAYLOAD_TYPES:
+            self.stats.media_packets += 1
+        received = self._srtp.open(datagram)
+        if isinstance(received, SrtpDrop):
+            if _reads_as_nal(datagram):
+                group.nal_headers += 1
+            self._drop(group, received, drop_text(received), header, len(datagram))
+            return []
+        group.authenticated += 1
         try:
             packet = RtpPacket.parse(received.rtp)
         except ProtocolError as err:
-            self.stats.malformed += 1
-            self._log("rtp", "RTC media packet dropped: %s", err)
+            self._drop(group, MALFORMED, str(err), header, len(datagram))
             return []
         if packet.payload_type not in _CODECS:
             if packet.payload_type == PayloadType.AUDIO:
@@ -314,6 +441,40 @@ class RtcMediaReceiver:
         for ordered, after_loss in self._ordered(received.extended_index, packet):
             frames += self._video(ordered, after_loss=after_loss)
         return frames
+
+    def _group(self, header: tuple[int, int] | None) -> PacketGroup:
+        """The group of a packet with ``header`` (payload type, SSRC)."""
+        groups = self.stats.groups
+        if header is None:
+            return groups.setdefault(UNREAD_GROUP, PacketGroup())
+        if (group := self._groups.get(header)) is not None:
+            return group
+        if len(self._groups) >= MAX_GROUPS:
+            return groups.setdefault(OTHER_GROUP, PacketGroup())
+        payload_type, ssrc = header
+        place = self._ssrcs.setdefault(ssrc, len(self._ssrcs) + 1)
+        group = self._groups[header] = groups[f"pt{payload_type} ssrc#{place}"] = PacketGroup()
+        return group
+
+    def _drop(
+        self,
+        group: PacketGroup,
+        reason: str,
+        why: str,
+        header: tuple[int, int] | None,
+        size: int,
+    ) -> None:
+        """Count a dropped packet; each reason is logged once per call."""
+        for dropped in (self.stats.dropped, group.dropped):
+            dropped[reason] = dropped.get(reason, 0) + 1
+        kind = "?" if header is None else header[0]
+        self._log(
+            f"drop:{reason}",
+            "RTC media packet dropped: %s (payload type %s, %d bytes)",
+            why,
+            kind,
+            size,
+        )
 
     def _ordered(self, index: int, packet: RtpPacket) -> list[tuple[RtpPacket, bool]]:
         """The packets of ``packet``'s SSRC it releases, in order (at most

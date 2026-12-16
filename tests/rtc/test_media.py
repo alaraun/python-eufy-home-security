@@ -441,6 +441,46 @@ def test_a_packet_begins_a_nal_unit_unless_it_continues_a_fragment(
     assert depacketizer.begins_nal_unit(payload) is begins
 
 
+@pytest.mark.parametrize(
+    ("depacketizer", "payload", "reads"),
+    [
+        (H264Depacketizer, SPS, True),
+        (H264Depacketizer, IDR, True),
+        (H264Depacketizer, SLICE, True),
+        (H264Depacketizer, _stap_a(PPS, IDR), True),
+        (H264Depacketizer, _fu_a(IDR, 8)[0], True),
+        (H264Depacketizer, b"\xe7sps", False),  # forbidden bit set
+        (H264Depacketizer, b"\x60", False),  # type 0
+        (H264Depacketizer, b"\x79\x00", False),  # STAP-B (25)
+        (H264Depacketizer, b"\x7d\x85", False),  # FU-B (29)
+        (H264Depacketizer, b"", False),
+        (H265Depacketizer, VPS, True),
+        (H265Depacketizer, HIDR, True),
+        (H265Depacketizer, HTRAIL, True),
+        (H265Depacketizer, _ap(HPPS, HIDR), True),
+        (H265Depacketizer, _fu(HIDR, 8)[0], True),
+        (H265Depacketizer, b"\xc0\x01", False),  # forbidden bit set
+        (H265Depacketizer, b"\x40\x09", False),  # layer 1
+        (H265Depacketizer, b"\x41\x01", False),  # layer 32
+        (H265Depacketizer, b"\x40\x00", False),  # temporal id plus one 0
+        (H265Depacketizer, b"\x64\x01", False),  # PACI (50)
+        (H265Depacketizer, b"\x40", False),
+    ],
+    ids=[
+        *("sps", "idr", "slice", "stap-a", "fu-a", "forbidden", "type-0", "stap-b", "fu-b"),
+        *("empty", "h265-vps", "h265-idr", "h265-trail", "h265-ap", "h265-fu"),
+        *("h265-forbidden", "h265-layer", "h265-layer-32", "h265-tid", "h265-paci"),
+        "h265-short",
+    ],
+)
+def test_a_payload_reads_as_a_payload_header_of_its_codec(
+    depacketizer: type[H264Depacketizer | H265Depacketizer], payload: bytes, reads: bool
+) -> None:
+    """A single NAL unit, an aggregation or a fragmentation unit header the depacketizer
+    takes: forbidden bit clear, an H.265 header of layer 0 with a temporal id."""
+    assert depacketizer.reads_as_payload_header(payload) is reads
+
+
 def _h264(payload: bytes, seq: int, ts: int, *, marker: bool = False) -> RtpPacket:
     return RtpPacket.parse(rtp(payload, seq=seq, ts=ts, marker=marker))
 

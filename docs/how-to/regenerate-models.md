@@ -346,8 +346,9 @@ The other generators run few handler jobs and keep no store.
 ## The model list
 
 The model list (`devices/app_models.py`: every serial prefix the app names, with its
-kind, product categories and cloud device type, and the prefixes it addresses as a
-station) comes from the same app build, through
+kind, product categories and cloud device type, the prefixes it addresses as a station,
+and the product codes whose link it keeps alive after a command) comes from the same app
+build, through
 `scripts/gen_app_models.py`; see
 [add-a-device.md § The model](add-a-device.md#1-the-model). Regenerate it with the
 settings files, then the support matrix. The app build's thing-SDK version, which

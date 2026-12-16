@@ -827,15 +827,21 @@ def normalise_unit(
 
 
 def motion_test_block(td: Mapping[str, Any]) -> dict[str, bool]:
-    """Walk-test is declared only when the thing description names both actions."""
+    """Walk-test is declared for motion sensors naming both test actions."""
     actions = {
         item["identifier"]
         for item in td.get("actions") or []
         if isinstance(item, Mapping) and isinstance(item.get("identifier"), str)
     }
+    properties = {
+        item["identifier"]
+        for item in td.get("properties") or []
+        if isinstance(item, Mapping) and isinstance(item.get("identifier"), str)
+    }
     return (
         {"motion_test": True}
         if {"sensor_entry_test_mode", "sensor_exit_test_mode"} <= actions
+        and "sensor_motion_trigger_time" in properties
         else {}
     )
 

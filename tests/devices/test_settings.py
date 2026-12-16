@@ -314,10 +314,29 @@ def test_flags_refuse_unknown_names_other_kinds_and_negatives() -> None:
         delay.decode_flags(1)
     with pytest.raises(UnsupportedError, match="not a bitmask of flags"):
         delay.with_flag(1, "record", True)
-    with pytest.raises(ValueError, match="not a bitmask"):
-        action.decode_flags(-1)
-    with pytest.raises(ValueError, match="not a bitmask"):
+    with pytest.raises(ValueError, match="-129 is not a bitmask"):
+        action.decode_flags(-129)
+    with pytest.raises(ValueError, match="'-1' is not a bitmask"):
+        action.decode_flags("-1")
+    with pytest.raises(ValueError, match="'x' is not a bitmask"):
+        action.decode_flags("x")
+    with pytest.raises(ValueError, match="-129 is not a bitmask"):
+        action.with_flag(-129, "record", True)
+    with pytest.raises(ValueError, match="-1 is not a bitmask"):
         action.with_flag(-1, "record", True)
+    with pytest.raises(ValueError, match="-129 is not a bitmask"):
+        action.with_flags(-129, {"record": True})
+
+
+def test_an_action_reported_as_a_signed_byte_reads_as_that_byte() -> None:
+    """-119 is 137 (record, notification, light alarm) read as a signed byte; a change
+    writes the unsigned mask."""
+    home = mode_table_setting("camera_action_home")
+    lit = (frozenset({"record", "notification", "light_alarm"}), 0)
+    assert home.decode_flags(-119) == lit
+    assert home.decode_flags("-119") == lit
+    assert home.with_flag(-119, "light_alarm", False) == 9
+    assert home.with_flags(-119, {"notification": False}) == 129
 
 
 def test_every_action_flag_has_a_sentence_case_label() -> None:

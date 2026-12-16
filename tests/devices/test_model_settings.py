@@ -31,6 +31,7 @@ from eufy_home_security.devices.model_settings import (
     arms_by_scalar,
     bundled_codes,
     declares_battery,
+    keepalive_window,
     load_device_data,
     mode_table_settings,
     product_code_of,
@@ -350,6 +351,23 @@ def test_reached_on_demand_reads_the_flags_declared_default_as_its_own_station(
     assert reached_on_demand("T84A1P0000000001", "T84A1") is expected
 
 
+@pytest.mark.parametrize(
+    ("serial", "code", "webrtc_only", "expected"),
+    [
+        ("T8532P0000000001", "T8532", True, True),  # a lock reached only over WebRTC
+        ("T85M1P0000000001", "T85M1", True, True),
+        ("T8532P0000000001", "T8532", False, False),  # over P2P: held, as before
+        ("T8404P0000000001", "T8404", True, False),  # a mains camera stays held
+        ("T9000P0000000001", "T9000", True, False),  # a station: held despite its battery flag
+        ("T8172P0000000001", "T8172", True, True),  # the battery flag, as over P2P
+    ],
+)
+def test_a_lock_the_app_reaches_only_over_webrtc_is_reached_on_demand(
+    serial: str, code: str, webrtc_only: bool, expected: bool
+) -> None:
+    assert reached_on_demand(serial, code, webrtc_only=webrtc_only) is expected
+
+
 def test_a_malformed_settings_file_is_not_reached_on_demand(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -363,6 +381,54 @@ def test_a_malformed_settings_file_is_not_reached_on_demand(
         "T81A0***0001: the settings file of T81A0 is malformed: held session"
     ]
     assert reached_on_demand("T8170P0000000001", "T8170") is True  # the list needs no file
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("T8174", 60.0),  # its declared p2p_ping_timeout
+        ("t8174", 60.0),
+        ("T8172", 300.0),  # none declared: the eufy app's default
+        ("T8215", 0.0),  # declares 60 s, but the app keeps no link of it alive
+        ("T8170", 0.0),
+        (None, 0.0),
+    ],
+)
+def test_the_keepalive_window_is_the_models_declared_ping_timeout(
+    code: str | None, expected: float
+) -> None:
+    """A product on the eufy app's keep-alive list takes its declared ping timeout (300 s
+    without one); any other product gets no window."""
+    assert keepalive_window(code) == expected
+
+
+@pytest.mark.parametrize("default", ["0", "-5", "soon", None])
+def test_a_keepalive_window_that_is_no_positive_number_is_the_default(
+    monkeypatch: pytest.MonkeyPatch, default: str | None
+) -> None:
+    def settings(code: str, *_args: object, standalone: bool = False) -> dict[str, Setting]:
+        assert standalone
+        setting = Setting(
+            key="p2p_ping_timeout",
+            product_code=code,
+            name="Ping timeout",
+            kind=SettingKind.OTHER,
+            default=default,
+        )
+        return {"p2p_ping_timeout": setting}
+
+    monkeypatch.setattr(model_settings, "settings_of", settings)
+    assert keepalive_window("T8180") == 300.0
+
+
+def test_a_malformed_settings_file_has_the_default_keepalive_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def malformed(*_args: object, **_kwargs: object) -> dict[str, Setting]:
+        raise ModelDataError("malformed")
+
+    monkeypatch.setattr(model_settings, "settings_of", malformed)
+    assert keepalive_window("T8174") == 300.0
 
 
 # ── decode ──────────────────────────────────────────────────────────────────

@@ -66,6 +66,10 @@ class MediaCall:
     relay: asyncio.Task[None]
     offer: SdpInfo
     """The client's own ``sdp_info`` of the CALL (its audio SSRC sends the commands)."""
+    channel: int
+    """The channel of the camera the call serves."""
+    log_name: str = "RTC"
+    """Leads the call's log lines (the station's redacted serial)."""
     _closed: bool = field(default=False, init=False)
 
     def stream(
@@ -94,6 +98,8 @@ class MediaCall:
             on_rtcp=on_rtcp,
             first_frame_timeout=first_frame_timeout,
             idle_timeout=idle_timeout,
+            log_name=self.log_name,
+            channel=self.channel,
         )
 
     async def close(self) -> None:
@@ -209,7 +215,7 @@ async def open_media_call(
                     signaling.hangup(abandoned)
             await ice.close()
         raise
-    return MediaCall(signaling, call, ice, answer, cipher, relay, info)
+    return MediaCall(signaling, call, ice, answer, cipher, relay, info, channel, failover.log_name)
 
 
 __all__ = ["MediaCall", "MediaSignaling", "media_cipher", "open_media_call"]

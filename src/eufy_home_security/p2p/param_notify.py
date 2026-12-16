@@ -32,7 +32,8 @@ CMD_SENSOR_STATUS: Final = 1829
 CMD_ENTRY_SENSOR_STATUS: Final = 1550
 """An entry sensor's door state, also the parameter that holds it."""
 CMD_MOTION_SENSOR_WORK_MODE: Final = 1612
-"""A motion sensor's reported user test mode."""
+"""A motion sensor's user test mode (declared by the app;
+reported on T8910 behind HomeBase 2)."""
 UPDATE_CAMERA_INFO: Final = "updateCameraInfo"
 """The ``payload.type`` of a notify that sets the parameter its ``cmd`` names."""
 

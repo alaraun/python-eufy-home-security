@@ -170,7 +170,7 @@ provides where it lives.
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
 | `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then) | on that refusal; cleared by a rescan, a later login there, or a change of the extra countries |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
-| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min) | when a login raises a verification-code challenge with a pending token; cleared by that scope's next successful login or a refused answer |
+| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer. `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
@@ -227,17 +227,28 @@ session means another login, and a lost hold-off means calling a throttled cloud
 - **Config flow, adding the account:** nothing else is running. Build an instance, log
   in, `await eufy.async_close()` (which saves), then create the entry.
 - **Login challenge:** carry `captcha_id` between flow steps, and close the instance
-  before the step shows the form. The next step builds a new instance on the same
-  store; it reloads the document, and the answer goes to the login scope that asked,
-  inside that scope's pending login (the store keeps both for 15 min). Pass `login_id`
-  only if you hold one; it is not part of the challenge. `LoginVerificationError` on
-  the answer: the code was refused and the pending login dropped; show the first step
-  again (a plain login e-mails a new code). The password stays cached. With extra countries
-  each scope logs in on its own, so an account with two-step verification answers one
-  challenge per scope: after an answer, `async_login` may raise the next scope's
-  challenge; show the form again. Two logins per scope count in that cluster's budget
-  (3 per 6 h), so the last answer can meet `LoginLimitedError`; after its
-  `retry_after`, `async_login()` asks that scope again with a new code.
+  before the step shows the form. The next step builds a new instance on the same store;
+  it reloads the document, and the answer goes to the login scope that asked: a code
+  inside that scope's pending login, a captcha answer (`async_login(captcha_id=…,
+  captcha_answer=…)`) as a login of its own under the key identity its picture was
+  fetched under (the store keeps the scope and that context for 15 min; after that the
+  answer is a new login). A wrong captcha answer raises `LoginChallengeError` again with
+  a new picture; show the form again with it. For an unreadable picture, `await
+  eufy.async_new_captcha()` returns a new `LoginCaptcha` (`captcha_id`, `captcha_image`,
+  `region`, named as on the challenge) without a login and without counting in the
+  budget. A `CloudApiError` on a captcha answer (the cloud no longer knew the picture's
+  key identity, which is dropped): call `async_new_captcha()` and show the form again
+  with that picture, so the answer goes under its identity instead of a new login
+  counted in the budget. While the scope waits for an e-mailed code,
+  `async_new_captcha()` raises that `verify_code` challenge again and fetches nothing.
+  Pass `login_id` only if you hold one; it is not part of the challenge.
+  `LoginVerificationError` on the answer: the code was refused and the pending login
+  dropped; show the first step again (a plain login e-mails a new code). The password
+  stays cached. With extra countries each scope logs in on its own, so an account with
+  two-step verification answers one challenge per scope: after an answer, `async_login`
+  may raise the next scope's challenge; show the form again. Two logins per scope count
+  in that cluster's budget (3 per 6 h), so the last answer can meet `LoginLimitedError`;
+  after its `retry_after`, `async_login()` asks that scope again with a new code.
 - **Reauth / reconfigure:** these carry a new password. If the entry is still loaded,
   unload it first. Build an instance on the store and call
   `await eufy.async_reauthenticate(password)`, then close, then
@@ -565,6 +576,33 @@ the flow before the user enables one.
   takes no command on this entry (`served_by` `none`).
 - Then the network step, for the local stations only.
 
+**Selection by policy:** Instead of a fixed serial map, `stations` may be a
+synchronous callable taking a station's `CloudDevice` and returning `Reach.LOCAL`,
+`Reach.REMOTE` or `None`. For example, to leave out user-disabled standalone
+devices while including newly discovered stations locally:
+
+```python
+stations = lambda device: (
+    None if device.is_standalone and device.device_sn in disabled_serials else Reach.LOCAL
+)
+```
+
+The callable receives station records, not their paired devices. Returning `None`
+leaves out the station and its paired devices: no station is built or claimed by
+this account, its push events are dropped, and a lock paired to it has no state
+or command path on this entry (`served_by` `none`). The devices remain in
+`listed_devices`.
+
+The callable must not perform I/O. The first answer for each serial, including
+`None`, is retained for the client's lifetime. Newly discovered stations receive
+their own selection. Rebuild the client to change an existing selection. An
+exception from the callable propagates from `async_discover` after
+`listed_devices` has been replaced.
+
+With several accounts, a station excluded by one account can still be claimed
+by another account that includes it. Apply the same exclusion policy to every
+account when a station must not be served anywhere in the integration.
+
 **Options flow:** the same step, run again with a fresh `async_station_choices()`.
 Changing it reloads the entry. The probe is safe on a loaded entry: it never sends a
 `LAN_SEARCH` or a rendezvous request for a station that has a connected session, and reports that station as local
@@ -773,7 +811,11 @@ A `DataUpdateCoordinator[StationState]` per station:
     code 0 is applied, as the eufy app takes it, though a T8170 sends no mode report
     (see **Live guard mode over P2P** below). The link ends
     when the camera falls asleep (a T8170 goes quiet about 7 s after the last command,
-    and the link times out 15 s later) or after 120 s idle at the latest. A link that
+    and the link times out 15 s later) or after 120 s idle at the latest. (A battery
+    station the eufy app reaches only over WebRTC, such as a T8170 on its own from its
+    firmware 3.4.0.0, is reached on demand over that link and closes by its model's
+    keep-alive window instead: see the WebRTC station paragraph of
+    [§ Manifest](#manifest).) A link that
     answered a parameter read, or whose handshake ended a reported key failure, emits
     `ConnectionChanged(connected=True)`, and its end then emits
     `ConnectionChanged(connected=False, cause=DisconnectCause.IDLE)`: **not an outage**,
@@ -882,6 +924,10 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   arm the station only acknowledged or took off its queue (a receipt 0, which is no
   result) raises `CommandNotAppliedError`. The request takes the form the eufy app uses
   for the station's model (`commands.md` § Arming); nothing to choose in the integration.
+  The arm waits for its result up to 20 s (`COMMAND_RESULT_TIMEOUT`), as every command,
+  and a busy one (1 to 20) is sent once more; after a receipt 0 the library waits its own
+  6 s (`COMMAND_TIMEOUT`) for the reply or a report, then reads the mode back. Budget a
+  service call for about 30 s plus the read-back.
 - A mode set to the one already in force sends no report; its result settles it (a
   station that sends no result is read back), so `async_set_guard_mode` still returns
   the applied mode.
@@ -1836,6 +1882,7 @@ retry the restart meanwhile. Wire formats:
 
 React to motion must be enabled in the eufy app for local motion activity.
 Push notifications are not required.
+**[Reported by a contributor: T8910 behind HomeBase 2]**
 
 Expose a Motion Activity event entity where
 `station.motion_activity_support(device_sn).support` is not `Support.UNKNOWN`.
@@ -1855,8 +1902,9 @@ or a complete count of detections.
 
 ### Motion sensor walk-test mode
 
-Models declaring both walk-test actions support the app's user test mode. Entry
-and exit were tested by a contributor on T8910 behind HomeBase 2.
+Models declaring both walk-test actions and `sensor_motion_trigger_time`
+(T8910 and T90M0) declare support for the app's user test mode.
+Entry and exit were tested by a contributor on T8910 behind HomeBase 2.
 
 - `station.motion_test_mode_support(device_sn)` describes support.
 - `station.motion_test_mode(device_sn)` returns the last reported state, or None
@@ -1864,7 +1912,8 @@ and exit were tested by a contributor on T8910 behind HomeBase 2.
 - `await station.async_set_motion_test_mode(device_sn, True)` enters test mode.
 - `await station.async_set_motion_test_mode(device_sn, False)` exits test mode.
 
-Both operations are confirmed by a fresh matching 1612 work-mode report.
+Both operations require a fresh matching 1612 work-mode report.
+This confirmation has been reported on T8910 only.
 Operation was tested in Disarmed, Home and Custom modes, independently of the
 React to motion setting.
 
@@ -2936,13 +2985,18 @@ that does not keeps the cut.
   back from today: an `until` before the window lists nothing, a day after today lists
   from today. Size `days` to reach the chosen day (`(today - until).days + n`).
 - **Slow pages:** `timeout` bounds each history query (None:
-  `p2p.session.HISTORY_QUERY_TIMEOUT`, 15 s). An idle HomeBase 3 answers a query of
-  50 rows in 0.5-3 s (median 0.7 s); a busy one takes several seconds and sometimes
-  leaves a query unanswered that it answers when asked again. So a listing asks an
-  unanswered page once more with the same cursor (logged at INFO), and a late answer
-  to the first query is taken too; `DeviceTimeoutError` follows only when the second
-  query times out as well, so one page may take up to twice `timeout`. A single
-  `async_history_record` lookup is not resent.
+  `p2p.session.HISTORY_QUERY_TIMEOUT`, 15 s). An idle HomeBase 3 answers a query of 50
+  rows in 0.5-3 s (median 0.7 s); a busy one takes several seconds and sometimes leaves
+  a query unanswered that it answers when asked again. So a listing asks an unanswered
+  page once more with the same cursor (logged at INFO), and a late answer to the first
+  query is taken too; `DeviceTimeoutError` follows only when the second query times out
+  as well, so one page may take up to twice `timeout`. A single `async_history_record`
+  lookup is not resent. Listings of one station started together with the same `timeout`
+  (camera cards loading at once) share one walk of each day, each query under that
+  bound; listings one after another each walk it, as the eufy app's screens do; nothing
+  is cached in the library (see
+  [commands.md](../protocol/commands.md#event-database-1306-verified), *Shared day
+  walks*).
 - `HistoryRecord` carries what a media browser needs: `video_path` (the validated
   recording path: a `/zx/…/….zxvideo` path, or a HomeBase 2 camera's `.dat` file; else
   None), `started_at`/`ended_at` (aware, in the row's own UTC
@@ -3310,10 +3364,11 @@ re-reads them whenever the camera is awake anyway (any live or preset image) and
 `PresetsChanged(station_sn, device_sn, presets)` when they differ. The re-read goes out on
 the image's own stream before it closes, so it adds no wait for that stream's stop
 (`MEDIA_STOP_RECEIPT_WAIT`); the stream is kept open meanwhile (`MediaStream.keep_open()`),
-so the session does not reclaim it as unread while the read waits out busy answers. The read takes
-up to `PTZ_BUSY_ATTEMPTS x COMMAND_TIMEOUT + (PTZ_BUSY_ATTEMPTS - 1) x PTZ_BUSY_DELAY` (33 s;
-15 s when each busy answer comes at once) on top of the image. Its failure is logged at
-DEBUG and the image is returned. So:
+so the session does not reclaim it as unread while the read waits. The read takes up to
+30 s on top of the image: the request's timeout (`REQUEST_TIMEOUT`, 30 s from its start),
+which also covers a busy answer within `RESULT_RESEND_WINDOW` (10 s) and its one resend's
+result wait (`COMMAND_RESULT_TIMEOUT`, 20 s). Its failure is logged at DEBUG and the image
+is returned. So:
 
 - at setup, create per enabled slot a **button** "Capture preset *n*" and an **image**
   entity showing that preset's last capture (`image` platform, `image_last_updated` =
@@ -3433,9 +3488,11 @@ whose picture the camera does not have returns `None`; show a placeholder, not a
 Do not present it as a live view — stamp it with the stored capture time or a "saved
 view" label.
 
-**A camera that is still moving rejects the next command**; the library retries that
-case for you, so an edit issued right after a turn takes a few seconds rather than
-failing. Budget for it in any service-call timeout.
+**A camera that is still moving rejects the next command** with code 1. The library
+sends any command whose result is 1 to 20 once more at once, as the eufy app does, and
+raises the second answer's `CommandRejectedError`; it does not wait for the camera to
+stop. An edit issued right after a turn can therefore fail with code 1: retry it after
+the turn (about 1 s for a pan/tilt step).
 
 #### Saving the current view
 
@@ -3511,7 +3568,7 @@ before `UnsupportedError`, their base classes):
 | `PtzActionUnsupportedError` (`action`) | the model has no such action through this station: `ptz_action_support(device_sn, err.action)` is `UNKNOWN` (a T8173 has no store, so any save); nothing sent | `ServiceValidationError` naming the action, never "no preset slot *n*" |
 | `UnsupportedError`, otherwise | a model without pan/tilt presets, or `preset` outside the camera's range (0–9); nothing sent | `ServiceValidationError` |
 | `DeviceBusyError` | a live or preset image capture holds the camera; nothing sent | `HomeAssistantError("capture in progress")` |
-| `CommandRejectedError` | the camera refused: code 1 on all `PTZ_BUSY_ATTEMPTS` attempts (still moving), or -502 for the default (`confirm` wanted) | `HomeAssistantError` |
+| `CommandRejectedError` | the camera refused: code 1 to the command and its one resend (still moving), or -502 for the default (`confirm` wanted) | `HomeAssistantError` |
 | `CommunicationError` | the camera could not be reached or woken | `HomeAssistantError` |
 
 `async_store_preset` and `async_delete_preset` raise the same errors; a delete that
@@ -3679,7 +3736,7 @@ plays by id only): offer no list there.
 | `UnsupportedError`, otherwise | a device no station of this client serves (`EufySecurity` calls only); nothing sent | `ServiceValidationError` |
 | `ValueError` | a `voice_id` that is no 32-bit int; nothing sent | `ServiceValidationError` |
 | `CommandUnsupportedError` / `AccountRejectedError` / `CommandRejectedError` | the station refused the play (result code -103 / -104 / other) or the list query (receipt code) | `HomeAssistantError` naming the code |
-| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play, or no list within the command timeout | `HomeAssistantError`; retry later |
+| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play within its result wait (20 s), or no list within the request's timeout (30 s) | `HomeAssistantError`; retry later |
 
 A play returns when the station's result code is 0: the station took it. Nothing reports
 that the doorbell played it, so show no "played" state. A list the eufy app would show as
@@ -4092,7 +4149,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 
 | library error | HA response |
 |---|---|
-| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` (an `AuthenticationError`): the cloud refused the session again after one fresh login |
+| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`; `async_new_captcha()` fetches a new picture without a login). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` (an `AuthenticationError`): the cloud refused the session again after one fresh login |
 | `SessionReplacedError` | not a reauth: another app or integration logged in with this account and the cloud ended the library's session. Raise a repair issue ("give Home Assistant its own eufy account, shared from the owner"). At setup, carry on from the cache: `async_discover()` and `async_start()` need no login when the cache is warm, so local control keeps working. `raise ConfigEntryNotReady` only if `async_discover()` fails too (a cold cache). Nothing logs in again by itself, restarts included (`EufySecurity.session_replaced`); when the user confirms in the repair flow, call `async_login(force=True)` and reload the entry |
 | `LoginLimitedError` (a `RateLimitedError`) | not a reauth: the credentials are fine. Raise a repair issue ("eufy is refusing logins, retrying in …"; with `origin == "budget"` it is the library's own limit for `scope`, see below the table) and carry on from the cache as above; `raise ConfigEntryNotReady` only on a cold cache. Clear the issue on the next successful login |
 | `RateLimitedError` | `raise ConfigEntryNotReady` / `UpdateFailed`; schedule the next attempt no sooner than `err.retry_after` seconds |
@@ -4360,18 +4417,23 @@ async def async_get_config_entry_diagnostics(hass, entry):
 - Add `eufy.skipped_devices` (`SkippedDevice(device_sn_redacted, reason)`: `bad_serial`,
   `bad_did`, `webrtc_only`, `rtc_unavailable`, `no_did`, `orphan`). A `bad_serial`,
   `bad_did`, `webrtc_only` or `orphan` deserves a non-fixable repair issue; `bad_did` is a
-  station whose P2P id local P2P does not accept (the eufy app does not connect to it
-  either), and its paired devices are listed as `orphan`; `webrtc_only` is a station the
-  eufy app reaches only over its WebRTC path, whatever is paired to it (its thing
-  description says so: the HomeBase Professional S1 T9000, the NVR T8N00, the T7000 and
-  the T8040), whose device-list entry lacks the signaling inputs the library's WebRTC link
-  needs, and every device paired to it; `rtc_unavailable` is such a station the library
-  would serve over its WebRTC link with the opt-in (§ Manifest), and every device
-  paired to it;
-  `no_did` is a device the library does not serve (a robot vacuum on the same account).
-  A lock that is no station and that the client serves over MQTT (a Wi-Fi lock without a
-  P2P id) is never skipped as `no_did`, `orphan`, `webrtc_only` or `rtc_unavailable`; an
-  MQTT device that is no lock (a chime) is.
+  station the library reaches over P2P whose P2P id local P2P does not accept (the eufy
+  app does not connect to it either), and its paired devices are listed as `orphan`;
+  `webrtc_only` is a station the eufy app reaches only over its WebRTC path, whatever is
+  paired to it (its thing description says so: the HomeBase Professional S1 T9000, the NVR
+  T8N00, the T7000 and the T8040, and on their own the eufyCam S4 T8172/T8172E, the
+  eufyCam E52 T8174, the SoloCam E50 T8180, the Video Doorbells S4 T8215, C45 T8217, C31
+  T8223 and C30 T8224, the Window Camera E10 T8404, the TrackLight Cam S1 T8L60, the T8532
+  and T85M1 locks from their firmware 2.0.0.0 and the T8170 from its firmware 3.4.0.0
+  unless the 7th character of its serial is `2`; [media.md § WebRTC or
+  P2P](../protocol/media.md)), whose device-list entry lacks the signaling inputs the
+  library's WebRTC link needs, and every device paired to it (its P2P id is never
+  checked); `rtc_unavailable` is such a station the library would serve over its WebRTC
+  link with the opt-in (§ Manifest), and every device paired to it; `no_did` is a device
+  the library does not serve (a robot vacuum on the same account). A lock that is no
+  station and that the client serves over MQTT (a Wi-Fi lock without a P2P id) is never
+  skipped as `no_did`, `orphan`, `webrtc_only` or `rtc_unavailable`; an MQTT device that
+  is no lock (a chime) is.
 - `unserved` in the snippet lists each device no built station serves, as
   `CloudDevice.as_redacted_dict()` plus `served_by` (`mqtt` for a lock the client serves
   over MQTT). It carries the device's `name`, like the other redacted views: keep it
@@ -4413,6 +4475,18 @@ count and where the list came from (`LensSource.STATION`, `CLOUD` or `NONE`); ot
 cameras and standalone devices have no entry. For "a multi-lens camera shows one lens",
 look there; for `state_authenticated` False on an RSA station, or unauthenticated pushes,
 at `static_key_session`.
+`rtc_live_call` (filled only by `Station.stats()`) is what the newest WebRTC live call of a camera
+behind the station received, open or ended (a call whose live open failed after its connection came
+up included), None before one: `channel` (the camera's; a call that fails before its connection, at
+the CALL or ICE step, leaves the record of the call before it, which may be another camera's),
+`media_packets`, `heartbeats` (the station's stream heartbeat, payload type 44, which is not media),
+`frames`, `dropped` by reason (`short`, `version`, `extension`, `header`, `auth`, `malformed`) and
+`groups` by payload type and SSRC arrival order (`"pt99 ssrc#1"`: `packets`, `authenticated`,
+`dropped`, `nal_headers`, `min_size`, `max_size`), the channel and counts only. For "the WebRTC live
+view decodes no keyframe", look there (the same counts are logged at INFO when each live view
+closes, with the station and the camera's channel): video packets that SRTP does not open (`auth`,
+`short`) with `nal_headers` close to their count are unprotected video; see [rtc-signaling.md §
+Receiving](../protocol/rtc-signaling.md#media-plane).
 
 ## Testing the integration
 
@@ -4498,42 +4572,50 @@ behind it during an unload) starts nothing; the next `async_start()` serves upda
 A cancel of the unload (an `asyncio.timeout` around the stop) raises at once while the
 clients still stop; a client stop that fails after it is logged as a warning.
 
-A station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040) is built
-only when the integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra
-installed (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls
-`aioice`). It is then a `Station` like any other: its session runs over the WebRTC data
-channel instead of P2P (commands, settings, parameters, history, events, the storage
-record; it reconnects on its own), its `SessionStats.connects_by_path` counts `webrtc`,
-and its session carries no media (`station.session.carries_media` is False): live view,
-recordings (download, playback and its 1025 command), a recording's trigger frame and
-the snapshot trigger raise `UnsupportedError` before anything is sent, as does a feature
-its model's data grades unknown. `station.image_sources(device_sn)` lists `THUMBNAIL`
-alone for its cameras (the history and the station's still ride the data channel), so a
-refresh source picked from it never lands on a refused one. `async_get_storage()` sends
-the storage query the eufy app sends the model (the 1307 record, on a T8040 the 11020
-disk list, whose `StorageInfo` leaves the fields that reply lacks None: [commands.md §
-Disk list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
-station's record. A setting whose write is a scalar (ECB-form) command, of the station
-or a paired device, goes as its body inside the link's seal, as the eufy app sends it.
-Its guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over
-the data channel. The link is declared from the eufy app and not verified on hardware:
-offer it as an experimental option, off by default. Without the opt-in or the extra the
-station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
-needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
-punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
-under `eufy_home_security.rtc`. For diagnostics, `station.stats().rtc` holds its RTC
-connect record (None on a P2P station): connects begun and made, the steps the newest
-one reached (`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data
-CALL's answer codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first
-64 answers of each CALL, at most 16 distinct codes, later ones as `"other"`), the ICE
-candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
-`relay`, any other as `other`), whether the call was accepted with a TURN relay (None
-while no answer accepted it), the time to connect, the last error's class and code and
-how many signaling servers the session knows, logged in to and marked failed (it fails
-over between them as the eufy app does), how the newest CALL answer carried `crypto_key`
-and `crypto_iv` (`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as
-the `sdp_info` value, `differs`; a non-empty one is the call's key or IV), which answer
-fields a device INFO on the call carried (`device_info_fields`: `sdp`, `crypto_key`,
-`crypto_iv`; names only) and `commands_returned_unopened` (acknowledgements that were a
-sealed command handed back unopened: the station does not take the client's command
-key); no address, serial, contact id or key. Dump it as it is.
+A station the eufy app reaches only over WebRTC (the T9000, T8N00, T7000 and T8040, and
+the cameras, doorbells and video locks on their own that [media.md § WebRTC or
+P2P](../protocol/media.md) lists; its P2P id is never checked) is built only when the
+integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra installed
+(`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls `aioice`). It is
+then a `Station` like any other: its session runs over the WebRTC data channel instead of
+P2P (commands, settings, parameters, history, events, the storage record). A held one
+reconnects on its own; a battery camera or doorbell on its own is reached on demand, as
+over P2P, and so is a lock on its own (a T8532 or T85M1, which MQTT does not serve then;
+`station.connects_on_demand`): its link comes up for an operation and closes after the
+model's keep-alive window idle (60 s or 300 s on a product the eufy app keeps a link alive
+for after a command; on the T8170, T8215, T8223 and T8224, whose link the app lets drop,
+within 5 s), so its state between operations comes from the cloud's device list and
+pushes. Its `SessionStats.connects_by_path` counts `webrtc`, and its session carries no
+media (`station.session.carries_media` is False): live view, recordings (download,
+playback and its 1025 command), a recording's trigger frame and the snapshot trigger raise
+`UnsupportedError` before anything is sent, as does a feature its model's data grades
+unknown. `station.image_sources(device_sn)` lists `THUMBNAIL` alone for its cameras (the
+history and the station's still ride the data channel), so a refresh source picked from it
+never lands on a refused one. `async_get_storage()` sends the storage query the eufy app
+sends the model (the 1307 record, on a T8040 the 11020 disk list, whose `StorageInfo`
+leaves the fields that reply lacks None: [commands.md § Disk
+list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
+station's record. A setting whose write is a scalar (ECB-form) command, of the station or
+a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
+guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
+data channel. The link is declared from the eufy app and not verified on hardware: offer
+it as an experimental option, off by default. Without the opt-in or the extra the station
+is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed).
+With the opt-in, `async_station_choices` lists it after the LAN probe but never punches it
+through the P2P rendezvous servers (it has no P2P path). Its loggers are under
+`eufy_home_security.rtc`. For diagnostics, `station.stats().rtc` holds its RTC connect
+record (None on a P2P station): connects begun and made, the steps the newest one reached
+(`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data CALL's answer
+codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first 64 answers of
+each CALL, at most 16 distinct codes, later ones as `"other"`), the ICE candidate types on
+each side and of the selected pair (`host`, `srflx`, `prflx`, `relay`, any other as
+`other`), whether the call was accepted with a TURN relay (None while no answer accepted
+it), the time to connect, the last error's class and code and how many signaling servers
+the session knows, logged in to and marked failed (it fails over between them as the eufy
+app does), how the newest CALL answer carried `crypto_key` and `crypto_iv`
+(`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as the `sdp_info`
+value, `differs`; a non-empty one is the call's key or IV), which answer fields a device
+INFO on the call carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names
+only) and `commands_returned_unopened` (acknowledgements that were a sealed command handed
+back unopened: the station does not take the client's command key); no address, serial,
+contact id or key. Dump it as it is.

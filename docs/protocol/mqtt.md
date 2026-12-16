@@ -38,7 +38,10 @@ it is not writable. It also decides which lock no station serves is served over 
 lock (graded `Capability.LOCK`) the rule selects that is no station and paired to no
 station the library can build (a Wi-Fi lock without a P2P id, or one paired to a station
 not on the list, reached only over WebRTC and not built over it, or with a P2P id that
-does not parse) is never in `EufySecurity.skipped_devices`.
+does not parse) is never in `EufySecurity.skipped_devices`. A lock that is itself a
+station the eufy app reaches only over WebRTC (a T8532 or T85M1 on its own from its
+firmware 2.0.0.0) is no MQTT lock: it is served over the library's WebRTC link with the
+`rtc` opt-in, reached on demand, else skipped as `rtc_unavailable` or `webrtc_only`.
 `EufySecurity.unserved_devices` names every selected lock that is not skipped and that no
 built station of the client serves with `served_by` `mqtt`: those, a lock paired to a
 station included as remote and a lock that is itself a station included as remote (MQTT is

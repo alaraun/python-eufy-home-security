@@ -674,6 +674,19 @@ _ECC_KEY_BYTES: Final = 32
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class LoginCaptcha:
+    """A new picture for a pending captcha challenge
+    (:meth:`~.api.EufyCloudApi.async_new_captcha`), named as on
+    :class:`~..exceptions.LoginChallengeError`: answer it with ``captcha_id`` and the
+    characters ``captcha_image`` (a data URI) shows; ``region`` is the login scope it
+    belongs to."""
+
+    captcha_id: str
+    captcha_image: str = field(repr=False)
+    region: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class LoginCountry:
     """The country the account logs in with, as the app does: the login's ``ab`` and the
     ``country`` header of every request.
