@@ -52,9 +52,11 @@ off 12..19  suffix, 1..7 ASCII capitals, NUL-padded   "ABCDE\0\0\0"
 text form   EUPRAMA-123456-ABCDE (the number at least six digits, zero-padded)
 ```
 
-These are the bounds the eufy app's P2P stack accepts **[declared]**; it refuses any
-other id (a longer prefix or suffix, digits in the suffix) before sending a packet. The
-library skips a station with such an id (`skipped_devices`, reason `bad_did`).
+These are the bounds the eufy app's P2P stack accepts **[declared]**; it refuses any other
+id (a longer prefix or suffix, digits in the suffix) before sending a packet. The library
+skips a station it reaches over P2P with such an id (`skipped_devices`, reason `bad_did`);
+a station the eufy app reaches only over WebRTC is never checked: its WebRTC link takes
+the id as given.
 
 ## Discovery and punch
 
