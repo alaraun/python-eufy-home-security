@@ -111,16 +111,25 @@ toward the wrong-password lock; the library counts the check and its login as on
 attempt in its budget, before the check is sent. The accounts tested log in with the
 password as given.
 
-The login is sent only after the check succeeds, as in the app: a refused check stops it,
-and its answer is classified as a login's would be (a challenge code raises the challenge,
-a throttle starts the hold-off, a credential code is a credential rejection, HTTP 401, a
-re-key answer and no answer at all raise as on any call; another body code raises
-`CloudApiError`, recorded as a refused scope for an extra country). Code 26502 (the account
-is on another cluster domain) looks the login's `ab` up again with `estimate_domain` and
-repeats the check once on the domain it names, which then serves the scope's hosts. The
-library follows only a domain of the scope's own cluster: a domain of the other cluster, or
-none, raises `CloudApiError` 26502 and no login is sent; a second 26502 does the same. The
-library's own `ab` fallback below re-sends the login without a second check.
+The login is sent only after the check succeeds, as in the app: a refused check stops
+it, and its answer is classified as a login's would be (a challenge code raises the
+challenge, a throttle starts the hold-off, a credential code is a credential rejection,
+HTTP 401 and no answer at all raise as on any call; another body code raises
+`CloudApiError`, recorded as a refused scope for an extra country). A re-key answer
+(HTTP 463) to the check or to its login makes one new key exchange and sends the refused
+request again under it, as the app re-keys and resends any request. A login of the
+library always starts with the check, so a resent login follows the check again under
+the new identity: that repeat is the library's own step (the app resends only the
+refused request). The gateway refused the request unread, so the resend is not counted
+again in the budget; after a re-key answer to the region fallback (*Sessions made with
+another `ab`* below), the resend repeats that fallback login, not the country login the
+cloud already refused. A second re-key answer (to the resend or to that exchange) raises
+`KeyExchangeRefusedError`. Code 26502 (the account is on another cluster domain) looks
+the login's `ab` up again with `estimate_domain` and repeats the check once on the
+domain it names, which then serves the scope's hosts. The library follows only a domain
+of the scope's own cluster: a domain of the other cluster, or none, raises
+`CloudApiError` 26502 and no login is sent; a second 26502 does the same. The library's
+own `ab` fallback below re-sends the login without a second check.
 
 **Password wrap.** `secret = ECDH(client_priv, LOGIN_SERVER_PUBLIC_KEY).x` (32 bytes).
 The value is `base64(AES-CBC(key=secret, iv=secret[:16], PKCS7-pad(text, block=256 bits)))`,
@@ -174,7 +183,9 @@ The eufy app logs in with the user's country, and the library does the same **[a
    the region as `ab`; either way that country is not asked again for that region: a
    later login there (an expiry, a forced login) sends the `ab` the session settled on.
    The one-time re-login runs unattended: when it meets a challenge it asks for no
-   e-mailed code and keeps the old session the same way.
+   e-mailed code and keeps the old session the same way. One that does not get through
+   (a hold-off, no network, or a lapsed key identity the re-key resend did not restore:
+   `KeyExchangeRefusedError`) keeps the old session and is asked again at a later login.
 
 `POST app-passport-{region}-pr.eufy.com/passport/get_last_login_code`, body `{"email":
 …}`, answers `{"ab_code": …}`: the `ab` of the account's last login on that cluster, by
@@ -261,8 +272,9 @@ too. Without it (lapsed, or a challenge that carried no `auth_token`) the answer
 new login with a new key exchange and wrap. A captcha answer never goes inside it
 (*Answering the captcha*). A wrong code (26050) raises the challenge again and keeps the
 context. A credential code (26006 and the rest of *bad credentials*), HTTP 401 or a
-re-key answer to a code answer raises `LoginVerificationError`: the password stays
-cached, the context is dropped, and nothing logs in again until the caller starts over.
+re-key answer to a code answer inside it (a code answered as a new login: the second
+one, see *Account check*) raises `LoginVerificationError`: the password stays cached,
+the context is dropped, and nothing logs in again until the caller starts over.
 
 **Answering the captcha [app; not verified on a live account].** The app fetches the
 captcha and sends the answer under one key-exchange identity, and so does the library:
@@ -288,10 +300,10 @@ captcha`: key ident, shared key, expiry 15 min), in place of a code's pending lo
 an answer on a new instance goes under it too. Without it (lapsed or forgotten) the
 answer is a new login with a new key exchange, and `async_new_captcha` fetches under a
 new key exchange, which it keeps for the answer. A re-key answer (HTTP 463) to an answer
-under the kept identity drops it: the error is raised as for any login, and the next
-answer is a new login. The caller then fetches a new picture with `async_new_captcha`
-(no login) before asking again: the answer goes under that picture's identity, while an
-answer to the old picture would be a new login, counted in the budget.
+under the kept identity drops it, and the same answer goes once more under a new key
+exchange, as for any login (*Account check*): the cloud's answer to it decides, a
+session, or 100033 with a new picture fetched under the new identity, which is kept for
+the next answer. A second re-key answer raises `KeyExchangeRefusedError`.
 
 **Which scope answers.** Each login scope logs in on its own, so each can raise its own
 challenge. The library keeps the scope of every unanswered challenge in the cache
@@ -612,7 +624,7 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 | success | 0 | read `data` if present |
 | session expired | 401, or HTTP 401 with any body code but 26084 | one re-login; refused again: `SessionRejectedError` |
 | session replaced | 26084 `SESSION_REPLACED`, as body code or with HTTP 401 **[verified: HTTP 401 + 26084 after another client logged in]** | stop: never log in again automatically, or two clients on one account kick each other out into the login lock. The app logs out on it too. |
-| re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. On `get_ciphers` 463 also means a wrong-realm identity. |
+| re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. A login (its account check included) is re-keyed and sent once more the same way, with no token to keep (*Account check*). On `get_ciphers` 463 also means a wrong-realm identity. |
 | signature / clock | 4416, 461 `TS_NOT_MATCH` | a client bug or clock skew, so do not retry blindly |
 | bad credentials | 22008, 26006, 26015, 26055, 26105, 26108 | stop and ask the user. Never log in again automatically: each failure counts toward the lock. On a verification-code answer: `LoginVerificationError`, the password kept (see Login challenges). |
 | challenge | 26050–26054, 26167, 100032, 100033 | see Login challenges |

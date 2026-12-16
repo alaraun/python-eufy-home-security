@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         GarageDoorState,
     )
     from .devices.lights import Light, LightBrightness, LightColorTemperature
+    from .devices.live_open import LiveRoute
     from .devices.live_view import Lens, LensReport, LensSource, LensView
     from .devices.locks import LockReading, LockState, LockStateSource
     from .devices.model_settings import (
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
         LockStateChanged,
         ManagedAlarmChanged,
         ManagedAlarmEnd,
+        MotionActivity,
         MqttConnectionChanged,
         ParamChanged,
         PresetsChanged,
@@ -222,6 +224,7 @@ if TYPE_CHECKING:
         FrameStream,
         ResizePolicy,
         StreamBroadcast,
+        TalkbackStream,
     )
     from .p2p.clip import (
         CLIP_CONTENT_TYPE,
@@ -370,6 +373,7 @@ _EXPORTS: dict[str, str] = {
     ),
     "QuickResponse": "devices.quick_response",
     **dict.fromkeys(("Lens", "LensReport", "LensSource", "LensView"), "devices.live_view"),
+    "LiveRoute": "devices.live_open",
     **dict.fromkeys(
         (
             "CODEC_CHANGE_GRACE",
@@ -377,6 +381,7 @@ _EXPORTS: dict[str, str] = {
             "FrameStream",
             "ResizePolicy",
             "StreamBroadcast",
+            "TalkbackStream",
         ),
         "p2p.broadcast",
     ),
@@ -424,6 +429,7 @@ _EXPORTS: dict[str, str] = {
             "LockStateChanged",
             "ManagedAlarmChanged",
             "ManagedAlarmEnd",
+            "MotionActivity",
             "MqttConnectionChanged",
             "ParamChanged",
             "PresetsChanged",
@@ -726,6 +732,7 @@ __all__ = [
     "Light",
     "LightBrightness",
     "LightColorTemperature",
+    "LiveRoute",
     "LiveStream",
     "LiveStreamLimitError",
     "LockNotMovedError",
@@ -758,6 +765,7 @@ __all__ = [
     "ModeTableView",
     "ModelDataError",
     "ModelStatus",
+    "MotionActivity",
     "MqttAccountRequiredError",
     "MqttConnectionChanged",
     "NoCachedSessionError",
@@ -839,6 +847,7 @@ __all__ = [
     "TalkbackFormat",
     "TalkbackRoute",
     "TalkbackSpeaker",
+    "TalkbackStream",
     "UnservedDevice",
     "UnsupportedConnInitError",
     "UnsupportedError",

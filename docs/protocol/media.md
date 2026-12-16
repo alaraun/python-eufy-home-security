@@ -72,7 +72,9 @@ image = await station.async_preset_image(device_sn, preset=1)  # pan/tilt: turn,
     serves waiting opens at once.
   - A live still (`async_snapshot` without a recording) and a preset capture are live
     opens and take the same route: beside a live view they run on an extra session
-    **[verified, HB3: stills of the viewed camera and of another camera]**.
+    **[verified, HB3: stills of the viewed camera and of another camera]**. A camera
+    streamed over a WebRTC live call takes its live still from the call instead
+    ([rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)).
   - The wake backoff (`CameraWakeError`, `wake_backoff_left`) is shared: a wake
     failure on an extra session refuses the next open of that camera on any session.
   - `SessionStats.extra_live_sessions` counts them, `extra_live_sessions_open` is the
@@ -428,14 +430,15 @@ streams over WebRTC ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)) gets non
 whatever its open and whatever its model's grade (a T8170 verified at firmware 3.3.5.4 is
 routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` before
 anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
-reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`)
-and `Station.preset_image_support`. The exception is a device behind a P2P station
-whose handler's open and stop over WebRTC the library builds, with the consumer's opt-in
-(`EufySecurity(..., rtc=True)`, the `rtc` extra): its live view opens over WebRTC, each
-command on the call the station's command rule picks (`DECLARED`,
-[rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its live image is
-taken there too. A product the table does not list gets the defaults:
-`single` standalone, `station` behind a station.
+reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`),
+`Station.preset_image_support` and `Station.live_route` (`NONE`). The exception is a
+device behind a P2P station whose handler's open and stop over WebRTC the library builds,
+with the consumer's opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live
+view opens over WebRTC, each command on the call the station's command rule picks
+(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its
+live image and live snapshot are taken there too (`Station.live_route` reads `RTC_CALL`).
+A product the table does not list gets the defaults: `single` standalone, `station`
+behind a station.
 
 ### Which stop a device gets **[declared]**
 

@@ -1,9 +1,8 @@
 """A device's battery voltage from a raw battery value, where a user measured the scale.
 
-The eufy app reads a siren's battery param (1101) as a raw value and shows no level or
-voltage for it. Where a user compared that value against a multimeter, the conversion is
-recorded here per product code as data, graded :attr:`~.support.Support.REPORTED`; every
-other product keeps its raw value only. See docs/how-to/home-assistant.md and
+Where a user compared a device's raw battery value (1101) against a multimeter,
+the conversion is recorded here per product code as data, graded
+:attr:`~.support.Support.REPORTED`; every other product keeps its raw value only. See docs/how-to/home-assistant.md and
 docs/reference/hardware-verification.md § Reported by users.
 """
 
@@ -40,6 +39,22 @@ class BatteryVoltageScale:
 
 BATTERY_VOLTAGE_SCALES: Final[Mapping[str, BatteryVoltageScale]] = MappingProxyType(
     {
+        "T8910": BatteryVoltageScale(
+            param=PARAM_BATTERY,
+            offset_mv=0,
+            step_mv=100,
+            min_mv=2600,
+            max_mv=3400,
+            evidence=Evidence(
+                Support.REPORTED,
+                "six multimeter observations on T8910 motion sensors "
+                "fw 2.0.1.1 behind HomeBase 2, including a battery replacement "
+                "on the same sensor with raw 1101 advancing from 30 to 32",
+                "consistent with 100 mV per raw unit; exact quantisation "
+                "and low-voltage behaviour are not established; "
+                "2.6-3.4 V is a conservative library window",
+            ),
+        ),
         "T8970": BatteryVoltageScale(
             param=PARAM_BATTERY,
             offset_mv=2560,
@@ -76,7 +91,7 @@ def battery_voltage_raw(product_code: str | None, params: Mapping[int, str | Non
 
 
 def battery_voltage(product_code: str | None, params: Mapping[int, str | None]) -> float | None:
-    """The battery voltage in V (two decimals) of a device of ``product_code`` from its
+    """The battery voltage in V of a device of ``product_code`` from its
     ``params``; None as :func:`battery_voltage_raw` and when the result lies outside the
     scale's window."""
     raw = battery_voltage_raw(product_code, params)

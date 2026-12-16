@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -57,6 +58,7 @@ from eufy_home_security.events import (
     GuardModeChanged,
     GuardModeOrigin,
     LockStateChanged,
+    MotionActivity,
     PushChanged,
     PushPictureSource,
     SecurityEvent,
@@ -3163,30 +3165,6 @@ async def test_station_selection_leaves_out_a_standalone_station(
             await eufy.async_close()
 
 
-@pytest.mark.parametrize("reach", [Reach.LOCAL, Reach.REMOTE])
-async def test_station_selection_callable_selects_reach(
-    reach: Reach,
-) -> None:
-    claims = StationClaims()
-    async with aiohttp.ClientSession() as http:
-        eufy = account(
-            http,
-            claims=claims,
-            stations=lambda device: reach if device.device_sn == SYNTHETIC.station_sn else None,
-        )
-        try:
-            await eufy.async_discover()
-            assert set(eufy.stations) == ({SYNTHETIC.station_sn} if reach is Reach.LOCAL else set())
-            assert set(eufy.remote_stations) == (
-                {SYNTHETIC.station_sn} if reach is Reach.REMOTE else set()
-            )
-            assert OTHER_STATION_SN in eufy.listed_devices
-            assert claims.holder(OTHER_STATION_SN) is None
-            assert claims.holder(SYNTHETIC.station_sn) == SYNTHETIC.email
-        finally:
-            await eufy.async_close()
-
-
 async def test_station_selection_leaves_out_a_homebase_and_its_camera() -> None:
     claims = StationClaims()
     seen: list[str] = []
@@ -3254,8 +3232,19 @@ async def test_station_selection_keeps_first_answer_per_serial(
             await eufy.async_discover()
             local_before = eufy.stations.get(SYNTHETIC.station_sn)
             remote_before = eufy.remote_stations.get(SYNTHETIC.station_sn)
+            assert set(eufy.stations) == (
+                {SYNTHETIC.station_sn} if initial is Reach.LOCAL else set()
+            )
+            assert set(eufy.remote_stations) == (
+                {SYNTHETIC.station_sn} if initial is Reach.REMOTE else set()
+            )
             assert (local_before is not None) == (initial is Reach.LOCAL)
             assert (remote_before is not None) == (initial is Reach.REMOTE)
+            assert OTHER_STATION_SN in eufy.listed_devices
+            assert claims.holder(OTHER_STATION_SN) is None
+            assert claims.holder(SYNTHETIC.station_sn) == (
+                SYNTHETIC.email if initial is not None else None
+            )
 
             selection[0] = changed
             await eufy.async_discover(refresh=True)
@@ -3267,6 +3256,7 @@ async def test_station_selection_keeps_first_answer_per_serial(
             assert SYNTHETIC.station_sn in eufy.listed_devices
             assert calls.count(SYNTHETIC.station_sn) == 1
             assert calls.count(OTHER_STATION_SN) == 1
+            assert claims.holder(OTHER_STATION_SN) is None
 
             events: list[Event] = []
             eufy.subscribe(events.append)
@@ -3278,6 +3268,60 @@ async def test_station_selection_keeps_first_answer_per_serial(
             )
         finally:
             await eufy.async_close()
+
+
+@pytest.mark.parametrize("value", ["local", "remote"])
+async def test_station_selection_normalizes_string_reach(value: str) -> None:
+    # A dynamically typed consumer may return the enum's string value.
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            stations=lambda device: value if device.device_sn == SYNTHETIC.station_sn else None,
+        )
+        try:
+            await eufy.async_discover()
+            assert set(eufy.stations) == ({SYNTHETIC.station_sn} if value == "local" else set())
+            assert set(eufy.remote_stations) == (
+                {SYNTHETIC.station_sn} if value == "remote" else set()
+            )
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize("value", ["invalid", False])
+async def test_station_selection_rejects_invalid_answer(value: object) -> None:
+    claims = StationClaims()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, claims=claims, stations=lambda device: value)
+        try:
+            with pytest.raises(ValueError, match="is not a valid Reach"):
+                await eufy.async_discover()
+            assert eufy.stations == {}
+            assert eufy.remote_stations == {}
+            assert claims.holder(SYNTHETIC.station_sn) is None
+        finally:
+            await eufy.async_close()
+
+
+async def test_station_selection_rejects_coroutine_answer() -> None:
+    # The result of an accidentally asynchronous selector. Retain the coroutine
+    # so the RED test can close it without emitting an unawaited-coroutine warning.
+    answer = asyncio.sleep(0, result=Reach.REMOTE)
+    claims = StationClaims()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, claims=claims, stations=lambda device: answer)
+            try:
+                with pytest.raises(ValueError, match="synchronous"):
+                    await eufy.async_discover()
+                assert inspect.getcoroutinestate(answer) == inspect.CORO_CLOSED
+                assert eufy.stations == {}
+                assert eufy.remote_stations == {}
+                assert claims.holder(SYNTHETIC.station_sn) is None
+            finally:
+                await eufy.async_close()
+    finally:
+        answer.close()
 
 
 async def test_station_selection_exception_propagates_from_discovery() -> None:
@@ -6513,3 +6557,82 @@ async def test_the_live_call_opener_takes_the_clients_rtc_options(
         (4243,),
         0.5,
     )
+
+
+@pytest.mark.parametrize("refresh", ["discover", "cloud_state"])
+async def test_paired_motion_activity_from_device_list(refresh: str) -> None:
+    """A real device-list refresh delivers paired PIR reports, not other child params."""
+    serial = "T8910P0000000035"
+    baseline = 1_780_000_000_000
+    fake = FakeStation(
+        serial=SYNTHETIC.homebase2_station_sn,
+        params={255: {1216: "Synthetic HomeBase"}, 35: {1131: "1", 1101: "30"}},
+    )
+    await fake.start()
+    cloud = FakeCloud.for_stations(fake)
+    sensor = camera_device(serial, station_sn=fake.serial, channel=35, name="Motion sensor")
+    cloud.devices[1] = sensor
+    camera = camera_device(SYNTHETIC.camera_sn, station_sn=fake.serial, channel=36)
+    cloud.devices.append(camera)
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=store, cloud=cloud, stations={fake.serial: fake}
+    )
+    events: list[Event] = []
+
+    def motion_times() -> list[int]:
+        return [event.event_time_ms for event in events if isinstance(event, MotionActivity)]
+
+    async def report(value: str, *, dated: bool = False) -> None:
+        param: dict[str, Any] = {"param_type": 1605, "param_value": value}
+        if dated:
+            # The occurrence can advance despite the cloud record predating a local read.
+            param["update_time"] = 1_780_000_000.0
+        sensor["params"] = [param, {"param_type": 1101, "param_value": "99"}]
+        camera["params"] = [dict(param)]
+        before = cloud.calls.count("devices")
+        if refresh == "discover":
+            await eufy.async_discover(refresh=True)
+        else:
+            await eufy.async_refresh_cloud_state()
+        assert cloud.calls.count("devices") == before + 1
+        assert (36, 1605) not in home.session.params
+
+    try:
+        await eufy.async_discover()
+        home = eufy.stations[fake.serial]
+        eufy.subscribe(events.append)
+        await home.async_update()
+        assert motion_times() == []
+        await report(str(baseline), dated=True)
+        assert motion_times() == []
+        assert home.session.params[(35, 1605)] == str(baseline)
+        assert home.session.params[(35, 1101)] == "30"
+
+        fake.params[35][1605] = str(baseline + 5000)
+        await home.async_update()
+        assert motion_times() == [baseline + 5000]
+        await report(str(baseline + 5000))
+        await report(str(baseline), dated=True)
+        await report("0")
+        assert motion_times() == [baseline + 5000]
+        assert home.session.params[(35, 1605)] == str(baseline + 5000)
+
+        await report(str(baseline + 10000), dated=True)
+        assert motion_times() == [baseline + 5000, baseline + 10000]
+        await report(str(baseline + 15000))
+        home.session.apply_reported_params(35, {1605: str(baseline + 15000)})
+        fake.params[35][1605] = str(baseline + 15000)
+        await home.async_update()
+        assert motion_times() == [baseline + 5000, baseline + 10000, baseline + 15000]
+        assert all(
+            event.device_sn == serial for event in events if isinstance(event, MotionActivity)
+        )
+        # No paired-device parameter persistence or extra cloud fetch was introduced.
+        assert store.data is not None
+        cached = next(d for d in store.data["devices"] if d["device_sn"] == serial)
+        assert "params" not in cached
+        assert fake.history_queries == []
+    finally:
+        await eufy.async_close()
+        fake.stop()

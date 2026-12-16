@@ -443,6 +443,12 @@ battery warning) moves at once:
 | `{"cmd": 1550, "payload": {"status": s}}` (an entry sensor's door: 1 open, 0 closed) | 1550 := `s` |
 | `{"cmd": t, "payload": {"type": "updateCameraInfo", "value": v}}` | `t` := `v` |
 
+The eufy app declares a motion sensor's walk-test mode notification as
+`{"cmd": 1612, "payload": {"workmode": s}}`, where `s` is 1 for enabled and 0 for
+disabled **[declared]**. This notification was observed on a T8910 behind a
+HomeBase 2 **[reported by a contributor]**. The frame subheader identifies the
+sensor channel. Other work-mode values are not interpreted.
+
 What the library does with them:
 
 - The session takes them under any encryption, like the other state frames, and files
@@ -473,7 +479,7 @@ What the library does with them:
 | frame | meaning |
 |---|---|
 | `0x044F` without a request | parameter-change push: a full or partial dump, to diff against state **[verified]**. The library emits `ParamChanged` per frame and one `StationStateChanged` once the dump completes, if the state changed ([commands.md](commands.md)) |
-| `0x0547` cmd 1829 / 1550 / `updateCameraInfo` | parameter notifies: single values between dumps ([Parameter notifies](#parameter-notifies)) |
+| `0x0547` cmd 1829 / 1550 / 1612 / `updateCameraInfo` | parameter notifies: single values between dumps ([Parameter notifies](#parameter-notifies)) |
 | `0x048C` (1164) | the alarm delay ([Alarm delay](#alarm-delay)) |
 | `0x051A` | "new rows in the event database". Pull with a 1306 query. |
 | `0x047F` | guard mode in force after any change (see below) |
@@ -775,11 +781,19 @@ included) and on the care lines: one notification per session, whatever kind it 
 baby camera's crying and sound in one session are one notification; a standalone
 doorbell's own path also adds the event type) **[app]**. A standalone doorbell's pushes
 (a `doorbell` body, without `unique_id` and `session_id`) are keyed by time in the
-library. A doorbell press is still a press in a merged session: the app shows every
-press push as a doorbell-press notification (ring sound chosen by `event_type` 3103),
-replacing its session's notification, so the first press of an occurrence is delivered
-with `enriches` False even when another kind of its own (a sound) came first in its
-session. `SecurityEvent.dedupe_key` = `unique:<unique_id>` for a detection when the
+library. Within such an occurrence the kinds of their own are not ranked, as the app
+ranks none: the app shows every push of a session as a notification of the push's own
+kind (a press with the ring sound chosen by `event_type` 3103), replacing the session's
+notification and alerting again on the baby and pet lines **[app]**; on a HomeBase 3's
+devices it replaces the shown notification's text without a new alert **[app]**. The
+first push of each `event_type` in an occurrence is delivered as its own alert, with
+`enriches` False, in any order (on a HomeBase 3's devices that alert is the library's
+rule): a baby camera's crying after its sound, its sound after its crying, a press after
+a sound and a sound after a press (a code no enum names follows the same rule, the
+library's own); the other copies of that push and its `push_count` > 1 repeats are
+merged as usual, also a `push_count` > 1 push of the kind under its own `unique_id` at
+its event time. One `dedupe_key` can therefore carry several events with `enriches`
+False. `SecurityEvent.dedupe_key` = `unique:<unique_id>` for a detection when the
 payload carries a `unique_id`, and `unique:<unique_id>:own:<session_id>` for another
 kind (`unique:<unique_id>:<kind>` without a `session_id`), so a press in a new session
 of one recording is another occurrence while the two channels' copies of one press still
@@ -815,7 +829,7 @@ by its length (more than 10 digits = ms) **[app]**.
 | station scope (msg_type 9, 10, 16) | always delivered: an alarm stop can reuse its alarm's time |
 | no device or no event time | always delivered |
 | key not seen, or forgotten | delivered, a `push_count` > 1 repeat too (its first copy may have been lost while a channel was down) |
-| key seen, and the copy is the occurrence's first doorbell press (`event_type` 3103 carried by no earlier copy; another kind of its own came first in its session) | delivered as new, `enriches` False: a ring |
+| key seen, the copy names a kind of its own (not a detection), and its `event_type` was carried by no earlier copy (another kind of its own came first in its session) | delivered as new, `enriches` False: that kind's own alert (a ring for a press, crying after a sound) |
 | key seen, and the copy carries a media path (`thumb_path`, `crop_path`, `video_path`) no earlier copy had | delivered as an **enrichment**: `SecurityEvent.enriches` is True. Typically the P2P copy, with the thumbnail and crop, after the cloud copy. Update the occurrence already shown; do not count a new detection. |
 | key seen, and the copy names a picture source (`SecurityEvent.picture_sources`) no earlier copy named | delivered as an enrichment: fetch the push picture again ([Push pictures](#push-pictures)) |
 | key seen, and the copy's `detection` was not delivered yet and is at least as specific as the most specific so far (motion < person, pet, dog, vehicle < stranger < identified person) | delivered as an enrichment: update the occurrence's kind (motion becomes person), do not count a new detection |
@@ -891,3 +905,31 @@ no clip id or path. Counter reporting can vary by model and firmware. HomeBase 2
 counter changes with notifications disabled have been observed. See the
 [hardware-verification matrix](../reference/hardware-verification.md) for
 tested models; do not assume identical reporting on other devices or firmware.
+
+## Motion sensor activity
+
+**[Reported by a contributor: T8910 behind HomeBase 2]**
+
+React to motion must be enabled in the eufy app for local motion activity.
+Push notifications are not required.
+
+Parameter 1605 contains the last PIR motion timestamp in epoch milliseconds
+(`SubDeviceState.pir_event_ms`). It advances during normal operation, including with
+notifications and the status LED disabled. No walk-test mode is required.
+
+For models declaring `sensor_motion_trigger_time`, `StationActivity` observes
+advances of the reported timestamp and emits `MotionActivity` with `station_sn`,
+`device_sn`, `event_time_ms` and `observed_at`. Existing parameter reads,
+parameter notifications and cloud device-list values for paired sensors
+share the same observer. No additional polling, station requests or cloud reads
+are required; cloud notifications are not a prerequisite.
+
+The first usable reading and the first fresh reading after reconnect or rebuild
+establish baselines without emitting. Duplicate, zero, missing and backward times
+neither emit nor replace the last usable baseline. A missing or explicitly offline
+device establishes a new baseline on return.
+
+This is a library-derived observation of the sensor's latest reported motion,
+not an eufy detection notification or an occupancy state. It cannot count motion
+occurrences between reads. Hardware observations are listed in the
+[hardware-verification matrix](../reference/hardware-verification.md).

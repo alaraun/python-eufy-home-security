@@ -66,7 +66,7 @@ By default no log line, wire dumps included, carries a secret or an identifier:
 
 | what | shown as |
 |---|---|
-| the account password, e-mailed verification codes, captcha answers, the password's ECDH wrap | `***` (no tail, no length) |
+| the account password, e-mailed verification codes, captcha answers and captcha ids, the password's ECDH wrap | `***` (no tail, no length) |
 | tokens, keys, ECDH secrets | `***cdef` |
 | serials | `T8030***2345` (model prefix and last four) |
 | account and user ids, user names and nicknames, e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house ids, the disk serial and label, `openudid`, the FCM `android_id` and message ids, the cloud `key_ident` of a session or a login challenge, media paths | `***` plus the last four characters, or only stars for a short value |
@@ -87,6 +87,8 @@ The rules:
 - The device, house and invitation lists (`get_devs_list`, `get_house_list`,
   `get_house_invite_records`, `get_invites`) are logged as entry counts
   (`<3 house_infos>`); the full answer goes to the wire logger only.
+- A captcha picture (the `item` of a `passport/generate/captcha` answer) is logged as its
+  length only (`<image 3412 chars>`), with the secrets switch too.
 - A hexdump stars out serials, DIDs (struct and text form), 40-hex account ids and the
   values of clear JSON members under an identifying key in place, so its offsets stay
   valid. The rest is encrypted traffic or protocol bytes.
@@ -101,9 +103,9 @@ The rules:
   holding a JSON object, as text or base64, is shown with its identifying members masked.
 - Exception messages carry no serial, DID, record id or path.
 
-Everything above is logged in full only with the secrets switch
-([Secrets](#secrets-the-full-auth-flow)). The CLI's own output (tables, status,
-events) is not a log: it shows full serials; add `--redact-serials` before sharing it.
+Everything above but the captcha picture is logged in full only with the secrets switch
+([Secrets](#secrets-the-full-auth-flow)). The CLI's own output (tables, status, events)
+is not a log: it shows full serials; add `--redact-serials` before sharing it.
 
 ## Parameter lines
 

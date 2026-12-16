@@ -51,6 +51,7 @@ from ..devices.lights import Light, lights_from
 from ..devices.live_open import (
     NVR_OPENS,
     LiveOpen,
+    LiveRoute,
     LiveStop,
     has_live_open,
     library_live_open,
@@ -244,7 +245,7 @@ from ..p2p.storage_info import (
 )
 from ..recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
-from .activity import StationActivity
+from .activity import StationActivity, motion_activity_support
 from .alarms import AlarmWaits, StationAlarms
 from .base import _NOT_PAIRED, ParamReport, command_channel, own_channel
 from .chimes import StationChimes
@@ -255,6 +256,7 @@ from .lock_control import LockCloud, StationLockControl
 from .locks import StationLocks
 from .managed_alarm import ManagedAlarm as ManagedAlarm
 from .managed_alarm import ManagedAlarms
+from .motion_sensor import StationMotionSensor
 from .ptz import PtzWaits, StationPtz
 from .quick_response import StationQuickResponse
 
@@ -336,11 +338,31 @@ FRESH_KEYFRAME_WINDOW: Final = 0.5
 """After a live stream's first keyframe, wait this long for a second one and prefer it:
 a T8170 woken again may first replay its last keyframe of the previous stream (minutes
 old) and follow it with a fresh one about 0.2 s later."""
-RTC_IMAGE_CALL_WAIT: Final = 180.0
+RTC_IMAGE_CALL_TIMEOUT: Final = 270.0
+"""Seconds a live call a live image opens for itself may take from its start to its
+keyframe, then :class:`~..exceptions.DeviceTimeoutError` (library bound, above the sum of
+its steps' bounds: a slow but working sign-in or the re-login after a 480, the station's
+data call where the open rides it, the live call's answer, candidates and ICE, the open,
+the first frame and the fresh-keyframe window). It also cuts the steps without a short
+bound of their own: the owner id's cloud read, the LOGIN retries, another open's sign-in
+or data call, and a second data call the open places when the first one ended before it.
+The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
+RTC_IMAGE_CALL_WAIT: Final = 290.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
-opened for itself on that camera to end (library choice, above the sum of that call's own
-bounds: answer, ICE connect, open, first frame, fresh keyframe, stop and one re-login after
-a 480). The bound covers only that wait, not the view's own open after it."""
+opened for itself on that camera to end (library choice, above
+:data:`RTC_IMAGE_CALL_TIMEOUT` and that call's live stop). The bound covers only that
+wait, not the view's own open after it. That call ends once its connection is closed:
+closing a TURN allocation on an unreachable TURN server can take 30 s and more, which this
+bound does not cover (the view then raises although the call ends later)."""
+RTC_LIVE_IMAGE_TIMEOUT: Final = 540.0
+"""Seconds one live image of a camera on a WebRTC live call takes at most, from the ask to
+its image or error (:meth:`Station.async_camera_image` with ``LIVE``, a live
+:meth:`Station.async_snapshot`): the wait for a live view still opening there, a keyframe
+from an open view and the image's own call (:data:`RTC_IMAGE_CALL_TIMEOUT`) with its live
+stop, together (library bound: one of each at its own bound). Past it the image raises
+:class:`~..exceptions.DeviceTimeoutError`, also where views keep ending before their
+keyframe. The hang-up after it is local, except that closing a TURN allocation on an
+unreachable TURN server can take 30 s and more."""
 FULL_RESOLUTION_TIMEOUT: Final = 30.0
 """Seconds after the first keyframe a ``full_resolution`` live image waits at most for the
 picture size to hold: a woken T8170 climbs 1280x720 -> 1920x1080 -> 2880x1616 at about
@@ -482,7 +504,8 @@ class SubDeviceState:
     when it names none, see :func:`~..devices.model_settings.battery_level`); None
     when the block reports none of them or a value the model reads as no level, and for
     a model whose settings, bundled or listed, declare no level
-    (:meth:`Station.has_battery` False: a siren, a keypad, a mains-powered camera)."""
+    (:meth:`Station.has_battery` False: a siren, a keypad, a mains-powered camera,
+    or a device whose battery parameter represents voltage rather than a level)."""
     wifi_rssi: int | None = None
     """Wi-Fi signal in dBm (param 1142), reported by cameras."""
     sub1g_rssi: int | None = None
@@ -498,8 +521,9 @@ class SubDeviceState:
     device-list refreshes."""
     pir_event_ms: int | None = None
     """Param 1605 in epoch ms, which the app names ``MOTION_SENSOR_PIR_EVT``: read
-    as the time of the last PIR event (declared, not proven to move on motion). It is
-    not a last-seen time. None when absent or outside :data:`EPOCH_MS_RANGE`."""
+    as the time of the last PIR event (declared; reported to advance on motion on
+    a T8910 behind a HomeBase 2). It is not a last-seen time.
+    None when absent or outside :data:`EPOCH_MS_RANGE`."""
     online: bool | None = None
     """Whether the station still reaches this device (param 1131). None when the
     block omits it, which is never a default: no answer is not the same as offline.
@@ -537,8 +561,8 @@ class SubDeviceState:
     """A sensor's or siren's low-battery flag (param 1601, handler ``sensor_is_low_power``)."""
     battery_voltage: float | None = None
     """Battery voltage in V, for a model with a recorded conversion of its raw battery
-    value (:meth:`Station.battery_voltage_support`, graded *reported*: the T8970 siren's
-    1101); None for every other model, without the param, and for a raw value outside
+    value (:meth:`Station.battery_voltage_support`, graded *reported*: T8970 and T8910
+    param 1101); None without a recorded conversion or param, or a raw value outside
     the conversion's window (:mod:`~..devices.battery_voltage`)."""
     battery_voltage_raw: int | None = None
     """The raw value :attr:`battery_voltage` is read from, also when it lies outside the
@@ -548,8 +572,8 @@ class SubDeviceState:
     """Whether a firmware update is being installed (param 1134, the flag the eufy app's
     device card shows as upgrading); None when the block omits it."""
     pir_sensitivity_raw: int | None = None
-    """A motion sensor's raw PIR sensitivity (param 1609). The handler maps only 0-2
-    to a level; other values (a T8910 reported 8) have no vendor meaning."""
+    """Raw PIR sensitivity (1609). Use the model setting for its public level;
+    T8910 maps raw 80, 53, 37, 18 and 8 to app levels 1 through 5."""
     params: Mapping[int, str | None] = field(repr=False)
     stored_mode_params: Mapping[int, str] = field(default_factory=dict, repr=False)
     """The per-mode action and delay values a pro-alarm station's stored mode tables
@@ -1084,6 +1108,20 @@ async def _fresh_keyframe(stream: MediaStream) -> bytes:
     return (await _fresh_keyframe_frame(stream)).data
 
 
+async def _within[T](
+    deadline: float, step: Awaitable[T], late: Callable[[], DeviceTimeoutError]
+) -> T:
+    """``step``'s result; cancelled at ``deadline`` (the loop's clock), which raises
+    ``late()``. Errors of ``step`` itself pass unchanged."""
+    try:
+        async with asyncio.timeout_at(deadline) as bound:
+            return await step
+    except TimeoutError:
+        if bound.expired():
+            raise late() from None
+        raise
+
+
 async def _fresh_keyframe_frame(stream: AsyncIterator[MediaFrame]) -> MediaFrame:
     """The stream's first keyframe, or the next one when it follows within
     :data:`FRESH_KEYFRAME_WINDOW` (the first was then a replayed, stale one)."""
@@ -1252,6 +1290,7 @@ class Station:
         self._rtc_image_calls: dict[int, asyncio.Event] = {}
         """Per channel, the live call a live image opened for itself while it runs, set
         when it ends (:meth:`_rtc_live_image`)."""
+        self._motion_sensor = StationMotionSensor(self)
         self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
         """Per (channel, parameter), held by a setting write from its fresh read until
         its reply (:meth:`_merging`)."""
@@ -1656,6 +1695,9 @@ class Station:
         such a model). A low-battery flag
         (:attr:`SubDeviceState.low_battery`) is separate.
 
+        A parameter with a recorded voltage conversion is not a percentage
+        reading, even where the model declares battery_value (T8910).
+
         None when the model has no settings list or the serial no catalogued model.
         Sync; raises ``UnsupportedError`` as :meth:`settings_for`.
         """
@@ -1665,12 +1707,15 @@ class Station:
             # Lazy: an uncatalogued serial returns None before settings_for can raise.
             yield from self.settings_for(serial)
 
-        return declares_battery(serial, settings())
+        declared = declares_battery(serial, settings())
+        if declared is True:
+            return bool(battery_reads(self._product_code(serial)))
+        return declared
 
     def battery_voltage_support(self, device_sn: str) -> Evidence:
         """How :attr:`SubDeviceState.battery_voltage` of ``device_sn`` is known: the
-        recorded conversion's grade (*reported* for the T8970 siren, from a user's
-        multimeter readings; the eufy app shows no voltage), else ``UNKNOWN`` with the
+        recorded conversion's grade (*reported* for the T8970 siren and T8910 motion
+        sensor, from contributor multimeter readings), else ``UNKNOWN`` with the
         reason (the field stays None), also for a device not paired here. Build a voltage
         sensor only where it is not ``UNKNOWN``. Sync, no I/O.
         """
@@ -1894,7 +1939,8 @@ class Station:
         :class:`~..events.PresetsChanged`, :class:`~..events.ZoomChanged`,
         :class:`~..events.DeviceAlarmChanged`, :class:`~..events.LockStateChanged`,
         :class:`~..events.GarageDoorChanged`,
-        :class:`~..events.DetectedEventsCounted` and :class:`~..events.RecordedEventsCounted`);
+        :class:`~..events.DetectedEventsCounted`, :class:`~..events.RecordedEventsCounted`,
+        :class:`~..events.MotionActivity`);
         returns the unsubscribe callable."""
         unsubscribes = (self.session.subscribe(callback), self._bus.subscribe(callback))
 
@@ -1958,7 +2004,14 @@ class Station:
         state = self.state
         if state is None:
             return
-        self._activity.observe(state)
+        pir_report_times = {
+            channel: stamp
+            for channel in state.devices
+            if self.session.param_origins.get((channel, PARAM_PIR_EVENT_MS))
+            is not ParamOrigin.LOCAL_WRITE
+            and (stamp := self.session.param_time((channel, PARAM_PIR_EVENT_MS))) is not None
+        }
+        self._activity.observe(state, pir_report_times=pir_report_times)
         if state == self._emitted_state:
             return
         self._emitted_state = state
@@ -2150,9 +2203,10 @@ class Station:
         name) emits :class:`~..events.StationStateChanged` once the station has a state;
         another firmware or second firmware in the record also emits
         :class:`~..events.DevicesChanged` naming this station in ``firmware``.
-        Only this station's own entry counts (a hub's paired devices report through the hub,
-        :meth:`update_sub_devices` takes their records); an entry of another serial changes
-        nothing.
+        Only this station's own entry counts (an entry of another serial changes nothing).
+        Paired devices normally report through the hub; after taking their records with
+        :meth:`update_sub_devices`, also admit their declared last-motion timestamps from
+        the device list, without merging their other cloud parameters.
 
         The record also sets the session's
         :attr:`~..p2p.session.StationSession.command_channel` (:func:`~.base.command_channel`).
@@ -2184,8 +2238,52 @@ class Station:
                 dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
             )
         self._on_dump_complete()
+        news += self._apply_paired_motion_reports(now)
         if refirmed:
             self._bus.emit(DevicesChanged(station_sn=self.serial, firmware=(self.serial,)))
+        return news
+
+    def _apply_paired_motion_reports(self, observed_at: float) -> int:
+        """File the paired sensors' reported last-motion times from this device list.
+
+        The occurrence timestamp itself orders these reports: a cloud copy can carry a
+        later occurrence even when its update_time predates a local read, or is absent.
+        Use the list's observation time as the freshness stamp for this parameter only,
+        so a fresh report can establish a new baseline after a reconnect. Do not replace
+        a usable held timestamp with an older or invalid one. The normal dump observer
+        deduplicates advances from every origin; no other child parameters are merged.
+        """
+        news = 0
+        by_channel = self._cloud_by_channel()
+        for child in self.sub_devices:
+            channel = child.channel
+            if (
+                channel is None
+                or channel == STATION_CHANNEL
+                or by_channel.get(channel) is not child
+                or self.motion_activity_support(child.device_sn).support is Support.UNKNOWN
+            ):
+                continue
+            values = [
+                value
+                for param in child.cloud_params
+                if param.param_id == PARAM_PIR_EVENT_MS
+                and (value := _epoch_ms_or_none(param.value)) is not None
+            ]
+            if not values:
+                continue
+            current = max(values)
+            key = (channel, PARAM_PIR_EVENT_MS)
+            held = _epoch_ms_or_none(self.session.params.get(key))
+            if held is not None and current < held:
+                continue
+            # A repeated fresh value may be the first reading after reconnect, but
+            # is not news and cannot emit another activity event.
+            accepted = self.session.ingest_cloud_params(
+                channel, [(PARAM_PIR_EVENT_MS, str(current), observed_at)]
+            )
+            if current != held:
+                news += accepted
         return news
 
     @property
@@ -2939,7 +3037,9 @@ class Station:
         not apply to it, and ``preset`` raises :class:`~..exceptions.UnsupportedError`.
         It opens after a live call a live image opened for itself on that camera ends,
         or raises :class:`~..exceptions.DeviceTimeoutError` when that call outlasts
-        :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`).
+        :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`), which also counts the
+        close of that call's connection (a TURN allocation on an unreachable TURN server
+        can take 30 s and more to close).
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
@@ -3127,8 +3227,26 @@ class Station:
         """Whether the eufy app reaches ``device_sn`` (this station or a device paired to
         it) over WebRTC rather than P2P (:func:`~..devices.webrtc.app_uses_webrtc`, from
         the thing descriptions, the serials and the firmware of this station and its
-        devices). The library has no WebRTC transport: it sends no live open there."""
+        devices). That is the app's route, not the library's: :meth:`live_route` says how
+        the library carries the device's live stream."""
         return app_uses_webrtc(device_sn, map(route_device, (self.device, *self.sub_devices)))
+
+    def live_route(self, device_sn: str) -> LiveRoute:
+        """How the library carries a live stream of ``device_sn`` here (live view,
+        ``LIVE`` image, live snapshot): :attr:`~..devices.live_open.LiveRoute.RTC_CALL` on
+        a WebRTC live call (:meth:`_rtc_route`), else
+        :attr:`~..devices.live_open.LiveRoute.P2P` on this station's session.
+        :attr:`~..devices.live_open.LiveRoute.NONE` where it opens none: a device not
+        paired here, an open the library refuses (:meth:`live_support` then says why) or a
+        session whose link carries no media (a WebRTC station link). A paired device with
+        no live stream of its own (a sensor, the station itself) reads ``P2P``, as
+        :meth:`live_support` treats a model without a recorded open: the library still
+        tries its open."""
+        if not self._is_paired(device_sn) or self._live_refusal(device_sn, rtc=True) is not None:
+            return LiveRoute.NONE
+        if self._rtc_route(device_sn) is not None:
+            return LiveRoute.RTC_CALL
+        return LiveRoute.P2P if self.session.carries_media else LiveRoute.NONE
 
     def _live_open_of(self, device_sn: str) -> LiveOpen | None:
         """The live open the library sends ``device_sn``."""
@@ -3529,6 +3647,33 @@ class Station:
         """
         await self._quick_response.async_play(device_sn, voice_id)
 
+    def motion_activity_support(self, device_sn: str) -> Evidence:
+        """Support for local motion timestamp observations. Sync, no I/O."""
+        if not self._is_paired(device_sn):
+            return Evidence(Support.UNKNOWN, _NOT_PAIRED)
+        return motion_activity_support(self._product_code(device_sn))
+
+    def motion_test_mode_support(self, device_sn: str) -> Evidence:
+        """Support for walk-test mode. Sync, no I/O."""
+        return self._motion_sensor.motion_test_mode_support(device_sn)
+
+    def motion_test_mode(self, device_sn: str) -> bool | None:
+        """Last reported walk-test state, not a live query."""
+        return self._motion_sensor.motion_test_mode(device_sn)
+
+    async def async_set_motion_test_mode(
+        self, device_sn: str, enabled: bool, *, timeout: float = 15.0
+    ) -> CommandOutcome:
+        """Enter or exit walk-test mode with fresh work-mode confirmation.
+
+        The timeout covers the send and confirmation together after the
+        motion-sensor operation lock is acquired. Neither guard mode nor
+        React to motion is a prerequisite.
+        """
+        return await self._motion_sensor.async_set_motion_test_mode(
+            device_sn, enabled, timeout=timeout
+        )
+
     def config_support(self, feature: StationFeature) -> Evidence:
         """How well the station configuration ``feature`` is supported on this station:
         :func:`~..devices.station_config_support.config_support` for its product code and
@@ -3711,10 +3856,25 @@ class Station:
         a stream to end instead. On a station whose session carries no media (a WebRTC
         station link, :attr:`~..p2p.session.StationSession.carries_media`) both forms raise
         :class:`~..exceptions.UnsupportedError` before anything is sent.
+
+        A camera streamed over a WebRTC live call (:meth:`live_route`) gives its live
+        snapshot from that call, as the eufy app's live player takes one: the keyframe a
+        ``LIVE`` :meth:`async_camera_image` returns (from the open live view, else from a
+        call opened for it), with no picture size to it; ``wait`` and the other options do
+        not apply. It is then a capture as that image is: it joins a ``LIVE`` image
+        running for the camera, emits :class:`~..events.CameraBusyChanged`, makes a PTZ
+        command or a preset capture of the camera raise
+        :class:`~..exceptions.DeviceBusyError` while it runs, and a live view asked
+        meanwhile opens after its own call ends. A cancel of the caller does not stop it:
+        it runs on up to :data:`RTC_LIVE_IMAGE_TIMEOUT`, so cap such a snapshot with that
+        bound, not a P2P snapshot's.
         """
         ch = self._media_channel(device_sn, channel)
         if recording is not None:
             return await self.session.async_trigger_frame(recording, ch, **kwargs)
+        device = self._device_on_channel(ch)
+        if device is not None and self._rtc_route(device.device_sn) is not None:
+            return (await self._rtc_capture(device, ch)).data
         stream = await self._session_live(ch, wait=wait, **kwargs)
         async with stream:
             return await _fresh_keyframe(stream)
@@ -3972,7 +4132,8 @@ class Station:
         live view of that camera: an image asked while a view opens waits for that view, and
         a view asked while the image's own call runs opens after it ends. Its frames carry
         no picture size: no ``width`` and ``height``, and ``wait`` and ``full_resolution``
-        do not apply.
+        do not apply. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
+        :class:`~..exceptions.DeviceTimeoutError` (:meth:`live_route` names the route).
 
         Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a
         source :meth:`image_sources` does not list for it (before anything is sent), and
@@ -4138,9 +4299,7 @@ class Station:
     ) -> CameraImage:
         device = self._device_on_channel(channel)
         if device is not None and self._rtc_route(device.device_sn) is not None:
-            return await self._ptz.run_capture(
-                device_sn, None, lambda: self._rtc_live_image(device, channel)
-            )
+            return await self._rtc_capture(device, channel)
 
         async def capture() -> CameraImage:
             stream = await self._session_live(channel, wait=wait)
@@ -4171,6 +4330,12 @@ class Station:
         self._refuse_live(device_sn)
         return await self._ptz.run_capture(device_sn, None, capture)
 
+    async def _rtc_capture(self, device: CloudDevice, channel: int) -> CameraImage:
+        """:meth:`_rtc_live_image` as the one capture holding ``device``."""
+        return await self._ptz.run_capture(
+            device.device_sn, None, lambda: self._rtc_live_image(device, channel)
+        )
+
     async def _rtc_live_image(self, device: CloudDevice, channel: int) -> CameraImage:
         """A live image of ``device`` from its WebRTC live call (:meth:`_rtc_route`): the
         next keyframe of the newest live view open on ``channel``, as the app takes one
@@ -4179,8 +4344,20 @@ class Station:
         leaves the image to the next choice. Without a view, a fresh keyframe of a live
         call opened for the image and ended after it, as a P2P live image is taken; a
         view asked meanwhile opens after that call (:meth:`_rtc_view`). The frames of a
-        live call carry no picture size, so the image has none."""
+        live call carry no picture size, so the image has none. The whole image takes at
+        most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
+        :class:`~..exceptions.DeviceTimeoutError`."""
+        from ..rtc.live_call import STOP_TIMEOUT  # noqa: PLC0415 - the rtc package, on use only
         from ..rtc.live_stream import RtcLiveStream  # noqa: PLC0415 - the rtc package, on use only
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + RTC_LIVE_IMAGE_TIMEOUT - STOP_TIMEOUT  # the own call's stop
+
+        def late() -> DeviceTimeoutError:
+            return DeviceTimeoutError(
+                f"no live image on channel {channel} within {RTC_LIVE_IMAGE_TIMEOUT:g}s",
+                device_sn=device.device_sn,
+            )
 
         frame: MediaFrame | None = None
         while frame is None:
@@ -4189,11 +4366,11 @@ class Station:
             ]
             if views:
                 with views[-1].keyframes() as tap:
-                    frame = await anext(tap, None)
+                    frame = await _within(deadline, anext(tap, None), late)
             elif opens := self._rtc_view_opens.get(channel):
-                await opens[0].wait()
+                await _within(deadline, opens[0].wait(), late)
             else:
-                frame = await self._rtc_own_call_keyframe(device, channel)
+                frame = await self._rtc_own_call_keyframe(device, channel, deadline, late)
         _LOGGER.debug(
             "%s: live image of %s from %s live call",
             self._log_name,
@@ -4204,14 +4381,34 @@ class Station:
             source=ImageSource.LIVE, device_sn=device.device_sn, data=frame.data, codec=frame.codec
         )
 
-    async def _rtc_own_call_keyframe(self, device: CloudDevice, channel: int) -> MediaFrame:
+    async def _rtc_own_call_keyframe(
+        self,
+        device: CloudDevice,
+        channel: int,
+        deadline: float,
+        late: Callable[[], DeviceTimeoutError],
+    ) -> MediaFrame:
         """A fresh keyframe of a live call opened on ``channel`` for a live image and ended
-        after it; a live view asked meanwhile waits for its end (:meth:`_rtc_view`)."""
+        after it; a live view asked meanwhile waits for its end (:meth:`_rtc_view`). The
+        open and the keyframe take at most :data:`RTC_IMAGE_CALL_TIMEOUT`, and end at
+        ``deadline`` (the loop's clock) with ``late()`` when it comes first; the live stop
+        follows either way."""
+        call_deadline = asyncio.get_running_loop().time() + RTC_IMAGE_CALL_TIMEOUT
+
+        def call_late() -> DeviceTimeoutError:
+            return DeviceTimeoutError(
+                f"a live image's call on channel {channel} took more than "
+                f"{RTC_IMAGE_CALL_TIMEOUT:g}s",
+                device_sn=device.device_sn,
+            )
+
+        if call_deadline < deadline:
+            deadline, late = call_deadline, call_late
         ended = self._rtc_image_calls[channel] = asyncio.Event()
         try:
-            stream = await self._rtc_open(device, channel, None)
+            stream = await _within(deadline, self._rtc_open(device, channel, None), late)
             async with stream:
-                return await _fresh_keyframe_frame(stream)
+                return await _within(deadline, _fresh_keyframe_frame(stream), late)
         finally:
             del self._rtc_image_calls[channel]
             ended.set()

@@ -18,6 +18,7 @@ from eufy_home_security.cloud.models import LoginCountry
 from eufy_home_security.exceptions import (
     CloudApiError,
     CommunicationError,
+    KeyExchangeRefusedError,
     LoginChallengeError,
     LoginLimitedError,
     NoCachedSessionError,
@@ -31,6 +32,11 @@ from .conftest import FAKE_AUTH_TOKEN, FakeMega
 
 # A body code the cloud refuses a login with, outside every typed family.
 _PLAIN_REFUSAL = 26502
+# The gateway's lapsed-key answer (HTTP 463).
+_REKEY_ANSWER = (
+    463,
+    {"code": int(const.CloudCode.NEED_NEGOTIATE_KEY), "msg": "get identity error"},
+)
 
 
 @pytest.fixture
@@ -402,25 +408,31 @@ async def test_a_storage_error_in_a_country_lookup_propagates_and_settles_nothin
 
 
 @pytest.mark.parametrize(
-    "failure",
-    [(503, {}), (200, {"code": int(const.CloudCode.MAX_LOGIN_LIMIT), "msg": "too many"})],
-    ids=["unreachable", "throttled"],
+    ("failures", "sent"),
+    [
+        ([(503, {})], ["EE"]),
+        ([(200, {"code": int(const.CloudCode.MAX_LOGIN_LIMIT), "msg": "too many"})], ["EE"]),
+        # A lapsed key identity, also to the resend under a new key exchange.
+        ([_REKEY_ANSWER, _REKEY_ANSWER], ["EE", "EE"]),
+    ],
+    ids=["unreachable", "throttled", "lapsed-key"],
 )
 async def test_a_re_login_that_does_not_get_through_keeps_the_session_and_asks_again(
     fake_mega: FakeMega,
     cache: SessionCache,
     http: aiohttp.ClientSession,
-    failure: tuple[int, dict[str, Any]],
+    failures: list[tuple[int, dict[str, Any]]],
+    sent: list[str],
 ) -> None:
     await _logged_in_by_region(fake_mega, cache, http)
     token = cache.cloud_session("eu")["auth_token"]
     fake_mega.client_country = "EE"
     fake_mega.country_regions = {"EE": "eu"}
-    fake_mega.error_bodies["login"] = [failure]
+    fake_mega.error_bodies["login"] = list(failures)
     with aioresponses() as mock:
         fake_mega.install(mock)
         await _api(http, cache).async_login()
-    assert _login_abs(fake_mega) == ["EE"]
+    assert _login_abs(fake_mega) == sent
     assert cache.cloud_session("eu")["auth_token"] == token
     assert cache.cloud_session("eu")["ab_wanted"] == "eu"  # not settled: asked again later
 
@@ -492,6 +504,24 @@ async def test_a_refused_country_login_falls_back_to_the_region_once(
         fake_mega.calls.clear()
         await _api(http, await _reloaded(store)).async_login()
     assert _login_abs(fake_mega) == []
+
+
+async def test_a_rekey_answer_to_the_region_fallback_sends_the_fallback_again(
+    fake_mega: FakeMega, cache: SessionCache, http: aiohttp.ClientSession
+) -> None:
+    """The cloud read and refused the country login: the resend under a new key exchange
+    repeats the region fallback's login only, not counted again in the budget."""
+    fake_mega.client_country = "EE"
+    fake_mega.country_regions = {"EE": "eu"}
+    fake_mega.error_bodies["login"] = [(200, {"code": _PLAIN_REFUSAL, "msg": "x"}), _REKEY_ANSWER]
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        api = _api(http, cache)
+        await api.async_login()
+    assert _login_abs(fake_mega) == ["EE", "eu", "eu"]
+    assert len(_sent(fake_mega, "validate_email")) == 2  # the check and the resend's
+    assert len(cache.recent_logins(const.LOGIN_BUDGET_WINDOW_SECONDS, "eu")) == 2
+    assert (api.session_ab("eu"), cache.cloud_session("eu")["ab_wanted"]) == ("eu", "EE")
 
 
 async def test_a_refused_country_is_not_sent_again_when_the_session_lapses(
@@ -841,13 +871,13 @@ async def test_a_typed_refusal_of_a_country_login_is_not_sent_again_with_the_reg
     """Only a plain body-code refusal falls back to the region as ``ab``."""
     fake_mega.country_regions = {"EE": "eu"}
     rekey = int(const.CloudCode.NEED_NEGOTIATE_KEY)
-    fake_mega.error_bodies["login"] = [(463, {"code": rekey, "msg": "get identity error"})]
+    fake_mega.error_bodies["login"] = [(463, {"code": rekey, "msg": "get identity error"})] * 2
     with aioresponses() as mock:
         fake_mega.install(mock)
-        with pytest.raises(CloudApiError) as caught:
+        with pytest.raises(KeyExchangeRefusedError) as caught:
             await _api(http, cache, country="EE").async_login()
     assert caught.value.code == rekey
-    assert _login_abs(fake_mega) == ["EE"]
+    assert _login_abs(fake_mega) == ["EE", "EE"]  # sent again once under a new key, same ab
 
 
 async def test_a_spent_budget_stops_the_region_fallback_of_a_refused_country_login(

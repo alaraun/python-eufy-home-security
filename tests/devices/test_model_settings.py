@@ -1427,6 +1427,35 @@ def _write_model(root: Path, settings: dict[str, object]) -> None:
     (root / "T0001.json").write_text(json.dumps(doc), encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        ({}, False),
+        ({"motion_test": True}, True),
+        ({"motion_test": False}, False),
+        ({"motion_test": 1}, None),
+        ({"motion_test": "true"}, None),
+        ({"motion_test": None}, None),
+        ({"motion_test": []}, None),
+        ({"motion_test": {}}, None),
+    ],
+)
+def test_motion_test_declaration_from_model_file(
+    data_root: Path, field: dict[str, object], expected: bool | None
+) -> None:
+    """Walk-test support is read from model data, not a hard-coded product list."""
+    _write_model(data_root, {"mode": GOOD_ENTRY})
+    path = data_root / "T0001.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc.update(field)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    if expected is None:
+        with pytest.raises(ModelDataError, match=r"T0001\.json.*motion_test is not a bool"):
+            model_settings.declares_motion_test("T0001")
+    else:
+        assert model_settings.declares_motion_test("t0001") is expected
+
+
 def test_name_and_variant_of_come_from_the_file(data_root: Path) -> None:
     _write_model(
         data_root,

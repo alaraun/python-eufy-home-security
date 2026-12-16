@@ -1796,3 +1796,24 @@ played the response.
 | 1700 receipt, preset commands | 1 | the camera is still moving; the same command succeeds once it stops **[verified, T8170]** |
 | media / download | −104 | INVALID_ACCOUNT: the owner-id gate (`AccountRejectedError`) |
 | (none) | — | silence after an ACK: wrong `account_id`, or a database query missing its paging fields |
+
+## Motion sensor walk-test operations
+
+**[Declared: eufy app command forms; reported by a contributor on T8910 fw 2.0.1.1 behind HomeBase 2]**
+
+The walk-test capability follows the model's two test actions and its
+`sensor_motion_trigger_time` property (T8910 and T90M0). The 1612
+confirmation has been reported on T8910 only.
+
+| Operation | Wire form | Confirmation |
+|---|---|---|
+| Enter walk-test | 1350 command, sub-command 1613, `mValue3=0`, payload `{"channel": channel}` | Fresh 1612 work-mode notification with `workmode: 1` |
+| Exit walk-test | ECB channel/value scalar 1610, value `0` | Fresh 1612 work-mode notification with `workmode: 0` |
+
+The frame addresses the paired sensor's channel. Walk-test operation was tested in
+Disarmed, Home and Custom modes. It does not depend on the React to motion setting.
+
+Other station families remain uncharacterised.
+
+See [parameter notifications](events.md#parameter-notifies) and
+[hardware verification](../reference/hardware-verification.md).

@@ -1913,7 +1913,7 @@ def test_has_battery_follows_the_models_thing_description() -> None:
     assert hub.has_battery(SYNTHETIC.camera_sn) is True
     assert hub.has_battery("T8425P2000000005") is False
     assert hub.has_battery("T8200P2000000006") is False
-    assert hub.has_battery(SENSOR_SN) is True
+    assert hub.has_battery(SENSOR_SN) is False
     assert hub.has_battery(_SIREN_SN) is False
     assert hub.has_battery("T9999P0000000002") is None
     assert hub.has_battery() is False
@@ -8309,3 +8309,419 @@ def test_lights_for_resolves_the_context_as_settings_for() -> None:
     (own,) = _standalone_t8170().lights_for()
     assert own.on_off_writable
     assert own.evidence.support is Support.VERIFIED
+
+
+def _motion_test_hub() -> Station:
+    serial = SYNTHETIC.homebase2_station_sn
+    sensor = dataclasses.replace(MOTION_SENSOR, station_sn=serial)
+    return _station_of(serial, 0, sub_devices=(sensor,))
+
+
+def test_motion_test_mode_support_and_state() -> None:
+    hub = _motion_test_hub()
+    assert hub.motion_test_mode_support(SENSOR_SN).support is Support.DECLARED
+    assert hub.motion_test_mode(SENSOR_SN) is None
+
+    hub.session._param_state.merge_dump(_dump_of({16: {1612: "1"}}), "read", time.time())
+    hub.session._param_state.complete_dump(None)
+    assert hub.session.params[(16, 1612)] == "1"
+    assert hub.motion_test_mode(SENSOR_SN) is None
+
+    hub.session.apply_reported_params(16, {1612: "1"})
+    assert hub.motion_test_mode(SENSOR_SN) is True
+
+    hub.session.apply_reported_params(16, {1612: "0"})
+    assert hub.motion_test_mode(SENSOR_SN) is False
+
+    assert hub.motion_test_mode_support(SYNTHETIC.camera_sn).support is Support.UNKNOWN
+    assert _hub_with(MOTION_SENSOR).motion_test_mode_support(SENSOR_SN).support is Support.DECLARED
+
+    missing = _hub_with(dataclasses.replace(MOTION_SENSOR, channel=None))
+    evidence = missing.motion_test_mode_support(SENSOR_SN)
+    assert evidence.support is Support.UNKNOWN
+    assert "no channel" in evidence.source
+    assert missing.motion_test_mode(SENSOR_SN) is None
+
+
+def test_paired_motion_activity_cloud_report_selection() -> None:
+    """Use the newest usable report; repeating it is not news."""
+    sensor = dataclasses.replace(
+        MOTION_SENSOR,
+        raw={
+            "params": [
+                {"param_type": 1605, "param_value": str(NOW_MS + 5000)},
+                {"param_type": 1605, "param_value": "0"},
+                {"param_type": 1605, "param_value": str(NOW_MS + 10000)},
+                {"param_type": 1605, "param_value": str(NOW_MS)},
+            ],
+        },
+    )
+    hub = _hub_with(sensor)
+    hub.session.apply_reported_params(255, {1216: "Synthetic HomeBase"})
+    assert hub.apply_cloud_device(hub.device) == 1
+    assert hub.session.params[(16, 1605)] == str(NOW_MS + 10000)
+
+    assert hub.apply_cloud_device(hub.device) == 0
+    assert hub.session.params[(16, 1605)] == str(NOW_MS + 10000)
+
+
+def test_paired_motion_activity_cloud_report_duplicate_channel() -> None:
+    """Do not merge PIR reports when the device's channel is ambiguous."""
+    sensor = dataclasses.replace(
+        MOTION_SENSOR,
+        raw={
+            "params": [
+                {"param_type": 1605, "param_value": str(NOW_MS)},
+            ]
+        },
+    )
+    duplicate = dataclasses.replace(
+        sensor,
+        device_sn="T8910P0000000036",
+        raw={
+            "params": [
+                {"param_type": 1605, "param_value": str(NOW_MS + 5000)},
+            ]
+        },
+    )
+    hub = _hub_with(sensor, duplicate)
+    hub.session.apply_reported_params(255, {1216: "Synthetic HomeBase"})
+
+    assert hub.apply_cloud_device(hub.device) == 0
+    assert (16, 1605) not in hub.session.params
+
+
+@pytest.mark.parametrize("guard_mode", [None, GuardMode.DISARMED, GuardMode.HOME])
+async def test_motion_test_mode_enter_and_exit(
+    monkeypatch: pytest.MonkeyPatch, guard_mode: GuardMode | None
+) -> None:
+    hub = _motion_test_hub()
+    if guard_mode is not None:
+        hub.session.note_guard_mode(guard_mode)
+
+    async def read(**kwargs: Any) -> ParamDump:
+        pytest.fail("walk-test must not require a parameter read")
+
+    async def enter(command: int, **kwargs: Any) -> CommandOutcome:
+        assert command == 1613
+        assert kwargs["channel"] == 16
+        assert kwargs["value3"] == 0
+        assert kwargs["payload"] == {"channel": 16}
+        confirmation = kwargs["confirm"]()
+        hub.session.apply_reported_params(16, {1612: "1"})
+        assert confirmation.done()
+        return CommandOutcome.DELIVERED
+
+    async def leave(command: int, value: int, **kwargs: Any) -> None:
+        assert command == 1610
+        assert value == 0
+        assert kwargs["channel"] == 16
+        kwargs["before_send"]()
+        hub.session.apply_reported_params(16, {1612: "0"})
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+    assert hub.motion_test_mode(SENSOR_SN) is True
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
+    assert hub.motion_test_mode(SENSOR_SN) is False
+
+
+@pytest.mark.parametrize("other_report", [False, True])
+async def test_motion_test_mode_rejects_stale_confirmation(
+    monkeypatch: pytest.MonkeyPatch, other_report: bool
+) -> None:
+    hub = _motion_test_hub()
+    hub.session.apply_reported_params(16, {1612: "0"})
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        if other_report:
+            hub.session.apply_reported_params(17, {1612: "0"})
+
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    with pytest.raises(CommandNotAppliedError, match="fresh"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, False, timeout=0.05)
+
+
+async def test_motion_test_mode_accepts_fresh_unchanged_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+    hub.session.apply_reported_params(16, {1612: "0"})
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        await asyncio.sleep(0.001)
+        hub.session.apply_reported_params(16, {1612: "0"})
+
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
+
+
+@pytest.mark.parametrize(
+    ("raw", "volts", "low"),
+    [
+        ("30", 3.0, False),
+        ("32", 3.2, False),
+        ("26", 2.6, True),
+        ("25", None, True),
+    ],
+)
+def test_t8910_battery_voltage_state(raw: str, volts: float | None, low: bool) -> None:
+    sensor = _sub(SENSOR_SN, 10, 35)
+    device = _state_of(
+        {35: {1101: raw, 1601: str(int(low))}},
+        sub_devices=(sensor,),
+    ).devices[35]
+
+    assert device.battery is None
+    assert device.battery_voltage == volts
+    assert device.battery_voltage_raw == int(raw)
+    assert device.low_battery is low
+    assert device.params[1101] == raw
+
+
+def test_t8910_battery_voltage_support_and_logging() -> None:
+    base = _unconnected_station(host=None, local_ip=None, local_port=0)
+    sensor = _sub(SENSOR_SN, 10, 35)
+    hub = Station(base.device, base.session, sub_devices=(sensor,))
+
+    state = hub._state(_dump_of({35: {1101: "32", 1601: "0"}}))
+
+    assert hub.has_battery(SENSOR_SN) is False
+    assert hub.battery_voltage_support(SENSOR_SN).support is Support.REPORTED
+    assert state.devices[35].battery_voltage == 3.2
+    assert hub.session._param(1101, 35).describe("32") == ("battery (battery value) = 32")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_motion_test_mode_ignores_reports_before_send(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    hub = _motion_test_hub()
+    expected = str(int(enabled))
+
+    async def read(**kwargs: Any) -> ParamDump:
+        pytest.fail("walk-test must not require a parameter read")
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        # An external report arrives while our command is queued.
+        hub.session.apply_reported_params(16, {1612: expected})
+        confirmation = kwargs["confirm"]()
+        assert not confirmation.done()
+        # The command gets no subsequent work-mode report.
+        return CommandOutcome.DELIVERED
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        hub.session.apply_reported_params(16, {1612: expected})
+        kwargs["before_send"]()
+        # No work-mode report after transmission.
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    with pytest.raises(CommandNotAppliedError, match="fresh"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=0.05)
+
+
+async def test_motion_test_mode_does_not_gate_on_queued_guard_mode_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+    hub.session.note_guard_mode(GuardMode.DISARMED)
+
+    async def read(**kwargs: Any) -> ParamDump:
+        pytest.fail("walk-test must not require a parameter read")
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        hub.session.note_guard_mode(GuardMode.HOME)
+        confirmation = kwargs["confirm"]()
+        assert not confirmation.done()
+        hub.session.apply_reported_params(16, {1612: "1"})
+        assert confirmation.done()
+        return CommandOutcome.DELIVERED
+
+    monkeypatch.setattr(hub.session, "async_get_params", read)
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+
+    assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+    assert hub.motion_test_mode(SENSOR_SN) is True
+
+
+def _loopback_motion_hub(fake: FakeStation) -> Station:
+    serial = SYNTHETIC.homebase2_station_sn
+    fake.serial = serial
+    fake.static_key = static_key(serial, fake.did)
+    fake.guard_mode = 63
+    fake.params[255].update({1224: "63", 1151: "63"})
+    fake.params[16] = {1131: "1", 1607: "0", 1609: "18"}
+    fake.motion_test_channels.add(16)
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(serial, credentials, host="127.0.0.1", port=fake.discovery_port)
+    device = dataclasses.replace(STATION, device_sn=serial)
+    sensor = dataclasses.replace(MOTION_SENSOR, station_sn=serial, name="Synthetic motion sensor")
+    return Station(device, session, sub_devices=(sensor,))
+
+
+async def test_motion_test_mode_loopback(fake: FakeStation) -> None:
+    hub = _loopback_motion_hub(fake)
+    try:
+        assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+        assert hub.motion_test_mode(SENSOR_SN) is True
+
+        sent = next(obj for obj in fake.received if obj["cmd"] == 1613)
+        assert sent["mChannel"] == 16
+        assert sent["mValue3"] == 0
+        assert set(sent["payload"]) == {"channel", "transaction"}
+        assert sent["payload"]["channel"] == 16
+        assert sent["payload"]["transaction"].isdigit()
+
+        assert await hub.async_set_motion_test_mode(SENSOR_SN, False) is CommandOutcome.APPLIED
+        assert hub.motion_test_mode(SENSOR_SN) is False
+        assert (1610, 16, 0) in fake.ecb_received
+    finally:
+        await hub.async_close()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_motion_test_mode_rejects_wrong_value_and_dump_before_notify(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    hub = _motion_test_hub()
+    expected = str(int(enabled))
+    wrong = str(int(not enabled))
+
+    def wrong_reports() -> None:
+        hub.session.apply_reported_params(16, {1612: wrong})
+        hub.session._param_state.merge_dump(_dump_of({16: {1612: expected}}), "read", time.time())
+        hub.session._param_state.complete_dump(None)
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        confirmation = kwargs["confirm"]()
+        hub.session.apply_reported_params(16, {1612: wrong})
+        assert not confirmation.done()
+        hub.session._param_state.merge_dump(_dump_of({16: {1612: expected}}), "read", time.time())
+        hub.session._param_state.complete_dump(None)
+        assert not confirmation.done()
+        hub.session.apply_reported_params(16, {1612: expected})
+        assert confirmation.done()
+        return CommandOutcome.DELIVERED
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        wrong_reports()
+        # No fresh matching notification: a dump must not count.
+
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+    if enabled:
+        assert await hub.async_set_motion_test_mode(SENSOR_SN, True) is CommandOutcome.APPLIED
+    else:
+        with pytest.raises(CommandNotAppliedError, match="fresh"):
+            await hub.async_set_motion_test_mode(SENSOR_SN, False, timeout=0.05)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_motion_test_mode_rechecks_confirmed_state(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    hub = _motion_test_hub()
+    expected = str(int(enabled))
+    opposite = str(int(not enabled))
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        confirmation = kwargs["confirm"]()
+        hub.session.apply_reported_params(16, {1612: expected})
+        assert confirmation.done()
+        hub.session.apply_reported_params(16, {1612: opposite})
+        return CommandOutcome.DELIVERED
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        hub.session.apply_reported_params(16, {1612: expected})
+        hub.session.apply_reported_params(16, {1612: opposite})
+
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+
+    with pytest.raises(CommandNotAppliedError, match="no longer matches"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, enabled)
+    assert hub.motion_test_mode(SENSOR_SN) is not enabled
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("inf"), float("nan")])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_motion_test_mode_invalid_timeout(enabled: bool, timeout: float) -> None:
+    hub = _motion_test_hub()
+    with pytest.raises(ValueError, match="timeout"):
+        await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=timeout)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_motion_test_mode_timeout_bounds_send_and_confirmation(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    hub = _motion_test_hub()
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def never_returns() -> None:
+        entered.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            cancelled.set()
+
+    async def enter(*args: Any, **kwargs: Any) -> CommandOutcome:
+        kwargs["confirm"]()
+        await never_returns()
+        return CommandOutcome.DELIVERED
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        kwargs["before_send"]()
+        await never_returns()
+
+    monkeypatch.setattr(hub.session, "async_send_command", enter)
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+    # A deadline must also bound the send, even if it is still waiting for
+    # the transport or command lock. The outer deadline is a test watchdog.
+    async with asyncio.timeout(2):
+        with pytest.raises(CommandNotAppliedError, match="fresh"):
+            await hub.async_set_motion_test_mode(SENSOR_SN, enabled, timeout=0.05)
+    assert entered.is_set()
+    assert cancelled.is_set()
+
+
+async def test_motion_test_mode_send_and_confirm_share_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = _motion_test_hub()
+    delayed: asyncio.TimerHandle | None = None
+
+    async def leave(*args: Any, **kwargs: Any) -> None:
+        nonlocal delayed
+        kwargs["before_send"]()
+        await asyncio.sleep(0.06)
+        # The matching notification would arrive within a separate 0.1s
+        # confirmation timeout, but beyond the shared 0.1s deadline.
+        delayed = asyncio.get_running_loop().call_later(
+            0.06, hub.session.apply_reported_params, 16, {1612: "0"}
+        )
+
+    monkeypatch.setattr(hub.session, "async_send_ecb_scalar", leave)
+    try:
+        with pytest.raises(CommandNotAppliedError, match="fresh"):
+            await hub.async_set_motion_test_mode(SENSOR_SN, False, timeout=0.1)
+    finally:
+        if delayed is not None:
+            delayed.cancel()

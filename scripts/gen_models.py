@@ -3266,6 +3266,7 @@ def generate(
         "product_code": product_code,
         "source": joiner.source_block(td, app_version),
         "settings": merged,
+        **joiner.motion_test_block(td),
         **battery_block(product_code, handler, props, contexts[BASE], counts),
         **sd_status_block(product_code, handler, contexts, located, counts),
         **lock_block(product_code, handler, props, contexts, counts),

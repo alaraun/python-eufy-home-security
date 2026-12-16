@@ -77,6 +77,18 @@ class LiveStop(StrEnum):
     """A 1350 command object of cmd 1004 naming the camera's channel."""
 
 
+class LiveRoute(StrEnum):
+    """How the library carries a device's live stream on its station
+    (:meth:`~..station.Station.live_route`): live view, live image and live snapshot."""
+
+    P2P = "p2p"
+    """On the station's own session (its P2P link)."""
+    RTC_CALL = "rtc_call"
+    """On a WebRTC live call to the camera, beside the station's P2P link."""
+    NONE = "none"
+    """No live stream: the library sends the device no live open there."""
+
+
 SINGLE_BEHIND: Final = frozenset({ConnectType.HB2, ConnectType.HB3})
 """Stations behind which the library sends a 1700, bare 1003 or multi-camera open: on
 the station's session, with the camera's channel in the frame header."""
