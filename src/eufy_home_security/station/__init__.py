@@ -216,7 +216,7 @@ from ..p2p.messages import (
     SOUND_ALARM_SECONDS,
     record_id_day,
 )
-from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField
+from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField, action_mask
 from ..p2p.params import (
     ACTIVE_MODE_PARAM,
     GUARD_MODE_PARAM,
@@ -439,7 +439,7 @@ def _read(
     if setting._mode_table is not None:
         if raw is None and stored is not None:
             raw = stored.get(setting.read_param)
-        return report_value(raw)
+        return report_value(raw) if setting._mode_table.flags is None else action_mask(raw)
     value = setting.decode(raw, params)
     if value is None and raw is not None and not raw.lstrip("-").isdigit():
         quality = report_value(raw, params.get(VIEW_MODE_PARAM))

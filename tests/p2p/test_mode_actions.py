@@ -63,6 +63,27 @@ def test_from_params_takes_every_block_with_the_action() -> None:
     assert mode_table_from_params({0: {1239: "143"}}, GuardMode.AWAY).alarm_delays == {0: 0}
 
 
+@pytest.mark.parametrize(
+    ("reported", "mask"),
+    [("-119", 137), ("-128", 128), ("-2", 254), ("0", 0), ("255", 255), ("256", 256)],
+)
+def test_an_action_reported_as_a_signed_byte_reads_as_that_byte(reported: str, mask: int) -> None:
+    """-128..-2 is the mask's byte read as signed (137 as -119); any integer of 0 or more
+    is the mask as is."""
+    assert mode_table_from_params({0: {1225: reported}}, GuardMode.HOME).actions == {0: mask}
+
+
+def test_a_table_read_from_a_signed_action_writes_the_unsigned_mask() -> None:
+    """The unchanged table carries 137 for a device that reports -119, as the app writes it."""
+    dump = {0: {1225: "1", 1166: "0", 1171: "0"}, 1: {1225: "-119", 1166: "0", 1171: "0"}}
+    table = mode_table_from_params(dump, GuardMode.HOME)
+    assert table.request(ACCOUNT)["devices"] == [
+        {"device_channel": 1, "action": 137},
+        {"device_channel": 0, "action": 1},
+    ]
+    assert table.params() == {0: {1225: 1}, 1: {1225: 137}}
+
+
 def test_an_unchanged_table_is_the_apps_away_table() -> None:
     """The app's Away table: every device, empty count-downs at 0, sirens all 0."""
     table = mode_table_from_params(HOME_DUMP, GuardMode.AWAY)
@@ -169,8 +190,12 @@ def test_with_count_down_refusals() -> None:
 @pytest.mark.parametrize(
     ("dump", "mode", "match"),
     [
-        ({0: {1225: "x"}}, GuardMode.HOME, "not a non-negative integer"),
-        ({0: {1225: "-1"}}, GuardMode.HOME, "not a non-negative integer"),
+        ({0: {1225: "x"}}, GuardMode.HOME, "'x' for param 1225, not an action bitmask"),
+        ({0: {1225: "-1"}}, GuardMode.HOME, "'-1' for param 1225, not an action bitmask"),
+        ({0: {1225: "-129"}}, GuardMode.HOME, "'-129' for param 1225, not an action bitmask"),
+        ({0: {1225: "1.5"}}, GuardMode.HOME, "not an action bitmask"),
+        ({0: {1225: "1", 1166: "-1"}}, GuardMode.HOME, "param 1166, not a non-negative integer"),
+        ({0: {1225: "1", 1171: "-119"}}, GuardMode.HOME, "param 1171, not a non-negative integer"),
         ({0: {1225: "1"}}, GuardMode.SCHEDULE, "no action table"),
         ({0: {1225: "1"}}, GuardMode.DISARMED, "no action table"),
     ],

@@ -28,6 +28,7 @@ from ..p2p.mode_actions import (
     MODE_DELAY_CHOICES,
     MODE_TABLE_MODES,
     ModeTableField,
+    action_mask,
     mode_action_bits,
     mode_action_on,
 )
@@ -150,8 +151,9 @@ class SettingDef:
         bits no name covers (preserve those on every write). A flag of
         :data:`~..p2p.mode_actions.MODE_ACTION_INVERTED` is on while its bit is clear.
 
-        Raises ``UnsupportedError`` for a setting that is not ``FLAGS`` and
-        ``ValueError`` for a value that is not a non-negative integer.
+        ``raw`` reads as :func:`~..p2p.mode_actions.action_mask` (-119 is 137). Raises
+        ``UnsupportedError`` for a setting that is not ``FLAGS`` and ``ValueError`` for a
+        value that is no mask.
         """
         flags = self._flags()
         number = _bitmask(self.key, raw)
@@ -167,7 +169,8 @@ class SettingDef:
         kept.
 
         Raises ``UnsupportedError`` for a setting that is not ``FLAGS`` or a flag name
-        it does not name, and ``ValueError`` for a negative ``current``.
+        it does not name, and ``ValueError`` for a ``current`` that is no mask
+        (:meth:`decode_flags`).
         """
         flags = self._flags()
         if name not in flags:
@@ -257,9 +260,9 @@ def report_value(raw: str | None, view_mode: str | None = None) -> int | None:
 
 
 def _bitmask(key: str, raw: str | int) -> int:
-    number = int(raw)
-    if number < 0:
-        raise ValueError(f"{number} is not a bitmask for {key}")
+    number = action_mask(raw)
+    if number is None:
+        raise ValueError(f"{raw!r} is not a bitmask for {key}")
     return number
 
 
