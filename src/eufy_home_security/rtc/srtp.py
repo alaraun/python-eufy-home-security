@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import struct
 from collections import OrderedDict
+from enum import StrEnum
 from typing import Final, NamedTuple
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -80,22 +81,59 @@ def derive_session_keys(master_key: bytes, master_salt: bytes) -> SessionKeys:
     )
 
 
-def _header_len(packet: bytes) -> int:
-    """The RTP header's length (CSRCs and extension included). Raises
-    :class:`~..exceptions.ProtocolError` for another version or a truncated header."""
+class SrtpDrop(StrEnum):
+    """Why an SRTP packet does not open."""
+
+    SHORT = "short"
+    """Shorter than an RTP header (and the tag, on receive)."""
+    VERSION = "version"
+    """Another RTP version."""
+    EXTENSION = "extension"
+    """A header extension cut short."""
+    HEADER = "header"
+    """Shorter than its own header (CSRCs, extension)."""
+    AUTH = "auth"
+    """The tag does not verify."""
+
+
+_DROP_TEXT: Final = {
+    SrtpDrop.SHORT: "SRTP packet shorter than an RTP header",
+    SrtpDrop.VERSION: "SRTP packet of another RTP version",
+    SrtpDrop.EXTENSION: "SRTP header extension truncated",
+    SrtpDrop.HEADER: "SRTP packet shorter than its header",
+    SrtpDrop.AUTH: "SRTP packet failed authentication",
+}
+
+
+def drop_text(reason: SrtpDrop) -> str:
+    """The error text of a ``reason``."""
+    return _DROP_TEXT[reason]
+
+
+def _header(packet: bytes) -> int | SrtpDrop:
+    """The RTP header's length (CSRCs and extension included), or why it does not read."""
     if len(packet) < RTP_HEADER_LEN:
-        raise ProtocolError("SRTP packet shorter than an RTP header")
+        return SrtpDrop.SHORT
     b0 = packet[0]
     if b0 >> 6 != RTP_VERSION:
-        raise ProtocolError(f"SRTP packet of RTP version {b0 >> 6}")
+        return SrtpDrop.VERSION
     offset = RTP_HEADER_LEN + 4 * (b0 & 0x0F)
     if b0 & 0x10:
         if len(packet) < offset + 4:
-            raise ProtocolError("SRTP header extension truncated")
+            return SrtpDrop.EXTENSION
         offset += 4 + 4 * struct.unpack_from("!H", packet, offset + 2)[0]
     if offset > len(packet):
-        raise ProtocolError("SRTP packet shorter than its header")
+        return SrtpDrop.HEADER
     return offset
+
+
+def _header_len(packet: bytes) -> int:
+    """The RTP header's length (CSRCs and extension included). Raises
+    :class:`~..exceptions.ProtocolError` for another version or a truncated header."""
+    header = _header(packet)
+    if isinstance(header, SrtpDrop):
+        raise ProtocolError(drop_text(header))
+    return header
 
 
 class ReceivedPacket(NamedTuple):
@@ -173,12 +211,22 @@ class SrtpContext:
     def receive(self, packet: bytes) -> ReceivedPacket:
         """Open an SRTP ``packet``. Raises :class:`~..exceptions.ProtocolError` for a
         malformed packet or one whose tag does not verify; such a packet changes no state."""
+        opened = self.open(packet)
+        if isinstance(opened, SrtpDrop):
+            raise ProtocolError(drop_text(opened))
+        return opened
+
+    def open(self, packet: bytes) -> ReceivedPacket | SrtpDrop:
+        """:meth:`receive`, with the reason a packet does not open returned instead of
+        raised."""
         body, tag = packet[:-AUTH_TAG_LEN], packet[-AUTH_TAG_LEN:]
-        header = _header_len(body)
+        header = _header(body)
+        if isinstance(header, SrtpDrop):
+            return header
         seq, ssrc = struct.unpack_from("!H", body, 2)[0], struct.unpack_from("!I", body, 8)[0]
         roc = self._estimate_roc(ssrc, seq)
         if not hmac.compare_digest(self._tag(body, roc), tag):
-            raise ProtocolError("SRTP packet failed authentication")
+            return SrtpDrop.AUTH
         index = roc * _SEQ_MOD + seq
         newest = self._advance(ssrc, roc, seq)
         return ReceivedPacket(self._crypt(body, header, ssrc, index), newest, index)

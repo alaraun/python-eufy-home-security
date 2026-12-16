@@ -157,6 +157,30 @@ async def test_an_unanswered_stop_still_hangs_up() -> None:
     assert client.closed
 
 
+async def test_an_on_stream_that_raises_hangs_the_call_up_without_the_open() -> None:
+    device = FakeLiveDevice()
+    signaling = StubSignaling(offer())
+    closed: list[str] = []
+
+    def fail(_stream: Any) -> None:
+        raise RuntimeError("on_stream")
+
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(RuntimeError, match="on_stream"):
+                await live(
+                    device,
+                    signaling=signaling,
+                    on_stream=fail,
+                    on_closed=lambda: closed.append("x"),
+                )
+    finally:
+        await device.close()
+    assert device.commands == []
+    assert signaling.hangups == 1
+    assert closed == ["x"]
+
+
 class Wire:
     """An ICE stand-in that records what the client sends."""
 
