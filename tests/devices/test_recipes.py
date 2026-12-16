@@ -257,6 +257,25 @@ def test_the_multi_camera_open_defaults_as_the_handler_does() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("given", "sent"), [(None, -1), (0, -1), (-1, -1), (5, 5)], ids=["none", "0", "-1", "5"]
+)
+def test_the_multi_camera_open_with_a_default_view_mode_names_one(
+    given: int | None, sent: int
+) -> None:
+    player: dict[str, object] = {"userId": "u"}
+    if given is not None:
+        player["view_mode"] = given
+    payload = _nvr_payload(player, default_view_mode=True)
+    assert payload["view_mode"] == sent
+    assert "view_mode" not in _nvr_payload({"userId": "u"})
+
+
+def test_a_default_view_mode_the_player_lacks_comes_last() -> None:
+    payload = _nvr_payload({"userId": "u", "key": "k"}, default_view_mode=True)
+    assert list(payload)[-2:] == ["key", "view_mode"]
+
+
 def test_the_multi_camera_open_takes_a_page_channel_from_the_player() -> None:
     params = open_live_stream_nvr(channel=3, player={"mChannel": 21}).params
     assert params is not None

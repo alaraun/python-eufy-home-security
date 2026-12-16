@@ -67,6 +67,10 @@ def test_every_product_lists_every_connect_type() -> None:
         ("T8172", ConnectType.HB3, LiveOpen.NVR_LENS),
         ("T8172", ConnectType.HB2, LiveOpen.NVR),
         ("T8215", ConnectType.HB3, LiveOpen.NVR),
+        # the multi-camera open whose handler adds view mode -1 where the player names none
+        ("T8217", ConnectType.HB2, LiveOpen.NVR_VIEW_MODE),
+        ("T8217", ConnectType.M8025, LiveOpen.NVR_VIEW_MODE),
+        ("T8217", ConnectType.HB3, LiveOpen.NVR),
         # an open the library does not implement (the handler's own standalone open)
         ("T8172", ConnectType.SINGLE, None),
     ],
@@ -102,20 +106,41 @@ def test_the_library_sends_the_multi_camera_open_behind_a_homebase() -> None:
     assert library_live_open("T8172", ConnectType.HB3, over_webrtc=True) is None
 
 
-def test_no_multi_camera_open_behind_another_station_kind() -> None:
-    assert live_open.live_open("T8172", ConnectType.M8025) is LiveOpen.NVR
-    assert live_stop("T8172", ConnectType.M8025) is LiveStop.STATION
-    assert library_live_open("T8172", ConnectType.M8025, over_webrtc=False) is None
+@pytest.mark.parametrize(
+    ("code", "connect", "mode"),
+    [
+        ("T8400", ConnectType.M8025, LiveOpen.SINGLE_NO_EXT),
+        ("T8223", ConnectType.M8025, LiveOpen.SINGLE),
+        ("T8172", ConnectType.M8025, LiveOpen.NVR),
+        ("T8530", ConnectType.M8025, LiveOpen.BARE),
+        ("T8400", ConnectType.HB1, LiveOpen.SINGLE_NO_EXT),
+        ("T8172", ConnectType.M8021, LiveOpen.NVR),
+    ],
+)
+def test_the_library_sends_the_handlers_open_behind_any_station_kind(
+    code: str, connect: ConnectType, mode: LiveOpen
+) -> None:
+    assert live_stop(code, connect) is not None
+    assert library_live_open(code, connect, over_webrtc=False) is mode
+
+
+def test_behind_a_station_the_library_sends_every_open_whose_stop_is_recorded() -> None:
+    kinds = set()
+    for code, modes in live_open._TABLE.items():
+        for connect, mode in modes.items():
+            if connect is ConnectType.SINGLE:
+                continue
+            sent = mode in STATION_OPENS or live_stop(code, connect) is not None
+            assert library_live_open(code, connect, over_webrtc=False) is (mode if sent else None)
+            if sent and mode not in STATION_OPENS:
+                kinds.add(connect)
+    assert {ConnectType.HB1, ConnectType.HB2, ConnectType.HB3, ConnectType.M8025} <= kinds
 
 
 def test_no_1700_open_behind_a_station_without_the_handlers_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(live_open, "_STOPS", {"T8600": {ConnectType.HB3: None}})
-    assert library_live_open("T8600", ConnectType.HB3, over_webrtc=False) is None
-
-
-def test_no_1700_open_behind_another_station_kind() -> None:
+    monkeypatch.setattr(live_open, "_STOPS", {"T8400": {ConnectType.M8025: None}})
     assert live_open.live_open("T8400", ConnectType.M8025) is LiveOpen.SINGLE_NO_EXT
     assert library_live_open("T8400", ConnectType.M8025, over_webrtc=False) is None
 
@@ -201,6 +226,37 @@ def test_the_generator_tells_the_station_opens_apart_by_mvalue5(
     handler = {**library[LiveOpen.STATION], "params": {**library[LiveOpen.STATION]["params"]}}
     handler["params"]["mValue5"] = value5
     assert gen.classify(handler, library) is mode
+
+
+@pytest.mark.parametrize(
+    ("view_mode", "mode"), [(None, LiveOpen.NVR), (-1, LiveOpen.NVR_VIEW_MODE), (0, None)]
+)
+def test_the_generator_tells_a_handler_that_adds_a_view_mode_apart(
+    view_mode: int | None, mode: LiveOpen | None
+) -> None:
+    gen = _generator()
+    library = gen._library_recipes(3)
+    nvr = library[LiveOpen.NVR]
+    payload = dict(nvr["params"]["payload"])
+    if view_mode is not None:
+        payload["view_mode"] = view_mode
+    handler = {**nvr, "params": {**nvr["params"], "payload": payload}}
+    assert gen.classify(handler, library) is mode
+
+
+@pytest.mark.parametrize("mode", sorted(live_open.NVR_OPENS))
+def test_each_multi_camera_open_is_built_by_its_own_rule(mode: LiveOpen) -> None:
+    player = {"userId": "u", "chn_list": '[{"cameraType":0,"sensor":1}]'}
+    params = live_open.multi_camera_open(mode, channel=3, player=player).params
+    assert params is not None
+    payload = params["payload"]
+    assert payload["camera_type"] == (1 if mode is LiveOpen.NVR_LENS else 0)
+    assert payload.get("view_mode") == (-1 if mode is LiveOpen.NVR_VIEW_MODE else None)
+
+
+def test_only_a_multi_camera_open_is_built_with_the_view() -> None:
+    with pytest.raises(UnsupportedError, match="single"):
+        live_open.multi_camera_open(LiveOpen.SINGLE, channel=3, player={})
 
 
 def test_the_generator_classifies_bare_1003_crypto_key() -> None:

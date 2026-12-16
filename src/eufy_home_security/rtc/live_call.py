@@ -36,14 +36,13 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, cast
 
 from .._logging import redact_serial
-from ..devices.live_open import NVR_OPENS, LiveOpen, LiveStop
+from ..devices.live_open import NVR_OPENS, LiveOpen, LiveStop, multi_camera_open
 from ..devices.live_view import LiveView, rtc_player_input
 from ..devices.recipes import (
     LIVE_OPEN_TIMEOUT,
     Recipe,
     close_live_stream,
     close_live_stream_station,
-    open_live_stream_nvr,
     open_live_stream_single,
 )
 from ..devices.rtc_routes import RtcCommandRoute
@@ -149,10 +148,10 @@ def rtc_open_command(
         return LiveCommand(single.cmd, single.plaintext(channel), route_of(single), numbered=True)
     if mode not in NVR_OPENS:
         raise UnsupportedError(f"the {mode.value} live open is not sent over WebRTC")
-    recipe = open_live_stream_nvr(
+    recipe = multi_camera_open(
+        mode,
         channel=channel,
         player=rtc_player_input(account_id=account_id, view=view, msg_id=msg_id),
-        camera_type_from_lens=mode is LiveOpen.NVR_LENS,
     )
     body = json.dumps(dict(recipe.params or {}), separators=(",", ":")).encode()
     return LiveCommand(FrameType.CMD_TRANSFER, body, route_of(recipe))

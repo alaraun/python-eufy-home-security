@@ -348,6 +348,23 @@ async def test_a_multi_camera_open_behind_a_homebase2_carries_no_view_and_stops_
         await session.async_close()
 
 
+async def test_a_multi_camera_open_with_the_default_view_mode_names_it_behind_a_homebase2(
+    hb2: FakeStation,
+) -> None:
+    session = _session(hb2)
+    try:
+        stream = await session.async_open_live(
+            CAMERA, live_open=LiveOpen.NVR_VIEW_MODE, live_stop=LiveStop.BARE
+        )
+        await _frames(stream, 1)
+        (payload,) = hb2.live_open_payloads
+        assert payload["view_mode"] == -1
+        assert payload["chn_list"] == []
+        assert "extValue" not in payload
+    finally:
+        await session.async_close()
+
+
 async def test_a_multi_camera_open_behind_a_homebase3_stops_bare_when_its_handler_does(
     hb3: FakeStation,
 ) -> None:

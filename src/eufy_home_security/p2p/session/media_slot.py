@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from ..._logging import LogThrottle
-from ...devices.live_open import NVR_OPENS, STATION_OPENS, LiveOpen, LiveStop
+from ...devices.live_open import (
+    NVR_OPENS,
+    STATION_OPENS,
+    LiveOpen,
+    LiveStop,
+    multi_camera_open,
+)
 from ...devices.live_view import LensView, LiveView, player_input
 from ...devices.live_view import live_view as live_view_of
 from ...devices.recipes import (
@@ -22,7 +28,6 @@ from ...devices.recipes import (
     close_live_stream,
     close_live_stream_station,
     open_live_stream_bare,
-    open_live_stream_nvr,
     open_live_stream_single,
 )
 from ...events import is_station_recording_path
@@ -169,16 +174,13 @@ class MediaSlot:
             flag = 0  # subheader byte 4 (the stream id) is 0 without extValue
         if nvr:
             view = live_view or live_view_of(channel, (), LensView.MAIN)
+            nvr_open = cast(LiveOpen, live_open)
 
             def open_frame(account_id: str, key_hex: str) -> tuple[int, bytes]:
                 player = player_input(
                     account_id=account_id, key_hex=key_hex, view=view, station_fields=homebase3
                 )
-                recipe = open_live_stream_nvr(
-                    channel=channel,
-                    player=player,
-                    camera_type_from_lens=live_open is LiveOpen.NVR_LENS,
-                )
+                recipe = multi_camera_open(nvr_open, channel=channel, player=player)
                 body = json.dumps(dict(recipe.params or {}), separators=(",", ":"))
                 return FrameType.CMD_TRANSFER, body.encode()
 

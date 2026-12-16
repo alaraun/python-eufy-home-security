@@ -42,7 +42,13 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from eufy_home_security.devices.live_open import NVR_OPENS, STATION_OPENS, LiveOpen, LiveStop
+from eufy_home_security.devices.live_open import (
+    NVR_OPENS,
+    STATION_OPENS,
+    LiveOpen,
+    LiveStop,
+    multi_camera_open,
+)
 from eufy_home_security.devices.live_view import (
     Lens,
     LensView,
@@ -60,7 +66,6 @@ from eufy_home_security.devices.recipes import (
     close_live_stream,
     close_live_stream_station,
     open_live_stream_bare,
-    open_live_stream_nvr,
     open_live_stream_single,
     open_live_stream_station,
 )
@@ -176,13 +181,13 @@ def _library_recipes(channel: int) -> dict[LiveOpen, dict[str, Any]]:
     return {mode: recipe.as_handler_dict() for mode, recipe in built.items()}
 
 
+NVR_ORDER = tuple(mode for mode in LiveOpen if mode in NVR_OPENS)
+"""The multi-camera opens in the order a match is taken (their definition order: the
+plain form first)."""
+
+
 def _nvr_recipes(channel: int, player: Mapping[str, Any]) -> dict[LiveOpen, Any]:
-    return {
-        mode: open_live_stream_nvr(
-            channel=channel, player=player, camera_type_from_lens=mode is LiveOpen.NVR_LENS
-        )
-        for mode in (LiveOpen.NVR, LiveOpen.NVR_LENS)
-    }
+    return {mode: multi_camera_open(mode, channel=channel, player=player) for mode in NVR_ORDER}
 
 
 def view_inputs(channel: int, serial: str, parent: str, version: str) -> list[dict[str, Any]]:
@@ -204,7 +209,7 @@ def classify_views(
 ) -> LiveOpen | None:
     """The multi-camera open whose recipe equals the handler's for every input of
     ``players`` (:func:`view_inputs`, in that order), or None."""
-    for mode in (LiveOpen.NVR, LiveOpen.NVR_LENS):
+    for mode in NVR_ORDER:
         if all(
             classify(p2p, {mode: _nvr_recipes(channel, player)[mode].as_handler_dict()}) is mode
             for p2p, player in zip(handler_p2ps, players, strict=True)
