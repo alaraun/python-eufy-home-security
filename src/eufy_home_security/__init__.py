@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         GarageDoorState,
     )
     from .devices.lights import Light, LightBrightness, LightColorTemperature
+    from .devices.live_open import LiveRoute
     from .devices.live_view import Lens, LensReport, LensSource, LensView
     from .devices.locks import LockReading, LockState, LockStateSource
     from .devices.model_settings import (
@@ -370,6 +371,7 @@ _EXPORTS: dict[str, str] = {
     ),
     "QuickResponse": "devices.quick_response",
     **dict.fromkeys(("Lens", "LensReport", "LensSource", "LensView"), "devices.live_view"),
+    "LiveRoute": "devices.live_open",
     **dict.fromkeys(
         (
             "CODEC_CHANGE_GRACE",
@@ -726,6 +728,7 @@ __all__ = [
     "Light",
     "LightBrightness",
     "LightColorTemperature",
+    "LiveRoute",
     "LiveStream",
     "LiveStreamLimitError",
     "LockNotMovedError",

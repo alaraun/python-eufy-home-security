@@ -334,7 +334,7 @@ the integration is the device list:
   `preset_image_support`, `image_sources`, `ptz_support`, `ptz_action_support`,
   `quick_response_support`, `quick_response_list_support`, `talkback`,
   `talkback_support`, `config_support`,
-  `setting_in_use`, `app_uses_webrtc`, `lock_control`, and a paired device's
+  `setting_in_use`, `app_uses_webrtc`, `live_route`, `lock_control`, and a paired device's
   `settings_for` / `has_setting` (its per-mode settings follow the station's firmware; its
   lamps, `lights_for`, do not). A listed device no built station serves (a lock without a
   station, `served_by` `mqtt`; a device of a remote station) whose record lists another
@@ -2474,11 +2474,11 @@ open the library does not implement, or a device the eufy app streams over WebRT
 station and the firmware as well as the model: a Wi-Fi camera linked to a HomeBase is
 opened differently from the same camera on its own, the library implements only some of
 those opens, and the app streams some devices over WebRTC from a firmware on (most T8170
-units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the rule),
-which the library does not implement, except the live view of a camera behind a HomeBase 3
-or T8025 whose handler's open and stop the library builds (the T8215, the T8223/T8224
-doorbells and others; the library sends each on the WebRTC call the eufy app picks: the
-live call or the station's data call, opened beside it on the same login): with
+units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the app's
+rule), which the library does not implement, except the live view of a camera behind a
+HomeBase 3 or T8025 whose handler's open and stop the library builds (the T8215, the
+T8223/T8224 doorbells and others; the library sends each on the WebRTC call the eufy app
+picks: the live call or the station's data call, opened beside it on the same login): with
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
@@ -2486,15 +2486,34 @@ the client's close ends it, no live stop sent). Its live image (`ImageSource.LIV
 declared) is the next keyframe of the newest live view open on that camera (no second
 call), else a fresh keyframe of a live call opened for the image and ended after it, which
 wakes a battery camera as a P2P live image does; that image has no `width` or `height`. A
-live image never places a call beside a live view of that camera: an image asked while a
-view opens takes its keyframe from that view, and a view asked while an image's own call
-runs opens after that call ends (a few seconds; after 180 s at most it raises
-`DeviceTimeoutError`). Two live views of one camera still place two calls. Where the stop
-or the open rides the data call, the open places that call first and fails with its error
-(as a live call's below); closing the last stream that needs it hangs it up, and a stream
-closed after its data call ended sends no stop. That is a library bound: the close never
-places a data call, so it stays within the stop's 5 s bound; the station ends the camera's
-stream only when it drops the ended live call. A live or data call the station's signaling
+live snapshot (`async_snapshot` without `recording`) is that keyframe too, as the eufy
+app's live player takes its snapshot from the call. A live image never places a call
+beside a live view of that camera: an image asked while a view opens takes its keyframe
+from that view, and a view asked while an image's own call runs opens after that call ends
+(a few seconds; `RTC_IMAGE_CALL_WAIT`, 290 s, at most, then `DeviceTimeoutError`). The
+image's own call ends at `RTC_IMAGE_CALL_TIMEOUT` (270 s) without a keyframe, and one live
+image takes `eufy_home_security.station.RTC_LIVE_IMAGE_TIMEOUT` (540 s) at most from the
+ask to its image or `DeviceTimeoutError`, its waits for views, taps and own call together
+(also where views keep ending before their keyframe): cap a live image job with that one
+name. Unlike a P2P live snapshot, a live snapshot of such a camera is a capture as the
+`LIVE` image is: it joins a `LIVE` image running for that camera, emits
+`CameraBusyChanged`, makes PTZ commands and preset captures raise `DeviceBusyError` while
+it runs, and a caller's cancel does not stop it (a live view asked meanwhile waits for its
+own call), so cap it with `RTC_LIVE_IMAGE_TIMEOUT` too, not with a P2P snapshot's cap. A
+view's wait for an image's call and the image's own bound end once that call has closed
+its connection after the hang-up: closing a TURN allocation on an unreachable TURN server
+can take 30 s and more, which neither bound covers (the view then raises
+`DeviceTimeoutError` although the call ends later). `station.live_route(device_sn)` says
+how the library carries a device's live stream (`LiveRoute.P2P`, `RTC_CALL` on a live
+call, `NONE`); use it rather than `app_uses_webrtc`, which is the app's route. The eufy
+app runs one WebRTC live player per station (opening one releases the previous), so it
+never places two live calls to one station at once; whether a station takes more than one
+is not measured. Two live views of one camera still place two calls. Where the stop or the
+open rides the data call, the open places that call first and fails with its error (as a
+live call's below); closing the last stream that needs it hangs it up, and a stream closed
+after its data call ended sends no stop. That is a library bound: the close never places a
+data call, so it stays within the stop's 5 s bound; the station ends the camera's stream
+only when it drops the ended live call. A live or data call the station's signaling
 refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
 other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs up
 every call of that login; the next open logs the signaling in again first, at most once
