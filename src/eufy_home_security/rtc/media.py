@@ -3,9 +3,10 @@ the CALL's TURN relay and ICE candidate lines.
 
 A live view over RTC runs on one ICE connection carrying SRTP (keyed through the SDP's
 SDES line), RTP video (payload type 97 H.265, 99 H.264), FlexFEC (125) and audio (111,
-AAC in a slot the SDP labels Opus). Commands travel as RTCP APP packets on the same
-connection (:mod:`.rtcp_channel`) or over the data channel (:mod:`.data_channel`).
-Declared (eufy app); no media has been received from a device yet.
+AAC in a slot the SDP labels Opus), and the station's stream heartbeat (44). Commands
+travel as RTCP APP packets on the same connection (:mod:`.rtcp_channel`) or over the
+data channel (:mod:`.data_channel`). Declared (eufy app); no media has been received
+from a device yet.
 """
 
 from __future__ import annotations

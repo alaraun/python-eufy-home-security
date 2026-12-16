@@ -4397,6 +4397,18 @@ count and where the list came from (`LensSource.STATION`, `CLOUD` or `NONE`); ot
 cameras and standalone devices have no entry. For "a multi-lens camera shows one lens",
 look there; for `state_authenticated` False on an RSA station, or unauthenticated pushes,
 at `static_key_session`.
+`rtc_live_call` (filled only by `Station.stats()`) is what the newest WebRTC live call of a camera
+behind the station received, open or ended (a call whose live open failed after its connection came
+up included), None before one: `channel` (the camera's; a call that fails before its connection, at
+the CALL or ICE step, leaves the record of the call before it, which may be another camera's),
+`media_packets`, `heartbeats` (the station's stream heartbeat, payload type 44, which is not media),
+`frames`, `dropped` by reason (`short`, `version`, `extension`, `header`, `auth`, `malformed`) and
+`groups` by payload type and SSRC arrival order (`"pt99 ssrc#1"`: `packets`, `authenticated`,
+`dropped`, `nal_headers`, `min_size`, `max_size`), the channel and counts only. For "the WebRTC live
+view decodes no keyframe", look there (the same counts are logged at INFO when each live view
+closes, with the station and the camera's channel): video packets that SRTP does not open (`auth`,
+`short`) with `nal_headers` close to their count are unprotected video; see [rtc-signaling.md §
+Receiving](../protocol/rtc-signaling.md#media-plane).
 
 ## Testing the integration
 

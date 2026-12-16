@@ -3,7 +3,7 @@
 :class:`FakeRtcMediaSender` turns Annex-B access units into the datagrams a device sends on a
 live call: RTP packets (single NAL units, or fragmentation units past the MTU), the
 parameter sets and keyframes sealed with the call's in-frame key as the device seals them,
-and SRTP under the SDP template's constant key. Feed them to
+and SRTP under the SDP template's constant key (or none, for plain RTP). Feed them to
 :class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`. The packetizer here is written
 apart from the library's depacketizers. Synthetic content only.
 """
