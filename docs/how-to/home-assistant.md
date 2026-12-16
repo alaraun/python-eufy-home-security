@@ -170,7 +170,7 @@ provides where it lives.
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
 | `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then) | on that refusal; cleared by a rescan, a later login there, or a change of the extra countries |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
-| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min) | when a login raises a verification-code challenge with a pending token; cleared by that scope's next successful login or a refused answer |
+| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer. `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
@@ -227,17 +227,28 @@ session means another login, and a lost hold-off means calling a throttled cloud
 - **Config flow, adding the account:** nothing else is running. Build an instance, log
   in, `await eufy.async_close()` (which saves), then create the entry.
 - **Login challenge:** carry `captcha_id` between flow steps, and close the instance
-  before the step shows the form. The next step builds a new instance on the same
-  store; it reloads the document, and the answer goes to the login scope that asked,
-  inside that scope's pending login (the store keeps both for 15 min). Pass `login_id`
-  only if you hold one; it is not part of the challenge. `LoginVerificationError` on
-  the answer: the code was refused and the pending login dropped; show the first step
-  again (a plain login e-mails a new code). The password stays cached. With extra countries
-  each scope logs in on its own, so an account with two-step verification answers one
-  challenge per scope: after an answer, `async_login` may raise the next scope's
-  challenge; show the form again. Two logins per scope count in that cluster's budget
-  (3 per 6 h), so the last answer can meet `LoginLimitedError`; after its
-  `retry_after`, `async_login()` asks that scope again with a new code.
+  before the step shows the form. The next step builds a new instance on the same store;
+  it reloads the document, and the answer goes to the login scope that asked: a code
+  inside that scope's pending login, a captcha answer (`async_login(captcha_id=…,
+  captcha_answer=…)`) as a login of its own under the key identity its picture was
+  fetched under (the store keeps the scope and that context for 15 min; after that the
+  answer is a new login). A wrong captcha answer raises `LoginChallengeError` again with
+  a new picture; show the form again with it. For an unreadable picture, `await
+  eufy.async_new_captcha()` returns a new `LoginCaptcha` (`captcha_id`, `captcha_image`,
+  `region`, named as on the challenge) without a login and without counting in the
+  budget. A `CloudApiError` on a captcha answer (the cloud no longer knew the picture's
+  key identity, which is dropped): call `async_new_captcha()` and show the form again
+  with that picture, so the answer goes under its identity instead of a new login
+  counted in the budget. While the scope waits for an e-mailed code,
+  `async_new_captcha()` raises that `verify_code` challenge again and fetches nothing.
+  Pass `login_id` only if you hold one; it is not part of the challenge.
+  `LoginVerificationError` on the answer: the code was refused and the pending login
+  dropped; show the first step again (a plain login e-mails a new code). The password
+  stays cached. With extra countries each scope logs in on its own, so an account with
+  two-step verification answers one challenge per scope: after an answer, `async_login`
+  may raise the next scope's challenge; show the form again. Two logins per scope count
+  in that cluster's budget (3 per 6 h), so the last answer can meet `LoginLimitedError`;
+  after its `retry_after`, `async_login()` asks that scope again with a new code.
 - **Reauth / reconfigure:** these carry a new password. If the entry is still loaded,
   unload it first. Build an instance on the store and call
   `await eufy.async_reauthenticate(password)`, then close, then
@@ -4076,7 +4087,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 
 | library error | HA response |
 |---|---|
-| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` (an `AuthenticationError`): the cloud refused the session again after one fresh login |
+| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`; `async_new_captcha()` fetches a new picture without a login). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` (an `AuthenticationError`): the cloud refused the session again after one fresh login |
 | `SessionReplacedError` | not a reauth: another app or integration logged in with this account and the cloud ended the library's session. Raise a repair issue ("give Home Assistant its own eufy account, shared from the owner"). At setup, carry on from the cache: `async_discover()` and `async_start()` need no login when the cache is warm, so local control keeps working. `raise ConfigEntryNotReady` only if `async_discover()` fails too (a cold cache). Nothing logs in again by itself, restarts included (`EufySecurity.session_replaced`); when the user confirms in the repair flow, call `async_login(force=True)` and reload the entry |
 | `LoginLimitedError` (a `RateLimitedError`) | not a reauth: the credentials are fine. Raise a repair issue ("eufy is refusing logins, retrying in …"; with `origin == "budget"` it is the library's own limit for `scope`, see below the table) and carry on from the cache as above; `raise ConfigEntryNotReady` only on a cold cache. Clear the issue on the next successful login |
 | `RateLimitedError` | `raise ConfigEntryNotReady` / `UpdateFailed`; schedule the next attempt no sooner than `err.retry_after` seconds |
