@@ -3,7 +3,7 @@
 :class:`FakeRtcMediaSender` turns Annex-B access units into the datagrams a device sends on a
 live call: RTP packets (single NAL units, or fragmentation units past the MTU), the
 parameter sets and keyframes sealed with the call's in-frame key as the device seals them,
-and SRTP under the SDP template's constant key. Feed them to
+and SRTP under the SDP template's constant key (or none, for plain RTP). Feed them to
 :class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`. The packetizer here is written
 apart from the library's depacketizers. Synthetic content only.
 """
@@ -44,6 +44,9 @@ START_SINGLE: Final = 1000
 """The 1700 live open's sub-command (its ``commandType``)."""
 STOP_LIVE: Final = 1004
 """The live stop's command id (a bare frame type, or a 1350's ``cmd``)."""
+STREAM_HEARTBEAT: Final = bytes.fromhex("80ac0000" + "00" * 8) + b"\x02" * 8
+"""The stream heartbeat a HomeBase 3 sends on a live call: plain RTP of payload type 44
+with the marker bit, sequence number, timestamp and SSRC 0, eight 0x02 bytes."""
 FIRST_SLICE: Final = 0x88
 """A slice's first byte after its NAL header when the slice begins the picture (H.264
 ``first_mb_in_slice`` 0, H.265 ``first_slice_segment_in_pic_flag`` 1)."""
@@ -132,17 +135,19 @@ class FakeRtcMediaSender:
         ssrc: int = VIDEO_SSRC,
         mtu: int = 1200,
         sequence: int = 1000,
+        srtp: bool = True,
     ) -> None:
+        """``srtp`` False sends plain RTP (no SRTP layer)."""
         self.codec = codec
         self._aead = None if key is None else AESGCM(key)
         self._iv = iv
-        self._srtp = SrtpContext.from_inline(inline)
+        self._srtp = SrtpContext.from_inline(inline) if srtp else None
         self._ssrc = ssrc
         self._mtu = mtu
         self._seq = sequence & 0xFFFF
 
     def packet(self, payload_type: int, payload: bytes, timestamp: int, *, marker: bool) -> bytes:
-        """One SRTP datagram of ``payload``; the sequence number advances."""
+        """One SRTP (or plain RTP) datagram of ``payload``; the sequence number advances."""
         header = struct.pack(
             "!BBHII",
             0x80,
@@ -152,7 +157,7 @@ class FakeRtcMediaSender:
             self._ssrc,
         )
         self._seq = (self._seq + 1) & 0xFFFF
-        return self._srtp.protect(header + payload)
+        return header + payload if self._srtp is None else self._srtp.protect(header + payload)
 
     def wire_nals(self, nals: Sequence[bytes]) -> list[bytes]:
         """The NAL units as the device sends them: each parameter set sealed on its own,

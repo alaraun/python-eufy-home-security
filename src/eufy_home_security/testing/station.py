@@ -93,7 +93,12 @@ from ..p2p.messages import (
     history_query_verb,
     string_command_number,
 )
-from ..p2p.mode_actions import CMD_SET_ALL_ACTION, applied_params
+from ..p2p.mode_actions import (
+    CMD_SET_ALL_ACTION,
+    MODE_TABLE_PARAMS,
+    ModeTableField,
+    applied_params,
+)
 from ..p2p.pppp import (
     MsgType,
     decode_drw,
@@ -710,6 +715,9 @@ class FakeStation:
     """The decrypted body of each scalar in :attr:`ecb_received`, in step."""
     mode_table_receipt_code: int = 0
     """The code a 1255 receipt carries; non-zero leaves the parameters untouched."""
+    signed_actions: bool = False
+    """Report an action mask a 1255 write sets as a signed byte where it has bit 128 and
+    fits a byte (137 as -119), as a HomeBase 2 reports one."""
     mode_table_store: dict[int, int] | None = None
     """``mode_id`` → the station param a pro-alarm station keeps that mode's table in
     (61301 Away, 61300 Home, …). With it a 1255 is stored as the base64 of its body in
@@ -1925,8 +1933,17 @@ class FakeStation:
         elif code == 0 and self.apply_settings:
             for channel, values in applied_params(obj).items():
                 block = self.params.setdefault(channel, {})
-                block.update({param: str(value) for param, value in values.items()})
+                block.update(
+                    {param: self._reported(param, value) for param, value in values.items()}
+                )
         self.send_receipt(CMD_SET_ALL_ACTION, code)
+
+    def _reported(self, param: int, value: int) -> str:
+        """``value`` as the station reports a 1255 write's ``param`` (:attr:`signed_actions`)."""
+        action = MODE_TABLE_PARAMS.get(param, (None, None))[1] is ModeTableField.ACTION
+        if self.signed_actions and action and 128 <= value < 256:
+            value -= 256
+        return str(value)
 
     def _on_config_frame(self, ftype: int, obj: dict[str, Any], plain: bytes) -> None:
         """As the app's mode-list and schedule writes are answered: a receipt of the

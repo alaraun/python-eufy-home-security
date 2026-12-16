@@ -3,9 +3,10 @@ the CALL's TURN relay and ICE candidate lines.
 
 A live view over RTC runs on one ICE connection carrying SRTP (keyed through the SDP's
 SDES line), RTP video (payload type 97 H.265, 99 H.264), FlexFEC (125) and audio (111,
-AAC in a slot the SDP labels Opus). Commands travel as RTCP APP packets on the same
-connection (:mod:`.rtcp_channel`) or over the data channel (:mod:`.data_channel`).
-Declared (eufy app); no media has been received from a device yet.
+AAC in a slot the SDP labels Opus), and the station's stream heartbeat (44). Commands
+travel as RTCP APP packets on the same connection (:mod:`.rtcp_channel`) or over the
+data channel (:mod:`.data_channel`). Declared (eufy app); no media has been received
+from a device yet.
 """
 
 from __future__ import annotations
@@ -40,6 +41,14 @@ class PayloadType(IntEnum):
     H265 = 97
     H264 = 99
     FLEXFEC = 125
+    STREAM_HEARTBEAT = 44
+    """The station's stream heartbeat, not media (declared, eufy app: its player takes
+    payload type 44 as the heartbeat; verified on a HomeBase 3: 20-byte plain RTP with the
+    marker bit, sequence number, timestamp and SSRC 0, about 3 per second)."""
+
+
+MEDIA_PAYLOAD_TYPES: Final = frozenset(PayloadType) - {PayloadType.STREAM_HEARTBEAT}
+"""The payload types that carry media."""
 
 
 class CommandRoute(IntEnum):
@@ -199,6 +208,7 @@ class _Depacketizer:
 
     OPENERS: ClassVar[frozenset[int]]
     KEY_TYPES: ClassVar[frozenset[int]]
+    SINGLE: ClassVar[range]  # the types of a single NAL unit packet
     _HEADER: ClassVar[int]  # payload header bytes (the NAL unit header's size)
     _AGGREGATE: ClassVar[int]
     _FRAGMENT: ClassVar[int]
@@ -284,6 +294,20 @@ class _Depacketizer:
         return len(payload) > cls._HEADER and bool(payload[cls._HEADER] & 0x80)
 
     @classmethod
+    def reads_as_payload_header(cls, payload: bytes) -> bool:
+        """Whether an RTP payload begins with a payload header this format takes: the
+        forbidden bit clear, a single NAL unit (``SINGLE`` types), an aggregation or a
+        fragmentation unit, and in H.265 layer 0 with a temporal id."""
+        kind = cls._nal_type(payload)
+        if kind is None or payload[0] & 0x80 or not cls._base_layer(payload):
+            return False
+        return kind in cls.SINGLE or kind in (cls._AGGREGATE, cls._FRAGMENT)
+
+    @classmethod
+    def _base_layer(cls, _payload: bytes) -> bool:
+        return True
+
+    @classmethod
     def carries_keyframe(cls, payload: bytes) -> bool:
         """Whether an RTP payload carries a keyframe slice, whole, aggregated or as a
         fragment."""
@@ -359,6 +383,7 @@ class H264Depacketizer(_Depacketizer):
     FU_A: Final = 28
     OPENERS = frozenset({7, 9})  # SPS, access unit delimiter
     KEY_TYPES = frozenset({5})  # IDR slice
+    SINGLE = range(1, 24)
     _HEADER, _AGGREGATE, _FRAGMENT, _FU_TYPE = 1, STAP_A, FU_A, 0x1F
 
     def _unpack(self, payload: bytes) -> list[bytes]:
@@ -388,6 +413,7 @@ class H265Depacketizer(_Depacketizer):
     FU: Final = 49
     OPENERS = frozenset({32, 35})  # VPS, access unit delimiter
     KEY_TYPES = frozenset(range(16, 22))  # IRAP slices
+    SINGLE = range(48)
     _HEADER, _AGGREGATE, _FRAGMENT, _FU_TYPE = 2, AP, FU, 0x3F
 
     def _unpack(self, payload: bytes) -> list[bytes]:
@@ -407,3 +433,8 @@ class H265Depacketizer(_Depacketizer):
     @classmethod
     def _nal_type(cls, nal: bytes) -> int | None:
         return (nal[0] >> 1) & 0x3F if len(nal) >= 2 else None
+
+    @classmethod
+    def _base_layer(cls, payload: bytes) -> bool:
+        """``nuh_layer_id`` 0 and ``nuh_temporal_id_plus1`` above 0."""
+        return not payload[0] & 0x01 and not payload[1] >> 3 and bool(payload[1] & 0x07)

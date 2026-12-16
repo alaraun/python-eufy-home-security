@@ -162,6 +162,18 @@ does: a motion sensor set to ignore motion loses its notification and HomeBase a
 Turning the flag back on restores nothing."""
 
 
+def action_mask(raw: object) -> int | None:
+    """A reported action bitmask (an int or its decimal text) as the mask; None when it is
+    not one. An integer of 0 or more is the mask as is. -128..-2 is the mask's byte read as
+    signed (reported on a HomeBase 2: 137 as -119) and reads as that byte. -1, which the
+    eufy app reads as no value, is no mask, nor is anything else (below -128, not an
+    integer)."""
+    value = json_int(raw)
+    if value is None or value == -1 or value < -128:
+        return None
+    return value + 256 if value < 0 else value
+
+
 def mode_action_on(flag: str, mask: int) -> bool:
     """Whether action ``flag`` is on in ``mask``: its bit set, or clear for a flag of
     :data:`MODE_ACTION_INVERTED`. ``KeyError`` for a name :data:`ACTION_FLAGS` lacks."""
@@ -409,17 +421,35 @@ class ModeTable:
         )
 
 
-def _param_int(params: Mapping[int, str | None], param: int, channel: int) -> int | None:
+def _param_int(
+    params: Mapping[int, str | None], param: int, channel: int, *, mask: bool = False
+) -> int | None:
+    """``param``'s value on ``channel``: an action ``mask`` (:func:`action_mask`), else a
+    non-negative integer; None when unreported, ``UnsupportedError`` when it is neither."""
     raw = params.get(param)
     if raw is None:
         return None
-    value = json_int(raw)
-    if value is None or value < 0:
+    if mask:
+        value = action_mask(raw)
+        expected = "an action bitmask"
+    else:
+        value = json_int(raw)
+        value = None if value is None or value < 0 else value
+        expected = "a non-negative integer"
+    if value is None:
         raise UnsupportedError(
-            f"channel {channel} reports {raw!r} for param {param}, not a non-negative integer; "
+            f"channel {channel} reports {raw!r} for param {param}, not {expected}; "
             "refusing to write a mode table built on it"
         )
     return value
+
+
+def table_param_value(param: int, raw: object) -> int | None:
+    """A reported value of ``param`` (None: unreported) as a table holds it: a mode table's
+    action as :func:`action_mask`, any other value as its integer; None when it is not one."""
+    if MODE_TABLE_PARAMS.get(param, (None, None))[1] is ModeTableField.ACTION:
+        return action_mask(raw)
+    return json_int(raw)
 
 
 def mode_table_from_params(
@@ -429,8 +459,9 @@ def mode_table_from_params(
 
     Every sub-device block that reports the mode's action parameter is a device of the
     table (the app leaves keypads out, and a keypad block carries none); a delay the
-    block does not report counts as 0, as the app reads it. Raises ``UnsupportedError``
-    for a mode without a table or a value that is not a non-negative integer.
+    block does not report counts as 0, as the app reads it; an action reads as
+    :func:`action_mask`. Raises ``UnsupportedError`` for a mode without a table, an action
+    that is no mask or a delay that is not a non-negative integer.
     """
     _require_mode(mode)
     action_param = FIELD_PARAMS[ModeTableField.ACTION][mode]
@@ -439,7 +470,7 @@ def mode_table_from_params(
     for channel, params in devices.items():
         if channel == STATION_CHANNEL:
             continue
-        action = _param_int(params, action_param, channel)
+        action = _param_int(params, action_param, channel, mask=True)
         if action is None:
             continue
         actions[channel] = action

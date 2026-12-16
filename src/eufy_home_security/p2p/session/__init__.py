@@ -158,7 +158,7 @@ from ..messages import (
     string_command_body,
     tone_file_payload,
 )
-from ..mode_actions import CMD_SET_ALL_ACTION, ModeTable
+from ..mode_actions import CMD_SET_ALL_ACTION, ModeTable, table_param_value
 from ..notify import decode_camera_push, stamped_accounts
 from ..param_notify import ParamNotify, decode_param_notify
 from ..params import ParamDump
@@ -1906,7 +1906,7 @@ class StationSession:
             for channel, values in sorted(expected.items()):
                 block = dump.devices.get(channel, {})
                 for param, want in sorted(values.items()):
-                    got = json_int(block[param]) if block.get(param) is not None else None
+                    got = table_param_value(param, block.get(param))
                     if got != want:
                         reported = "does not report it" if got is None else f"reports {got}"
                         label = self._param(param, channel).label

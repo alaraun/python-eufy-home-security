@@ -216,7 +216,7 @@ from ..p2p.messages import (
     SOUND_ALARM_SECONDS,
     record_id_day,
 )
-from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField
+from ..p2p.mode_actions import MODE_TABLE_PARAMS, ModeTable, ModeTableField, action_mask
 from ..p2p.params import (
     ACTIVE_MODE_PARAM,
     GUARD_MODE_PARAM,
@@ -439,7 +439,7 @@ def _read(
     if setting._mode_table is not None:
         if raw is None and stored is not None:
             raw = stored.get(setting.read_param)
-        return report_value(raw)
+        return report_value(raw) if setting._mode_table.flags is None else action_mask(raw)
     value = setting.decode(raw, params)
     if value is None and raw is not None and not raw.lstrip("-").isdigit():
         quality = report_value(raw, params.get(VIEW_MODE_PARAM))
@@ -2039,7 +2039,8 @@ class Station:
     def stats(self) -> SessionStats:
         """Health counters of this station's session, JSON-safe and identifier-free, with
         the lens list of each camera sent a layout (a HomeBase 3's multi-camera open),
-        by channel (:attr:`~..p2p.session.SessionStats.lens_lists_by_channel`)."""
+        by channel (:attr:`~..p2p.session.SessionStats.lens_lists_by_channel`), and what the
+        newest WebRTC live call received (:attr:`~..p2p.session.SessionStats.rtc_live_call`)."""
         sent = sorted(
             (
                 (d.channel, d)
@@ -2053,7 +2054,10 @@ class Station:
             for channel, device in sent
             for lenses, source in (self._lens_list(device),)
         }
-        return replace(self.session.stats(), lens_lists_by_channel=lens_lists)
+        live_call = None if self._rtc_live is None else self._rtc_live.last_call_stats()
+        return replace(
+            self.session.stats(), lens_lists_by_channel=lens_lists, rtc_live_call=live_call
+        )
 
     # ── reads ────────────────────────────────────────────────────────────────
 

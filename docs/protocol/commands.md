@@ -1092,6 +1092,16 @@ by a receipt (code 0) and no `0x0547`.
   HomeBase alarm, light) raised the camera siren (`0x04B2`), the HomeBase tone
   (`0x04B1`) and its light (`0x0578`) when it triggered in Away, while a camera at 9
   (record, notify) raised nothing. Its bit names are **[app]**.
+
+  A station can report the mask as a signed byte: on a HomeBase 2 a camera's Home action
+  was reported as -119, the byte of 137 (record, notification, light alarm) ([reported by
+  users](../reference/hardware-verification.md#reported-by-users)). The eufy app tests
+  the bits of the value as reported. The library reads -128..-2 as the unsigned byte
+  (value + 256), so it writes 137 back, and a read-back of the same byte in either form
+  confirms a write. It refuses -1, which the eufy app reads as no value, a value below
+  -128 and one that is not an integer. The app's test of a negative value also finds bit
+  256 (`BIT_PRIVACY_ON_NEW`) set, a bit no device's action flags name, which the library
+  reads clear: a byte does not carry it. Delays stay non-negative integers.
 - **Notification (8) gates the detection pushes [observed: HomeBase 3].** The bit is
   the device's Notification switch in the eufy app's mode editor **[declared: app]**.
   While a mode was in force, the station sent a device's detection pushes (the P2P
