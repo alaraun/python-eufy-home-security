@@ -223,6 +223,7 @@ if TYPE_CHECKING:
         FrameStream,
         ResizePolicy,
         StreamBroadcast,
+        TalkbackStream,
     )
     from .p2p.clip import (
         CLIP_CONTENT_TYPE,
@@ -379,6 +380,7 @@ _EXPORTS: dict[str, str] = {
             "FrameStream",
             "ResizePolicy",
             "StreamBroadcast",
+            "TalkbackStream",
         ),
         "p2p.broadcast",
     ),
@@ -842,6 +844,7 @@ __all__ = [
     "TalkbackFormat",
     "TalkbackRoute",
     "TalkbackSpeaker",
+    "TalkbackStream",
     "UnservedDevice",
     "UnsupportedConnInitError",
     "UnsupportedError",

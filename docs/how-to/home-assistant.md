@@ -2573,6 +2573,7 @@ broadcast = StreamBroadcast(
     audio=True,  # carry the camera's AAC; silence until it arrives
     standalone=station.is_standalone,  # the settle window, for on_resize="end"
     name=device_sn,  # for log messages
+    on_stream_closed=on_closed,  # optional: once per camera stream, after it closed
 )
 
 async for chunk in broadcast.subscribe():  # muxed MPEG-TS bytes
@@ -2596,7 +2597,22 @@ across all clients, a T8170 4, and a live open wakes a battery camera.
 | `resizes` | size changes the running stream followed (`on_resize="continue"`) |
 | `subscribers` | how many readers are attached |
 | `running` | whether the camera stream is open |
-| `aclose()` | stop the camera and release every subscriber |
+| `aclose()` | stop the camera and release every subscriber; returns once the stream is closed, and a caller's timeout or cancel ends only the wait (the close goes on) |
+
+**Knowing when the camera stream closed.** `on_stream_closed` (a plain callable, no
+arguments) is called once per open the broadcast made, after that open failed or was
+cancelled or its stream was closed, P2P or WebRTC alike: re-read what follows the live
+views open (`station.zoom_refusal`) there instead of wrapping the stream `open_stream`
+returns. It runs on the event loop once the stream's task has ended; `running` is False
+by then and `error` says why, unless a new subscriber already started the next stream.
+When `aclose()` or the last subscriber's leave stops the camera, it has run by the time
+that returns, also when another stop was already closing the stream. A subscribers' end
+that keeps the camera open for a reconnect (a codec change, `resize_grace`) does not
+call it; the later close does. An awaitable it returns is not awaited (the library
+closes a coroutine and logs a warning). An exception it raises is logged by the library
+and does not affect the broadcast. An `open_stream` cancelled after its own open
+succeeded (a zoom sent after the open) closes that stream itself before re-raising; the
+hook then reports the cancelled open.
 
 **Keep one broadcast per camera for the life of the config entry.** It reopens cleanly
 on the next subscriber after a stream ends, with a fresh encoder; discarding and
@@ -3610,8 +3626,9 @@ same for a standalone T8170 and for one paired to a HomeBase 3.
   live views open, with no I/O; `async_set_zoom` raises `ZoomRefusedError` (an
   `UnsupportedError`) with the same value in `err.reason`, from the same decision, so
   map the error by `err.reason`, not by its message. Ask it again on each
-  `StationStateChanged` and after each live open and close. Its values: `NO_ZOOM`
-  (`ptz_support` grades `PTZ_ZOOM` `UNKNOWN`); `DUAL_VIEW` where
+  `StationStateChanged` and after each live open and close (a broadcast's
+  `on_stream_closed` tells the close). Its values: `NO_ZOOM` (`ptz_support` grades
+  `PTZ_ZOOM` `UNKNOWN`); `DUAL_VIEW` where
   `devices.ptz.zooms_in_dual_view(product_code)` is False (the T8170, T8170E, T8180,
   T8416 and T8425) and the camera is in dual view (its `view_mode` setting);
   `UNREADABLE_VIEW_MODE` when such a camera reports a view mode the library cannot read;
@@ -3746,8 +3763,11 @@ With a subscriber already watching `broadcast`, wait for `broadcast.talkback_rea
 pass the descriptor from `Station.talkback` for that camera: a descriptor whose `target`
 is not the live stream's station serial and channel is refused.
 `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same
-operations for the raw P2P stream. The context leases one speaker on that stream's station
-session.
+operations for the raw P2P stream. The broadcast checks what its stream offers (those
+two members, the `TalkbackStream` protocol, exported from the package root), not its
+type: a stream wrapped by `open_stream` keeps talkback when the wrapper forwards both. A
+WebRTC live stream offers no speaker. The context leases one speaker on that stream's
+station session.
 
 ```python
 async with broadcast.async_talkback(talk) as speaker:

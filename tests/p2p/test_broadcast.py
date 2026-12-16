@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 
-from eufy_home_security.exceptions import StationUnreachableError
+from eufy_home_security.exceptions import StationUnreachableError, UnsupportedError
 from eufy_home_security.p2p import broadcast as broadcast_module
 from eufy_home_security.p2p.broadcast import ResizePolicy, StreamBroadcast
 from eufy_home_security.p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
@@ -611,3 +613,406 @@ async def test_a_resize_with_a_shorter_grace_keeps_the_codec_change_deadline(
     assert _ended_by_resize(broadcast), "the resize happened"
     await _until_closed(stream, 1.0)
     assert loop.time() - changed >= 0.45
+
+
+class _CloseLog:
+    """An ``on_stream_closed`` hook recording the stream and broadcast state per call."""
+
+    def __init__(self, streams: list[FakeStream]) -> None:
+        self.streams = streams
+        self.broadcast: StreamBroadcast | None = None
+        self.calls: list[tuple[bool, bool, Exception | None]] = []
+
+    def __call__(self) -> None:
+        assert self.broadcast is not None
+        closed = bool(self.streams) and self.streams[-1].closed
+        self.calls.append((closed, self.broadcast.running, self.broadcast.error))
+
+
+def _hooked(open_stream: Any, log: _CloseLog, **kwargs: Any) -> StreamBroadcast:
+    broadcast = StreamBroadcast(
+        open_stream, settle=0.0, on_stream_closed=log, name="test", **kwargs
+    )
+    log.broadcast = broadcast
+    return broadcast
+
+
+async def _calls(log: _CloseLog, count: int) -> None:
+    async with asyncio.timeout(2):
+        while len(log.calls) < count:
+            await asyncio.sleep(0.01)
+
+
+async def test_the_close_hook_runs_once_per_stream_after_the_camera_closed() -> None:
+    """Called after the stream's close, with ``running`` already False, before the last
+    subscriber's leave returns; once per open, and never without an open."""
+    streams: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        streams.append(FakeStream(settled(40), hold=True))
+        return streams[-1]
+
+    log = _CloseLog(streams)
+    broadcast = _hooked(open_stream, log)
+    await broadcast.aclose()
+    assert log.calls == [], "nothing opened, nothing to report"
+    for opened in (1, 2):
+        async with contextlib.aclosing(broadcast.subscribe()) as live:
+            assert await asyncio.wait_for(anext(live), 3)
+            assert len(log.calls) == opened - 1, "not while the camera streams"
+        assert len(streams) == opened
+        assert log.calls == [(True, False, None)] * opened
+    await broadcast.aclose()
+    assert len(log.calls) == 2, "a closed broadcast reports no stream twice"
+
+
+async def test_the_close_hook_runs_after_a_failed_open() -> None:
+    failure = StationUnreachableError("camera is asleep")
+
+    async def failing() -> FakeStream:
+        raise failure
+
+    log = _CloseLog([])
+    broadcast = _hooked(failing, log)
+    assert [chunk async for chunk in broadcast.subscribe()] == []
+    await _calls(log, 1)
+    await asyncio.sleep(0.05)
+    assert log.calls == [(False, False, failure)], "once, with the open's error to read"
+
+
+async def test_the_close_hook_runs_after_a_cancelled_open() -> None:
+    """The open is cancelled when its only viewer leaves first: no stream to close, and the
+    hook still tells the consumer the open is over."""
+    entered = asyncio.Event()
+    cancelled: list[bool] = []
+
+    async def stuck() -> FakeStream:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        raise AssertionError  # pragma: no cover
+
+    log = _CloseLog([])
+    broadcast = _hooked(stuck, log)
+    reader = asyncio.create_task(anext(broadcast.subscribe()))
+    await asyncio.wait_for(entered.wait(), 2)
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    assert cancelled == [True]
+    assert log.calls == [(False, False, None)]
+    await broadcast.aclose()
+    assert len(log.calls) == 1
+
+
+async def test_the_close_hook_waits_for_the_camera_kept_open_for_a_reconnect() -> None:
+    """A resize end with a grace ends the subscribers' stream, not the camera's: the hook
+    runs when the camera closes after the grace."""
+    stream = FakeStream(_resize_run(), hold=True)
+    log = _CloseLog([stream])
+    broadcast = _hooked(lambda: _wrap(stream), log, on_resize="end", resize_grace=0.5)
+    assert [chunk async for chunk in broadcast.subscribe()]
+    await asyncio.sleep(0.02)
+    assert broadcast.running
+    assert log.calls == [], "the camera is still open for a reconnect"
+    await _calls(log, 1)
+    assert log.calls == [(True, False, None)]
+
+
+async def test_a_raising_close_hook_is_logged_and_the_broadcast_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls = 0
+
+    def hook() -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("consumer bug")
+
+    stream = FakeStream(settled(4))
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_stream_closed=hook, name="test"
+    )
+    with caplog.at_level(logging.DEBUG):
+        assert [chunk async for chunk in broadcast.subscribe()]
+        async with asyncio.timeout(2):
+            while not calls:
+                await asyncio.sleep(0.01)
+    assert stream.closed
+    assert not broadcast.running
+    records = [r for r in caplog.records if r.exc_info and "on_stream_closed" in r.getMessage()]
+    assert [r.name for r in records] == [broadcast_module.__name__], "logged once, here"
+    assert not [r for r in caplog.records if r.name == "asyncio"]
+    stream.closed = False
+    assert [chunk async for chunk in broadcast.subscribe()], "the next viewer still streams"
+    async with asyncio.timeout(2):
+        while calls < 2:
+            await asyncio.sleep(0.01)
+
+
+class _SlowClose(FakeStream):
+    """A stream whose close takes ``delay`` seconds; ``closing`` is set when it begins."""
+
+    def __init__(self, frames: list[MediaFrame], *, delay: float, hold: bool = True) -> None:
+        super().__init__(frames, hold=hold)
+        self.delay = delay
+        self.closing = asyncio.Event()
+
+    async def aclose(self) -> None:
+        self.closing.set()
+        await asyncio.sleep(self.delay)
+        self.closed = True
+
+
+async def test_aclose_joining_the_last_leaves_close_returns_after_the_hook() -> None:
+    """``aclose`` while the last viewer's leave is still closing the camera waits for that
+    close: the hook has run when it returns."""
+    order: list[str] = []
+    stream = _SlowClose(settled(40), delay=0.2)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_stream_closed=lambda: order.append("hook")
+    )
+    live = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(live), 3)
+    leave = asyncio.create_task(live.aclose())
+    await asyncio.wait_for(stream.closing.wait(), 2)
+    await broadcast.aclose()
+    order.append("aclose returned")
+    await leave
+    assert stream.closed
+    assert order == ["hook", "aclose returned"]
+    assert not broadcast._ending, "no ended pump is kept"
+
+
+async def test_aclose_during_the_grace_expirys_close_returns_after_the_hook() -> None:
+    """``aclose`` while the camera kept open for a reconnect is closing at the grace's end
+    waits for that close: the hook has run when it returns."""
+    order: list[str] = []
+    stream = _SlowClose(_resize_run(), delay=0.2)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream),
+        settle=0.0,
+        on_resize="end",
+        resize_grace=0.05,
+        on_stream_closed=lambda: order.append("hook"),
+    )
+    assert [chunk async for chunk in broadcast.subscribe()]
+    await asyncio.wait_for(stream.closing.wait(), 2)
+    assert not order, "the grace's close is still running"
+    await broadcast.aclose()
+    order.append("aclose returned")
+    assert stream.closed
+    assert order == ["hook", "aclose returned"]
+
+
+async def test_aclose_under_a_timeout_raises_and_the_close_goes_on() -> None:
+    """A caller's timeout ends its wait for a slow close; the close and the hook still
+    complete in the background."""
+    order: list[str] = []
+    stream = _SlowClose(settled(40), delay=0.3)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_stream_closed=lambda: order.append("hook")
+    )
+    async with (
+        contextlib.aclosing(broadcast.subscribe()) as live,
+        contextlib.aclosing(broadcast.subscribe()) as other,
+    ):
+        assert await asyncio.wait_for(anext(live), 3)
+        assert await asyncio.wait_for(anext(other), 3)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await broadcast.aclose()
+        async with asyncio.timeout(1):
+            async for _ in live:  # released: ends without waiting, ``other`` is attached
+                pass
+        assert not stream.closed, "released before the close finished"
+    await _until_closed(stream, 2)
+    async with asyncio.timeout(2):
+        while not order:
+            await asyncio.sleep(0.01)
+    assert order == ["hook"]
+
+
+async def test_aclose_after_a_timed_out_aclose_waits_for_the_close() -> None:
+    """A second ``aclose`` after one that timed out (a consumer finishing the close in the
+    background) returns once the close and the hook are done."""
+    order: list[str] = []
+    stream = _SlowClose(settled(40), delay=0.3)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_stream_closed=lambda: order.append("hook")
+    )
+    async with contextlib.aclosing(broadcast.subscribe()) as live:
+        assert await asyncio.wait_for(anext(live), 3)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await broadcast.aclose()
+        await broadcast.aclose()
+        order.append("aclose returned")
+    assert stream.closed
+    assert order == ["hook", "aclose returned"]
+
+
+async def test_a_cancel_while_the_last_leave_waits_for_the_close_reaches_the_viewer() -> None:
+    """A viewer cancelled while its leave waits for a slow camera close ends cancelled
+    (the cancel is not swallowed); the close and the hook still complete."""
+    order: list[str] = []
+    stream = _SlowClose(settled(40), delay=0.3)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_stream_closed=lambda: order.append("hook")
+    )
+
+    async def viewer() -> None:
+        async with contextlib.aclosing(broadcast.subscribe()) as live:
+            async for _ in live:
+                break
+        order.append("viewer went on")
+
+    task = asyncio.create_task(viewer())
+    await asyncio.wait_for(stream.closing.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _until_closed(stream, 2)
+    async with asyncio.timeout(2):
+        while not order:
+            await asyncio.sleep(0.01)
+    assert order == ["hook"]
+
+
+async def test_a_cancel_while_the_last_capture_waits_for_the_close_reaches_the_caller() -> None:
+    """A capture cancelled while its end waits for a slow camera close ends cancelled
+    (the cancel is not swallowed); the close and the hook still complete."""
+    order: list[str] = []
+    stream = _SlowClose(settled(40), delay=0.3)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_stream_closed=lambda: order.append("hook")
+    )
+    stop = asyncio.Event()
+
+    async def write(chunk: bytes) -> None:
+        pass
+
+    async def capture() -> None:
+        await broadcast.async_capture(10.0, write, stop=stop)
+        order.append("capture went on")
+
+    task = asyncio.create_task(capture())
+    async with asyncio.timeout(3):
+        while not broadcast.header:
+            await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(stream.closing.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _until_closed(stream, 2)
+    async with asyncio.timeout(2):
+        while not order:
+            await asyncio.sleep(0.01)
+    assert order == ["hook"]
+
+
+async def test_an_async_close_hook_is_not_awaited_and_warned_about_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A hook returning a coroutine gets it closed (no never-awaited warning) and one
+    warning per broadcast, however many streams close."""
+    ran: list[int] = []
+    returned: list[Any] = []
+
+    async def body() -> None:
+        ran.append(1)  # pragma: no cover - never awaited
+
+    def hook() -> Any:
+        returned.append(body())
+        return returned[-1]
+
+    stream = FakeStream(settled(4))
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, on_stream_closed=hook)
+    with caplog.at_level(logging.DEBUG):
+        for count in (1, 2):
+            stream.closed = False
+            assert [chunk async for chunk in broadcast.subscribe()]
+            async with asyncio.timeout(2):
+                while len(returned) < count:
+                    await asyncio.sleep(0.01)
+    assert ran == []
+    assert all(coro.cr_frame is None for coro in returned), "each coroutine was closed"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.name for r in warnings] == [broadcast_module.__name__]
+    assert "on_stream_closed returned an awaitable" in warnings[0].getMessage()
+
+
+async def test_without_a_close_hook_a_stream_end_logs_nothing_about_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = FakeStream(settled(4))
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
+    with caplog.at_level(logging.DEBUG):
+        assert [chunk async for chunk in broadcast.subscribe()]
+        await asyncio.sleep(0.05)
+    assert stream.closed
+    assert not [r for r in caplog.records if "on_stream_closed" in r.getMessage()]
+
+
+class _SpeakerStream(FakeStream):
+    """A stream offering a speaker: ``talkback_ready`` and ``async_talkback``."""
+
+    talkback_ready = True
+
+    @contextlib.asynccontextmanager
+    async def async_talkback(self, talkback: object) -> AsyncIterator[object]:
+        yield ("speaker", talkback)
+
+
+class _ReadyOnly(FakeStream):
+    talkback_ready = True
+
+
+class _Forwarding:
+    """A consumer's wrapper: forwards every attribute but iteration and close."""
+
+    def __init__(self, stream: FakeStream) -> None:
+        self._stream = stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def __aiter__(self) -> AsyncIterator[MediaFrame]:
+        return self._stream.__aiter__()
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+@pytest.mark.parametrize(
+    ("make", "ready"),
+    [
+        (lambda: _SpeakerStream(settled(40), hold=True), True),
+        (lambda: _Forwarding(_SpeakerStream(settled(40), hold=True)), True),
+        (lambda: _ReadyOnly(settled(40), hold=True), False),
+        (lambda: FakeStream(settled(40), hold=True), False),
+    ],
+    ids=["speaker", "forwarded", "no-speaker", "plain"],
+)
+async def test_talkback_uses_any_stream_that_offers_a_speaker(make: Any, ready: bool) -> None:
+    """Talkback checks what the stream offers, not its type, so a wrapper forwarding the
+    speaker works."""
+    stream = make()
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
+    talk = object()
+    async with contextlib.aclosing(broadcast.subscribe()) as live:
+        assert await asyncio.wait_for(anext(live), 3)
+        assert broadcast.talkback_ready is ready
+        if ready:
+            async with broadcast.async_talkback(talk) as speaker:  # type: ignore[arg-type]
+                got: object = speaker
+                assert got == ("speaker", talk), "the stream's own speaker"
+        else:
+            with pytest.raises(UnsupportedError, match="Open the live view"):
+                async with broadcast.async_talkback(talk):  # type: ignore[arg-type]
+                    pytest.fail("talkback opened on a stream without a speaker")
+    await broadcast.aclose()
