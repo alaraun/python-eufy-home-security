@@ -29,6 +29,8 @@ from datetime import date
 from typing import Any, NamedTuple
 
 from ..devices._history_verb_data import HB3_GROUP, NO_LOCAL_EVENTS, QUERY_EVENT_LIST_CMD
+from ..devices.history_filter import native_camera_history_filter
+from ..devices.types import DeviceKind, model_for_serial
 from ..events import is_station_recording_path
 from ..exceptions import ProtocolError, UnsupportedError
 from ..models import STATION_CHANNEL, GuardMode
@@ -386,6 +388,28 @@ def history_query_verb(serial: str) -> int:
     return DB_QUERY_LOCAL_EVENTS
 
 
+def history_query_device(
+    station_sn: str, device_sn: str | None, *, sensor_list: bool = True
+) -> str | None:
+    """The device to name in a history query's ``device_info``, if any.
+
+    Only 10017 carries the field. A station with a recorded camera filter
+    (:func:`~..devices.history_filter.native_camera_history_filter`: a HomeBase 2,
+    **[reported]**) gets every device named, the library's own choice. On other 10017
+    stations only a sensor's list names the sensor, as the app's sensor screens do
+    **[declared: app]**; ``sensor_list=False`` (a lookup by reference, an image scan)
+    names none there. The caller still picks the device's rows from the answer.
+    """
+    if device_sn is None or history_query_verb(station_sn) != DB_QUERY_LOCAL_EVENTS:
+        return None
+    if native_camera_history_filter(station_sn) is not None:
+        return device_sn
+    if not sensor_list:
+        return None
+    model = model_for_serial(device_sn)
+    return device_sn if model is not None and model.kind is DeviceKind.SENSOR else None
+
+
 def lists_local_events(serial: str) -> bool:
     """Whether the app asks the station ``serial`` for its local events
     **[declared: app]**: every station but a smart safe, a smart lock without a camera, a
@@ -407,8 +431,9 @@ def local_events_query_payload(
     """The inner CMD_DATABASE (1306) object for a history list, verb
     ``DB_QUERY_LOCAL_EVENTS`` (10017), with the field set the eufy app sends for
     a station outside the HomeBase 3 group. ``device_sns`` fills ``device_info``,
-    as the app's sensor screens send it; without them the query is station-wide, as
-    for a camera, whose rows the app picks from the answer. Dates are ``YYYYMMDD``;
+    as the app's sensor screens send it (and the library for a camera on a station with a
+    recorded camera filter, :func:`history_query_device`). Without them the query is
+    station-wide. Dates are ``YYYYMMDD``;
     the app asks for one day as ``start_date`` = that day, ``end_date`` = the next,
     ``count`` 20. ``start_time`` ``"0"`` asks for the newest rows; a later page passes
     the previous page's oldest ``start_time`` as :func:`history_cursor_time` renders it.

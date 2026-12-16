@@ -17,7 +17,11 @@ from eufy_home_security.devices._history_verb_data import NO_LOCAL_EVENTS
 from eufy_home_security.devices.app_models import APP_STATIONS
 from eufy_home_security.devices.types import MODELS, DeviceKind
 from eufy_home_security.events import HistoryRecord
-from eufy_home_security.exceptions import DeviceTimeoutError, UnsupportedError
+from eufy_home_security.exceptions import (
+    DeviceTimeoutError,
+    RecordNotFoundError,
+    UnsupportedError,
+)
 from eufy_home_security.p2p.messages import HISTORY_RECORD_COUNTER, lists_local_events
 from eufy_home_security.p2p.session import StationSession
 from eufy_home_security.p2p.session import history as history_module
@@ -172,7 +176,11 @@ class _LoopErrors:
         return self.seen
 
 
-@STATIONS
+@pytest.mark.parametrize(
+    "serial",
+    ["T8021" + SYNTHETIC.station_sn[5:], HB3],
+    ids=["10017-station-wide", "10011"],
+)
 async def test_concurrent_listings_of_one_station_share_one_walk_per_day(
     serial: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -199,16 +207,382 @@ async def test_concurrent_listings_of_one_station_share_one_walk_per_day(
     assert len(pages) == one_walk * len(CAMERAS)
 
 
+async def test_hb2_native_camera_walks_are_device_specific() -> None:
+    """Different native device filters must not share a walk."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "filter"
+
+    async for session in _session(fake):
+        listed = await asyncio.gather(
+            *(session.async_list_history(*DAYS, device_sn=c) for c in CAMERAS[:2])
+        )
+
+        for camera, rows in zip(CAMERAS[:2], listed, strict=True):
+            expected = [
+                int(day) * HISTORY_RECORD_COUNTER + n
+                for day in reversed(DAYS)
+                for n in range(110, 0, -1)
+                if CAMERAS[n % len(CAMERAS)] == camera
+            ]
+            assert _ids(rows) == expected
+            assert all(row.device_sn == camera for row in rows)
+
+        assert len(fake.history_queries) == 2 * len(DAYS)
+        for camera in CAMERAS[:2]:
+            assert sum(
+                q.get("device_info") == [{"device_sn": camera}] for q in fake.history_queries
+            ) == len(DAYS)
+
+        assert session._history._walks == {}
+
+
+async def test_hb2_same_native_camera_shares_a_walk() -> None:
+    """Compatible native camera requests share pages."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "filter"
+    camera = CAMERAS[0]
+
+    async for session in _session(fake):
+        first, second = await asyncio.gather(
+            session.async_list_history(*ONE_DAY, device_sn=camera),
+            session.async_list_history(*ONE_DAY, device_sn=camera),
+        )
+        assert _ids(first) == _ids(second)
+        assert len(first) == 15
+        assert all(row.device_sn == camera for row in first)
+        assert len(fake.history_queries) == 1
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": camera}]
+        assert session._history._walks == {}
+
+
+async def test_hb2_station_wide_requests_still_share_walks() -> None:
+    """Station-wide queries may share pages despite different local filters."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "filter"
+
+    async for session in _session(fake):
+        first, second = await asyncio.gather(
+            session.async_list_history(*ONE_DAY, keep=lambda row: row.device_sn == CAMERAS[0]),
+            session.async_list_history(*ONE_DAY, keep=lambda row: row.device_sn == CAMERAS[1]),
+        )
+        assert len(first) == 15
+        assert len(second) == 16
+        assert all(row.device_sn == CAMERAS[0] for row in first)
+        assert all(row.device_sn == CAMERAS[1] for row in second)
+        assert len(fake.history_queries) == 6
+        assert all("device_info" not in q for q in fake.history_queries)
+        assert session._history._walks == {}
+
+
+async def test_hb2_fallback_is_station_scoped_and_restores_sharing() -> None:
+    """A foreign row disables native camera filtering for this session only."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+
+    async for session in _session(fake):
+        rows = await session.async_list_history(*ONE_DAY, device_sn=CAMERAS[0], count=1)
+        assert len(rows) == 1
+        assert rows[0].device_sn == CAMERAS[0]
+        assert len(fake.history_queries) == 2
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": CAMERAS[0]}]
+        assert "device_info" not in fake.history_queries[1]
+        assert fake.history_queries[1]["start_time"] == "0"
+
+        fake.history_queries.clear()
+
+        listed = await asyncio.gather(
+            *(session.async_list_history(*ONE_DAY, device_sn=c) for c in CAMERAS[:2])
+        )
+
+        assert [len(rows) for rows in listed] == [15, 16]
+        for camera, rows in zip(CAMERAS[:2], listed, strict=True):
+            assert all(row.device_sn == camera for row in rows)
+
+        assert len(fake.history_queries) == 6
+        assert all("device_info" not in q for q in fake.history_queries)
+        assert session._history._walks == {}
+
+    # A newly created session starts with the recorded capability.
+    fresh = _station(HB2)
+    fresh.local_events_device_query = "filter"
+
+    async for session in _session(fresh):
+        rows = await session.async_list_history(*ONE_DAY, device_sn=CAMERAS[0])
+        assert len(rows) == 15
+        assert len(fresh.history_queries) == 1
+        assert fresh.history_queries[0]["device_info"] == [{"device_sn": CAMERAS[0]}]
+
+
+async def test_hb2_fallback_restarts_active_walk_and_changes_next_day() -> None:
+    """Recover the current day and use the downgraded policy on older days."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+    camera = CAMERAS[0]
+
+    async for session in _session(fake):
+        rows = await session.async_list_history(*DAYS, device_sn=camera)
+        expected = [
+            int(day) * HISTORY_RECORD_COUNTER + n
+            for day in reversed(DAYS)
+            for n in range(110, 0, -1)
+            if CAMERAS[n % len(CAMERAS)] == camera
+        ]
+        assert _ids(rows) == expected
+
+        newest = [q for q in fake.history_queries if q["start_date"] == DAYS[1]]
+        older = [q for q in fake.history_queries if q["start_date"] == DAYS[0]]
+
+        assert len(newest) == 7
+        assert len(older) == 6
+        assert newest[0]["device_info"] == [{"device_sn": camera}]
+        assert newest[1]["start_time"] == "0"
+        assert all("device_info" not in q for q in newest[1:] + older)
+        assert session._history._walks == {}
+
+
+@pytest.mark.parametrize("answer", ["empty", "matching", "missing-device"])
+async def test_hb2_fallback_requires_positive_evidence(answer: str) -> None:
+    """Absence of rows or of a device identifier is not filter rejection."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+    camera = CAMERAS[0]
+    fake.rows = []
+
+    if answer != "empty":
+        fake.rows.append(
+            _row(DAY + 1, camera, "2026-10-25 12:00:01")  # hygiene: ok
+        )
+    if answer == "missing-device":
+        fake.rows.append(
+            _row(DAY + 2, "", "2026-10-25 12:00:02")  # hygiene: ok
+        )
+
+    async for session in _session(fake):
+        for _ in range(2):
+            rows = await session.async_list_history(*ONE_DAY, device_sn=camera)
+            assert len(rows) == (0 if answer == "empty" else 1)
+            assert all(row.device_sn == camera for row in rows)
+
+        assert len(fake.history_queries) == 2
+        assert all(q.get("device_info") == [{"device_sn": camera}] for q in fake.history_queries)
+
+
+async def test_hb2_fallback_is_not_triggered_by_timeout() -> None:
+    """A communication failure says nothing about native filter support."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "filter"
+    fake.history_ignored = 2
+    camera = CAMERAS[0]
+
+    async for session in _session(fake):
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_list_history(*ONE_DAY, device_sn=camera, timeout=0.2)
+
+        fake.history_queries.clear()
+        rows = await session.async_list_history(*ONE_DAY, device_sn=camera)
+
+        assert len(rows) == 15
+        assert len(fake.history_queries) == 1
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": camera}]
+
+
+async def test_hb2_fallback_does_not_disable_native_sensor_queries() -> None:
+    """The adaptive camera policy leaves existing sensor queries unchanged."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+
+    async for session in _session(fake):
+        await session.async_list_history(*ONE_DAY, device_sn=CAMERAS[0], count=1)
+
+        fake.history_queries.clear()
+        fake.local_events_device_query = "filter"
+        fake.rows = [
+            _row(DAY + 1, SENSOR, "2026-10-25 12:00:01"),  # hygiene: ok
+            _row(DAY + 2, CAMERAS[0], "2026-10-25 12:00:02"),  # hygiene: ok
+        ]
+
+        rows = await session.async_list_history(*ONE_DAY, device_sn=SENSOR)
+
+        assert _ids(rows) == [DAY + 1]
+        assert len(fake.history_queries) == 1
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": SENSOR}]
+
+
+async def test_hb2_reference_lookup_participates_in_adaptive_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reference lookups detect and respect the station's fallback policy."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+    camera = CAMERAS[0]
+    ref = RecordingRef(date(2026, 10, 25), DAY + 7, camera, started="20261025080007")
+
+    async for session in _session(fake):
+        first = await session.async_find_history_record(ref)
+        assert first.record_id == ref.record_id
+        assert first.device_sn == camera
+        assert len(fake.history_queries) == 1
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": camera}]
+
+        fake.history_queries.clear()
+
+        second = await session.async_find_history_record(ref)
+        assert second == first
+
+        rows = await session.async_list_history(*ONE_DAY, device_sn=camera, count=1)
+        assert len(rows) == 1
+        assert rows[0].device_sn == camera
+        assert len(fake.history_queries) == 2
+        assert all("device_info" not in q for q in fake.history_queries)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "native camera history filter returned" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert HB2 not in warnings[0]
+    assert camera not in warnings[0]
+
+
+@pytest.mark.parametrize("page_size", [2, 20])
+@pytest.mark.parametrize("count", [None, 3])
+async def test_hb2_fallback_recovers_missing_recordings(
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+    count: int | None,
+) -> None:
+    """A partially honoured native filter must not lose valid recordings."""
+    fake = _station(HB2)
+    camera, other = CAMERAS[:2]
+    fake.local_events_device_query = "ignore"
+
+    # Complete station inventory, independent of the query.
+    fake.rows = [
+        _row(DAY + n, sn, f"2026-10-25 08:00:{n:02d}")  # hygiene: ok
+        for n, sn in (
+            (7, camera),
+            (6, camera),
+            (5, other),
+            (4, camera),
+            (3, other),
+            (2, camera),
+            (1, other),
+        )
+    ]
+
+    original = FakeStation._answer_local_events
+
+    def partial_filter(station: FakeStation, inner: dict[str, Any]) -> None:
+        # Only selective queries suffer the simulated firmware defect.
+        if station is not fake or not inner["payload"].get("device_info"):
+            original(station, inner)
+            return
+
+        complete = station.rows
+        station.rows = [
+            row for row in complete if row["record_id"] in {DAY + n for n in (7, 6, 5, 2)}
+        ]
+        try:
+            original(station, inner)
+        finally:
+            station.rows = complete
+
+    monkeypatch.setattr(FakeStation, "_answer_local_events", partial_filter)
+
+    expected = [DAY + n for n in (7, 6, 4, 2)]
+
+    async for session in _session(fake):
+        # Establish a complete station-wide baseline.
+        baseline = await session.async_list_history(*ONE_DAY, page_size=page_size)
+        assert _ids([row for row in baseline if row.device_sn == camera]) == expected
+
+        fake.history_queries.clear()
+
+        # The selective reply omits recording 4 and includes recording 5
+        # belonging to another camera. Fallback must recover recording 4.
+        recovered = await session.async_list_history(
+            *ONE_DAY,
+            device_sn=camera,
+            page_size=page_size,
+            count=count,
+        )
+
+        assert _ids(recovered) == expected[:count]
+        assert all(row.device_sn == camera for row in recovered)
+        assert len(set(_ids(recovered))) == len(recovered)
+
+        # A new station-wide walk must restart at the newest page.
+        queries = fake.history_queries
+        assert queries[0]["device_info"] == [{"device_sn": camera}]
+
+        fallback = [i for i, query in enumerate(queries) if "device_info" not in query]
+        assert fallback
+        assert queries[fallback[0]]["start_time"] == "0"
+        assert all("device_info" not in query for query in queries[fallback[0] :])
+
+        # The downgraded policy remains active.
+        fake.history_queries.clear()
+        again = await session.async_list_history(*ONE_DAY, device_sn=camera, page_size=page_size)
+        assert _ids(again) == expected
+        assert fake.history_queries
+        assert all("device_info" not in query for query in fake.history_queries)
+        assert session._history._walks == {}
+
+
+async def test_hb2_shared_native_walk_survives_fallback() -> None:
+    """Readers recover together through a replacement station-wide walk."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+    camera = CAMERAS[0]
+
+    async for session in _session(fake):
+        short, full = await asyncio.gather(
+            session.async_list_history(*ONE_DAY, device_sn=camera, count=1),
+            session.async_list_history(*ONE_DAY, device_sn=camera),
+        )
+        assert len(full) == 15
+        assert short == full[:1]
+        assert all(row.device_sn == camera for row in full)
+        assert len(fake.history_queries) == 7
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": camera}]
+        assert fake.history_queries[1]["start_time"] == "0"
+        assert all("device_info" not in q for q in fake.history_queries[1:])
+        assert session._history._walks == {}
+
+        fake.history_queries.clear()
+        again = await session.async_list_history(*ONE_DAY, device_sn=camera)
+        assert again == full
+        assert len(fake.history_queries) == 6
+        assert all("device_info" not in q for q in fake.history_queries)
+        assert session._history._walks == {}
+
+
 @STATIONS
 async def test_listings_one_after_another_each_walk_the_days(serial: str) -> None:
     """No rows are kept between requests: a listing that starts after another one's walk
     had its first page walks the days again, as the eufy app's screens do."""
-    _, one_walk = await _alone(serial, device_sn=CAMERAS[0])
+    _, one_walk = await _alone(serial)
     fake = _station(serial)
     async for session in _session(fake):
         for camera in CAMERAS:
-            await session.async_list_history(*DAYS, device_sn=camera)
-        assert len(fake.history_queries) == one_walk * len(CAMERAS)
+            rows = await session.async_list_history(*DAYS, device_sn=camera)
+            expected = [
+                int(day) * HISTORY_RECORD_COUNTER + n
+                for day in reversed(DAYS)
+                for n in range(110, 0, -1)
+                if CAMERAS[n % len(CAMERAS)] == camera
+            ]
+            assert _ids(rows) == expected
+
+        # An ignored native filter costs one extra query per session,
+        # not one extra query per camera.
+        fallback_cost = 1 if serial == HB2 else 0
+        assert len(fake.history_queries) == one_walk * len(CAMERAS) + fallback_cost
+
+        if serial == HB2:
+            assert fake.history_queries[0]["device_info"] == [{"device_sn": CAMERAS[0]}]
+        assert all("device_info" not in q for q in fake.history_queries[fallback_cost:])
         assert session._history._walks == {}
 
 
@@ -264,7 +638,9 @@ async def test_a_failed_walk_fails_every_reader_and_the_next_request_walks_again
         async with asyncio.timeout(5):
             failed = await asyncio.gather(
                 session.async_list_history(*DAYS, timeout=0.2),
-                session.async_list_history(*DAYS, device_sn=CAMERAS[1], timeout=0.2),
+                session.async_list_history(
+                    *DAYS, keep=lambda row: row.device_sn == CAMERAS[1], timeout=0.2
+                ),
                 return_exceptions=True,
             )
         assert [type(e) for e in failed] == [DeviceTimeoutError, DeviceTimeoutError]
@@ -538,3 +914,254 @@ async def test_a_day_with_more_pages_than_the_limit_is_cut_at_the_limit(
     assert _ids(rows) == everything[:listed]
     assert len(everything) > listed
     assert "still had rows after 2 pages" in caplog.text
+
+
+async def test_hb2_fallback_recovers_omitted_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recover an exact reference omitted by a defective selective reply."""
+    fake = _station(HB2)
+    camera, other = CAMERAS[:2]
+    fake.local_events_device_query = "ignore"
+    fake.rows = [
+        _row(DAY + 4, camera, "2026-10-25 08:00:04"),  # hygiene: ok
+        _row(DAY + 3, other, "2026-10-25 08:00:03"),  # hygiene: ok
+    ]
+    ref = RecordingRef(date(2026, 10, 25), DAY + 4, camera, started="20261025080004")
+    original = FakeStation._answer_local_events
+
+    def partial(station: FakeStation, inner: dict[str, Any]) -> None:
+        complete = station.rows
+        if station is fake and inner["payload"].get("device_info"):
+            station.rows = [row for row in complete if row["device_sn"] == other]
+        try:
+            original(station, inner)
+        finally:
+            station.rows = complete
+
+    monkeypatch.setattr(FakeStation, "_answer_local_events", partial)
+
+    async for session in _session(fake):
+        found = await session.async_find_history_record(ref)
+        assert found.record_id == ref.record_id
+        assert found.device_sn == camera
+        assert len(fake.history_queries) == 2
+        assert fake.history_queries[0]["device_info"] == [{"device_sn": camera}]
+        assert "device_info" not in fake.history_queries[1]
+        assert fake.history_queries[0]["start_time"] == fake.history_queries[1]["start_time"]
+
+
+async def test_hb2_fallback_does_not_double_count_replayed_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late downgrade must not replay diagnostic callbacks for unchanged rows."""
+    fake = _station(HB2)
+    camera, other = CAMERAS[:2]
+    fake.local_events_device_query = "ignore"
+    fake.rows = [
+        _row(
+            DAY + n,
+            other if n == 3 else camera,
+            f"2026-10-25 08:00:{n:02d}",  # hygiene: ok
+        )
+        for n in range(1, 24)
+    ]
+    original = FakeStation._answer_local_events
+
+    def partial(station: FakeStation, inner: dict[str, Any]) -> None:
+        complete = station.rows
+        if station is fake and inner["payload"].get("device_info"):
+            station.rows = [row for row in complete if row["record_id"] != DAY + 2]
+        try:
+            original(station, inner)
+        finally:
+            station.rows = complete
+
+    monkeypatch.setattr(FakeStation, "_answer_local_events", partial)
+
+    inspected: list[int] = []
+
+    def inspect(row: HistoryRecord) -> bool:
+        inspected.append(row.record_id)
+        return False
+
+    async for session in _session(fake):
+        found = await session.async_scan_camera_history(ONE_DAY[0], camera, keep=inspect)
+        assert found is None
+        assert len(inspected) == 23
+        assert sorted(inspected) == [DAY + n for n in range(1, 24)]
+
+        queries = fake.history_queries
+        assert len(queries) == 4
+        assert all(q.get("device_info") == [{"device_sn": camera}] for q in queries[:2])
+        assert all("device_info" not in q for q in queries[2:])
+        assert queries[2]["start_time"] == "0"
+        assert session._history._walks == {}
+
+
+_FILTER_WARNING = "native camera history filter returned"
+
+
+def _filter_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if _FILTER_WARNING in r.getMessage()]
+
+
+async def test_hb2_an_uncatalogued_camera_is_named_and_falls_back() -> None:
+    """A serial the catalogue does not know counts as a camera: named, and dropped to
+    station-wide on another device's row."""
+    unknown = "TZZZZ" + SYNTHETIC.camera_sn[5:]
+    assert unknown[:5] not in MODELS
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+    fake.rows = [
+        _row(DAY + 3, unknown, "2026-10-25 08:00:03"),  # hygiene: ok
+        _row(DAY + 2, CAMERAS[0], "2026-10-25 08:00:02"),  # hygiene: ok
+        _row(DAY + 1, unknown, "2026-10-25 08:00:01"),  # hygiene: ok
+    ]
+
+    async for session in _session(fake):
+        rows = await session.async_list_history(*ONE_DAY, device_sn=unknown)
+        assert _ids(rows) == [DAY + 3, DAY + 1]
+        queries = fake.history_queries
+        assert len(queries) == 2
+        assert queries[0]["device_info"] == [{"device_sn": unknown}]
+        assert "device_info" not in queries[1]
+
+
+async def test_hb2_a_sensor_answer_with_other_rows_keeps_the_camera_filter(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only an answer to a query naming a camera can turn the camera filter off."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+    fake.rows = [
+        _row(DAY + 2, CAMERAS[0], "2026-10-25 08:00:02"),  # hygiene: ok
+        _row(DAY + 1, SENSOR, "2026-10-25 08:00:01"),  # hygiene: ok
+    ]
+
+    async for session in _session(fake):
+        assert _ids(await session.async_list_history(*ONE_DAY, device_sn=SENSOR)) == [DAY + 1]
+        fake.history_queries.clear()
+        fake.local_events_device_query = "filter"
+        rows = await session.async_list_history(*ONE_DAY, device_sn=CAMERAS[0])
+        assert _ids(rows) == [DAY + 2]
+        assert [q.get("device_info") for q in fake.history_queries] == [[{"device_sn": CAMERAS[0]}]]
+    assert _filter_warnings(caplog) == []
+
+
+async def test_hb2_concurrent_camera_walks_warn_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Two camera walks whose named answers both carry other devices' rows: one WARNING,
+    and each camera still gets its own rows."""
+    fake = _station(HB2)
+    fake.local_events_device_query = "ignore"
+
+    async for session in _session(fake):
+        with caplog.at_level(logging.WARNING, logger=history_module.__name__):
+            listed = await asyncio.gather(
+                *(session.async_list_history(*ONE_DAY, device_sn=c) for c in CAMERAS[:2])
+            )
+        assert [len(rows) for rows in listed] == [15, 16]
+        for camera, rows in zip(CAMERAS[:2], listed, strict=True):
+            assert all(row.device_sn == camera for row in rows)
+        named = [q for q in fake.history_queries if "device_info" in q]
+        assert len(named) == 2  # both first pages went out naming their camera
+    assert len(_filter_warnings(caplog)) == 1
+
+
+async def test_hb2_a_lookup_stops_naming_the_camera_after_a_foreign_page() -> None:
+    """A lookup by ref whose first named page carries another device's rows asks every
+    later page station-wide."""
+    fake = _station(HB2)
+    camera, other = CAMERAS[:2]
+    fake.local_events_device_query = "ignore"
+    # a full page of the other camera's rows in the ref's own second hides the ref
+    fake.rows = [
+        _row(DAY + 10 + n, other, "2026-10-25 08:00:04")  # hygiene: ok
+        for n in range(20)
+    ]
+    fake.rows.append(_row(DAY + 4, camera, "2026-10-25 08:00:04"))  # hygiene: ok
+    ref = RecordingRef(date(2026, 10, 25), DAY + 4, camera, started="20261025080004")
+
+    async for session in _session(fake):
+        with pytest.raises(RecordNotFoundError):
+            await session.async_find_history_record(ref)
+        queries = fake.history_queries
+        assert queries[0]["device_info"] == [{"device_sn": camera}]
+        assert len(queries) == 3
+        assert all("device_info" not in q for q in queries[1:])
+        assert [q["start_time"] for q in queries] == [
+            "20261025080005",
+            "20261025080005",
+            "20261025080004",
+        ]
+
+
+async def test_hb2_a_restarted_day_keeps_rows_met_on_newer_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A day walk read again station-wide still leaves out a row a newer day already
+    gave (the listing's seen ids survive the restart)."""
+    fake = _station(HB2)
+    camera, other = CAMERAS[:2]
+    fake.local_events_device_query = "ignore"
+    older = 20261024 * HISTORY_RECORD_COUNTER
+    fake.rows = [
+        _row(DAY + 2, camera, "2026-10-25 08:00:02"),  # hygiene: ok
+        _row(DAY + 1, other, "2026-10-25 08:00:01"),  # hygiene: ok
+        _row(older + 2, camera, "2026-10-24 08:00:02"),  # hygiene: ok
+        _row(older + 1, other, "2026-10-24 08:00:01"),  # hygiene: ok
+        {"record_id": 7, "device_sn": camera},  # no day: listed under every day
+    ]
+    original = FakeStation._answer_local_events
+
+    def newer_day_filtered(station: FakeStation, inner: dict[str, Any]) -> None:
+        complete = station.rows
+        payload = inner["payload"]
+        if station is fake and payload.get("device_info") and payload["start_date"] == DAYS[1]:
+            station.rows = [row for row in complete if row["device_sn"] == camera]
+        try:
+            original(station, inner)
+        finally:
+            station.rows = complete
+
+    monkeypatch.setattr(FakeStation, "_answer_local_events", newer_day_filtered)
+
+    async for session in _session(fake):
+        rows = await session.async_list_history(*DAYS, device_sn=camera)
+        assert _ids(rows) == [DAY + 2, 7, older + 2]
+        days = [(q["start_date"], "device_info" in q) for q in fake.history_queries]
+        assert days == [(DAYS[1], True), (DAYS[0], True), (DAYS[0], False)]
+
+
+async def test_hb2_a_replayed_row_with_other_fields_is_judged_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a restart, a kept/skipped decision is reused only for a row whose raw fields
+    are unchanged; a row the station-wide answer gives with other fields is asked again."""
+    fake = _station(HB2)
+    camera, other = CAMERAS[:2]
+    fake.local_events_device_query = "ignore"
+    fake.rows = [
+        _row(DAY + n, other if n == 3 else camera, f"2026-10-25 08:00:{n:02d}")  # hygiene: ok
+        for n in range(1, 24)
+    ]
+    original = FakeStation._answer_local_events
+
+    def marked(station: FakeStation, inner: dict[str, Any]) -> None:
+        complete = station.rows
+        if station is fake:
+            named = bool(inner["payload"].get("device_info"))
+            station.rows = [{**row, "mark": 0 if named else 1} for row in complete]
+        try:
+            original(station, inner)
+        finally:
+            station.rows = complete
+
+    monkeypatch.setattr(FakeStation, "_answer_local_events", marked)
+
+    async for session in _session(fake):
+        rows = await session.async_list_history(
+            *ONE_DAY, device_sn=camera, keep=lambda row: row.raw.get("mark") == 1
+        )
+        assert len(rows) == 22
+        assert all(row.device_sn == camera for row in rows)

@@ -97,8 +97,6 @@ from eufy_home_security.p2p.media import (
 from eufy_home_security.p2p.messages import (
     CMD_SET_ARMING,
     CMD_SET_DEVS_TONE_FILE,
-    DB_QUERY_HISTORY,
-    DB_QUERY_LOCAL_EVENTS,
     HISTORY_RECORD_COUNTER,
     RECEIPT_CODES,
     RECEIPT_LEN,
@@ -118,7 +116,6 @@ from eufy_home_security.p2p.session import (
     _scalar_result,
 )
 from eufy_home_security.p2p.session.core import Inbound, _receipt_error
-from eufy_home_security.p2p.session.history import _queried_device
 from eufy_home_security.p2p.session.media_stream import MediaStream
 from eufy_home_security.p2p.session.param_state import ParamOrigin
 from eufy_home_security.p2p.storage_info import CMD_SD_INFO
@@ -2041,7 +2038,12 @@ async def test_a_reference_whose_row_is_gone_raises_not_found(
     finally:
         await session.async_close()
         station.stop()
-    assert len(station.history_queries) == 1
+    foreign = any(row.get("device_sn") != ref.device_sn for row in rows)
+    assert len(station.history_queries) == (2 if foreign else 1)
+    assert station.history_queries[0]["device_info"] == [{"device_sn": ref.device_sn}]
+    if foreign:
+        assert "device_info" not in station.history_queries[1]
+        assert station.history_queries[1]["start_time"] == station.history_queries[0]["start_time"]
 
 
 @pytest.mark.parametrize(
@@ -2145,7 +2147,7 @@ async def test_a_homebase_2_row_behind_a_full_page_of_later_rows_is_found(
     )
     assert found is not None
     assert (found.record_id, found.ref) == (1000, encode_ref(_TARGET, station_sn=_HB2_SN))
-    assert cursors == asked
+    assert cursors == (asked[:1] + asked if len(asked) == 2 else asked)
 
 
 @pytest.mark.parametrize("up_to", [False, True], ids=["before-cursor", "up-to-cursor"])
@@ -2158,19 +2160,19 @@ async def test_a_homebase_2_row_behind_a_full_page_of_its_own_second_is_not_reac
     found, cursors = await _find_on_hb2(
         FakeStation(serial=_HB2_SN, local_events_up_to_cursor=up_to), rows
     )
-    assert (found, cursors) == (None, ["20260916120231", "20260916120230"])
+    assert (found, cursors) == (None, ["20260916120231", "20260916120231", "20260916120230"])
 
 
 async def test_a_homebase_2_full_page_reaching_older_rows_ends_the_lookup() -> None:
     found, cursors = await _find_on_hb2(FakeStation(serial=_HB2_SN), _crowd(900, 149, 30))
-    assert (found, cursors) == (None, ["20260916120231"])
+    assert (found, cursors) == (None, ["20260916120231", "20260916120231"])
 
 
 async def test_a_homebase_2_full_page_without_start_times_asks_from_the_rows_start() -> None:
     """A full page whose rows carry no start time shows no older row: one more page."""
     rows = [{**_timeless_row(n), "device_sn": _OTHER_CAMERA_SN} for n in range(1, 26)]
     found, cursors = await _find_on_hb2(FakeStation(serial=_HB2_SN), rows)
-    assert (found, cursors) == (None, ["20260916120231", "20260916120230"])
+    assert (found, cursors) == (None, ["20260916120231", "20260916120231", "20260916120230"])
 
 
 class _CursorIgnoringStation(FakeStation):
@@ -2184,7 +2186,7 @@ async def test_a_homebase_2_station_repeating_its_page_ends_the_lookup() -> None
     found, cursors = await _find_on_hb2(
         _CursorIgnoringStation(serial=_HB2_SN), _crowd(1100, 160, 25)
     )
-    assert (found, len(cursors)) == (None, 2)
+    assert (found, len(cursors)) == (None, 3)
 
 
 async def test_a_reference_without_a_start_is_refused_where_rows_page_by_start_time() -> None:
@@ -7585,13 +7587,18 @@ async def test_history_page_size_defaults_by_database_verb(local: bool, expected
 
 
 @pytest.mark.parametrize(
-    "serial", [LOCAL_STATION_SN, "T8410" + SYNTHETIC.station_sn[5:], SYNTHETIC.station_sn]
+    "serial",
+    [
+        LOCAL_STATION_SN,
+        "T8021" + SYNTHETIC.station_sn[5:],
+        "T8410" + SYNTHETIC.station_sn[5:],
+        SYNTHETIC.station_sn,
+    ],
 )
-async def test_a_device_s_history_is_asked_station_wide_and_picked_here(serial: str) -> None:
-    """A device's list asks the station for every device's rows of the day (no
-    ``device_info``, under either verb) and keeps the device's, as the app picks a
-    device's events; an explicit page size is sent as asked."""
-    fake = FakeStation(serial=serial, local_events_device_query="none")
+async def test_a_device_s_history_uses_the_station_s_filter_policy(serial: str) -> None:
+    """HomeBase 2 filters by device; other stations keep their station-wide queries."""
+    native = serial == LOCAL_STATION_SN
+    fake = FakeStation(serial=serial, local_events_device_query="filter" if native else "none")
     day = 20261025 * HISTORY_RECORD_COUNTER
     stamp = "2026-10-25 12:00"  # hygiene: ok
     fake.rows = [
@@ -7608,7 +7615,8 @@ async def test_a_device_s_history_is_asked_station_wide_and_picked_here(serial: 
         )
         assert [r.record_id for r in rows] == [day + 2]
         assert fake.history_queries[0]["count"] == 50
-        assert all("device_info" not in q for q in fake.history_queries)
+        expected = [{"device_sn": SYNTHETIC.camera_sn}] if native else None
+        assert all(q.get("device_info") == expected for q in fake.history_queries)
     finally:
         await session.async_close()
         fake.stop()
@@ -7617,29 +7625,6 @@ async def test_a_device_s_history_is_asked_station_wide_and_picked_here(serial: 
 #: Every catalogued sensor model (the kind whose list the app's sensor screens ask by name).
 _SENSOR_MODELS = sorted(code for code, m in MODELS.items() if m.kind is DeviceKind.SENSOR)
 assert _SENSOR_MODELS
-
-
-#: One catalogued model per kind, and the keypad, which the app files under "Sensor".
-_ONE_PER_KIND = sorted(
-    {*{m.kind: code for code, m in sorted(MODELS.items(), reverse=True)}.values(), "T8960"}
-)
-
-
-@pytest.mark.parametrize("code", _ONE_PER_KIND)
-def test_only_a_sensor_s_10017_query_names_the_device(code: str) -> None:
-    """As the eufy app's screens: a sensor's list names the sensor in ``device_info``
-    under 10017; every other kind's list (a camera, a doorbell, a lock, a keypad) is
-    station-wide, and so is every 10011 query and a serial the catalogue does not know."""
-    sn = code + SYNTHETIC.camera_sn[5:]
-    sensor = MODELS[code].kind is DeviceKind.SENSOR
-    assert _queried_device(DB_QUERY_LOCAL_EVENTS, sn) == (sn if sensor else None)
-    assert _queried_device(DB_QUERY_HISTORY, sn) is None
-    assert _queried_device(DB_QUERY_LOCAL_EVENTS, None) is None
-
-
-def test_a_serial_outside_the_catalogue_is_asked_station_wide() -> None:
-    assert "TZZZZ" not in MODELS
-    assert _queried_device(DB_QUERY_LOCAL_EVENTS, "TZZZZ" + SYNTHETIC.camera_sn[5:]) is None
 
 
 @pytest.mark.parametrize(

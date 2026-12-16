@@ -4256,10 +4256,9 @@ class Station:
     ) -> HistoryRecord:
         """The newest history record of ``device_sn`` carrying ``source``'s media path.
 
-        Each day is asked for every device's rows and the camera's are picked here, as
-        the app's camera screens pick a device's events from the station's whole day;
-        the rows of other devices are counted for the diagnostics. Rows come newest
-        first, so the page holding the first usable row is the last one asked.
+        Use the station's native camera filter where supported, and count all fresh
+        returned rows for diagnostics even if the station ignores it. Rows come
+        newest first, so the page holding the first usable row is the last one asked.
 
         When there is none, a DEBUG line (once per 5 minutes for the same counts) says
         what the rows held, and the error carries the counts.
@@ -4271,9 +4270,9 @@ class Station:
         today = datetime.now().astimezone().date()  # the host's day; stations keep local time
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
-            rows = await self.async_list_history(day, keep=scan.usable, count=1)
-            if rows:
-                return rows[0]
+            row = await self.session.async_scan_camera_history(day, device_sn, keep=scan.usable)
+            if row is not None:
+                return row
         summary = scan.summary()
         if self._throttle.should_log(("history miss", device_sn, source, summary)):
             _LOGGER.debug(
@@ -5129,8 +5128,9 @@ class Station:
         ``device_sn`` not paired here and on a standalone device. Raises
         :class:`~..exceptions.RecordNotFoundError` when the station no longer lists
         that row (deleted, or that id now belongs to another camera) and, on a station
-        paged by start time, for a row behind a full page of rows of any device that
-        started in its own second.
+        paged by start time, for a row behind a full page of rows that started in
+        its own second (of the same camera when native filtering is applied, or of
+        any device in a station-wide answer).
         """
         return await self._history.history_record_by_ref(ref, device_sn=device_sn, timeout=timeout)
 

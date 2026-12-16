@@ -2666,17 +2666,17 @@ class StationSession:
         once a page holds a row ``stop`` accepts (one older than wanted), that page is
         the last one asked, of its day and of the window.
 
-        ``device_sn`` keeps only that device's rows, picked here from the station's
-        answer, and ``count`` then counts them. A camera's list asks for every device's
-        rows of the day (no ``device_info``), as the eufy app's camera screens do; under
-        ``DB_QUERY_LOCAL_EVENTS`` a sensor's list (the kind from the model catalogue)
-        names the sensor in ``device_info`` on each day's pages, as the app's sensor
-        screens do **[declared: app]**. The app asks those screens' list in one query over
-        a 15-day range; whether a station answers every day of such a range is
-        unmeasured, so the library pages one day at a time here too. A station the app
-        never asks for its local events (:func:`~..messages.lists_local_events`: a smart
-        safe, a lock without a camera, a smart drop, a tracker) is refused before
-        anything is sent: :class:`UnsupportedError`.
+        ``device_sn`` keeps only that device's rows, picked here from the station's answer, and
+        ``count`` then counts them. Under ``DB_QUERY_LOCAL_EVENTS`` a HomeBase 2 gets the requested
+        device named in ``device_info`` (the library's choice, a camera filter **[reported]** by a
+        user; dropped for the station once an answer carries another device's row); other 10017
+        stations get only a sensor named, as the app's sensor screens do **[declared: app]**, and
+        10011 names no device (see :func:`~..messages.history_query_device`). The app asks the
+        sensor screens' list in one query over a 15-day range; whether a station answers every day
+        of such a range is unmeasured, so the library pages one day at a time here too. A station
+        the app never asks for its local events (:func:`~..messages.lists_local_events`: a smart
+        safe, a lock without a camera, a smart drop, a tracker) is refused before anything is sent:
+        :class:`UnsupportedError`.
 
         Uses the verb the app sends this station's model (:func:`~..messages.history_query_verb`)
         the way the app does: one day at a time (``start_date`` = the day, ``end_date`` = the next
@@ -2745,6 +2745,25 @@ class StationSession:
             timeout=_or(timeout, HISTORY_QUERY_TIMEOUT),
         )
 
+    async def async_scan_camera_history(
+        self, day: str, device_sn: str, *, keep: Callable[[HistoryRecord], bool]
+    ) -> HistoryRecord | None:
+        """The newest usable camera row on one day, or None.
+
+        Use the station's camera query policy. The diagnostic predicate inspects
+        every fresh row returned, even if the station ignores the native filter;
+        only rows of the requested camera can be returned.
+        """
+        rows = await self._history.list_by_day(
+            day,
+            count=1,
+            device_sn=device_sn,
+            keep=keep,
+            camera_scan=True,
+            timeout=HISTORY_QUERY_TIMEOUT,
+        )
+        return rows[0][1] if rows else None
+
     async def async_history_record(
         self, record_id: int, *, timeout: float | None = None
     ) -> HistoryRecord | None:
@@ -2775,8 +2794,9 @@ class StationSession:
         ``record_id``, camera and start time: the second page is asked only when the
         first is full, lacks the row and holds no row that started before it. That
         finds the row whether the station lists the rows before the cursor or up to
-        it, unless a full page of rows of any device that started in its own second
-        comes before it (the queries name no device).
+        it, unless a full page of rows that started in its own second comes before
+        it. HomeBase 2 names the ref's camera; other stations ask station-wide, so
+        other devices' rows can fill that page there (or when a filter is ignored).
 
         Raises :class:`UnsupportedError`, before sending, on a station the app never
         asks for its local events (:func:`~..messages.lists_local_events`);

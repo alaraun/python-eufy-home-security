@@ -27,6 +27,7 @@ from ..messages import (
     DB_QUERY_LOCAL_EVENTS,
     flatten_history_rows,
     history_cursor_time,
+    history_query_device,
     history_query_payload,
     history_query_verb,
     lists_local_events,
@@ -61,7 +62,7 @@ class _WalkKey:
     day: date
     verb: int
     device_sn: str | None
-    """The device named in ``device_info`` (a sensor's list), None: station-wide."""
+    """The native device filter named in ``device_info``, None: station-wide."""
     page_size: int
     start_id: int
     """The ``DB_QUERY_HISTORY`` cursor the walk starts at (0: the newest row)."""
@@ -201,6 +202,41 @@ class HistoryQueries:
         self._core = core
         self._lock = asyncio.Lock()
         self._walks: dict[_WalkKey, _DayWalk] = {}
+        self._native_camera_filter_disabled = False
+
+    def _is_native_camera_query(self, device_sn: str | None) -> bool:
+        """Whether ``device_sn`` is a camera named under a station's recorded camera filter
+        (:func:`~..messages.history_query_device`), which a foreign row can turn off."""
+        if device_sn is None:
+            return False
+        model = model_for_serial(device_sn)
+        return (model is None or model.kind is not DeviceKind.SENSOR) and history_query_device(
+            self._core.serial, device_sn, sensor_list=False
+        ) == device_sn
+
+    def _query_device(self, device_sn: str | None, *, sensor_list: bool = True) -> str | None:
+        """Select the wire filter under this station's current capability policy."""
+        named = history_query_device(self._core.serial, device_sn, sensor_list=sensor_list)
+        if self._native_camera_filter_disabled and self._is_native_camera_query(named):
+            return None
+        return named
+
+    def _observe_device_filter(self, device_sn: str | None, rows: list[HistoryRecord]) -> None:
+        """Disable native camera filtering on positive evidence of foreign rows.
+
+        Inspect the physical response, not the rows kept by individual readers.
+        Missing device identifiers alone are not evidence of filter rejection.
+        Affected native walks restart from the beginning of their day.
+        """
+        if self._native_camera_filter_disabled or not self._is_native_camera_query(device_sn):
+            return
+        if any(row.device_sn and row.device_sn != device_sn for row in rows):
+            self._native_camera_filter_disabled = True
+            _LOGGER.warning(
+                "%s: native camera history filter returned another device's rows; "
+                "using station-wide history for subsequent camera walks and lookups",
+                self._core._log_name,
+            )
 
     async def list_by_day(
         self,
@@ -215,14 +251,18 @@ class HistoryQueries:
         device_sn: str | None = None,
         page_size: int | None = None,
         timeout: float,
+        camera_scan: bool = False,
     ) -> list[tuple[date, HistoryRecord]]:
-        """See :meth:`StationSession.async_list_history_by_day`."""
+        """See :meth:`StationSession.async_list_history_by_day`.
+
+        A camera-image scan uses the camera query policy and lets its predicate
+        inspect all fresh rows, including those rejected by the local device filter.
+        """
         self._require_local_events()
         verb = history_query_verb(self._core.serial)
-        named = _queried_device(verb, device_sn)
         if device_sn is not None:
             # The device's rows are picked here, whether or not the query names it.
-            keep = _of_device(device_sn, keep)
+            keep = _of_device(device_sn, keep, inspect_all=camera_scan)
         if page_size is None:
             page_size = HISTORY_PAGE_SIZE if verb == DB_QUERY_HISTORY else HISTORY_LOCAL_PAGE_SIZE
         if page_size < 2:
@@ -247,7 +287,7 @@ class HistoryQueries:
                 start_id=before if day == cursor_day else None,
                 keep=keep,
                 stop=stop,
-                device_sn=named,
+                device_sn=self._query_device(device_sn, sensor_list=not camera_scan),
                 page_size=page_size,
                 timeout=timeout,
             )
@@ -290,6 +330,23 @@ class HistoryQueries:
         cursors = ref.time_cursors()
         if cursors is None:
             raise RecordingRefError("the recording reference names no start time to ask by")
+        named = self._query_device(ref.device_sn, sensor_list=False)
+        row = await self._find_local_event_pages(ref, timeout, named)
+        if (
+            row is None
+            and self._native_camera_filter_disabled
+            and self._is_native_camera_query(named)
+        ):
+            return await self._find_local_event_pages(ref, timeout, None)
+        return row
+
+    async def _find_local_event_pages(
+        self, ref: RecordingRef, timeout: float, named: str | None
+    ) -> HistoryRecord | None:
+        """Find an exact reference under one fixed wire-filter policy."""
+        cursors = ref.time_cursors()
+        if cursors is None:
+            raise RecordingRefError("the recording reference names no start time to ask by")
         names = (ref.record_id, ref.device_sn, ref.started)
         for cursor in cursors:
             page, _ = await self._history_page(
@@ -299,10 +356,13 @@ class HistoryQueries:
                 timeout,
                 verb=DB_QUERY_LOCAL_EVENTS,
                 start_time=cursor,
+                device_sn=named,
             )
             for row in page:
                 if (row.record_id, row.device_sn, row_started(row)) == names:
                     return row
+            if self._native_camera_filter_disabled and self._is_native_camera_query(named):
+                return None
             starts = [s for r in page if (s := row_started(r)) is not None]
             # a full page with no row started before the ref may hide it: ask on once
             if len(page) < HISTORY_LOCAL_PAGE_SIZE or min(starts, default=cursors[1]) < cursors[1]:
@@ -354,23 +414,59 @@ class HistoryQueries:
         if start_id:
             seen.add(start_id)  # the first page starts with the cursor row
         key = _WalkKey(day, verb, device_sn, page_size, 0 if local else start_id or 0, timeout)
+        native = self._is_native_camera_query(device_sn)
+        initial_count = len(records)
+        initial_seen = seen.copy() if native else set()
+        replaying = False
+
+        # Retain predicate decisions for unchanged rows replayed after a
+        # downgrade, including the camera-image diagnostic predicate.
+        keep_results: dict[HistoryRecord, tuple[HistoryRecord, bool]] = {}
+        stop_results: dict[HistoryRecord, tuple[HistoryRecord, bool]] = {}
+
+        def evaluate(
+            predicate: Callable[[HistoryRecord], bool],
+            row: HistoryRecord,
+            results: dict[HistoryRecord, tuple[HistoryRecord, bool]],
+        ) -> bool:
+            if replaying:
+                previous = results.get(row)
+                if previous is not None and previous[0].raw == row.raw:
+                    return previous[1]
+            accepted = predicate(row)
+            if native:
+                results[row] = (row, accepted)
+            return accepted
+
         walk = self._walk(key)
         try:
             number = 0
             while True:
                 page = await walk.page(number)
+                if native and key.device_sn is not None and self._native_camera_filter_disabled:
+                    # A selective reply is no longer authoritative. Restore
+                    # this reader's state and join a fresh station-wide walk.
+                    walk.leave()
+                    key = replace(key, device_sn=None)
+                    walk = self._walk(key)
+                    del records[initial_count:]
+                    seen.clear()
+                    seen.update(initial_seen)
+                    number = 0
+                    replaying = True
+                    continue
                 number += 1
                 wanted = page.rows
                 if local and start_id:
                     wanted = [r for r in wanted if not r.record_id or r.record_id < start_id]
                 fresh = [r for r in wanted if not r.record_id or r.record_id not in seen]
                 seen.update(r.record_id for r in fresh)
-                kept = [r for r in fresh if keep is None or keep(r)]
+                kept = [r for r in fresh if keep is None or evaluate(keep, r, keep_results)]
                 records.extend((day, self._with_ref(r, day, verb)) for r in kept)
                 ending = page.ending
                 if count is not None and len(records) >= count:
                     ending = "enough rows"
-                elif stop is not None and any(stop(r) for r in page.rows):
+                elif stop is not None and any(evaluate(stop, r, stop_results) for r in page.rows):
                     ending = "older rows not wanted"
                 shared = page.readers > 0
                 page.readers += 1
@@ -504,24 +600,25 @@ class HistoryQueries:
                 result = await self._core._request(
                     send, match, timeout=timeout, label="history query", send_only_under_lock=True
                 )
-        return cast(tuple[list[HistoryRecord], int | None], result)
-
-
-def _queried_device(verb: int, device_sn: str | None) -> str | None:
-    """The device a history query names in ``device_info``: a sensor's own list under
-    ``DB_QUERY_LOCAL_EVENTS``, as the app's sensor screens ask **[declared: app]**. A
-    camera's list (and any other device's, or a serial the catalogue does not know) asks
-    station-wide, as the app's camera screens do; ``DB_QUERY_HISTORY`` names no device."""
-    if device_sn is None or verb != DB_QUERY_LOCAL_EVENTS:
-        return None
-    model = model_for_serial(device_sn)
-    return device_sn if model is not None and model.kind is DeviceKind.SENSOR else None
+        rows, oldest = cast(tuple[list[HistoryRecord], int | None], result)
+        if verb == DB_QUERY_LOCAL_EVENTS:
+            self._observe_device_filter(device_sn, rows)
+        return rows, oldest
 
 
 def _of_device(
-    device_sn: str, keep: Callable[[HistoryRecord], bool] | None
+    device_sn: str,
+    keep: Callable[[HistoryRecord], bool] | None,
+    *,
+    inspect_all: bool = False,
 ) -> Callable[[HistoryRecord], bool]:
-    """``keep`` narrowed to the rows of ``device_sn``."""
+    """``keep`` narrowed to the rows of ``device_sn``.
+
+    A diagnostic scan inspects every fresh row before rejecting another device.
+    Ordinary listings still call the predicate only for the requested device.
+    """
+    if inspect_all and keep is not None:
+        return lambda row: keep(row) and row.device_sn == device_sn
     return lambda row: row.device_sn == device_sn and (keep is None or keep(row))
 
 

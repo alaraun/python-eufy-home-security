@@ -239,6 +239,20 @@ async def test_a_recordings_page_pages_a_busy_day_only_until_the_limit(
     page = await station.async_list_recordings(SYNTHETIC.camera_sn, limit=5)
     assert [r.record_id % HISTORY_RECORD_COUNTER for r in page] == [109, 108, 107, 106, 105]
     assert len(fake.history_queries) == 1  # one page of 50 held them
+    assert "device_info" not in fake.history_queries[0]
+
+
+async def test_homebase_3_history_stops_after_page_holding_enough_camera_rows(
+    station: Station, fake: FakeStation, today: datetime
+) -> None:
+    fake.rows = [_row(today, n, OTHER_SN) for n in range(100, 160)]
+    fake.rows += [_row(today, n, SYNTHETIC.camera_sn) for n in range(90, 100)]
+    fake.rows += [_row(today, n, OTHER_SN) for n in range(1, 90)]
+    page = await station.async_list_recordings_page(SYNTHETIC.camera_sn, days=1, limit=10)
+    assert [r.record_id % HISTORY_RECORD_COUNTER for r in page.rows] == list(range(99, 89, -1))
+    assert all(r.device_sn == SYNTHETIC.camera_sn for r in page.rows)
+    assert len(fake.history_queries) == 2
+    assert all(q["count"] == 50 and "device_info" not in q for q in fake.history_queries)
 
 
 @pytest.fixture
@@ -523,6 +537,7 @@ async def test_a_homebase_2_pages_its_sequential_ids_by_their_station_day(
     async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
 
+    fake.local_events_device_query = "filter"
     day_before = today - timedelta(days=1)
     sn = SYNTHETIC.camera_sn
     fake.rows = [_row(today, n, sn, record_id=n) for n in (7, 6)]
@@ -538,9 +553,7 @@ async def test_a_homebase_2_pages_its_sequential_ids_by_their_station_day(
         asked_first = _asked(fake)
         second = await hb2.async_list_recordings_page(sn, days=2, limit=3, cursor=first.next_cursor)
         assert fake.history_queries
-        assert all("device_info" not in q for q in fake.history_queries), (
-            "both pages ask the station for every device; the camera's rows are picked here"
-        )
+        assert all(q["device_info"] == [{"device_sn": sn}] for q in fake.history_queries)
     finally:
         await hb2.async_close()
     assert [r.record_id for r in first.rows] == [7, 6, 5]
@@ -575,6 +588,69 @@ async def hb2(fake: FakeStation) -> AsyncIterator[Station]:
     await st.async_close()
 
 
+@pytest.mark.parametrize(("days", "matching"), [(1, 10), (7, 1), (7, 0)])
+async def test_homebase_2_camera_history_query_count_is_independent_of_other_cameras(
+    hb2: Station, fake: FakeStation, today: datetime, days: int, matching: int
+) -> None:
+    """The verified native device filter keeps unrelated rows out of the query cost."""
+    fake.local_events_device_query = "filter"
+    sn = SYNTHETIC.camera_sn
+    fake.rows = []
+    for offset in range(days):
+        day = today - timedelta(days=offset)
+        base = (days - offset) * 1000
+        fake.rows.extend(_row(day, n, OTHER_SN, record_id=base + n) for n in range(21, 122))
+    target_day = today - timedelta(days=days - 1)
+    fake.rows.extend(_row(target_day, n, sn, record_id=1000 + n) for n in range(1, matching + 1))
+
+    page = await hb2.async_list_recordings_page(sn, days=days, limit=10)
+
+    assert [r.record_id for r in page.rows] == list(range(1000 + matching, 1000, -1))
+    assert all(r.device_sn == sn for r in page.rows)
+    if matching < 10:
+        assert page.next_cursor is None
+    assert len(fake.history_queries) == days, "unrelated history increased query count"
+    assert all(q["count"] == HISTORY_LOCAL_PAGE_SIZE for q in fake.history_queries)
+    assert all(q["device_info"] == [{"device_sn": sn}] for q in fake.history_queries)
+
+
+@pytest.mark.parametrize("inclusive_cursor", [False, True])
+async def test_homebase_2_native_filter_preserves_multi_page_recording_cursors(
+    hb2: Station,
+    fake: FakeStation,
+    today: datetime,
+    inclusive_cursor: bool,
+) -> None:
+    """Native filtering preserves pagination when the camera itself fills pages."""
+    fake.local_events_device_query = "filter"
+    fake.local_events_up_to_cursor = inclusive_cursor
+    sn = SYNTHETIC.camera_sn
+
+    fake.rows = [_row(today, n, sn, record_id=n) for n in range(1, 46)]
+    fake.rows.extend(_row(today, n, OTHER_SN, record_id=n) for n in range(46, 147))
+
+    first = await hb2.async_list_recordings_page(sn, days=1, limit=25)
+
+    assert [row.record_id for row in first.rows] == list(range(45, 20, -1))
+    assert first.next_cursor is not None
+    assert len(fake.history_queries) == 2
+    assert all(q["device_info"] == [{"device_sn": sn}] for q in fake.history_queries)
+
+    fake.history_queries.clear()
+
+    second = await hb2.async_list_recordings_page(sn, days=1, limit=25, cursor=first.next_cursor)
+
+    assert [row.record_id for row in second.rows] == list(range(20, 0, -1))
+    assert second.next_cursor is None
+
+    combined = (*first.rows, *second.rows)
+    assert all(row.device_sn == sn for row in combined)
+    assert [row.record_id for row in combined] == list(range(45, 0, -1))
+
+    assert len(fake.history_queries) == 3
+    assert all(q["device_info"] == [{"device_sn": sn}] for q in fake.history_queries)
+
+
 def _hb2_rows(today: datetime) -> list[dict[str, object]]:
     day_before = today - timedelta(days=1)
     rows = [_row(today, n, SYNTHETIC.camera_sn, record_id=n) for n in (9, 7)]
@@ -588,24 +664,45 @@ async def test_a_homebase_2_recording_is_found_by_its_ref_with_one_query_of_its_
 ) -> None:
     """Every listed row of both cameras comes back by its ref, each with one query of the
     station day it was listed under, the row and its ref unchanged."""
+    fake.local_events_device_query = "filter"
     fake.rows = _hb2_rows(today)
     page = await hb2.async_list_recordings_page(days=2, limit=10)
+    assert fake.history_queries
+    assert all("device_info" not in q for q in fake.history_queries)
     fake.history_queries.clear()
     assert [r.record_id for r in page.rows] == [9, 8, 7, 5, 4]
     for row in page.rows:
         assert row.ref is not None
         found = await hb2.async_history_record_by_ref(row.ref)
         assert (found, found.ref) == (row, row.ref)
-        assert "device_info" not in fake.history_queries[-1]
+        assert fake.history_queries[-1]["device_info"] == [{"device_sn": row.device_sn}]
         listed_day = today if row.record_id > 5 else today - timedelta(days=1)
         assert _asked(fake) == [_day(listed_day)]
     fake.history_queries.clear()
     camera_rows = await hb2.async_list_recordings(OTHER_SN)
     assert fake.history_queries
-    assert all("device_info" not in q for q in fake.history_queries)
+    assert all(q["device_info"] == [{"device_sn": OTHER_SN}] for q in fake.history_queries)
     assert camera_rows[0].ref == page.rows[1].ref
     found = await hb2.async_history_record_by_ref(camera_rows[0].ref or "", device_sn=OTHER_SN)
     assert found == camera_rows[0]
+
+
+async def test_homebase_2_recording_ref_is_not_hidden_by_other_cameras(
+    hb2: Station, fake: FakeStation, today: datetime
+) -> None:
+    fake.local_events_device_query = "filter"
+    sn = SYNTHETIC.camera_sn
+    fake.rows = [_row(today, 1, sn, record_id=1)]
+    page = await hb2.async_list_recordings_page(sn, days=1, limit=10)
+    row = page.rows[0]
+    assert row.ref is not None
+    # More than one station-wide page of unrelated rows at the same second.
+    fake.rows.extend(_row(today, 1, OTHER_SN, record_id=n) for n in range(2, 27))
+    fake.history_queries.clear()
+    found = await hb2.async_history_record_by_ref(row.ref, device_sn=sn)
+    assert (found, found.ref) == (row, row.ref)
+    assert len(fake.history_queries) == 1
+    assert fake.history_queries[0]["device_info"] == [{"device_sn": sn}]
 
 
 async def test_a_ref_that_does_not_check_out_is_refused_before_sending(
@@ -1010,10 +1107,11 @@ async def test_a_10011_station_does_not_offer_native_dat_clips(
     assert [r.record_id for r in page.rows] == [rows[0].record_id]
 
 
-async def test_a_local_events_camera_list_asks_station_wide_and_keeps_the_camera_s_rows(
-    hb2: Station, fake: FakeStation, today: datetime
+@pytest.mark.parametrize("ignores_filter", [False, True])
+async def test_homebase_2_camera_list_keeps_the_camera_s_rows_even_if_filter_is_ignored(
+    hb2: Station, fake: FakeStation, today: datetime, ignores_filter: bool
 ) -> None:
-    fake.local_events_device_query = "none"
+    fake.local_events_device_query = "ignore" if ignores_filter else "filter"
     fake.rows = [
         {
             "record_id": 47052,
@@ -1032,7 +1130,7 @@ async def test_a_local_events_camera_list_asks_station_wide_and_keeps_the_camera
     ]
     rows = await hb2.async_list_recordings(SYNTHETIC.camera_sn, days=1)
     assert [r.record_id for r in rows] == [47051]
-    assert "device_info" not in fake.history_queries[0]
+    assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
 
 
 # ── the recording of a detection ─────────────────────────────────────────────
@@ -1232,11 +1330,13 @@ async def test_a_recording_matches_only_within_the_window_bounds_included(
         assert found.offset_s == offset
 
 
+@pytest.mark.parametrize("ignores_filter", [False, True])
 async def test_a_homebase_2_detection_finds_its_recording_through_paged_history(
-    hb2: Station, fake: FakeStation, today: datetime
+    hb2: Station, fake: FakeStation, today: datetime, ignores_filter: bool
 ) -> None:
     """Ids without a day, paged by start time: newer recordings of the camera fill more
     than one page before the detection's own."""
+    fake.local_events_device_query = "ignore" if ignores_filter else "filter"
     event = _whole(today, 600)
     newer = [
         _at(event + timedelta(seconds=60 + 10 * n), SYNTHETIC.camera_sn, 100 + n) for n in range(25)
@@ -1248,16 +1348,18 @@ async def test_a_homebase_2_detection_finds_its_recording_through_paged_history(
     assert found.state is DetectionRecordingState.SETTLED
     assert found.record is not None
     assert (found.record.record_id, found.record.video_path) == (99, path)
-    assert len(fake.history_queries) > 1
-    assert all("device_info" not in q for q in fake.history_queries)
+    named = [{"device_sn": SYNTHETIC.camera_sn}]
+    assert [q.get("device_info") for q in fake.history_queries] == (
+        [named, named, None, None] if ignores_filter else [named, named]
+    )
 
 
 async def test_a_homebase_2_detection_stops_at_another_camera_s_older_row(
     hb2: Station, fake: FakeStation, today: datetime
 ) -> None:
-    """The queries ask for every device's rows, newest first: a page holding another
-    camera's row older than the search is the last one asked, though the camera's own
-    older rows lie on the next page."""
+    """If a station ignores the filter, a page holding another camera's older row
+    still ends the search, though the camera's own older rows lie on the next page."""
+    fake.local_events_device_query = "ignore"
     event = _whole(today, 600)
     path = "/media/mmcblk0p1/Camera00/20260916120000.dat"  # hygiene: ok
     before = event - timedelta(seconds=RECORDING_MATCH_GIVE_UP + 60)
@@ -1272,7 +1374,9 @@ async def test_a_homebase_2_detection_stops_at_another_camera_s_older_row(
     found = await hb2.async_recording_for_detection(_detection(event, station_sn=HB2_SN))
     assert found.record is not None
     assert found.record.record_id == 200
-    assert len(fake.history_queries) == 1
+    assert len(fake.history_queries) == 2
+    assert fake.history_queries[0]["device_info"] == [{"device_sn": SYNTHETIC.camera_sn}]
+    assert "device_info" not in fake.history_queries[1]
 
 
 async def test_a_detection_naming_its_record_id_is_looked_up_by_it(

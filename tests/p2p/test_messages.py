@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from eufy_home_security.devices.types import MODELS, DeviceKind
 from eufy_home_security.exceptions import ProtocolError, UnsupportedError
 from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p import _json, crypto, messages
@@ -209,6 +210,37 @@ def test_the_history_verb_rule(
     monkeypatch.setattr(messages, "QUERY_EVENT_LIST_CMD", declared)
     monkeypatch.setattr(messages, "HB3_GROUP", group)
     assert messages.history_query_verb("T9990P2000000001") == verb
+
+
+#: One catalogued model per kind, and the keypad, which the app files under "Sensor".
+_ONE_PER_KIND = sorted(
+    {*{m.kind: code for code, m in sorted(MODELS.items(), reverse=True)}.values(), "T8960"}
+)
+
+
+@pytest.mark.parametrize("code", _ONE_PER_KIND)
+def test_history_query_device_depends_on_the_station_family(code: str) -> None:
+    """A HomeBase 2 (a recorded camera filter) names the device; other 10017 hubs name
+    sensors only."""
+    sn = code + SYNTHETIC.camera_sn[5:]
+    sensor = MODELS[code].kind is DeviceKind.SENSOR
+    chime = "T8021" + SYNTHETIC.station_sn[5:]
+    assert messages.history_query_device(SYNTHETIC.homebase2_station_sn, sn) == sn
+    assert messages.history_query_device(chime, sn) == (sn if sensor else None)
+    assert messages.history_query_device(chime, sn, sensor_list=False) is None
+    assert (
+        messages.history_query_device(SYNTHETIC.homebase2_station_sn, sn, sensor_list=False) == sn
+    )
+    assert messages.history_query_device(SYNTHETIC.station_sn, sn) is None
+    assert messages.history_query_device(SYNTHETIC.homebase2_station_sn, None) is None
+
+
+def test_unknown_device_is_named_only_on_a_homebase_2() -> None:
+    assert "TZZZZ" not in MODELS
+    sn = "TZZZZ" + SYNTHETIC.camera_sn[5:]
+    assert messages.history_query_device(SYNTHETIC.homebase2_station_sn, sn) == sn
+    assert messages.history_query_device("T8021" + SYNTHETIC.station_sn[5:], sn) is None
+    assert messages.history_query_device(SYNTHETIC.station_sn, sn) is None
 
 
 def test_local_events_query_payload_matches_the_app_field_set() -> None:

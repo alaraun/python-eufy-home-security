@@ -653,14 +653,16 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   session's `device_sn`: `async_list_history` behind `async_list_recordings`, a
   detection's recording match; `async_list_history_by_day` behind
   `async_list_recordings_page`; `async_find_history_record` behind a lookup by `ref`,
-  with the ref's camera) and `async_camera_image` ask station-wide and keep that camera's
-  rows from the pages, as the app does; a `device_sn` whose catalogued kind is a sensor
-  is named in `device_info` on each day's pages, which are asked and paged like any
-  other day's, and its rows are still picked from the answer. The cloud's event list is
-  not added. A HomeBase 2 applies a `device_info` filter (fewer
-  pages,
-  [hardware verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011));
-  whether other 10017 stations do is unmeasured, and the library does not rely on it.
+  with the ref's camera) and `async_camera_image` name the camera in `device_info` on a
+  station with a recorded camera filter, a HomeBase 2 (*Camera filter on a HomeBase 2*
+  below). Other camera queries ask station-wide, as the app's camera screens do; a
+  sensor's own list under 10017 names it in `device_info`, as the app's sensor screens
+  do, and its days are paged like any other day's. 10011 queries and listings without a
+  device are station-wide. The library picks the requested device's rows from every
+  answer. The cloud's event list is not added. A HomeBase 2 applies a `device_info`
+  filter [reported] (fewer pages, [reported by
+  users](../reference/hardware-verification.md#reported-by-users)); whether other 10017
+  stations do is unmeasured, and the library names no camera there.
 - **Stations the app never asks for local events [declared: app]:** a smart safe, a
   smart lock without a camera, a smart drop and a tracker (the generated
   `NO_LOCAL_EVENTS` list, `lists_local_events`); the app shows the cloud's event list
@@ -675,12 +677,14 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   property `device_query_event_timeout` (default 13 s), `device_query_event_retry_time`
   (default 2) retries; result codes `-1008` (storage removed) and `-118` (no card) mean
   "no database" and end the listing. The library takes the reply like a 10011 page
-  naming `cmd` 10017; a HomeBase 2 answered in that shape, station-wide and with
-  `device_info`, paged by `start_time` ([hardware
-  verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011));
-  for every other 10017 station the reply is declared. `async_list_history` picks
-  the verb by the station's model (`history_query_verb`), from generated data: each
-  product's `query_event_list_cmd` default and the HomeBase 3 group
+  naming `cmd` 10017; a HomeBase 2 answered in that shape, paged by `start_time`,
+  station-wide ([hardware
+  verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011))
+  and with `device_info` ([reported by
+  users](../reference/hardware-verification.md#reported-by-users)); for every other
+  10017 station the reply is declared. `async_list_history` picks the verb by the
+  station's model (`history_query_verb`), from generated data: each product's
+  `query_event_list_cmd` default and the HomeBase 3 group
   (`devices/_history_verb_data.py`, `scripts/gen_history_verb.py`).
 - **One day per query.** Asked with 10011 for day D to day D+1, a HomeBase 3 returned
   only D's rows; asked for D+1 to D+2, or D+1 to D+1, D+1's. Whether it reads only
@@ -693,6 +697,27 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   named. `before=<record_id>` pages from that row in its day: the day the id carries,
   else `before_day` (a HomeBase 2's sequential ids carry none). Under 10017 the day is
   then paged from its newest row and the rows from that id up are left out.
+- **Camera filter on a HomeBase 2 [reported].** The app's camera screens ask
+  station-wide on every station. On a HomeBase 2 the library names the camera in
+  `device_info` instead, its own choice from a user's benchmark: on a HomeBase 2 with
+  seven cameras (firmware not stated), one camera's seven-day listing took 2–7 queries
+  and 1.3–4.4 s with the camera named, against 12–72 queries and 8.5–53.4 s
+  station-wide, with the same recordings ([reported by
+  users](../reference/hardware-verification.md#reported-by-users)). The stations it
+  applies to are data (`devices/history_filter.py`, `native_camera_history_filter`). The
+  library still picks the camera's rows from every answer. When an answer to a query
+  naming a camera carries a row of another device, the library logs a WARNING and from
+  then on asks that station's camera queries station-wide, for as long as the station's
+  session lives (until the client builds the station again): every day walk naming a
+  camera that is still reading starts its day again station-wide at its next page and
+  drops the rows it had kept of that day, and a lookup by `ref` that has not found its
+  row asks again station-wide. An empty answer, a row without `device_sn` or a failed
+  query leaves the filter on. A sensor's list keeps naming the sensor. A HomeBase 3 on
+  firmware 3.8.9.4 (one station) showed no such filter: 10011 with `device_info`
+  returned the same pages as without, other cameras' and the station's rows included,
+  and 10017 got no reply ([hardware
+  verification](../reference/hardware-verification.md#homebase-3-t8030-main-firmware-3874-with-eufycam-3-t8160-fw-3430-and-a-t8910));
+  the HomeBase 3 group stays station-wide and shares day walks.
 - **Shared day walks [declared: app].** The app fetches a station day one fetch at a
   time per station and day: a request for a day whose fetch has not had its first page
   yet, and began less than 8 s ago, is dropped in favour of the running one; a request
@@ -713,10 +738,12 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   so each request's queries run under its own bound; the walk's error
   (`DeviceTimeoutError`) is raised to every reader, and the next request walks again; a
   cancelled reader leaves the walk to the others, and the last one leaving cancels the
-  page still asked. So listings started together (camera cards loading at once) cost one
-  walk per day; listings one after another cost a walk each, as the app's camera screens
-  do. A lookup by `ref` and `async_history_record` ask one page by an id or time cursor,
-  not a day walk, and are not shared.
+  page still asked. So listings started together under the same `device_info`
+  (station-wide, or the same camera on a HomeBase 2) cost one walk per day; a walk
+  naming a camera is never shared with a station-wide one. Listings one after another
+  cost a walk each, as the app's camera screens do. A lookup by `ref` and
+  `async_history_record` ask one page by an id or time cursor, not a day walk, and are
+  not shared.
 - **Every page carries other tables** in `data` next to the `history_record_info`
   wrapper: the AI crops, relations and head positions of that page's records, and the
   whole `person_basic_info`, `face_feature_info` and `reid_feature_info` libraries

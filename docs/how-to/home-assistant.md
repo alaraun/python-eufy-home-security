@@ -2436,17 +2436,24 @@ A "refresh image" button per camera calls `async_camera_image(device_sn, <the ch
 HD or thumbnail source>)` and never `LIVE` unless the live option is on. A press costs
 one history listing per day back to the camera's newest recording, then one still fetch
 or one playback; on a standalone camera a thumbnail press is its event-count query and
-one still fetch instead, with no history listing. Each day's query asks the station for
-every device's rows and the library picks the camera's, as the eufy app's camera screens
-do, on every station (verb 10011 on the app's HomeBase 3 group: the T8030, T8025,
-T8040 MindBase, T8N00, T9000 and T7000 NVR E5; 10017 on every other hub: a HomeBase 2, a
-Wi-Fi Bridge & Doorbell Chime, a MiniBase Chime). Rows come newest first,
-so the page holding the camera's newest usable row is the last one asked; only pages of
-other devices' newer rows before it cost more. A day without a usable row of the camera
-is read whole, and on a busy hub that costs more pages: on a HomeBase 2 a two-day scan
-took 11 pages / 13.5 s station-wide against 3 pages / 5.5 s with a camera filter
-(`device_info`), which the app's camera screens do not send ([hardware
-verification](../reference/hardware-verification.md#homebase-2-t8010-main-firmware-3426h-with-t8910-motion-sensor-fw-2011)).
+one still fetch instead, with no history listing. Each day's query uses verb 10011 on
+the app's HomeBase 3 group (T8030, T8025, T8040 MindBase, T8N00, T9000 and T7000 NVR E5)
+and 10017 on other hubs (a HomeBase 2, a Wi-Fi Bridge & Doorbell Chime, a MiniBase
+Chime). On a HomeBase 2 the query names the camera in `device_info`, the library's own
+choice: a camera filter *reported* by a user, which the app's camera screens do not
+send. Other hubs ask for every device's rows, as the app's camera screens do; the
+library picks the camera's rows from every answer. If a HomeBase 2 answers a camera
+query with another device's row, the library logs a WARNING and asks that station
+station-wide from then on (the day in progress is read again), until the client builds
+the station again. Rows come newest first, so the page holding the camera's newest
+usable row is the last one asked; on a station-wide query, pages of other devices' newer
+rows cost more. A day without a usable row of the camera is read whole. On a HomeBase 2
+a two-day scan took 11 pages / 13.5 s station-wide against 3 pages / 5.5 s with the
+camera named ([reported by
+users](../reference/hardware-verification.md#reported-by-users)); a HomeBase 3 on
+firmware 3.8.9.4 (one station) ignored it
+([commands.md](../protocol/commands.md#event-database-1306-verified), *Camera filter on
+a HomeBase 2*).
 
 **Decoding a keyframe to JPEG stays in the integration** (Home Assistant ships ffmpeg;
 the library has no native dependencies). Pipe `data` into ffmpeg with the image's codec
