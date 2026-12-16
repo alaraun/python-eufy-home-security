@@ -611,7 +611,8 @@ class FakeStation:
     alarm-tone frame, as a HomeBase 2 reports such a siren."""
     reply_codes: dict[int, int] = field(default_factory=dict)
     """Command → the non-zero ``code`` its 0x0547 reply carries under :attr:`reply_to_settings`
-    (the command is then still recorded, as a station that rejects it after reading it)."""
+    (the command is then still recorded, as a station that rejects it after reading it);
+    for the arm (1224), the code of its result reply."""
     params: dict[int, dict[int, str]] = field(
         default_factory=lambda: {
             0: {1101: "87", 1142: "-52", 1217: "Front"},
@@ -750,7 +751,8 @@ class FakeStation:
     """The cipher CONN_INIT names (a HomeBase 3: 40; a T8170: 98). The fake unwraps with
     one key whatever the id; the cloud fake serves that key under any id."""
     receipt_len: int = RECEIPT_LEN
-    """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``)."""
+    """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``); below 4, the code's
+    first bytes."""
     receipt_channel: int | None = None
     """Subheader byte 2 of the receipts :meth:`send_receipt` sends without its own
     ``dev_type``; None: the last request's subheader channel, as a HomeBase echoes it."""
@@ -778,8 +780,9 @@ class FakeStation:
     The code stays clear at ``payload[0:4]``; the zero bytes after it go under the key
     the type names (1 the static key, 2 the session's key; whole blocks only)."""
     answer_tail: bytes | None = None
-    """The bytes after an RSA station's result code when set, whatever the encryption
-    type (a T8414 sends 128 that are not zero)."""
+    """The bytes after a result code when set: an RSA station's, whatever the encryption
+    type (a T8414 sends 128 that are not zero), and a GCM station's receipt (a camera
+    that fills its data area)."""
     answer_conn_init: bool = True
     answer_params: bool = True
     params_cipher: int = FrameCipher.GCM
@@ -796,7 +799,8 @@ class FakeStation:
     """Commands answered with receipt -108 and nothing else, as the real station answers
     ``DOWNLOAD_CANCEL`` (1051) and the ``GET_*`` commands."""
     refused_commands: dict[int, int] = field(default_factory=dict)
-    """Command → the non-zero receipt code it is answered with, and nothing else."""
+    """Command (a command object's, or a string command's frame type) → the non-zero
+    receipt code it is answered with, applying nothing."""
     refused_scalars: dict[int, int] = field(default_factory=dict)
     """ECB scalar command → the non-zero result code it is answered with, applying nothing."""
     scalar_state_frames: bool = False
@@ -1045,7 +1049,7 @@ class FakeStation:
         (whole blocks; the rest clear)."""
         tail = self.answer_tail
         if tail is None:
-            tail = bytes(length - 4)
+            tail = bytes(max(length - 4, 0))
             if encryption != FRAME_PLAIN:
                 key = self.static_key if encryption == FRAME_STATIC_ECB else self.rsa_key
                 aligned = len(tail) // 16 * 16
@@ -1565,7 +1569,7 @@ class FakeStation:
             return
         if cmd == 1224:
             if self._arm(obj["payload"]["mode_type"]):
-                result = {"cmd": 1224, "code": 0}
+                result = {"cmd": 1224, "code": self.reply_codes.get(1224, 0)}
                 asyncio.get_running_loop().call_later(
                     self.arm_result_delay, self.send_json, FrameType.NOTIFY_PAYLOAD, result
                 )
@@ -1937,6 +1941,7 @@ class FakeStation:
         self.string_commands_received.append((ftype, channel, value))
         self.string_numbers.append(string_command_number(plain))
         code = 0 if account == self.account_id else RESULT_INVALID_ACCOUNT
+        code = self.refused_commands.get(ftype, code)
         if code == 0 and self.apply_settings:
             self.params.setdefault(channel, {})[ftype] = value
         self.send_receipt(ftype, code)
@@ -2447,8 +2452,8 @@ class FakeStation:
     def send_receipt(
         self, ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
     ) -> None:
-        """A command receipt on channel 0: the request's frame type, ``int32le code`` + zeros,
-        GCM-tagged clear (an RSA session: :meth:`_result_body` under
+        """A command receipt on channel 0: the request's frame type, ``int32le code`` +
+        :attr:`answer_tail` or zeros, GCM-tagged clear (an RSA session: :meth:`_result_body` under
         :attr:`answer_encryption`, clear by default). Subheader byte 2 is ``dev_type``,
         else :attr:`receipt_channel`, else the last request's subheader channel, as a
         HomeBase 3 echoes it."""
@@ -2456,12 +2461,14 @@ class FakeStation:
             dev_type = (
                 self._request_channel if self.receipt_channel is None else self.receipt_channel
             )
-        body = struct.pack("<i", code) + bytes(self.receipt_len - 4)
+        tail = bytes(max(self.receipt_len - 4, 0)) if self.answer_tail is None else self.answer_tail
+        body = struct.pack("<i", code) + tail
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:
             if self.answer_encryption is not None:
                 cipher, encryption = FrameCipher.ECB, self.answer_encryption
             body = self._result_body(code, self.receipt_len, encryption)
+        body = body[: self.receipt_len]  # a shorter receipt: the code's first bytes
         subheader = bytes([cipher, 0, dev_type, encryption, 1, 0])
         if delay > 0:
             asyncio.get_running_loop().call_later(

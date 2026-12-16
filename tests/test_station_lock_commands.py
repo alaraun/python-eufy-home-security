@@ -417,7 +417,7 @@ async def test_a_1961_command_the_station_only_acknowledges_has_no_answer(
     """A station that takes a 1961 command without a result gave no lock answer: the
     command times out waiting for it, not for the state."""
     monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.2)
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     serial = "T8530P2000000001"
     lock = FakeLock(serial=serial, channel=1, result=False)
     station = await _hub(fake, _lock(serial), lock)

@@ -908,6 +908,10 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   arm the station only acknowledged or took off its queue (a receipt 0, which is no
   result) raises `CommandNotAppliedError`. The request takes the form the eufy app uses
   for the station's model (`commands.md` § Arming); nothing to choose in the integration.
+  The arm waits for its result up to 20 s (`COMMAND_RESULT_TIMEOUT`), as every command,
+  and a busy one (1 to 20) is sent once more; after a receipt 0 the library waits its own
+  6 s (`COMMAND_TIMEOUT`) for the reply or a report, then reads the mode back. Budget a
+  service call for about 30 s plus the read-back.
 - A mode set to the one already in force sends no report; its result settles it (a
   station that sends no result is read back), so `async_set_guard_mode` still returns
   the applied mode.
@@ -3282,10 +3286,11 @@ re-reads them whenever the camera is awake anyway (any live or preset image) and
 `PresetsChanged(station_sn, device_sn, presets)` when they differ. The re-read goes out on
 the image's own stream before it closes, so it adds no wait for that stream's stop
 (`MEDIA_STOP_RECEIPT_WAIT`); the stream is kept open meanwhile (`MediaStream.keep_open()`),
-so the session does not reclaim it as unread while the read waits out busy answers. The read takes
-up to `PTZ_BUSY_ATTEMPTS x COMMAND_TIMEOUT + (PTZ_BUSY_ATTEMPTS - 1) x PTZ_BUSY_DELAY` (33 s;
-15 s when each busy answer comes at once) on top of the image. Its failure is logged at
-DEBUG and the image is returned. So:
+so the session does not reclaim it as unread while the read waits. The read takes up to
+30 s on top of the image: the request's timeout (`REQUEST_TIMEOUT`, 30 s from its start),
+which also covers a busy answer within `RESULT_RESEND_WINDOW` (10 s) and its one resend's
+result wait (`COMMAND_RESULT_TIMEOUT`, 20 s). Its failure is logged at DEBUG and the image
+is returned. So:
 
 - at setup, create per enabled slot a **button** "Capture preset *n*" and an **image**
   entity showing that preset's last capture (`image` platform, `image_last_updated` =
@@ -3405,9 +3410,11 @@ whose picture the camera does not have returns `None`; show a placeholder, not a
 Do not present it as a live view — stamp it with the stored capture time or a "saved
 view" label.
 
-**A camera that is still moving rejects the next command**; the library retries that
-case for you, so an edit issued right after a turn takes a few seconds rather than
-failing. Budget for it in any service-call timeout.
+**A camera that is still moving rejects the next command** with code 1. The library
+sends any command whose result is 1 to 20 once more at once, as the eufy app does, and
+raises the second answer's `CommandRejectedError`; it does not wait for the camera to
+stop. An edit issued right after a turn can therefore fail with code 1: retry it after
+the turn (about 1 s for a pan/tilt step).
 
 #### Saving the current view
 
@@ -3483,7 +3490,7 @@ before `UnsupportedError`, their base classes):
 | `PtzActionUnsupportedError` (`action`) | the model has no such action through this station: `ptz_action_support(device_sn, err.action)` is `UNKNOWN` (a T8173 has no store, so any save); nothing sent | `ServiceValidationError` naming the action, never "no preset slot *n*" |
 | `UnsupportedError`, otherwise | a model without pan/tilt presets, or `preset` outside the camera's range (0–9); nothing sent | `ServiceValidationError` |
 | `DeviceBusyError` | a live or preset image capture holds the camera; nothing sent | `HomeAssistantError("capture in progress")` |
-| `CommandRejectedError` | the camera refused: code 1 on all `PTZ_BUSY_ATTEMPTS` attempts (still moving), or -502 for the default (`confirm` wanted) | `HomeAssistantError` |
+| `CommandRejectedError` | the camera refused: code 1 to the command and its one resend (still moving), or -502 for the default (`confirm` wanted) | `HomeAssistantError` |
 | `CommunicationError` | the camera could not be reached or woken | `HomeAssistantError` |
 
 `async_store_preset` and `async_delete_preset` raise the same errors; a delete that
@@ -3651,7 +3658,7 @@ plays by id only): offer no list there.
 | `UnsupportedError`, otherwise | a device no station of this client serves (`EufySecurity` calls only); nothing sent | `ServiceValidationError` |
 | `ValueError` | a `voice_id` that is no 32-bit int; nothing sent | `ServiceValidationError` |
 | `CommandUnsupportedError` / `AccountRejectedError` / `CommandRejectedError` | the station refused the play (result code -103 / -104 / other) or the list query (receipt code) | `HomeAssistantError` naming the code |
-| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play, or no list within the command timeout | `HomeAssistantError`; retry later |
+| `CommandNotAppliedError`, `DeviceTimeoutError` | no result for the play within its result wait (20 s), or no list within the request's timeout (30 s) | `HomeAssistantError`; retry later |
 
 A play returns when the station's result code is 0: the station took it. Nothing reports
 that the doorbell played it, so show no "played" state. A list the eufy app would show as

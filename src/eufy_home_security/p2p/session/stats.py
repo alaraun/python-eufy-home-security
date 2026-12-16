@@ -125,10 +125,12 @@ class SessionStats:
     are never counted here."""
     receipts_by_code: Mapping[str, int]
     """Command receipts and results by code: on a GCM session the channel-0 receipts
-    (not ciphertext; see :data:`~..messages.RECEIPT_LENS`), on an RSA session each
-    channel-0 reply to a send of its type (:func:`~..messages.decode_command_result`).
+    (not ciphertext, whatever their data area;
+    :func:`~..messages.decode_command_receipt`), on an RSA session each channel-0 reply
+    to a send of its type (:func:`~..messages.decode_command_result`).
     ``"0"`` taken (on an RSA session: done), ``"-108"`` a command the station does not
-    handle."""
+    handle. The SD-card query's answer (1144) is its data, not a result, and is not
+    counted."""
     wrong_port_drops: int
     """Datagrams from the station's host but not its session port, summed over every
     connection (the transport counts per connection)."""
@@ -246,7 +248,7 @@ class SessionStats:
     answer waited for the command lock share it, so this can stay below the pings."""
     device_ping_answers_failed: int = 0
     """Answers to device pings that ended in an error: not sent (the link went), refused, or
-    no result within the command timeout."""
+    no result within its result wait."""
     lens_lists_by_channel: Mapping[str, LensReport] = field(default_factory=dict)
     """The lens list of each camera sent a layout (a HomeBase 3's multi-camera open), by
     channel in channel order: count and source (:class:`~...devices.live_view.LensReport`).
