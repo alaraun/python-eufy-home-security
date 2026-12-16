@@ -245,7 +245,7 @@ from ..p2p.storage_info import (
 )
 from ..recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
 from ..station_config import ModeInfo, StationConfig, build_station_config, stored_device_params
-from .activity import StationActivity
+from .activity import StationActivity, motion_activity_support
 from .alarms import AlarmWaits, StationAlarms
 from .base import _NOT_PAIRED, ParamReport, command_channel, own_channel
 from .chimes import StationChimes
@@ -256,6 +256,7 @@ from .lock_control import LockCloud, StationLockControl
 from .locks import StationLocks
 from .managed_alarm import ManagedAlarm as ManagedAlarm
 from .managed_alarm import ManagedAlarms
+from .motion_sensor import StationMotionSensor
 from .ptz import PtzWaits, StationPtz
 from .quick_response import StationQuickResponse
 
@@ -503,7 +504,8 @@ class SubDeviceState:
     when it names none, see :func:`~..devices.model_settings.battery_level`); None
     when the block reports none of them or a value the model reads as no level, and for
     a model whose settings, bundled or listed, declare no level
-    (:meth:`Station.has_battery` False: a siren, a keypad, a mains-powered camera)."""
+    (:meth:`Station.has_battery` False: a siren, a keypad, a mains-powered camera,
+    or a device whose battery parameter represents voltage rather than a level)."""
     wifi_rssi: int | None = None
     """Wi-Fi signal in dBm (param 1142), reported by cameras."""
     sub1g_rssi: int | None = None
@@ -519,8 +521,9 @@ class SubDeviceState:
     device-list refreshes."""
     pir_event_ms: int | None = None
     """Param 1605 in epoch ms, which the app names ``MOTION_SENSOR_PIR_EVT``: read
-    as the time of the last PIR event (declared, not proven to move on motion). It is
-    not a last-seen time. None when absent or outside :data:`EPOCH_MS_RANGE`."""
+    as the time of the last PIR event (declared; reported to advance on motion on
+    a T8910 behind a HomeBase 2). It is not a last-seen time.
+    None when absent or outside :data:`EPOCH_MS_RANGE`."""
     online: bool | None = None
     """Whether the station still reaches this device (param 1131). None when the
     block omits it, which is never a default: no answer is not the same as offline.
@@ -558,8 +561,8 @@ class SubDeviceState:
     """A sensor's or siren's low-battery flag (param 1601, handler ``sensor_is_low_power``)."""
     battery_voltage: float | None = None
     """Battery voltage in V, for a model with a recorded conversion of its raw battery
-    value (:meth:`Station.battery_voltage_support`, graded *reported*: the T8970 siren's
-    1101); None for every other model, without the param, and for a raw value outside
+    value (:meth:`Station.battery_voltage_support`, graded *reported*: T8970 and T8910
+    param 1101); None without a recorded conversion or param, or a raw value outside
     the conversion's window (:mod:`~..devices.battery_voltage`)."""
     battery_voltage_raw: int | None = None
     """The raw value :attr:`battery_voltage` is read from, also when it lies outside the
@@ -569,8 +572,8 @@ class SubDeviceState:
     """Whether a firmware update is being installed (param 1134, the flag the eufy app's
     device card shows as upgrading); None when the block omits it."""
     pir_sensitivity_raw: int | None = None
-    """A motion sensor's raw PIR sensitivity (param 1609). The handler maps only 0-2
-    to a level; other values (a T8910 reported 8) have no vendor meaning."""
+    """Raw PIR sensitivity (1609). Use the model setting for its public level;
+    T8910 maps raw 80, 53, 37, 18 and 8 to app levels 1 through 5."""
     params: Mapping[int, str | None] = field(repr=False)
     stored_mode_params: Mapping[int, str] = field(default_factory=dict, repr=False)
     """The per-mode action and delay values a pro-alarm station's stored mode tables
@@ -1287,6 +1290,7 @@ class Station:
         self._rtc_image_calls: dict[int, asyncio.Event] = {}
         """Per channel, the live call a live image opened for itself while it runs, set
         when it ends (:meth:`_rtc_live_image`)."""
+        self._motion_sensor = StationMotionSensor(self)
         self._merge_locks: dict[tuple[int, int], asyncio.Lock] = {}
         """Per (channel, parameter), held by a setting write from its fresh read until
         its reply (:meth:`_merging`)."""
@@ -1691,6 +1695,9 @@ class Station:
         such a model). A low-battery flag
         (:attr:`SubDeviceState.low_battery`) is separate.
 
+        A parameter with a recorded voltage conversion is not a percentage
+        reading, even where the model declares battery_value (T8910).
+
         None when the model has no settings list or the serial no catalogued model.
         Sync; raises ``UnsupportedError`` as :meth:`settings_for`.
         """
@@ -1700,12 +1707,15 @@ class Station:
             # Lazy: an uncatalogued serial returns None before settings_for can raise.
             yield from self.settings_for(serial)
 
-        return declares_battery(serial, settings())
+        declared = declares_battery(serial, settings())
+        if declared is True:
+            return bool(battery_reads(self._product_code(serial)))
+        return declared
 
     def battery_voltage_support(self, device_sn: str) -> Evidence:
         """How :attr:`SubDeviceState.battery_voltage` of ``device_sn`` is known: the
-        recorded conversion's grade (*reported* for the T8970 siren, from a user's
-        multimeter readings; the eufy app shows no voltage), else ``UNKNOWN`` with the
+        recorded conversion's grade (*reported* for the T8970 siren and T8910 motion
+        sensor, from contributor multimeter readings), else ``UNKNOWN`` with the
         reason (the field stays None), also for a device not paired here. Build a voltage
         sensor only where it is not ``UNKNOWN``. Sync, no I/O.
         """
@@ -1929,7 +1939,8 @@ class Station:
         :class:`~..events.PresetsChanged`, :class:`~..events.ZoomChanged`,
         :class:`~..events.DeviceAlarmChanged`, :class:`~..events.LockStateChanged`,
         :class:`~..events.GarageDoorChanged`,
-        :class:`~..events.DetectedEventsCounted` and :class:`~..events.RecordedEventsCounted`);
+        :class:`~..events.DetectedEventsCounted`, :class:`~..events.RecordedEventsCounted`,
+        :class:`~..events.MotionActivity`);
         returns the unsubscribe callable."""
         unsubscribes = (self.session.subscribe(callback), self._bus.subscribe(callback))
 
@@ -1993,7 +2004,14 @@ class Station:
         state = self.state
         if state is None:
             return
-        self._activity.observe(state)
+        pir_report_times = {
+            channel: stamp
+            for channel in state.devices
+            if self.session.param_origins.get((channel, PARAM_PIR_EVENT_MS))
+            is not ParamOrigin.LOCAL_WRITE
+            and (stamp := self.session.param_time((channel, PARAM_PIR_EVENT_MS))) is not None
+        }
+        self._activity.observe(state, pir_report_times=pir_report_times)
         if state == self._emitted_state:
             return
         self._emitted_state = state
@@ -2185,9 +2203,10 @@ class Station:
         name) emits :class:`~..events.StationStateChanged` once the station has a state;
         another firmware or second firmware in the record also emits
         :class:`~..events.DevicesChanged` naming this station in ``firmware``.
-        Only this station's own entry counts (a hub's paired devices report through the hub,
-        :meth:`update_sub_devices` takes their records); an entry of another serial changes
-        nothing.
+        Only this station's own entry counts (an entry of another serial changes nothing).
+        Paired devices normally report through the hub; after taking their records with
+        :meth:`update_sub_devices`, also admit their declared last-motion timestamps from
+        the device list, without merging their other cloud parameters.
 
         The record also sets the session's
         :attr:`~..p2p.session.StationSession.command_channel` (:func:`~.base.command_channel`).
@@ -2219,8 +2238,52 @@ class Station:
                 dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
             )
         self._on_dump_complete()
+        news += self._apply_paired_motion_reports(now)
         if refirmed:
             self._bus.emit(DevicesChanged(station_sn=self.serial, firmware=(self.serial,)))
+        return news
+
+    def _apply_paired_motion_reports(self, observed_at: float) -> int:
+        """File the paired sensors' reported last-motion times from this device list.
+
+        The occurrence timestamp itself orders these reports: a cloud copy can carry a
+        later occurrence even when its update_time predates a local read, or is absent.
+        Use the list's observation time as the freshness stamp for this parameter only,
+        so a fresh report can establish a new baseline after a reconnect. Do not replace
+        a usable held timestamp with an older or invalid one. The normal dump observer
+        deduplicates advances from every origin; no other child parameters are merged.
+        """
+        news = 0
+        by_channel = self._cloud_by_channel()
+        for child in self.sub_devices:
+            channel = child.channel
+            if (
+                channel is None
+                or channel == STATION_CHANNEL
+                or by_channel.get(channel) is not child
+                or self.motion_activity_support(child.device_sn).support is Support.UNKNOWN
+            ):
+                continue
+            values = [
+                value
+                for param in child.cloud_params
+                if param.param_id == PARAM_PIR_EVENT_MS
+                and (value := _epoch_ms_or_none(param.value)) is not None
+            ]
+            if not values:
+                continue
+            current = max(values)
+            key = (channel, PARAM_PIR_EVENT_MS)
+            held = _epoch_ms_or_none(self.session.params.get(key))
+            if held is not None and current < held:
+                continue
+            # A repeated fresh value may be the first reading after reconnect, but
+            # is not news and cannot emit another activity event.
+            accepted = self.session.ingest_cloud_params(
+                channel, [(PARAM_PIR_EVENT_MS, str(current), observed_at)]
+            )
+            if current != held:
+                news += accepted
         return news
 
     @property
@@ -3583,6 +3646,33 @@ class Station:
         :class:`~..exceptions.DeviceTimeoutError` when no result comes back.
         """
         await self._quick_response.async_play(device_sn, voice_id)
+
+    def motion_activity_support(self, device_sn: str) -> Evidence:
+        """Support for local motion timestamp observations. Sync, no I/O."""
+        if not self._is_paired(device_sn):
+            return Evidence(Support.UNKNOWN, _NOT_PAIRED)
+        return motion_activity_support(self._product_code(device_sn))
+
+    def motion_test_mode_support(self, device_sn: str) -> Evidence:
+        """Support for walk-test mode. Sync, no I/O."""
+        return self._motion_sensor.motion_test_mode_support(device_sn)
+
+    def motion_test_mode(self, device_sn: str) -> bool | None:
+        """Last reported walk-test state, not a live query."""
+        return self._motion_sensor.motion_test_mode(device_sn)
+
+    async def async_set_motion_test_mode(
+        self, device_sn: str, enabled: bool, *, timeout: float = 15.0
+    ) -> CommandOutcome:
+        """Enter or exit walk-test mode with fresh work-mode confirmation.
+
+        The timeout covers the send and confirmation together after the
+        motion-sensor operation lock is acquired. Neither guard mode nor
+        React to motion is a prerequisite.
+        """
+        return await self._motion_sensor.async_set_motion_test_mode(
+            device_sn, enabled, timeout=timeout
+        )
 
     def config_support(self, feature: StationFeature) -> Evidence:
         """How well the station configuration ``feature`` is supported on this station:

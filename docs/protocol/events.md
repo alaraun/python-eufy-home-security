@@ -443,6 +443,12 @@ battery warning) moves at once:
 | `{"cmd": 1550, "payload": {"status": s}}` (an entry sensor's door: 1 open, 0 closed) | 1550 := `s` |
 | `{"cmd": t, "payload": {"type": "updateCameraInfo", "value": v}}` | `t` := `v` |
 
+The eufy app declares a motion sensor's walk-test mode notification as
+`{"cmd": 1612, "payload": {"workmode": s}}`, where `s` is 1 for enabled and 0 for
+disabled **[declared]**. This notification was observed on a T8910 behind a
+HomeBase 2 **[reported by a contributor]**. The frame subheader identifies the
+sensor channel. Other work-mode values are not interpreted.
+
 What the library does with them:
 
 - The session takes them under any encryption, like the other state frames, and files
@@ -473,7 +479,7 @@ What the library does with them:
 | frame | meaning |
 |---|---|
 | `0x044F` without a request | parameter-change push: a full or partial dump, to diff against state **[verified]**. The library emits `ParamChanged` per frame and one `StationStateChanged` once the dump completes, if the state changed ([commands.md](commands.md)) |
-| `0x0547` cmd 1829 / 1550 / `updateCameraInfo` | parameter notifies: single values between dumps ([Parameter notifies](#parameter-notifies)) |
+| `0x0547` cmd 1829 / 1550 / 1612 / `updateCameraInfo` | parameter notifies: single values between dumps ([Parameter notifies](#parameter-notifies)) |
 | `0x048C` (1164) | the alarm delay ([Alarm delay](#alarm-delay)) |
 | `0x051A` | "new rows in the event database". Pull with a 1306 query. |
 | `0x047F` | guard mode in force after any change (see below) |
@@ -899,3 +905,31 @@ no clip id or path. Counter reporting can vary by model and firmware. HomeBase 2
 counter changes with notifications disabled have been observed. See the
 [hardware-verification matrix](../reference/hardware-verification.md) for
 tested models; do not assume identical reporting on other devices or firmware.
+
+## Motion sensor activity
+
+**[Reported by a contributor: T8910 behind HomeBase 2]**
+
+React to motion must be enabled in the eufy app for local motion activity.
+Push notifications are not required.
+
+Parameter 1605 contains the last PIR motion timestamp in epoch milliseconds
+(`SubDeviceState.pir_event_ms`). It advances during normal operation, including with
+notifications and the status LED disabled. No walk-test mode is required.
+
+For models declaring `sensor_motion_trigger_time`, `StationActivity` observes
+advances of the reported timestamp and emits `MotionActivity` with `station_sn`,
+`device_sn`, `event_time_ms` and `observed_at`. Existing parameter reads,
+parameter notifications and cloud device-list values for paired sensors
+share the same observer. No additional polling, station requests or cloud reads
+are required; cloud notifications are not a prerequisite.
+
+The first usable reading and the first fresh reading after reconnect or rebuild
+establish baselines without emitting. Duplicate, zero, missing and backward times
+neither emit nor replace the last usable baseline. A missing or explicitly offline
+device establishes a new baseline on return.
+
+This is a library-derived observation of the sensor's latest reported motion,
+not an eufy detection notification or an occupancy state. It cannot count motion
+occurrences between reads. Hardware observations are listed in the
+[hardware-verification matrix](../reference/hardware-verification.md).

@@ -1704,6 +1704,22 @@ class RecordedEventsCounted:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MotionActivity:
+    """An observed advance of a motion sensor's last PIR timestamp (1605).
+
+    Derived from the sensor's last-motion time in existing reads, notifications
+    or cloud parameter reports, not an eufy detection notification or a count of
+    occurrences between reads. First readings and reconnects establish baselines.
+    Duplicate, missing, zero and backward times do not emit or replace a baseline.
+    """
+
+    station_sn: str
+    device_sn: str
+    event_time_ms: int
+    observed_at: datetime
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class StationStateChanged:
     """A completed parameter dump changed a station's built state.
 
@@ -2223,6 +2239,7 @@ type Event = (
     | StationStateChanged
     | DetectedEventsCounted
     | RecordedEventsCounted
+    | MotionActivity
     | StationConfigChanged
     | StorageChanged
     | CameraBusyChanged

@@ -33,6 +33,7 @@ from ..events import (
     GuardModeChanged,
     LockStateChanged,
     ManagedAlarmChanged,
+    MotionActivity,
     MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
@@ -1124,6 +1125,15 @@ def _detected_events_counted_line(event: DetectedEventsCounted, show: bool) -> s
 @_renders(RecordedEventsCounted)
 def _recorded_events_counted_line(event: RecordedEventsCounted, show: bool) -> str:
     return _on_serial(event.device_sn, show, f"recorded events counted (aggregate +{event.count})")
+
+
+@_renders(MotionActivity)
+def _motion_activity_line(event: MotionActivity, show: bool) -> str:
+    return _on_serial(
+        event.device_sn,
+        show,
+        f"motion activity (PIR timestamp {event.event_time_ms} ms)",
+    )
 
 
 @_renders(ParamChanged)

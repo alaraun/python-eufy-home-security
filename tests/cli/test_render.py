@@ -34,6 +34,7 @@ from eufy_home_security.events import (
     LockStateChanged,
     ManagedAlarmChanged,
     ManagedAlarmEnd,
+    MotionActivity,
     MqttConnectionChanged,
     ParamChanged,
     PresetsChanged,
@@ -265,6 +266,25 @@ def test_counted_activity_monitor_lines() -> None:
     line = render.render_event(recorded, now=NOW, show_serials=False)
     assert "recorded events counted (aggregate +2)" in line
     assert SYNTHETIC.camera_sn not in line
+
+
+def test_motion_activity_monitor_line() -> None:
+    device_sn = "T8910" + SYNTHETIC.camera_sn[5:]
+    event = MotionActivity(
+        station_sn=SYNTHETIC.station_sn,
+        device_sn=device_sn,
+        event_time_ms=1700000000000,
+        observed_at=NOW,
+    )
+
+    line = render.render_event(event, now=NOW, show_serials=False)
+    assert "motion activity (PIR timestamp 1700000000000 ms)" in line
+    assert device_sn not in line
+    assert render.fmt_serial(device_sn, False) in line
+
+    shown = render.render_event(event, now=NOW, show_serials=True)
+    assert device_sn in shown
+    assert render.event_json(event)["type"] == "MotionActivity"
 
 
 def test_every_event_type_has_a_monitor_line() -> None:

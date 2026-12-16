@@ -883,8 +883,9 @@ A `DataUpdateCoordinator[StationState]` per station:
   to deliver a motion sensor's motion: a sensor's motion entity needs push. A sensor push
   that does arrive over P2P is decoded like the cloud one (`SecurityEvent.detection` is
   `MOTION` for `msg_type` 14). `SubDeviceState.pir_event_ms` (param 1605, the sensor's
-  last PIR event time) changes only when a parameter dump carries a new value; the library
-  emits no motion event from it.
+  last PIR event time) changes when a parameter dump carries a new value. On supported
+  sensors the library observes advances as a separate `MotionActivity` event; see
+  [Motion Activity](#motion-activity). This is not a `SecurityEvent` detection push.
 - **Detections the guard mode holds back:** besides the route (above), the station
   itself sends a device's detections only in modes whose action for that device has
   Notification on; `station.detection_delivery(device_sn)` says which. See
@@ -1516,22 +1517,34 @@ A closed session (`async_close`) never reconnects on its own — build a new
       attributes at most.
   - Sensor or siren: `low_battery` (param 1601) is the device's own low-battery flag, a
     battery binary sensor beside `battery` (or alone, where `has_battery` is False). It
-    does not follow `has_battery`. `pir_sensitivity_raw` (1609) is raw; the
-    handler names only 0-2, so do not expose it as the sensitivity setting.
-  - `battery_voltage` (V, two decimals) where `station.battery_voltage_support(device_sn)`
-    is not `Support.UNKNOWN`: the T8970 siren's raw battery value (1101) read as 2.56 V +
-    0.01 V per unit, graded *reported* (a user's multimeter readings on two sirens behind
-    a HomeBase 2, [§ Reported by
-    users](../reference/hardware-verification.md#reported-by-users)); the eufy app shows
-    no voltage and no level for it. None outside 2.6-3.4 V and without the param;
-    `battery_voltage_raw` keeps the raw value in either case. The window's lower end
-    leaves out the encoding's floor (raw 0-3, 2.56-2.59 V), where a cell at or below 2.56
-    V cannot be expressed: a raw value below 4 means a cell below 2.6 V. When the
-    low-battery flag (1601) sets is not measured. Rechargeable Li-ion cells (3.6-4.2 V)
-    read above the window. A diagnostic sensor (device class voltage, unit V, state class
-    measurement) with `battery_voltage_raw` as an attribute, beside `low_battery`, never a
-    Battery level sensor; say in its description that the conversion is a user's
-    measurement. Every other model keeps both None.
+    does not follow `has_battery`. For sensitivity, use the model's
+    `sensor_motion_detection_sensitivity_level` setting, not `pir_sensitivity_raw`
+    (1609), which is the raw parameter value.
+  - `battery_voltage` (V) where `station.battery_voltage_support(device_sn).support`
+    is not `Support.UNKNOWN`. Both conversions below are graded *reported*, based on
+    multimeter readings on devices paired to a HomeBase 2 (see [§ Reported by
+    users](../reference/hardware-verification.md#reported-by-users)).
+
+    - T8970 siren: 2.56 V + 0.01 V per raw unit of param 1101. The eufy app shows
+      neither voltage nor battery level. The conversion window excludes the encoding's
+      floor (raw 0-3, 2.56-2.59 V), where a cell at or below 2.56 V cannot be expressed.
+      A raw value below 4 means a cell below 2.6 V. Rechargeable Li-ion cells
+      (3.6-4.2 V) read above the window.
+    - T8910 motion sensor: 0.1 V per raw unit of param 1101. Six multimeter observations,
+      including a battery replacement on the same sensor, support this interpretation.
+      Although the model declares `battery_value`, the library excludes this voltage
+      parameter from percentage readings. Its resolution is 0.1 V; the exact rounding
+      and encoding limits remain unmeasured.
+
+    Both conversions use a conservative 2.6-3.4 V window. `battery_voltage` is None
+    outside that window or without the parameter; `battery_voltage_raw` retains a
+    usable raw value even outside the window. The low-battery threshold has not been
+    measured. Models without a recorded conversion keep both voltage fields None.
+
+    Expose the existing diagnostic sensor (device class voltage, unit V, state class
+    measurement), with `battery_voltage_raw` as an attribute, beside `low_battery`.
+    Do not present the voltage as a battery percentage. Describe the conversion as
+    based on contributor measurements.
   - `upgrading` (`SubDeviceState` param 1134; `StationState` 1133, or 1134 on a
     standalone device): True while a firmware update is being installed, the flag the
     eufy app's device card shows as upgrading (*declared*). The `update` entity's
@@ -1871,6 +1884,51 @@ show the grade. After a restart the station's state is unavailable until the ses
 reconnects on its own (a `ConnectionChanged` reports the drop and the return); do not
 retry the restart meanwhile. Wire formats:
 [commands.md](../protocol/commands.md#station-actions-verified-t8030-declared-app).
+
+### Motion Activity
+
+React to motion must be enabled in the eufy app for local motion activity.
+Push notifications are not required.
+**[Reported by a contributor: T8910 behind HomeBase 2]**
+
+Expose a Motion Activity event entity where
+`station.motion_activity_support(device_sn).support` is not `Support.UNKNOWN`.
+Subscribe to the library's `MotionActivity` event rather than tracking raw parameters
+in the integration. `event_time_ms` is the reported motion timestamp; `observed_at` is
+the library's observation time. This event is distinct from `SecurityEvent`,
+`DetectedEventsCounted` and `RecordedEventsCounted`.
+
+Motion Activity uses the reported last-motion timestamp from existing station
+reads, parameter notifications and reports from the existing cloud device-list refresh. All
+paths share the same baseline and deduplication. Reuse the integration's activity
+polling interval without starting another polling task. A shorter interval can
+reduce observation latency but increases station traffic.
+
+The event represents the latest observed motion occurrence, not continuous occupancy
+or a complete count of detections.
+
+### Motion sensor walk-test mode
+
+Models declaring both walk-test actions and `sensor_motion_trigger_time`
+(T8910 and T90M0) declare support for the app's user test mode.
+Entry and exit were tested by a contributor on T8910 behind HomeBase 2.
+
+- `station.motion_test_mode_support(device_sn)` describes support.
+- `station.motion_test_mode(device_sn)` returns the last reported state, or None
+  before a usable notification.
+- `await station.async_set_motion_test_mode(device_sn, True)` enters test mode.
+- `await station.async_set_motion_test_mode(device_sn, False)` exits test mode.
+
+Both operations require a fresh matching 1612 work-mode report.
+This confirmation has been reported on T8910 only.
+Operation was tested in Disarmed, Home and Custom modes, independently of the
+React to motion setting.
+
+Walk-test mode is separate from normal motion event delivery. On the tested
+T8910/HomeBase 2, the red LED flashed on movement during walk-test and ordinary
+app motion notifications stopped, including in a mode with React to motion and
+notifications enabled. The library does not change guard mode or its action
+settings. Cached state is not a live query.
 
 ### Device sirens and the camera switch
 

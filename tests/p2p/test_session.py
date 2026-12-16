@@ -8157,3 +8157,64 @@ async def test_an_arm_leaves_no_receipt_wait_pending(station: FakeStation) -> No
     finally:
         await session.async_close()
     assert left == []
+
+
+async def test_ecb_scalar_before_send_hook(station: FakeStation) -> None:
+    session = make_session(station, Provider(station))
+    called = False
+
+    def before_send() -> None:
+        nonlocal called
+        assert session._op_lock.locked()
+        assert not station.ecb_received
+        called = True
+
+    try:
+        await session.async_send_ecb_scalar(1250, 30, channel=0, before_send=before_send)
+        assert called
+        assert station.ecb_received == [(1250, 0, 30)]
+    finally:
+        await session.async_close()
+
+
+async def test_ecb_scalar_before_send_hook_can_refuse(
+    station: FakeStation,
+) -> None:
+    session = make_session(station, Provider(station))
+
+    def before_send() -> None:
+        raise UnsupportedError("pre-send refusal")
+
+    try:
+        with pytest.raises(UnsupportedError, match="pre-send refusal"):
+            await session.async_send_ecb_scalar(1250, 30, channel=0, before_send=before_send)
+        assert not station.ecb_received
+    finally:
+        await session.async_close()
+
+
+async def test_ecb_scalar_before_send_hook_runs_once_on_retry(
+    station: FakeStation,
+) -> None:
+    """A busy-result resend retains the original pre-send boundary."""
+    station.refused_scalars = _BusyOnce({1400: 1})
+    session = make_session(station, Provider(station))
+    calls = 0
+
+    def before_send() -> None:
+        nonlocal calls
+        assert session._op_lock.locked()
+        assert not station.ecb_received
+        calls += 1
+
+    try:
+        await session.async_send_ecb_scalar(
+            1400, 50, channel=0, timeout=1.0, before_send=before_send
+        )
+        assert calls == 1
+        assert station.ecb_received == [
+            (1400, 0, 50),
+            (1400, 0, 50),
+        ]
+    finally:
+        await session.async_close()

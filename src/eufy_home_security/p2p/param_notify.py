@@ -9,6 +9,8 @@ the frame's subheader byte 2 (255 = the station); the forms, as the eufy app rea
   be a JSON string of the list, or the list written ``key=value``; an item's ``dev_type``
   names the same device as the subheader and is not read for filing;
 * an entry sensor's door state, ``{"cmd": 1550, "payload": {"status": s}}``: 1550 := ``s``;
+* a motion sensor's test mode, ``{"cmd": 1612, "payload": {"workmode": s}}``:
+  1612 := ``s`` (0 or 1);
 * ``{"cmd": t, "payload": {"type": "updateCameraInfo", "value": v}}``: ``t`` := ``v``.
 
 An int value is filed as its decimal string, as the dump's values are. Pure: the session
@@ -29,6 +31,9 @@ CMD_SENSOR_STATUS: Final = 1829
 """A sensor's status list (the app's ``APP_CMD_SENSOR_STATUS``)."""
 CMD_ENTRY_SENSOR_STATUS: Final = 1550
 """An entry sensor's door state, also the parameter that holds it."""
+CMD_MOTION_SENSOR_WORK_MODE: Final = 1612
+"""A motion sensor's user test mode (declared by the app;
+reported on T8910 behind HomeBase 2)."""
 UPDATE_CAMERA_INFO: Final = "updateCameraInfo"
 """The ``payload.type`` of a notify that sets the parameter its ``cmd`` names."""
 
@@ -122,4 +127,7 @@ def decode_param_notify(obj: Mapping[str, Any]) -> ParamNotify | None:
     if cmd == CMD_ENTRY_SENSOR_STATUS:
         status = json_int(payload.get("status")) if payload is not None else None
         return _single(cmd, status)
+    if cmd == CMD_MOTION_SENSOR_WORK_MODE:
+        mode = json_int(payload.get("workmode")) if payload is not None else None
+        return _single(cmd, mode if mode in (0, 1) else None)
     return None

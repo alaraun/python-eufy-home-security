@@ -272,8 +272,9 @@ _T8910 = DeviceProfile(
             Capability.PIR_EVENT_TIME: Evidence(
                 Support.DECLARED,
                 "eufy app MOTION_SENSOR_PIR_EVT (param 1605)",
-                "epoch ms on the sensor's block only in the same dumps; whether it moves on "
-                "motion past a working sensor is untested, so it is no last-seen time",
+                "epoch ms on the sensor's block in HomeBase 3 dumps; contributor "
+                "observed advancing motion timestamps on T8910 fw 2.0.1.1 "
+                "behind HomeBase 2; not a last-seen time",
             ),
         }
     ),
