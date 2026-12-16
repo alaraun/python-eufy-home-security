@@ -26,13 +26,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import math
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from ..exceptions import (
     CaptureStoppedError,
@@ -42,7 +44,6 @@ from ..exceptions import (
 from .clip import ClipWriter, MediaClip, mux_frames
 from .encoder import SETTLE_STANDALONE, SETTLE_STATION, StreamEncoder
 from .media import MediaFrame, MediaKind
-from .session.media_stream import MediaStream
 
 if TYPE_CHECKING:
     from ..devices.talkback import Talkback
@@ -58,6 +59,7 @@ __all__ = [
     "FrameStream",
     "ResizePolicy",
     "StreamBroadcast",
+    "TalkbackStream",
 ]
 
 #: How many muxed chunks a subscriber may fall behind before it is resynchronised.
@@ -89,6 +91,25 @@ class FrameStream(Protocol):
     def __aiter__(self) -> AsyncIterator[MediaFrame]: ...
 
     async def aclose(self) -> None: ...
+
+
+class TalkbackStream(Protocol):
+    """A stream that offers the camera's speaker: :class:`~.session.MediaStream`, or a
+    wrapper that forwards these two members to one."""
+
+    @property
+    def talkback_ready(self) -> bool: ...
+
+    def async_talkback(
+        self, talkback: Talkback
+    ) -> AbstractAsyncContextManager[TalkbackSpeaker]: ...
+
+
+def _ready_speaker(stream: FrameStream | None) -> TalkbackStream | None:
+    """``stream`` when it offers a speaker and is ready for talkback, else None."""
+    if hasattr(stream, "async_talkback") and getattr(stream, "talkback_ready", False):
+        return cast("TalkbackStream", stream)
+    return None
 
 
 class _Subscriber:
@@ -212,6 +233,16 @@ class StreamBroadcast:
     ``fill_audio`` (with ``audio``) declares the AAC track at the start and carries
     silence until the camera's audio arrives, so a stream started before the first
     audio frame still has audio; a camera that sends none yields a silent track.
+
+    ``on_stream_closed`` is called with no arguments once per call of ``open_stream``,
+    whichever transport the stream uses, on the event loop after that open failed or was
+    cancelled or the stream it returned was closed. :attr:`running` is False by then and
+    :attr:`error` says why, unless a new subscriber already started the next stream. When
+    :meth:`aclose` or the last subscriber's leave stops the camera, the call has happened
+    by the time that returns, also when another stop was already closing the stream. A
+    subscribers' end that keeps the camera open for a reconnect does not call it. It is a
+    plain callable: an awaitable it returns is not awaited (a coroutine is closed and a
+    warning logged). An exception it raises is logged and does not affect the broadcast.
     """
 
     def __init__(
@@ -226,6 +257,7 @@ class StreamBroadcast:
         resize_grace: float = 0.0,
         fill_audio: bool = True,
         name: str = "stream",
+        on_stream_closed: Callable[[], None] | None = None,
     ) -> None:
         if on_resize not in ("continue", "end"):
             msg = f"on_resize must be 'continue' or 'end', not {on_resize!r}"
@@ -248,10 +280,13 @@ class StreamBroadcast:
         self._on_resize: ResizePolicy = on_resize
         self._resize_grace = max(0.0, resize_grace)
         self._name = name
+        self._on_stream_closed: Callable[[], object] | None = on_stream_closed
+        self._warned_awaitable_hook = False
         self._subscribers: set[_Subscriber] = set()
         self._taps: set[_Tap] = set()
         self._encoder = self._new_encoder()
         self._pump: asyncio.Task[None] | None = None
+        self._ending: set[asyncio.Task[None]] = set()
         self._stream: FrameStream | None = None
         self._started = asyncio.Event()
         self._error: Exception | None = None
@@ -271,9 +306,9 @@ class StreamBroadcast:
 
     @property
     def talkback_ready(self) -> bool:
-        """Whether a subscribed P2P live view is receiving media."""
-        stream = self._stream
-        return bool(self._subscribers) and isinstance(stream, MediaStream) and stream.talkback_ready
+        """Whether a subscribed live view offers a speaker (:class:`TalkbackStream`) and is
+        receiving media for it."""
+        return bool(self._subscribers) and _ready_speaker(self._stream) is not None
 
     @contextlib.asynccontextmanager
     async def async_talkback(self, talkback: Talkback) -> AsyncIterator[TalkbackSpeaker]:
@@ -282,8 +317,8 @@ class StreamBroadcast:
         Check Station.talkback_support first. Entering a talkback context never
         wakes a camera or opens a live view.
         """
-        stream = self._stream
-        if not isinstance(stream, MediaStream) or not self.talkback_ready:
+        stream = _ready_speaker(self._stream)
+        if stream is None or not self._subscribers:
             raise UnsupportedError("Open the live view with AAC-LC audio before starting talkback")
         async with stream.async_talkback(talkback) as speaker:
             yield speaker
@@ -365,11 +400,17 @@ class StreamBroadcast:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Stop the camera stream and release every subscriber and capture."""
+        """Stop the camera stream and release every subscriber and capture.
+
+        Returns once every stop in progress has closed its stream. Cancelling the caller
+        (a timeout) raises in the caller; the close goes on in the background.
+        """
         self._end_grace()
-        await self._stop()
-        self._finish_subscribers()
-        self._end_taps()
+        try:
+            await self._stop()
+        finally:
+            self._finish_subscribers()
+            self._end_taps()
 
     async def _close_stream(self) -> None:
         stream, self._stream = self._stream, None
@@ -501,12 +542,18 @@ class StreamBroadcast:
         )
 
     async def _stop(self) -> None:
-        """Stop the pump and the camera stream, leaving subscribers untouched."""
+        """Stop the pump and the camera stream, leaving subscribers untouched.
+
+        Waits for every pump still ending, also one another stop cancelled, so the close
+        hook has run when this returns.
+        """
         pump, self._pump = self._pump, None
         if pump is not None and not pump.done():
             pump.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await pump
+            self._ending.add(pump)
+            pump.add_done_callback(self._ending.discard)
+        if self._ending:
+            await asyncio.wait(set(self._ending))
         await self._close_stream()
 
     def _ensure_pump(self) -> None:
@@ -584,6 +631,32 @@ class StreamBroadcast:
     # ── the pump ─────────────────────────────────────────────────────────────
 
     async def _run(self) -> None:
+        """Run one camera stream; report its close once the task has ended."""
+        try:
+            await self._pump_stream()
+        finally:
+            if (hook := self._on_stream_closed) is not None:
+                # Runs after the task is done (``running`` False), before its awaiters resume.
+                asyncio.get_running_loop().call_soon(self._stream_closed, hook)
+
+    def _stream_closed(self, hook: Callable[[], object]) -> None:
+        try:
+            result = hook()
+        except Exception:
+            _LOGGER.exception("%s: on_stream_closed raised", self._name)
+            return
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                result.close()
+            if not self._warned_awaitable_hook:
+                self._warned_awaitable_hook = True
+                _LOGGER.warning(
+                    "%s: on_stream_closed returned an awaitable, which is not awaited; "
+                    "pass a plain callable",
+                    self._name,
+                )
+
+    async def _pump_stream(self) -> None:
         """Read the camera, mux, and hand the bytes to every subscriber."""
         try:
             stream = await self._open_stream()
