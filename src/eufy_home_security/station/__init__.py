@@ -2039,7 +2039,8 @@ class Station:
     def stats(self) -> SessionStats:
         """Health counters of this station's session, JSON-safe and identifier-free, with
         the lens list of each camera sent a layout (a HomeBase 3's multi-camera open),
-        by channel (:attr:`~..p2p.session.SessionStats.lens_lists_by_channel`)."""
+        by channel (:attr:`~..p2p.session.SessionStats.lens_lists_by_channel`), and what the
+        newest WebRTC live call received (:attr:`~..p2p.session.SessionStats.rtc_live_call`)."""
         sent = sorted(
             (
                 (d.channel, d)
@@ -2053,7 +2054,10 @@ class Station:
             for channel, device in sent
             for lenses, source in (self._lens_list(device),)
         }
-        return replace(self.session.stats(), lens_lists_by_channel=lens_lists)
+        live_call = None if self._rtc_live is None else self._rtc_live.last_call_stats()
+        return replace(
+            self.session.stats(), lens_lists_by_channel=lens_lists, rtc_live_call=live_call
+        )
 
     # ── reads ────────────────────────────────────────────────────────────────
 

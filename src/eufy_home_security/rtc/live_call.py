@@ -59,6 +59,7 @@ from .crypto import RtcSignalingCrypto
 from .data_call import DataCall, open_data_call
 from .failover import RELOGIN_INTERVAL, CallFailover
 from .ice import IceAgent, IceTransport, require_aioice
+from .live_media import ReceiverStats
 from .live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from .media_call import MediaCall, open_media_call
 from .media_command import MediaCommands
@@ -198,6 +199,7 @@ async def start_live(
     data_call_up: Callable[[], CommandSender | None] | None = None,
     number: Callable[[LiveCommand], LiveCommand] | None = None,
     sealed: bool = True,
+    on_stream: Callable[[RtcLiveStream], None] | None = None,
 ) -> RtcLiveStream:
     """Open the live view on an answered, connected ``call``: send ``open_command`` on
     the call it names (:attr:`LiveCommand.route`: the call's command route, or the data
@@ -208,8 +210,9 @@ async def start_live(
     stop on the data call goes on the one ``data_call_up`` returns, and none is sent (a
     DEBUG line) when it returns None: the close never places a data call. ``sealed``:
     whether a command with a body is sealed on the call's command route
-    (:func:`~..devices.rtc_routes.seals_commands`). Raises what the route's ``request``
-    raises for the open (and ``data_call`` for its call),
+    (:func:`~..devices.rtc_routes.seals_commands`). ``on_stream`` gets the stream before the
+    open goes out (a failed open, or an ``on_stream`` that raises, closes it). Raises what the
+    route's ``request`` raises for the open (and ``data_call`` for its call),
     :class:`~..exceptions.UnsupportedError` for an open on the data call without
     ``data_call`` or a stop there without ``data_call_up``, and
     :class:`~..exceptions.ProtocolError` for a media key the command route cannot take;
@@ -271,6 +274,8 @@ async def start_live(
 
     stream = call.stream(stop=stop, on_rtcp=commands.feed, first_frame_timeout=first_frame_timeout)
     try:
+        if on_stream is not None:
+            on_stream(stream)
         await send_open()
     except BaseException:
         await stream.aclose()
@@ -352,6 +357,16 @@ class RtcLiveOpener:
         self._closing: set[asyncio.Task[None]] = set()
         self._opening: set[asyncio.Task[RtcLiveStream]] = set()
         self._closed = False
+        self._last_call: tuple[int, ReceiverStats] | None = None
+
+    def last_call_stats(self) -> dict[str, Any] | None:
+        """What the newest live call whose connection came up received (its open answered
+        or not; open or ended), as a JSON-safe dict: ``channel`` (its camera's) and the
+        counts (:meth:`~.live_media.ReceiverStats.as_dict`); None before the first."""
+        if self._last_call is None:
+            return None
+        channel, received = self._last_call
+        return {"channel": channel, **received.as_dict()}
 
     async def account_id(self) -> str:
         """The station owner's account id the open and stop name (asked on every call;
@@ -473,6 +488,7 @@ class RtcLiveOpener:
                 data_call_up=lambda: self._data_up(client),
                 number=lambda command: self._number(command, client),
                 sealed=sealed,
+                on_stream=lambda stream: self._note_call(channel, stream),
             )
         except BaseException as exc:
             try:
@@ -489,6 +505,9 @@ class RtcLiveOpener:
         opened.append(stream)
         self._streams[stream] = client
         return stream
+
+    def _note_call(self, channel: int, stream: RtcLiveStream) -> None:
+        self._last_call = (channel, stream.receive_stats)
 
     def _number(self, command: LiveCommand, client: SignalingClient) -> LiveCommand:
         """``command`` with ``client``'s next stream number in its header byte 0x0e when
