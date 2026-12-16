@@ -276,6 +276,8 @@ class _RekeyRequiredError(CloudApiError):
         self, code: int, message: str = "", *, endpoint: str = "", status: int = 200
     ) -> None:
         self.status = status
+        # The ``ab`` of a login's region fallback this answer refused, else None.
+        self.fallback_ab: str | None = None
         super().__init__(code, message, endpoint=endpoint)
 
     def refused(self) -> KeyExchangeRefusedError:
@@ -807,7 +809,9 @@ class EufyCloudApi:
         cache, so a new instance answers there too) and the other scopes follow, each
         of which may ask in turn —
         :class:`AuthenticationError` on bad credentials,
-        :class:`RateLimitedError` when throttled or locked, and
+        :class:`RateLimitedError` when throttled or locked,
+        :class:`KeyExchangeRefusedError` when the gateway refuses a login's key identity
+        again after one new key exchange (a captcha answer included), and
         :class:`SessionReplacedError` after another client took the session over
         (only ``force`` logs in again then, and the latch is released only once that
         login succeeds).
@@ -1324,11 +1328,12 @@ class EufyCloudApi:
 
         Only with the country known and a password at hand (a cached one, or a string;
         never a prompt). The cached session stays in use whatever happens: a hold-off, a
-        spent budget or no network leaves it for the next :meth:`async_login`; any other
-        refusal (a challenge, a credential or body-code error) is recorded so it is not
-        asked again for this country; a :class:`StorageError` (the cache, not the cloud)
-        propagates and records nothing. The re-login runs unattended: a challenge it meets
-        asks eufy for no e-mailed code and no captcha.
+        spent budget, no network or a lapsed key identity
+        (:class:`KeyExchangeRefusedError`) leaves it for the next :meth:`async_login`;
+        any other refusal (a challenge, a credential or body-code error) is recorded so
+        it is not asked again for this country; a :class:`StorageError` (the cache, not
+        the cloud) propagates and records nothing. The re-login runs unattended: a
+        challenge it meets asks eufy for no e-mailed code and no captcha.
         """
         made = self._session_ab_wanted(region)
         if made is None or not self._password_at_hand(prompt=False):
@@ -1353,7 +1358,7 @@ class EufyCloudApi:
                 fallback=False,
                 interactive=False,
             )
-        except (RateLimitedError, CommunicationError) as err:
+        except (RateLimitedError, CommunicationError, KeyExchangeRefusedError) as err:
             _LOGGER.info(
                 "%s re-login with ab %s not done (%s); kept the session", region, wanted, err
             )
@@ -1400,8 +1405,12 @@ class EufyCloudApi:
         login; a credential, HTTP 401 or re-key refusal of it raises
         :class:`LoginVerificationError` and keeps the cached password. A captcha answer
         is sent under the key identity the scope's captcha was fetched under
-        (:meth:`_kept_captcha`: no key exchange), else as a new login; a re-key answer
-        to it drops that identity.
+        (:meth:`_kept_captcha`: no key exchange), else as a new login. A re-key answer
+        to any other login (or its account check), a captcha answer included, drops a
+        kept captcha identity and sends that login once more under a new key exchange
+        (the region fallback's login when that was the one refused), not counted again in
+        the budget; a second one (also to that exchange) raises
+        :class:`KeyExchangeRefusedError`.
         Every login, the answer included, first sends the account check
         (:meth:`_check_account`), whose answer decides whether the password or its
         SHA-256 is wrapped and whose refusal stops the login.
@@ -1427,35 +1436,62 @@ class EufyCloudApi:
             missing = "pending login" if verify_code else "captcha challenge" if captcha else ""
             identity = await self._login_identity(region, missing=missing)
             ab = self._settled_ab(region, wanted)
-        try:
-            hashed = await self._check_account(region, identity, ab, interactive=interactive)
-            if pending is not None:
-                request = self._answer_in_pending_login(
-                    region, pending, password, hashed, verify_code=verify_code, login_id=login_id
+        rekeyed = False
+        while True:
+            try:
+                if rekeyed:
+                    # Inside the try: a re-key answer to this exchange is the second one.
+                    identity = await self._login_identity(region)
+                hashed = await self._check_account(
+                    region, identity, ab, interactive=interactive, count=not rekeyed
                 )
-                answer = await self._send_login_request(request)
-            else:
-                request = _LoginRequest(
-                    identity,
-                    crypto.encrypt_login_password(password, sha256_first=hashed),
-                    ab,
-                    {
-                        "answer": captcha_answer or "",
-                        "captcha_id": captcha_id or "",
-                        "verify_code": verify_code or "",
-                        "login_id": login_id or "",
-                    },
+                if pending is not None:
+                    request = self._answer_in_pending_login(
+                        region,
+                        pending,
+                        password,
+                        hashed,
+                        verify_code=verify_code,
+                        login_id=login_id,
+                    )
+                    answer = await self._send_login_request(request)
+                else:
+                    request = _LoginRequest(
+                        identity,
+                        crypto.encrypt_login_password(password, sha256_first=hashed),
+                        ab,
+                        {
+                            "answer": captcha_answer or "",
+                            "captcha_id": captcha_id or "",
+                            "verify_code": verify_code or "",
+                            "login_id": login_id or "",
+                        },
+                    )
+                    request, answer = await self._send_new_login(
+                        region, request, fallback=fallback, interactive=interactive
+                    )
+                break
+            except LoginChallengeError:
+                raise  # the account check asked for a code or a captcha: nothing was refused
+            except _RekeyRequiredError as err:
+                if pending is None and not rekeyed:
+                    # As the app re-keys and resends any request: the gateway refused the
+                    # identity, so the passport service saw no login (not counted again).
+                    rekeyed = True
+                    # The request last sent: the country login was read and refused.
+                    ab = err.fallback_ab or ab
+                    await self._note_login_rekey(region, err, kept=kept is not None)
+                    continue
+                refusal = err.refused() if rekeyed else err
+                await self._handle_login_refusal(
+                    region, refusal, password, answering=bool(verify_code)
                 )
-                request, answer = await self._send_new_login(
-                    region, request, fallback=fallback, interactive=interactive
-                )
-        except LoginChallengeError:
-            raise  # the account check asked for a code or a captcha: nothing was refused
-        except (AuthenticationError, _RekeyRequiredError) as err:
-            if kept is not None and isinstance(err, _RekeyRequiredError):
-                await self._drop_kept_captcha(region)
-            await self._handle_login_refusal(region, err, password, answering=bool(verify_code))
-            raise
+                if refusal is err:
+                    raise
+                raise refusal from err
+            except AuthenticationError as err:
+                await self._handle_login_refusal(region, err, password, answering=bool(verify_code))
+                raise
         await self._raise_if_login_challenged(
             region, request, answer, answered=pending, interactive=interactive
         )
@@ -1538,14 +1574,15 @@ class EufyCloudApi:
         )
 
     async def _check_account(
-        self, region: str, identity: _Identity, ab: str, *, interactive: bool
+        self, region: str, identity: _Identity, ab: str, *, interactive: bool, count: bool = True
     ) -> bool:
         """The account check (``passport/validate_email``) a login sends first under its
         own identity, as the app does; whether the cloud asks for the password's
         SHA-256 (``enc_text`` ``sha2``, docs/protocol/cloud.md § Login).
 
-        Counted in the region's login budget before it is sent: the check and the login
-        it precedes are one attempt. Every refusal stops the login, classified as a
+        Counted in the region's login budget before it is sent (unless not ``count``: the
+        resend of an attempt the gateway refused unread): the check and the login it
+        precedes are one attempt. Every refusal stops the login, classified as a
         login's: a challenge code raises :class:`LoginChallengeError` (a captcha fetched
         only when ``interactive``), a throttle code or HTTP 429 starts the hold-off, a
         credential code raises :class:`AuthenticationError`, HTTP 401, a re-key answer
@@ -1554,7 +1591,8 @@ class EufyCloudApi:
         body code raises :class:`CloudApiError`, recorded as the scope's refusal for an
         extra country when ``interactive``.
         """
-        await self._count_login(region)
+        if count:
+            await self._count_login(region)
         try:
             code, resp, data = await self._account_check_answer(region, identity, ab)
         except CloudApiError as err:
@@ -1655,7 +1693,8 @@ class EufyCloudApi:
         an extra country's scope is recorded and raised as ``_ScopeRefusedError`` when
         ``interactive``. Of a region scope, with ``fallback``, it is sent once more
         with the region as ``ab`` (after the hold-off check), unless that was the
-        ``ab`` already. Every other refusal propagates.
+        ``ab`` already. Every other refusal propagates; a re-key answer to the fallback
+        carries its ``ab`` (``fallback_ab``).
         """
         try:
             return request, await self._send_login_request(request)
@@ -1684,7 +1723,11 @@ class EufyCloudApi:
             self._raise_if_held_off(login=True, region=region)
             await self._count_login(region)  # a second login; the same check's answer holds
             request = replace(request, ab=fallback_ab)
-            return request, await self._send_login_request(request)
+            try:
+                return request, await self._send_login_request(request)
+            except _RekeyRequiredError as rekey:
+                rekey.fallback_ab = fallback_ab
+                raise
 
     async def _send_login_request(self, request: _LoginRequest) -> _LoginAnswer:
         """Send ``request`` as one ``passport/login`` (:meth:`_send_login`)."""
@@ -1693,7 +1736,7 @@ class EufyCloudApi:
     async def _handle_login_refusal(
         self,
         region: str,
-        err: AuthenticationError | _RekeyRequiredError,
+        err: AuthenticationError | CloudApiError,
         password: str,
         *,
         answering: bool,
@@ -2116,14 +2159,20 @@ class EufyCloudApi:
             Identifier(identity.key_ident),
         )
 
-    async def _drop_kept_captcha(self, region: str) -> None:
-        """Forget ``region``'s kept captcha identity (the gateway no longer knows it);
-        the challenge's scope stays the one an answer goes to."""
+    async def _note_login_rekey(self, region: str, err: _RekeyRequiredError, *, kept: bool) -> None:
+        """Before a login is sent again under a new key exchange: log the re-key answer
+        ``err`` and, for a captcha answer under its ``kept`` identity, forget that identity
+        (the gateway no longer knows it); the challenge's scope stays the one an answer
+        goes to."""
         _LOGGER.info(
-            "the %s cloud no longer knows the captcha challenge's key identity; "
-            "the next answer is a new login",
+            "the %s cloud gateway no longer knows the %s key identity (%s); "
+            "sending the login again under a new key exchange",
             region,
+            "captcha challenge's" if kept else "login's",
+            err,
         )
+        if not kept:
+            return
         if isinstance(entries := self._cache.section("cloud").get(_PENDING_KEY), dict):
             entries.pop(region, None)
         await self._cache.async_save()

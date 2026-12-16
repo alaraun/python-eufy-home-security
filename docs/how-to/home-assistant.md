@@ -170,7 +170,7 @@ provides where it lives.
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
 | `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then) | on that refusal; cleared by a rescan, a later login there, or a change of the extra countries |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
-| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer. `async_forget_account` removes both |
+| `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer (the answer then goes once more under a new key exchange, and a new picture its 100033 brings is kept under that one). `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
@@ -236,21 +236,23 @@ session means another login, and a lost hold-off means calling a throttled cloud
   a new picture; show the form again with it. For an unreadable picture, `await
   eufy.async_new_captcha()` returns a new `LoginCaptcha` (`captcha_id`, `captcha_image`,
   `region`, named as on the challenge) without a login and without counting in the
-  budget. A `CloudApiError` on a captcha answer (the cloud no longer knew the picture's
-  key identity, which is dropped): call `async_new_captcha()` and show the form again
-  with that picture, so the answer goes under its identity instead of a new login
-  counted in the budget. While the scope waits for an e-mailed code,
-  `async_new_captcha()` raises that `verify_code` challenge again and fetches nothing.
-  Pass `login_id` only if you hold one; it is not part of the challenge. The library's
-  debug log shows a captcha picture as its length only and a captcha id or answer as
-  `***`, so a log of a failed sign-in can be shared. `LoginVerificationError` on the
-  answer: the code was refused and the pending login dropped; show the first step again
-  (a plain login e-mails a new code). The password stays cached. With extra countries
-  each scope logs in on its own, so an account with two-step verification answers one
-  challenge per scope: after an answer, `async_login` may raise the next scope's
-  challenge; show the form again. Two logins per scope count in that cluster's budget (3
-  per 6 h), so the last answer can meet `LoginLimitedError`; after its `retry_after`,
-  `async_login()` asks that scope again with a new code.
+  budget. When the cloud no longer knows the picture's key identity (HTTP 463), the
+  library sends the same answer once more under a new key exchange, as the app does, and
+  its answer decides as above: a session, or `LoginChallengeError` with a new picture. A
+  second refusal raises `KeyExchangeRefusedError`; show it as an error, not a new
+  picture. Any other `CloudApiError` on an answer is an error too. While the scope waits
+  for an e-mailed code, `async_new_captcha()` raises that `verify_code` challenge again
+  and fetches nothing. Pass `login_id` only if you hold one; it is not part of the
+  challenge. The library's debug log shows a captcha picture as its length only and,
+  unless secret logging is on (`set_secret_logging(True)`), a captcha id or answer as
+  `***`, so such a log of a failed sign-in can be shared. `LoginVerificationError` on
+  the answer: the code was refused and the pending login dropped; show the first step
+  again (a plain login e-mails a new code). The password stays cached. With extra
+  countries each scope logs in on its own, so an account with two-step verification
+  answers one challenge per scope: after an answer, `async_login` may raise the next
+  scope's challenge; show the form again. Two logins per scope count in that cluster's
+  budget (3 per 6 h), so the last answer can meet `LoginLimitedError`; after its
+  `retry_after`, `async_login()` asks that scope again with a new code.
 - **Reauth / reconfigure:** these carry a new password. If the entry is still loaded,
   unload it first. Build an instance on the store and call
   `await eufy.async_reauthenticate(password)`, then close, then
@@ -4140,7 +4142,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
 | `ModeInUseError` (an `UnsupportedError`; `reason`) | the mode is in use (current, or named by the schedule or its default); nothing was sent. `raise HomeAssistantError` with `reason` |
 | `ServedByOtherAccountError` (an `UnsupportedError`; `account`) | a lock another entry's account serves (`served_by` `other_account`): this entry builds no entity for it, so it reaches a service call only by serial. `raise ServiceValidationError` naming the entry whose `unique_id` is `err.account` (None while no account holds the lock: this entry is asked to reload and takes it then) |
-| `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it. Not a reauth and not a kick-out: no login was attempted and none helps by itself. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
+| `KeyExchangeRefusedError` (a `CloudApiError`; `code` 4404 or 463, `status` 463) | the cloud gateway refused the client's key identity and a new key exchange did not restore it (also on a login or a captcha answer, which the library sends once more under a new key exchange first). Not a reauth and not a kick-out: no login reached eufy and none helps by itself. In a config flow show it as a cloud error, not a new captcha picture. Carry on from the cache and retry on the next interval; the library re-keys at each attempt. Raise a repair issue only if it persists (hours) |
 | any error with `device_sn` (every `EufySecurityError` has the attribute, None by default) | the message names a device by its redacted serial (`T8030***4321 has no local station`); `err.device_sn` is that device's full serial (the first one the message names). Map it to the device's name for the user instead of matching the redacted form in the text; the message itself stays as it is, fit for logs |
 | any error with `device_sns` (every `EufySecurityError`; `()` by default) | every device the error is about, in the order the message names them, `device_sn` first: one serial for an error about one device, several where a message names several. A mode-table write (`async_set_mode_actions`, `async_set_mode_delays`, `async_set_mode_action`) names several: `CommandNotAppliedError` for the devices whose flag or delay the read-back does not show, or for paired devices missing from the parameter dump, and `UnsupportedError` for devices of no known kind. Name each device for the user; a channel the cloud lists no device on is in the message only |
 

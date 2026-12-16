@@ -146,8 +146,9 @@ class KeyExchangeRefusedError(CloudApiError):
     The gateway answers HTTP 463 (body code 4404 ``get identity error`` or 463) once the
     identity from the last key exchange has lapsed (after 72 hours, in one sample).
     The library then runs a new key exchange, keeps the auth token, and retries once, as
-    the eufy app does; this error means that retry was refused as well. The token and
-    credentials were not the problem, so it is not a reauth, and no login was attempted.
+    the eufy app does (a login, a captcha answer included, is sent once more the same
+    way); this error means that retry was refused as well. The token and credentials
+    were not the problem, so it is not a reauth, and no login reached the cloud.
     ``code`` is the body code, ``status`` the HTTP status (200 when the code came in a
     success envelope).
     """
