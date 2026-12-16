@@ -21,7 +21,9 @@ configuration files under no category takes the kind its constant's name reads a
 (:data:`KIND_RULES`); such a prefix whose constants read as different kinds is left out
 and reported. The station prefixes are every prefix the station check names, as a
 literal or as a model constant (:func:`check_prefixes`), and so are the view-mode
-check's. ``--check`` compares with the committed module.
+check's. The keep-alive products are the product codes whose configured features
+(:func:`feature_products`) hold :data:`PERIOD_PING`: the products whose link the app keeps
+alive for a window after a command. ``--check`` compares with the committed module.
 
 Runs on a maintainer host (the app's code is not shipped):
 
@@ -30,9 +32,10 @@ Runs on a maintainer host (the app's code is not shipped):
                       --view-mode-check FILE [--app-version V]
                       [--out FILE] [--check] [--allow-shrink]
 
-It refuses (exit 1, nothing written) when the inputs give no rows, no station prefix or
-no view-mode prefix, a check whose ``startsWith`` names no five-character prefix, or
-fewer than :data:`SHRINK_MARGIN` of the rows ``--out`` holds unless ``--allow-shrink``.
+It refuses (exit 1, nothing written) when the inputs give no rows, no station prefix, no
+view-mode prefix or no keep-alive product, a check whose ``startsWith`` names no
+five-character prefix, or fewer than :data:`SHRINK_MARGIN` of the rows ``--out`` holds
+unless ``--allow-shrink``.
 """
 
 from __future__ import annotations
@@ -57,6 +60,8 @@ PREFIX = re.compile(r"T[0-9A-Z]{4}")
 PRODUCT_CODE = re.compile(r"T[0-9][0-9A-Z-]*")
 #: The configuration's root, which every product and category descends from.
 ROOT_CATEGORY = "Base"
+#: The configured feature of a product whose link the app keeps alive after a command.
+PERIOD_PING = "period_ping"
 
 _CONSTANT = re.compile(r'public static final String ([A-Z0-9_]+) = "([^"]*)";')
 _ROW = re.compile(r'^    \("', re.MULTILINE)
@@ -144,6 +149,20 @@ def categories(text: str) -> dict[str, tuple[str, ...]]:
             node = parent[node]
         out[key] = tuple(chain)
     return out
+
+
+def feature_products(text: str, feature: str) -> frozenset[str]:
+    """The product codes of the device configuration whose features hold ``feature``.
+
+    A key's features are its parent's (as parsed so far: the keys are read in file order),
+    plus its ``extras``, less its ``excludes``; keys compare in upper case. Category labels
+    are left out of the result."""
+    features: dict[str, frozenset[str]] = {}
+    for key, value in json.loads(text).items():
+        parent = (value.get("parent") or "").upper()
+        own = features.get(parent, frozenset()) | set(value.get("extras") or ())
+        features[key.upper()] = own - set(value.get("excludes") or ())
+    return frozenset(k for k, f in features.items() if PRODUCT_CODE.fullmatch(k) and feature in f)
 
 
 def constants(text: str) -> dict[str, list[str]]:
@@ -260,6 +279,7 @@ def render(
     app_version: str,
     stations: frozenset[str],
     no_view_mode: frozenset[str],
+    period_ping: frozenset[str],
 ) -> str:
     """The generated module's text."""
     lines = [
@@ -271,7 +291,8 @@ def render(
         "none) and the app's product categories, nearest first (empty where the app files",
         "it under none). :data:`APP_STATIONS`: the serial prefixes the app addresses as a",
         "station. :data:`APP_NO_VIEW_MODE`: the serial prefixes whose live player adds no",
-        'view mode to a live open."""',
+        "view mode to a live open. :data:`APP_PERIOD_PING`: the product codes whose link the",
+        'app keeps alive for a window after a command."""',
         "",
         "from __future__ import annotations",
         "",
@@ -290,6 +311,10 @@ def render(
     lines += ["#: multi-live view (devices/live_view.py ``player_view``)."]
     lines += ["APP_NO_VIEW_MODE: Final[frozenset[str]] = frozenset({"]
     lines += [f'    "{prefix}",' for prefix in sorted(no_view_mode)]
+    lines += ["})", "#: Product codes whose link is kept alive for a window after a command"]
+    lines += ["#: (devices/model_settings.py ``keepalive_window``)."]
+    lines += ["APP_PERIOD_PING: Final[frozenset[str]] = frozenset({"]
+    lines += [f'    "{code}",' for code in sorted(period_ping)]
     lines += ["})", "# fmt: on", ""]
     return "\n".join(lines)
 
@@ -345,12 +370,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"{exc}; nothing written", file=sys.stderr)
         return 1
+    config = args.device_config.read_text(encoding="utf-8")
     rows, conflicts = build(
         constants(constants_text),
         device_types(args.type_map.read_text(encoding="utf-8"), type_ints),
-        categories(args.device_config.read_text(encoding="utf-8")),
+        categories(config),
         type_names(type_ints),
     )
+    period_ping = feature_products(config, PERIOD_PING)
     for line in conflicts:
         print(f"left out, kinds differ: {line}", file=sys.stderr)
     if not rows:
@@ -362,6 +389,9 @@ def main(argv: list[str] | None = None) -> int:
     if not no_view_mode:
         print("no prefix in --view-mode-check; nothing written", file=sys.stderr)
         return 1
+    if not period_ping:
+        print(f"no {PERIOD_PING} product in --device-config; nothing written", file=sys.stderr)
+        return 1
     before = len(_ROW.findall(args.out.read_text(encoding="utf-8"))) if args.out.is_file() else 0
     if len(rows) < before * SHRINK_MARGIN and not args.allow_shrink:
         print(
@@ -370,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    text = render(rows, args.app_version, stations, no_view_mode)
+    text = render(rows, args.app_version, stations, no_view_mode, period_ping)
     if args.check:
         same = args.out.is_file() and args.out.read_text(encoding="utf-8") == text
         print("check: up to date" if same else f"check: {args.out} differs")

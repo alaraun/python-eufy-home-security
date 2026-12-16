@@ -695,10 +695,29 @@ link plays for PPPP) for a station the eufy app reaches only over WebRTC **[app]
 station session above it (requests, replies, parameters, history, events, the
 supervisor) is the same as over P2P; only the link differs:
 
-- **connect**: starts the `RtcSession` and waits for its data channel; while the
-  session is reconnecting by itself, waits for that (at most 60 s, a library bound). The
-  command identity (the station owner's account id and the user name the commands
-  carry) comes from the cloud, as for P2P; no P2P keys are loaded.
+- **connect**: starts the `RtcSession` and waits for its data channel; while the session
+  is reconnecting by itself, waits for that (at most 60 s, a library bound). The command
+  identity (the station owner's account id and the user name the commands carry) comes
+  from the cloud, as for P2P; no P2P keys are loaded. The station's P2P id is taken as
+  given (the eufy app's WebRTC path passes it on as a string; the P2P form check of
+  [p2p-transport.md](p2p-transport.md) does not apply).
+- **lifetime**: the eufy app holds no WebRTC link while it is in the background. After a
+  command it keeps a device's link alive for a window only on the products of its
+  keep-alive list (`devices.app_models.APP_PERIOD_PING`; among the WebRTC stations the
+  T8172, T8172E, T8174, T8180, T8217, T8404, T8532, T85M1 and T8L60): the model's declared
+  `p2p_ping_timeout` (60 s on the T8174, T8180, T8532 and T85M1), else 300 s, the app's
+  default. The link of any other product it lets drop after the command **[app]**. A
+  station the library holds (the T9000, T8N00, T7000, T8040 and a mains T8404) keeps its
+  link up and the session reconnects by itself. A battery camera or doorbell on its own
+  (by the rule of a P2P station: `reached_on_demand`, `Station.connects_on_demand`) and a
+  lock on its own (the T8532 and T85M1) are reached on demand: the link comes up for an
+  operation and closes after the model's window idle
+  (`devices.model_settings.keepalive_window`); on a product off the keep-alive list (the
+  T8170, T8215, T8223 and T8224) it closes at the session's first idle check after the
+  operation (within 5 s). An operation lasts until its answer has come, also one the
+  session waits for outside the command lock (a still, a recipe's notify, an alarm frame);
+  such a wait that ends without its answer counts the idle time from its send. A lost
+  connection stays down until the next operation instead of reconnecting by itself.
 - **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
   subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
   [Command encryption](#command-encryption) says; a command without a body goes clear.

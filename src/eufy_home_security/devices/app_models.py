@@ -6,7 +6,8 @@ kind, the cloud ``device_type`` from the app's device-type map (None where it gi
 none) and the app's product categories, nearest first (empty where the app files
 it under none). :data:`APP_STATIONS`: the serial prefixes the app addresses as a
 station. :data:`APP_NO_VIEW_MODE`: the serial prefixes whose live player adds no
-view mode to a live open."""
+view mode to a live open. :data:`APP_PERIOD_PING`: the product codes whose link the
+app keeps alive for a window after a command."""
 
 from __future__ import annotations
 
@@ -260,5 +261,25 @@ APP_STATIONS: Final[frozenset[str]] = frozenset({
 #: multi-live view (devices/live_view.py ``player_view``).
 APP_NO_VIEW_MODE: Final[frozenset[str]] = frozenset({
     "T8172",
+})
+#: Product codes whose link is kept alive for a window after a command
+#: (devices/model_settings.py ``keepalive_window``).
+APP_PERIOD_PING: Final[frozenset[str]] = frozenset({
+    "T8119",
+    "T8126",
+    "T8127",
+    "T8172",
+    "T8172E",
+    "T8174",
+    "T8180",
+    "T8191",
+    "T8214C",
+    "T8217",
+    "T8404",
+    "T8480",
+    "T8532",
+    "T85M1",
+    "T8602",
+    "T8L60",
 })
 # fmt: on

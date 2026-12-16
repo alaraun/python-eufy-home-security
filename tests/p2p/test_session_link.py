@@ -23,6 +23,7 @@ from eufy_home_security._logging import redact_serial
 from eufy_home_security.events import ConnectionChanged, DisconnectCause, Event, GuardModeChanged
 from eufy_home_security.exceptions import (
     CloudError,
+    ProtocolError,
     StationUnreachableError,
     StorageError,
     UnsupportedError,
@@ -347,6 +348,26 @@ async def test_closing_a_session_without_a_p2p_link_closes_its_link() -> None:
 
     assert link.closes == 1
     assert link.drops == ["reconnecting", "closed by the client"]
+
+
+def test_only_a_p2p_session_needs_a_p2p_id_local_p2p_accepts() -> None:
+    """Another link takes the listed id as given (no still key from it); a P2P session
+    (its P2P link) refuses an id local P2P cannot use."""
+
+    async def provider(**_: object) -> P2PCredentials:
+        raise AssertionError("no credentials are loaded")
+
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        provider,
+        did="TESTPRA-000123456-ABCDE12345",
+        link_factory=FakeLink,
+    )
+    assert session._listed_did is None
+    linked, _ = _linked_session()
+    assert str(linked._listed_did) == SYNTHETIC.did  # a usable id stays the still key
+    with pytest.raises(ProtocolError, match="invalid DID"):
+        StationSession(SYNTHETIC.station_sn, provider, did="TESTPRA-000123456-ABCDE12345")
 
 
 def test_the_link_reads_the_session_constants_at_their_current_values(

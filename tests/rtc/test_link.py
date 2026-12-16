@@ -8,14 +8,22 @@ import gc
 import json
 import logging
 import struct
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import eufy_home_security.p2p.session as session_mod
-from eufy_home_security.events import ConnectionChanged, Event, ParamChanged, SecurityEvent
+from eufy_home_security.devices.device_alarm import USER_NAME_SLOT
+from eufy_home_security.devices.recipes import query_preset_positions
+from eufy_home_security.events import (
+    ConnectionChanged,
+    DisconnectCause,
+    Event,
+    ParamChanged,
+    SecurityEvent,
+)
 from eufy_home_security.exceptions import (
     AccountRejectedError,
     CommandNotAppliedError,
@@ -28,7 +36,7 @@ from eufy_home_security.exceptions import (
     UnsupportedError,
 )
 from eufy_home_security.models import FrameCipher, GuardMode
-from eufy_home_security.p2p.messages import string_command_body
+from eufy_home_security.p2p.messages import CMD_SET_DEVS_TONE_FILE, string_command_body
 from eufy_home_security.p2p.session import CommandIdentity, CommandOutcome, StationSession
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
 from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
@@ -397,6 +405,154 @@ async def test_a_lost_data_channel_reconnects_on_the_rtc_schedule(
     assert fake.station.param_queries == 2  # the session re-read the parameters
     assert len(fake.device_channels) == 2
     assert session.stats().reconnects == 1
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_held_link_lost_reconnects_by_itself(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A held station's RTC session brings a lost data channel back on its own, without
+    an operation or a supervisor asking for it."""
+    session = make()
+    await session.async_connect()
+    await fake.break_link()
+
+    await _wait_until(lambda: len(fake.device_channels) == 2)
+
+    assert _link(session)._running
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_an_on_demand_link_lost_stays_down_until_the_next_use(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A station reached on demand is not held: a lost connection stops the RTC session
+    rather than reconnecting by itself; the next operation starts it again."""
+    session = make(on_demand=True)
+    await session.async_start()
+    await session.async_get_params()
+    await fake.break_link()
+    await _wait_until(lambda: not session.connected)
+
+    await asyncio.sleep(0.5)  # ten reconnect delays
+
+    assert len(fake.device_channels) == 1
+    assert not _link(session)._running
+    await session.async_get_params()
+    assert len(fake.device_channels) == 2
+
+
+@pytest.mark.parametrize("idle_close", [0.0, 0.3])
+async def test_an_on_demand_link_closes_after_its_window_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    idle_close: float,
+) -> None:
+    """An on-demand station's RTC session stops once its link has been idle for the
+    session's window (none: at the first idle check), and the next operation starts it
+    again."""
+    monkeypatch.setattr(session_mod, "_IDLE_CHECK_EVERY", 0.05)
+    session = make(on_demand=True, idle_close=idle_close)
+    events: list[Event] = []
+    session.subscribe(events.append)
+    await session.async_start()
+    await session.async_get_params()
+    used = asyncio.get_running_loop().time()
+    assert session.connected
+    assert _link(session)._running
+
+    await _wait_until(lambda: not session.connected)
+
+    assert asyncio.get_running_loop().time() - used >= idle_close
+    assert not _link(session)._running
+    assert [e.cause for e in events if isinstance(e, ConnectionChanged) and not e.connected] == [
+        DisconnectCause.IDLE
+    ]
+    await session.async_get_params()
+    assert len(fake.device_channels) == 2
+
+
+_LATE_ANSWER = 0.4
+"""How late the fake answers in the late-answer cases: eight idle checks."""
+
+
+async def _query_presets(fake: FakeRtcStation, session: StationSession) -> object:
+    reply = await session.async_run_recipe(query_preset_positions())
+    assert reply.payload is not None
+    return reply.outcome, len(reply.payload["points"])
+
+
+async def _fetch_still(fake: FakeRtcStation, session: StationSession) -> object:
+    fake.station.images["/zx/still.jpg"] = b"\xff\xd8still"
+    return (await session.async_fetch_still("/zx/still.jpg")).data
+
+
+async def _sound_tone(fake: FakeRtcStation, session: StationSession) -> object:
+    fake.station.tone_frames = True
+    return await session.async_set_tone_file(30)
+
+
+async def _sound_siren(fake: FakeRtcStation, session: StationSession) -> object:
+    fake.station.siren_frames = True
+    payload = {"channel": 1, "type": 10, "time_out": 5, "user_name": USER_NAME_SLOT}
+    return await session.async_send_alarm(CMD_SET_DEVS_TONE_FILE, payload, channel=1, on=True)
+
+
+@pytest.mark.parametrize("idle_close", [0.0, 0.25])
+@pytest.mark.parametrize(
+    ("operation", "answer", "expected"),
+    [
+        (_query_presets, FrameType.NOTIFY_PAYLOAD, (CommandOutcome.APPLIED, 10)),
+        (_fetch_still, FrameType.MEDIA_DOWNLOAD, b"\xff\xd8still"),
+        (_sound_tone, FrameType.ALARM_TONE_NOTIFY, CommandOutcome.APPLIED),
+        (_sound_siren, FrameType.SIREN_NOTIFY, CommandOutcome.APPLIED),
+    ],
+    ids=["recipe-notify", "still", "tone-confirm", "siren-confirm"],
+)
+async def test_an_on_demand_link_stays_up_for_an_answer_still_owed(  # noqa: PLR0917
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    operation: Callable[[FakeRtcStation, StationSession], Awaitable[object]],
+    answer: int,
+    expected: object,
+    idle_close: float,
+) -> None:
+    """A request still waiting for its answer outside the command lock (a recipe's notify,
+    a still, an alarm frame after the command's own wait) is use: an on-demand link stays
+    up until the answer comes, however short its window, and closes once idle for its
+    window counted from that answer."""
+    monkeypatch.setattr(session_mod, "_IDLE_CHECK_EVERY", 0.05)
+    monkeypatch.setattr(session_mod, "COMMAND_TIMEOUT", 0.1)  # an alarm frame comes after it
+    monkeypatch.setattr(session_mod, "TONE_CONFIRM_TIMEOUT", 2.0)
+    send_frame = fake.station.send_frame
+    loop = asyncio.get_running_loop()
+    late: list[float] = []
+
+    def send_late(ftype: int, payload: bytes, kwargs: dict[str, Any]) -> None:
+        late.append(loop.time())
+        send_frame(ftype, payload, **kwargs)
+
+    def answer_late(ftype: int, payload: bytes, **kwargs: Any) -> None:
+        if ftype != answer:
+            send_frame(ftype, payload, **kwargs)
+            return
+        loop.call_later(_LATE_ANSWER, send_late, ftype, payload, kwargs)
+
+    monkeypatch.setattr(fake.station, "send_frame", answer_late)
+    session = make(on_demand=True, idle_close=idle_close)
+    await session.async_start()
+
+    async with asyncio.timeout(5):
+        assert await operation(fake, session) == expected
+    assert len(late) == 1  # the answer came late
+    assert session.connected
+
+    await _wait_until(lambda: not session.connected)
+
+    assert idle_close - 0.02 <= loop.time() - late[0] <= idle_close + 0.5
+    assert not _link(session)._running
 
 
 @pytest.mark.usefixtures("fast_reconnect")

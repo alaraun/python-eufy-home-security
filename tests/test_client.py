@@ -686,6 +686,29 @@ async def test_discover_skips_and_lists_devices_it_cannot_build(
     assert all(ODD_CAMERA_SN not in r.getMessage() for r in skipped)  # redacted
 
 
+S4_SN = "T8172P5000000001"  # a standalone camera the eufy app reaches only over WebRTC
+
+
+@pytest.mark.parametrize("reason", [None, "rtc_unavailable", "webrtc_only"])
+def test_a_webrtc_only_station_is_never_skipped_for_its_p2p_id(reason: str | None) -> None:
+    """A station reached only over WebRTC keeps a P2P id local P2P refuses: it is built,
+    or skipped for its WebRTC reason, never as ``bad_did``; a P2P station with such an id
+    still is."""
+    s4 = CloudDevice(device_sn=S4_SN, device_type=104, name="S4", p2p_did=LONG_DID)
+    homebase = CloudDevice(
+        device_sn=LONG_DID_STATION_SN, device_type=18, name="Far", p2p_did=LONG_DID
+    )
+    stations, _, skipped, _ = client_module._group(
+        [s4, homebase], lambda _: cast(Any, reason), (), log=False
+    )
+    expected = [] if reason is None else [(redact_serial(S4_SN), reason)]
+    assert [(s.device_sn_redacted, s.reason) for s in skipped] == [
+        *expected,
+        (redact_serial(LONG_DID_STATION_SN), "bad_did"),
+    ]
+    assert [d.device_sn for d in stations] == ([S4_SN] if reason is None else [])
+
+
 WIFI_LOCK_SN = "T85L0P2000000001"
 LOST_LOCK_SN = "T85L0P2000000002"
 SHARED_LOCK_SN = "T85L0P2000000003"
@@ -6406,6 +6429,56 @@ async def test_a_webrtc_only_station_gets_no_live_call_opener(
         finally:
             await eufy.async_close()
     assert built._rtc_live is None
+
+
+async def test_a_webrtc_only_standalone_camera_is_built_on_a_p2p_id_local_p2p_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The station's WebRTC link takes the listed P2P id as given: a standalone camera the
+    eufy app reaches only over WebRTC is built over it whatever form its id has."""
+    from eufy_home_security.rtc.link import RtcLink  # noqa: PLC0415
+
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    s4 = station_device(S4_SN, did=LONG_DID, name="S4") | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[s4]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[S4_SN]
+        finally:
+            await eufy.async_close()
+    assert eufy.skipped_devices == ()
+    assert isinstance(built.session._link, RtcLink)
+
+
+@pytest.mark.parametrize(
+    ("sn", "on_demand", "idle_close"),
+    [
+        ("T8174P5000000001", True, 60.0),  # battery: its declared keep-alive window
+        ("T8172P5000000001", True, 300.0),  # battery, no window declared: the app's default
+        ("T8215P5000000001", True, 0.0),  # battery, off the app's keep-alive list
+        ("T8532P5000000001", True, 60.0),  # a lock
+        ("T8404P5000000001", False, None),  # mains: held, as a mains P2P station is
+        ("T8170P2000000001", True, 120.0),  # a P2P station (7th character 2): P2P idle close
+    ],
+)
+async def test_a_webrtc_only_station_is_reached_on_demand_as_a_p2p_station_is(
+    monkeypatch: pytest.MonkeyPatch, sn: str, on_demand: bool, idle_close: float | None
+) -> None:
+    """A standalone device the eufy app reaches only over WebRTC is reached on demand by
+    the rule a P2P station is (the battery-device flag, the app's list) or as a lock, and
+    its link closes after the model's keep-alive window (none off the app's list)."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station_device(sn) | RTC_INPUTS]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            session = eufy.stations[sn].session
+        finally:
+            await eufy.async_close()
+    assert session.on_demand is on_demand
+    if idle_close is not None:
+        assert session._idle_close == idle_close
 
 
 async def test_the_live_call_opener_takes_the_clients_rtc_options(

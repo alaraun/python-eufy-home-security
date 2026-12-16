@@ -811,7 +811,11 @@ A `DataUpdateCoordinator[StationState]` per station:
     code 0 is applied, as the eufy app takes it, though a T8170 sends no mode report
     (see **Live guard mode over P2P** below). The link ends
     when the camera falls asleep (a T8170 goes quiet about 7 s after the last command,
-    and the link times out 15 s later) or after 120 s idle at the latest. A link that
+    and the link times out 15 s later) or after 120 s idle at the latest. (A battery
+    station the eufy app reaches only over WebRTC, such as a T8170 on its own from its
+    firmware 3.4.0.0, is reached on demand over that link and closes by its model's
+    keep-alive window instead: see the WebRTC station paragraph of
+    [§ Manifest](#manifest).) A link that
     answered a parameter read, or whose handshake ended a reported key failure, emits
     `ConnectionChanged(connected=True)`, and its end then emits
     `ConnectionChanged(connected=False, cause=DisconnectCause.IDLE)`: **not an outage**,
@@ -4355,18 +4359,23 @@ async def async_get_config_entry_diagnostics(hass, entry):
 - Add `eufy.skipped_devices` (`SkippedDevice(device_sn_redacted, reason)`: `bad_serial`,
   `bad_did`, `webrtc_only`, `rtc_unavailable`, `no_did`, `orphan`). A `bad_serial`,
   `bad_did`, `webrtc_only` or `orphan` deserves a non-fixable repair issue; `bad_did` is a
-  station whose P2P id local P2P does not accept (the eufy app does not connect to it
-  either), and its paired devices are listed as `orphan`; `webrtc_only` is a station the
-  eufy app reaches only over its WebRTC path, whatever is paired to it (its thing
-  description says so: the HomeBase Professional S1 T9000, the NVR T8N00, the T7000 and
-  the T8040), whose device-list entry lacks the signaling inputs the library's WebRTC link
-  needs, and every device paired to it; `rtc_unavailable` is such a station the library
-  would serve over its WebRTC link with the opt-in (§ Manifest), and every device
-  paired to it;
-  `no_did` is a device the library does not serve (a robot vacuum on the same account).
-  A lock that is no station and that the client serves over MQTT (a Wi-Fi lock without a
-  P2P id) is never skipped as `no_did`, `orphan`, `webrtc_only` or `rtc_unavailable`; an
-  MQTT device that is no lock (a chime) is.
+  station the library reaches over P2P whose P2P id local P2P does not accept (the eufy
+  app does not connect to it either), and its paired devices are listed as `orphan`;
+  `webrtc_only` is a station the eufy app reaches only over its WebRTC path, whatever is
+  paired to it (its thing description says so: the HomeBase Professional S1 T9000, the NVR
+  T8N00, the T7000 and the T8040, and on their own the eufyCam S4 T8172/T8172E, the
+  eufyCam E52 T8174, the SoloCam E50 T8180, the Video Doorbells S4 T8215, C45 T8217, C31
+  T8223 and C30 T8224, the Window Camera E10 T8404, the TrackLight Cam S1 T8L60, the T8532
+  and T85M1 locks from their firmware 2.0.0.0 and the T8170 from its firmware 3.4.0.0
+  unless the 7th character of its serial is `2`; [media.md § WebRTC or
+  P2P](../protocol/media.md)), whose device-list entry lacks the signaling inputs the
+  library's WebRTC link needs, and every device paired to it (its P2P id is never
+  checked); `rtc_unavailable` is such a station the library would serve over its WebRTC
+  link with the opt-in (§ Manifest), and every device paired to it; `no_did` is a device
+  the library does not serve (a robot vacuum on the same account). A lock that is no
+  station and that the client serves over MQTT (a Wi-Fi lock without a P2P id) is never
+  skipped as `no_did`, `orphan`, `webrtc_only` or `rtc_unavailable`; an MQTT device that
+  is no lock (a chime) is.
 - `unserved` in the snippet lists each device no built station serves, as
   `CloudDevice.as_redacted_dict()` plus `served_by` (`mqtt` for a lock the client serves
   over MQTT). It carries the device's `name`, like the other redacted views: keep it
@@ -4505,42 +4514,50 @@ behind it during an unload) starts nothing; the next `async_start()` serves upda
 A cancel of the unload (an `asyncio.timeout` around the stop) raises at once while the
 clients still stop; a client stop that fails after it is logged as a warning.
 
-A station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040) is built
-only when the integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra
-installed (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls
-`aioice`). It is then a `Station` like any other: its session runs over the WebRTC data
-channel instead of P2P (commands, settings, parameters, history, events, the storage
-record; it reconnects on its own), its `SessionStats.connects_by_path` counts `webrtc`,
-and its session carries no media (`station.session.carries_media` is False): live view,
-recordings (download, playback and its 1025 command), a recording's trigger frame and
-the snapshot trigger raise `UnsupportedError` before anything is sent, as does a feature
-its model's data grades unknown. `station.image_sources(device_sn)` lists `THUMBNAIL`
-alone for its cameras (the history and the station's still ride the data channel), so a
-refresh source picked from it never lands on a refused one. `async_get_storage()` sends
-the storage query the eufy app sends the model (the 1307 record, on a T8040 the 11020
-disk list, whose `StorageInfo` leaves the fields that reply lacks None: [commands.md §
-Disk list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
-station's record. A setting whose write is a scalar (ECB-form) command, of the station
-or a paired device, goes as its body inside the link's seal, as the eufy app sends it.
-Its guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over
-the data channel. The link is declared from the eufy app and not verified on hardware:
-offer it as an experimental option, off by default. Without the opt-in or the extra the
-station is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is
-needed). With the opt-in, `async_station_choices` lists it after the LAN probe but never
-punches it through the P2P rendezvous servers (it has no P2P path). Its loggers are
-under `eufy_home_security.rtc`. For diagnostics, `station.stats().rtc` holds its RTC
-connect record (None on a P2P station): connects begun and made, the steps the newest
-one reached (`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data
-CALL's answer codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first
-64 answers of each CALL, at most 16 distinct codes, later ones as `"other"`), the ICE
-candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
-`relay`, any other as `other`), whether the call was accepted with a TURN relay (None
-while no answer accepted it), the time to connect, the last error's class and code and
-how many signaling servers the session knows, logged in to and marked failed (it fails
-over between them as the eufy app does), how the newest CALL answer carried `crypto_key`
-and `crypto_iv` (`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as
-the `sdp_info` value, `differs`; a non-empty one is the call's key or IV), which answer
-fields a device INFO on the call carried (`device_info_fields`: `sdp`, `crypto_key`,
-`crypto_iv`; names only) and `commands_returned_unopened` (acknowledgements that were a
-sealed command handed back unopened: the station does not take the client's command
-key); no address, serial, contact id or key. Dump it as it is.
+A station the eufy app reaches only over WebRTC (the T9000, T8N00, T7000 and T8040, and
+the cameras, doorbells and video locks on their own that [media.md § WebRTC or
+P2P](../protocol/media.md) lists; its P2P id is never checked) is built only when the
+integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra installed
+(`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls `aioice`). It is
+then a `Station` like any other: its session runs over the WebRTC data channel instead of
+P2P (commands, settings, parameters, history, events, the storage record). A held one
+reconnects on its own; a battery camera or doorbell on its own is reached on demand, as
+over P2P, and so is a lock on its own (a T8532 or T85M1, which MQTT does not serve then;
+`station.connects_on_demand`): its link comes up for an operation and closes after the
+model's keep-alive window idle (60 s or 300 s on a product the eufy app keeps a link alive
+for after a command; on the T8170, T8215, T8223 and T8224, whose link the app lets drop,
+within 5 s), so its state between operations comes from the cloud's device list and
+pushes. Its `SessionStats.connects_by_path` counts `webrtc`, and its session carries no
+media (`station.session.carries_media` is False): live view, recordings (download,
+playback and its 1025 command), a recording's trigger frame and the snapshot trigger raise
+`UnsupportedError` before anything is sent, as does a feature its model's data grades
+unknown. `station.image_sources(device_sn)` lists `THUMBNAIL` alone for its cameras (the
+history and the station's still ride the data channel), so a refresh source picked from it
+never lands on a refused one. `async_get_storage()` sends the storage query the eufy app
+sends the model (the 1307 record, on a T8040 the 11020 disk list, whose `StorageInfo`
+leaves the fields that reply lacks None: [commands.md § Disk
+list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
+station's record. A setting whose write is a scalar (ECB-form) command, of the station or
+a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
+guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
+data channel. The link is declared from the eufy app and not verified on hardware: offer
+it as an experimental option, off by default. Without the opt-in or the extra the station
+is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed).
+With the opt-in, `async_station_choices` lists it after the LAN probe but never punches it
+through the P2P rendezvous servers (it has no P2P path). Its loggers are under
+`eufy_home_security.rtc`. For diagnostics, `station.stats().rtc` holds its RTC connect
+record (None on a P2P station): connects begun and made, the steps the newest one reached
+(`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data CALL's answer
+codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first 64 answers of
+each CALL, at most 16 distinct codes, later ones as `"other"`), the ICE candidate types on
+each side and of the selected pair (`host`, `srflx`, `prflx`, `relay`, any other as
+`other`), whether the call was accepted with a TURN relay (None while no answer accepted
+it), the time to connect, the last error's class and code and how many signaling servers
+the session knows, logged in to and marked failed (it fails over between them as the eufy
+app does), how the newest CALL answer carried `crypto_key` and `crypto_iv`
+(`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as the `sdp_info`
+value, `differs`; a non-empty one is the call's key or IV), which answer fields a device
+INFO on the call carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names
+only) and `commands_returned_unopened` (acknowledgements that were a sealed command handed
+back unopened: the station does not take the client's command key); no address, serial,
+contact id or key. Dump it as it is.

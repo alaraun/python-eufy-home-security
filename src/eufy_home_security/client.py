@@ -35,6 +35,7 @@ from .devices.model_settings import (
     bundled_codes,
     bundled_td_version,
     canonical_code,
+    keepalive_window,
     load_device_data,
     reached_on_demand,
 )
@@ -106,6 +107,7 @@ from .p2p.media import StillFormat, classify_still, decode_still
 from .p2p.pppp import BROADCAST, DISCOVERY_PORT
 from .p2p.session import (
     DEFAULT_STATION_SESSIONS,
+    ON_DEMAND_IDLE_CLOSE,
     CommandIdentity,
     CredentialProvider,
     E2EKeyProvider,
@@ -172,9 +174,10 @@ class SkippedDevice:
     """A device on the account that the library builds nothing for, and why.
 
     ``reason`` is ``"bad_serial"`` (its serial cannot name it in an id, see
-    :func:`~.identity.is_device_serial`), ``"bad_did"`` (a station whose P2P id local P2P
-    does not accept, see :meth:`~.p2p.did.Did.parse`; the eufy app's P2P stack refuses
-    it too), ``"webrtc_only"`` (a station the eufy app reaches only over WebRTC, see
+    :func:`~.identity.is_device_serial`), ``"bad_did"`` (a station the library reaches over
+    P2P whose P2P id local P2P does not accept, see :meth:`~.p2p.did.Did.parse`; the eufy
+    app's P2P stack refuses it too; a WebRTC station's id is never checked),
+    ``"webrtc_only"`` (a station the eufy app reaches only over WebRTC, see
     :func:`~.devices.webrtc.app_webrtc_only`, whose device-list entry lacks what the
     library's WebRTC link needs, or a device paired to one), ``"rtc_unavailable"`` (such a
     station that the library would build over WebRTC with the ``rtc`` extra installed and
@@ -281,26 +284,30 @@ def _account_codes(devices: Sequence[CloudDevice]) -> tuple[str, ...]:
     return tuple(sorted(c for c in codes if c is not None))
 
 
-def _load_settings(devices: Sequence[CloudDevice]) -> frozenset[str]:
+def _load_settings(devices: Sequence[CloudDevice]) -> Mapping[str, float]:
     """Load the model data of every device (:func:`~.devices.model_settings.load_device_data`;
     blocking: package data, a worker thread only), so no path of a listed device reads disk
     on the loop.
 
-    Returns :func:`_on_demand_serials` of ``devices``.
+    Returns :func:`_on_demand_stations` of ``devices``.
     """
     load_device_data((device.product_code, device.device_sn) for device in devices)
-    return _on_demand_serials(devices)
+    return _on_demand_stations(devices)
 
 
-def _on_demand_serials(devices: Iterable[CloudDevice]) -> frozenset[str]:
+def _on_demand_stations(devices: Iterable[CloudDevice]) -> Mapping[str, float]:
     """The serials of ``devices`` reached only on demand as their own station
-    (:func:`~.devices.model_settings.reached_on_demand`). Blocking: package data, a worker
-    thread only."""
-    return frozenset(
-        device.device_sn
-        for device in devices
-        if reached_on_demand(device.device_sn, device.product_code)
-    )
+    (:func:`~.devices.model_settings.reached_on_demand`), each with the seconds its link
+    stays open after its last use: :data:`~.p2p.session.ON_DEMAND_IDLE_CLOSE` over P2P, the
+    model's keep-alive window (:func:`~.devices.model_settings.keepalive_window`) over
+    WebRTC. Blocking: package data, a worker thread only."""
+    out: dict[str, float] = {}
+    for device in devices:
+        webrtc = device.is_station and app_webrtc_only(route_device(device))
+        if reached_on_demand(device.device_sn, device.product_code, webrtc_only=webrtc):
+            window = keepalive_window(device.product_code) if webrtc else ON_DEMAND_IDLE_CLOSE
+            out[device.device_sn] = window
+    return MappingProxyType(out)
 
 
 def _bundled_version(code: str) -> int | None:
@@ -463,9 +470,15 @@ class EufySecurity:
         (:func:`~.devices.webrtc.app_webrtc_only`) is built only with ``rtc`` True and the
         ``rtc`` extra installed: its session runs over a :class:`~.rtc.link.RtcLink`
         (commands, settings, parameters, history, notifications; no media yet), its
-        devices are built with it, and it is held like any mains station. Otherwise it is
-        skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``). The WebRTC link
-        is declared from the eufy app and not verified on hardware: opt in to try it.
+        devices are built with it, and its P2P id is taken as given. It is held like a mains
+        station, or reached on demand by the rule of a P2P station (a battery camera or doorbell as
+        its own station) and as a lock: its link connects for an operation and closes after the
+        model's keep-alive window idle (:func:`~.devices.model_settings.keepalive_window`: the
+        window the eufy app keeps the link of a product on its keep-alive list alive after a
+        command; for any other product, which the app lets drop, at the first idle check after the
+        operation). Otherwise it is skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``).
+        The WebRTC link is declared from the eufy app and not verified on hardware: opt in to try
+        it.
 
         ``_cloud_factory``, ``_discovery_port`` and ``_rtc_options`` are private seams for
         :mod:`eufy_home_security.testing` only: the factory is called like
@@ -880,7 +893,7 @@ class EufySecurity:
                 self.remote_stations[serial] = RemoteStation(device=device, sub_devices=sub_devices)
                 continue
             session = self._station_session(
-                device, sub_devices, on_demand=serial in on_demand_stations
+                device, sub_devices, on_demand=on_demand_stations.get(serial)
             )
             station = Station(
                 device,
@@ -928,13 +941,21 @@ class EufySecurity:
         return news
 
     def _station_session(
-        self, device: CloudDevice, sub_devices: tuple[CloudDevice, ...], *, on_demand: bool
+        self,
+        device: CloudDevice,
+        sub_devices: tuple[CloudDevice, ...],
+        *,
+        on_demand: float | None,
     ) -> StationSession:
         """The session of a station that :func:`_group` kept: over WebRTC for a station
-        the eufy app reaches only that way (:meth:`_rtc_skip` let it through), else P2P."""
+        the eufy app reaches only that way (:meth:`_rtc_skip` let it through), else P2P.
+        ``on_demand`` is the seconds the link of a station reached on demand stays open
+        after its last use (:func:`_on_demand_stations`), None for a held one."""
         serial = device.device_sn
         common: dict[str, Any] = {
             "did": device.p2p_did,
+            "on_demand": on_demand is not None,
+            "idle_close": ON_DEMAND_IDLE_CLOSE if on_demand is None else on_demand,
             "expect_channels": station_channels(device, sub_devices),
             "block_aliases": station_block_aliases(device),
             "cloud_problems_reported": True,
@@ -954,7 +975,6 @@ class EufySecurity:
             host=self._search_host(device),
             port=self._discovery_port,
             local_port=self._local_ports.get(serial, 0),
-            on_demand=on_demand,
             wake_provider=self._wake_provider(device),
             key_refresh=_CachedKeyRefreshLatch(self.cache, serial),
             held_keys=self.cache.ecc_cipher_keys,
@@ -1434,7 +1454,7 @@ class EufySecurity:
             )
             for device in candidates
         ]
-        on_demand = await asyncio.to_thread(_on_demand_serials, candidates)
+        on_demand = await asyncio.to_thread(_on_demand_stations, candidates)
         probed = await self._probe(paths, candidates, timeout=timeout, port=port)
         punched = await self._probe_rendezvous(
             [
@@ -2081,8 +2101,12 @@ class EufySecurity:
         cloud failure is raised here, and in that loop reported as a
         :class:`~.events.CloudProblem` and retried at the next interval.
         """
-        if not self.stations and not self._copy_locks():
-            return 0
+        if not self.stations:
+            # The lock gate reads the listed devices' model data: load it off the loop.
+            codes = [(d.product_code, d.device_sn) for d in self.listed_devices.values()]
+            await asyncio.to_thread(load_device_data, codes)
+            if not self._copy_locks():
+                return 0
         await self._ensure_cache_loaded()
         try:
             devices = await self.cloud.async_get_devices(refresh=True)
@@ -2679,10 +2703,11 @@ def _group(
     skipped serials.
 
     A device whose serial cannot name it in an id (see
-    :func:`~.identity.is_device_serial`) or a station whose P2P id does not parse
+    :func:`~.identity.is_device_serial`) or a P2P station whose P2P id does not parse
     (:meth:`~.p2p.did.Did.parse`) is left out, with a warning: a consumer would
     otherwise fail on it while setting up every other device. A station the eufy app
-    reaches only over WebRTC is kept when ``rtc_skip`` names no reason for it; otherwise
+    reaches only over WebRTC (its P2P id taken as given, whatever its form) is kept when
+    ``rtc_skip`` names no reason for it; otherwise
     it is left out with a warning under that reason, and the devices paired to it
     quietly, under the same one. Any other station left out takes its devices with it
     (they are orphans). A device that is its own parent but has no P2P id is no station
@@ -2720,19 +2745,26 @@ def _group(
             }[reason]
         _LOGGER.log(level, "skipping device %s: %s", label, why)
 
+    webrtc_only = {
+        d.device_sn for d in devices if d.is_station and app_webrtc_only(route_device(d))
+    }
     webrtc_skipped = {
         d.device_sn: reason
         for d in devices
-        if d.is_station and app_webrtc_only(route_device(d)) and (reason := rtc_skip(d)) is not None
+        if d.device_sn in webrtc_only and (reason := rtc_skip(d)) is not None
     }
     usable = []
     for device in devices:
         if not is_device_serial(device.device_sn):
             skip(device, "bad_serial")
-        elif device.is_station and not _did_parses(device.p2p_did):
-            skip(device, "bad_did")
         elif device.is_station and device.device_sn in webrtc_skipped:
             skip(device, webrtc_skipped[device.device_sn])
+        elif (
+            device.is_station
+            and device.device_sn not in webrtc_only  # a WebRTC link takes the id as given
+            and not _did_parses(device.p2p_did)
+        ):
+            skip(device, "bad_did")
         else:
             usable.append(device)
     stations = [d for d in usable if d.is_station]

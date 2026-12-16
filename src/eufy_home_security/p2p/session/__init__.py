@@ -278,8 +278,9 @@ MODE_TABLE_READBACK_DELAY = 0.8
 PROBE_EVERY = 300.0
 STALE_AFTER = 30.0
 UNSOLICITED_REPROBE_DELAY = 2.0
-#: Seconds an on-demand session stays open after its last use: the eufy app closes
-#: every session 120 s after it leaves the foreground.
+#: Seconds an on-demand P2P session stays open after its last use: the eufy app closes
+#: every P2P session 120 s after it leaves the foreground. (A WebRTC station's window is
+#: its model's: :func:`~...devices.model_settings.keepalive_window`.)
 ON_DEMAND_IDLE_CLOSE = 120.0
 #: How often an on-demand session checks whether it has been idle long enough.
 _IDLE_CHECK_EVERY = 5.0
@@ -696,8 +697,9 @@ class StationSession:
         self._log_name = redact_serial(self.serial)
         self._p2p_link: P2PLink | None = None
         """The P2P link, None for another link (see :meth:`_require_p2p`)."""
-        self._listed_did = Did.parse(did) if isinstance(did, str) else did
-        """The station's P2P id as given (a still's key when no link learned one)."""
+        self._listed_did = _listed_did(did)
+        """The station's P2P id as given (a still's key when no link learned one); None
+        for one local P2P cannot use (a P2P link refuses it, another takes it as given)."""
         if link_factory is not None:
             self._link: StationLink = link_factory(self)
         else:
@@ -2008,6 +2010,7 @@ class StationSession:
                 await asyncio.wait_for(future, max(left, 0.0))
             except TimeoutError:
                 return outcome
+            self._last_used = time.monotonic()  # the confirming frame came outside the lock
             return CommandOutcome.APPLIED
         finally:
             if tone_entry in self._tone_waiters:
@@ -3592,7 +3595,8 @@ class StationSession:
         )
 
     async def _close_when_idle(self) -> None:
-        """An on-demand session's only background task: close a link left idle."""
+        """An on-demand session's only background task: close a link left idle (no
+        operation running, none waiting for its answer) for ``idle_close`` seconds."""
         while True:
             await asyncio.sleep(_IDLE_CHECK_EVERY)
             if (
@@ -3600,6 +3604,9 @@ class StationSession:
                 and self._media_slot.stream is None
                 and not self._op_lock.locked()
                 and not self._connect_lock.locked()
+                and not self._waiters  # a request waiting for its answer outside the lock
+                and not self._tone_waiters
+                and not self._siren_waiters
                 and time.monotonic() - self._last_used >= self._idle_close
             ):
                 _LOGGER.debug(
@@ -4230,6 +4237,9 @@ class StationSession:
             )
             return waiter.future.result()
         finally:
+            # The lock stamped the send; an answer ends the use, a timeout leaves the stamp.
+            if send_only_under_lock and waiter is not None and waiter.future.done():
+                self._last_used = time.monotonic()
             if waiter is not None:
                 self._remove_waiter(waiter)
 
@@ -4484,6 +4494,16 @@ def _session_budget(value: object) -> int:
             f"{STATION_SESSION_LIMIT}, not {value!r}"
         )
     return value
+
+
+def _listed_did(did: Did | str | None) -> Did | None:
+    """``did`` (a listed P2P id) parsed; None for one that does not parse."""
+    if not isinstance(did, str):
+        return did
+    try:
+        return Did.parse(did)
+    except ProtocolError:
+        return None
 
 
 def _checked_command_channel(value: object) -> int:

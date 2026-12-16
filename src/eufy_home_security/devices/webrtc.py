@@ -235,7 +235,12 @@ def app_multi_live(serial: str, devices: Iterable[RouteDevice]) -> bool:
 
 
 def app_webrtc_only(station: RouteDevice) -> bool:
-    """Whether the eufy app reaches ``station`` and every device paired to it over
-    WebRTC whatever is paired: the station's own ``is_connect_webrtc`` reads 2."""
+    """Whether the eufy app reaches ``station`` (a device that is its own station) only
+    over WebRTC, never over P2P: its own ``is_connect_webrtc`` reads above 0, except that
+    a station with a sub-device list (a HomeBase that routes WebRTC per paired product)
+    keeps P2P at 1. Declared (eufy app)."""
     graph = _Graph((station,))
-    return graph.has(station, ROUTE_PROPERTY) and graph.own_value(station) == 2
+    if not graph.has(station, ROUTE_PROPERTY):
+        return False
+    value = graph.own_value(station)
+    return value > 0 and not (value == 1 and graph.has(station, SUB_DEVICE_LIST))
