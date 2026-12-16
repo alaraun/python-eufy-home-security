@@ -3270,22 +3270,39 @@ async def test_station_selection_keeps_first_answer_per_serial(
             await eufy.async_close()
 
 
+@pytest.mark.parametrize("form", ["map", "callable"])
 @pytest.mark.parametrize("value", ["local", "remote"])
-async def test_station_selection_normalizes_string_reach(value: str) -> None:
-    # A dynamically typed consumer may return the enum's string value.
+async def test_station_selection_normalizes_string_reach(value: str, form: str) -> None:
+    # A dynamically typed consumer may pass the enum's string value; None leaves a station out.
+    selection: dict[str, str | None] = {SYNTHETIC.station_sn: value, OTHER_STATION_SN: None}
+    stations: object = (
+        selection if form == "map" else lambda device: selection.get(device.device_sn)
+    )
+    claims = StationClaims()
     async with aiohttp.ClientSession() as http:
-        eufy = account(
-            http,
-            stations=lambda device: value if device.device_sn == SYNTHETIC.station_sn else None,
-        )
+        eufy = account(http, claims=claims, stations=stations)
         try:
             await eufy.async_discover()
             assert set(eufy.stations) == ({SYNTHETIC.station_sn} if value == "local" else set())
             assert set(eufy.remote_stations) == (
                 {SYNTHETIC.station_sn} if value == "remote" else set()
             )
+            assert claims.holder(OTHER_STATION_SN) is None
         finally:
             await eufy.async_close()
+
+
+@pytest.mark.parametrize("value", ["invalid", False])
+async def test_station_selection_rejects_invalid_map_value(value: object) -> None:
+    # The error names the bad entry by its redacted serial, never the raw one.
+    stations = {SYNTHETIC.station_sn: Reach.LOCAL, OTHER_STATION_SN: value}
+    async with aiohttp.ClientSession() as http:
+        with pytest.raises(ValueError, match="is not a valid Reach") as raised:
+            account(http, stations=stations)
+    message = str(raised.value)
+    assert f"stations[{redact_serial(OTHER_STATION_SN)}]" in message
+    assert OTHER_STATION_SN not in message
+    assert redact_serial(SYNTHETIC.station_sn) not in message
 
 
 @pytest.mark.parametrize("value", ["invalid", False])
@@ -3304,8 +3321,8 @@ async def test_station_selection_rejects_invalid_answer(value: object) -> None:
 
 
 async def test_station_selection_rejects_coroutine_answer() -> None:
-    # The result of an accidentally asynchronous selector. Retain the coroutine
-    # so the RED test can close it without emitting an unawaited-coroutine warning.
+    # The result of an accidentally asynchronous selector, kept here so the test closes
+    # it whatever the client does: an unclosed coroutine warns as never awaited.
     answer = asyncio.sleep(0, result=Reach.REMOTE)
     claims = StationClaims()
     try:
