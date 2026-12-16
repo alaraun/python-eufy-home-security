@@ -17,7 +17,7 @@ from aioresponses import CallbackResult, aioresponses
 from eufy_home_security._logging import set_secret_logging
 from eufy_home_security.cloud import const, crypto
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi, _check_owner_id, _Identity
-from eufy_home_security.cloud.models import CloudFace, UserIdSource
+from eufy_home_security.cloud.models import CloudFace, LoginCaptcha, UserIdSource
 from eufy_home_security.cloud.status import LoginNeed, SessionState
 from eufy_home_security.exceptions import (
     AuthenticationError,
@@ -559,6 +559,10 @@ def _exchanges(fake_mega: FakeMega) -> int:
     return sum(1 for endpoint, _ in fake_mega.region_calls if endpoint == "exchange")
 
 
+def _logins_counted(cache: SessionCache) -> int:
+    return len(cache.recent_logins(const.LOGIN_BUDGET_WINDOW_SECONDS, "eu"))
+
+
 @pytest.mark.parametrize("where", ["login", "check"])
 async def test_a_captcha_answer_is_sent_under_the_challenge_key_identity(
     fake_mega: FakeMega, cache: SessionCache, where: str
@@ -801,6 +805,212 @@ def test_a_kept_captcha_challenge_lapses_at_its_expiry(
             "eu": {**entry, "expires_at": now + 1, **broken}
         }
         assert api._kept_captcha("eu") is None
+
+
+async def test_a_new_captcha_is_fetched_under_the_kept_identity_without_a_login(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """A new picture for the pending challenge, as tapping the image in the app fetches
+    one: no login, no account check, nothing counted; the answer goes under the same
+    identity."""
+    _captcha_challenged(fake_mega, "login")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            exchanges = _exchanges(fake_mega)
+            counted, checks = _logins_counted(cache), len(_idents(fake_mega, "validate_email"))
+            fake_mega.captcha = {"captcha_id": "cap-456", "item": "d29ybGQ="}
+            new = await api.async_new_captcha()
+            assert (fake_mega.login_calls, _logins_counted(cache)) == (1, counted)
+            assert len(_idents(fake_mega, "validate_email")) == checks
+            fake_mega.login_code = 0
+            await api.async_login(captcha_id=new.captcha_id, captcha_answer="WXYZ")
+    assert new == LoginCaptcha(
+        captcha_id="cap-456", captcha_image="data:image/png;base64,d29ybGQ=", region="eu"
+    )
+    ident = _idents(fake_mega, "login")[0]
+    assert _idents(fake_mega, "captcha") == [ident, ident]
+    assert fake_mega.captcha_bodies == [{}, {}]
+    assert _idents(fake_mega, "login")[-1] == ident
+    assert _exchanges(fake_mega) == exchanges
+
+
+async def test_a_new_captcha_after_a_rekey_answer_is_fetched_under_a_new_identity(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """The gateway no longer knows the kept identity: one key exchange and the fetch
+    again, as the app re-keys and resends; still no login, and the answer goes under the
+    identity that fetched the picture."""
+    _captcha_challenged(fake_mega, "login")
+    rekey = int(const.CloudCode.NEED_NEGOTIATE_KEY)
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            exchanges = _exchanges(fake_mega)
+            fake_mega.error_bodies["captcha"] = [(463, {"code": rekey, "msg": "x"})]
+            new = await api.async_new_captcha()
+            assert (fake_mega.login_calls, _exchanges(fake_mega)) == (1, exchanges + 1)
+            fake_mega.login_code = 0
+            await api.async_login(captcha_id=new.captcha_id, captcha_answer="WXYZ")
+    first, refused, fetched = _idents(fake_mega, "captcha")
+    assert (refused, fetched != first) == (first, True)
+    assert _idents(fake_mega, "login") == [first, fetched]
+
+
+async def test_a_new_captcha_goes_to_the_scope_an_answer_goes_to(
+    fake_mega: FakeMega, cache: SessionCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str | None] = []
+
+    def scope(self: EufyCloudApi, login_id: str | None) -> str:
+        asked.append(login_id)
+        return "us"
+
+    monkeypatch.setattr(EufyCloudApi, "_challenge_scope", scope)
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            new = await _api(session, cache).async_new_captcha(login_id="lid-7")
+    assert (asked, new.region) == (["lid-7"], "us")
+    assert set(_pending_logins(cache)) == {"us"}
+    assert [region for name, region in fake_mega.region_calls if name == "captcha"] == ["us"]
+
+
+async def test_a_new_captcha_without_a_kept_challenge_keeps_a_new_identity(
+    fake_mega: FakeMega, cache: SessionCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nothing kept (lapsed, forgotten or never raised): one key exchange and the fetch,
+    no login; the answer goes under the identity that fetched the picture."""
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with caplog.at_level(logging.INFO, logger="eufy_home_security.cloud.api"):
+                new = await api.async_new_captcha()
+            assert _exchanges(fake_mega) == 1
+            assert (fake_mega.login_calls, _logins_counted(cache)) == (0, 0)
+            assert set(_pending_logins(cache)) == {"eu"}
+            await api.async_login(captcha_id=new.captcha_id, captcha_answer="WXYZ")
+    assert (new.captcha_id, new.region) == ("cap-123", "eu")
+    assert "eu has no captcha challenge kept; fetching a captcha under a new key" in caplog.text
+    ident = _idents(fake_mega, "captcha")[0]
+    assert _idents(fake_mega, "validate_email") == [ident]
+    assert _idents(fake_mega, "login") == [ident]
+
+
+async def test_a_second_rekey_answer_to_a_new_captcha_raises_the_public_refusal(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """One re-key and one fetch again; a second re-key answer is the public
+    :class:`KeyExchangeRefusedError`, as for any request, and no login is sent."""
+    _captcha_challenged(fake_mega, "login")
+    rekey = (463, {"code": int(const.CloudCode.NEED_NEGOTIATE_KEY), "msg": "x"})
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            exchanges = _exchanges(fake_mega)
+            fake_mega.error_bodies["captcha"] = [rekey, rekey]
+            with pytest.raises(KeyExchangeRefusedError) as exc:
+                await api.async_new_captcha()
+    assert (exc.value.code, exc.value.status) == (rekey[1]["code"], 463)
+    assert len(_idents(fake_mega, "captcha")) == 3
+    assert (fake_mega.login_calls, _exchanges(fake_mega)) == (1, exchanges + 1)
+
+
+async def test_a_failed_captcha_fetch_keeps_the_challenge_identity(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """The challenged login's identity is kept before its picture is fetched: when that
+    fetch fails, a new picture still comes under it, with no key exchange."""
+    _captcha_challenged(fake_mega, "login")
+    fake_mega.code_once["captcha"] = 26502
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(CloudApiError):
+                await api.async_login()
+            exchanges = _exchanges(fake_mega)
+            await api.async_new_captcha()
+    challenged = _idents(fake_mega, "login")[0]
+    assert _idents(fake_mega, "captcha") == [challenged, challenged]
+    assert _exchanges(fake_mega) == exchanges
+
+
+async def test_a_new_captcha_is_refused_while_a_code_is_pending(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """A scope that waits for its e-mailed code gets no captcha: the code challenge is
+    raised again, nothing is sent, and the code answer still goes inside the pending
+    login."""
+    fake_mega.two_step = {"eu"}
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            pending = dict(_pending_logins(cache)["eu"])
+            exchanges = _exchanges(fake_mega)
+            with pytest.raises(LoginChallengeError) as exc:
+                await api.async_new_captcha(login_id="lid-7")
+            assert _pending_logins(cache)["eu"] == pending
+            await api.async_login(verify_code="123456")
+    challenge = exc.value
+    assert (challenge.kind, challenge.region, challenge.login_id) == ("verify_code", "eu", "lid-7")
+    assert not challenge.code_requested
+    assert fake_mega.captcha_bodies == []
+    assert _exchanges(fake_mega) == exchanges
+    first, answer = _idents(fake_mega, "login")
+    assert answer == first
+    assert cache.cloud_session("eu")["auth_token"] == FAKE_AUTH_TOKEN
+
+
+async def test_a_new_captcha_waits_for_an_answer_in_flight(
+    fake_mega: FakeMega, cache: SessionCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new picture asked for while an answer is on its way waits for that answer: it
+    reads the store as the answer leaves it (its success cleared the kept identity, so
+    the fetch makes a new key exchange)."""
+    _captcha_challenged(fake_mega, "login")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            fake_mega.login_code = 0
+            check, entered, release = api._check_account, asyncio.Event(), asyncio.Event()
+
+            async def held_check(*args: Any, **kwargs: Any) -> bool:
+                entered.set()
+                await release.wait()
+                return await check(*args, **kwargs)
+
+            monkeypatch.setattr(api, "_check_account", held_check)
+            answer = asyncio.create_task(
+                api.async_login(captcha_id="cap-123", captcha_answer="WXYZ")
+            )
+            await entered.wait()
+            picture = asyncio.create_task(api.async_new_captcha())
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not picture.done()
+            release.set()
+            await answer
+            await picture
+    answered = _idents(fake_mega, "login")[-1]
+    assert _idents(fake_mega, "captcha")[-1] != answered
+    assert set(_pending_logins(cache)) == {"eu"}
 
 
 async def test_a_captcha_answer_never_goes_inside_a_code_pending_login(

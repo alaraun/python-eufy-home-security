@@ -272,7 +272,8 @@ class LoginChallengeError(AuthenticationError):
     credential, not part of the challenge: the library fills it only from a login
     answer that carries one (none is declared) and sends it only when the caller
     passes it back. ``captcha_image`` is a data URI when the challenge is a
-    captcha. For a verification code the library has asked the cloud to e-mail one
+    captcha (``async_new_captcha`` fetches another one without a login). For a
+    verification code the library has asked the cloud to e-mail one
     (``code_requested``); False when the login answer gave it no session to ask with.
     ``region`` is the login scope whose login asked (a region, or an extra country's
     ``<region>:<country>``); the answer goes there, also from a new client on the

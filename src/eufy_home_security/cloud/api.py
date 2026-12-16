@@ -76,6 +76,7 @@ from .models import (
     CloudHouse,
     CloudInvite,
     FirmwareUpdate,
+    LoginCaptcha,
     LoginCountry,
     MqttCertificate,
     parse_faces,
@@ -796,7 +797,9 @@ class EufyCloudApi:
         Raises :class:`LoginChallengeError` when the account needs an e-mailed code
         or a captcha — re-call with the answer (``login_id`` is sent only when given);
         a code answer goes inside the scope's pending login while one is kept
-        (:class:`LoginVerificationError` when the cloud refuses it); the
+        (:class:`LoginVerificationError` when the cloud refuses it), a captcha answer
+        under the key identity its picture was fetched under (:meth:`async_new_captcha`
+        fetches another picture without a login); the
         answer goes to the scope that asked (the challenge's ``region``, kept in the
         cache, so a new instance answers there too) and the other scopes follow, each
         of which may ask in turn —
@@ -897,6 +900,47 @@ class EufyCloudApi:
             self._reset_key_refresh(None)
             self._release_replaced(take_over)
             await self._cache.async_save()
+
+    async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+        """A new picture for the pending captcha challenge, without a login.
+
+        Fetched under the key identity the challenge's captcha came under (the same
+        identity the answer is sent under), as tapping the picture in the app fetches
+        one; for the scope an answer goes to (``login_id`` as in :meth:`async_login`).
+        Without a kept identity (lapsed, forgotten, or no challenge raised) the fetch
+        runs under a new key exchange, which is kept for the answer instead, and so
+        after a re-key answer to the kept one; a second re-key answer raises
+        :class:`KeyExchangeRefusedError`. Sends no login and no account check and counts
+        nothing in the login budget. A cloud or network failure raises as on any call.
+        While the scope keeps a verification code's pending login, nothing is fetched and
+        that challenge is raised again (:class:`LoginChallengeError`, ``kind``
+        ``verify_code``, ``code_requested`` False: no code asked for): the code answer
+        still goes inside it.
+        """
+        async with self._login_lock:
+            region = self._challenge_scope(login_id) or self.region
+            if self._pending_login(region) is not None:
+                _LOGGER.info("%s waits for its e-mailed code; no captcha fetched", region)
+                raise LoginChallengeError("verify_code", login_id=login_id or "", region=region)
+            identity = self._kept_captcha(region)
+            if identity is None:
+                _LOGGER.info(
+                    "%s has no captcha challenge kept; fetching a captcha under a new key identity",
+                    region,
+                )
+                identity = await self._login_identity(region)
+            await self._keep_captcha(identity)
+            try:
+                cid, image = await self._fetch_captcha(identity)
+            except _RekeyRequiredError as err:
+                _LOGGER.info("%s captcha fetch needs a new key identity (%s)", region, err)
+                identity = await self._login_identity(region)
+                await self._keep_captcha(identity)
+                try:
+                    cid, image = await self._fetch_captcha(identity)
+                except _RekeyRequiredError as again:
+                    raise again.refused() from again
+        return LoginCaptcha(captcha_id=cid, captcha_image=image, region=region)
 
     def _take_over_or_raise_if_replaced(self, take_over: bool) -> None:
         """Refuse while the session-replaced latch is set, unless this is a take-over.

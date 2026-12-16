@@ -27,7 +27,7 @@ from ._logging import Identifier, LogThrottle, Secret, redact_serial, register_s
 from .cloud import arming
 from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
-from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate
+from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.locks import STATE_CODES, LockReading, LockState
 from .devices.model_settings import (
@@ -596,7 +596,8 @@ class EufySecurity:
     ) -> None:
         """Log in (reusing a cached session unless ``force``).
 
-        Raises ``LoginChallengeError`` for 2FA/captcha: call again with the answer;
+        Raises ``LoginChallengeError`` for 2FA/captcha: call again with the answer
+        (``async_new_captcha`` fetches another captcha picture without a login);
         ``LoginVerificationError`` when the cloud refuses a code answer. After another client took over the session
         (``SessionReplacedError``) only ``force`` logs in again — a user's decision.
         """
@@ -609,6 +610,14 @@ class EufySecurity:
             force=force,
         )
         self._cloud_succeeded()
+
+    async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+        """A new picture for the pending captcha challenge, without a login: answer it
+        with ``async_login(captcha_id=…, captcha_answer=…)``. See
+        :meth:`EufyCloudApi.async_new_captcha`.
+        """
+        await self._ensure_cache_loaded()
+        return await self.cloud.async_new_captcha(login_id=login_id)
 
     @property
     def session_replaced(self) -> bool:
