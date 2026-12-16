@@ -6451,6 +6451,36 @@ async def test_a_webrtc_only_standalone_camera_is_built_on_a_p2p_id_local_p2p_re
     assert isinstance(built.session._link, RtcLink)
 
 
+@pytest.mark.parametrize(
+    ("sn", "on_demand", "idle_close"),
+    [
+        ("T8174P5000000001", True, 60.0),  # battery: its declared keep-alive window
+        ("T8172P5000000001", True, 300.0),  # battery, no window declared: the app's default
+        ("T8215P5000000001", True, 0.0),  # battery, off the app's keep-alive list
+        ("T8532P5000000001", True, 60.0),  # a lock
+        ("T8404P5000000001", False, None),  # mains: held, as a mains P2P station is
+        ("T8170P2000000001", True, 120.0),  # a P2P station (7th character 2): P2P idle close
+    ],
+)
+async def test_a_webrtc_only_station_is_reached_on_demand_as_a_p2p_station_is(
+    monkeypatch: pytest.MonkeyPatch, sn: str, on_demand: bool, idle_close: float | None
+) -> None:
+    """A standalone device the eufy app reaches only over WebRTC is reached on demand by
+    the rule a P2P station is (the battery-device flag, the app's list) or as a lock, and
+    its link closes after the model's keep-alive window (none off the app's list)."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station_device(sn) | RTC_INPUTS]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            session = eufy.stations[sn].session
+        finally:
+            await eufy.async_close()
+    assert session.on_demand is on_demand
+    if idle_close is not None:
+        assert session._idle_close == idle_close
+
+
 async def test_the_live_call_opener_takes_the_clients_rtc_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

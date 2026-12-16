@@ -5477,6 +5477,42 @@ async def test_fresh_on_demand_session_is_not_torn_down(station: FakeStation) ->
     await session.async_close()
 
 
+async def _unanswered_still(session: StationSession) -> None:
+    with pytest.raises(DeviceTimeoutError):
+        await session.async_fetch_still("/zx/missing.jpg", timeout=0.5)
+
+
+async def _unconfirmed_siren(session: StationSession) -> None:
+    outcome = await session.async_send_alarm(
+        CMD_SET_DEVS_TONE_FILE, {"channel": 0, "time_out": 5}, channel=0, on=True
+    )
+    assert outcome is CommandOutcome.DELIVERED
+
+
+@pytest.mark.parametrize(
+    "operation", [_unanswered_still, _unconfirmed_siren], ids=["still", "siren-confirm"]
+)
+async def test_an_unanswered_request_leaves_the_asleep_clock_at_its_send(
+    monkeypatch: pytest.MonkeyPatch,
+    station: FakeStation,
+    operation: Callable[[StationSession], Any],
+) -> None:
+    """A wait outside the command lock that ends without its answer (a still, an alarm frame)
+    is no use of the link: the next operation finds an on-demand station probably asleep and
+    remakes the link with a wake."""
+    monkeypatch.setattr(session_module, "ON_DEMAND_ASLEEP_AFTER", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.05)  # the frame wait runs after it
+    monkeypatch.setattr(session_module, "TONE_CONFIRM_TIMEOUT", 0.5)
+    session = make_session(station, Provider(station), on_demand=True)
+    await session.async_connect()
+    await operation(session)
+    assert session._probably_asleep()
+    searches = station.searches
+    await session.async_connect()
+    assert station.searches == searches + 1  # remade with a wake
+    await session.async_close()
+
+
 async def test_probably_asleep_is_false_while_media_stream_is_open(station: FakeStation) -> None:
     provider = Provider(station)
     session = session_module.StationSession(

@@ -41,6 +41,7 @@ from ..exceptions import ModelDataError, UnsupportedError
 from ..models import PARAM_BATTERY
 from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
+from .app_models import APP_PERIOD_PING
 from .conditions import Groups, groups_of
 from .labels import setting_name
 from .radar_zones import ANGLES, DISTANCES, MODES, parse_zone, zone_distance, zone_mode
@@ -94,6 +95,7 @@ __all__ = [
     "decode_object",
     "derived_form",
     "json_frame_text",
+    "keepalive_window",
     "load_device_data",
     "members_read",
     "mode_table_settings",
@@ -1692,22 +1694,26 @@ def declares_battery(serial: str, settings: Iterable[Setting]) -> bool | None:
     return (BATTERY_PROPERTY in keys) if keys else None
 
 
-def reached_on_demand(serial: str, product_code: str | None) -> bool:
+def reached_on_demand(serial: str, product_code: str | None, *, webrtc_only: bool = False) -> bool:
     """Whether the client reaches the station ``serial`` (model ``product_code``) only on
     demand, never over a held session: it is on the eufy app's on-demand list
-    (:func:`~.types.connects_on_demand`), or it is a camera or doorbell
+    (:func:`~.types.connects_on_demand`), it is a camera or doorbell
     (:data:`BATTERY_KINDS`) whose bundled settings, as its own station, give
-    :data:`BATTERY_DEVICE_FLAG` the declared default True.
+    :data:`BATTERY_DEVICE_FLAG` the declared default True, or it is a lock and
+    ``webrtc_only`` (the eufy app reaches it only over WebRTC,
+    :func:`~.webrtc.app_webrtc_only`).
 
-    The flag part is the library's rule: the app holds no session while it is in the
-    background, and its list leaves out newer battery models. It goes by the model's
-    declared flag, not by how a unit is powered. A model without a bundled file, without
-    the flag, or with a malformed file keeps a held session. Reads package data on the
-    first call per model: call it off the event loop.
+    The flag and lock parts are the library's rule: the app holds no session while it is in
+    the background, and its list leaves out newer battery models. It goes by the model's
+    declared flag, not by how a unit is powered. A camera or doorbell model without a
+    bundled file, without the flag, or with a malformed file keeps a held session. Reads
+    package data on the first call per model: call it off the event loop.
     """
     if connects_on_demand(serial):
         return True
     model = model_for_serial(serial)
+    if webrtc_only and model is not None and model.kind is DeviceKind.LOCK:
+        return True
     if product_code is None or model is None or model.kind not in BATTERY_KINDS:
         return False
     try:
@@ -1720,6 +1726,36 @@ def reached_on_demand(serial: str, product_code: str | None) -> bool:
         )
         return False
     return flag is not None and flag.default is True
+
+
+KEEPALIVE_PROPERTY: Final = "p2p_ping_timeout"
+"""The setting whose declared default is a model's keep-alive window in seconds
+(:func:`keepalive_window`) **[declared]**."""
+KEEPALIVE_DEFAULT: Final = 300.0
+"""The keep-alive window of a kept-alive model that declares none, as the eufy app's."""
+
+
+def keepalive_window(product_code: str | None) -> float:
+    """Seconds the eufy app keeps a device's link alive after its last command: 0 for a
+    product it keeps no link alive for (not in :data:`~.app_models.APP_PERIOD_PING`, or no
+    product code), else the model's declared :data:`KEEPALIVE_PROPERTY` default when it is
+    a positive number, else :data:`KEEPALIVE_DEFAULT` (also with a malformed file).
+    Declared (eufy app). Reads package data on the first call per model: call it off the
+    event loop, or after :func:`load_device_data` loaded the model.
+    """
+    code = canonical_code(product_code)
+    if code is None or code not in APP_PERIOD_PING:
+        return 0.0
+    try:
+        setting = settings_of(code, standalone=True).get(KEEPALIVE_PROPERTY)
+    except ModelDataError:
+        return KEEPALIVE_DEFAULT
+    default = None if setting is None else setting.default
+    try:
+        seconds = float(str(default))
+    except ValueError:
+        return KEEPALIVE_DEFAULT
+    return seconds if seconds > 0 else KEEPALIVE_DEFAULT
 
 
 @functools.cache
