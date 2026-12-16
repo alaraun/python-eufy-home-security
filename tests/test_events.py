@@ -919,68 +919,96 @@ def test_every_kind_of_its_own_is_keyed_by_its_session_alone() -> None:
         assert dataclasses.replace(_PRESS_CLOUD, event_type=kind).dedupe_key == "unique:u-rec"
 
 
-def test_a_press_and_another_kind_of_its_own_in_one_session_are_one_occurrence() -> None:
-    dedupe = EventDeduplicator()
-    assert dedupe.admit(_PRESS_CLOUD) is _PRESS_CLOUD
-    same_session = dedupe.admit(dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.SOUND))
-    assert same_session is not None
-    assert same_session.enriches  # names a kind the press did not
-    assert dedupe.admit(dataclasses.replace(_PRESS_CLOUD, event_type=3199)) is None
-    sound = dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.SOUND, session_id="s-3")
-    assert dedupe.admit(sound) is sound  # another session: another occurrence
+#: Codes of kinds of their own (3199: a code no enum names).
+_OWN_CODES: list[int] = [
+    DetectionType.SOUND,
+    DetectionType.CRYING,
+    DetectionType.DOORBELL_PRESS,
+    3199,
+]
 
 
 @pytest.mark.parametrize("push_count", [1, 2], ids=["first", "repeat"])
 @pytest.mark.parametrize("source", [EventSource.CLOUD, EventSource.P2P], ids=["cloud", "p2p"])
 @pytest.mark.parametrize("unique_id", [_RECORDING, None], ids=["unique", "session"])
-@pytest.mark.parametrize("first_code", [DetectionType.SOUND, DetectionType.CRYING, 3199], ids=str)
-def test_a_press_after_another_kind_of_its_own_in_its_session_is_delivered_as_a_ring(
-    first_code: int, unique_id: str | None, source: EventSource, push_count: int
+@pytest.mark.parametrize(
+    ("first_code", "second_code"),
+    [(first, second) for first in _OWN_CODES for second in _OWN_CODES if first != second],
+    ids=str,
+)
+def test_the_first_push_of_each_kind_of_its_own_in_a_session_is_a_new_alert(
+    first_code: int, second_code: int, unique_id: str | None, source: EventSource, push_count: int
 ) -> None:
-    """The press merges into the session's occurrence but is never an enrichment of it,
-    whichever channel's copy arrives first and also as a repeat whose first copy was lost;
-    its own copies and repeats are still dropped."""
-    press = dataclasses.replace(
+    """Another kind of its own in the session merges into the session's occurrence but is
+    never an enrichment of it, in either order, whichever channel's copy arrives first and
+    also as a repeat whose first copy was lost; its own copies and repeats are still
+    dropped, and its push in another session is another occurrence."""
+    second = dataclasses.replace(
         _PRESS_CLOUD if source is EventSource.CLOUD else _PRESS_P2P,
+        event_type=second_code,
         unique_id=unique_id,
         push_count=push_count,
-        thumb_path="/zx/press.jpg",
-        pic_url="https://example.invalid/press.jpg",
+        thumb_path="/zx/second.jpg",
+        pic_url="https://example.invalid/second.jpg",
     )
     first = dataclasses.replace(
         _PRESS_CLOUD, unique_id=unique_id, event_type=first_code, thumb_path=None, pic_url=None
     )
-    assert first.dedupe_key == press.dedupe_key
+    assert first.dedupe_key == second.dedupe_key
     dedupe = EventDeduplicator()
     assert dedupe.admit(first) is first
-    ring = dedupe.admit(press)
-    assert ring is press
-    assert not ring.enriches
+    alert = dedupe.admit(second)
+    assert alert is second
+    assert not alert.enriches
     other = EventSource.P2P if source is EventSource.CLOUD else EventSource.CLOUD
-    assert dedupe.admit(dataclasses.replace(press, source=other, push_count=1)) is None
-    assert dedupe.admit(dataclasses.replace(press, push_count=3)) is None
+    assert dedupe.admit(dataclasses.replace(second, source=other, push_count=1)) is None
+    assert dedupe.admit(dataclasses.replace(second, push_count=3)) is None
     assert (dedupe.dropped_duplicates, dedupe.dropped_repeats) == (1, 1)
     assert dedupe.admit(dataclasses.replace(first, push_count=2)) is None
+    later = dataclasses.replace(second, session_id="s-3", push_count=1)
+    assert dedupe.admit(later) is later  # another session: another occurrence
 
 
-def test_another_kind_of_its_own_after_the_ring_is_still_an_enrichment() -> None:
-    """Sound, then the press (a ring), then crying in the same session: the crying names a
-    kind no earlier copy did."""
-    sound = dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.SOUND)
+@pytest.mark.parametrize(
+    "order",
+    [
+        (DetectionType.SOUND, DetectionType.CRYING),
+        (DetectionType.CRYING, DetectionType.SOUND),
+        (DetectionType.SOUND, DetectionType.DOORBELL_PRESS, DetectionType.CRYING),
+    ],
+    ids=lambda order: "-".join(kind.name.lower() for kind in order),
+)
+def test_a_baby_cameras_kinds_of_one_session_each_arrive_as_their_own_alert(
+    order: tuple[DetectionType, ...],
+) -> None:
+    """A baby camera's sound and crying pushes of one session (cloud copies on the baby-care
+    line, P2P copies without a line, each kind at its own time), in either order: each kind's
+    first push is delivered with ``enriches`` False, its P2P copy never as a new alert, and a
+    second cloud push of a kind already delivered is dropped."""
     dedupe = EventDeduplicator()
-    assert dedupe.admit(sound) is sound
-    ring = dedupe.admit(_PRESS_CLOUD)
-    assert ring is _PRESS_CLOUD
-    assert not ring.enriches
-    crying = dedupe.admit(dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.CRYING))
-    assert crying is not None
-    assert crying.enriches
+    for index, kind in enumerate(order):
+        at = 1_700_000_004_000 + 2_000 * index
+        cloud = dataclasses.replace(
+            _PRESS_CLOUD, event_type=kind, product_line=ProductLine.BABY_CARE, event_time_ms=at
+        )
+        assert cloud.detection is kind
+        alert = dedupe.admit(cloud)
+        assert alert is cloud
+        assert not alert.enriches
+        p2p = dataclasses.replace(_PRESS_P2P, event_type=kind, event_time_ms=at + 300)
+        assert p2p.dedupe_key == cloud.dedupe_key
+        copy = dedupe.admit(p2p)
+        assert copy is None or copy.enriches
+    dropped = dedupe.dropped_duplicates
+    for kind in order:
+        assert dedupe.admit(dataclasses.replace(_PRESS_CLOUD, event_type=kind)) is None
+    assert (dedupe.dropped_duplicates - dropped, dedupe.dropped_repeats) == (len(order), 0)
 
 
-def test_the_p2p_copy_of_a_pet_cameras_moving_push_is_no_ring_after_its_cloud_copy() -> None:
-    """On the pet line 3103 is the pet moving: the cloud copy names no press, and the P2P
-    copy of the same push (no product line) reads one but is not the occurrence's first
-    3103."""
+def test_the_p2p_copy_of_a_pet_cameras_moving_push_is_no_new_alert_after_its_cloud_copy() -> None:
+    """On the pet line 3103 is the pet moving: its cloud copy names no press but is the
+    session's first 3103 (an alert of its own), and the P2P copy of the same push (no
+    product line) reads a press but is not the occurrence's first 3103."""
     sound = dataclasses.replace(
         _PRESS_CLOUD, event_type=DetectionType.SOUND, product_line=ProductLine.PET
     )
@@ -990,9 +1018,71 @@ def test_the_p2p_copy_of_a_pet_cameras_moving_push_is_no_ring_after_its_cloud_co
     assert sound.dedupe_key == moving.dedupe_key == _PRESS_P2P.dedupe_key
     dedupe = EventDeduplicator()
     assert dedupe.admit(sound) is sound
-    assert dedupe.admit(moving) is None
+    alert = dedupe.admit(moving)
+    assert alert is moving
+    assert not alert.enriches
     admitted = dedupe.admit(_PRESS_P2P)
     assert admitted is None or admitted.enriches
+
+
+def test_a_second_push_of_a_later_kind_under_its_own_unique_id_is_that_kinds_occurrence() -> None:
+    """A ``push_count`` 2 push of the session's second kind with its own ``unique_id`` and
+    the recording path, at that kind's trigger time, matches the kind's alert by moment: an
+    enrichment, never a second new crying."""
+    dedupe = EventDeduplicator()
+    sound = dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.SOUND)
+    crying = dataclasses.replace(
+        _PRESS_CLOUD, event_type=DetectionType.CRYING, event_time_ms=1_700_000_009_000
+    )
+    assert dedupe.admit(sound) is sound
+    assert dedupe.admit(crying) is crying
+    second = dataclasses.replace(
+        crying, unique_id="u-second", push_count=2, video_path="/zx/Camera00/a.dat"
+    )
+    admitted = dedupe.admit(second)
+    assert admitted is not None
+    assert admitted.enriches
+    assert dedupe.admit(dataclasses.replace(second, push_count=3)) is None
+
+
+def test_a_later_kinds_second_push_joins_the_sessions_occurrence() -> None:
+    """The ``push_count`` 2 push of the session's second kind is matched to the session's own
+    occurrence: it brings the recording path, so the session's P2P copy with that path adds
+    nothing and is dropped."""
+    dedupe = EventDeduplicator()
+    sound = dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.SOUND)
+    crying = dataclasses.replace(
+        _PRESS_CLOUD, event_type=DetectionType.CRYING, event_time_ms=1_700_000_009_000
+    )
+    assert dedupe.admit(sound) is sound
+    assert dedupe.admit(crying) is crying
+    second = dataclasses.replace(
+        crying, unique_id="u-second", push_count=2, video_path="/zx/Camera00/a.dat"
+    )
+    admitted = dedupe.admit(second)
+    assert admitted is not None
+    assert admitted.enriches
+    copy = dataclasses.replace(
+        sound, source=EventSource.P2P, push_id=None, video_path="/zx/Camera00/a.dat"
+    )
+    assert dedupe.admit(copy) is None
+
+
+def test_a_push_that_reads_as_a_detection_is_never_a_new_alert_of_its_occurrence() -> None:
+    """A security push of a code no enum names with a face id is a person detection, not a
+    kind of its own: after a motion push of its recording it enriches that detection and
+    is never delivered as a new alert."""
+    dedupe = EventDeduplicator()
+    motion = dataclasses.replace(
+        _PRESS_CLOUD, msg_type=1, event_type=DetectionType.MOTION, session_id="s-9"
+    )
+    face = dataclasses.replace(motion, event_type=3199, fetch_id="1a")
+    assert face.detection is DetectionType.PERSON
+    assert face.dedupe_key == motion.dedupe_key
+    assert dedupe.admit(motion) is motion
+    admitted = dedupe.admit(face)
+    assert admitted is not None
+    assert admitted.enriches
 
 
 @pytest.mark.parametrize(("line", "code"), [(ProductLine.PET, 3111), (ProductLine.BABY_CARE, 3107)])
@@ -1037,7 +1127,7 @@ def test_a_line_code_copy_leaves_the_rank_a_later_detection_must_reach() -> None
     assert person.enriches
 
 
-def test_a_baby_cameras_crying_and_sound_in_one_session_are_one_occurrence() -> None:
+def test_a_baby_cameras_kinds_in_another_session_or_without_one_are_other_occurrences() -> None:
     crying = dataclasses.replace(
         _PRESS_CLOUD, event_type=DetectionType.CRYING, product_line=ProductLine.BABY_CARE
     )
@@ -1046,10 +1136,6 @@ def test_a_baby_cameras_crying_and_sound_in_one_session_are_one_occurrence() -> 
     )
     dedupe = EventDeduplicator()
     assert dedupe.admit(crying) is crying
-    admitted = dedupe.admit(sound)
-    assert admitted is None or admitted.enriches
-    p2p = dataclasses.replace(sound, source=EventSource.P2P, product_line=None, push_id=None)
-    assert dedupe.admit(p2p) is None
     later = dataclasses.replace(sound, session_id="s-3")  # another session of the recording
     assert dedupe.admit(later) is later
     no_session = dataclasses.replace(crying, session_id=None)
@@ -1357,6 +1443,25 @@ def test_a_key_is_forgotten_after_max_age_or_when_the_ring_is_full() -> None:
     for event_type in (DetectionType.DOORBELL_PRESS, DetectionType.CRYING):
         dedupe.admit(dataclasses.replace(_P2P, event_type=event_type))
     assert dedupe.admit(_P2P) is _P2P  # the oldest key made room
+
+
+@pytest.mark.parametrize(("max_entries", "dropped"), [(2, False), (3, True)])
+def test_the_moment_of_a_later_kinds_alert_takes_one_slot_of_the_ring(
+    max_entries: int, dropped: bool
+) -> None:
+    """The crying alert's moment takes one slot: with room for two keys it pushes out the
+    session's key, the oldest, and the sound's other copy counts as new; with room for three
+    the session's key, its first moment and the alert's moment all fit and the copy is
+    dropped."""
+    dedupe = EventDeduplicator(max_entries=max_entries)
+    sound = dataclasses.replace(_PRESS_CLOUD, event_type=DetectionType.SOUND)
+    crying = dataclasses.replace(
+        _PRESS_CLOUD, event_type=DetectionType.CRYING, event_time_ms=1_700_000_009_000
+    )
+    assert dedupe.admit(sound) is sound
+    assert dedupe.admit(crying) is crying
+    copy = dataclasses.replace(sound, source=EventSource.P2P, push_id=None)
+    assert dedupe.admit(copy) is (None if dropped else copy)
 
 
 @pytest.mark.parametrize("limits", [{"max_entries": 0}, {"max_age": 0.0}])
