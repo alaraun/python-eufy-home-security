@@ -39,7 +39,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from ..cloud.const import CIPHER_ID_P2P
 from ..devices.capabilities import Capability, profile_for_serial
 from ..devices.quick_response import LIST_SUB_COMMAND, PLAY_COMMAND
-from ..devices.recipes import BARE_OPEN_KEY_LEN, MAX_PRESET_SLOTS, ConnectType, connect_type
+from ..devices.recipes import (
+    BARE_OPEN_KEY_LEN,
+    MAX_PRESET_SLOTS,
+    ConnectType,
+    SubCommand,
+    connect_type,
+)
 from ..devices.support import Support
 from ..devices.types import model_for_serial
 from ..models import STATION_CHANNEL, GuardMode
@@ -237,13 +243,18 @@ def video_record(
     ) + body
 
 
-def audio_record(body: bytes, *, counter: int = 0, timestamp_ms: int = 0) -> bytes:
+def audio_record(
+    body: bytes, *, counter: int = 0, timestamp_ms: int = 0, stream_type: int = 0
+) -> bytes:
     """An AUDIO_FRAME payload: the 16-byte media header, then ``body``.
 
-    The header is ``[u32le datalen][u16le ?][u16le counter][u32le timestamp_ms][4 bytes]``.
+    The header is ``[u32le datalen][u8 0][u8 stream_type][u16le counter][u32le
+    timestamp_ms][4 bytes]``; the stream type is 0 for AAC-LC, 7 for AAC-ELD.
     """
     return (
-        struct.pack("<I", len(body)) + struct.pack("<HHI", 0, counter, timestamp_ms) + bytes(4)
+        struct.pack("<I", len(body))
+        + struct.pack("<BBHI", 0, stream_type, counter, timestamp_ms)
+        + bytes(4)
     ) + body
 
 
@@ -547,6 +558,14 @@ _ECC_MEDIA_VERSION = 8
 """Subheader byte 0 of an ECC stream's records."""
 _MEDIA_SESSION_ID = 0x0A
 """Subheader byte 4 of media frames: the session id the live open carried."""
+_TALKBACK_FRAMES = frozenset({FrameType.START_TALKBACK, FrameType.STOP_TALKBACK})
+"""Frame types of a talkback start and stop to a camera behind a hub."""
+_TALKBACK_COMMAND_TYPES = frozenset(
+    {SubCommand.SUB_CMD_START_INTERCOM, SubCommand.SUB_CMD_STOP_INTERCOM}
+)
+"""1700 ``commandType`` values of a talkback start and stop to a standalone camera."""
+_TALKBACK_STOPS = frozenset({FrameType.STOP_TALKBACK, SubCommand.SUB_CMD_STOP_INTERCOM})
+"""The stop among :data:`_TALKBACK_FRAMES` and :data:`_TALKBACK_COMMAND_TYPES`."""
 
 
 def _media_subheader(camera: int, version: int = 0, encrypted: int = 0) -> bytes:
@@ -937,6 +956,15 @@ class FakeStation:
     """Send each P-frame in this many records (:func:`frame_parts`)."""
     audio_media_version: int = _AUDIO_MEDIA_VERSION
     """Audio subheader byte 0 (0: audio the app does not play)."""
+    audio_stream_type: int = 0
+    """Audio header byte 5 of a live or recorded stream: 0 AAC-LC, 7 AAC-ELD (the body
+    stays :data:`MEDIA_AUDIO`)."""
+    talkback_start_code: int | None = 0
+    """The receipt code a talkback start (1005, or 1700 with ``commandType`` 1001) gets;
+    None sends none."""
+    talkback_stop_code: int | None = 0
+    """The receipt code a talkback stop (1006, or 1700 with ``commandType`` 1002) gets;
+    None sends none."""
     ecc_offer_ignored: bool = False
     """Answer an ECC key offer with :attr:`video_variant` records wrapped to a throwaway
     key, as a station without ECC media would; otherwise an ECC offer gets ECC records."""
@@ -968,6 +996,11 @@ class FakeStation:
         self.max_live_cameras = 0
         """The most sessions that streamed live at the same time."""
         self.media_frames_sent = 0
+        self.talkback_commands: list[tuple[int, int, bytes]] = []
+        """``(frame type, camera channel, body)`` of every talkback start and stop received
+        (1005 and 1006, or 1700 with ``commandType`` 1001 and 1002), in arrival order."""
+        self.talkback_audio: list[tuple[int, bytes]] = []
+        """``(camera channel, payload)`` of every AUDIO_FRAME a client sent."""
         self.param_queries = 0
         self._request_channel = 0
         self.opened_while_streaming: list[bool] = []
@@ -1220,6 +1253,9 @@ class FakeStation:
                 self._on_frame(frame.type, frame.subheader, frame.payload)
 
     def _on_frame(self, ftype: int, subheader: bytes, payload: bytes) -> None:
+        if ftype == FrameType.AUDIO_FRAME:
+            self.talkback_audio.append((subheader[2], payload))
+            return
         if ftype == FrameType.DEV_STATUS and not payload:
             self.pings += 1
             self._last_ping = asyncio.get_running_loop().time()
@@ -1240,7 +1276,7 @@ class FakeStation:
             plain = payload if subheader[3] == FRAME_PLAIN else ecb_decrypt(self.rsa_key, payload)
             if ftype in _SESSION_FRAME_TYPES:
                 self._on_session_frame(ftype, subheader, plain)
-            else:
+            elif not self._on_talkback(ftype, subheader, plain):
                 self._on_ecb(ftype, subheader, plain)
         elif subheader[0] == FrameCipher.ECB:
             body = ecb_decrypt(self.static_key, payload)
@@ -1305,6 +1341,8 @@ class FakeStation:
         """A client frame under the session's cipher (GCM, or an RSA session's ECB)."""
         self.received_frame_headers.append((ftype, subheader[2]))
         self._request_channel = subheader[2]
+        if self._on_talkback(ftype, subheader, plain):
+            return
         if ftype == FrameType.PARAM_NOTIFY and plain[: len(PARAM_QUERY_ALL)] == PARAM_QUERY_ALL:
             self.param_queries += 1
             for channel, command, value in self._late_writes:
@@ -2053,6 +2091,29 @@ class FakeStation:
         doorbell.plays.append(value)
         return doorbell.play_code if code == 0 else code
 
+    @staticmethod
+    def _talkback_command(ftype: int, plain: bytes) -> int | None:
+        """The talkback command a client frame carries (1005, 1006, or the 1700
+        ``commandType`` 1001 or 1002); None for any other frame."""
+        if ftype != FrameType.DOORBELL_PAYLOAD:
+            return ftype if ftype in _TALKBACK_FRAMES else None
+        obj = decode_json_payload(plain)
+        command = None if obj is None else obj.get("commandType")
+        return command if isinstance(command, int) and command in _TALKBACK_COMMAND_TYPES else None
+
+    def _on_talkback(self, ftype: int, subheader: bytes, plain: bytes) -> bool:
+        """Record and answer a talkback start or stop on its camera's channel; False for
+        any other frame."""
+        command = self._talkback_command(ftype, plain)
+        if command is None:
+            return False
+        camera = subheader[2]
+        self.talkback_commands.append((ftype, camera, bytes(plain)))
+        code = self.talkback_stop_code if command in _TALKBACK_STOPS else self.talkback_start_code
+        if code is not None:
+            self.send_receipt(ftype, code, dev_type=camera)
+        return True
+
     def _on_ecb(self, ftype: int, subheader: bytes, body: bytes) -> None:
         if ftype in (CMD_DOWNLOAD_VIDEO, CMD_RECORD_VIEW):
             # Native 10017-station media: five zero bytes then two 128-byte strings.
@@ -2288,7 +2349,12 @@ class FakeStation:
                     ecc=ecc,
                     e2e=e2e,
                 )
-            audio = audio_record(MEDIA_AUDIO, counter=sent + 1, timestamp_ms=clock)
+            audio = audio_record(
+                MEDIA_AUDIO,
+                counter=sent + 1,
+                timestamp_ms=clock,
+                stream_type=self.audio_stream_type,
+            )
             if e2e is not None:
                 audio_subheader = _media_subheader(camera, self.e2e_media_version, self.e2e_key_id)
                 audio = e2e_audio_record(audio, e2e)

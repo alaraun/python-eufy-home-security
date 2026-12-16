@@ -22,7 +22,7 @@ docs/protocol/media.md, *Talkback*. Pure lookups: no I/O.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final
@@ -44,6 +44,10 @@ AUDIO_TYPE_PROPERTY: Final = "video_intercom_audio_type"
 """The property naming the speaker codec (:data:`CODEC_VALUES`)."""
 CONDITION_TYPES: Final = ROUTE_CONDITION_TYPES | {"user_country"}
 """The condition types talkback's data may carry (the generator refuses any other)."""
+SPEAKER_PROPERTY: Final = "speaker_on_off"
+"""The device setting whose off value keeps the app's bottom-menu talk button from starting."""
+MICROPHONE_PROPERTY: Final = "microphone_on_off"
+"""The device setting whose off value keeps the app's bottom-menu talk button from starting."""
 
 
 class TalkbackRoute(StrEnum):
@@ -60,6 +64,17 @@ class TalkbackDuplex(StrEnum):
     HALF = "half"
 
 
+class TalkbackBlocker(StrEnum):
+    """A device setting that keeps the eufy app's bottom-menu talk button from starting
+    talkback ("audio is disabled") while it reads off; the hold-to-talk button does not
+    check it."""
+
+    SPEAKER_OFF = "speaker_off"
+    """:data:`SPEAKER_PROPERTY` reads off."""
+    MICROPHONE_OFF = "microphone_off"
+    """:data:`MICROPHONE_PROPERTY` reads off."""
+
+
 class TalkbackCodec(StrEnum):
     """The speaker codec a product declares (:data:`AUDIO_TYPE_PROPERTY`). The app reads it
     for half duplex only, where :attr:`PCM` forces raw PCM and the other values follow the
@@ -74,6 +89,14 @@ DUPLEX_VALUES: Final[Mapping[int, TalkbackDuplex]] = MappingProxyType(
     {0: TalkbackDuplex.FULL, 1: TalkbackDuplex.HALF}
 )
 """:data:`DUPLEX_PROPERTY` values; the app reads a missing property as 0."""
+BLOCKER_SETTINGS: Final[Mapping[str, TalkbackBlocker]] = MappingProxyType(
+    {
+        SPEAKER_PROPERTY: TalkbackBlocker.SPEAKER_OFF,
+        MICROPHONE_PROPERTY: TalkbackBlocker.MICROPHONE_OFF,
+    }
+)
+"""The settings the app's bottom-menu talk button checks, and the blocker each names when
+off; one never reported reads the model's default, one the model lacks reads on."""
 CODEC_VALUES: Final[Mapping[int, TalkbackCodec]] = MappingProxyType(
     {0: TalkbackCodec.AAC_LC, 1: TalkbackCodec.AAC_ELD, 2: TalkbackCodec.PCM}
 )
@@ -138,16 +161,15 @@ def recipe_ids(recipe: Recipe) -> str:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TalkbackFormat:
-    """The audio the eufy app sends a device over P2P in full duplex when the live
-    stream's audio is AAC-LC.
+    """The AAC-LC audio the eufy app sends a device over P2P.
 
-    In full duplex the app encodes as the live stream's audio: AAC-LC (live audio codec 0)
-    as described here, AAC-ELD (7) as AAC-ELD, any other codec not at all (nothing is sent);
-    every frame carries audio type 0. Each frame is one AAC frame of
-    :attr:`samples_per_frame` samples behind a 7-byte ADTS header that starts with
-    :attr:`adts_prefix` (MPEG-2 id, no CRC, LC profile, 16 kHz, mono) and carries the frame
-    length; a frame longer than :attr:`max_frame_bytes` (header included) is dropped, not
-    sent.
+    Each frame is one AAC frame of :attr:`samples_per_frame` samples behind a 7-byte ADTS
+    header that starts with :attr:`adts_prefix` (MPEG-2 id, no CRC, LC profile, 16 kHz,
+    mono) and carries the frame length. A frame is sent only when its length (header
+    included) is at least :attr:`min_frame_bytes` and at most :attr:`max_frame_bytes`;
+    any other frame is dropped. Every frame carries audio type 0 (bytes 4 and 5 of its
+    media header zero). See :data:`P2P_FORMAT` (full duplex) and :data:`P2P_HALF_FORMAT`
+    (half duplex).
     """
 
     codec: TalkbackCodec
@@ -157,6 +179,7 @@ class TalkbackFormat:
     bitrate: int
     max_frame_bytes: int
     adts_prefix: bytes
+    min_frame_bytes: int
 
 
 P2P_FORMAT: Final = TalkbackFormat(
@@ -167,9 +190,19 @@ P2P_FORMAT: Final = TalkbackFormat(
     bitrate=32_000,
     max_frame_bytes=640,
     adts_prefix=b"\xff\xf9\x60",
+    min_frame_bytes=1,
 )
-"""The full-duplex P2P speaker audio when the live stream's audio is AAC-LC (see
-:class:`TalkbackFormat`) **[declared: eufy app]**."""
+"""The full-duplex P2P speaker audio when the live stream's audio is AAC-LC
+**[declared: eufy app]**. In full duplex the app encodes as the live stream's audio:
+AAC-LC (live audio codec 0) as described here, AAC-ELD (7) as AAC-ELD, any other codec
+not at all (nothing is sent)."""
+P2P_HALF_FORMAT: Final = replace(P2P_FORMAT, min_frame_bytes=11)
+"""The half-duplex (push-to-talk) P2P speaker audio of a product that declares AAC-LC
+**[declared: eufy app]**: the full-duplex encoder, frames of 10 bytes or less not sent.
+It needs no live audio; the app encodes AAC-ELD instead while the live stream's audio is
+AAC-ELD (7), which the library does not send."""
+HALF_DUPLEX_TALK_LIMIT: Final = 60.0
+"""Seconds a half-duplex press talks before the eufy app stops it **[declared: eufy app]**."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -299,8 +332,9 @@ class Talkback:
     it; ``duplex`` and ``codec`` likewise. ``codec`` is the declared value, which the app
     reads for half duplex only (:class:`TalkbackCodec`). ``start`` and ``stop`` are None
     where the app sends no command (``skip_command``) or the handler sends a request the
-    library has no form for. ``format`` is :data:`P2P_FORMAT` for full duplex over P2P,
-    which applies when the live stream's audio is AAC-LC, else None (no format described).
+    library has no form for. ``format`` is the audio the library sends over P2P:
+    :data:`P2P_FORMAT` in full duplex, :data:`P2P_HALF_FORMAT` in half duplex where the
+    declared codec is AAC-LC, else None (no format described).
     """
 
     offered: bool | None
@@ -324,6 +358,30 @@ class Talkback:
             return None
         return self.format
 
+    @property
+    def push_to_talk(self) -> bool:
+        """Whether the speaker is half duplex: the app talks while its button is held and
+        mutes its own playback of the live audio meanwhile, restoring it after."""
+        return self.duplex is TalkbackDuplex.HALF
+
+    @property
+    def talk_limit(self) -> float | None:
+        """Seconds one press talks before the library stops it (half duplex:
+        :data:`HALF_DUPLEX_TALK_LIMIT`, as the eufy app); None without a limit."""
+        return HALF_DUPLEX_TALK_LIMIT if self.push_to_talk else None
+
+
+def _format_of(
+    route: TalkbackRoute, duplex: TalkbackDuplex | None, codec: TalkbackCodec | None
+) -> TalkbackFormat | None:
+    if route is not TalkbackRoute.P2P:
+        return None
+    if duplex is TalkbackDuplex.FULL:
+        return P2P_FORMAT
+    if duplex is TalkbackDuplex.HALF and codec is TalkbackCodec.AAC_LC:
+        return P2P_HALF_FORMAT
+    return None
+
 
 def talkback_of(
     spec: TalkbackSpec, unit: ConditionUnit, connect: ConnectType, *, over_webrtc: bool
@@ -333,17 +391,17 @@ def talkback_of(
     offered = passes(spec.available, unit)
     route = TalkbackRoute.WEBRTC if over_webrtc else TalkbackRoute.P2P
     duplex = duplex_of(spec, unit)
+    codec = codec_of(spec, unit)
     start = None if spec.skip_command else spec.start.get(connect)
     stop = None if spec.skip_command else spec.stop.get(connect)
-    full_p2p = route is TalkbackRoute.P2P and duplex is TalkbackDuplex.FULL
     return Talkback(
         offered=offered,
         route=route,
         connect=connect,
         skip_command=spec.skip_command,
         duplex=duplex,
-        codec=codec_of(spec, unit),
+        codec=codec,
         start=None if start is None else start_recipe(start),
         stop=None if stop is None else stop_recipe(stop),
-        format=P2P_FORMAT if full_p2p else None,
+        format=_format_of(route, duplex, codec),
     )

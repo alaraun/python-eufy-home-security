@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +16,9 @@ from eufy_home_security.devices.recipes import PARENT_CONNECT_TYPES, ConnectType
 from eufy_home_security.devices.talkback import (
     AUDIO_TYPE_PROPERTY,
     DUPLEX_PROPERTY,
+    HALF_DUPLEX_TALK_LIMIT,
     P2P_FORMAT,
+    P2P_HALF_FORMAT,
     StartForm,
     StopForm,
     TalkbackCodec,
@@ -240,24 +243,99 @@ def test_a_value_that_names_no_mode_or_codec_is_none() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "over_webrtc", "route", "described"),
+    ("code", "over_webrtc", "route", "audio"),
     [
-        ("T8210", False, TalkbackRoute.P2P, True),
-        ("T8210", True, TalkbackRoute.WEBRTC, False),
-        ("T8160", False, TalkbackRoute.P2P, False),  # half duplex
+        ("T8210", False, TalkbackRoute.P2P, P2P_FORMAT),
+        ("T8210", True, TalkbackRoute.WEBRTC, None),
+        ("T8160", False, TalkbackRoute.P2P, P2P_HALF_FORMAT),  # half duplex, AAC-LC by default
+        ("T8160", True, TalkbackRoute.WEBRTC, None),
     ],
 )
 def test_route_and_format(
-    code: str, over_webrtc: bool, route: TalkbackRoute, described: bool
+    code: str, over_webrtc: bool, route: TalkbackRoute, audio: object
 ) -> None:
     spec = talkback_spec(code)
     assert spec is not None
     talk = talkback_of(spec, _unit(country="DE"), ConnectType.HB3, over_webrtc=over_webrtc)
     assert talk.route is route
     assert talk.connect is ConnectType.HB3
-    assert (talk.format is P2P_FORMAT) is described
+    assert talk.format is audio
     assert talk.start == start_recipe(spec.start[ConnectType.HB3])  # type: ignore[arg-type]
     assert talk.stop == stop_recipe(spec.stop[ConnectType.HB3])  # type: ignore[arg-type]
+
+
+def test_every_product_gets_the_format_of_its_mode_and_declared_codec() -> None:
+    """Over P2P: full duplex sends AAC-LC; half duplex sends its declared codec, which the
+    library has a sender for only when it is AAC-LC (the T8420 declares PCM)."""
+    half_lc: set[str] = set()
+    for code in talkback_products():
+        spec = talkback_spec(code)
+        assert spec is not None
+        unit = _unit(serial=f"{code[:5]}P1000054321", country="DE")
+        talk = talkback_of(spec, unit, ConnectType.HB3, over_webrtc=False)
+        if talk.duplex is TalkbackDuplex.FULL:
+            assert talk.format is P2P_FORMAT, code
+        elif talk.duplex is TalkbackDuplex.HALF and talk.codec is TalkbackCodec.AAC_LC:
+            assert talk.format is P2P_HALF_FORMAT, code
+            half_lc.add(code)
+        else:
+            assert talk.format is None, code
+    assert {"T8160", "T8170E", "T8161", "T81A0"} <= half_lc  # T8161, T81A0: no audio type
+    assert "T8420" not in half_lc
+
+
+@pytest.mark.parametrize(
+    ("serial", "firmware", "audio"),
+    [
+        ("T8170P1000054321", "3.4.2.9", P2P_HALF_FORMAT),
+        ("T8170P1000054321", "3.4.3.0", P2P_FORMAT),
+        ("T8170P2000054321", "3.4.3.0", P2P_HALF_FORMAT),
+        ("T8170P1000054321", None, None),  # unknown firmware decides the mode
+    ],
+)
+def test_a_duplex_variant_picks_its_format(
+    serial: str, firmware: str | None, audio: object
+) -> None:
+    spec = talkback_spec("T8170")
+    assert spec is not None
+    unit = _unit(serial=serial, firmware=firmware, country="DE")
+    assert talkback_of(spec, unit, ConnectType.HB3, over_webrtc=False).format is audio
+
+
+def test_half_duplex_with_a_codec_the_client_cannot_tell_has_no_format() -> None:
+    spec = talkback_spec("T8160")
+    assert spec is not None
+    unsure = type(spec)(
+        available=spec.available,
+        skip_command=spec.skip_command,
+        duplex=spec.duplex,
+        audio_type=(_prop(AUDIO_TYPE_PROPERTY, "2", available=COUNTRY_DE),),
+        start=spec.start,
+        stop=spec.stop,
+    )
+    talk = talkback_of(unsure, _unit(country=None), ConnectType.HB3, over_webrtc=False)
+    assert (talk.duplex, talk.codec, talk.format) == (TalkbackDuplex.HALF, None, None)
+
+
+@pytest.mark.parametrize(
+    ("code", "push_to_talk", "limit"),
+    [("T8210", False, None), ("T8160", True, HALF_DUPLEX_TALK_LIMIT)],
+)
+def test_push_to_talk_and_its_limit(code: str, push_to_talk: bool, limit: float | None) -> None:
+    spec = talkback_spec(code)
+    assert spec is not None
+    talk = talkback_of(spec, _unit(country="DE"), ConnectType.HB3, over_webrtc=False)
+    assert talk.push_to_talk is push_to_talk
+    assert talk.talk_limit == limit
+
+
+def test_an_unknown_mode_is_not_push_to_talk() -> None:
+    spec = talkback_spec("T8170")
+    assert spec is not None
+    unit = _unit(serial="T8170P1000054321", firmware=None, country="DE")
+    talk = talkback_of(spec, unit, ConnectType.HB3, over_webrtc=False)
+    assert talk.duplex is None
+    assert (talk.push_to_talk, talk.talk_limit) == (False, None)
 
 
 def test_the_p2p_format() -> None:
@@ -266,6 +344,16 @@ def test_the_p2p_format() -> None:
     assert (P2P_FORMAT.samples_per_frame, P2P_FORMAT.max_frame_bytes) == (1024, 640)
     # ADTS sync, MPEG-2 id, no CRC; LC profile, 16 kHz sampling index (8)
     assert P2P_FORMAT.adts_prefix == bytes([0xFF, 0xF9, (1 << 6) | (8 << 2)])
+    assert P2P_FORMAT.min_frame_bytes == 1
+
+
+def test_the_half_duplex_format_differs_only_in_its_smallest_frame() -> None:
+    assert P2P_HALF_FORMAT.min_frame_bytes == 11
+    assert dataclasses.replace(P2P_HALF_FORMAT, min_frame_bytes=1) == P2P_FORMAT
+
+
+def test_the_half_duplex_talk_limit_is_the_apps_minute() -> None:
+    assert HALF_DUPLEX_TALK_LIMIT == 60.0
 
 
 def test_an_unlisted_product_has_no_talkback() -> None:

@@ -30,6 +30,7 @@ from ..media import (
     KEYFRAME_RSA_LEN,
     SHAPE_HEAD_LEN,
     VIDEO_HEADER_LEN,
+    LiveAudio,
     MediaDecoder,
     MediaFrame,
     MediaKind,
@@ -38,8 +39,8 @@ from ..media import (
     VideoVariant,
     _ForeignKeyframeError,
     drop_empty_nals,
-    is_aac_lc,
     keyframe_layout_probe,
+    live_audio_of,
     picture_codec,
     video_codec_label,
     video_header_ms,
@@ -48,6 +49,7 @@ from ..media import (
     video_variant,
 )
 from ..messages import CMD_START_REALTIME_MEDIA
+from ..talkback import _LIVE_AAC_ELD, _NO_AAC_LC, _OPEN_LIVE_VIEW
 from ..xzyh import FrameType
 from .stats import MEDIA_SHAPE_RECORDS, MediaCounters, count_capped
 from .wake import WakeBackoff
@@ -209,7 +211,7 @@ class MediaStream:
         self._lagging = False
         """Whether the current wait for a keyframe is the reader's lag (:attr:`dropped`)."""
         self._started = False
-        self._talkback_audio = False
+        self._live_audio: LiveAudio | None = None
         self._wrapped_key: bytes | None = None
         """The RSA-wrapped key of the first keyframe that decoded (pinned)."""
         self._foreign_keyframes = 0
@@ -281,9 +283,34 @@ class MediaStream:
         return self._end_frame
 
     @property
+    def live_audio(self) -> LiveAudio | None:
+        """The audio the stream carries, as its latest audio record shows it; None before
+        one did (:func:`~..media.live_audio_of`)."""
+        return self._live_audio
+
+    @property
     def talkback_ready(self) -> bool:
-        """Whether this open live stream has received audio in the supported speaker format."""
-        return self.command == CMD_START_REALTIME_MEDIA and not self.closed and self._talkback_audio
+        """Whether this open live stream receives AAC-LC audio, which full-duplex talkback
+        needs (:meth:`talkback_unready_reason` decides for a descriptor)."""
+        return self._receiving_live and self._live_audio is LiveAudio.AAC_LC
+
+    @property
+    def _receiving_live(self) -> bool:
+        return self.command == CMD_START_REALTIME_MEDIA and not self.closed and self._started
+
+    def talkback_unready_reason(self, talkback: Talkback) -> str | None:
+        """Why talkback with ``talkback`` cannot start on this stream now, or None.
+
+        Every mode needs the live view open and receiving pictures. Full duplex also needs
+        AAC-LC live audio (:attr:`talkback_ready`); half duplex (``talkback.push_to_talk``)
+        needs no live audio and refuses only live AAC-ELD, which the eufy app answers in
+        AAC-ELD and the library does not send.
+        """
+        if not self._receiving_live:
+            return _OPEN_LIVE_VIEW
+        if not talkback.push_to_talk:
+            return None if self._live_audio is LiveAudio.AAC_LC else _NO_AAC_LC
+        return _LIVE_AAC_ELD if self._live_audio is LiveAudio.AAC_ELD else None
 
     def async_talkback(self, talkback: Talkback) -> AbstractAsyncContextManager[TalkbackSpeaker]:
         """Open the speaker on this stream's own session without opening another live view."""
@@ -615,7 +642,9 @@ class MediaStream:
                 _LOGGER.warning("undecodable media frame 0x%04x: %s", frame_type, err)
             return "error"
         if frame_type == FrameType.AUDIO_FRAME:
-            self._talkback_audio = frame is not None and is_aac_lc(frame.data)
+            live = live_audio_of(subheader, payload, None if frame is None else frame.data)
+            if live is not None:
+                self._live_audio = live
         if frame is None:
             return "undecodable"
         self._head = frame.data[:SHAPE_HEAD_LEN]

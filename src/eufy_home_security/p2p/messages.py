@@ -122,6 +122,9 @@ RESULT_INVALID_COMMAND = -103
 #: Result code ``INVALID_ACCOUNT``: the station does not accept the account id the
 #: command carried.
 RESULT_INVALID_ACCOUNT = -104
+#: Result code ``DEV_BUSY``: the device is busy; to a talkback start, another client is
+#: talking to the camera.
+RESULT_DEV_BUSY = -114
 #: Receipt code: the station tried to wake the camera and failed (the camera's Wi-Fi).
 RECEIPT_WAKE_FAILED = -204
 #: Receipt codes meaning the camera, not the station, could not be reached.
@@ -144,7 +147,7 @@ P2P_ERROR_CODES: dict[int, str] = {
     -111: "OPEN_FILE_FAIL",
     -112: "HUB_UPDATEING",
     -113: "DEV_UPDATEING",
-    -114: "DEV_BUSY",
+    RESULT_DEV_BUSY: "DEV_BUSY",
     -115: "NOT_FACE",
     -116: "PARAM_NO_CHANGE",
     -117: "POWER_LOW",

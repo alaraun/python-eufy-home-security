@@ -124,9 +124,10 @@ _E2E_PIN_KEY_ID_MIN = 10
 #: key, byte 3 its key id (2 or more; below that, the latest such record's key).
 _PIN_RECORD_VERSION = 9
 _FLOODLIGHT_AUDIO = 3
-#: Audio header byte 5: the stream type; 0 is AAC-LC.
+#: Audio header byte 5: the stream type; 0 is AAC-LC, 7 AAC-ELD.
 _AUDIO_STREAM_TYPE_OFFSET = 5
 _AUDIO_STREAM_AAC = 0
+_AUDIO_STREAM_AAC_ELD = 7
 
 #: First NAL header byte of a picture-group start (the app's IDR test): HEVC IDR_W_RADL,
 #: IDR_N_LP, CRA, VPS, SPS, PPS; H.264 IDR, SPS, PPS (``nal_ref_idc`` 3), SPS (``nal_ref_idc`` 1).
@@ -244,6 +245,40 @@ def audio_variant(subheader: bytes, payload: bytes) -> AudioVariant:
     if payload[_AUDIO_STREAM_TYPE_OFFSET] == _AUDIO_STREAM_AAC:
         return AudioVariant.AAC
     return AudioVariant.OTHER
+
+
+class LiveAudio(StrEnum):
+    """The audio a live stream carries, as its latest audio record shows it."""
+
+    AAC_LC = "aac_lc"
+    """ADTS AAC-LC: the audio the talkback formats pair with."""
+    AAC_ELD = "aac_eld"
+    """Stream type 7: AAC-ELD, which the library neither decodes nor sends."""
+    OTHER = "other"
+    """Any other audio (G.711, another stream type, a body that is not AAC-LC)."""
+
+
+def live_audio_of(subheader: bytes | None, payload: bytes, clear: bytes | None) -> LiveAudio | None:
+    """What one AUDIO_FRAME record shows of a live stream's audio; None when it shows
+    nothing (a record the app plays nothing of, or AAC not yet decrypted).
+
+    ``clear`` is the record's decoded body (None when it did not decode). A decoded body
+    is AAC-LC when it starts with an AAC-LC ADTS header; an undecoded record names its
+    stream type in header byte 5 (:func:`audio_variant`).
+    """
+    variant = audio_variant(subheader, payload) if subheader else AudioVariant.AAC
+    if variant is AudioVariant.IGNORED:
+        return None
+    if clear is not None:
+        return LiveAudio.AAC_LC if is_aac_lc(clear) else LiveAudio.OTHER
+    if variant is AudioVariant.G711:
+        return LiveAudio.OTHER
+    if len(payload) <= _AUDIO_STREAM_TYPE_OFFSET:
+        return None
+    stream_type = payload[_AUDIO_STREAM_TYPE_OFFSET]
+    if stream_type == _AUDIO_STREAM_AAC_ELD:
+        return LiveAudio.AAC_ELD
+    return None if stream_type == _AUDIO_STREAM_AAC else LiveAudio.OTHER
 
 
 def media_variant_label(frame_type: int, payload: bytes, subheader: bytes) -> str | None:
@@ -725,10 +760,12 @@ def parse_audio_frame(payload: bytes) -> AudioFrame:
 def build_talkback_audio(
     aac: bytes, audio_format: TalkbackFormat, *, counter: int, timestamp_ms: int
 ) -> bytes:
-    """Wrap one raw AAC-LC access unit in ADTS and the P2P audio header."""
+    """Wrap one raw AAC-LC access unit in ADTS and the P2P audio header (audio type 0:
+    bytes 4 and 5 zero). An empty access unit, or a frame outside the format's size limits
+    (ADTS header included), raises ValueError."""
     length = len(aac) + ADTS_HEADER_LEN
-    if not aac or length > audio_format.max_frame_bytes:
-        raise ValueError("Expected one AAC-LC access unit within the talkback frame size limit")
+    if not aac or not audio_format.min_frame_bytes <= length <= audio_format.max_frame_bytes:
+        raise ValueError("Expected one AAC-LC access unit within the talkback frame size limits")
     # The format supplies sync, MPEG id, profile, sampling rate and the high channel bit.
     adts = audio_format.adts_prefix + bytes(
         (

@@ -76,8 +76,11 @@ if TYPE_CHECKING:
     from .devices.settings import MODE_ACTION_ALARM_AFFECTING, MODE_ACTION_LABELS, SettingUnit
     from .devices.station_config_support import ModeTableStorage, StationFeature
     from .devices.talkback import (
+        HALF_DUPLEX_TALK_LIMIT,
         P2P_FORMAT,
+        P2P_HALF_FORMAT,
         Talkback,
+        TalkbackBlocker,
         TalkbackCodec,
         TalkbackDuplex,
         TalkbackFormat,
@@ -190,6 +193,7 @@ if TYPE_CHECKING:
         StationUnreachableError,
         StillNotWrittenError,
         StorageError,
+        TalkbackBusyError,
         UnsupportedConnInitError,
         UnsupportedError,
         VideoEncryptedPictureError,
@@ -235,7 +239,14 @@ if TYPE_CHECKING:
         SectionCallback,
     )
     from .p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
-    from .p2p.media import MediaKeyType, Still, StillFormat, VideoCodec, picture_codec
+    from .p2p.media import (
+        LiveAudio,
+        MediaKeyType,
+        Still,
+        StillFormat,
+        VideoCodec,
+        picture_codec,
+    )
     from .p2p.messages import SOUND_ALARM_SECONDS
     from .p2p.mode_actions import MODE_DELAY_CHOICES, ModeTable
     from .p2p.pppp import LAN_DISCOVERY_TIMEOUT
@@ -357,8 +368,11 @@ _EXPORTS: dict[str, str] = {
     **dict.fromkeys(("ModeTableStorage", "StationFeature"), "devices.station_config_support"),
     **dict.fromkeys(
         (
+            "HALF_DUPLEX_TALK_LIMIT",
             "P2P_FORMAT",
+            "P2P_HALF_FORMAT",
             "Talkback",
+            "TalkbackBlocker",
             "TalkbackCodec",
             "TalkbackDuplex",
             "TalkbackFormat",
@@ -510,6 +524,7 @@ _EXPORTS: dict[str, str] = {
             "StationUnreachableError",
             "StillNotWrittenError",
             "StorageError",
+            "TalkbackBusyError",
             "UnsupportedConnInitError",
             "UnsupportedError",
             "VideoEncryptedPictureError",
@@ -543,7 +558,8 @@ _EXPORTS: dict[str, str] = {
     ),
     **dict.fromkeys(("HostSource", "LanPath", "PathWarning", "suggest_local_ports"), "network"),
     **dict.fromkeys(
-        ("MediaKeyType", "Still", "StillFormat", "VideoCodec", "picture_codec"), "p2p.media"
+        ("LiveAudio", "MediaKeyType", "Still", "StillFormat", "VideoCodec", "picture_codec"),
+        "p2p.media",
     ),
     "LAN_DISCOVERY_TIMEOUT": "p2p.pppp",
     **dict.fromkeys(
@@ -606,6 +622,7 @@ __all__ = [
     "DEFAULT_STATION_SESSIONS",
     "GUARD_MODE_LABELS",
     "H264_CONTENT_TYPE",
+    "HALF_DUPLEX_TALK_LIMIT",
     "HEVC_CONTENT_TYPE",
     "IMAGE_SOURCES",
     "JPEG_CONTENT_TYPE",
@@ -621,6 +638,7 @@ __all__ = [
     "MODE_DELAY_CHOICES",
     "OTHER_SECTION",
     "P2P_FORMAT",
+    "P2P_HALF_FORMAT",
     "SETTING_SECTIONS",
     "SETTLE_STANDALONE",
     "SETTLE_STATION",
@@ -732,6 +750,7 @@ __all__ = [
     "Light",
     "LightBrightness",
     "LightColorTemperature",
+    "LiveAudio",
     "LiveRoute",
     "LiveStream",
     "LiveStreamLimitError",
@@ -842,6 +861,8 @@ __all__ = [
     "StreamBroadcast",
     "SubDeviceState",
     "Talkback",
+    "TalkbackBlocker",
+    "TalkbackBusyError",
     "TalkbackCodec",
     "TalkbackDuplex",
     "TalkbackFormat",

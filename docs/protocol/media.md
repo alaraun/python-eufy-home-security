@@ -765,7 +765,8 @@ one, and `StreamEncoder` drops it with a WARNING (once per 5 minutes per stream)
 
 ```
 off  0..3    datalen u32le
-off  4..5    zero in every capture                                                             [open]
+off  4       zero in every capture                                                             [open]
+off  5       stream type: 0 AAC-LC (zero in every capture), 7 AAC-ELD                          [declared]
 off  6..7    counter u16le — NOT a frame index on every station (see below)                    [verified]
 off  8..11   stream clock in ms u32le, the SAME clock as the video header                      [verified]
 off 12..15   the same constant tail as the video header                                        [open]
@@ -952,8 +953,9 @@ reads the record's XZYH subheader, byte 0 the **media version** `v` and byte 3 t
 - **Audio:** `v` 0 is dropped; subheader byte 5 = 3 marks floodlight audio (`v` 1 G.711
   A-law, `v` 2 AAC); `v` 8/9 and `v` 4/5 with `e` ≥ 2 are encrypted as video (a
   recording's `v` 9 audio, under the PIN key, is dropped); otherwise version 1 is AAC-LC
-  and a later version names its stream type in header byte 5 (0 = AAC-LC). The library
-  delivers AAC-LC only (`AudioVariant`).
+  and a later version names its stream type in header byte 5 (0 = AAC-LC, 7 = AAC-ELD).
+  The library delivers AAC-LC only (`AudioVariant`); `MediaStream.live_audio`
+  (`LiveAudio`) says what the latest audio record carried.
 - A stream whose video arrives in a variant its key does not decode (`ecc` on an RSA
   stream, `rsa_prefix` on an ECC one, `e2e` on a live stream) before its first keyframe
   fails with `UnsupportedError` naming the variant; a recording's `v` 9 record fails it
@@ -1224,7 +1226,8 @@ declares the `start_intercom` action, where that action's `available_conditions`
 generated from the thing descriptions and handlers (`devices/_talkback_data.py`, see
 [regenerate-models.md](../how-to/regenerate-models.md)); `Station.talkback(device_sn)`
 reads it for a paired device and `Station.talkback_support(device_sn)` grades it.
-The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC.
+The library sends AAC-LC over P2P on an open live view: in full duplex once the live
+view receives AAC-LC, in half duplex (push-to-talk) unless the live audio is AAC-ELD.
 
 - **Route:** as the live view's ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)).
 - **Start and stop:** the handler's `start_intercom` and `stop_intercom` per connect
@@ -1241,20 +1244,47 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
   property reads 0; the `__v` variants and conditions are read as for the routing
   properties. The app reads the audio type in half duplex only, where 2 forces PCM and 0
   or 1 follow the live stream's audio.
+- **Talk button checks:** the app's bottom-menu talk button starts nothing while the
+  device's `speaker_on_off` or `microphone_on_off` reads off ("audio is disabled"); its
+  hold-to-talk button does not check them. A switch reads the device's last reported
+  value, from P2P or the cloud's copy; one never reported reads the model's default from
+  its thing description, off on a few models (a blocker until the device reports on); a
+  switch the model does not have reads on. `Station.talkback_blockers(device_sn)` names
+  them. The start and stop commands do not check them.
 - **Full-duplex audio over P2P:** the app encodes as the live stream's audio: AAC-LC
   (live audio codec 0) as below, AAC-ELD (7) as AAC-ELD, any other codec not at all
   (nothing is sent); every frame carries audio type 0. For AAC-LC: the client's
   microphone at 16 kHz mono, 32 kbit/s, one 1024-sample frame per `AUDIO_FRAME`, each
   behind a 7-byte ADTS header `FF F9 60 40 …` (MPEG-2 id, no CRC, LC, 16 kHz, mono) that
-  carries the frame length; a frame over 640 bytes (header included) is dropped. Half
-  duplex, AAC-ELD and WebRTC talkback have no sender in the library.
+  carries the frame length; a frame over 640 bytes (header included) is dropped.
+- **Half-duplex audio over P2P:** the same commands and encoder as full duplex. The app
+  starts from the declared audio type (0 AAC-LC, 1 AAC-ELD) and switches to the live
+  stream's audio while that is AAC-LC (stream type 0) or AAC-ELD (7), checking once a
+  second; with no live audio (the camera's microphone off, or none yet) it encodes the
+  declared type. A declared 2 sends raw PCM (the T8420, which also skips both commands).
+  A frame goes out only when it is longer than 10 bytes and at most 640 (header
+  included); each carries the encoder's audio type (0 for AAC-LC). The library sends
+  `P2P_HALF_FORMAT` for a product that declares AAC-LC and refuses to start while the
+  live audio is AAC-ELD; it has no AAC-ELD or PCM sender.
+- **Push-to-talk:** in half duplex the app talks while its button is held: the start on
+  press, audio while held, the stop on release. It mutes its own playback of the live
+  audio from the start to the stop and restores the previous mute state after; no
+  command mutes the camera. Its newer hold button stops by itself 60 s after the start
+  succeeded (`HALF_DUPLEX_TALK_LIMIT`; the library does the same); the older bottom-menu
+  button sends the start only after a 500 ms hold. A start refused with -114
+  (`DEV_BUSY`) means another client is talking (`TalkbackBusyError`). The app sends the
+  stop after a refused start too, and so does the library, in both modes.
+- **WebRTC talkback** has no sender in the library.
 - **Outbound frame (reported):** The [Home Assistant prototype
   run](../reference/hardware-verification.md#reported-by-users) sent `AUDIO_FRAME` on
   DRW channel 1 and named the live camera in subheader byte 2. Its clear 16-byte audio
-  header used the inbound layout: ADTS length (u32le), audio type 0 and a reserved byte,
-  the frame counter (u16le), the timestamp in milliseconds (u32le) and four zero bytes.
-  The library shares this layout with the parser in `p2p/media.py`. The speaker paces
-  access units on the live session, drops oversized frames (a dropped frame takes no
+  header had the inbound layout (**Audio frame payload** above) with bytes 4 and 5 zero:
+  ADTS length (u32le), two zero bytes, the frame counter (u16le), the timestamp in
+  milliseconds (u32le) and four zero bytes. The library builds this header with the
+  parser's layout in `p2p/media.py` and sends audio type 0 only, as bytes 4 and 5 zero;
+  where a non-zero audio type would go is not traced **[open]**. The speaker paces
+  access units on the live session, drops frames outside the format's size limits
+  (oversized ones, and in half duplex the undersized ones; a dropped frame takes no
   counter or timestamp step), and discards its outstanding audio retries before sending
   stop.
 
@@ -1278,7 +1308,8 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
 | ECC media key: AES-256-GCM keyframes and audio | **[verified]** as an ECC offer to a HomeBase 3 (T8160); not seen on a station whose param 1103 asks for it |
 | legacy snapshot (1028) | **[open]** |
 | talkback offered, route, start/stop, mode, codec ([Talkback](#talkback-declared-eufy-app)) | **[declared: eufy app]**, generated per product |
-| talkback (outbound AAC-LC over P2P) | **[declared: eufy app]**; prototype [reported by a user](../reference/hardware-verification.md#reported-by-users) on a T8210 behind HomeBase 3 |
+| talkback (outbound AAC-LC over P2P), full duplex | **[declared: eufy app]**; prototype [reported by a user](../reference/hardware-verification.md#reported-by-users) on a T8210 behind HomeBase 3 |
+| talkback, half duplex (push-to-talk) over P2P | **[declared: eufy app]**, not verified on hardware |
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
 | the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
 | any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |
@@ -1286,4 +1317,4 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
 | standalone live open (1700/1000), bare 1004 stop, 1139 ping keeping it streaming | **[verified]** (T8170) |
 | bare live open (1003 with the stream key), standalone and behind a station | **[declared]**; reported by users on a standalone T8203: the ECC-key form, and an earlier RSA form |
 | video header width, height, stream-relative ms time | **[verified]** (T8170); no wall clock |
-| video header bytes 18..21, audio header bytes 4..5 and 12..15 | **[open]** |
+| video header bytes 18..21, audio header bytes 4 and 12..15 | **[open]** |

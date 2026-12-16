@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from eufy_home_security.devices.talkback import P2P_FORMAT
+from eufy_home_security.devices.talkback import P2P_FORMAT, P2P_HALF_FORMAT, TalkbackFormat
 from eufy_home_security.exceptions import (
     EndToEndEncryptedError,
     PinProtectedKeyError,
@@ -135,6 +135,47 @@ def test_audio_variant_follows_the_apps_rule(
 ) -> None:
     payload = struct.pack("<I", 2) + bytes([0, stream_type]) + bytes(10) + b"\xff\xf1"
     assert media.audio_variant(subheader, payload) is variant
+
+
+_LC = b"\xff\xf1\x60\x40\x01\x3f\xfc"
+
+
+@pytest.mark.parametrize(
+    ("subheader", "stream_type", "clear", "live"),
+    [
+        (bytes([1, 0, 0, 0, 10, 0]), 7, _LC, media.LiveAudio.AAC_LC),  # version 1: decoded
+        (bytes([1, 0, 0, 0, 10, 0]), 0, b"\x12\x34", media.LiveAudio.OTHER),  # not LC ADTS
+        (bytes([2, 0, 0, 0, 10, 0]), 7, None, media.LiveAudio.AAC_ELD),
+        (bytes([2, 0, 0, 0, 10, 0]), 2, None, media.LiveAudio.OTHER),
+        (bytes([8, 0, 0, 1, 10, 0]), 7, None, media.LiveAudio.AAC_ELD),  # ECC, not decrypted
+        (bytes([4, 0, 0, 2, 10, 0]), 7, None, media.LiveAudio.AAC_ELD),  # E2E, not decrypted
+        (bytes([8, 0, 0, 1, 10, 0]), 0, None, None),  # AAC-LC not decrypted yet: no news
+        (bytes([1, 0, 0, 0, 10, 3]), 7, None, media.LiveAudio.OTHER),  # floodlight G.711
+        (bytes([0, 0, 0, 0, 10, 0]), 7, None, None),  # the app plays nothing
+        (b"", 0, _LC, media.LiveAudio.AAC_LC),
+    ],
+    ids=[
+        "v1-decoded-lc",
+        "v1-decoded-other",
+        "plain-eld",
+        "plain-other-type",
+        "ecc-eld",
+        "e2e-eld",
+        "ecc-lc-undecrypted",
+        "floodlight-g711",
+        "ignored",
+        "no-subheader",
+    ],
+)
+def test_live_audio_follows_the_records_stream_type(
+    subheader: bytes, stream_type: int, clear: bytes | None, live: media.LiveAudio | None
+) -> None:
+    payload = struct.pack("<I", 2) + bytes([0, stream_type]) + bytes(10) + b"\xff\xf1"
+    assert media.live_audio_of(subheader, payload, clear) is live
+
+
+def test_a_record_too_short_for_its_stream_type_is_no_news() -> None:
+    assert media.live_audio_of(bytes([2, 0, 0, 0, 10, 0]), b"\x02\0\0", None) is None
 
 
 def test_a_clear_record_without_a_subheader_or_flag_is_a_keyframe_by_its_first_nal() -> None:
@@ -1307,7 +1348,32 @@ def test_talkback_audio_header_round_trip(size: int, adts: str) -> None:
     assert (frame.counter, frame.timestamp_ms) == (0xBEEF, 0x89ABCDEF)
 
 
-@pytest.mark.parametrize("size", [0, 634])
-def test_talkback_rejects_empty_and_oversized_access_units(size: int) -> None:
+@pytest.mark.parametrize(
+    ("size", "audio_format"),
+    [(0, P2P_FORMAT), (634, P2P_FORMAT), (3, P2P_HALF_FORMAT), (634, P2P_HALF_FORMAT)],
+    ids=["empty", "oversized", "half-duplex-undersized", "half-duplex-oversized"],
+)
+def test_talkback_rejects_access_units_outside_the_frame_size_limits(
+    size: int, audio_format: TalkbackFormat
+) -> None:
     with pytest.raises(ValueError, match="access unit"):
-        media.build_talkback_audio(bytes(size), P2P_FORMAT, counter=0, timestamp_ms=0)
+        media.build_talkback_audio(bytes(size), audio_format, counter=0, timestamp_ms=0)
+
+
+@pytest.mark.parametrize(
+    ("size", "audio_format"),
+    [(1, P2P_FORMAT), (4, P2P_HALF_FORMAT), (633, P2P_HALF_FORMAT)],
+    ids=["full-duplex-smallest", "half-duplex-smallest", "largest"],
+)
+def test_talkback_takes_access_units_at_the_frame_size_limits(
+    size: int, audio_format: TalkbackFormat
+) -> None:
+    payload = media.build_talkback_audio(bytes(size), audio_format, counter=0, timestamp_ms=0)
+    assert len(media.parse_audio_frame(payload).data) == size + media.ADTS_HEADER_LEN
+
+
+@pytest.mark.parametrize("audio_format", [P2P_FORMAT, P2P_HALF_FORMAT], ids=["full", "half"])
+def test_talkback_audio_header_bytes_4_and_5_are_zero(audio_format: TalkbackFormat) -> None:
+    """Audio type 0, the only type sent; where another type would go is not described."""
+    payload = media.build_talkback_audio(b"aac frame", audio_format, counter=7, timestamp_ms=9)
+    assert payload[4:6] == bytes(2)
