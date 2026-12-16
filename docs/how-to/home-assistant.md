@@ -577,7 +577,8 @@ the flow before the user enables one.
   it back as `EufySecurity(stations={sn: Reach(value) for sn, value in …})`. A station
   missing from it is left out: the library builds nothing for it, does not claim it
   from other accounts, and drops its push events; a lock paired to it keeps no state and
-  takes no command on this entry (`served_by` `none`).
+  takes no command on this entry (`served_by` `none`). A value other than a `Reach`, its
+  string or `None` raises `ValueError` when the client is built.
 - Then the network step, for the local stations only.
 
 **Selection by policy:** Instead of a fixed serial map, `stations` may be a
@@ -600,7 +601,8 @@ or command path on this entry (`served_by` `none`). The devices remain in
 The callable must not perform I/O. The first answer for each serial, including
 `None`, is retained for the client's lifetime. Newly discovered stations receive
 their own selection. Rebuild the client to change an existing selection. An
-exception from the callable propagates from `async_discover` after
+invalid answer or a coroutine answer raises `ValueError` from `async_discover`,
+and an exception from the callable propagates from it, both after
 `listed_devices` has been replaced.
 
 With several accounts, a station excluded by one account can still be claimed
@@ -2616,10 +2618,12 @@ first reads the station's, at most once per channel per connection and for 3 s a
 A stacked picture of two lenses is 8:9 (1280x1440 at first), taller than wide: keep the
 picture's shape, no 16:9 crop. Pass
 `lens_view=LensView.MAIN` / `SUB` / `STACKED` / `PIP` to `async_open_live` for another
-layout, each its own open. Behind a HomeBase 2 the app sends no layout, and the library
-ignores `lens_view` there (see `docs/protocol/media.md` § Multi-camera open). The open
-carries the eufy app's view mode for the layout; the T8217 doorbell has its live view
-through it, behind a HomeBase 3 and on its live call.
+layout, each its own open. Behind any other station (a HomeBase 2, a T8025, …) the app
+sends no layout, and the library ignores `lens_view` there (see `docs/protocol/media.md`
+§ Multi-camera open). The open carries the eufy app's view mode for the layout; the T8217
+doorbell has its live view through it behind a HomeBase 3 and on its live call, and behind
+the other stations where the eufy app streams it over P2P with the view mode its handler
+adds.
 
 A live-call (WebRTC) open of a camera that lists lenses opens the same way: every lens
 stacked unless `lens_view` asks another layout, so the picture keeps the same 8:9 shape.

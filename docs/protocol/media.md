@@ -406,23 +406,27 @@ cached handler standalone and behind each station kind and records which library
 reproduces it (`devices/_live_open_data.py`, `devices.live_open`). From the eufy app's
 handlers (104 products with a live open):
 
-| handler's open | standalone | behind a HomeBase 2 / 3 |
+| handler's open | standalone | behind a HomeBase 2 / 3 / T8025 |
 |---|---|---|
-| 1700/1000 with `extValue` (`single`) | 5 products | — / 2 |
-| 1700/1000 without `extValue` (`single_no_ext`) | 68 | 23 / 24 |
-| 1350/1003 command object, plain payload (`station`) | 1 | 69 / 66 |
-| the same with `mValue5` 5 (`station_v5`) | 1 | 1 / 1 |
-| 1350/1003 multi-camera payload (`nvr`, `nvr_lens`) | 5 | 9 / 9 |
-| bare 1003 with `cryptoKey` (`bare`) | 13 | 1 / 1 |
-| another open, or one that depends on the firmware version | 11 | 1 / 1 |
+| 1700/1000 with `extValue` (`single`) | 5 products | — / 2 / 2 |
+| 1700/1000 without `extValue` (`single_no_ext`) | 68 | 23 / 24 / 23 |
+| 1350/1003 command object, plain payload (`station`) | 1 | 69 / 66 / 67 |
+| the same with `mValue5` 5 (`station_v5`) | 1 | 1 / 1 / 1 |
+| 1350/1003 multi-camera payload (`nvr`, `nvr_lens`, `nvr_view_mode`) | 6 | 10 / 10 / 10 |
+| bare 1003 with `cryptoKey` (`bare`) | 13 | 1 / 1 / 1 |
+| another open, or one that depends on the firmware version | 10 | — / — / — |
+
+Behind a HomeBase 1 and the T8021–T8024 the handlers send what they send behind a
+HomeBase 2; behind a T8020 one product sends its 1700 open instead of the station open.
 
 Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
 with fields the library does not build, or flag the request `webRtc`; the app streams
 every device there over WebRTC in any case.
 
 The library sends the recorded open: on the device's own session every one; behind a
-station `station` and `station_v5`, and a 1700, bare 1003 or multi-camera open behind a
-HomeBase 2 or 3 where the handler's stop is one the library sends (1700:
+station of any kind `station` and `station_v5`, and a 1700, bare 1003 or multi-camera
+open where the handler's stop there is one the library sends, as the eufy app sends them
+on the station's session whatever the station (1700:
 [below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session);
 bare 1003: [below](#bare-open-1003-with-the-stream-key-declared); multi-camera:
 [below](#multi-camera-open-13501003-with-the-view)). A device the eufy app
@@ -456,7 +460,7 @@ handler, not on the open. For the station opens (`station`, `station_v5`):
 | T8025 | 55 | the same 13 |
 | HomeBase 1 and 2, T8020–T8024 | none | every product (69–70) |
 
-The 1700 and multi-camera opens behind a HomeBase 2 or 3 follow the same record
+The 1700, bare 1003 and multi-camera opens behind a station follow the same record
 ([below](#wi-fi-camera-behind-a-homebase-open-17001000-on-the-homebases-session)). Where
 the table holds no stop (a product it does not list), a HomeBase 3 gets the 1350/1004
 and every other station the bare 1004. Both forms are verified behind a HomeBase 3 after
@@ -537,9 +541,11 @@ rule routes over P2P there; P2P on a NVR or a T9000 is not observed.
 
 ### Wi-Fi camera behind a HomeBase: open 1700/1000 on the HomeBase's session
 
-Where a product's handler keeps its 1700/1000 open behind a HomeBase 2 or 3 (T8400,
-T8410, T8600 behind a HomeBase 3, …; `devices/_live_open_data.py`), the open is the
-standalone frame below, sent on the **HomeBase's** session:
+Where a product's handler keeps its 1700/1000 open behind a station (T8400, T8410 behind a
+HomeBase 1, 2 or 3 and the T8020–T8025, T8600 behind a HomeBase 3, …;
+`devices/_live_open_data.py`), the open is the standalone frame below, sent on the
+**station's** session, whatever its kind (a HomeBase 2 or 3, a T8025, a HomeBase 1, the
+T8020–T8024):
 
 - XZYH `0x06A4`, subheader `08 <ctr> <channel> 08 <id> 00` with the camera's HomeBase
   channel in byte 2; the body is the standalone JSON with `mChannel` = that channel.
@@ -551,23 +557,23 @@ standalone frame below, sent on the **HomeBase's** session:
 - Media arrives on the HomeBase's DRW channel 1, tagged with the camera's channel in
   subheader byte 2, keyed as for any HomeBase child; no 1139 ping is sent.
 - **Stop** is the handler's `close_live_stream` under that station kind, recorded next to
-  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel, or a
-  bare 1004 whose body is the channel.
-  Behind a HomeBase 2 every handler sends the bare 1004; behind a HomeBase 3 it depends
-  on the product.
+  the open (`LIVE_STOP`): a 1350 command object of cmd 1004 naming the channel, or a bare
+  1004 whose body is the channel. Behind a HomeBase 1 or 2 or a T8020–T8024 every handler
+  sends the bare 1004; behind a HomeBase 3 or a T8025 it depends on the product.
 
 **[verified]** for the relay itself: a HomeBase 3 at 3.8.7.4 took this open (without
 `extValue`) for a paired T8170 on channel 2 — receipt 0 once the camera had woken
 (2.7 s), video tagged 2 from 3.3 s with media byte 4 = 0 (a 1003 open's media carries
 `0x0a`), the usual 1280×720 → 1920×1080 → 2880×1616 ramp — and stopped it on the
 1350/1004 stop with no record after. **[declared]** for each product whose handler sends
-it: none of them has been tested; a HomeBase 2 has not been tested.
+it: none of them has been tested, nor any station kind but the HomeBase 3.
 
 ### Multi-camera open: 1350/1003 with the view
 
 Where a product's handler sends the multi-camera open (T8172, T8215, T8532, T85M1 and
-others; `nvr` / `nvr_lens` in `devices/_live_open_data.py`), the library builds it as the
-app does, in three steps (`devices.live_view`, `recipes.open_live_stream_nvr`):
+others; `nvr` / `nvr_lens` / `nvr_view_mode` in `devices/_live_open_data.py`), the library
+builds it as the app does, in three steps (`devices.live_view`,
+`recipes.open_live_stream_nvr`):
 
 1. **Lenses.** The camera's parameter 9240 lists its lenses as JSON
    (`[{"type":1,"id":0},{"type":1,"id":1}]`; id 0 the fixed lens, 1 the moving one; a
@@ -616,12 +622,15 @@ moving lens alone 1, stacked with the fixed lens on top 12 (the moving lens on t
 picture in picture by `station_video_type` (0: 0, 1: 1, 5: 9, 9: 5, else -1); an empty
 `chn_list` reads -1 for one lens and 12 stacked, and a layout of several lenses none of
 which is at index 0 is refused (`UnsupportedError`). Some handlers add `view_mode` -1
-themselves where the input has none (the T8217's), so a T8217 gets this open behind a
-HomeBase 3 and on its live call. **[declared]** (eufy app).
+themselves where the input names none, or 0 (the T8217's): behind a station other than a
+HomeBase 3, where the player sends no view, that open carries `view_mode` -1
+(`nvr_view_mode`); behind a HomeBase 3 and on its live call the player's -1 is already
+there, and the open is the plain one (`nvr`). **[declared]** (eufy app).
 
 Media is one stream on the camera's channel, as for any HomeBase child: the station
-composes the layout. The stop is the handler's (`LIVE_STOP`): behind a HomeBase 3 a 1350
-command object of cmd 1004 or a bare 1004, per product; behind a HomeBase 2 a bare 1004.
+composes the layout. The stop is the handler's (`LIVE_STOP`): behind a HomeBase 3 or a
+T8025 a 1350 command object of cmd 1004 or a bare 1004, per product; behind a HomeBase 1
+or 2 or a T8020–T8024 a bare 1004.
 
 **[verified]** for the body without `view_mode`: a HomeBase 3 at 3.8.7.4 took it for its
 single-lens T8170 (channel 2) and T8160 (channel 1) in layouts 1, 5 and 7, receipt 0 and
@@ -676,10 +685,10 @@ frame of type **`0x03EB` (1003)** with no JSON, as the eufy app sends it:
 - The receipt is a `0x03EB` frame on channel 0; a non-zero code fails the open at once
   (`CommandRejectedError`, `CameraWakeError` for a wake failure).
 - On its own session the device is pinged (1139) as a standalone device below, and the
-  stop is a bare 1004 of four zero bytes. Behind a station the open goes on the
-  station's session, gets no ping, and stops as its handler's `close_live_stream` there
-  (`LIVE_STOP`: a bare 1004 carrying the channel behind a HomeBase 2, the 1350/1004
-  command object behind a HomeBase 3).
+  stop is a bare 1004 of four zero bytes. Behind a station the open goes on the station's
+  session, gets no ping, and stops as its handler's `close_live_stream` there
+  (`LIVE_STOP`: a bare 1004 carrying the channel behind a HomeBase 1 or 2 or a
+  T8020–T8024, the 1350/1004 command object behind a HomeBase 3 or a T8025).
 
 On a standalone T8203 (firmware 2.1.0.6) a user reported live view with this open on a
 session with an ECC key (byte 4 `0x0a`, the channel alone as the body), and users
@@ -1273,6 +1282,7 @@ The library sends full-duplex AAC-LC over P2P once the live view receives AAC-LC
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
 | the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
 | any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |
+| 1700, bare 1003 and multi-camera opens behind a station other than a HomeBase 3 (HomeBase 1 and 2, T8020–T8025) | **[declared: app]**, not observed |
 | standalone live open (1700/1000), bare 1004 stop, 1139 ping keeping it streaming | **[verified]** (T8170) |
 | bare live open (1003 with the stream key), standalone and behind a station | **[declared]**; reported by users on a standalone T8203: the ECC-key form, and an earlier RSA form |
 | video header width, height, stream-relative ms time | **[verified]** (T8170); no wall clock |

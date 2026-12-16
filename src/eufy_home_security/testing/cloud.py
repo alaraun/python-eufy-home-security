@@ -960,7 +960,7 @@ def build_eufy_security(
     cloud: FakeCloud,
     stations: Mapping[str, FakeStation] | None = None,
     password: PasswordSource | None = SYNTHETIC.password,
-    include: Mapping[str, Reach] | Callable[[CloudDevice], Reach | None] | None = None,
+    include: Mapping[str, Reach | None] | Callable[[CloudDevice], Reach | None] | None = None,
     **kwargs: Any,
 ) -> EufySecurity:
     """A real :class:`EufySecurity` wired to ``cloud`` and the fake ``stations``.

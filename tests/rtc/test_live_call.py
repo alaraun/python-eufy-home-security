@@ -494,6 +494,19 @@ def test_only_the_webrtc_players_opens_go_over_webrtc() -> None:
         rtc_open_command(LiveOpen.STATION, 3, "a" * 40, view, 7)
 
 
+@pytest.mark.parametrize(
+    ("mode", "camera_type", "view_mode"),
+    [(LiveOpen.NVR, 0, None), (LiveOpen.NVR_LENS, 1, None), (LiveOpen.NVR_VIEW_MODE, 0, -1)],
+)
+def test_each_multi_camera_open_keeps_its_form_on_the_live_call(
+    mode: LiveOpen, camera_type: int, view_mode: int | None
+) -> None:
+    view = live_view(3, (), LensView.SUB)
+    payload = json.loads(rtc_open_command(mode, 3, "a" * 40, view, 7).body)["payload"]
+    assert payload["camera_type"] == camera_type
+    assert payload.get("view_mode") == view_mode
+
+
 def test_the_1700_open_of_the_webrtc_player_and_the_route_its_rule_picks() -> None:
     seen: list[tuple[int, int | None]] = []
 

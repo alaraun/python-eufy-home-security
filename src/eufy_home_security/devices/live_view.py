@@ -20,7 +20,7 @@ from typing import Any, Final
 from ..exceptions import UnsupportedError
 from ..p2p._json import json_int, parse_json
 from .app_models import APP_NO_VIEW_MODE
-from .recipes import PIP_CORD_KEYS, StitchMode
+from .recipes import DEFAULT_VIEW_MODE, PIP_CORD_KEYS, StitchMode
 from .types import serial_prefix
 from .webrtc import RouteDevice, app_multi_live
 
@@ -136,7 +136,7 @@ class LiveView:
 class ViewMode(IntEnum):
     """The view modes a live player names in a live open (``view_mode``)."""
 
-    DEFAULT = -1
+    DEFAULT = DEFAULT_VIEW_MODE
     SINGLE_MAIN = 0
     """The fixed lens alone."""
     SINGLE_SUB = 1
