@@ -416,7 +416,8 @@ async def test_a_refused_verify_code_answer_keeps_the_password(
     assert _pending_logins(cache) == {}
     assert "eu" not in cache.section("cloud").get("challenges", {})
     assert api._challenge_region is None
-    assert fake_mega.login_calls == 2
+    # A re-key answer to a code answered as a new login is sent once more first.
+    assert fake_mega.login_calls == (3 if not kept and refusal[0] == 463 else 2)
 
 
 async def test_a_verify_code_answer_sends_the_challenge_ab_once(
@@ -439,17 +440,24 @@ async def test_a_verify_code_answer_sends_the_challenge_ab_once(
     assert [body["ab"] for body, _headers in _logins(fake_mega)][1:] == ["FR"]
 
 
-async def test_a_rekey_answer_to_a_login_keeps_the_cached_password(
-    fake_mega: FakeMega, cache: SessionCache
+@pytest.mark.parametrize("where", ["validate_email", "login"])
+async def test_a_rekey_answer_to_a_login_sends_it_again_under_a_new_key_exchange(
+    fake_mega: FakeMega, cache: SessionCache, where: str
 ) -> None:
+    """As the app re-keys and resends any request answered HTTP 463: one more key
+    exchange and the same login, counted once in the budget, the password kept."""
     cache.set_password(SYNTHETIC.password)
-    rekey = int(const.CloudCode.NEED_NEGOTIATE_KEY)
-    fake_mega.error_bodies["login"] = [(463, {"code": rekey, "msg": "get identity error"})]
+    _rekey_once(fake_mega, where)
     with aioresponses() as mock:
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
-            with pytest.raises(CloudApiError):
-                await EufyCloudApi(session, cache, SYNTHETIC.email, None, region="eu").async_login()
+            await EufyCloudApi(session, cache, SYNTHETIC.email, None, region="eu").async_login()
+    first, fresh = _idents(fake_mega, "validate_email")
+    assert fresh != first
+    assert _idents(fake_mega, "login")[-1] == fresh
+    # The country lookup's exchange, the login's and the re-key's.
+    assert (_exchanges(fake_mega), _logins_counted(cache)) == (3, 1)
+    assert cache.cloud_session("eu")["key_ident"] == fresh
     assert cache.password == SYNTHETIC.password
 
 
@@ -678,30 +686,124 @@ async def test_a_kept_captcha_challenge_survives_a_new_instance(fake_mega: FakeM
     assert reloaded.cloud_session("eu")["auth_token"] == FAKE_AUTH_TOKEN
 
 
-async def test_a_rekey_answer_under_the_kept_captcha_identity_drops_it(
-    fake_mega: FakeMega, cache: SessionCache
-) -> None:
-    """The gateway no longer knows the challenge's identity: the answer fails as any
-    login's re-key answer does, the kept identity is dropped (the next answer is a new
-    login) and the scope that asked stays the one answered."""
-    _captcha_challenged(fake_mega, "login")
+def _rekey_once(fake_mega: FakeMega, endpoint: str) -> None:
+    """Make ``endpoint``'s next answer the gateway's lapsed-key answer (HTTP 463)."""
     rekey = int(const.CloudCode.NEED_NEGOTIATE_KEY)
+    fake_mega.error_bodies.setdefault(endpoint, []).append((463, {"code": rekey, "msg": "x"}))
+
+
+@pytest.mark.parametrize("where", ["validate_email", "login"])
+async def test_a_rekey_answer_to_a_captcha_answer_sends_it_again_under_a_new_identity(
+    fake_mega: FakeMega, cache: SessionCache, where: str
+) -> None:
+    """The gateway no longer knows the challenge's identity: one key exchange, then the
+    same answer (account check and login) under the new identity, counted once in the
+    budget; the kept identity is dropped and the session stored under the new one."""
+    _captcha_challenged(fake_mega, "login")
     with aioresponses() as mock:
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
             api = _api(session, cache)
             with pytest.raises(LoginChallengeError):
                 await api.async_login()
+            exchanges, counted = _exchanges(fake_mega), _logins_counted(cache)
             fake_mega.login_code = 0
-            fake_mega.error_bodies["validate_email"] = [(463, {"code": rekey, "msg": "x"})]
-            with pytest.raises(CloudApiError) as exc:
-                await api.async_login(captcha_id="cap-123", captcha_answer="WXYZ")
-            assert _pending_logins(cache) == {}
-            assert api._challenge_region == "eu"
+            _rekey_once(fake_mega, where)
             await api.async_login(captcha_id="cap-123", captcha_answer="WXYZ")
-    assert exc.value.code == rekey
-    first, rekeyed, fresh = _idents(fake_mega, "validate_email")
-    assert (rekeyed, fresh != first) == (first, True)
+    first = _idents(fake_mega, "login")[0]
+    fresh = _idents(fake_mega, "login")[-1]
+    assert fresh != first
+    assert _idents(fake_mega, "validate_email") == [first, first, fresh]
+    assert (_exchanges(fake_mega), _logins_counted(cache)) == (exchanges + 1, counted + 1)
+    answer, _headers = _logins(fake_mega)[-1]
+    assert (answer["captcha_id"], answer["answer"]) == ("cap-123", "WXYZ")
+    assert cache.cloud_session("eu")["key_ident"] == fresh
+    assert _pending_logins(cache) == {}
+
+
+async def test_a_rekey_answer_to_a_plain_login_keeps_a_pending_code_login(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """Only a captcha answer's kept identity is dropped on a re-key answer: a plain
+    login's re-key leaves the scope's pending code login for the code answer."""
+    cache.set_password(SYNTHETIC.password)
+    fake_mega.two_step = {"eu"}
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            kept = dict(_pending_logins(cache)["eu"])
+            _rekey_once(fake_mega, "validate_email")
+            fake_mega.error_bodies["validate_email"].append((503, {}))
+            with pytest.raises(CommunicationError):
+                await api.async_login()
+    assert _pending_logins(cache)["eu"]["key_ident"] == kept["key_ident"]
+
+
+async def test_a_resent_captcha_answer_the_cloud_refuses_raises_a_new_picture(
+    fake_mega: FakeMega, cache: SessionCache
+) -> None:
+    """The resend's 100033 is a wrong answer: the challenge again, with a new picture
+    fetched under the new identity, which is kept for the next answer."""
+    _captcha_challenged(fake_mega, "login")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError):
+                await api.async_login()
+            fake_mega.login_code = int(const.CloudCode.LOGIN_CAPTCHA_ERROR)
+            fake_mega.captcha = {"captcha_id": "cap-456", "item": "d29ybGQ="}
+            _rekey_once(fake_mega, "validate_email")
+            with pytest.raises(LoginChallengeError) as exc:
+                await api.async_login(captcha_id="cap-123", captcha_answer="WXYZ")
+            assert api._challenge_region == "eu"
+    assert (exc.value.kind, exc.value.code, exc.value.captcha_id) == ("captcha", 100033, "cap-456")
+    first, fresh = _idents(fake_mega, "captcha")
+    assert fresh != first
+    assert _idents(fake_mega, "login")[-1] == fresh
+    assert _pending_logins(cache)["eu"]["key_ident"] == fresh
+
+
+@pytest.mark.parametrize(
+    ("answering", "second"),
+    [
+        (False, "validate_email"),
+        (False, "login"),
+        (True, "validate_email"),
+        (True, "login"),
+        # A plain login's first exchange (the country lookup's) would take this refusal.
+        (True, "exchange"),
+    ],
+)
+async def test_a_second_rekey_answer_to_a_login_raises_key_exchange_refused(
+    fake_mega: FakeMega, cache: SessionCache, second: str, answering: bool
+) -> None:
+    """A re-key answer to the resent login, or to its key exchange, is the public
+    refusal; the cached password stays and a kept captcha identity is dropped."""
+    cache.set_password(SYNTHETIC.password)
+    captcha_id, captcha_answer = ("cap-123", "WXYZ") if answering else (None, None)
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            if answering:
+                _captcha_challenged(fake_mega, "login")
+                with pytest.raises(LoginChallengeError):
+                    await api.async_login()
+                fake_mega.login_code = 0
+            exchanges = _exchanges(fake_mega)
+            _rekey_once(fake_mega, "validate_email")
+            _rekey_once(fake_mega, second)
+            with pytest.raises(KeyExchangeRefusedError) as exc:
+                await api.async_login(captcha_id=captcha_id, captcha_answer=captcha_answer)
+    assert (exc.value.code, exc.value.status) == (int(const.CloudCode.NEED_NEGOTIATE_KEY), 463)
+    # The re-key's exchange (a plain login also the country lookup's and its own).
+    assert _exchanges(fake_mega) == exchanges + (1 if answering else 3)
+    assert cache.password == SYNTHETIC.password
+    assert _pending_logins(cache) == {}
 
 
 async def test_a_refused_password_on_a_captcha_answer_keeps_the_challenge_identity(
@@ -836,6 +938,73 @@ async def test_a_new_captcha_is_fetched_under_the_kept_identity_without_a_login(
     assert fake_mega.captcha_bodies == [{}, {}]
     assert _idents(fake_mega, "login")[-1] == ident
     assert _exchanges(fake_mega) == exchanges
+
+
+async def test_the_debug_log_carries_no_captcha_picture_and_no_captcha_id(
+    fake_mega: FakeMega, cache: SessionCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The challenge's fetch, a new picture and the answer, each through the client's
+    calls at DEBUG: a fetch's answer shows its picture as a length only, and no line
+    shows a captcha id."""
+    first_picture, second_picture = "iVBORw0KGgo" + "A" * 240, "iVBORw0KGgo" + "B" * 120
+    fake_mega.captcha = {"captcha_id": "cap-first-7", "item": first_picture}
+    _captcha_challenged(fake_mega, "login")
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            api = _api(session, cache)
+            with pytest.raises(LoginChallengeError) as exc:
+                await api.async_login()
+            fake_mega.captcha = {"captcha_id": "cap-second-8", "item": second_picture}
+            new = await api.async_new_captcha()
+            fake_mega.login_code = 0
+            await api.async_login(captcha_id=new.captcha_id, captcha_answer="WXYZ")
+    assert (exc.value.captcha_id, new.captcha_id) == ("cap-first-7", "cap-second-8")
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    for secret in ("cap-first-7", "cap-second-8", "iVBORw0KGgo", "AAAA", "BBBB", "WXYZ"):
+        assert secret not in logged
+    shapes = [r.getMessage() for r in caplog.records if const.CAPTCHA_PATH in r.getMessage()]
+    assert [line for line in shapes if "<image" in line] == [
+        line for line in shapes if line.startswith("←")
+    ]
+    assert f"<image {len(first_picture)} chars>" in logged
+    assert f"<image {len(second_picture)} chars>" in logged
+
+
+async def test_a_captcha_picture_is_logged_as_its_length_with_secret_logging_on(
+    cache: SessionCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.cloud.api")
+    parsed = {"code": 0, "data": {"captcha_id": "cap-1", "item": "iVBORw0KGgoAAAA"}}
+    async with aiohttp.ClientSession() as session:
+        api = _api(session, cache)
+        set_secret_logging(True)
+        try:
+            api._accepted_data(parsed, 0, const.CAPTCHA_PATH, _Identity("k", "s"), time.monotonic())
+        finally:
+            set_secret_logging(False)
+    assert "iVBORw0KGgo" not in caplog.text
+    assert '"item": "<image 15 chars>"' in caplog.text
+
+
+@pytest.mark.parametrize("data", [{"captcha_id": "cap-123"}, None], ids=["no-picture", "no-data"])
+async def test_a_captcha_answer_without_a_picture_is_logged_and_still_raises_the_challenge(
+    fake_mega: FakeMega,
+    cache: SessionCache,
+    caplog: pytest.LogCaptureFixture,
+    data: dict[str, str] | None,
+) -> None:
+    fake_mega.captcha = cast(Any, data)
+    _captcha_challenged(fake_mega, "login")
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.cloud.api")
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(LoginChallengeError) as exc:
+                await _api(session, cache).async_login()
+    assert exc.value.captcha_image == "data:image/png;base64,"
+    assert f"← {const.CAPTCHA_PATH} HTTP 200 code 0" in caplog.text
 
 
 async def test_a_new_captcha_after_a_rekey_answer_is_fetched_under_a_new_identity(

@@ -15,6 +15,7 @@ from eufy_home_security.cloud.models import (
     CloudHouse,
     CloudParam,
     FirmwareUpdate,
+    LoginCaptcha,
     RsaKeyCheck,
     UserIdSource,
     device_cache_entry,
@@ -650,6 +651,13 @@ def test_a_face_record_never_shows_its_url() -> None:
     face = CloudFace(face_id=17, face_url="https://h.example/f.jpg?sig=secret")
     assert "sig=secret" not in repr(face)
     assert "has_url=True" in repr(face)
+
+
+def test_a_login_captcha_never_shows_its_id_or_picture() -> None:
+    captcha = LoginCaptcha(captcha_id="cap-123", captcha_image="data:,aGVsbG8=", region="eu")
+    assert "cap-123" not in repr(captcha)
+    assert "aGVsbG8" not in repr(captcha)
+    assert "region='eu'" in repr(captcha)
 
 
 def test_face_records_are_a_list_or_nothing() -> None:
