@@ -85,7 +85,7 @@ class FrameStream(Protocol):
 
     :class:`~.session.MediaStream` satisfies this. Stating it as a protocol keeps the
     broadcast testable without a station, and says plainly that nothing else about a
-    stream is used.
+    stream is used but its speaker, when it offers one (:class:`TalkbackStream`).
     """
 
     def __aiter__(self) -> AsyncIterator[MediaFrame]: ...
