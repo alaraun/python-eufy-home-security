@@ -31,7 +31,6 @@ from ..devices.types import DeviceKind, model_for_serial
 from ..events import EventBus, StationConfigChanged
 from ..exceptions import CommandNotAppliedError, ModeInUseError, ProtocolError, UnsupportedError
 from ..models import STATION_CHANNEL, GuardMode, ValueSource
-from ..p2p._json import json_int
 from ..p2p.mode_actions import (
     CMD_SET_ALL_ACTION,
     FIELD_PARAMS,
@@ -42,6 +41,7 @@ from ..p2p.mode_actions import (
     mode_action_on,
     mode_table_from_params,
     require_mode_delay,
+    table_param_value,
 )
 from ..p2p.params import ParamDump
 from ..p2p.session import CommandOutcome, StationSession
@@ -785,8 +785,7 @@ class StationConfiguration:
             block = reported.get(channel, {})
             before = len(problems)
             for param, want in sorted(values.items()):
-                raw = block.get(param)
-                got = json_int(raw) if raw is not None else None
+                got = table_param_value(param, block.get(param))
                 if got == want:
                     continue
                 if param != action_param or got is None:

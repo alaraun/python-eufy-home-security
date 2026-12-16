@@ -2350,6 +2350,102 @@ async def test_a_mode_table_is_confirmed_by_read_back_not_the_receipt(
         await station.async_set_mode_action("away", "camera_siren", True, channel=0)
 
 
+_EUFYCAM_2C_SN = "T8113P0000000001"
+
+
+@pytest.fixture
+async def lit_hb2(fake: FakeStation) -> AsyncIterator[Station]:
+    """A HomeBase 2 whose second camera (channel 1) reports its Home action 137 (record,
+    notification, light alarm) as the signed byte -119."""
+    hb2 = _homebase2(fake, _EUFYCAM_2C_SN)
+    fake.params[0].update({1225: "1", 1166: "0", 1171: "0"})
+    fake.params[1] = {1225: "-119", 1166: "0", 1171: "0"}
+    yield hb2
+    await hb2.async_close()
+
+
+@pytest.mark.parametrize("signed", [True, False])
+async def test_a_signed_home_action_turns_its_light_alarm_off_and_on(
+    lit_hb2: Station, fake: FakeStation, signed: bool
+) -> None:
+    """The write carries the unsigned mask; a read-back of the same byte, signed or not,
+    confirms it."""
+    fake.signed_actions = signed
+    camera = _EUFYCAM_2C_SN
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=camera) == 9
+    assert fake.mode_tables_received[-1]["devices"] == [
+        {"device_channel": 1, "action": 9},
+        {"device_channel": 0, "action": 1},
+    ]
+    assert fake.params[1][1225] == "9"
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 137
+    assert fake.mode_tables_received[-1]["devices"][0] == {"device_channel": 1, "action": 137}
+    assert fake.params[1][1225] == ("-119" if signed else "137")
+    state = await lit_hb2.async_update()
+    assert state.setting("camera_action_home", device_sn=camera) == 137
+    assert len(fake.mode_tables_received) == 2
+
+
+async def test_a_signed_action_the_station_keeps_names_only_the_flag_not_applied(
+    lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
+    fake.apply_settings = False  # a zero receipt, and the station keeps -119
+    with pytest.raises(CommandNotAppliedError) as err:
+        await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=_EUFYCAM_2C_SN)
+    assert str(err.value) == (
+        "home mode table not confirmed (T8113***0001 light_alarm: wrote off, station reports "
+        "on): command 1255 not confirmed: channel 1 param 1225 (camera_action_home): wrote 9, "
+        "station reports 137"
+    )
+    assert err.value.device_sns == (_EUFYCAM_2C_SN,)
+
+
+async def test_a_written_delay_the_station_does_not_report_is_not_read_as_0(
+    lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
+    del fake.params[1][1166]
+    fake.apply_settings = False  # a zero receipt, and the camera still reports no 1166
+    with pytest.raises(CommandNotAppliedError) as err:
+        await lit_hb2.async_set_mode_delays(
+            "home", entry_s=30, entry_devices={_EUFYCAM_2C_SN: True}
+        )
+    assert str(err.value) == (
+        "home mode table not confirmed (T8113***0001 alarm_delay: wrote 30, station reports "
+        "None): command 1255 not confirmed: channel 1 param 1166 (alarm_delay_home): wrote 30, "
+        "station does not report it"
+    )
+
+
+async def test_signed_actions_signs_only_an_action_byte_with_bit_128(
+    lit_hb2: Station, fake: FakeStation
+) -> None:
+    """The light alarm alone (128) is signed; a mask above a byte and a delay of 128 s or more
+    are reported as written."""
+    fake.signed_actions = True
+    camera = _EUFYCAM_2C_SN
+    fake.params[1][1225] = "0"
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 128
+    assert fake.params[1][1225] == "-128"
+    fake.params[1][1225] = "265"  # bit 256, record, notification
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 393
+    assert fake.params[1][1225] == "393"
+    await lit_hb2.async_set_mode_delays("home", entry_s=180, entry_devices={camera: True})
+    assert fake.params[1][1166] == "180"
+
+
+@pytest.mark.parametrize(("reported", "value"), [("-119", 137), ("-1", None), ("-129", None)])
+async def test_the_state_reads_an_action_as_its_mask_and_no_mask_as_none(
+    lit_hb2: Station, fake: FakeStation, reported: str, value: int | None
+) -> None:
+    """The state value of a per-mode action is its mask; -1 (no value) and anything else
+    that is no mask read as None, not as the number reported."""
+    fake.params[1][1225] = reported
+    state = await lit_hb2.async_update()
+    assert state.setting("camera_action_home", device_sn=_EUFYCAM_2C_SN) == value
+
+
 async def test_a_non_motion_sensor_has_no_respond_action() -> None:
     entry = CloudDevice(
         device_sn="T8900P0000000001",
