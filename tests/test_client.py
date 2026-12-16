@@ -25,7 +25,7 @@ from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud import crypto
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi, HttpSession, _SessionExpiredError
 from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY, CloudCode
-from eufy_home_security.cloud.models import CloudDevice, CloudInvite
+from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptcha
 from eufy_home_security.cloud.status import DeviceListSource, LoginNeed
 from eufy_home_security.devices.capabilities import Capability
 from eufy_home_security.devices.lock_routes import LockForm
@@ -319,6 +319,30 @@ async def test_discover_groups_devices_under_their_station() -> None:
         }
     ]
     assert store.data is not None  # the cache was persisted on close
+
+
+async def test_a_new_captcha_is_asked_of_the_cloud_without_a_login() -> None:
+    class CaptchaCloud(StubCloud):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.pictures: list[str | None] = []
+
+        async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+            self.pictures.append(login_id)
+            return LoginCaptcha(captcha_id="cap-2", captcha_image="data:,", region="eu")
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(
+            http,
+            SYNTHETIC.email,
+            "pw",
+            store=MemoryStore(),
+            _cloud_factory=cloud_factory(CaptchaCloud),
+        )
+        new = await eufy.async_new_captcha(login_id="lid-7")
+        await eufy.async_close()
+    assert isinstance(eufy.cloud, CaptchaCloud)
+    assert (new.captcha_id, eufy.cloud.pictures, eufy.cloud.logins) == ("cap-2", ["lid-7"], [])
 
 
 NEW_CAMERA_SN = "T8160P2000067891"

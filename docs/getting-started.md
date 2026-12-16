@@ -145,7 +145,10 @@ Run both. Sessions reconnect on their own; `ConnectionChanged` reports it.
   `async_save` shape the library expects.
 - List `"loggers": ["eufy_home_security"]` in `manifest.json`.
 - Map `AuthenticationError` → reauth, `CommunicationError` → retry/unavailable,
-  `LoginChallengeError` → a config-flow step asking for the code.
+  `LoginChallengeError` → a config-flow step asking for the e-mailed code (`kind`
+  `verify_code`) or for the characters of a captcha picture (`kind` `captcha`: show
+  `captcha_image`, answer with `captcha_id` and `captcha_answer`;
+  `async_new_captcha()` fetches another picture without a login).
 
 ## Command line
 

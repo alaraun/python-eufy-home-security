@@ -157,6 +157,8 @@ class FakeMega:
         # app/mqtt/register/iot: the decrypted ``data`` of its answer (None: a bare success).
         self.mqtt_answer: dict[str, Any] | None = None
         self.captcha = {"captcha_id": "cap-123", "item": "aGVsbG8="}
+        # The decrypted body of each passport/generate/captcha request, in order.
+        self.captcha_bodies: list[dict[str, Any]] = []
         # get_client_real_code's ``ab_code`` (the caller's IP country); "" names none.
         self.client_country = ""
         # estimate_domain: country -> the region whose mega- domain it answers; any other
@@ -600,6 +602,10 @@ class FakeMega:
         return self._reply(self._shared_for(kwargs), 0, None)
 
     def _captcha(self, url: str, **kwargs: Any) -> CallbackResult:
+        self.captcha_bodies.append(self._decrypt_body(kwargs))
+        self.headers.setdefault("captcha", []).append(dict(kwargs["headers"]))
+        if failure := self._failure_once("captcha", kwargs):
+            return failure
         return self._reply(self._shared_for(kwargs), 0, self.captcha)
 
     def _device_list(self, url: str, *, region: str = "", **kwargs: Any) -> CallbackResult:

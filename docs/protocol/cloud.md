@@ -102,10 +102,11 @@ identity minted in one realm is refused by the other's cipher gateway **[verifie
 login, the answer to an e-mailed code included, is preceded by `POST
 app-passport-{region}-pr.eufy.com/passport/validate_email`, body `{"email": "<e-mail>"}`,
 encrypted under the identity the login then uses (inside a pending login: its identity
-and pending token). An answer `data.enc_text` of exactly `"sha2"` means the login wraps the
-lower-case hex SHA-256 of the password's UTF-8 bytes, after the characters up to U+0020 at
-either end are removed, instead of the password; any other answer (no `enc_text`, another
-value) wraps the password as given. The check carries no password, so it cannot count
+and pending token; for a captcha answer: the captcha's identity). An answer
+`data.enc_text` of exactly `"sha2"` means the login wraps the lower-case hex SHA-256 of
+the password's UTF-8 bytes, after the characters up to U+0020 at either end are removed,
+instead of the password; any other answer (no `enc_text`, another value) wraps the
+password as given. The check carries no password, so it cannot count
 toward the wrong-password lock; the library counts the check and its login as one login
 attempt in its budget, before the check is sent. The accounts tested log in with the
 password as given.
@@ -227,7 +228,7 @@ been triggered on a live account.
 |---|---|---|
 | 26052 `NEED_VERIFY_CODE` (26050 wrong, 26051/26167 expired, 26054 mismatch) | e-mailed code | `verify_code` (see *Answering the code*) |
 | code 0 with `fa_info.step` 26052 | two-step verification | as 26052: the answer's `auth_token` is not a session; it asks for the code (below) and carries the answer **[app; reported: the token's first request answers HTTP 401]** |
-| 100032 `LOGIN_NEED_CAPTCHA` (100033 wrong answer) | captcha | first `POST /passport/generate/captcha` (passport host), which returns `{captcha_id, item}` with `item` a base64 image, then re-submit with `captcha_id` and `answer` |
+| 100032 `LOGIN_NEED_CAPTCHA` (100033 wrong answer) | captcha | first `POST /passport/generate/captcha` (passport host, an encrypted `{}`), which returns `{captcha_id, item}` with `item` a base64 image, then re-submit with `captcha_id` and `answer` (see *Answering the captcha*) |
 
 **Asking for the code [app].** For a 26052 answer that carries an `auth_token`, the
 library sends `POST app-push-{region}-pr.eufy.com/app/sendmsg/verify_code` under that
@@ -253,15 +254,44 @@ be answered. The token is never stored as a session.
 the login answer declares none, and a password login sends `""`. The library sends the
 caller's `login_id` when one is passed, else `""`.
 
-The library keeps that context per login scope in the cache (`cloud.pending_logins`:
-key identity, pending token and user id, the wrap's client public key and ECDH secret,
-the `ab`), for 15 min, so an answer on a new instance (a config-flow step) goes inside it
-too. Without it (lapsed, or a challenge that carried no `auth_token`) the answer is a new
-login with a new key exchange and wrap. A captcha answer is always a new login. A wrong
-code (26050) raises the challenge again and keeps the context. A credential code (26006
-and the rest of *bad credentials*), HTTP 401 or a re-key answer to a code answer raises
-`LoginVerificationError`: the password stays cached, the context is dropped, and nothing
-logs in again until the caller starts over.
+The library keeps that context per login scope in the cache (`cloud.pending_logins`: key
+identity, pending token and user id, the wrap's client public key and ECDH secret, the
+`ab`), for 15 min, so an answer on a new instance (a config-flow step) goes inside it
+too. Without it (lapsed, or a challenge that carried no `auth_token`) the answer is a
+new login with a new key exchange and wrap. A captcha answer never goes inside it
+(*Answering the captcha*). A wrong code (26050) raises the challenge again and keeps the
+context. A credential code (26006 and the rest of *bad credentials*), HTTP 401 or a
+re-key answer to a code answer raises `LoginVerificationError`: the password stays
+cached, the context is dropped, and nothing logs in again until the caller starts over.
+
+**Answering the captcha [app; not verified on a live account].** The app fetches the
+captcha and sends the answer under one key-exchange identity, and so does the library:
+the identity of the login (or account check) that answered 100032.
+
+- the fetch: `POST /passport/generate/captcha` under that `X-Key-Ident` and shared key,
+  body an encrypted `{}`, no token headers;
+- the answer: a login of its own under the same identity, no new key exchange: the
+  account check first, then `/passport/login` with body `{email, password, ab,
+  client_secret_info, answer, captcha_id, verify_code: "", login_id}` and the password
+  wrapped anew;
+- a wrong answer (100033) raises the challenge again, with a new picture fetched under
+  the same identity; the next answer goes under it too;
+- a new picture without a login (`async_new_captcha`, as tapping the picture in the app
+  does): one more fetch under the same identity, nothing counted in the login budget. A
+  re-key answer (HTTP 463) to that fetch makes one new key exchange, keeps it and
+  fetches again; a second one raises `KeyExchangeRefusedError`. While the scope keeps a
+  code's pending login, it fetches nothing and raises that `verify_code` challenge again
+  (the code answer still goes inside it).
+
+The library keeps that identity per login scope in `cloud.pending_logins` (`kind:
+captcha`: key ident, shared key, expiry 15 min), in place of a code's pending login, so
+an answer on a new instance goes under it too. Without it (lapsed or forgotten) the
+answer is a new login with a new key exchange, and `async_new_captcha` fetches under a
+new key exchange, which it keeps for the answer. A re-key answer (HTTP 463) to an answer
+under the kept identity drops it: the error is raised as for any login, and the next
+answer is a new login. The caller then fetches a new picture with `async_new_captcha`
+(no login) before asking again: the answer goes under that picture's identity, while an
+answer to the old picture would be a new login, counted in the budget.
 
 **Which scope answers.** Each login scope logs in on its own, so each can raise its own
 challenge. The library keeps the scope of every unanswered challenge in the cache

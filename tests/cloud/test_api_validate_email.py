@@ -390,6 +390,7 @@ async def test_an_unattended_re_login_asks_for_nothing_when_the_check_is_challen
     assert [name for name, _ in fake_mega.region_calls if name == "captcha"] == []
     assert api._challenge_region is None
     assert not cache.section("cloud").get("challenges")
+    assert not cache.section("cloud").get("pending_logins")
     assert cache.cloud_session("eu")["auth_token"] == token
     assert cache.cloud_session("eu")["ab_wanted"] == "DE"  # not asked again for DE
 

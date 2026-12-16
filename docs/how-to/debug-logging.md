@@ -69,7 +69,7 @@ By default no log line, wire dumps included, carries a secret or an identifier:
 | the account password, e-mailed verification codes, captcha answers, the password's ECDH wrap | `***` (no tail, no length) |
 | tokens, keys, ECDH secrets | `***cdef` |
 | serials | `T8030***2345` (model prefix and last four) |
-| account and user ids, user names and nicknames, e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house ids, the disk serial and label, `openudid`, the FCM `android_id` and message ids, the cloud session's `key_ident`, media paths | `***` plus the last four characters, or only stars for a short value |
+| account and user ids, user names and nicknames, e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house ids, the disk serial and label, `openudid`, the FCM `android_id` and message ids, the cloud `key_ident` of a session or a login challenge, media paths | `***` plus the last four characters, or only stars for a short value |
 | public IP addresses | `***` plus the last four characters |
 | private, loopback and link-local IP addresses, host names | in full: they show which network path was taken |
 
