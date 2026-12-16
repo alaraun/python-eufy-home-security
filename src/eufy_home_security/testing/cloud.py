@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     import aiohttp
 
     from ..cloud.crypto import KeyExchange
+    from ..cloud.models import CloudDevice
 
 __all__ = [
     "FakeCloud",
@@ -302,7 +303,8 @@ class FakeCloud:
     """The eufy cloud as a test controls it; shared by every client built on it.
 
     ``devices`` are raw device-list entries. ``owner_ids`` names each station's owner
-    (sent as ``member.admin_user_id``; a station without one is the account's own).
+    (sent as a shared member's record: ``member.admin_user_id`` the owner, ``member_user_id``
+    this account; a station without one is the account's own).
     ``cipher_keys`` holds each station's P2P ECC private key (hex) and
     ``rsa_cipher_keys`` its RSA one (the cloud's ``private_key``), served for every id
     in ``cipher_ids_held`` (None: any id); a station with neither, or a request naming
@@ -729,7 +731,11 @@ class FakeCloud:
         entry = dict(device)
         owner = self.owner_ids.get(str(entry.get(key)))
         if owner is not None and owner != self.user_id:
-            entry["member"] = {"admin_user_id": owner, "member_type": 1}
+            entry["member"] = {
+                "admin_user_id": owner,
+                "member_type": 1,
+                "member_user_id": self.user_id,
+            }
         return entry
 
 
@@ -954,7 +960,7 @@ def build_eufy_security(
     cloud: FakeCloud,
     stations: Mapping[str, FakeStation] | None = None,
     password: PasswordSource | None = SYNTHETIC.password,
-    include: Mapping[str, Reach] | None = None,
+    include: Mapping[str, Reach] | Callable[[CloudDevice], Reach | None] | None = None,
     **kwargs: Any,
 ) -> EufySecurity:
     """A real :class:`EufySecurity` wired to ``cloud`` and the fake ``stations``.
@@ -963,7 +969,7 @@ def build_eufy_security(
     real library: cache, throttle, claims, inclusion, sessions, events. ``stations``
     maps serials to *started* fakes, reached on loopback; they must share one discovery
     port (the client searches every station on one port). ``include`` is passed on as
-    the client's ``stations`` inclusion map; other ``kwargs`` go to the client as they
+    the client's ``stations`` selection; other ``kwargs`` go to the client as they
     are. Push is not faked: call ``async_start(push=False)``.
     """
     fakes = dict(stations or {})

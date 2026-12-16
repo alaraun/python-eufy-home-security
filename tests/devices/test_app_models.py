@@ -13,6 +13,7 @@ import pytest
 from eufy_home_security.devices.app_models import (
     APP_MODELS,
     APP_NO_VIEW_MODE,
+    APP_PERIOD_PING,
     APP_STATIONS,
     APP_VERSION,
 )
@@ -52,7 +53,7 @@ _DEVICE_CONFIG = json.dumps(
         "Scale": {"parent": "Base"},
         "Tools": {"parent": "Base"},  # a category label shaped like a serial prefix
         "T9201": {"parent": "VideoDoorbell"},
-        "T9301": {"parent": "BatteryCamera"},
+        "T9301": {"parent": "BatteryCamera", "extras": ["period_ping"]},
         "T9301E": {"parent": "T9301"},
         "T9401": {"parent": "T9402"},
         "T9402": {"parent": "BatteryCamera"},
@@ -144,6 +145,26 @@ def test_a_parent_cycle_is_refused(gen: ModuleType) -> None:
     cycle = json.dumps({"T9001": {"parent": "T9002"}, "T9002": {"parent": "T9001"}})
     with pytest.raises(ValueError, match="cycle"):
         gen.categories(cycle)
+
+
+def test_a_feature_is_inherited_from_the_parent_parsed_before_and_excludable(
+    gen: ModuleType,
+) -> None:
+    config = json.dumps(
+        {
+            "Base": {"extras": ["share"]},
+            "Camera": {"parent": "Base", "extras": ["period_ping"]},
+            "T9101": {"parent": "Camera"},
+            "t9102": {"parent": "camera", "excludes": ["period_ping"]},
+            "T9103": {"parent": "T9104"},  # its parent comes later: nothing inherited
+            "T9104": {"parent": "Camera"},
+            "T9105": {"parent": "Base", "extras": ["period_ping"], "excludes": []},
+            "T9106": {"parent": "Base", "extras": ["forever_ping"]},
+        }
+    )
+    assert gen.feature_products(config, "period_ping") == {"T9101", "T9104", "T9105"}
+    assert gen.feature_products(config, "share") >= {"T9102", "T9106"}
+    assert "CAMERA" not in gen.feature_products(config, "period_ping")  # a category label
 
 
 def test_a_device_type_named_once_gives_its_name(gen: ModuleType) -> None:
@@ -279,11 +300,18 @@ def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> 
         ("T9201", "DOORBELL_9", "doorbell", 5, ("VideoDoorbell", "Camera")),
     ]
     namespace: dict[str, object] = {}
-    text = gen.render(rows, "9.9.9", frozenset({"T9001", "T9002"}), frozenset({"T9201"}))
+    text = gen.render(
+        rows,
+        "9.9.9",
+        frozenset({"T9001", "T9002"}),
+        frozenset({"T9201"}),
+        frozenset({"T9101", "T9101E"}),
+    )
     exec(compile(text, "app_models", "exec"), namespace)  # noqa: S102
     assert (namespace["APP_VERSION"], namespace["APP_MODELS"]) == ("9.9.9", tuple(rows))
     assert namespace["APP_STATIONS"] == frozenset({"T9001", "T9002"})
     assert namespace["APP_NO_VIEW_MODE"] == frozenset({"T9201"})
+    assert namespace["APP_PERIOD_PING"] == frozenset({"T9101", "T9101E"})
 
 
 def test_the_committed_module_is_in_the_catalogue() -> None:
@@ -294,6 +322,8 @@ def test_the_committed_module_is_in_the_catalogue() -> None:
     assert set(APP_STATIONS) <= set(MODELS)
     assert APP_NO_VIEW_MODE
     assert set(APP_NO_VIEW_MODE) <= set(MODELS)
+    assert APP_PERIOD_PING
+    assert {code[:5] for code in APP_PERIOD_PING} <= set(MODELS)
 
 
 def test_check_without_the_app_tables_exits_2(gen: ModuleType, tmp_path: Path) -> None:
@@ -372,10 +402,28 @@ def test_no_view_mode_prefix_is_refused_and_nothing_is_written(
     )
 
 
+def test_no_keepalive_product_is_refused_and_nothing_is_written(
+    gen: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out.py"
+    config = _DEVICE_CONFIG.replace('"extras": ["period_ping"]', '"extras": []')
+    args = [*_inputs(tmp_path, config=config), "--out", str(out)]
+    assert gen.main([*args, "--app-version", "9.9.9"]) == 1
+    assert "no period_ping product" in capsys.readouterr().err
+    assert not out.exists()
+    assert gen.main([*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]) == 0
+    assert (
+        'APP_PERIOD_PING: Final[frozenset[str]] = frozenset({\n    "T9301",\n    "T9301E",\n})'
+        in (out.read_text(encoding="utf-8"))
+    )
+
+
 def test_a_shrinking_catalogue_needs_allow_shrink(gen: ModuleType, tmp_path: Path) -> None:
     out = tmp_path / "out.py"
     rows = [(f"T9{n:03d}", f"CAMERA_{n}", "camera", None, ()) for n in range(20)]
-    before = gen.render(rows, "9.9.8", frozenset({"T9000"}), frozenset({"T9001"}))
+    before = gen.render(
+        rows, "9.9.8", frozenset({"T9000"}), frozenset({"T9001"}), frozenset({"T9002"})
+    )
     out.write_text(before, encoding="utf-8")
     args = [*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]
     assert gen.main(args) == 1  # 8 rows against 20

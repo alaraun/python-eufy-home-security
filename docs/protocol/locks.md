@@ -89,9 +89,8 @@ Body, a TLV of `[tag, length u8, value]` entries, tags from `A1`:
 | A4 | the account's nickname, UTF-8 |
 | A5 | `short_user_id` as bytes (empty when absent) |
 
-The **key user id** is the member record's `admin_user_id` when the record names this
-account (`member_user_id`), holds an admin id and its `member_type` is not 2; otherwise the
-account's own user id.
+The **key user id** is the user id the eufy app picks from the lock's member record, by
+the one rule in [cloud.md § Owner account_id](cloud.md#owner-account_id).
 
 **Time key.** A time value `t` = the Unix time in whole seconds OR a random 0..99. The key
 is the key user id's last 12 characters (UTF-8) followed by the 4 bytes of `t` as 8 hex

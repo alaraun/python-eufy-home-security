@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -24,7 +25,7 @@ from eufy_home_security.cli import commands
 from eufy_home_security.cli.commands import Context, date_window, select_station
 from eufy_home_security.cli.config import EXIT_ERROR, UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
-from eufy_home_security.cloud.models import CloudDevice, CloudInvite
+from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptcha
 from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
     LoginChallengeError,
@@ -766,6 +767,50 @@ async def test_login_takes_back_only_a_replaced_session(
     assert logins[0]["force"] is replaced
 
 
+async def test_login_fetches_a_new_captcha_picture_on_request(
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``?`` at the captcha prompt fetches a new picture (no login) and asks again; the
+    answer names the new picture's id."""
+    logins: list[dict[str, Any]] = []
+    pictures: list[str | None] = []
+
+    async def challenged_once(self: StubCloud, **kwargs: Any) -> None:
+        logins.append(kwargs)
+        if not kwargs.get("captcha_answer"):
+            raise LoginChallengeError(
+                "captcha",
+                captcha_id="cap-1",
+                captcha_image="data:image/png;base64,AA==",
+                login_id="L1",
+            )
+
+    async def new_captcha(self: StubCloud, *, login_id: str | None = None) -> LoginCaptcha:
+        pictures.append(login_id)
+        return LoginCaptcha(
+            captcha_id="cap-2", captcha_image="data:image/png;base64,AQ==", region="eu"
+        )
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(StubCloud, "async_login", challenged_once)
+    monkeypatch.setattr(StubCloud, "async_new_captcha", new_captcha, raising=False)
+    answers = iter(["?", "WXYZ"])
+    assert await run(["login"], tmp_path, prompt=lambda _q: next(answers)) == 0
+    assert pictures == ["L1"]
+    assert len(logins) == 2
+    assert (logins[-1]["captcha_id"], logins[-1]["captcha_answer"]) == ("cap-2", "WXYZ")
+    written = [
+        line.removeprefix("Captcha image written to ")
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("Captcha image written to ")
+    ]
+    pictures_written = await asyncio.to_thread(lambda: [Path(p).read_bytes() for p in written])
+    assert pictures_written == [b"\x00", b"\x01"]
+
+
 async def test_login_answers_a_verify_code(
     fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1038,7 +1083,7 @@ async def test_device_alarm_without_a_receipt_prints_the_library_error_and_exits
     as every CLI error is, and the wire-dump command line that shows what the station
     sent."""
     monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.3)
-    monkeypatch.setattr(session_module, "COMMAND_RECEIPT_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.3)
     monkeypatch.setattr(session_module, "TONE_CONFIRM_TIMEOUT", 0.3)
     fake.unanswered_commands = {1826}
     _pair_siren()

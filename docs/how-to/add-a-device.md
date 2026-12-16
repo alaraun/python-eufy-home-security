@@ -58,6 +58,10 @@ command to the station itself (`devices.types.addressed_as_station`); any other 
 that is its own station gets its own channel. A sixth, the app's view-mode check (the
 source of the function that tells, by serial prefix, a device whose live player adds no
 view mode), gives `APP_NO_VIEW_MODE` (see `docs/protocol/media.md` § Multi-camera open).
+The device configuration also gives `APP_PERIOD_PING`: the product codes whose features
+(the parent's, plus its `extras`, less its `excludes`) hold `period_ping`, whose link the
+app keeps alive for a window after a command (`devices.model_settings.keepalive_window`,
+`docs/protocol/rtc-signaling.md` § Station link).
 
 The kind is the product's category in the app, which decides whether the app shows a
 camera card and opens a live view. The nearest category that names a kind wins:

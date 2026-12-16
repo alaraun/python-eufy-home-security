@@ -16,6 +16,7 @@ from eufy_home_security.cloud.models import (
     CloudParam,
     FirmwareUpdate,
     RsaKeyCheck,
+    UserIdSource,
     device_cache_entry,
     parse_faces,
     security_device_entry,
@@ -150,6 +151,83 @@ def test_repr_redacts_identifiers() -> None:
     for secret in ("T8030P2000012345", "EUPRAMA-123456-ABCDE", "192.0.2.10", "0123456789abcdef01"):
         assert secret not in text
     assert "T8030***2345" in text
+
+
+_ME = "me-user"
+_ADMIN = "owner-user"
+S = UserIdSource
+
+
+@pytest.mark.parametrize(
+    ("member", "own", "expected"),
+    [
+        (None, _ME, (_ME, S.NO_MEMBER)),
+        ({}, _ME, (_ME, S.NO_MEMBER)),
+        ({"member_type": 1, "member_user_id": _ME}, _ME, (_ME, S.NO_ADMIN)),
+        ({"admin_user_id": "", "member_type": 1, "member_user_id": _ME}, _ME, (_ME, S.NO_ADMIN)),
+        (
+            {"admin_user_id": _ADMIN, "member_type": 1, "member_user_id": _ME},
+            _ME,
+            (_ADMIN, S.ADMIN),
+        ),
+        ({"admin_user_id": _ADMIN, "member_user_id": _ME}, _ME, (_ADMIN, S.ADMIN)),  # no type
+        ({"admin_user_id": " ", "member_type": 1, "member_user_id": _ME}, _ME, (" ", S.ADMIN)),
+        ({"admin_user_id": _ADMIN, "member_type": 2, "member_user_id": _ME}, _ME, (_ME, S.OWN_KEY)),
+        (
+            {"admin_user_id": _ADMIN, "member_type": "2", "member_user_id": _ME},
+            _ME,
+            (_ME, S.OWN_KEY),
+        ),
+        ({"admin_user_id": _ADMIN, "member_type": 1}, _ME, (_ME, S.OTHER_ACCOUNT)),
+        (
+            {"admin_user_id": _ADMIN, "member_type": 1, "member_user_id": "x"},
+            _ME,
+            (_ME, S.OTHER_ACCOUNT),
+        ),
+        (
+            {"admin_user_id": _ADMIN, "member_type": 1, "member_user_id": f" {_ME}"},
+            _ME,
+            (_ME, S.OTHER_ACCOUNT),
+        ),
+        (
+            {"admin_user_id": _ADMIN, "member_type": 1},
+            None,
+            (None, S.OTHER_ACCOUNT),
+        ),  # before a login
+        (
+            {"admin_user_id": _ADMIN, "member_type": 1, "member_user_id": ""},
+            "",
+            ("", S.OTHER_ACCOUNT),
+        ),
+    ],
+    ids=[
+        "no-member",
+        "empty-member",
+        "admin-missing",
+        "admin-empty",
+        "admin",
+        "no-type",
+        "admin-whitespace",
+        "member-type-2",
+        "member-type-2-quoted",
+        "member-user-missing",
+        "member-user-other",
+        "member-user-unstripped",
+        "no-own-id",
+        "empty-own-id",
+    ],
+)
+def test_the_user_id_follows_the_apps_member_rule(
+    member: dict[str, object] | None,
+    own: str | None,
+    expected: tuple[str | None, UserIdSource],
+) -> None:
+    data: dict[str, object] = {"device_sn": SYNTHETIC.station_sn, "device_type": 18}
+    if member is not None:
+        data["member"] = member
+    device = CloudDevice.from_api(data)
+    assert device.user_id_choice(own) == expected
+    assert device.station_user_id(own) == expected[0]
 
 
 def test_account_is_owner_without_a_member_relation_or_as_member_type_2() -> None:

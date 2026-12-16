@@ -497,27 +497,40 @@ What the thing descriptions declare, read through that rule:
 | T9000, T8N00, T7000, T8040 | the station and every device paired to it (value 2) |
 | HomeBase 3 (T8030) | firmware 3.7.4.3 to 4.1.9.999 (both included), when a product of its sub-device list is paired: T8223, T8224, T8215, and from 3.8.5.1 also T8L60, T8180, T8174, T8217, T85M1, T8532, T8404; outside that range, and from 4.2.0.0 (its 2 needs an app SDK version the app does not have), P2P |
 | HomeBase mini (T8025) | firmware 4.0.8.0 and later, the same way with its own lists |
-| T8223, T8224 | standalone, and behind a station that allows it (steps 1–2) |
-| T8215, T8172, T8172E | standalone, and behind a station other than a HomeBase 3 that allows it; T8215 also behind a HomeBase 3 from its firmware 3.7.4.3 |
+| T8223, T8224, T8174, T8217, T8L60 | standalone, and behind a station that allows it (steps 1–2) |
+| T8215, T8180, T8172, T8172E | standalone, and behind a station other than a HomeBase 3 that allows it; T8215 and T8180 also behind a HomeBase 3 from its firmware 3.7.4.3 |
+| T8404 | standalone, and behind a station other than a HomeBase 3 or HomeBase mini that allows it; behind a HomeBase 3 from its firmware 3.8.5.1, behind a HomeBase mini from its firmware 4.0.8.3 |
 | T8532, T85M1 | from their own firmware 2.0.0.0, standalone or behind a station that allows it |
 | T8170 | from its firmware 3.4.0.0, standalone or behind a station other than a HomeBase 3 that allows it, unless the 7th character of its serial is `2` |
 | any other product (HomeBase 2 and its cameras, …) | never |
 
-A device with no thing description in the generated data reads as having no such
-property (P2P). The library has no WebRTC transport: it sends no live open where the app
-streams over WebRTC, and leaves out a station whose own value is 2 together with every
-device paired to it (`SkippedDevice` reason `webrtc_only`). The app sends such a device's
-pan/tilt, preset and zoom commands over WebRTC too, and none of them has been tried over
-P2P on a routed device, so `Station.ptz_support` grades each of the three it would send
-`UNKNOWN` there with the route as the reason, and the calls refuse before sending
-([commands.md](commands.md#the-1700-wrapper-a-standalone-devices-commands-verified)).
-The app's one exception, a T8223 or T8224 behind a HomeBase 3 or HomeBase mini, when the
-station's own `is_connect_webrtc` reads 1, keeps every command but the live-stream ones on P2P;
-neither model declares pan/tilt, so no grade depends on it. The library still sends a
+A device with no thing description in the generated data reads as having no such property
+(P2P).
+
+A device that is its own station (a HomeBase, a camera on its own) is reached **only**
+over WebRTC (`app_webrtc_only`) when its own `is_connect_webrtc` reads above 0: the eufy
+app connects such a station over WebRTC alone and never over P2P, except that a station
+with an `is_connect_webrtc_sub_device_list` (the HomeBase 3 and the HomeBase mini, the
+only products that declare one) keeps its P2P connection at 1, beside WebRTC for the
+paired products its list names. By the data that is the T9000, T8N00, T7000 and T8040, and
+on their own the T8172 and T8172E (eufyCam S4), T8174 (eufyCam E52), T8180 (SoloCam E50),
+T8215 (Video Doorbell S4), T8217 (Video doorbell C45), T8223 (C31), T8224 (C30), T8404
+(Window Camera E10), T8L60 (TrackLight Cam S1), the T8532 and T85M1 locks from their
+firmware 2.0.0.0, and the T8170 in its window above. The library serves such a station
+over its WebRTC link with the opt-in (no media yet), its P2P id taken as given
+([rtc-signaling.md § Station link](rtc-signaling.md#station-link)), else leaves it out
+with every device paired to it (`SkippedDevice` reason `rtc_unavailable`, or `webrtc_only`
+without the signaling inputs). The app sends a routed device's pan/tilt, preset and zoom
+commands over WebRTC too, and none of them has been tried over P2P on a routed device, so
+`Station.ptz_support` grades each of the three it would send `UNKNOWN` there with the
+route as the reason, and the calls refuse before sending
+([commands.md](commands.md#the-1700-wrapper-a-standalone-devices-commands-verified)). The
+app's one exception, a T8223 or T8224 behind a HomeBase 3 or HomeBase mini, when the
+station's own `is_connect_webrtc` reads 1, keeps every command but the live-stream ones on
+P2P; neither model declares pan/tilt, so no grade depends on it. The library still sends a
 routed device's other commands (settings) over P2P; whether it acts on them is not
-observed. A HomeBase 3 at 3.8.7.4
-answers a P2P open for a T8170 (verified), which the rule routes over P2P there; P2P on a
-NVR or a T9000 is not observed.
+observed. A HomeBase 3 at 3.8.7.4 answers a P2P open for a T8170 (verified), which the
+rule routes over P2P there; P2P on a NVR or a T9000 is not observed.
 
 ### Wi-Fi camera behind a HomeBase: open 1700/1000 on the HomeBase's session
 

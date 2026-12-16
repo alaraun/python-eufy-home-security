@@ -564,7 +564,7 @@ async def test_a_1350_write_whose_body_names_the_owner_fills_it_when_sent(
 async def test_a_json_text_write_without_a_receipt_is_delivered_not_applied(
     paired_t8170: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 0.3)
     fake.unanswered_commands = {1271}
     outcome = await paired_t8170.async_set_setting("device_snooze_time", 0, device_sn=_T8170_SN)
     assert fake.json_frames_received[-1][:2] == (1271, 1)
@@ -2348,6 +2348,102 @@ async def test_a_mode_table_is_confirmed_by_read_back_not_the_receipt(
     fake.mode_table_receipt_code = -104
     with pytest.raises(AccountRejectedError, match="code -104"):
         await station.async_set_mode_action("away", "camera_siren", True, channel=0)
+
+
+_EUFYCAM_2C_SN = "T8113P0000000001"
+
+
+@pytest.fixture
+async def lit_hb2(fake: FakeStation) -> AsyncIterator[Station]:
+    """A HomeBase 2 whose second camera (channel 1) reports its Home action 137 (record,
+    notification, light alarm) as the signed byte -119."""
+    hb2 = _homebase2(fake, _EUFYCAM_2C_SN)
+    fake.params[0].update({1225: "1", 1166: "0", 1171: "0"})
+    fake.params[1] = {1225: "-119", 1166: "0", 1171: "0"}
+    yield hb2
+    await hb2.async_close()
+
+
+@pytest.mark.parametrize("signed", [True, False])
+async def test_a_signed_home_action_turns_its_light_alarm_off_and_on(
+    lit_hb2: Station, fake: FakeStation, signed: bool
+) -> None:
+    """The write carries the unsigned mask; a read-back of the same byte, signed or not,
+    confirms it."""
+    fake.signed_actions = signed
+    camera = _EUFYCAM_2C_SN
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=camera) == 9
+    assert fake.mode_tables_received[-1]["devices"] == [
+        {"device_channel": 1, "action": 9},
+        {"device_channel": 0, "action": 1},
+    ]
+    assert fake.params[1][1225] == "9"
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 137
+    assert fake.mode_tables_received[-1]["devices"][0] == {"device_channel": 1, "action": 137}
+    assert fake.params[1][1225] == ("-119" if signed else "137")
+    state = await lit_hb2.async_update()
+    assert state.setting("camera_action_home", device_sn=camera) == 137
+    assert len(fake.mode_tables_received) == 2
+
+
+async def test_a_signed_action_the_station_keeps_names_only_the_flag_not_applied(
+    lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
+    fake.apply_settings = False  # a zero receipt, and the station keeps -119
+    with pytest.raises(CommandNotAppliedError) as err:
+        await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=_EUFYCAM_2C_SN)
+    assert str(err.value) == (
+        "home mode table not confirmed (T8113***0001 light_alarm: wrote off, station reports "
+        "on): command 1255 not confirmed: channel 1 param 1225 (camera_action_home): wrote 9, "
+        "station reports 137"
+    )
+    assert err.value.device_sns == (_EUFYCAM_2C_SN,)
+
+
+async def test_a_written_delay_the_station_does_not_report_is_not_read_as_0(
+    lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
+    del fake.params[1][1166]
+    fake.apply_settings = False  # a zero receipt, and the camera still reports no 1166
+    with pytest.raises(CommandNotAppliedError) as err:
+        await lit_hb2.async_set_mode_delays(
+            "home", entry_s=30, entry_devices={_EUFYCAM_2C_SN: True}
+        )
+    assert str(err.value) == (
+        "home mode table not confirmed (T8113***0001 alarm_delay: wrote 30, station reports "
+        "None): command 1255 not confirmed: channel 1 param 1166 (alarm_delay_home): wrote 30, "
+        "station does not report it"
+    )
+
+
+async def test_signed_actions_signs_only_an_action_byte_with_bit_128(
+    lit_hb2: Station, fake: FakeStation
+) -> None:
+    """The light alarm alone (128) is signed; a mask above a byte and a delay of 128 s or more
+    are reported as written."""
+    fake.signed_actions = True
+    camera = _EUFYCAM_2C_SN
+    fake.params[1][1225] = "0"
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 128
+    assert fake.params[1][1225] == "-128"
+    fake.params[1][1225] = "265"  # bit 256, record, notification
+    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 393
+    assert fake.params[1][1225] == "393"
+    await lit_hb2.async_set_mode_delays("home", entry_s=180, entry_devices={camera: True})
+    assert fake.params[1][1166] == "180"
+
+
+@pytest.mark.parametrize(("reported", "value"), [("-119", 137), ("-1", None), ("-129", None)])
+async def test_the_state_reads_an_action_as_its_mask_and_no_mask_as_none(
+    lit_hb2: Station, fake: FakeStation, reported: str, value: int | None
+) -> None:
+    """The state value of a per-mode action is its mask; -1 (no value) and anything else
+    that is no mask read as None, not as the number reported."""
+    fake.params[1][1225] = reported
+    state = await lit_hb2.async_update()
+    assert state.setting("camera_action_home", device_sn=_EUFYCAM_2C_SN) == value
 
 
 async def test_a_non_motion_sensor_has_no_respond_action() -> None:
@@ -7122,45 +7218,18 @@ async def test_preset_picture_of_an_empty_slot_is_none(
     assert await standalone_station.async_preset_picture("T8170P2000054321", 4) is None
 
 
-async def test_preset_command_retries_while_the_camera_moves(
+async def test_a_busy_preset_command_is_sent_once_more_at_once(
     standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Receipt code 1 means "still moving", so the recipe is re-sent, not given up on."""
-    monkeypatch.setattr(station_mod, "PTZ_BUSY_DELAY", 0.0)
-    codes = iter([1, 1, 0])
+    """Receipt code 1 ("still moving"): the recipe is sent once more, and its answer is
+    taken."""
+    codes = iter([1, 0])
     monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: next(codes, 0))
 
-    async with asyncio.timeout(2):  # the real delay would wait 3 s per re-send
-        slots = await standalone_station.async_refresh_presets("T8170P2000054321")
+    slots = await standalone_station.async_refresh_presets("T8170P2000054321")
 
     assert len(slots) == 10
-    assert len([b for b in fake.doorbell_payloads if b.get("commandType") == 6034]) == 3
-
-
-async def test_preset_command_gives_up_after_too_many_busy_answers(
-    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(station_mod, "PTZ_BUSY_DELAY", 0.0)
-    monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: 1)
-
-    with pytest.raises(CommandRejectedError) as err:
-        await standalone_station.async_refresh_presets("T8170P2000054321")
-
-    assert err.value.code == 1
-    sent = [b for b in fake.doorbell_payloads if b.get("commandType") == 6034]
-    assert len(sent) == station_mod.PTZ_BUSY_ATTEMPTS
-
-
-async def test_preset_command_does_not_retry_another_code(
-    standalone_station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(fake, "doorbell_receipt_code", lambda: -1)
-
-    with pytest.raises(CommandRejectedError) as err:
-        await standalone_station.async_refresh_presets("T8170P2000054321")
-
-    assert err.value.code == -1
-    assert len([b for b in fake.doorbell_payloads if b.get("commandType") == 6034]) == 1
+    assert len([b for b in fake.doorbell_payloads if b.get("commandType") == 6034]) == 2
 
 
 async def test_live_camera_image_rereads_presets_ptz(

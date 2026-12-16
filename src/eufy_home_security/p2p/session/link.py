@@ -1012,8 +1012,6 @@ class P2PLink:
         if frame.cipher == FrameCipher.GCM:
             if self._keys.session_key is None or len(payload) < 29:
                 return None
-            if decode_command_receipt(frame) is not None:
-                return None  # a command receipt: GCM-tagged, but not ciphertext
             try:
                 return self._counted_json(gcm_decrypt_broadcast(self._keys.session_key, payload))
             except ProtocolError:
@@ -1131,10 +1129,9 @@ class P2PLink:
 
         A GCM session: a GCM-tagged clear receipt (:func:`decode_command_receipt`). An
         RSA session: the first channel-0 frame of a sent request's type whose payload
-        holds 4 to 132 bytes is that request's result, its code the clear ``int32le``
-        at ``payload[0:4]`` (:func:`decode_command_result`), as the eufy app reads it:
-        nothing decrypted, the encryption type and the tail ignored. Frames of any other
-        type stay notifies.
+        holds at most 132 bytes is that request's result, its code read in clear
+        (:func:`decode_command_result`), as the eufy app reads it: nothing decrypted, the
+        encryption type and the tail ignored. Frames of any other type stay notifies.
         """
         if channel != 0:
             return None

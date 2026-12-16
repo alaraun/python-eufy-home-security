@@ -52,6 +52,7 @@ from eufy_home_security.testing.rtc_media import (
     KEYFRAME_EVERY,
     MEDIA_IV,
     MEDIA_KEY,
+    VIDEO_SSRC,
     FakeLiveDevice,
     FakeRtcMediaSender,
     annex_b,
@@ -162,6 +163,55 @@ async def test_a_camera_behind_a_homebase_3_streams_over_its_live_call(
     assert "key" not in payload
     assert stop == struct.pack("<I", 3)
     assert device.refused == []
+
+
+async def test_the_stations_stats_carry_the_last_live_calls_receive_counts(
+    server: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """Counts only: no serial, DID, account id, key or SSRC in the record. A call whose
+    open is refused after its connection came up is the newest one."""
+    station = hub(server)
+    assert hub(None).stats().rtc_live_call is None
+    assert station.stats().rtc_live_call is None
+    async with asyncio.timeout(10):
+        async with await station.async_open_live(DOORBELL.device_sn) as stream:
+            for _ in range(3):
+                await anext(stream)
+    record = station.stats().rtc_live_call
+    assert record is not None
+    assert record["channel"] == DOORBELL.channel
+    assert record["frames"] >= 3
+    assert record["groups"]["pt99 ssrc#1"]["authenticated"] > 0
+    text = json.dumps(record)
+    secrets = (SYNTHETIC.station_sn, DOORBELL.device_sn, SYNTHETIC.did, SYNTHETIC.account_id)
+    for value in (*secrets, MEDIA_KEY.decode(), str(VIDEO_SSRC)):
+        assert value not in text
+    device.open_code = -106
+    with pytest.raises(CommandRejectedError):
+        await station.async_open_live(DOORBELL.device_sn)
+    refused = station.stats().rtc_live_call
+    assert refused is not None
+    assert refused["frames"] == 0
+
+
+async def test_a_live_call_refused_before_its_connection_keeps_the_previous_record(
+    server: FakeRtcServer,
+) -> None:
+    """A call refused before its media connection has no receive counts: the newest call
+    whose connection came up stays the record, named by its camera's channel."""
+    other = dataclasses.replace(DOORBELL, device_sn="T8217P2000067890", channel=5)
+    station = hub(server, DOORBELL, other)
+    async with asyncio.timeout(10):
+        async with await station.async_open_live(DOORBELL.device_sn) as stream:
+            for _ in range(3):
+                await anext(stream)
+        before = station.stats().rtc_live_call
+        server.kind_replies = {6: "busy"}
+        with pytest.raises(CallRefusedError):
+            await station.async_open_live(other.device_sn)
+    assert before is not None
+    assert (before["channel"], before["frames"] >= 3) == (DOORBELL.channel, True)
+    assert station.stats().rtc_live_call == before
 
 
 def call_ended(server: FakeRtcServer) -> bool:

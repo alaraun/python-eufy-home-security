@@ -117,17 +117,18 @@ eufy-security monitor               # print events as they arrive
 The password is never a flag: it comes from `$EUFY_PASSWORD`, the session cache or a
 prompt. Every command is in [the CLI reference](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/reference/cli.md).
 
-Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040)? With
-the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its commands, settings,
-guard mode, parameters, history and events over the library's WebRTC link: declared from the eufy
-app, not verified on hardware, no media yet. A camera the eufy app streams over WebRTC
-behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on HomeBase 3 firmware 3.7.4.3 to
-4.1.9.999, or a Video Doorbell T8223/T8224 there or behind a T8025, for example) opens its
-live view, and takes its live image, over a WebRTC live call with the same opt-in, where
-the library builds its handler's open and stop (each on the call the eufy app picks: the
-live call or the station's data call; declared, not verified on hardware;
-`station.live_support` says which). The read-only `eufy-security diagnose rtc` helps build
-its support: see
+Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040, or a
+camera or doorbell on its own such as the eufyCam S4 T8172 or the Video Doorbell S4
+T8215)? With the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its
+commands, settings, guard mode, parameters, history and events over the library's WebRTC
+link: declared from the eufy app, not verified on hardware, no media yet. A camera the
+eufy app streams over WebRTC behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on
+HomeBase 3 firmware 3.7.4.3 to 4.1.9.999, or a Video Doorbell T8223/T8224 there or behind
+a T8025, for example) opens its live view, and takes its live image, over a WebRTC live
+call with the same opt-in, where the library builds its handler's open and stop (each on
+the call the eufy app picks: the live call or the station's data call; declared, not
+verified on hardware; `station.live_support` says which). The read-only `eufy-security
+diagnose rtc` helps build its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).
 
 ### Library

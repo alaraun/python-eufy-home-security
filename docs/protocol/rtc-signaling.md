@@ -413,25 +413,29 @@ with `ProtocolError` (library rules):
 | other video frames | clear |
 
 **Receiving** (`rtc/live_media.py` `RtcMediaReceiver`) **[app]**: per datagram, RTCP is
-ignored, SRTP opened, the codec taken from the payload type (97 HEVC, 99 H.264), the
-packets put in order (above), a parameter set opened before depacketizing and a keyframe
-after; the result is the `MediaFrame` a P2P live stream yields. Nothing is delivered
-before the first keyframe. A keyframe is dropped with every frame after it until the next
-keyframe when its tag does not verify, when it lacks parameter sets, or when its first
-slice does not begin the picture. Parameter sets: an H.265 keyframe needs its VPS, SPS and
-PPS in its first 1 KiB, as the eufy app's receiver checks (sets from an earlier keyframe
-do not count: a stream that sends them only with its first keyframe stops after that
-keyframe's frames, as in the eufy app); an H.264 keyframe needs the PPS its first slice
-names (the slice header's third ue(v) value, read on the opened keyframe) and the SPS that
-PPS names, received by then, in it or in an earlier frame of the call: the receiver keeps
-the sets the call sent (once opened) by id, SPS ids 0-31 and PPS ids 0-255, the last of an
-id winning (a set over 1 KiB is not kept), and a keyframe whose PPS or SPS id was not
-received (or does not parse) is dropped, as the eufy app's receiver checks. The receiver
-puts the named sets a keyframe does not carry in front of it (before its first slice, an
-SPS also before any PPS; a set of another id does not count), so a consumer can start at
-any keyframe and a stream that sends them with its first keyframe only plays on (library
-rule); sets sent only out of band are not used (library rule). First slice: the first bit
-after the slice's NAL header is set (H.264 `first_mb_in_slice` 0, H.265
+ignored, the station's stream heartbeat is counted and skipped (payload type 44 read from
+the clear RTP header, marker bit ignored, as the eufy app's player takes it; checked
+before SRTP, a library rule: the eufy app's player reads it after its SRTP step; a
+HomeBase 3 sends it as 20-byte plain RTP, sequence number, timestamp and SSRC 0, about 3 a
+second **[verified]**), SRTP opened, the codec taken from the payload type (97 HEVC, 99
+H.264), the packets put in order (above), a parameter set opened before depacketizing and
+a keyframe after; the result is the `MediaFrame` a P2P live stream yields. Nothing is
+delivered before the first keyframe. A keyframe is dropped with every frame after it until
+the next keyframe when its tag does not verify, when it lacks parameter sets, or when its
+first slice does not begin the picture. Parameter sets: an H.265 keyframe needs its VPS,
+SPS and PPS in its first 1 KiB, as the eufy app's receiver checks (sets from an earlier
+keyframe do not count: a stream that sends them only with its first keyframe stops after
+that keyframe's frames, as in the eufy app); an H.264 keyframe needs the PPS its first
+slice names (the slice header's third ue(v) value, read on the opened keyframe) and the
+SPS that PPS names, received by then, in it or in an earlier frame of the call: the
+receiver keeps the sets the call sent (once opened) by id, SPS ids 0-31 and PPS ids 0-255,
+the last of an id winning (a set over 1 KiB is not kept), and a keyframe whose PPS or SPS
+id was not received (or does not parse) is dropped, as the eufy app's receiver checks. The
+receiver puts the named sets a keyframe does not carry in front of it (before its first
+slice, an SPS also before any PPS; a set of another id does not count), so a consumer can
+start at any keyframe and a stream that sends them with its first keyframe only plays on
+(library rule); sets sent only out of band are not used (library rule). First slice: the
+first bit after the slice's NAL header is set (H.264 `first_mb_in_slice` 0, H.265
 `first_slice_segment_in_pic_flag`), read on the opened keyframe; a keyframe whose first
 slice was lost behind a gap fails it (library rule). A parameter set that does not open is
 dropped (its keyframe then lacks it, as above), and so is a frame whose RTP time is not
@@ -440,7 +444,20 @@ the last frame and the clock goes on from it, so a sender whose RTP time jumps b
 restart, a new SSRC with a lower base) resumes at its next keyframe. Timestamps are the 90
 kHz RTP clock, unwrapped past 32 bits, in milliseconds from the first frame. Audio and FEC
 packets are counted and dropped: the audio framing is not established. Each kind of drop
-is counted (`ReceiverStats`; `dropped_before_keyframe` includes the frames a loss cuts).
+is counted (`ReceiverStats`; `dropped_before_keyframe` includes the frames a loss cuts),
+and so is every packet but RTCP by payload type and SSRC (`groups`, an SSRC named by its
+arrival order, `pt99 ssrc#1`, never by value): packets, authenticated, drops by reason
+(`short`, `version`, `extension`, `header`, `auth`, `malformed`), size range, and
+`nal_headers`: the packets SRTP did not open that, read as plain RTP, begin with a payload
+header of their codec (forbidden bit clear, a single NAL unit, aggregation or
+fragmentation type; H.265 layer 0 with a temporal id). That is nearly every such packet
+for unprotected video, and about two in five H.264 or almost no H.265 packets for
+encrypted video (another key or another SRTP profile): the count tells unprotected from
+encrypted video, not one key from another. Each drop reason is logged once per call with
+the packet's payload type and size; closing the live view logs the counts on one INFO line
+naming the station and the camera's channel, and `Station.stats().rtc_live_call` holds the
+newest call's counts with its camera's channel, one whose live open failed after its
+connection came up included (library rules).
 
 **The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
 station's logged-in signaling client (with the [server failover](#server-failover)), its
@@ -451,19 +468,20 @@ and IV), checked before ICE gathers (a key or IV the in-frame layer cannot take 
 `ProtocolError` with no candidate sent). The call takes its key with the answer, as the
 eufy app does **[app]**: a device INFO changes neither, also one that carries `sdp`,
 `crypto_key` or `crypto_iv` (one DEBUG line per 5 minutes per station names those fields).
-ICE runs as the controlled side,
-candidates going both ways as INFO `{"candidate": ...}` (at most 16 of the device's
-taken), within 20 s or `DeviceTimeoutError`. A refusal, an answer that does not decode or
-ICE that does not connect hangs the call up and closes the connection before the error is
-raised. `MediaCall.stream` is the live view (`rtc/live_stream.py` `RtcLiveStream`), with
-the surface of a P2P live stream: iterate it for `MediaFrame`s from the first keyframe on;
-RTCP packets go to the caller's command channel; `aclose` (or leaving `async with`) runs
-the caller's live stop, then hangs the call up and closes the connection, once, a failed
-stop logged rather than raised. It raises `DeviceTimeoutError` when no media arrives
-within 20 s, `ProtocolError` when media arrives but no keyframe decodes in that time,
-`CommunicationError` when the connection is lost or the device hangs up (after the frames
-already queued), and ends after 10 s without a frame; a reader that lets 250 frames pile
-up loses video to the next keyframe. No media has been received from a device yet.
+ICE runs as the controlled side, candidates going both ways as INFO `{"candidate": ...}`
+(at most 16 of the device's taken), within 20 s or `DeviceTimeoutError`. A refusal, an
+answer that does not decode or ICE that does not connect hangs the call up and closes the
+connection before the error is raised. `MediaCall.stream` is the live view
+(`rtc/live_stream.py` `RtcLiveStream`), with the surface of a P2P live stream: iterate it
+for `MediaFrame`s from the first keyframe on; RTCP packets go to the caller's command
+channel; `aclose` (or leaving `async with`) runs the caller's live stop, then hangs the
+call up and closes the connection, once, a failed stop logged rather than raised. It
+raises `DeviceTimeoutError` when no media (a packet of payload type 97, 99, 111 or 125;
+the stream heartbeat is none) arrives within 20 s, `ProtocolError` when media arrives but
+no keyframe decodes in that time, `CommunicationError` when the connection is lost or the
+device hangs up (after the frames already queued), and ends after 10 s without a frame; a
+reader that lets 250 frames pile up loses video to the next keyframe. No media has been
+received from a device yet.
 
 ## Live view **[app]**
 
@@ -677,10 +695,29 @@ link plays for PPPP) for a station the eufy app reaches only over WebRTC **[app]
 station session above it (requests, replies, parameters, history, events, the
 supervisor) is the same as over P2P; only the link differs:
 
-- **connect**: starts the `RtcSession` and waits for its data channel; while the
-  session is reconnecting by itself, waits for that (at most 60 s, a library bound). The
-  command identity (the station owner's account id and the user name the commands
-  carry) comes from the cloud, as for P2P; no P2P keys are loaded.
+- **connect**: starts the `RtcSession` and waits for its data channel; while the session
+  is reconnecting by itself, waits for that (at most 60 s, a library bound). The command
+  identity (the station owner's account id and the user name the commands carry) comes
+  from the cloud, as for P2P; no P2P keys are loaded. The station's P2P id is taken as
+  given (the eufy app's WebRTC path passes it on as a string; the P2P form check of
+  [p2p-transport.md](p2p-transport.md) does not apply).
+- **lifetime**: the eufy app holds no WebRTC link while it is in the background. After a
+  command it keeps a device's link alive for a window only on the products of its
+  keep-alive list (`devices.app_models.APP_PERIOD_PING`; among the WebRTC stations the
+  T8172, T8172E, T8174, T8180, T8217, T8404, T8532, T85M1 and T8L60): the model's declared
+  `p2p_ping_timeout` (60 s on the T8174, T8180, T8532 and T85M1), else 300 s, the app's
+  default. The link of any other product it lets drop after the command **[app]**. A
+  station the library holds (the T9000, T8N00, T7000, T8040 and a mains T8404) keeps its
+  link up and the session reconnects by itself. A battery camera or doorbell on its own
+  (by the rule of a P2P station: `reached_on_demand`, `Station.connects_on_demand`) and a
+  lock on its own (the T8532 and T85M1) are reached on demand: the link comes up for an
+  operation and closes after the model's window idle
+  (`devices.model_settings.keepalive_window`); on a product off the keep-alive list (the
+  T8170, T8215, T8223 and T8224) it closes at the session's first idle check after the
+  operation (within 5 s). An operation lasts until its answer has come, also one the
+  session waits for outside the command lock (a still, a recipe's notify, an alarm frame);
+  such a wait that ends without its answer counts the idle time from its send. A lost
+  connection stays down until the next operation instead of reconnecting by itself.
 - **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
   subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
   [Command encryption](#command-encryption) says; a command without a body goes clear.

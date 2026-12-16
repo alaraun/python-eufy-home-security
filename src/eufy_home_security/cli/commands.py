@@ -53,6 +53,8 @@ if TYPE_CHECKING:
     from ..station import Station
 
 LOGIN_CHALLENGE_ROUNDS = 3
+NEW_CAPTCHA_PICTURE = "?"
+"""The captcha prompt's answer that fetches a new picture instead (no login)."""
 _MQTT_CONNECT_WAIT = 30.0
 """Seconds ``mqtt --connect`` waits for the broker connection."""
 MAX_DEVICE_CHANNEL = 50
@@ -282,7 +284,7 @@ async def cmd_login(ctx: Context) -> int:
                     raise UsageError(
                         f"gave up after {LOGIN_CHALLENGE_ROUNDS} login challenges"
                     ) from None
-                answer = await _answer_challenge(ctx, challenge)
+                answer = await _answer_challenge(ctx, eufy, challenge)
         await eufy.async_discover()
         # Setup time is when the user can still fix the network: say what it needs.
         paths = await eufy.async_probe_lan()
@@ -293,18 +295,25 @@ async def cmd_login(ctx: Context) -> int:
     return 0
 
 
-async def _answer_challenge(ctx: Context, challenge: LoginChallengeError) -> dict[str, str]:
+async def _answer_challenge(
+    ctx: Context, eufy: EufySecurity, challenge: LoginChallengeError
+) -> dict[str, str]:
     if challenge.kind == "verify_code":
         code = await ctx.ask("eufy e-mailed a verification code; enter it: ")
         return {"verify_code": code, "login_id": challenge.login_id}
     if challenge.kind == "captcha":
-        path = await asyncio.to_thread(_write_captcha, challenge.captcha_image)
-        print(f"Captcha image written to {path}")
-        return {
-            "captcha_id": challenge.captcha_id,
-            "captcha_answer": await ctx.ask("Characters shown in the captcha: "),
-            "login_id": challenge.login_id,
-        }
+        captcha_id, image = challenge.captcha_id, challenge.captcha_image
+        while True:
+            path = await asyncio.to_thread(_write_captcha, image)
+            print(f"Captcha image written to {path}")
+            answer = await ctx.ask(
+                f"Characters shown in the captcha ({NEW_CAPTCHA_PICTURE} for a new picture): "
+            )
+            if answer != NEW_CAPTCHA_PICTURE:
+                break
+            new = await eufy.async_new_captcha(login_id=challenge.login_id or None)
+            captcha_id, image = new.captcha_id, new.captcha_image
+        return {"captcha_id": captcha_id, "captcha_answer": answer, "login_id": challenge.login_id}
     raise challenge
 
 

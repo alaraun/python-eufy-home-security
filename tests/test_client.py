@@ -25,7 +25,7 @@ from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud import crypto
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi, HttpSession, _SessionExpiredError
 from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY, CloudCode
-from eufy_home_security.cloud.models import CloudDevice, CloudInvite
+from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptcha
 from eufy_home_security.cloud.status import DeviceListSource, LoginNeed
 from eufy_home_security.devices.capabilities import Capability
 from eufy_home_security.devices.lock_routes import LockForm
@@ -319,6 +319,30 @@ async def test_discover_groups_devices_under_their_station() -> None:
         }
     ]
     assert store.data is not None  # the cache was persisted on close
+
+
+async def test_a_new_captcha_is_asked_of_the_cloud_without_a_login() -> None:
+    class CaptchaCloud(StubCloud):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.pictures: list[str | None] = []
+
+        async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+            self.pictures.append(login_id)
+            return LoginCaptcha(captcha_id="cap-2", captcha_image="data:,", region="eu")
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(
+            http,
+            SYNTHETIC.email,
+            "pw",
+            store=MemoryStore(),
+            _cloud_factory=cloud_factory(CaptchaCloud),
+        )
+        new = await eufy.async_new_captcha(login_id="lid-7")
+        await eufy.async_close()
+    assert isinstance(eufy.cloud, CaptchaCloud)
+    assert (new.captcha_id, eufy.cloud.pictures, eufy.cloud.logins) == ("cap-2", ["lid-7"], [])
 
 
 NEW_CAMERA_SN = "T8160P2000067891"
@@ -660,6 +684,29 @@ async def test_discover_skips_and_lists_devices_it_cannot_build(
     assert LONG_DID not in caplog.text
     assert "skipping device empty:" in skipped[0].getMessage()
     assert all(ODD_CAMERA_SN not in r.getMessage() for r in skipped)  # redacted
+
+
+S4_SN = "T8172P5000000001"  # a standalone camera the eufy app reaches only over WebRTC
+
+
+@pytest.mark.parametrize("reason", [None, "rtc_unavailable", "webrtc_only"])
+def test_a_webrtc_only_station_is_never_skipped_for_its_p2p_id(reason: str | None) -> None:
+    """A station reached only over WebRTC keeps a P2P id local P2P refuses: it is built,
+    or skipped for its WebRTC reason, never as ``bad_did``; a P2P station with such an id
+    still is."""
+    s4 = CloudDevice(device_sn=S4_SN, device_type=104, name="S4", p2p_did=LONG_DID)
+    homebase = CloudDevice(
+        device_sn=LONG_DID_STATION_SN, device_type=18, name="Far", p2p_did=LONG_DID
+    )
+    stations, _, skipped, _ = client_module._group(
+        [s4, homebase], lambda _: cast(Any, reason), (), log=False
+    )
+    expected = [] if reason is None else [(redact_serial(S4_SN), reason)]
+    assert [(s.device_sn_redacted, s.reason) for s in skipped] == [
+        *expected,
+        (redact_serial(LONG_DID_STATION_SN), "bad_did"),
+    ]
+    assert [d.device_sn for d in stations] == ([S4_SN] if reason is None else [])
 
 
 WIFI_LOCK_SN = "T85L0P2000000001"
@@ -3035,6 +3082,218 @@ async def test_stations_are_included_locally_remotely_or_not_at_all() -> None:
     received = [e.station_sn for e in events if isinstance(e, SecurityEvent)]
     # The left-out station's push is dropped; an unknown serial (a stale list) is not.
     assert received == [SYNTHETIC.station_sn, "T8030P2000099999"]
+
+
+async def test_station_selection_leaves_out_a_standalone_station(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    disabled = "T8170P0000000001"
+    enabled = "T8170P0000000002"
+    cloud = FakeCloud(
+        devices=[
+            station_device(),
+            camera_device(),
+            standalone_device(disabled),
+            standalone_device(enabled),
+        ]
+    )
+    claims = StationClaims()
+    started: list[str] = []
+
+    async def start(station: Station) -> None:
+        started.append(station.serial)
+
+    monkeypatch.setattr(Station, "async_start", start)
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            cloud,
+            claims=claims,
+            stations=lambda device: (
+                None if device.is_standalone and device.device_sn == disabled else Reach.LOCAL
+            ),
+        )
+        try:
+            await eufy.async_discover()
+
+            assert set(eufy.stations) == {
+                SYNTHETIC.station_sn,
+                enabled,
+            }
+            assert disabled in eufy.listed_devices
+            assert disabled not in eufy.remote_stations
+            assert claims.holder(disabled) is None
+
+            assert [d.device_sn for d in eufy.stations[SYNTHETIC.station_sn].sub_devices] == [
+                SYNTHETIC.camera_sn
+            ]
+
+            # New stations remain discoverable.
+            cloud.devices.append(garage_device())
+            await eufy.async_discover(refresh=True)
+
+            assert OTHER_STATION_SN in eufy.stations
+            assert disabled not in eufy.stations
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+
+            assert await eufy.async_start() == {}
+
+            assert set(started) == {
+                SYNTHETIC.station_sn,
+                enabled,
+                OTHER_STATION_SN,
+            }
+
+            push = StubPush.instances[-1]
+            for serial in (disabled, enabled):
+                push.callback(
+                    SecurityEvent(
+                        source=EventSource.CLOUD,
+                        station_sn=serial,
+                    )
+                )
+
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == [
+                enabled
+            ]
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize("reach", [Reach.LOCAL, Reach.REMOTE])
+async def test_station_selection_callable_selects_reach(
+    reach: Reach,
+) -> None:
+    claims = StationClaims()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(
+            http,
+            claims=claims,
+            stations=lambda device: reach if device.device_sn == SYNTHETIC.station_sn else None,
+        )
+        try:
+            await eufy.async_discover()
+            assert set(eufy.stations) == ({SYNTHETIC.station_sn} if reach is Reach.LOCAL else set())
+            assert set(eufy.remote_stations) == (
+                {SYNTHETIC.station_sn} if reach is Reach.REMOTE else set()
+            )
+            assert OTHER_STATION_SN in eufy.listed_devices
+            assert claims.holder(OTHER_STATION_SN) is None
+            assert claims.holder(SYNTHETIC.station_sn) == SYNTHETIC.email
+        finally:
+            await eufy.async_close()
+
+
+async def test_station_selection_leaves_out_a_homebase_and_its_camera() -> None:
+    claims = StationClaims()
+    seen: list[str] = []
+
+    def select(device: CloudDevice) -> Reach | None:
+        seen.append(device.device_sn)
+        return None if device.device_sn == SYNTHETIC.station_sn else Reach.LOCAL
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, claims=claims, stations=select)
+        try:
+            await eufy.async_discover()
+            assert set(seen) == {SYNTHETIC.station_sn, OTHER_STATION_SN}
+            assert len(seen) == 2
+            assert set(eufy.stations) == {OTHER_STATION_SN}
+            assert eufy.remote_stations == {}
+            assert SYNTHETIC.station_sn in eufy.listed_devices
+            assert SYNTHETIC.camera_sn in eufy.listed_devices
+            assert eufy.station_for(SYNTHETIC.camera_sn) is None
+            assert claims.holder(SYNTHETIC.station_sn) is None
+            assert claims.holder(OTHER_STATION_SN) == SYNTHETIC.email
+            unserved = served_by(eufy)
+            assert unserved[SYNTHETIC.station_sn] == "none"
+            assert unserved[SYNTHETIC.camera_sn] == "none"
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+            await eufy.async_start(p2p=False)
+            push = StubPush.instances[-1]
+            for serial in (SYNTHETIC.station_sn, OTHER_STATION_SN):
+                push.callback(SecurityEvent(source=EventSource.CLOUD, station_sn=serial))
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == [
+                OTHER_STATION_SN
+            ]
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize(
+    ("initial", "changed"),
+    [
+        (Reach.LOCAL, None),
+        (Reach.LOCAL, Reach.REMOTE),
+        (Reach.REMOTE, Reach.LOCAL),
+        (Reach.REMOTE, None),
+        (None, Reach.LOCAL),
+        (None, Reach.REMOTE),
+    ],
+)
+async def test_station_selection_keeps_first_answer_per_serial(
+    initial: Reach | None,
+    changed: Reach | None,
+) -> None:
+    claims = StationClaims()
+    selection = [initial]
+    calls: list[str] = []
+
+    def select(device: CloudDevice) -> Reach | None:
+        calls.append(device.device_sn)
+        return selection[0] if device.device_sn == SYNTHETIC.station_sn else None
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, claims=claims, stations=select)
+        try:
+            await eufy.async_discover()
+            local_before = eufy.stations.get(SYNTHETIC.station_sn)
+            remote_before = eufy.remote_stations.get(SYNTHETIC.station_sn)
+            assert (local_before is not None) == (initial is Reach.LOCAL)
+            assert (remote_before is not None) == (initial is Reach.REMOTE)
+
+            selection[0] = changed
+            await eufy.async_discover(refresh=True)
+            assert eufy.stations.get(SYNTHETIC.station_sn) is local_before
+            assert eufy.remote_stations.get(SYNTHETIC.station_sn) is remote_before
+            assert claims.holder(SYNTHETIC.station_sn) == (
+                SYNTHETIC.email if initial is not None else None
+            )
+            assert SYNTHETIC.station_sn in eufy.listed_devices
+            assert calls.count(SYNTHETIC.station_sn) == 1
+            assert calls.count(OTHER_STATION_SN) == 1
+
+            events: list[Event] = []
+            eufy.subscribe(events.append)
+            await eufy.async_start(p2p=False)
+            push = StubPush.instances[-1]
+            push.callback(SecurityEvent(source=EventSource.CLOUD, station_sn=SYNTHETIC.station_sn))
+            assert [event.station_sn for event in events if isinstance(event, SecurityEvent)] == (
+                [SYNTHETIC.station_sn] if initial is not None else []
+            )
+        finally:
+            await eufy.async_close()
+
+
+async def test_station_selection_exception_propagates_from_discovery() -> None:
+    def select(device: CloudDevice) -> Reach | None:
+        raise ValueError("selection failed")
+
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, stations=select)
+        try:
+            with pytest.raises(ValueError, match="selection failed"):
+                await eufy.async_discover()
+            assert SYNTHETIC.station_sn in eufy.listed_devices
+            assert eufy.stations == {}
+            assert eufy.remote_stations == {}
+        finally:
+            await eufy.async_close()
 
 
 async def test_station_choices_offer_every_station_with_its_reach(
@@ -6170,6 +6429,56 @@ async def test_a_webrtc_only_station_gets_no_live_call_opener(
         finally:
             await eufy.async_close()
     assert built._rtc_live is None
+
+
+async def test_a_webrtc_only_standalone_camera_is_built_on_a_p2p_id_local_p2p_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The station's WebRTC link takes the listed P2P id as given: a standalone camera the
+    eufy app reaches only over WebRTC is built over it whatever form its id has."""
+    from eufy_home_security.rtc.link import RtcLink  # noqa: PLC0415
+
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    s4 = station_device(S4_SN, did=LONG_DID, name="S4") | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[s4]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            built = eufy.stations[S4_SN]
+        finally:
+            await eufy.async_close()
+    assert eufy.skipped_devices == ()
+    assert isinstance(built.session._link, RtcLink)
+
+
+@pytest.mark.parametrize(
+    ("sn", "on_demand", "idle_close"),
+    [
+        ("T8174P5000000001", True, 60.0),  # battery: its declared keep-alive window
+        ("T8172P5000000001", True, 300.0),  # battery, no window declared: the app's default
+        ("T8215P5000000001", True, 0.0),  # battery, off the app's keep-alive list
+        ("T8532P5000000001", True, 60.0),  # a lock
+        ("T8404P5000000001", False, None),  # mains: held, as a mains P2P station is
+        ("T8170P2000000001", True, 120.0),  # a P2P station (7th character 2): P2P idle close
+    ],
+)
+async def test_a_webrtc_only_station_is_reached_on_demand_as_a_p2p_station_is(
+    monkeypatch: pytest.MonkeyPatch, sn: str, on_demand: bool, idle_close: float | None
+) -> None:
+    """A standalone device the eufy app reaches only over WebRTC is reached on demand by
+    the rule a P2P station is (the battery-device flag, the app's list) or as a lock, and
+    its link closes after the model's keep-alive window (none off the app's list)."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[station_device(sn) | RTC_INPUTS]), rtc=True)
+        try:
+            await eufy.async_discover(refresh=True)
+            session = eufy.stations[sn].session
+        finally:
+            await eufy.async_close()
+    assert session.on_demand is on_demand
+    if idle_close is not None:
+        assert session._idle_close == idle_close
 
 
 async def test_the_live_call_opener_takes_the_clients_rtc_options(

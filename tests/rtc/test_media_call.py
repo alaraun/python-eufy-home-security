@@ -165,6 +165,19 @@ async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
     assert client.closed
 
 
+async def test_the_live_view_logs_its_end_under_the_stations_log_name_and_channel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
+        async with asyncio.timeout(5):
+            call = await open_call(signaling, client, log_name="T8030***0001")
+            await call.stream().aclose()
+    (line,) = [r.getMessage() for r in caplog.records if "RTC live call" in r.getMessage()]
+    assert line.startswith("T8030***0001: RTC live call on channel 3 ended: ")
+
+
 async def test_a_clear_call_needs_no_key() -> None:
     signaling = StubSignaling(offer())
     client, device = pair()

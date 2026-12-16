@@ -343,14 +343,17 @@ reads it as the eufy app does:
   (`MEDIA_STOP_RECEIPT_WAIT`, [media.md](media.md)) awaits none after that, so the next
   result of its type goes to the next send. Frames of another type, on another channel
   or with no send waiting are decoded as usual.
-- A payload of 4 to 132 bytes carries the result: an `int32le` code in **clear** at
+- A payload of up to 132 bytes carries the result: an `int32le` code in **clear** at
   bytes 0..3. Nothing is decrypted: the encryption type (subheader byte 3) and the bytes
-  after the code are ignored. A longer or shorter payload is no result.
+  after the code are ignored. An empty payload (a header alone) is code 0, as the app
+  reads it. A 1- to 3-byte payload gives the code's low bytes; the app leaves the high
+  bytes undefined, the library takes them as 0. A longer payload is no result here; the
+  app fails the command with the length as its code.
 - Code 0 is done (for a recipe without a notify answer, the app's final result);
   −108 and −103 raise `CommandUnsupportedError`, −104 `AccountRejectedError`, any other
   non-zero code `CommandRejectedError`.
-  The app retries codes 1 to 20 for up to 10 s; the library raises at once (a station
-  call may retry, as a preset go-to on a busy camera does).
+  A result of 1 to 20 (busy) sends the command once more, at once, if it came within
+  10 s of the command's start; the second answer is final, as in the eufy app.
 - A result is never JSON: it is counted in `SessionStats.receipts_by_code`, never in
   `dropped_undecodable`, and logged at DEBUG as
   `result 0x06a4 ch0 enc1 len 132: code 0 TAKEN, tail nonzero` (frame type, channel,
@@ -360,7 +363,8 @@ The same rule reads an ECB scalar result. A HomeBase 3 answers with the code and
 bytes, a T8170 with 32 zero bytes; a standalone T8414-class camera sends 132 bytes whose
 last 128 are not zero (reporter log). The end-of-playback frame (`0x0402`) is no result:
 it is decoded like station state, under the key its encryption type names (0 clear, 2 the
-session key, any other the static key). A GCM session takes only GCM-tagged clear receipts
+session key, any other the static key). A GCM session takes a GCM-tagged channel-0 frame of
+up to 132 bytes as a receipt and reads it the same way
 ([commands.md](commands.md#command-receipt-verified)).
 
 A result in clear proves nothing about its origin: a forged one can fail a command with

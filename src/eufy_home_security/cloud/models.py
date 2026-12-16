@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
@@ -41,6 +42,25 @@ CAMERA_INFO_PARAM: Final = next(k for k, v in APK_COMMAND_TYPES.items() if v == 
 """The parameter whose value the app reads as the device's ability (bit 0x80: a version-8
 CONN_INIT and an ECC media key); a hint only, the CONN_INIT version byte decides the
 session."""
+
+
+MEMBER_TYPE_OWN_KEY: Final = 2
+"""``member.member_type`` of a record under which the account names its own user id."""
+
+
+class UserIdSource(StrEnum):
+    """Why :meth:`CloudDevice.user_id_choice` took the id it did (log text)."""
+
+    ADMIN = "member.admin_user_id"
+    NO_MEMBER = "own user id (no member relation)"
+    NO_ADMIN = "own user id (member record without admin_user_id)"
+    OWN_KEY = "own user id (member_type 2)"
+    OTHER_ACCOUNT = "own user id (member record not naming this account)"
+
+
+def _as_sent(value: object) -> str:
+    """A member record's id field as text, unstripped; ``""`` when absent."""
+    return "" if value is None else str(value)
 
 
 def _int_or_none(value: object) -> int | None:
@@ -413,6 +433,32 @@ class CloudDevice:
         member = self.raw.get("member")
         return isinstance(member, Mapping) and bool(member)
 
+    def user_id_choice(self, own_user_id: str | None) -> tuple[str | None, UserIdSource]:
+        """The user id the account names for this device, and why, by the eufy app's rule.
+
+        The member record's ``admin_user_id`` (the owner's id) when the record names this
+        account (``member_user_id`` equals ``own_user_id``), holds an ``admin_user_id`` and
+        its ``member_type`` is not 2; ``own_user_id`` otherwise. The record's values are
+        compared as the cloud sent them: an ``admin_user_id`` that is missing or ``""``
+        holds none, any other text (whitespace only included) is one. One rule for P2P
+        commands, the cipher fetch, the account report and lock commands.
+        """
+        member = self.raw.get("member")
+        if not self.has_member_relation or not isinstance(member, Mapping):
+            return own_user_id, UserIdSource.NO_MEMBER
+        admin = _as_sent(member.get("admin_user_id"))
+        if not admin:
+            return own_user_id, UserIdSource.NO_ADMIN
+        if _int_or_none(member.get("member_type")) == MEMBER_TYPE_OWN_KEY:
+            return own_user_id, UserIdSource.OWN_KEY
+        if not own_user_id or _as_sent(member.get("member_user_id")) != own_user_id:
+            return own_user_id, UserIdSource.OTHER_ACCOUNT
+        return admin, UserIdSource.ADMIN
+
+    def station_user_id(self, own_user_id: str | None) -> str | None:
+        """The user id :meth:`user_id_choice` picks."""
+        return self.user_id_choice(own_user_id)[0]
+
     @property
     def mac_address(self) -> str | None:
         """The device list's ``wifi_mac`` (a chime's MAC, which its doorbell's chime list
@@ -625,6 +671,19 @@ class CloudInvite:
 
 
 _ECC_KEY_BYTES: Final = 32
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LoginCaptcha:
+    """A new picture for a pending captcha challenge
+    (:meth:`~.api.EufyCloudApi.async_new_captcha`), named as on
+    :class:`~..exceptions.LoginChallengeError`: answer it with ``captcha_id`` and the
+    characters ``captcha_image`` (a data URI) shows; ``region`` is the login scope it
+    belongs to."""
+
+    captcha_id: str
+    captcha_image: str = field(repr=False)
+    region: str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

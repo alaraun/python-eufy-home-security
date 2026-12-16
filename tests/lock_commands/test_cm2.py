@@ -55,34 +55,6 @@ def _hkdf(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
     return out[:length]
 
 
-# ── who the frame names and keys with ────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("member_type", "member_user_id", "admin", "expected"),
-    [
-        (1, "me", "owner-admin-id", "owner-admin-id"),  # a shared member: the owner's admin id
-        (2, "me", "owner-admin-id", "me"),  # member type 2 keys with the account's own id
-        (1, "someone-else", "owner-admin-id", "me"),  # a record for another account
-        (1, "me", "", "me"),  # no admin id recorded
-        (None, None, None, "me"),  # no member record
-        (None, "me", "owner-admin-id", "owner-admin-id"),  # no type recorded: not type 2
-    ],
-)
-def test_key_user_id_follows_the_apps_member_rule(
-    member_type: int | None, member_user_id: str | None, admin: str | None, expected: str
-) -> None:
-    assert (
-        cm2.key_user_id(
-            account_user_id="me",
-            admin_user_id=admin,
-            member_type=member_type,
-            member_user_id=member_user_id,
-        )
-        == expected
-    )
-
-
 # ── body ─────────────────────────────────────────────────────────────────────
 
 

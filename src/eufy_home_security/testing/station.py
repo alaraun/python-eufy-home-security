@@ -93,7 +93,12 @@ from ..p2p.messages import (
     history_query_verb,
     string_command_number,
 )
-from ..p2p.mode_actions import CMD_SET_ALL_ACTION, applied_params
+from ..p2p.mode_actions import (
+    CMD_SET_ALL_ACTION,
+    MODE_TABLE_PARAMS,
+    ModeTableField,
+    applied_params,
+)
 from ..p2p.pppp import (
     MsgType,
     decode_drw,
@@ -611,7 +616,8 @@ class FakeStation:
     alarm-tone frame, as a HomeBase 2 reports such a siren."""
     reply_codes: dict[int, int] = field(default_factory=dict)
     """Command → the non-zero ``code`` its 0x0547 reply carries under :attr:`reply_to_settings`
-    (the command is then still recorded, as a station that rejects it after reading it)."""
+    (the command is then still recorded, as a station that rejects it after reading it);
+    for the arm (1224), the code of its result reply."""
     params: dict[int, dict[int, str]] = field(
         default_factory=lambda: {
             0: {1101: "87", 1142: "-52", 1217: "Front"},
@@ -637,6 +643,9 @@ class FakeStation:
     library), by ``table_name``."""
     history_queries: list[dict[str, Any]] = field(default_factory=list)
     """The inner ``payload`` of every history (10011 or 10017) query received."""
+    history_ignored: int = 0
+    """History queries (10011 or 10017) left unanswered before the next one is answered,
+    as a busy station leaves one (they are recorded in :attr:`history_queries`)."""
     local_events_up_to_cursor: bool = False
     """A 10017 page lists the rows up to its ``start_time`` cursor, not only those
     before it (which reading the station follows is unobserved on hardware)."""
@@ -706,6 +715,9 @@ class FakeStation:
     """The decrypted body of each scalar in :attr:`ecb_received`, in step."""
     mode_table_receipt_code: int = 0
     """The code a 1255 receipt carries; non-zero leaves the parameters untouched."""
+    signed_actions: bool = False
+    """Report an action mask a 1255 write sets as a signed byte where it has bit 128 and
+    fits a byte (137 as -119), as a HomeBase 2 reports one."""
     mode_table_store: dict[int, int] | None = None
     """``mode_id`` → the station param a pro-alarm station keeps that mode's table in
     (61301 Away, 61300 Home, …). With it a 1255 is stored as the base64 of its body in
@@ -750,7 +762,8 @@ class FakeStation:
     """The cipher CONN_INIT names (a HomeBase 3: 40; a T8170: 98). The fake unwraps with
     one key whatever the id; the cloud fake serves that key under any id."""
     receipt_len: int = RECEIPT_LEN
-    """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``)."""
+    """A receipt's body length (a T8170: ``STANDALONE_RECEIPT_LEN``); below 4, the code's
+    first bytes."""
     receipt_channel: int | None = None
     """Subheader byte 2 of the receipts :meth:`send_receipt` sends without its own
     ``dev_type``; None: the last request's subheader channel, as a HomeBase echoes it."""
@@ -778,8 +791,9 @@ class FakeStation:
     The code stays clear at ``payload[0:4]``; the zero bytes after it go under the key
     the type names (1 the static key, 2 the session's key; whole blocks only)."""
     answer_tail: bytes | None = None
-    """The bytes after an RSA station's result code when set, whatever the encryption
-    type (a T8414 sends 128 that are not zero)."""
+    """The bytes after a result code when set: an RSA station's, whatever the encryption
+    type (a T8414 sends 128 that are not zero), and a GCM station's receipt (a camera
+    that fills its data area)."""
     answer_conn_init: bool = True
     answer_params: bool = True
     params_cipher: int = FrameCipher.GCM
@@ -796,7 +810,8 @@ class FakeStation:
     """Commands answered with receipt -108 and nothing else, as the real station answers
     ``DOWNLOAD_CANCEL`` (1051) and the ``GET_*`` commands."""
     refused_commands: dict[int, int] = field(default_factory=dict)
-    """Command → the non-zero receipt code it is answered with, and nothing else."""
+    """Command (a command object's, or a string command's frame type) → the non-zero
+    receipt code it is answered with, applying nothing."""
     refused_scalars: dict[int, int] = field(default_factory=dict)
     """ECB scalar command → the non-zero result code it is answered with, applying nothing."""
     scalar_state_frames: bool = False
@@ -1045,7 +1060,7 @@ class FakeStation:
         (whole blocks; the rest clear)."""
         tail = self.answer_tail
         if tail is None:
-            tail = bytes(length - 4)
+            tail = bytes(max(length - 4, 0))
             if encryption != FRAME_PLAIN:
                 key = self.static_key if encryption == FRAME_STATIC_ECB else self.rsa_key
                 aligned = len(tail) // 16 * 16
@@ -1565,7 +1580,7 @@ class FakeStation:
             return
         if cmd == 1224:
             if self._arm(obj["payload"]["mode_type"]):
-                result = {"cmd": 1224, "code": 0}
+                result = {"cmd": 1224, "code": self.reply_codes.get(1224, 0)}
                 asyncio.get_running_loop().call_later(
                     self.arm_result_delay, self.send_json, FrameType.NOTIFY_PAYLOAD, result
                 )
@@ -1781,6 +1796,8 @@ class FakeStation:
         """
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
+        if self._history_unanswered():
+            return
         day = str(query.get("start_date", ""))
         start_id = int(query.get("start_id") or 0)
         rows = sorted(
@@ -1818,6 +1835,8 @@ class FakeStation:
         naming the verb, the shape a HomeBase 2 answers in (verification log)."""
         query = inner.get("payload") or {}
         self.history_queries.append(dict(query))
+        if self._history_unanswered():
+            return
         day = str(query.get("start_date", ""))
         cursor = str(query.get("start_time") or "0")
         devices = query.get("device_info")
@@ -1854,6 +1873,13 @@ class FakeStation:
                 "transaction": inner.get("transaction"),
             },
         )
+
+    def _history_unanswered(self) -> bool:
+        """Whether this history query is left unanswered (:attr:`history_ignored`)."""
+        if self.history_ignored <= 0:
+            return False
+        self.history_ignored -= 1
+        return True
 
     def _answer_event_count(self, inner: dict[str, Any]) -> None:
         """An event-count reply (10013): one item per device of :attr:`event_summaries`,
@@ -1907,8 +1933,17 @@ class FakeStation:
         elif code == 0 and self.apply_settings:
             for channel, values in applied_params(obj).items():
                 block = self.params.setdefault(channel, {})
-                block.update({param: str(value) for param, value in values.items()})
+                block.update(
+                    {param: self._reported(param, value) for param, value in values.items()}
+                )
         self.send_receipt(CMD_SET_ALL_ACTION, code)
+
+    def _reported(self, param: int, value: int) -> str:
+        """``value`` as the station reports a 1255 write's ``param`` (:attr:`signed_actions`)."""
+        action = MODE_TABLE_PARAMS.get(param, (None, None))[1] is ModeTableField.ACTION
+        if self.signed_actions and action and 128 <= value < 256:
+            value -= 256
+        return str(value)
 
     def _on_config_frame(self, ftype: int, obj: dict[str, Any], plain: bytes) -> None:
         """As the app's mode-list and schedule writes are answered: a receipt of the
@@ -1937,6 +1972,7 @@ class FakeStation:
         self.string_commands_received.append((ftype, channel, value))
         self.string_numbers.append(string_command_number(plain))
         code = 0 if account == self.account_id else RESULT_INVALID_ACCOUNT
+        code = self.refused_commands.get(ftype, code)
         if code == 0 and self.apply_settings:
             self.params.setdefault(channel, {})[ftype] = value
         self.send_receipt(ftype, code)
@@ -2447,8 +2483,8 @@ class FakeStation:
     def send_receipt(
         self, ftype: int, code: int, *, dev_type: int | None = None, delay: float = 0.0
     ) -> None:
-        """A command receipt on channel 0: the request's frame type, ``int32le code`` + zeros,
-        GCM-tagged clear (an RSA session: :meth:`_result_body` under
+        """A command receipt on channel 0: the request's frame type, ``int32le code`` +
+        :attr:`answer_tail` or zeros, GCM-tagged clear (an RSA session: :meth:`_result_body` under
         :attr:`answer_encryption`, clear by default). Subheader byte 2 is ``dev_type``,
         else :attr:`receipt_channel`, else the last request's subheader channel, as a
         HomeBase 3 echoes it."""
@@ -2456,12 +2492,14 @@ class FakeStation:
             dev_type = (
                 self._request_channel if self.receipt_channel is None else self.receipt_channel
             )
-        body = struct.pack("<i", code) + bytes(self.receipt_len - 4)
+        tail = bytes(max(self.receipt_len - 4, 0)) if self.answer_tail is None else self.answer_tail
+        body = struct.pack("<i", code) + tail
         cipher, encryption = FrameCipher.GCM, FRAME_PLAIN
         if self.rsa_session:
             if self.answer_encryption is not None:
                 cipher, encryption = FrameCipher.ECB, self.answer_encryption
             body = self._result_body(code, self.receipt_len, encryption)
+        body = body[: self.receipt_len]  # a shorter receipt: the code's first bytes
         subheader = bytes([cipher, 0, dev_type, encryption, 1, 0])
         if delay > 0:
             asyncio.get_running_loop().call_later(

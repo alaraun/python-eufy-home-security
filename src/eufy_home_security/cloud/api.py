@@ -76,6 +76,7 @@ from .models import (
     CloudHouse,
     CloudInvite,
     FirmwareUpdate,
+    LoginCaptcha,
     LoginCountry,
     MqttCertificate,
     parse_faces,
@@ -375,7 +376,12 @@ _CHALLENGES_KEY: Final = "challenges"
 
 _PENDING_KEY: Final = "pending_logins"
 """``cloud.pending_logins``: per scope, the :class:`_PendingLogin` a verify-code answer
-is sent inside (:meth:`_PendingLogin.to_cache`)."""
+is sent inside (:meth:`_PendingLogin.to_cache`), or the key identity a captcha answer is
+sent under (``kind`` :data:`_CAPTCHA_KIND`, :meth:`EufyCloudApi._keep_captcha`)."""
+
+_CAPTCHA_KIND: Final = "captcha"
+"""The ``kind`` of a ``cloud.pending_logins`` entry that keeps a captcha challenge's key
+identity; an entry without one is a verify-code :class:`_PendingLogin`."""
 
 _LOOKUP_TRANSIENT: Final = (CommunicationError, RateLimitedError)
 """Failures of a country lookup that leave the answer open: asked again later."""
@@ -791,7 +797,9 @@ class EufyCloudApi:
         Raises :class:`LoginChallengeError` when the account needs an e-mailed code
         or a captcha — re-call with the answer (``login_id`` is sent only when given);
         a code answer goes inside the scope's pending login while one is kept
-        (:class:`LoginVerificationError` when the cloud refuses it); the
+        (:class:`LoginVerificationError` when the cloud refuses it), a captcha answer
+        under the key identity its picture was fetched under (:meth:`async_new_captcha`
+        fetches another picture without a login); the
         answer goes to the scope that asked (the challenge's ``region``, kept in the
         cache, so a new instance answers there too) and the other scopes follow, each
         of which may ask in turn —
@@ -892,6 +900,47 @@ class EufyCloudApi:
             self._reset_key_refresh(None)
             self._release_replaced(take_over)
             await self._cache.async_save()
+
+    async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+        """A new picture for the pending captcha challenge, without a login.
+
+        Fetched under the key identity the challenge's captcha came under (the same
+        identity the answer is sent under), as tapping the picture in the app fetches
+        one; for the scope an answer goes to (``login_id`` as in :meth:`async_login`).
+        Without a kept identity (lapsed, forgotten, or no challenge raised) the fetch
+        runs under a new key exchange, which is kept for the answer instead, and so
+        after a re-key answer to the kept one; a second re-key answer raises
+        :class:`KeyExchangeRefusedError`. Sends no login and no account check and counts
+        nothing in the login budget. A cloud or network failure raises as on any call.
+        While the scope keeps a verification code's pending login, nothing is fetched and
+        that challenge is raised again (:class:`LoginChallengeError`, ``kind``
+        ``verify_code``, ``code_requested`` False: no code asked for): the code answer
+        still goes inside it.
+        """
+        async with self._login_lock:
+            region = self._challenge_scope(login_id) or self.region
+            if self._pending_login(region) is not None:
+                _LOGGER.info("%s waits for its e-mailed code; no captcha fetched", region)
+                raise LoginChallengeError("verify_code", login_id=login_id or "", region=region)
+            identity = self._kept_captcha(region)
+            if identity is None:
+                _LOGGER.info(
+                    "%s has no captcha challenge kept; fetching a captcha under a new key identity",
+                    region,
+                )
+                identity = await self._login_identity(region)
+            await self._keep_captcha(identity)
+            try:
+                cid, image = await self._fetch_captcha(identity)
+            except _RekeyRequiredError as err:
+                _LOGGER.info("%s captcha fetch needs a new key identity (%s)", region, err)
+                identity = await self._login_identity(region)
+                await self._keep_captcha(identity)
+                try:
+                    cid, image = await self._fetch_captcha(identity)
+                except _RekeyRequiredError as again:
+                    raise again.refused() from again
+        return LoginCaptcha(captcha_id=cid, captcha_image=image, region=region)
 
     def _take_over_or_raise_if_replaced(self, take_over: bool) -> None:
         """Refuse while the session-replaced latch is set, unless this is a take-over.
@@ -1346,7 +1395,10 @@ class EufyCloudApi:
         A ``verify_code`` answer is sent inside the scope's kept pending login
         (:meth:`_pending_login`: no key exchange, no ``ab`` fallback), else as a new
         login; a credential, HTTP 401 or re-key refusal of it raises
-        :class:`LoginVerificationError` and keeps the cached password.
+        :class:`LoginVerificationError` and keeps the cached password. A captcha answer
+        is sent under the key identity the scope's captcha was fetched under
+        (:meth:`_kept_captcha`: no key exchange), else as a new login; a re-key answer
+        to it drops that identity.
         Every login, the answer included, first sends the account check
         (:meth:`_check_account`), whose answer decides whether the password or its
         SHA-256 is wrapped and whose refusal stops the login.
@@ -1361,11 +1413,17 @@ class EufyCloudApi:
         wanted = self.login_ab(region)
         self._log_login_start(region, password, source, wanted)
         pending = self._pending_login(region) if verify_code else None
-        if pending is None:
-            identity = await self._login_identity(region, answering=bool(verify_code))
-            ab = self._settled_ab(region, wanted)
-        else:
+        captcha = bool(captcha_id and captcha_answer)
+        kept = self._kept_captcha(region) if captcha else None
+        if pending is not None:
             identity, ab = pending.identity, pending.ab
+        elif kept is not None:
+            _LOGGER.info("%s answering the captcha under the challenge's key identity", region)
+            identity, ab = kept, self._settled_ab(region, wanted)
+        else:
+            missing = "pending login" if verify_code else "captcha challenge" if captcha else ""
+            identity = await self._login_identity(region, missing=missing)
+            ab = self._settled_ab(region, wanted)
         try:
             hashed = await self._check_account(region, identity, ab, interactive=interactive)
             if pending is not None:
@@ -1391,6 +1449,8 @@ class EufyCloudApi:
         except LoginChallengeError:
             raise  # the account check asked for a code or a captcha: nothing was refused
         except (AuthenticationError, _RekeyRequiredError) as err:
+            if kept is not None and isinstance(err, _RekeyRequiredError):
+                await self._drop_kept_captcha(region)
             await self._handle_login_refusal(region, err, password, answering=bool(verify_code))
             raise
         await self._raise_if_login_challenged(
@@ -1462,10 +1522,11 @@ class EufyCloudApi:
         _LOGGER.info("%s answering the verification code inside the pending login", region)
         return request
 
-    async def _login_identity(self, region: str, *, answering: bool) -> _Identity:
-        """The key-exchange identity a new login to ``region`` is sent under."""
-        if answering:
-            _LOGGER.info("%s has no pending login kept; answering with a new login", region)
+    async def _login_identity(self, region: str, *, missing: str = "") -> _Identity:
+        """The key-exchange identity a new login to ``region`` is sent under; ``missing``
+        names the kept challenge context a challenge answer found none of."""
+        if missing:
+            _LOGGER.info("%s has no %s kept; answering with a new login", region, missing)
         return await self._key_exchange(
             self._host("openapi", region),
             const.KEY_EXCHANGE_PATH,
@@ -1988,8 +2049,12 @@ class EufyCloudApi:
     async def _raise_captcha_challenge(
         self, identity: _Identity, code: int, login_id: str, *, request: bool = True
     ) -> None:
-        """Fetch a captcha (only with ``request``), then raise the challenge."""
-        cid, image = await self._fetch_captcha(identity) if request else ("", "")
+        """Keep ``identity`` for the answer and fetch a captcha under it (only with
+        ``request``), then raise the challenge."""
+        cid, image = "", ""
+        if request:
+            await self._keep_captcha(identity)
+            cid, image = await self._fetch_captcha(identity)
         raise LoginChallengeError(
             "captcha",
             login_id=login_id,
@@ -2013,6 +2078,52 @@ class EufyCloudApi:
         image = item if item.startswith("data:") else f"data:image/png;base64,{item}"
         _LOGGER.debug("fetched captcha %s (%d-char image)", cid, len(image))
         return cid, image
+
+    def _kept_captcha(self, region: str) -> _Identity | None:
+        """The key identity ``region``'s captcha challenge was fetched under while it has
+        not lapsed, else None."""
+        entries = self._cache.section("cloud").get(_PENDING_KEY)
+        entry = entries.get(region) if isinstance(entries, dict) else None
+        if not isinstance(entry, Mapping) or entry.get("kind") != _CAPTCHA_KIND:
+            return None
+        key_ident, shared_key = entry.get("key_ident"), entry.get("shared_key")
+        expires_at = entry.get("expires_at")
+        texts_ok = all(isinstance(text, str) and text for text in (key_ident, shared_key))
+        if not texts_ok or not isinstance(expires_at, (int, float)):
+            return None
+        if expires_at <= time.time():
+            return None
+        return _Identity(key_ident=str(key_ident), shared_key=str(shared_key), region=region)
+
+    async def _keep_captcha(self, identity: _Identity) -> None:
+        """Keep the key identity a captcha is fetched under as its scope's challenge
+        context, for :data:`~.const.PENDING_LOGIN_TTL_SECONDS`: the answer is sent under
+        it, as the app sends the fetch and the answer under one identity."""
+        entries = self._cache.section("cloud").setdefault(_PENDING_KEY, {})
+        entries[identity.region] = {
+            "kind": _CAPTCHA_KIND,
+            "key_ident": identity.key_ident,
+            "shared_key": identity.shared_key,
+            "expires_at": time.time() + const.PENDING_LOGIN_TTL_SECONDS,
+        }
+        await self._cache.async_save()
+        _LOGGER.debug(
+            "%s captcha challenge kept: key_ident %s",
+            identity.region,
+            Identifier(identity.key_ident),
+        )
+
+    async def _drop_kept_captcha(self, region: str) -> None:
+        """Forget ``region``'s kept captcha identity (the gateway no longer knows it);
+        the challenge's scope stays the one an answer goes to."""
+        _LOGGER.info(
+            "the %s cloud no longer knows the captcha challenge's key identity; "
+            "the next answer is a new login",
+            region,
+        )
+        if isinstance(entries := self._cache.section("cloud").get(_PENDING_KEY), dict):
+            entries.pop(region, None)
+        await self._cache.async_save()
 
     @staticmethod
     def _extract_login_id(resp: Mapping[str, Any], data: object) -> str:
@@ -2595,10 +2706,11 @@ class EufyCloudApi:
         ]
 
     async def async_get_station_owner_id(self, station_sn: str, *, refresh: bool = False) -> str:
-        """The owner id (``member.admin_user_id``) commands to ``station_sn`` must carry.
+        """The user id commands to ``station_sn`` must carry and its cipher fetch names:
+        the owner's ``member.admin_user_id`` or this account's own id, by the eufy app's
+        rule (:meth:`CloudDevice.user_id_choice`).
 
-        Cached per station. Falls back to this account's own user id only when the
-        station has no member relation at all — i.e. only for the literal owner.
+        Cached per station.
         ``refresh`` re-reads the device list from the cloud, at most once per
         cooldown; inside it, the cached owner id (or cached list) is used instead.
         """
@@ -2621,11 +2733,7 @@ class EufyCloudApi:
         for device in devices:
             if device.device_sn != station_sn:
                 continue
-            owner = device.owner_user_id
-            origin = "member.admin_user_id"
-            if not owner and not device.has_member_relation:
-                # No member relation at all means this account is the literal owner.
-                owner, origin = self.user_id, "own user id (no member relation)"
+            owner, origin = device.user_id_choice(self.user_id)
             if owner:
                 _check_owner_id(owner, station_sn)
                 _LOGGER.debug(
