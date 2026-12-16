@@ -1012,17 +1012,20 @@ push and across reconnects, so the integration never de-duplicates:
   with `enriches` False, in either order; its own two copies and its `push_count` > 1
   repeats are merged and dropped as usual. Such a push is one occurrence per session
   whatever it names: a press, crying, a sound and any other such kind of one session are
-  one occurrence together (a baby camera's sound after its crying arrives as an
-  enrichment or not at all), and a press in a new session is a new one. The first press
-  of such an occurrence is always delivered with `enriches` False, also after a sound or
-  crying of its session, as the eufy app shows every press push as a doorbell-press
-  notification (ring sound chosen by `event_type` 3103), replacing its session's
-  notification: ring on it as on any press, no tracking of kinds needed. A pet or baby
-  camera's line codes that name no detection (a baby's safety-zone 3107/3108; a pet's
-  moving 3107, barking 3111, diary entry 3112) are keyed as detections, because the P2P
-  copy does not name the product line: one in the session or under the `unique_id` of
-  the recording's detection, or in the same second as a detection push, can arrive as an
-  enrichment of that detection or not at all.
+  one occurrence together, and a press in a new session is a new one. Inside it the
+  kinds are not ranked: the first push of each `event_type` is delivered with `enriches`
+  False, in any order (a baby camera's crying after its sound and its sound after its
+  crying, a press after a sound), as the eufy app shows every push of a session as a
+  notification of its own kind (a press with the ring sound chosen by `event_type`
+  3103), replacing the session's notification (on a HomeBase 3's devices the app
+  replaces the text without a new alert, so there the new event is the library's rule):
+  turn on the Crying or Sound sensor, or ring, on each such event, no tracking of kinds
+  needed. One `dedupe_key` then carries several events with `enriches` False. A pet or
+  baby camera's line codes that name no detection (a baby's safety-zone 3107/3108; a
+  pet's moving 3107, barking 3111, diary entry 3112) are keyed as detections, because
+  the P2P copy does not name the product line: one in the session or under the
+  `unique_id` of the recording's detection, or in the same second as a detection push,
+  can arrive as an enrichment of that detection or not at all.
 - A standalone camera's cloud push that names no device (empty `device_sn`, no inner
   `s`) arrives with the camera's serial in `device_sn`, as the eufy app reads it; any
   other push without a device keeps `device_sn` None.
