@@ -77,7 +77,10 @@ moves to an account that does not list the lock; the waiting accounts are told t
 A lock that is its own station, which one account builds and another skips, goes to the
 account that builds the station, whichever discovered first and even against the owner's
 account: a station's claim beats a lock's claim of the same serial. The skipping account
-reads `other_account` until that account closes, then serves the lock over MQTT.
+reads `other_account` until that account closes, then serves the lock over MQTT. The
+exception: when the building account is a guest of the lock and the skipping one is not,
+the skipping account, which may lock it, serves it over MQTT, and the guest's account
+reads `other_account` (a station it already built stays until its rebuild).
 
 With no MQTT device on the account the app asks for no certificate and opens no
 connection; the library does the same.

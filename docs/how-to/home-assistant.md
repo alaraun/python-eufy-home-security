@@ -2317,10 +2317,14 @@ that does not list the lock), the waiting entries are asked to reload and the ne
 discovery hands the lock over. A lock that is its own station (a T8532 on its own, say)
 that one entry builds (with the WebRTC link) and another skips goes to the entry that
 builds the station, whichever discovered first and also against the owner's entry: the
-skipping entry reads `other_account`, and `mqtt` again once that entry unloads. A lock or
-unlock command over MQTT still waiting on the client that loses the lock takes no more of
-the lock's reports and ends in `DeviceTimeoutError`, though the lock may have moved; the
-reload that follows shows the lock's state on the entry that serves it.
+skipping entry reads `other_account`, and `mqtt` again once that entry unloads. When the
+building entry's account is a guest of the lock and the skipping one is not, the skipping
+entry serves the lock instead and the guest's entry loses that device's station (its
+camera and settings too); turn on the WebRTC option on the owner's entry to serve
+everything there. A lock or unlock command over MQTT still waiting on the client that
+loses the lock takes no more of the lock's reports and ends in `DeviceTimeoutError`,
+though the lock may have moved; the reload that follows shows the lock's state on the
+entry that serves it.
 
 ### Garage doors
 
@@ -4435,6 +4439,8 @@ be per host; a login hold-off stays with its own account.
 - a lock that is its own station (a T8532 or T85M1, say) goes to the account that builds
   its station rather than to one that skips the station and serves only the lock over
   MQTT, the owner's account included ([§ Locks](#locks));
+- but such a lock goes to the account that skips its station when the building account
+  is a guest of the lock and the skipping one is not (a guest could not lock it);
 - the other accounts get no `Station` for it and list it in
   `eufy.stations_served_elsewhere`: log it, or raise a non-fixable repair issue
   ("HomeBase X is provided by another eufy account");

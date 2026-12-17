@@ -60,8 +60,11 @@ class _Claim:
     waiting: dict[str, None] = field(default_factory=dict)  # insertion-ordered set
     # A lock's claim held with the claim of the station it is paired to (None: by itself).
     station: str | None = None
-    # A lock's claim (False: a station's); a station's claim beats a lock's of its serial.
+    # A lock's claim (False: a station's); a station's claim beats a lock's of its serial
+    # unless the station's account is a guest of the device and the lock's is not.
     lock: bool = False
+    # The holder's account is a guest of the device (no lock control).
+    guest: bool = False
 
 
 class StationClaims:
@@ -107,10 +110,12 @@ class StationClaims:
         to another account that does not list it. Any other lock (its station another
         account holds, nobody holds, or none of ``stations``) is claimed by itself, by the
         rule for stations, but never taken from an account holding it with its station. A
-        station's claim beats a lock's claim of the same serial: an account that builds a
-        lock's own station takes it from an account holding it as a lock, even its owner's,
-        and a lock's claim never takes a station's; a serial the account held as a station and
-        claims as a lock now tells the accounts waiting for it. A lock the previous call named
+        station's claim beats a lock's claim of the same serial unless the station's account
+        is a guest of the device and the lock's account is not (the account that may lock it
+        serves it): an account that builds a lock's own station takes it from an account
+        holding it as a lock, even its owner's, and a lock's claim takes a station's only from
+        such a guest; a serial the account held as a station and claims as a lock now tells
+        the accounts waiting for it. A lock the previous call named
         and this one does not is given up as :meth:`release` gives up a station (its waiting
         accounts rebuild).
         """
@@ -145,26 +150,31 @@ class StationClaims:
         itself); whether the account holds it. An account that loses it goes into
         ``changed``; so do the accounts waiting for it when its holder claims a station's
         serial as a lock from then on."""
+        from .lock_commands.control import is_guest  # noqa: PLC0415 - keeps this module light
+
         serial, owner = device.device_sn, device.account_is_owner
+        guest = is_guest(device)
         claim = self._claims.get(serial)
         if claim is None:
-            self._claims[serial] = _Claim(account, owner, station=station, lock=lock)
+            self._claims[serial] = _Claim(account, owner, station=station, lock=lock, guest=guest)
             return True
         if claim.holder == account:
             if lock and not claim.lock:
                 changed.update(claim.waiting)
-            claim.owner, claim.station, claim.lock = owner, station, lock
+            claim.owner, claim.station, claim.lock, claim.guest = owner, station, lock, guest
             return True
-        if lock and not claim.lock:
-            _LOGGER.info("%s is served by another account", redact_serial(serial))
-            claim.waiting[account] = None
-            return False
-        if not lock and claim.lock:
-            # A lock that is its own station: the account building the station serves it.
+        if lock != claim.lock:
+            # A lock that is its own station: the account building the station serves it,
+            # unless it is a guest of the lock and the lock's account is not.
+            station_guest, lock_guest = (claim.guest, guest) if lock else (guest, claim.guest)
+            if (lock_guest or not station_guest) == lock:
+                _LOGGER.info("%s is served by another account", redact_serial(serial))
+                claim.waiting[account] = None
+                return False
             _LOGGER.info(
-                "%s goes to the account that builds its station; the other account stops "
-                "serving it",
+                "%s goes to the account that %s; the other account stops serving it",
                 redact_serial(serial),
+                "may lock it" if lock else "builds its station",
             )
         elif station is not None and claim.station in (None, station):
             # Held by itself, or with this station by the account that just lost it.
@@ -185,6 +195,7 @@ class StationClaims:
         claim.waiting.pop(account, None)
         claim.waiting[claim.holder] = None
         claim.holder, claim.owner, claim.station, claim.lock = account, owner, station, lock
+        claim.guest = guest
         return True
 
     def _drop_orphans(self, changed: dict[str, None]) -> None:

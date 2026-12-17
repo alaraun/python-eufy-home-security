@@ -2359,6 +2359,55 @@ async def test_a_lock_station_one_account_skips_is_built_by_another(
             await skipping.async_close()
 
 
+@pytest.mark.parametrize("skipping_first", [True, False], ids=["skipping-first", "building-first"])
+async def test_a_lock_station_a_guest_builds_is_locked_by_the_owner_that_skips_it(
+    monkeypatch: pytest.MonkeyPatch, skipping_first: bool
+) -> None:
+    """An owner account that skips its lock station serves the lock over MQTT although a
+    guest account builds the station: the guest could not lock it."""
+    monkeypatch.setattr(
+        client_module,
+        "app_webrtc_only",
+        lambda device: device.serial == WIFI_LOCK_SN or app_webrtc_only(device),
+    )
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    claims = StationClaims()
+    remote = {WIFI_LOCK_SN: Reach.REMOTE}
+    owner_entry = wifi_lock(WIFI_LOCK_SN, p2p_did=SYNTHETIC.did, **RTC_INPUTS)
+    guest_entry = owner_entry | {
+        "member": {
+            "admin_user_id": SYNTHETIC.account_id,
+            "member_type": 0,
+            "member_user_id": MEMBER_ID,
+        }
+    }
+    async with aiohttp.ClientSession() as http:
+        skipping = account(http, FakeCloud(devices=[owner_entry]), claims=claims, stations=remote)
+        building = account(
+            http,
+            FakeCloud(devices=[guest_entry], user_id=MEMBER_ID),
+            email=MEMBER_EMAIL,
+            claims=claims,
+            stations=remote,
+            rtc=True,
+        )
+        try:
+            for eufy in (skipping, building) if skipping_first else (building, skipping):
+                await eufy.async_discover(refresh=True)
+            await building.async_discover(refresh=True)  # it waits
+            assert claims.holder(WIFI_LOCK_SN) == skipping.cache.account
+            assert served_by(skipping) == {WIFI_LOCK_SN: "mqtt"}
+            assert skipping.lock_control(WIFI_LOCK_SN).writable
+            if skipping_first:  # a client that lost a built station keeps it until rebuilt
+                assert building.remote_stations == {}
+                assert served_by(building) == {WIFI_LOCK_SN: "other_account"}
+                with pytest.raises(ServedByOtherAccountError):
+                    await building.async_lock(WIFI_LOCK_SN)
+        finally:
+            await building.async_close()
+            await skipping.async_close()
+
+
 async def test_credentials_come_from_the_owner() -> None:
     key = "ab" * 32
     cloud = FakeCloud(
