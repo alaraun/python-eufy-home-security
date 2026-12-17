@@ -2690,7 +2690,7 @@ class Station:
         mode-table write; returns the table now in effect.
 
         ``changes`` maps a paired device's serial to ``{flag: on}`` for the flags of
-        its kind (:func:`~..devices.settings.mode_action_flags`), for example
+        its kind and cloud type (:func:`~..devices.settings.mode_action_flags`), for example
         ``{cam_sn: {"record": True, "camera_siren": False}, sensor_sn: {"notification":
         True}}``. A flag is on as the app's checkbox is ticked: ``motion_sensor_respond``
         True clears its bit (:data:`~..p2p.mode_actions.MODE_ACTION_INVERTED`), and
@@ -2720,9 +2720,9 @@ class Station:
         tables (for ``changes``) or delays are *unknown* (:meth:`config_support`), for a
         mode without per-device actions (Schedule, Off, Disarmed, Geofence) or for which
         the station stores no table, a serial not paired to this station, a device of no
-        catalogued kind, a flag its kind does not have, a station with a device in the
-        table whose kind has no catalogued actions (it may be a siren accessory, whose
-        triggers a library table clears) or delays the table cannot carry unchanged;
+        catalogued kind, a flag its kind and cloud type do not have, a station with a device
+        in the table whose kind has no catalogued actions (it may be a siren accessory,
+        whose triggers a library table clears) or delays the table cannot carry unchanged;
         ``ValueError`` for a flag value that is not a bool, a flag turned on that a flag
         turned off in the same edit clears, a delay that is not one of
         ``MODE_DELAY_CHOICES``, or a delay change :meth:`with_count_down` refuses;
@@ -2945,8 +2945,8 @@ class Station:
         Raises ``UnsupportedError`` where :meth:`config_support` grades mode tables
         *unknown*, for a mode without per-device actions (Schedule,
         Off, Disarmed, Geofence), a device whose kind is unknown or has no catalogued
-        actions, or a flag that kind does not name (all before anything is sent);
-        :class:`CommandNotAppliedError` when the current mask cannot be read; and
+        actions, or a flag its kind and cloud type do not name (all before anything is
+        sent); :class:`CommandNotAppliedError` when the current mask cannot be read; and
         ``ValueError`` when both or neither target is given.
         """
         return await self._configuration.async_set_mode_action(

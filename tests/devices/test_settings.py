@@ -13,6 +13,7 @@ from eufy_home_security.devices._device_alarm_data import DEVICE_ALARMS
 from eufy_home_security.devices.device_alarm import device_alarms
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.settings import (
+    CAMERA_TYPE_ACTIONS,
     DOORBELL_TYPE_ACTIONS,
     DUAL_VIEW,
     MODE_ACTION_ALARM_AFFECTING,
@@ -181,6 +182,53 @@ def test_only_a_motion_sensor_s_actions_name_respond(
     assert dict(mode_action_flags(Scope.SUB_DEVICE)) == {}
 
 
+_FULL_CAMERA = [
+    "record",
+    "camera_siren",
+    "station_alarm",
+    "notification",
+    "report_monitor_center",
+    "light_alarm",
+]
+_UNLIT_CAMERA = _FULL_CAMERA[:-1]
+
+
+@pytest.mark.parametrize(
+    ("device_type", "flags"),
+    [
+        *((t, _UNLIT_CAMERA) for t in (1, 8, 9, 14, 15)),
+        *((t, _FULL_CAMERA) for t in (19, 23, 24, 26, 49, 301, 302, 303, 311)),
+        # type unknown, or one the type list does not name: every camera flag
+        (None, _FULL_CAMERA),
+        (2, _FULL_CAMERA),
+        (32, _FULL_CAMERA),
+    ],
+)
+def test_a_camera_s_light_alarm_follows_its_cloud_type(
+    device_type: int | None, flags: list[str]
+) -> None:
+    assert list(mode_action_flags(Scope.CAMERA, device_type)) == flags
+    action = mode_table_setting("camera_action_home").for_device_type(device_type)
+    assert list(action.flags or {}) == flags
+    assert dict(mode_action_flags(Scope.SUB_DEVICE, device_type)) == {}
+
+
+def test_a_camera_without_the_light_alarm_keeps_its_bit_on_a_write() -> None:
+    """A camera of a type without the light alarm (eufyCam 2C, type 8) refuses the flag
+    and reads bit 128 as an unnamed bit, which a write of another flag keeps."""
+    action = mode_table_setting("camera_action_home").for_device_type(8)
+    assert action.decode_flags(137) == (frozenset({"record", "notification"}), 128)
+    assert action.decode_flags(-119) == (frozenset({"record", "notification"}), 128)
+    assert action.with_flag(137, "notification", False) == 129
+    assert action.with_flags(-119, {"record": False, "notification": False}) == 128
+    with pytest.raises(
+        UnsupportedError,
+        match=r"'light_alarm' is not a flag of camera_action_home; known flags: record, "
+        r"camera_siren, station_alarm, notification, report_monitor_center$",
+    ):
+        action.with_flag(137, "light_alarm", False)
+
+
 _DEFAULT_DOORBELL = ["station_alarm", "notification", "report_monitor_center"]
 _FULL_DOORBELL = [
     "record",
@@ -260,7 +308,19 @@ def test_a_doorbell_refuses_an_action_its_type_does_not_have() -> None:
         action.with_flag(0, "station_alarm", True)
 
 
-def test_the_doorbell_rule_is_exported() -> None:
+def test_the_type_rules_are_exported() -> None:
+    assert devices.CAMERA_TYPE_ACTIONS is CAMERA_TYPE_ACTIONS
+    assert {t for t, names in CAMERA_TYPE_ACTIONS.items() if "light_alarm" in names} == {
+        19,
+        23,
+        24,
+        26,
+        49,
+        301,
+        302,
+        303,
+        311,
+    }
     assert devices.DOORBELL_TYPE_ACTIONS is DOORBELL_TYPE_ACTIONS
     assert {"notification", "station_alarm"} == devices.DOORBELL_DEFAULT_ACTIONS
 
