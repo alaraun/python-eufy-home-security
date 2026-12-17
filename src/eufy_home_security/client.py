@@ -486,9 +486,9 @@ class EufySecurity:
         decision is taken when the station is built, and the setup probe of
         :meth:`async_station_choices` takes the same one. Its state comes from
         the cloud device list's parameter snapshot: kept in the cache, applied when the
-        station is built, and fetched again every ``cloud_state_refresh`` seconds (one
-        device-list call for the account) while :meth:`async_start` runs; pushes update it
-        in between.
+        station is built, fetched once when :meth:`async_start` starts unless a list was
+        fetched in this run, and again every ``cloud_state_refresh`` seconds (one
+        device-list call for the account) while it runs; pushes update it in between.
 
         Every station with rendezvous servers (the cloud's ``app_conn``) can also be
         reached through them, as the eufy app connects: a station on another subnet
@@ -2192,12 +2192,12 @@ class EufySecurity:
         values were news; wakes no station and fetches nothing without a station or such a lock
         (:meth:`_copy_locks`).
 
-        :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a
-        station or such a lock, and once at start when a station has no cloud copy yet or
-        no list was fetched in this run for such a lock (see :meth:`_start_cloud_state`), as
-        the eufy app refreshes its device list when it starts. A
-        cloud failure is raised here, and in that loop reported as a
-        :class:`~.events.CloudProblem` and retried at the next interval.
+        :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a station
+        or such a lock, and once at start when a station has no cloud copy yet or no list was
+        fetched in this run for an on-demand station or such a lock (see
+        :meth:`_start_cloud_state`), as the eufy app refreshes its device list when it starts. A
+        cloud failure is raised here, and in that loop reported as a :class:`~.events.CloudProblem`
+        and retried at the next interval.
         """
         if not self.stations:
             # The lock gate reads the listed devices' model data: load it off the loop.
@@ -2242,11 +2242,12 @@ class EufySecurity:
         refreshes that copy every ``cloud_state_refresh`` seconds. An on-demand station
         without any state yet (a cold cache), or a station without a cloud copy (a list
         cached without station parameters), is fetched before this returns, so a first
-        ``async_update()`` finds state instead of waking the device. Such a lock whose list
-        was not fetched in this run (its state is the cached one, or none) is fetched by the
-        loop's first round at once, as the eufy app refreshes its list when it starts,
-        beside the stations' start: its kept state serves meanwhile. Otherwise the cached
-        snapshot serves until the first interval ends.
+        ``async_update()`` finds state instead of waking the device. An on-demand station
+        or such a lock whose list was not fetched and applied in this run (its state is the
+        cached one, or none; a session probe applies nothing) is fetched by the loop's first
+        round at once, as the eufy app refreshes its list when it starts, beside the
+        stations' start: the cached state serves meanwhile. One fetch serves both. Otherwise
+        the cached snapshot serves until the first interval ends.
         """
         if self._cloud_state_task is not None and not self._cloud_state_task.done():
             return
@@ -2255,7 +2256,7 @@ class EufySecurity:
             return
         on_demand = [s for s in self.stations.values() if s.connects_on_demand]
         no_copy = [s for s in self.stations.values() if not s.has_cloud_copy]
-        fetch_first = bool(locks) and not self._list_fetched
+        fetch_first = bool(locks or on_demand) and not self._list_fetched
         if no_copy or any(s.state is None for s in on_demand):
             await self._refresh_cloud_state_logged()
             fetch_first = False

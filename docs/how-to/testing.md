@@ -5,7 +5,8 @@
 mocking it. The library itself never imports this package; import it from a test suite
 only.
 
-What it proves that a boundary mock cannot: a warm restart makes no cloud call, one
+What it proves that a boundary mock cannot: a warm restart makes no cloud call (beyond
+the one list fetch for a station reached on demand or a lock no station serves), one
 session serves a poll, a snapshot and an arm, and a push reaches an entity.
 
 ## What it provides

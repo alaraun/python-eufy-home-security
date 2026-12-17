@@ -1104,14 +1104,28 @@ async def test_a_station_less_locks_repeated_state_stays_kept_after_a_fetch(refr
         await eufy.async_close()
 
 
-async def test_a_hanging_lock_fetch_does_not_delay_a_stations_start() -> None:
-    """With a station and a lock no station serves, the lock's start fetch runs beside the
-    station's start (the loop's first tick): a cloud that does not answer delays neither the
-    start nor the station; a close during the fetch leaves no task."""
+ON_DEMAND_SN = "T8170P0000000000"  # a battery camera on the eufy app's on-demand list
+
+
+def on_demand_station(battery: str, at: float) -> dict[str, Any]:
+    """A station reached on demand whose device-list entry reports ``battery`` at ``at``."""
+    battery_param = {"param_type": 1101, "param_value": battery, "update_time": at}
+    return standalone_device(ON_DEMAND_SN, params=[battery_param])
+
+
+@pytest.mark.parametrize("needs", ["lock", "on-demand"])
+async def test_a_hanging_start_fetch_does_not_delay_a_stations_start(needs: str) -> None:
+    """With a held station and a lock no station serves or a station reached on demand, the
+    start fetch runs beside the held station's start (the loop's first tick): a cloud that
+    does not answer delays neither the start nor the station, the cached state serves
+    meanwhile, and a close during the fetch leaves no task."""
     fake = FakeStation()
     await fake.start()
     cloud = FakeCloud.for_stations(fake)
-    cloud.devices.append(wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)]))
+    if needs == "lock":
+        cloud.devices.append(wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)]))
+    else:
+        cloud.devices.append(on_demand_station("87", 1_600_000_000.0))
     try:
         eufy = build_eufy_security(
             email=SYNTHETIC.email,
@@ -1135,6 +1149,10 @@ async def test_a_hanging_lock_fetch_does_not_delay_a_stations_start() -> None:
             assert await eufy.async_start(push=False) == {}
             await fetching.wait()
         assert eufy.stations[fake.serial].connected
+        if needs == "on-demand":
+            state = eufy.stations[ON_DEMAND_SN].state
+            assert state is not None
+            assert state.devices[0].battery == 87
         await eufy.async_close()
         assert [t for t in asyncio.all_tasks() if t.get_name() == "eufy-cloud-state"] == []
     finally:
@@ -1216,14 +1234,57 @@ async def test_a_station_and_a_lock_needing_a_start_fetch_share_one() -> None:
         fake.stop()
 
 
+@pytest.mark.parametrize("lock", [False, True], ids=["station", "station-and-lock"])
+@pytest.mark.parametrize("before_start", ["nothing", "probe"])
+async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
+    before_start: str, lock: bool
+) -> None:
+    """A warm start gives a station reached on demand its cached state; with no list fetched
+    in this run (a session probe applies none), the loop's first round fetches the list at
+    start, not after the interval, and one fetch serves a lock no station serves too."""
+    device = on_demand_station("87", 1_600_000_000.0)
+    devices = [device]
+    if lock:
+        devices.append(wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)]))
+    cloud = FakeCloud(devices=devices)
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email,
+        store=warm_store(email=SYNTHETIC.email, cloud=cloud),
+        cloud=cloud,
+        cloud_state_refresh=60,
+    )
+    try:
+        await eufy.async_discover()
+        station = eufy.stations[ON_DEMAND_SN]
+        assert station.state is not None
+        assert station.state.devices[0].battery == 87
+        if before_start == "probe":
+            await eufy.async_probe_cloud_session()
+        device["params"] = [{"param_type": 1101, "param_value": "50", "update_time": 1.6e9 + 1}]
+        cloud.calls.clear()
+        await eufy.async_start(push=False)
+        async with asyncio.timeout(5):
+            while station.state.devices[0].battery != 50:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        assert cloud.calls.count("devices") == 1
+    finally:
+        await eufy.async_close()
+
+
+@pytest.mark.parametrize("kind", ["lock", "on-demand"])
 @pytest.mark.parametrize("fetch", ["discover", "refresh"])
-async def test_a_lock_of_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
-    fetch: str,
+async def test_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
+    fetch: str, kind: str
 ) -> None:
     """A list fetched in this run (by a discovery or a cloud-state refresh) needs no start
-    fetch, also after a later discovery read the cached list."""
-    lock = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
-    cloud = FakeCloud(devices=[lock])
+    fetch for a lock no station serves or a station reached on demand, also after a later
+    discovery read the cached list."""
+    if kind == "lock":
+        device = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
+    else:
+        device = on_demand_station("87", 1_600_000_000.0)
+    cloud = FakeCloud(devices=[device])
     eufy = build_eufy_security(
         email=SYNTHETIC.email,
         store=warm_store(email=SYNTHETIC.email, cloud=cloud),
