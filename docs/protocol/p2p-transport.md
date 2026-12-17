@@ -54,9 +54,10 @@ text form   EUPRAMA-123456-ABCDE (the number at least six digits, zero-padded)
 
 These are the bounds the eufy app's P2P stack accepts **[declared]**; it refuses any other
 id (a longer prefix or suffix, digits in the suffix) before sending a packet. The library
-skips a station it reaches over P2P with such an id (`skipped_devices`, reason `bad_did`);
-a station the eufy app reaches only over WebRTC is never checked: its WebRTC link takes
-the id as given.
+skips a station it reaches over P2P with such an id (`skipped_devices`, reason `bad_did`;
+a lock of the MQTT route that is such a station still has its lock served over MQTT,
+[mqtt.md](mqtt.md#which-devices)); a station the eufy app reaches only over WebRTC is
+never checked: its WebRTC link takes the id as given.
 
 ## Discovery and punch
 

@@ -14,6 +14,7 @@ OTHER_STATION_SN = "T8030P2000054321"
 OWNER = "owner@example.com"
 MEMBER = "member@example.com"
 GUEST = "guest@example.com"
+OTHER = "other@example.com"
 
 
 def _station(serial: str = SYNTHETIC.station_sn, *, member_type: int | None = None) -> CloudDevice:
@@ -418,6 +419,114 @@ def test_a_station_claimed_by_the_locks_own_account_leaves_no_wait_behind() -> N
     assert claims.holder(LOCK_SN) == MEMBER
     claims.release(MEMBER)
     assert changes == []
+
+
+LOCK_STATION_SN = "T8532P2000000003"
+
+
+def _lock_station(member_type: int | None = None) -> CloudDevice:
+    """A lock that is its own station: claimed as a station by an account that builds the
+    station, by itself as a lock by one that skips it."""
+    member = (
+        {} if member_type is None else {"admin_user_id": "owner-id", "member_type": member_type}
+    )
+    return CloudDevice(
+        device_sn=LOCK_STATION_SN,
+        device_type=180,
+        name="Door",
+        station_sn=LOCK_STATION_SN,
+        p2p_did=SYNTHETIC.did,
+        member_type=member_type,
+        raw={"member": member} if member else {},
+    )
+
+
+@pytest.mark.parametrize("station_first", [True, False], ids=["station-first", "lock-first"])
+def test_a_station_claim_beats_a_lock_claim_of_the_same_serial(station_first: bool) -> None:
+    """The account that builds a lock's own station holds its serial against an account that
+    claims the lock by itself, whichever claims first and even when that one is the owner's;
+    the lock's account waits, takes it when the station's account is released and loses it
+    again when that account comes back."""
+    changes = Changes()
+    claims = StationClaims(changes)
+    station, lock = _lock_station(member_type=1), _lock_station()
+    if station_first:
+        assert claims.claim(MEMBER, [station]) == {LOCK_STATION_SN}
+        assert claims.claim(OWNER, [], [lock]) == frozenset()
+        assert changes == []
+    else:
+        assert claims.claim(OWNER, [], [lock]) == {LOCK_STATION_SN}
+        assert claims.claim(MEMBER, [station]) == {LOCK_STATION_SN}
+        assert changes == [OWNER]  # it lost the lock: rebuild
+        assert claims.claim(OWNER, [], [lock]) == frozenset()
+    assert claims.holder(LOCK_STATION_SN) == MEMBER
+    assert claims.claim(MEMBER, [station]) == {LOCK_STATION_SN}
+    changes.clear()
+
+    claims.release(MEMBER)
+    assert changes == [OWNER]
+    assert claims.claim(OWNER, [], [lock]) == {LOCK_STATION_SN}
+    assert claims.claim(MEMBER, [station]) == {LOCK_STATION_SN}
+    assert changes == [OWNER, OWNER]
+
+
+def test_a_station_its_holder_claims_as_a_lock_goes_to_the_account_waiting_to_build_it() -> None:
+    """The account holding a lock's station claims it by itself as a lock (its station is
+    skipped now): the account waiting to build the station is told, takes the serial, and
+    the former holder waits."""
+    changes = Changes()
+    claims = StationClaims(changes)
+    station = _lock_station(member_type=1)
+    claims.claim(MEMBER, [station])
+    assert claims.claim(OTHER, [station]) == frozenset()
+    assert claims.claim(MEMBER, [], [station]) == {LOCK_STATION_SN}
+    assert claims.claim(MEMBER, [], [station]) == {LOCK_STATION_SN}
+    assert changes == [OTHER]  # told once
+    assert claims.claim(OTHER, [station]) == {LOCK_STATION_SN}
+    assert changes == [OTHER, MEMBER]
+    assert claims.claim(MEMBER, [], [station]) == frozenset()
+
+
+@pytest.mark.parametrize("station_first", [True, False], ids=["station-first", "lock-first"])
+def test_a_guests_station_claim_never_beats_a_lock_claim_that_may_lock(
+    station_first: bool,
+) -> None:
+    """A guest of a lock that builds its station does not take the serial from an account
+    that claims the lock by itself and may lock it, whichever claims first; it waits and
+    builds the station once that account is released."""
+    changes = Changes()
+    claims = StationClaims(changes)
+    station, lock = _lock_station(member_type=0), _lock_station()
+    if station_first:
+        assert claims.claim(GUEST, [station]) == {LOCK_STATION_SN}
+        assert claims.claim(OWNER, [], [lock]) == {LOCK_STATION_SN}
+        assert changes == [GUEST]
+        assert claims.claim(GUEST, [station]) == frozenset()
+    else:
+        assert claims.claim(OWNER, [], [lock]) == {LOCK_STATION_SN}
+        assert claims.claim(GUEST, [station]) == frozenset()
+        assert changes == []
+    assert claims.holder(LOCK_STATION_SN) == OWNER
+    changes.clear()
+    claims.release(OWNER)
+    assert changes == [GUEST]
+    assert claims.claim(GUEST, [station]) == {LOCK_STATION_SN}
+
+
+def test_a_guests_station_claim_beats_a_guests_lock_claim() -> None:
+    """Between two guests of the lock the station's claim still wins."""
+    claims = StationClaims()
+    assert claims.claim(MEMBER, [], [_lock_station(member_type=0)]) == {LOCK_STATION_SN}
+    assert claims.claim(GUEST, [_lock_station(member_type=0)]) == {LOCK_STATION_SN}
+
+
+def test_a_station_holders_guest_mark_follows_its_latest_list() -> None:
+    """A holder listed as a guest of the lock and then as an admin keeps the station against
+    a lock claim."""
+    claims = StationClaims()
+    assert claims.claim(OTHER, [_lock_station(member_type=0)]) == {LOCK_STATION_SN}
+    assert claims.claim(OTHER, [_lock_station(member_type=1)]) == {LOCK_STATION_SN}
+    assert claims.claim(OWNER, [], [_lock_station()]) == frozenset()
 
 
 def test_a_lock_whose_station_nobody_holds_is_claimed_by_its_own_serial() -> None:

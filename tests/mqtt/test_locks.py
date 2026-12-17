@@ -21,6 +21,7 @@ from eufy_home_security import MqttConnectionChanged
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.lock_routes import LockForm
 from eufy_home_security.devices.locks import LockReading, LockState, LockStateSource
+from eufy_home_security.devices.types import MODELS
 from eufy_home_security.events import Event, EventBus, EventSource, LockStateChanged, SecurityEvent
 from eufy_home_security.exceptions import (
     CommandRejectedError,
@@ -1141,3 +1142,52 @@ async def test_use_mqtt_reports_each_change_of_the_accounts_connection(rig: Rig)
     await account.async_stop()
     await asyncio.sleep(0.05)
     assert len(changes()) == 2
+
+
+SKIPPED_STATION_LOCK_SN = "T8532P2000054323"
+
+
+async def test_a_lock_whose_own_station_is_skipped_is_locked_over_mqtt(rig: Rig) -> None:
+    """A T8532 on its own from firmware 2.0.0.0 whose station the client skips (no WebRTC
+    link) is locked over the broker after a discovery, as any other MQTT lock."""
+    rig.cloud.devices = [
+        {
+            "device_sn": SKIPPED_STATION_LOCK_SN,
+            "device_type": MODELS["T8532"].cloud_device_type,
+            "device_new_pn": "T8532",
+            "parent_sn": SKIPPED_STATION_LOCK_SN,
+            "p2p_did": SYNTHETIC.did,
+            "main_sw_version": "2.0.0.0",
+            "member": {
+                "admin_user_id": OWNER,
+                "member_type": 1,
+                "member_user_id": SYNTHETIC.account_id,
+                "short_user_id": SHORT_USER,
+            },
+        }
+    ]
+    await rig.eufy.async_discover(refresh=True)
+    assert [s.reason for s in rig.eufy.skipped_devices] == ["webrtc_only"]
+    fake = FakeMqttLock(
+        broker=rig.broker,
+        serial=SKIPPED_STATION_LOCK_SN,
+        product_code="T8532",
+        owner_user_id=OWNER,
+    )
+    fake.attach()
+    device = rig.eufy.listed_devices[SKIPPED_STATION_LOCK_SN]
+    account = EufyMqttAccount(rig.eufy.cloud, port=rig.broker.port, server_ca_pem=rig.pki.ca_pem)
+    await account.async_start([device])
+    try:
+        await account.async_wait_connected(5)
+        await rig.broker.wait_for(
+            lambda: any(t.endswith("/res") for _, t, _ in rig.broker.subscriptions)
+        )
+        rig.eufy.use_mqtt(account)
+        served = {u.device.device_sn: u.served_by for u in rig.eufy.unserved_devices}
+        assert served == {SKIPPED_STATION_LOCK_SN: "mqtt"}
+        assert await rig.eufy.async_lock(SKIPPED_STATION_LOCK_SN, timeout=5) is LockState.LOCKED
+    finally:
+        await account.async_stop()
+    assert fake.refused == []
+    assert [a for a, _ in fake.received] == [LockAction.LOCK]
