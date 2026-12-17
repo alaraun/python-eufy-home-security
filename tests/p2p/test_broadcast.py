@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -972,6 +973,12 @@ class _ReadyOnly(FakeStream):
     talkback_ready = True
 
 
+class _NotReady(_SpeakerStream):
+    """A speaker without its own readiness per descriptor, not ready."""
+
+    talkback_ready = False
+
+
 class _Forwarding:
     """A consumer's wrapper: forwards every attribute but iteration and close."""
 
@@ -988,31 +995,84 @@ class _Forwarding:
         await self._stream.aclose()
 
 
+_FULL = SimpleNamespace(push_to_talk=False)
+_HALF = SimpleNamespace(push_to_talk=True)
+
+
+class _ReasonStream(_SpeakerStream):
+    """A speaker that names its own readiness per descriptor, as a MediaStream does."""
+
+    talkback_ready = False
+    live_audio = "aac_eld"
+
+    def talkback_unready_reason(self, talkback: Any) -> str | None:
+        return None if talkback.push_to_talk else "needs AAC-LC"
+
+
 @pytest.mark.parametrize(
-    ("make", "ready"),
+    ("make", "talk", "reason"),
     [
-        (lambda: _SpeakerStream(settled(40), hold=True), True),
-        (lambda: _Forwarding(_SpeakerStream(settled(40), hold=True)), True),
-        (lambda: _ReadyOnly(settled(40), hold=True), False),
-        (lambda: FakeStream(settled(40), hold=True), False),
+        (lambda: _SpeakerStream(settled(40), hold=True), _FULL, None),
+        (lambda: _Forwarding(_SpeakerStream(settled(40), hold=True)), _FULL, None),
+        (lambda: _ReadyOnly(settled(40), hold=True), _FULL, "Open the live view"),
+        (lambda: FakeStream(settled(40), hold=True), _FULL, "Open the live view"),
+        (lambda: _NotReady(settled(40), hold=True), _FULL, "AAC-LC"),
+        (lambda: _SpeakerStream(settled(40), hold=True), _HALF, "full-duplex talkback only"),
+        (lambda: _ReasonStream(settled(40), hold=True), _HALF, None),
+        (lambda: _ReasonStream(settled(40), hold=True), _FULL, "needs AAC-LC"),
     ],
-    ids=["speaker", "forwarded", "no-speaker", "plain"],
+    ids=[
+        "speaker",
+        "forwarded",
+        "no-speaker",
+        "plain",
+        "two-members-not-ready",
+        "two-members-half-duplex",
+        "own-reason-ready",
+        "own-reason-unready",
+    ],
 )
-async def test_talkback_uses_any_stream_that_offers_a_speaker(make: Any, ready: bool) -> None:
+async def test_talkback_uses_any_stream_that_offers_a_speaker(
+    make: Any, talk: Any, reason: str | None
+) -> None:
     """Talkback checks what the stream offers, not its type, so a wrapper forwarding the
-    speaker works."""
+    speaker works; a stream without its own readiness per descriptor offers full duplex
+    only."""
     stream = make()
     broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
-    talk = object()
+    assert broadcast.talkback_unready_reason(talk) == "Open the live view before starting talkback"
     async with contextlib.aclosing(broadcast.subscribe()) as live:
         assert await asyncio.wait_for(anext(live), 3)
-        assert broadcast.talkback_ready is ready
-        if ready:
-            async with broadcast.async_talkback(talk) as speaker:  # type: ignore[arg-type]
+        unready = broadcast.talkback_unready_reason(talk)
+        if reason is None:
+            assert unready is None
+            async with broadcast.async_talkback(talk) as speaker:
                 got: object = speaker
                 assert got == ("speaker", talk), "the stream's own speaker"
         else:
-            with pytest.raises(UnsupportedError, match="Open the live view"):
-                async with broadcast.async_talkback(talk):  # type: ignore[arg-type]
-                    pytest.fail("talkback opened on a stream without a speaker")
+            assert reason in (unready or "")
+            with pytest.raises(UnsupportedError, match=reason):
+                async with broadcast.async_talkback(talk):
+                    pytest.fail("talkback opened on a stream not ready for it")
+    await broadcast.aclose()
+
+
+@pytest.mark.parametrize(
+    ("make", "ready", "audio"),
+    [
+        (lambda: _SpeakerStream(settled(40), hold=True), True, None),
+        (lambda: _ReadyOnly(settled(40), hold=True), False, None),
+        (lambda: _ReasonStream(settled(40), hold=True), False, "aac_eld"),
+    ],
+    ids=["speaker", "no-speaker", "own-reason"],
+)
+async def test_talkback_ready_and_live_audio_follow_the_subscribed_stream(
+    make: Any, ready: bool, audio: str | None
+) -> None:
+    stream = make()
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, name="test")
+    assert (broadcast.talkback_ready, broadcast.live_audio) == (False, None)
+    async with contextlib.aclosing(broadcast.subscribe()) as live:
+        assert await asyncio.wait_for(anext(live), 3)
+        assert (broadcast.talkback_ready, broadcast.live_audio) == (ready, audio)
     await broadcast.aclose()

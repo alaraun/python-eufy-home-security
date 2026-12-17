@@ -99,6 +99,7 @@ from ...exceptions import (
     KeyRejectedError,
     ProtocolError,
     StationUnreachableError,
+    TalkbackBusyError,
     UnsupportedError,
 )
 from ...models import STATION_CHANNEL, E2EKey, E2EKeyType, GuardMode
@@ -142,6 +143,7 @@ from ..messages import (
     PARAM_QUERY_ALL,
     RECEIPT_CODES,
     RECEIPT_TAKEN,
+    RESULT_DEV_BUSY,
     arm_payload,
     database_query_payload,
     decode_alarm_mode_notify,
@@ -180,7 +182,7 @@ from ..storage_info import (
     storage_query_payload,
     storage_record,
 )
-from ..talkback import TalkbackSpeaker
+from ..talkback import _OPEN_LIVE_VIEW, TalkbackSpeaker
 from ..transport import ConnectPath, PPPPTransport, SilentLinkError, StationClosedLinkError, Wake
 from ..xzyh import Frame, FrameCipher, FrameType
 from .budget import SessionBudget
@@ -3219,14 +3221,23 @@ class StationSession:
     async def async_talkback(
         self, stream: MediaStream, talkback: Talkback
     ) -> AsyncIterator[TalkbackSpeaker]:
-        """Lease the speaker on this session's current full-duplex AAC-LC live stream.
+        """Lease the speaker on this session's current live stream: one context is one
+        talk (a press, in half duplex).
 
-        Pass the camera's descriptor from Station.talkback. Context exit stops the
-        speaker, including cancellation while waiting for the start command's reply.
-        The live stream remains owned by its readers.
+        Pass the camera's descriptor from Station.talkback; the stream must suit it
+        (:meth:`MediaStream.talkback_unready_reason`). The start command goes out on
+        entry and the stop on exit, including cancellation while waiting for the start's
+        reply, and after a start the camera refused, as the eufy app sends it. A
+        descriptor with a ``talk_limit`` ends the speaker that many seconds after the
+        start and sends the stop then; the exit sends no second one. A start refused with
+        -114 raises :class:`~...exceptions.TalkbackBusyError`. The live stream remains
+        owned by its readers.
         """
-        if self._media_slot.stream is not stream or not stream.talkback_ready:
-            raise UnsupportedError("Open the live view with AAC-LC audio before starting talkback")
+        if self._media_slot.stream is not stream:
+            raise UnsupportedError(_OPEN_LIVE_VIEW)
+        unready = stream.talkback_unready_reason(talkback)
+        if unready is not None:
+            raise UnsupportedError(unready)
         audio_format = talkback.supported_p2p_format
         if audio_format is None:
             raise UnsupportedError("This camera has no supported P2P talkback format")
@@ -3237,27 +3248,40 @@ class StationSession:
             raise DeviceBusyError("Talkback is already in use on this station session")
         transport = self._require_transport()
         self._talking = True
-        speaker = TalkbackSpeaker(stream, transport, audio_format)
+        speaker = TalkbackSpeaker(stream, transport, audio_format, talkback=talkback)
         start_sent = False
+        stopping: asyncio.Task[None] | None = None
+        limit: asyncio.TimerHandle | None = None
 
         def mark_start_sent() -> None:
             nonlocal start_sent
             start_sent = True
 
-        async def finish() -> None:
-            speaker.close()
+        async def send_stop() -> None:
             if start_sent and stop is not None:
                 await self._send_talkback_command(stop, stream, transport)
 
+        def reach_limit() -> None:
+            nonlocal stopping
+            _LOGGER.debug("%s: talkback reached its %.0f s limit", self._log_name, seconds)
+            speaker.close(f"Talkback reached its {seconds:.0f} s limit")
+            stopping = asyncio.get_running_loop().create_task(send_stop())
+
+        async def finish() -> None:
+            if limit is not None:
+                limit.cancel()
+            speaker.close()
+            await (stopping if stopping is not None else send_stop())
+
         try:
             if not talkback.skip_command and start is not None:
-                try:
-                    await self._send_talkback_command(start, stream, transport, mark_start_sent)
-                except CommandRejectedError:
-                    start_sent = False
-                    raise
+                await self._send_talkback_command(
+                    start, stream, transport, mark_start_sent, speaker=speaker
+                )
             if not speaker.active:
                 raise UnsupportedError("The talkback stream has ended")
+            if (seconds := talkback.talk_limit) is not None:
+                limit = asyncio.get_running_loop().call_later(seconds, reach_limit)
             yield speaker
         except BaseException:
             with contextlib.suppress(EufySecurityError):
@@ -3274,8 +3298,12 @@ class StationSession:
         stream: MediaStream,
         transport: PPPPTransport,
         on_start_sent: Callable[[], None] | None = None,
+        *,
+        speaker: TalkbackSpeaker | None = None,
     ) -> None:
-        """Run the recipe against the live link and wait for the camera's receipt."""
+        """Run the recipe against the live link and wait for the camera's receipt. A
+        start (``speaker`` given) goes out only while the speaker is active, and its -114
+        receipt raises :class:`~...exceptions.TalkbackBusyError`."""
         channel = stream.channel
         payload = recipe.plaintext(channel)
         slot = 0
@@ -3284,7 +3312,7 @@ class StationSession:
             nonlocal slot
             if self._require_transport() is not transport:
                 raise UnsupportedError("The talkback session changed")
-            if on_start_sent is not None and not stream.talkback_ready:
+            if speaker is not None and not speaker.active:
                 raise UnsupportedError("The talkback stream has ended")
             self._send_secure(payload, frame_type=recipe.cmd, dev_type=channel)
             slot = self._result_slot()
@@ -3298,8 +3326,13 @@ class StationSession:
             reply_slot = inbound.result_slot()
             if code is None or (reply_slot is not None and reply_slot != slot):
                 return None
+            command = recipe.sub_cmd or recipe.cmd
+            if speaker is not None and code == RESULT_DEV_BUSY:
+                raise TalkbackBusyError(
+                    command, code, "another client is talking", from_result=True
+                )
             if code != RECEIPT_TAKEN:
-                raise _receipt_error(recipe.sub_cmd or recipe.cmd, code)
+                raise _receipt_error(command, code)
             return True
 
         label = f"talkback {recipe.identifier}"

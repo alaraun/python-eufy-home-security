@@ -520,6 +520,11 @@ class CommandRejectedError(CommandError):
         )
 
 
+class TalkbackBusyError(CommandRejectedError):
+    """The camera refused a talkback start with code -114 (``DEV_BUSY``): another client
+    is talking to it. Try again once that client has stopped."""
+
+
 class AccountRejectedError(CommandRejectedError):
     """The station refused a command for the account it carried: code -104
     (``INVALID_ACCOUNT``) in its result or receipt, on any command path.

@@ -211,15 +211,22 @@ def test_the_live_stream_protocol_is_exported_from_the_root() -> None:
 
 def test_the_talkback_types_are_exported_from_the_root() -> None:
     """``Station.talkback``'s return type and its parts, for a consumer's imports."""
+    from eufy_home_security import exceptions  # noqa: PLC0415
     from eufy_home_security.devices import talkback  # noqa: PLC0415
+    from eufy_home_security.p2p import media  # noqa: PLC0415
 
-    for name in (
-        "P2P_FORMAT",
-        "Talkback",
-        "TalkbackCodec",
-        "TalkbackDuplex",
-        "TalkbackFormat",
-        "TalkbackRoute",
+    for module, name in (
+        (talkback, "HALF_DUPLEX_TALK_LIMIT"),
+        (talkback, "P2P_FORMAT"),
+        (talkback, "P2P_HALF_FORMAT"),
+        (talkback, "Talkback"),
+        (talkback, "TalkbackBlocker"),
+        (talkback, "TalkbackCodec"),
+        (talkback, "TalkbackDuplex"),
+        (talkback, "TalkbackFormat"),
+        (talkback, "TalkbackRoute"),
+        (media, "LiveAudio"),
+        (exceptions, "TalkbackBusyError"),
     ):
         assert name in eufy_home_security.__all__
-        assert getattr(eufy_home_security, name) is getattr(talkback, name)
+        assert getattr(eufy_home_security, name) is getattr(module, name)

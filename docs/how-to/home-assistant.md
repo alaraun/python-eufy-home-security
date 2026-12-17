@@ -3800,11 +3800,13 @@ empty (an entry without a usable id) reads as no responses, with one warning in 
 
 The library describes talkback per device from the eufy app's own data
 ([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)). It sends
-full-duplex AAC-LC on an existing P2P live view.
+AAC-LC on an existing P2P live view, in full duplex (a talk toggle) or half duplex
+(push-to-talk, a hold-to-talk button).
 
 ```python
 talk = station.talkback(device_sn)  # Talkback | None; no I/O
 evidence = station.talkback_support(device_sn)  # Evidence
+blockers = station.talkback_blockers(device_sn)  # tuple[TalkbackBlocker, ...]; no I/O
 ```
 
 `talkback` is None for a device not paired to the station or whose thing description
@@ -3813,30 +3815,56 @@ account's country is unknown and decides it), `route` (`TalkbackRoute.P2P` or `W
 the live view), `connect` (the station kind it is reached through), `skip_command`,
 `duplex` (`TalkbackDuplex.FULL` or `HALF`), `codec` (`TalkbackCodec`, the declared value,
 which the app reads in half duplex only: 2 forces PCM), the `start` and `stop` recipes the
-device's handler sends there (None where the app sends none), and `format`, the audio the
-app sends in full duplex over P2P when the live stream's audio is AAC-LC (`P2P_FORMAT`:
-AAC-LC, 16 kHz mono, 1024 samples a frame, 32 kbit/s, frames up to 640 bytes), else None,
-and `target`, the station serial and channel of the camera it talks to (None where the
-cloud reports no channel for the device). In full duplex the app encodes as the live
-stream's audio: AAC-LC (live audio codec 0) in this format, AAC-ELD (7) as AAC-ELD, any
-other codec not at all; every frame carries audio type 0. These types import from
+device's handler sends there (None where the app sends none), `format`, the audio the
+library sends over P2P, and `target`, the station serial and channel of the camera it
+talks to (None where the cloud reports no channel for the device). `format` is
+`P2P_FORMAT` in full duplex (AAC-LC, 16 kHz mono, 1024 samples a frame, 32 kbit/s,
+frames up to 640 bytes), `P2P_HALF_FORMAT` in half duplex where the declared codec is
+AAC-LC (the same encoder, frames of 10 bytes or less not sent), else None. In full duplex
+the app encodes as the live stream's audio: AAC-LC (live audio codec 0) in this format,
+AAC-ELD (7) as AAC-ELD, any other codec not at all; every frame carries audio type 0.
+`push_to_talk` is True in half duplex, and `talk_limit` is then
+`HALF_DUPLEX_TALK_LIMIT` (60 s), else None. These types import from
 `eufy_home_security`.
 
 `talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in
-full duplex, with a start and stop the library has (or none, where the app skips them);
-else `UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC
-route, a start or stop without a library form, half duplex or an unknown mode, no channel
-from the cloud.
+full duplex, or in half duplex with a declared AAC-LC codec, with a start and stop the
+library has (or none, where the app skips them); its `source` names the mode. Else
+`UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC
+route, a start or stop without a library form, an unknown mode, half duplex with
+another codec (the T8420 declares PCM), no channel from the cloud. Nothing of half
+duplex is verified on hardware yet.
 
-With a subscriber already watching `broadcast`, wait for `broadcast.talkback_ready` and
-pass the descriptor from `Station.talkback` for that camera: a descriptor whose `target`
-is not the live stream's station serial and channel is refused.
-`MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same
-operations for the raw P2P stream. The broadcast checks what its stream offers (those
-two members, the `TalkbackStream` protocol, exported from the package root), not its
-type: a stream wrapped by `open_stream` keeps talkback when the wrapper forwards both. A
-WebRTC live stream offers no speaker. The context leases one speaker on that stream's
-station session.
+`talkback_blockers` names the device settings that keep the eufy app's bottom-menu talk
+button from starting (its hold-to-talk button does not check them):
+`TalkbackBlocker.SPEAKER_OFF` while `speaker_on_off` reads off, `MICROPHONE_OFF` while
+`microphone_on_off` does (the app says audio is disabled). It reads the state already held,
+as the app reads the switch: the device's P2P block over the cloud's copy, and where
+neither reports it the model's default from its thing description. Among the talkback
+products that default is off for the speaker and microphone of the T7100, T8E00, T8E00E,
+T8P00, T8P10 and T8790 and for the T8217's microphone, so such a device shows a blocker
+until it reports the switch on. It is empty before a state, for a device not paired here
+and for a model without the setting. It is state, not support: the grade stays `DECLARED`,
+and talkback itself does not check it. Hide the control or say why before a press.
+
+With a subscriber already watching `broadcast`, poll
+`broadcast.talkback_unready_reason(talk)` until it is None and pass the descriptor from
+`Station.talkback` for that camera: a descriptor whose `target` is not the live stream's
+station serial and channel is refused. The reason is the message `async_talkback` would
+raise: no subscribed live view or none receiving pictures yet; in full duplex, live
+audio that is not AAC-LC; in half duplex, live audio that is AAC-ELD (half duplex needs
+no live audio otherwise). `broadcast.talkback_ready` stays the full-duplex check (live
+AAC-LC), and `broadcast.live_audio` (`LiveAudio.AAC_LC`, `AAC_ELD`, `OTHER`, or None
+before any audio) says what the live view carries, so a camera with its microphone off
+or AAC-ELD audio can be told apart before a press.
+`MediaStream.talkback_unready_reason(talk)`, `MediaStream.live_audio`,
+`MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same for the
+raw P2P stream. The broadcast checks what its stream offers (those members, the
+`TalkbackStream` protocol, exported from the package root), not its type: a stream
+wrapped by `open_stream` keeps talkback when the wrapper forwards them, and one that
+forwards only `talkback_ready` and `async_talkback` keeps full duplex only. A WebRTC live
+stream offers no speaker. The context leases one speaker on that stream's station
+session.
 
 ```python
 async with broadcast.async_talkback(talk) as speaker:
@@ -3845,19 +3873,35 @@ async with broadcast.async_talkback(talk) as speaker:
 ```
 
 Have the microphone encoder use `speaker.format` and pass one raw AAC-LC access unit per
-`send`. The library builds the ADTS frame, paces the audio, and drops oversized frames.
-Exiting the context stops talkback and drops its queued retries, including on cancellation.
+`send`. The library builds the ADTS frame, paces the audio, and drops frames outside the
+format's size limits. Exiting the context stops talkback and drops its queued retries,
+including on cancellation and after a start the camera refused (the app sends that stop
+too).
 
-- `UnsupportedError` means the live view lacks compatible AAC-LC audio, the stream ended
-  before a send, or the descriptor cannot be used on that camera.
+**Hold-to-talk (half duplex).** One context is one press: enter it on press, send while
+held, leave it on release (or cancel). While the button is held, mute the live view's
+audio in the player and restore the user's previous mute state on release, as the eufy
+app does; the library does not drop the camera's audio for you. The library ends a press
+at `talk.talk_limit` (60 s, the app's): `speaker.active` turns False, `send` raises
+`UnsupportedError` naming the limit, and the stop goes out at once; leaving the context
+then sends no second stop. Tell the user to press again. The app's newer hold button
+starts on touch down; its older one waits for a 500 ms hold, which a consumer may copy as
+its own debounce. A press while one is held gets `DeviceBusyError`; there is no minimum
+gap between presses.
+
+- `UnsupportedError` means the live view is not ready for this descriptor (the reason
+  above), the stream ended or the talk limit was reached before a send, or the
+  descriptor cannot be used on that camera.
 - `DeviceBusyError` means the station session already leases its speaker.
+- `TalkbackBusyError` (a `CommandRejectedError`, code -114) means the camera refused the
+  start because another client is talking to it; try again later.
 - `CommandRejectedError` means the station refused the start or stop command.
 - `DeviceTimeoutError` means the station did not confirm a talkback command in time.
 - `ValueError` means the caller passed an empty access unit to `send`.
 
 The revised sender still awaits hardware verification. The
 [hardware report](../reference/hardware-verification.md#reported-by-users) describes
-the earlier prototype.
+the earlier full-duplex prototype; half duplex is declared from the eufy app only.
 
 ### Arming groups
 

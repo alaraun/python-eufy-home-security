@@ -125,7 +125,9 @@ whatever it holds, and takes a reply of any length up to 132 bytes **[declared, 
 and −103 (`INVALID_COMMAND`: no command of this form), `AccountRejectedError` for −104
 (`INVALID_ACCOUNT`: the station does not take the account the command carried),
 `CameraWakeError` for −203, −204 and −205 and `CommandRejectedError` with the name for the
-rest. A result code (ECB scalar, JSON `code` / `mIntRet`, a media reply) maps the same way,
+rest; a talkback start's −114 (`DEV_BUSY`: another client is talking) raises
+`TalkbackBusyError`, a `CommandRejectedError` ([media.md](media.md#talkback-declared-eufy-app)).
+A result code (ECB scalar, JSON `code` / `mIntRet`, a media reply) maps the same way,
 −108 and the wake codes aside: one mapping on every command path, which tells −104 apart
 from other refusals as the eufy app does.
 
@@ -1805,6 +1807,7 @@ played the response.
 | 132-byte receipt | −204 | the station could not wake the camera (live open) **[verified]** |
 | 1700 receipt, preset commands | 1 | the camera is still moving; the same command succeeds once it stops **[verified, T8170]** |
 | media / download | −104 | INVALID_ACCOUNT: the owner-id gate (`AccountRejectedError`) |
+| talkback start receipt (1005, 1700/1001) | −114 | DEV_BUSY: another client is talking to the camera (`TalkbackBusyError`) **[declared, app]** |
 | (none) | — | silence after an ACK: wrong `account_id`, or a database query missing its paging fields |
 
 ## Motion sensor walk-test operations

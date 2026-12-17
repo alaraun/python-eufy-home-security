@@ -43,7 +43,8 @@ from ..exceptions import (
 )
 from .clip import ClipWriter, MediaClip, mux_frames
 from .encoder import SETTLE_STANDALONE, SETTLE_STATION, StreamEncoder
-from .media import MediaFrame, MediaKind
+from .media import LiveAudio, MediaFrame, MediaKind
+from .talkback import _NO_AAC_LC, _OPEN_LIVE_VIEW
 
 if TYPE_CHECKING:
     from ..devices.talkback import Talkback
@@ -95,21 +96,32 @@ class FrameStream(Protocol):
 
 class TalkbackStream(Protocol):
     """A stream that offers the camera's speaker: :class:`~.session.MediaStream`, or a
-    wrapper that forwards these two members to one."""
+    wrapper that forwards these members to one. A wrapper without
+    :meth:`talkback_unready_reason` offers full-duplex talkback only (its
+    :attr:`talkback_ready`)."""
 
     @property
     def talkback_ready(self) -> bool: ...
+
+    def talkback_unready_reason(self, talkback: Talkback) -> str | None: ...
 
     def async_talkback(
         self, talkback: Talkback
     ) -> AbstractAsyncContextManager[TalkbackSpeaker]: ...
 
 
-def _ready_speaker(stream: FrameStream | None) -> TalkbackStream | None:
-    """``stream`` when it offers a speaker and is ready for talkback, else None."""
-    if hasattr(stream, "async_talkback") and getattr(stream, "talkback_ready", False):
-        return cast("TalkbackStream", stream)
-    return None
+def _speaker(stream: FrameStream | None) -> TalkbackStream | None:
+    """``stream`` when it offers a speaker, else None."""
+    return cast("TalkbackStream", stream) if hasattr(stream, "async_talkback") else None
+
+
+def _unready_reason(stream: TalkbackStream, talkback: Talkback) -> str | None:
+    reason_of = getattr(stream, "talkback_unready_reason", None)
+    if reason_of is not None:
+        return cast("str | None", reason_of(talkback))
+    if talkback.push_to_talk:
+        return "This live view offers full-duplex talkback only"
+    return None if getattr(stream, "talkback_ready", False) else _NO_AAC_LC
 
 
 class _Subscriber:
@@ -306,20 +318,45 @@ class StreamBroadcast:
 
     @property
     def talkback_ready(self) -> bool:
-        """Whether a subscribed live view offers a speaker (:class:`TalkbackStream`) and is
-        receiving media for it."""
-        return bool(self._subscribers) and _ready_speaker(self._stream) is not None
+        """Whether a subscribed live view offers a speaker (:class:`TalkbackStream`) and
+        receives the AAC-LC audio full-duplex talkback needs; :meth:`talkback_unready_reason`
+        decides for a descriptor (half duplex needs no live audio)."""
+        stream = _speaker(self._stream)
+        return bool(self._subscribers) and stream is not None and stream.talkback_ready
+
+    @property
+    def live_audio(self) -> LiveAudio | None:
+        """The audio of the open camera stream (:attr:`~.session.MediaStream.live_audio`);
+        None without one, before its first audio record, or for a stream that does not
+        say."""
+        return cast("LiveAudio | None", getattr(self._stream, "live_audio", None))
+
+    def talkback_unready_reason(self, talkback: Talkback) -> str | None:
+        """Why :meth:`async_talkback` with ``talkback`` cannot start now, or None: no
+        subscribed live view, one that offers no speaker, or the stream's own reason
+        (:meth:`~.session.MediaStream.talkback_unready_reason`). Sync, no I/O: poll it
+        to enable a talk control."""
+        stream = _speaker(self._stream)
+        if stream is None or not self._subscribers:
+            return _OPEN_LIVE_VIEW
+        return _unready_reason(stream, talkback)
 
     @contextlib.asynccontextmanager
     async def async_talkback(self, talkback: Talkback) -> AsyncIterator[TalkbackSpeaker]:
-        """Use the current live view's P2P speaker, guided by Station.talkback.
+        """Use the current live view's P2P speaker, guided by Station.talkback: one context
+        is one talk (a press, in half duplex; see
+        :meth:`~.session.StationSession.async_talkback`).
 
         Check Station.talkback_support first. Entering a talkback context never
-        wakes a camera or opens a live view.
+        wakes a camera or opens a live view; it raises ``UnsupportedError`` with
+        :meth:`talkback_unready_reason` while that names one.
         """
-        stream = _ready_speaker(self._stream)
+        stream = _speaker(self._stream)
         if stream is None or not self._subscribers:
-            raise UnsupportedError("Open the live view with AAC-LC audio before starting talkback")
+            raise UnsupportedError(_OPEN_LIVE_VIEW)
+        unready = _unready_reason(stream, talkback)
+        if unready is not None:
+            raise UnsupportedError(unready)
         async with stream.async_talkback(talkback) as speaker:
             yield speaker
 

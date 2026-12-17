@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -16,13 +15,16 @@ import pytest
 
 from eufy_home_security import Station, Talkback
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices import talkback as talkback_data
+from eufy_home_security.devices.recipes import SubCommand
 from eufy_home_security.devices.support import Support
-from eufy_home_security.devices.talkback import StartForm, start_recipe
+from eufy_home_security.devices.talkback import P2P_HALF_FORMAT, StartForm, start_recipe
 from eufy_home_security.exceptions import (
     CaptureStoppedError,
     CommandRejectedError,
     DeviceBusyError,
     DeviceTimeoutError,
+    TalkbackBusyError,
     UnsupportedError,
 )
 from eufy_home_security.p2p import session as session_module
@@ -30,7 +32,7 @@ from eufy_home_security.p2p import talkback as talkback_module
 from eufy_home_security.p2p import transport as transport_module
 from eufy_home_security.p2p.broadcast import StreamBroadcast
 from eufy_home_security.p2p.did import static_key
-from eufy_home_security.p2p.media import parse_audio_frame
+from eufy_home_security.p2p.media import LiveAudio, parse_audio_frame
 from eufy_home_security.p2p.pppp import MsgType, decode_drw_ack, decode_packet
 from eufy_home_security.p2p.session import StationSession
 from eufy_home_security.p2p.session.media_stream import MediaStream
@@ -43,11 +45,9 @@ from tests.p2p.test_session import Provider, RsaProvider, wait_until
 class _TalkbackStation(FakeStation):
     def __init__(self) -> None:
         super().__init__()
-        self.commands: list[tuple[int, int, bytes]] = []
-        self.audio_frames: list[tuple[int, bytes, float]] = []
         self.audio_chunks: list[int] = []
+        self.command_times: list[float] = []
         self.start_seen = asyncio.Event()
-        self.start_code: int | None = 0
         self.send_wrong_channel_first = False
         self.drop_audio_acks = False
 
@@ -61,36 +61,15 @@ class _TalkbackStation(FakeStation):
                     return
         super()._send(packet)
 
-    def _on_frame(self, ftype: int, subheader: bytes, payload: bytes) -> None:
-        if ftype == FrameType.AUDIO_FRAME:
-            self.audio_frames.append((subheader[2], payload, asyncio.get_running_loop().time()))
-            return
-        super()._on_frame(ftype, subheader, payload)
-
-    def _on_ecb(self, ftype: int, subheader: bytes, body: bytes) -> None:
-        if self.rsa_session and ftype in (FrameType.START_TALKBACK, FrameType.STOP_TALKBACK):
-            self._on_session_frame(ftype, subheader, body)  # an RSA session's command
-            return
-        super()._on_ecb(ftype, subheader, body)
-
-    def _on_session_frame(self, ftype: int, subheader: bytes, plain: bytes) -> None:
-        cmd = json.loads(plain).get("commandType") if ftype == FrameType.DOORBELL_PAYLOAD else ftype
-
-        if cmd not in (FrameType.START_TALKBACK, FrameType.STOP_TALKBACK, 1001, 1002):
-            super()._on_session_frame(ftype, subheader, plain)
-            return
-
-        camera = subheader[2]
-        self.commands.append((ftype, camera, plain))
-        if cmd in (FrameType.STOP_TALKBACK, 1002):
-            self.send_receipt(ftype, 0, dev_type=camera)
-            return
-
-        self.start_seen.set()
-        if self.send_wrong_channel_first:
-            self.send_receipt(ftype, 1, dev_type=(camera + 1) % 256)
-        if self.start_code is not None:
-            self.send_receipt(ftype, self.start_code, dev_type=camera)
+    def _on_talkback(self, ftype: int, subheader: bytes, plain: bytes) -> bool:
+        command = self._talkback_command(ftype, plain)
+        if command is not None:
+            self.command_times.append(asyncio.get_running_loop().time())
+        if command in (FrameType.START_TALKBACK, SubCommand.SUB_CMD_START_INTERCOM):
+            self.start_seen.set()
+            if self.send_wrong_channel_first:
+                self.send_receipt(ftype, 1, dev_type=(subheader[2] + 1) % 256)
+        return super()._on_talkback(ftype, subheader, plain)
 
 
 @pytest.fixture
@@ -105,12 +84,19 @@ async def station() -> AsyncIterator[_TalkbackStation]:
 
 @asynccontextmanager
 async def camera(
-    fake: _TalkbackStation, *, standalone: bool = False, paired_channel: int = 1, rsa: bool = False
+    fake: _TalkbackStation,
+    *,
+    standalone: bool = False,
+    paired_channel: int = 1,
+    rsa: bool = False,
+    code: str = "T8210",
 ) -> AsyncIterator[tuple[StreamBroadcast, Talkback]]:
+    """A camera ``code`` on the fake station (a T8210 doorbell: full duplex; a T8160:
+    half duplex), its broadcast and its descriptor from the public station API."""
     channel = 0 if standalone else paired_channel
     station_sn = "T8214P2000054321" if standalone else SYNTHETIC.station_sn
     door = CloudDevice(
-        device_sn=station_sn if standalone else f"T8210P200005432{channel}",
+        device_sn=station_sn if standalone else f"{code}P200005432{channel}",
         device_type=5,
         station_sn=station_sn,
         channel=channel,
@@ -145,10 +131,16 @@ async def camera(
 
 
 @asynccontextmanager
-async def watching(broadcast: StreamBroadcast) -> AsyncIterator[AsyncIterator[bytes]]:
+async def watching(
+    broadcast: StreamBroadcast, talkback: Talkback | None = None
+) -> AsyncIterator[AsyncIterator[bytes]]:
+    """A subscribed live view, ready for ``talkback`` (default: full duplex's AAC-LC)."""
     async with aclosing(broadcast.subscribe()) as live:
         assert await anext(live)
-        await wait_until(lambda: broadcast.talkback_ready)
+        if talkback is None:
+            await wait_until(lambda: broadcast.talkback_ready)
+        else:
+            await wait_until(lambda: broadcast.talkback_unready_reason(talkback) is None)
         yield live
 
 
@@ -191,19 +183,19 @@ async def test_uses_the_cameras_commands_and_keeps_playing(
             before = loop.time()
             await speaker.send(b"\x12\x34")
             await speaker.send(b"\x56\x78")
-            await wait_until(lambda: len(station.audio_frames) == 2)
+            await wait_until(lambda: len(station.talkback_audio) == 2)
 
         assert not speaker.active
         assert broadcast.talkback_ready
         assert await anext(live)
-        assert station.commands == [start, stop]
-        first, second = station.audio_frames
+        assert station.talkback_commands == [start, stop]
+        first, second = station.talkback_audio
         assert first[0] == second[0] == start[1]
         # Paced at the client: the second frame leaves one frame after the first send began
         # (less the loop clock's resolution, by which a timer may fire early).
         assert len(sent_at) == 2
         assert sent_at[1] - before >= 0.064 - 1e-6
-        for index, (_, wire, _) in enumerate(station.audio_frames):
+        for index, (_, wire) in enumerate(station.talkback_audio):
             frame = parse_audio_frame(wire)
             assert (frame.counter, frame.timestamp_ms) == (index, index * 64)
             assert frame.data == bytes.fromhex("ff f9 60 40 01 3f fc") + (
@@ -223,8 +215,8 @@ async def test_uses_the_declared_bare_or_skipped_commands(
         )
         async with broadcast.async_talkback(descriptor) as speaker:
             await speaker.send(b"aac")
-            await wait_until(lambda: bool(station.audio_frames))
-        assert station.commands == (
+            await wait_until(lambda: bool(station.talkback_audio))
+        assert station.talkback_commands == (
             [] if skip else [(1005, 1, b"\x01\0\0\0"), (1006, 1, b"\x01\0\0\0")]
         )
 
@@ -249,7 +241,7 @@ async def test_live_view_must_receive_media_first(station: _TalkbackStation) -> 
             with pytest.raises(UnsupportedError, match="Open the live view"):
                 async with broadcast.async_talkback(talkback):
                     pytest.fail("Talkback opened before media arrived")
-            assert not station.commands
+            assert not station.talkback_commands
         finally:
             reader.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -262,20 +254,50 @@ async def test_a_second_talker_gets_busy_until_the_first_stops(station: _Talkbac
             with pytest.raises(DeviceBusyError, match="already in use"):
                 async with broadcast.async_talkback(talkback):
                     pytest.fail("Two callers acquired the same speaker")
-            assert [command for command, _, _ in station.commands] == [1005]
+            assert [command for command, _, _ in station.talkback_commands] == [1005]
 
         async with broadcast.async_talkback(talkback) as speaker:
             assert speaker.active
-        assert [command for command, _, _ in station.commands] == [1005, 1006, 1005, 1006]
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006, 1005, 1006]
 
 
-async def test_rejected_start_does_not_open_or_stop_the_speaker(station: _TalkbackStation) -> None:
-    station.start_code = 1
+async def test_a_rejected_start_does_not_open_the_speaker_and_still_sends_stop(
+    station: _TalkbackStation,
+) -> None:
+    station.talkback_start_code = 1
     async with camera(station) as (broadcast, talkback), watching(broadcast):
-        with pytest.raises(CommandRejectedError):
+        with pytest.raises(CommandRejectedError) as err:
             async with broadcast.async_talkback(talkback):
                 pytest.fail("A rejected start opened the speaker")
-        assert [command for command, _, _ in station.commands] == [1005]
+        assert not isinstance(err.value, TalkbackBusyError)
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+@pytest.mark.parametrize("code", ["T8210", "T8160"], ids=["full-duplex", "half-duplex"])
+async def test_a_start_refused_as_busy_raises_talkback_busy_and_sends_stop(
+    station: _TalkbackStation, code: str
+) -> None:
+    station.talkback_start_code = -114
+    async with camera(station, code=code) as (broadcast, talkback), watching(broadcast):
+        with pytest.raises(TalkbackBusyError) as err:
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("A busy start opened the speaker")
+        assert isinstance(err.value, CommandRejectedError)
+        assert (err.value.command, err.value.code, err.value.from_result) == (1005, -114, True)
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+async def test_a_stop_refused_with_minus_114_is_a_plain_rejection(
+    station: _TalkbackStation,
+) -> None:
+    """-114 means busy only on a start's receipt."""
+    station.talkback_stop_code = -114
+    async with camera(station, code="T8160") as (broadcast, talkback), watching(broadcast):
+        with pytest.raises(CommandRejectedError) as err:
+            async with broadcast.async_talkback(talkback):
+                pass
+        assert not isinstance(err.value, TalkbackBusyError)
+        assert (err.value.command, err.value.code) == (1006, -114)
 
 
 async def test_stop_is_sent_if_the_callers_body_raises(station: _TalkbackStation) -> None:
@@ -283,11 +305,11 @@ async def test_stop_is_sent_if_the_callers_body_raises(station: _TalkbackStation
         with pytest.raises(RuntimeError, match="caller failed"):
             async with broadcast.async_talkback(talkback):
                 raise RuntimeError("caller failed")
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
 
 
 async def test_stop_is_sent_if_cancelled_while_starting(station: _TalkbackStation) -> None:
-    station.start_code = None
+    station.talkback_start_code = None
     async with camera(station) as (broadcast, talkback), watching(broadcast):
 
         async def speak() -> None:
@@ -299,19 +321,19 @@ async def test_stop_is_sent_if_cancelled_while_starting(station: _TalkbackStatio
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
 
 
 async def test_silent_station_raises_device_timeout(
     station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(session_module, "TALKBACK_REPLY_TIMEOUT", 0.15)
-    station.start_code = None
+    station.talkback_start_code = None
     async with camera(station) as (broadcast, talkback), watching(broadcast):
         with pytest.raises(DeviceTimeoutError, match="did not confirm talkback"):
             async with broadcast.async_talkback(talkback):
                 pytest.fail("A transport ACK opened the speaker")
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
 
 
 async def test_a_reply_for_another_camera_is_ignored(station: _TalkbackStation) -> None:
@@ -333,8 +355,8 @@ async def test_send_refuses_after_the_live_view_closes(station: _TalkbackStation
             await wait_until(lambda: not speaker.active)
             with pytest.raises(UnsupportedError, match="has ended"):
                 await speaker.send(b"aac")
-            assert not station.audio_frames
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
+            assert not station.talkback_audio
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
 
 
 async def test_stopping_discards_unacknowledged_audio(
@@ -366,10 +388,10 @@ async def test_an_oversized_access_unit_is_dropped_and_talkback_continues(
             await speaker.send(b"")
         assert speaker.active
         await speaker.send(bytes(633))  # 640 bytes with ADTS
-        await wait_until(lambda: bool(station.audio_frames))
+        await wait_until(lambda: bool(station.talkback_audio))
 
-    assert len(station.audio_frames) == 1
-    sent = parse_audio_frame(station.audio_frames[0][1])
+    assert len(station.talkback_audio) == 1
+    sent = parse_audio_frame(station.talkback_audio[0][1])
     assert len(sent.data) == 640
     assert (sent.counter, sent.timestamp_ms) == (0, 0)  # a dropped frame takes no slot
     assert [r.levelno for r in caplog.records if "oversized talkback frame" in r.message] == [
@@ -416,7 +438,7 @@ async def test_pacing_keeps_its_clock_through_timer_jitter_and_resyncs_after_a_g
             resumed_at = now
             await speaker.send(b"aac")
             assert now - resumed_at == pytest.approx(interval + lateness)
-            await wait_until(lambda: len(station.audio_frames) == 302)
+            await wait_until(lambda: len(station.talkback_audio) == 302)
 
 
 @pytest.mark.parametrize(
@@ -455,7 +477,7 @@ async def test_a_late_send_keeps_the_frame_clock_until_an_interval_late(
         assert slept == []
         await speaker.send(b"aac")
         assert slept == [pytest.approx(next_wait * interval)]
-        await wait_until(lambda: len(station.audio_frames) == 3)
+        await wait_until(lambda: len(station.talkback_audio) == 3)
 
 
 @pytest.mark.parametrize(
@@ -471,7 +493,7 @@ async def test_unsupported_talkback_descriptor_sends_no_commands(
         with pytest.raises(UnsupportedError, match="no supported P2P talkback format"):
             async with broadcast.async_talkback(descriptor):
                 pytest.fail("An unsupported talkback descriptor opened the speaker")
-        assert not station.commands
+        assert not station.talkback_commands
 
 
 @pytest.mark.parametrize(
@@ -491,7 +513,7 @@ async def test_live_stream_with_other_audio_does_not_offer_talkback(
         with pytest.raises(UnsupportedError, match="Open the live view with AAC-LC audio"):
             async with broadcast.async_talkback(talkback):
                 pytest.fail("Talkback opened on live audio outside the supported format")
-        assert not station.commands
+        assert not station.talkback_commands
 
 
 async def test_send_waiting_for_its_slot_refuses_when_live_view_ends(
@@ -517,7 +539,7 @@ async def test_send_waiting_for_its_slot_refuses_when_live_view_ends(
         await wait_until(lambda: broadcast.talkback_ready)
         async with broadcast.async_talkback(talkback) as speaker:
             await speaker.send(b"first")
-            await wait_until(lambda: bool(station.audio_frames))
+            await wait_until(lambda: bool(station.talkback_audio))
 
             async def send_waiting() -> None:
                 with pytest.raises(UnsupportedError, match="has ended"):
@@ -530,8 +552,8 @@ async def test_send_waiting_for_its_slot_refuses_when_live_view_ends(
                 await wait_until(lambda: not speaker.active)
                 wake.set()
 
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
-        assert len(station.audio_frames) == 1
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+        assert len(station.talkback_audio) == 1
 
 
 async def test_a_descriptor_for_another_camera_cannot_start_talkback(
@@ -545,7 +567,7 @@ async def test_a_descriptor_for_another_camera_cannot_start_talkback(
         with pytest.raises(UnsupportedError, match="this live camera"):
             async with broadcast.async_talkback(other_descriptor):
                 pytest.fail("A different camera's descriptor opened the speaker")
-        assert not station.commands
+        assert not station.talkback_commands
 
 
 @pytest.mark.parametrize(
@@ -561,7 +583,7 @@ async def test_a_descriptor_for_another_station_or_without_target_cannot_start_t
         with pytest.raises(UnsupportedError, match="this live camera"):
             async with broadcast.async_talkback(replace(talkback, target=target)):
                 pytest.fail("A descriptor for no camera of this stream opened the speaker")
-        assert not station.commands
+        assert not station.talkback_commands
 
 
 async def test_a_stream_of_another_session_cannot_start_talkback(
@@ -577,7 +599,7 @@ async def test_a_stream_of_another_session_cannot_start_talkback(
         with pytest.raises(UnsupportedError, match="Open the live view"):
             async with other.async_talkback(stream, talkback):
                 pytest.fail("A session opened the speaker on another session's stream")
-        assert not station.commands
+        assert not station.talkback_commands
 
 
 async def test_talkback_ready_follows_the_live_audio_after_aac_lc(
@@ -611,7 +633,7 @@ async def test_a_capture_without_subscribers_does_not_offer_talkback(
             with pytest.raises(UnsupportedError, match="Open the live view"):
                 async with broadcast.async_talkback(talkback):
                     pytest.fail("Talkback opened without a subscribed live view")
-            assert not station.commands
+            assert not station.talkback_commands
         finally:
             stop.set()
             with suppress(CaptureStoppedError):  # stopped before its keyframe
@@ -621,7 +643,7 @@ async def test_a_capture_without_subscribers_does_not_offer_talkback(
 async def test_a_live_view_ending_while_start_waits_sends_stop_and_refuses(
     station: _TalkbackStation,
 ) -> None:
-    station.start_code = None
+    station.talkback_start_code = None
     async with camera(station) as (broadcast, talkback), aclosing(broadcast.subscribe()) as live:
         assert await anext(live)
         await wait_until(lambda: broadcast.talkback_ready)
@@ -638,8 +660,8 @@ async def test_a_live_view_ending_while_start_waits_sends_stop_and_refuses(
         station.send_receipt(FrameType.START_TALKBACK, 0, dev_type=1)
         async with asyncio.timeout(5):
             await task
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
-        assert not station.audio_frames
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+        assert not station.talkback_audio
 
 
 async def test_a_live_view_ending_before_the_start_goes_out_sends_nothing(
@@ -666,15 +688,15 @@ async def test_a_live_view_ending_before_the_start_goes_out_sends_nothing(
             await wait_until(lambda: not broadcast.talkback_ready)
         async with asyncio.timeout(5):
             await task
-        assert station.commands == []
-        assert not station.audio_frames
+        assert station.talkback_commands == []
+        assert not station.talkback_audio
 
 
 async def test_on_an_rsa_session_an_earlier_sends_result_does_not_confirm_start(
     station: _TalkbackStation,
 ) -> None:
     """A start result goes to the oldest send awaiting one; the start waits for its own."""
-    station.start_code = None
+    station.talkback_start_code = None
     async with camera(station, rsa=True) as (broadcast, talkback), watching(broadcast):
         stream = broadcast._stream
         assert isinstance(stream, MediaStream)
@@ -701,4 +723,195 @@ async def test_on_an_rsa_session_an_earlier_sends_result_does_not_confirm_start(
         async with asyncio.timeout(5):
             await task
         assert opened.is_set()
-        assert [command for command, _, _ in station.commands] == [1005, 1006]
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+async def test_half_duplex_talks_without_live_audio_and_drops_frames_of_ten_bytes_or_less(
+    station: _TalkbackStation,
+) -> None:
+    station.audio_media_version = 0  # audio the app plays nothing of: no live audio
+    async with camera(station, code="T8160") as (broadcast, talkback):
+        assert talkback.push_to_talk
+        async with watching(broadcast, talkback):
+            assert broadcast.live_audio is None
+            assert not broadcast.talkback_ready  # full duplex would wait for AAC-LC
+            async with broadcast.async_talkback(talkback) as speaker:
+                assert speaker.format is P2P_HALF_FORMAT
+                await speaker.send(b"\x01\x02\x03")  # 10 bytes with ADTS: dropped
+                await speaker.send(b"\x01\x02\x03\x04")  # 11 bytes with ADTS
+                await wait_until(lambda: bool(station.talkback_audio))
+            assert not speaker.active
+    assert station.talkback_commands == [(1005, 1, b"\x01\0\0\0"), (1006, 1, b"\x01\0\0\0")]
+    [(camera_channel, wire)] = station.talkback_audio
+    sent = parse_audio_frame(wire)
+    assert camera_channel == 1
+    assert wire[4:6] == bytes(2)  # audio type 0: AAC-LC
+    assert sent.data[7:] == b"\x01\x02\x03\x04"
+    assert (sent.counter, sent.timestamp_ms) == (0, 0)  # the dropped frame took no slot
+
+
+async def test_half_duplex_talks_over_live_audio_that_is_not_aac_lc(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(testing_station, "MEDIA_AUDIO", b"\x12\x34\x60\x40\x01\x3f\xfc\x12")
+    async with (
+        camera(station, code="T8160") as (broadcast, talkback),
+        watching(broadcast, talkback) as live,
+    ):
+        while broadcast.live_audio is None:
+            assert await anext(live)
+        assert broadcast.live_audio is LiveAudio.OTHER
+        async with broadcast.async_talkback(talkback) as speaker:
+            assert speaker.active
+    assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [("T8160", "audio is AAC-ELD"), ("T8210", "with AAC-LC audio")],
+    ids=["half-duplex", "full-duplex"],
+)
+async def test_live_aac_eld_refuses_talkback_before_any_command(
+    station: _TalkbackStation, code: str, reason: str
+) -> None:
+    station.audio_stream_type = 7
+    async with (
+        camera(station, code=code) as (broadcast, talkback),
+        aclosing(broadcast.subscribe()) as live,
+    ):
+        while broadcast.live_audio is None:
+            assert await anext(live)
+        assert broadcast.live_audio is LiveAudio.AAC_ELD
+        assert reason in (broadcast.talkback_unready_reason(talkback) or "")
+        with pytest.raises(UnsupportedError, match=reason):
+            async with broadcast.async_talkback(talkback):
+                pytest.fail("Talkback opened on live AAC-ELD")
+        stream = broadcast._stream
+        assert isinstance(stream, MediaStream)
+        with pytest.raises(UnsupportedError, match=reason):
+            async with stream.async_talkback(talkback):
+                pytest.fail("The session opened the speaker on live AAC-ELD")
+        assert not station.talkback_commands
+
+
+async def test_half_duplex_needs_a_live_view_receiving_pictures(
+    station: _TalkbackStation,
+) -> None:
+    station.live_pause = (0, 30)
+    async with (
+        camera(station, code="T8160") as (broadcast, talkback),
+        aclosing(broadcast.subscribe()) as live,
+    ):
+        assert broadcast.talkback_unready_reason(talkback) == (
+            "Open the live view before starting talkback"
+        )
+        reader = asyncio.create_task(anext(live))
+        try:
+            await wait_until(lambda: bool(station.live_opens))
+            await wait_until(lambda: isinstance(broadcast._stream, MediaStream))
+            assert broadcast.talkback_unready_reason(talkback) == (
+                "Open the live view before starting talkback"
+            )
+            with pytest.raises(UnsupportedError, match="Open the live view"):
+                async with broadcast.async_talkback(talkback):
+                    pytest.fail("Talkback opened before media arrived")
+            assert not station.talkback_commands
+        finally:
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+
+
+async def test_live_aac_eld_mid_talk_ends_the_half_duplex_speaker(
+    station: _TalkbackStation,
+) -> None:
+    async with (
+        camera(station, code="T8160") as (broadcast, talkback),
+        watching(broadcast, talkback) as live,
+        broadcast.async_talkback(talkback) as speaker,
+    ):
+        station.audio_stream_type = 7
+        while broadcast.live_audio is not LiveAudio.AAC_ELD:
+            assert await anext(live)
+        assert not speaker.active
+        with pytest.raises(UnsupportedError, match="has ended"):
+            await speaker.send(b"aac!")
+    assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+_LIMIT = 0.4
+
+
+async def test_half_duplex_stops_itself_at_the_talk_limit(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(talkback_data, "HALF_DUPLEX_TALK_LIMIT", _LIMIT)
+    async with camera(station, code="T8160") as (broadcast, talkback), watching(broadcast):
+        assert talkback.talk_limit == _LIMIT
+        async with broadcast.async_talkback(talkback) as speaker:
+            # No await since the start's receipt: the limit cannot have passed yet.
+            active_before = speaker.active
+            assert len(station.talkback_commands) == 1
+            await wait_until(lambda: len(station.talkback_commands) == 2)
+            started, stopped = station.command_times
+            # After the limit, once; the upper bound only catches a stop from elsewhere.
+            assert _LIMIT - 0.05 <= stopped - started < 2.5
+            assert (active_before, speaker.active) == (True, False)
+            with pytest.raises(UnsupportedError, match=r"0 s limit"):
+                await speaker.send(b"aac!")
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+async def test_the_exit_after_the_limit_waits_for_the_limits_stop(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exit awaits the stop the limit started: its unanswered reply is the caller's."""
+    monkeypatch.setattr(talkback_data, "HALF_DUPLEX_TALK_LIMIT", _LIMIT)
+    monkeypatch.setattr(session_module, "TALKBACK_REPLY_TIMEOUT", 0.3)
+    station.talkback_stop_code = None
+    async with camera(station, code="T8160") as (broadcast, talkback), watching(broadcast):
+        with pytest.raises(DeviceTimeoutError):
+            async with broadcast.async_talkback(talkback):
+                await wait_until(lambda: len(station.talkback_commands) == 2)
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+async def test_an_exit_before_the_limit_sends_one_stop_and_no_late_one(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(talkback_data, "HALF_DUPLEX_TALK_LIMIT", _LIMIT)
+    async with camera(station, code="T8160") as (broadcast, talkback), watching(broadcast):
+        async with broadcast.async_talkback(talkback):
+            pass
+        await asyncio.sleep(_LIMIT * 1.5)
+        assert [command for command, _, _ in station.talkback_commands] == [1005, 1006]
+
+
+async def test_full_duplex_has_no_talk_limit(
+    station: _TalkbackStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(talkback_data, "HALF_DUPLEX_TALK_LIMIT", _LIMIT)
+    async with camera(station) as (broadcast, talkback), watching(broadcast):
+        assert talkback.talk_limit is None
+        async with broadcast.async_talkback(talkback) as speaker:
+            await asyncio.sleep(_LIMIT * 1.5)
+            assert speaker.active
+            assert len(station.talkback_commands) == 1
+
+
+async def test_a_record_the_app_plays_nothing_of_leaves_the_live_audio_as_it_was(
+    station: _TalkbackStation,
+) -> None:
+    station.audio_stream_type = 7
+    async with (
+        camera(station, code="T8160") as (broadcast, talkback),
+        aclosing(broadcast.subscribe()) as live,
+    ):
+        while broadcast.live_audio is None:
+            assert await anext(live)
+        station.audio_media_version = 0
+        sent = station.media_frames_sent
+        while station.media_frames_sent < sent + 3:
+            assert await anext(live)
+        assert broadcast.live_audio is LiveAudio.AAC_ELD
+        assert broadcast.talkback_unready_reason(talkback) is not None

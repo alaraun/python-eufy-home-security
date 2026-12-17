@@ -118,8 +118,16 @@ from ..devices.settings import (
 from ..devices.station_config_support import StationFeature, restart_command, station_config_models
 from ..devices.station_config_support import config_support as station_config_support
 from ..devices.support import Evidence, Support
+from ..devices.talkback import (
+    BLOCKER_SETTINGS,
+    Talkback,
+    TalkbackBlocker,
+    TalkbackDuplex,
+    recipe_ids,
+    talkback_of,
+    talkback_spec,
+)
 from ..devices.talkback import START_ACTION as TALKBACK_ACTION
-from ..devices.talkback import Talkback, recipe_ids, talkback_of, talkback_spec
 from ..devices.timezones import TIMEZONE_DOMAIN, decode_zone
 from ..devices.types import DeviceKind, DeviceModel, model_for_serial
 from ..devices.variants import setting_in_use
@@ -3532,10 +3540,12 @@ class Station:
         description declares no talkback, where the eufy app does not offer it to this
         device or the client cannot tell (the account's country unknown), where the app
         talks to it over WebRTC, where the handler's start or stop has no library form,
-        where the speaker is not full duplex (no audio format described), and where the
-        cloud reports no channel for the device (the descriptor names no camera).
-        Otherwise ``DECLARED`` (generated from the eufy app's thing descriptions and
-        handlers): not verified on hardware.
+        where the mode is unknown or half duplex declares a codec other than AAC-LC (no
+        audio format described), and where the cloud reports no channel for the device
+        (the descriptor names no camera). Otherwise ``DECLARED`` (generated from the eufy
+        app's thing descriptions and handlers), in full or half duplex (push-to-talk): not
+        verified on hardware. A switched-off speaker or microphone is state, not support:
+        :meth:`talkback_blockers`.
         """
         if not self._is_paired(device_sn):
             return Evidence(Support.UNKNOWN, _NOT_PAIRED)
@@ -3564,12 +3574,23 @@ class Station:
                     f"the {name} handler starts or stops talkback {self._where(device_sn)} in a "
                     "way this library does not implement",
                 )
-            # Past the route check only the mode leaves the format unset (talkback_of).
-            mode = "an unknown mode" if talk.duplex is None else f"{talk.duplex.value} duplex"
+            # Past the route check only the mode and the half-duplex codec leave the format
+            # unset (talkback_of).
+            if talk.duplex is TalkbackDuplex.HALF:
+                audio = (
+                    "audio the client cannot tell"
+                    if talk.codec is None
+                    else f"{talk.codec.value} audio"
+                )
+                return Evidence(
+                    Support.UNKNOWN,
+                    f"the eufy app talks to a {name} in half duplex with {audio}, which this "
+                    "library does not send",
+                )
             return Evidence(
                 Support.UNKNOWN,
-                f"the eufy app talks to a {name} in {mode}, whose audio this library does "
-                "not describe",
+                f"the eufy app talks to a {name} in an unknown mode, whose audio this library "
+                "does not describe",
             )
         if talk.target is None:
             return Evidence(Support.UNKNOWN, f"the cloud reports no channel for this {name}")
@@ -3578,11 +3599,46 @@ class Station:
             if talk.skip_command or talk.start is None or talk.stop is None
             else f"with start {recipe_ids(talk.start)} and stop {recipe_ids(talk.stop)}"
         )
+        mode = "half duplex (push-to-talk)" if talk.push_to_talk else "full duplex"
         return Evidence(
             Support.DECLARED,
-            f"the eufy app talks to a {name} {self._where(device_sn)} over P2P in full duplex "
+            f"the eufy app talks to a {name} {self._where(device_sn)} over P2P in {mode} "
             f"{commands} (declared, eufy app; not verified on hardware)",
         )
+
+    def talkback_blockers(self, device_sn: str) -> tuple[TalkbackBlocker, ...]:
+        """The device settings that keep the eufy app's bottom-menu talk button from
+        starting talkback on ``device_sn``, from the state already read (no I/O), in
+        :class:`TalkbackBlocker` order: ``SPEAKER_OFF`` while ``speaker_on_off`` reads off,
+        ``MICROPHONE_OFF`` while ``microphone_on_off`` does (the app then says audio is
+        disabled). The app's hold-to-talk button does not check them.
+
+        A switch reads as the app reads it: the device's P2P block over the cloud's copy,
+        and the model's default (the thing description's) where neither reports it; a
+        default of off is a blocker until the device reports on. Empty before the
+        station's state is read, for a device not paired here, and for a setting the
+        model does not have (the app reads it as on). Talkback itself does not check
+        them: show the reason, or hide the control, before a press.
+        """
+        if self.state is None:
+            return ()
+        device = next(
+            (d for d in (self.device, *self.sub_devices) if d.device_sn == device_sn), None
+        )
+        if device is None:
+            return ()
+        params = self._reported_params(device) or {}
+        settings = self._settings_by_key(device_sn)
+        blockers: list[TalkbackBlocker] = []
+        for key, blocker in BLOCKER_SETTINGS.items():
+            setting = settings.get(key)
+            if setting is None or setting.read_param is None:
+                continue
+            reported = params.get(setting.read_param)
+            value = setting.default if reported is None else setting.decode(reported, params)
+            if value is False:
+                blockers.append(blocker)
+        return tuple(blockers)
 
     def quick_response_support(self, device_sn: str) -> Evidence:
         """How well playing a doorbell quick response on ``device_sn``
