@@ -11,6 +11,7 @@ from types import ModuleType
 import pytest
 
 from eufy_home_security.devices import lock_routes
+from eufy_home_security.devices._lock_routes_data import LOCK_ROUTES
 from eufy_home_security.devices.lock_routes import LockForm, lock_route
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,6 +88,30 @@ def test_mqtt_rules() -> None:
     assert lock_route("T0004" + TAIL, behind_station=True) is LockForm.P2P_1940
     assert lock_route("T0005" + TAIL, behind_station=True) is LockForm.MQTT
     assert lock_route("T0006" + TAIL, behind_station=True) is LockForm.MQTT
+
+
+STANDALONE_MQTT = sorted(code for code, rows in LOCK_ROUTES.items() if rows[0][2] == "standalone")
+"""The shipped products whose plain row takes MQTT on their own only."""
+
+
+@pytest.mark.parametrize("firmware", ["", "1.9.9.9", "2.0.0.0", "9.9.9.9"])
+@pytest.mark.parametrize("code", STANDALONE_MQTT)
+def test_a_lock_of_the_standalone_rule_takes_mqtt_on_its_own_at_every_firmware(
+    code: str, firmware: str
+) -> None:
+    """A product of the shipped table whose rule is ``standalone`` takes MQTT on its own and its
+    row's P2P form behind a station, at any firmware: the firmware its own station is reached
+    over WebRTC from (2.0.0.0 on a T8532 or T85M1) does not move the route."""
+    serial = code + TAIL
+    plain = LOCK_ROUTES[code][0][1]
+    assert plain is not None
+    behind = lock_routes._PLAIN_FORMS[plain]
+    assert lock_route(serial, behind_station=False, main_sw_version=firmware) is LockForm.MQTT
+    assert lock_route(serial, behind_station=True, main_sw_version=firmware) is behind
+
+
+def test_the_locks_reached_over_webrtc_on_their_own_take_the_standalone_rule() -> None:
+    assert {"T8532", "T85M1"} <= set(STANDALONE_MQTT)
 
 
 @pytest.mark.usefixtures("table")

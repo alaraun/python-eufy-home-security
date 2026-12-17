@@ -6542,6 +6542,54 @@ async def test_a_webrtc_only_station_is_reached_on_demand_as_a_p2p_station_is(
         assert session._idle_close == idle_close
 
 
+WEBRTC_LOCK_SN = "T8532P5000000001"
+"""A lock on its own whose station the eufy app reaches over WebRTC from firmware 2.0.0.0."""
+
+
+@pytest.mark.parametrize(
+    ("firmware", "rtc", "link"),
+    [
+        ("1.9.9.9", False, "P2PLink"),  # below the station's WebRTC route: a P2P station
+        ("2.0.0.0", True, "RtcLink"),  # from it, with the opt-in: a WebRTC station
+    ],
+)
+async def test_a_t8532_on_its_own_takes_its_commands_over_mqtt_whatever_reaches_its_station(
+    monkeypatch: pytest.MonkeyPatch, firmware: str, rtc: bool, link: str
+) -> None:
+    """A T8532 on its own takes lock and unlock over MQTT below and from the firmware its
+    station is reached over WebRTC at, as the eufy app does: the station's link (P2P or
+    WebRTC) does not pick the route."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    device = standalone_device(WEBRTC_LOCK_SN, main_sw_version=firmware) | RTC_INPUTS
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]), rtc=rtc)
+        try:
+            await eufy.async_discover(refresh=True)
+            control = eufy.lock_control(WEBRTC_LOCK_SN)
+            built = eufy.stations.get(WEBRTC_LOCK_SN)
+        finally:
+            await eufy.async_close()
+    assert (control.form, control.path) == (LockForm.MQTT, LockPath.MQTT)
+    assert built is not None
+    assert type(built.session._link).__name__ == link
+
+
+async def test_a_t8532_on_its_own_included_as_remote_takes_its_commands_over_mqtt() -> None:
+    """A T8532 on its own that no station of the client serves (included as remote) is read
+    as on its own, not behind a station: its route is MQTT."""
+    device = standalone_device(WEBRTC_LOCK_SN, main_sw_version="1.9.9.9")
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]), stations={WEBRTC_LOCK_SN: Reach.REMOTE})
+        try:
+            await eufy.async_discover(refresh=True)
+            control = eufy.lock_control(WEBRTC_LOCK_SN)
+            unserved = served_by(eufy)
+        finally:
+            await eufy.async_close()
+    assert unserved == {WEBRTC_LOCK_SN: "mqtt"}
+    assert (control.form, control.path) == (LockForm.MQTT, LockPath.MQTT)
+
+
 async def test_the_live_call_opener_takes_the_clients_rtc_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
