@@ -1131,9 +1131,10 @@ by a receipt (code 0) and no `0x0547`.
   a camera no condition names gets none. The conditions' serials and cloud types are
   generated from the app (`devices.app_models.APP_MODE_EDITOR_SERIALS` and
   `APP_MODE_EDITOR_TYPES`); their order is the library's, and the generator refuses an app
-  build whose mode editor branches differently. `devices.settings.mode_action_flags`
-  names the bits of each device the same way when it is given the device's serial, as the
-  station's writes do; without a serial it names the light alarm on every camera outside
+  build whose mode editor branches differently. `devices.settings.mode_action_flags` names
+  the bits of each device the same way when it is given the device's serial, as the
+  station's writes do; without a serial, or for the serial of a product the generated app
+  data does not know (a newer product), it names the light alarm on every camera outside
   the type list. A bit it does not name stays as reported on every write.
 
   A station can report the mask as a signed byte: on a HomeBase 2 a camera's Home action

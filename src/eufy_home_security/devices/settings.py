@@ -33,7 +33,7 @@ from ..p2p.mode_actions import (
     mode_action_on,
 )
 from ._device_alarm_data import DEVICE_ALARMS
-from .app_models import APP_MODE_EDITOR_SERIALS, APP_MODE_EDITOR_TYPES
+from .app_models import APP_MODE_EDITOR_SERIALS, APP_MODE_EDITOR_TYPES, APP_MODELS
 from .recipes import ConnectType
 from .types import MODELS, DeviceKind
 
@@ -443,6 +443,8 @@ _SENSOR_DOORBELL_ROLES: Final = (
 
 _MODE_EDITOR_SERIALS: Final = APP_MODE_EDITOR_SERIALS
 _MODE_EDITOR_TYPES: Final = APP_MODE_EDITOR_TYPES
+#: The serial prefixes the generated app data names (:data:`~.app_models.APP_MODELS`).
+_APP_PREFIXES: Final = frozenset(row[0] for row in APP_MODELS)
 
 
 def _fits(role: str, serial: str) -> bool:
@@ -462,8 +464,9 @@ def _mode_editor_shows_light(device_type: int | None, serial: str) -> bool:
     """Whether the eufy app's per-station mode editor shows the light alarm on the row of
     a camera of cloud ``device_type`` (one :data:`CAMERA_TYPE_ACTIONS` does not list) and
     ``serial``: the editor's conditions in its order, the first that holds decides
-    (declared, eufy app). A camera no condition names has none, as in the editor's last
-    branch."""
+    (declared, eufy app). A catalogued camera no condition names has none, as in the
+    editor's last branch; a camera of a product the generated app data does not know (a
+    newer product) keeps it, as without a serial."""
     serial = serial.strip().upper()
     if any(
         device_type in _MODE_EDITOR_TYPES.get(role, ()) or _fits(role, serial)
@@ -475,6 +478,8 @@ def _mode_editor_shows_light(device_type: int | None, serial: str) -> bool:
             return _fits(f"{group}_light", serial)
     if _fits("delivery_box", serial):
         return False
+    if serial[:5] not in _APP_PREFIXES:
+        return True
     if not _fits("wall_light", serial) or _fits("wall_light_excluded", serial):
         return False
     return _fits("wall_light_light", serial)
@@ -506,11 +511,12 @@ def mode_action_flags(
     :data:`CAMERA_TYPE_ACTIONS` lists, those of its type; for another camera with a
     ``serial``, without ``light_alarm`` unless the eufy app's mode editor shows it for that
     serial (declared, eufy app; see :func:`_mode_editor_shows_light`); without a serial (or
-    with an empty one), every camera flag. For a sensor of a known type that is not a motion
-    sensor's (:data:`MOTION_SENSOR_DEVICE_TYPES`), without ``motion_sensor_respond``. For a
-    doorbell, those of its type (:data:`DOORBELL_TYPE_ACTIONS`), the whole row for a type
-    whose catalogued doorbells have an alarm of their own, else (an unknown or unlisted
-    type) :data:`DOORBELL_DEFAULT_ACTIONS`. Empty for a scope without per-mode actions.
+    with an empty one) or with one of a product the generated app data does not know, every
+    camera flag. For a sensor of a known type that is not a motion sensor's
+    (:data:`MOTION_SENSOR_DEVICE_TYPES`), without ``motion_sensor_respond``. For a doorbell,
+    those of its type (:data:`DOORBELL_TYPE_ACTIONS`), the whole row for a type whose
+    catalogued doorbells have an alarm of their own, else (an unknown or unlisted type)
+    :data:`DOORBELL_DEFAULT_ACTIONS`. Empty for a scope without per-mode actions.
     """
     if scope is Scope.DOORBELL:
         if device_type is not None and device_type in _DOORBELL_TYPE_FLAGS:

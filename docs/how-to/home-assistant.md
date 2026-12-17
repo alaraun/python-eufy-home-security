@@ -1340,9 +1340,10 @@ A closed session (`async_close`) never reconnects on its own — build a new
   1, 8, 9, 14 and 15, the eufyCam, eufyCam E and eufyCam 2, 2C, 2 Pro and 2C Pro
   (`CAMERA_TYPE_ACTIONS`), and for a camera of another type by its serial, for example not
   on a T8400 or a T8130, on a T8170, and on a T8110 or a T814X by the serial's seventh
-  character; pass the serial: without it every camera outside the type list names
-  `light_alarm`; a light alarm bit a camera without the flag reports is kept on every
-  write); doorbell, as the eufy app offers them per cloud `device_type`
+  character; pass the serial: without it, or with the serial of a product the library's
+  generated app data does not know (a newer product), every camera outside the type list
+  names `light_alarm`; a light alarm bit a camera without the flag reports is kept on
+  every write); doorbell, as the eufy app offers them per cloud `device_type`
   (`DOORBELL_TYPE_ACTIONS`): `record`, `notification` and `report_monitor_center`, plus
   `station_alarm` for types 7, 16, 91 and 94-96, every camera flag for a doorbell with a
   siren and light of its own, and `notification`, `station_alarm` and

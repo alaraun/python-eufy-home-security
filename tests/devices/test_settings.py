@@ -250,8 +250,11 @@ def _serial(prefix: str, rest: str = "P2000067890") -> str:
         (_serial("T86C1"), 298, _FULL_CAMERA),
         (_serial("T81A0"), 10005, _UNLIT_CAMERA),
         (_serial("T84A1"), 151, _UNLIT_CAMERA),
-        # a camera no condition names: none, as the editor's last branch
-        (_serial("T8999"), None, _UNLIT_CAMERA),
+        # a catalogued camera no condition names: none, as the editor's last branch
+        (_serial("T8352"), None, _UNLIT_CAMERA),
+        # a product the generated app data does not know: every flag
+        (_serial("T8999"), None, _FULL_CAMERA),
+        (_serial("T8999"), 2, _UNLIT_CAMERA),  # a sensor's type decides first
         # an empty or blank serial is none: every flag, no sensor row either
         ("", None, _FULL_CAMERA),
         ("  ", None, _FULL_CAMERA),
@@ -264,6 +267,7 @@ def _serial(prefix: str, rest: str = "P2000067890") -> str:
         *((_serial("T8170"), t, _UNLIT_CAMERA) for t in (94, 95, 96, 126, 127)),
         # serials are read as the cloud lists them, in any case
         (" t8417p2000067890 ", None, _FULL_CAMERA),
+        (" t8400p2000067890 ", None, _UNLIT_CAMERA),
     ],
 )
 def test_with_its_serial_a_camera_s_light_alarm_follows_the_mode_editor(
@@ -331,6 +335,7 @@ def test_the_mode_editor_s_first_matching_condition_decides(
 ) -> None:
     table = {role: ((_LIT[:5], 0, ()),) if role in roles else () for role in _ROLES}
     monkeypatch.setattr(settings, "_MODE_EDITOR_SERIALS", table)
+    monkeypatch.setattr(settings, "_APP_PREFIXES", frozenset({_LIT[:5]}))
     flags = mode_action_flags(Scope.CAMERA, None, serial=_LIT)
     assert ("light_alarm" in flags) is lit
 
@@ -362,6 +367,7 @@ def test_a_serial_fits_a_clause_by_prefix_length_and_characters(
     table = dict.fromkeys(_ROLES, ())
     table.update(wall_light=(("T9001", 0, ()),), wall_light_light=(clause,))
     monkeypatch.setattr(settings, "_MODE_EDITOR_SERIALS", table)
+    monkeypatch.setattr(settings, "_APP_PREFIXES", frozenset({"T9001", "T9002"}))
     assert ("light_alarm" in mode_action_flags(Scope.CAMERA, None, serial=serial)) is fits
 
 
@@ -373,12 +379,19 @@ def test_a_camera_of_a_sensor_or_doorbell_row_s_type_has_no_light_alarm(
     table = {role: lit if role in ("indoor", "indoor_light") else () for role in _ROLES}
     monkeypatch.setattr(settings, "_MODE_EDITOR_SERIALS", table)
     monkeypatch.setattr(settings, "_MODE_EDITOR_TYPES", {role: frozenset({9001})})
+    monkeypatch.setattr(settings, "_APP_PREFIXES", frozenset({_LIT[:5]}))
     assert "light_alarm" not in mode_action_flags(Scope.CAMERA, 9001, serial=_LIT)
     assert "light_alarm" in mode_action_flags(Scope.CAMERA, 9002, serial=_LIT)
 
 
 def test_the_generated_data_gives_every_mode_editor_role_the_library_reads() -> None:
     assert set(APP_MODE_EDITOR_SERIALS) | set(APP_MODE_EDITOR_TYPES) == set(_ROLES)
+
+
+def test_every_product_a_mode_editor_condition_names_is_in_the_app_data() -> None:
+    """The unknown-product rule never shadows a condition of the mode editor."""
+    named = {clause[0] for clauses in APP_MODE_EDITOR_SERIALS.values() for clause in clauses}
+    assert named <= settings._APP_PREFIXES
 
 
 def test_the_mode_editor_s_sensor_and_doorbell_types_are_the_library_s() -> None:
