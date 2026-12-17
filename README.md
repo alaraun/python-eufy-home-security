@@ -35,7 +35,7 @@ automatically, so do not add this repository to HACS.
   notices.
 - **Push events over FCM**: guard-mode changes made elsewhere (app, keypad, schedule),
   and events when the host is not on the station's LAN.
-- **A session cache**, so a restart needs no cloud call.
+- **A session cache**, so a restart needs no login and, for a HomeBase, no cloud call.
 - **Per-model settings from eufy's own code**: each product's settings (values, labels,
   units, how to write and read them) are generated from the thing description and
   handler the eufy app downloads, and ship with the library for 168 products.

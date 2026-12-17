@@ -75,9 +75,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The store caches the cloud session, the station owner's id, the station's cipher
-key **and the device list**, so a warm start needs no cloud call at all — it reads
-the cached list and talks to the station over the LAN. Force a fresh device list
+The store caches the cloud session, the station owner's id, the station's cipher key
+**and the device list**, so a warm start needs no cloud call at all — it reads the
+cached list and talks to the station over the LAN (a station reached on demand, such
+as a battery camera or doorbell on its own, and a lock no station serves take their
+state from the device list, so `async_start()` starts one fetch of the list for them).
+Force a fresh device list
 with `await eufy.async_discover(refresh=True)`. Keep the file private: after a
 successful login it also holds the account password, so later runs may pass `None`
 and still log in again by themselves when the session expires. `password` may also

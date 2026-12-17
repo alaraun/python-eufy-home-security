@@ -513,13 +513,14 @@ A normal HA restart performs no login and no device fetch: `async_login()` and
 station identities and cipher keys. The same holds during a eufy cloud outage or a
 throttle: every entity is built and local control works. Only the FCM push needs the
 cloud to be answering when it starts; `async_start()` logs that failure instead of
-raising, so call it again later to retry the push. One exception: for a lock no station
-of the client serves (a Wi-Fi lock) the cached list keeps its last state (the last
-reading taken: the fetched copy, a push, its MQTT status report), so `lock_state` reads
-it at once, and `async_start(p2p=True)` starts one device-list fetch to replace it, as
-the eufy app shows its kept record and refreshes its list when it starts. That fetch runs
-beside the stations' start, not before it: a slow or unanswering cloud delays no station
-and does not hold up `async_start()` (see [§ Locks](#locks)).
+raising, so call it again later to retry the push. One exception: a station reached on
+demand (`station.connects_on_demand`) and a lock no station of the client serves (a Wi-Fi
+lock) read their state from the cached list at once (for such a lock its last reading
+taken: the fetched copy, a push, its MQTT status report), and `async_start(p2p=True)`
+starts one device-list fetch for both to replace it when no list was fetched in this run,
+as the eufy app shows its kept record and refreshes its list when it starts. That fetch
+runs beside the stations' start, not before it: a slow or unanswering cloud delays no
+station and does not hold up `async_start()` (see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -824,7 +825,11 @@ A `DataUpdateCoordinator[StationState]` per station:
   - The library refreshes that state itself: one device-list fetch for the account
     every `cloud_state_refresh` seconds (`EufySecurity(cloud_state_refresh=…)`, default
     `CLOUD_STATE_REFRESH` = 1 h, started by `async_start(p2p=True)`), each change
-    arriving as `StationStateChanged`. A guard-mode push updates it at once, and so does
+    arriving as `StationStateChanged`. After a warm start (a restart, a reload) the
+    station's state is the cached copy, and `async_start(p2p=True)` starts one fetch of
+    the list beside the stations' start (not awaited) when no list was fetched in this
+    run, as the eufy app refreshes its list when it starts; a cold cache is fetched before
+    `async_start()` returns. A guard-mode push updates it at once, and so does
     a confirmed arm: `station.state` and the next `async_update()` carry the mode the
     station confirmed until a newer cloud snapshot or push reports another one.
     `await eufy.async_refresh_cloud_state()` fetches on request (a "refresh" button);
@@ -2271,10 +2276,10 @@ reads it at once: `source` `cloud`, `observed_at` the value's time, and
 `eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
 starts one fetch of the list beside the stations' start (not awaited) when no list was
 fetched in this run, and the fetched copy replaces that state unless the kept one is newer;
-the loop then refreshes it every `cloud_state_refresh`
-seconds as it does a station's copy (also on an account without any station); an account
-without such a lock fetches nothing more at start. A cache written by an older version
-keeps no state for the lock: `lock_state` is None until that fetch. A lock that is its own
+the loop then refreshes it every `cloud_state_refresh` seconds as it does a station's copy
+(also on an account without any station); an account without such a lock or a station
+reached on demand fetches nothing more at start. A cache written by an older version keeps
+no state for the lock: `lock_state` is None until that fetch. A lock that is its own
 station takes its MQTT status reports into its station's reading.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
@@ -4657,8 +4662,9 @@ can prove what a boundary mock cannot:
 
 - **A warm restart makes no cloud call:** build with `warm_store(...)` and assert
   `cloud.calls == []` after `async_login()`, `async_discover()` and `async_start()` (when
-  the list holds a lock no station serves, `async_start()` starts one list fetch beside it,
-  its `"devices"` and `"houses"` calls: wait for them before asserting).
+  the list holds a lock no station serves or a station reached on demand, `async_start()`
+  starts one list fetch beside it, its `"devices"` and `"houses"` calls: wait for them
+  before asserting).
 - **A first setup:** start from `MemoryStore()` instead.
 - **Repair flows:** set `cloud.login_error = LoginLimitedError(retry_after=…)`; the
   hold-off is recorded, so `async_cloud_status()` agrees with the error.
