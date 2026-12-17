@@ -284,9 +284,10 @@ _VIDEO_ACTIONS: Final = (
 
 MODE_ACTION_FLAGS: Final[Mapping[Scope, Mapping[str, int]]] = MappingProxyType(
     {
-        # The app's per-mode actions of a camera (device_type 1, 8, 9, 14, 15, 19, 23 ...): record,
-        # notification, its own siren, the HomeBase alarm and the light; plus the
-        # monitoring-centre report every device gets. No privacy or respond bit.
+        # The app's per-mode actions of a camera: record, notification, its own siren, the
+        # HomeBase alarm and the light; plus the monitoring-centre report every device gets.
+        # No privacy or respond bit. The light depends on the camera's type
+        # (CAMERA_TYPE_ACTIONS, see mode_action_flags).
         Scope.CAMERA: MappingProxyType({name: ACTION_FLAGS[name] for name in _VIDEO_ACTIONS}),
         # A doorbell's: the camera's actions at most; which of them the app offers depends
         # on the doorbell's type (DOORBELL_TYPE_ACTIONS, see mode_action_flags).
@@ -369,6 +370,26 @@ _OTHER_SENSOR_FLAGS: Final = _row(
     Scope.SENSOR, frozenset(MODE_ACTION_FLAGS[Scope.SENSOR]) - {"motion_sensor_respond"}
 )
 
+_CAMERA_ACTIONS: Final = frozenset(_VIDEO_ACTIONS) - {"report_monitor_center"}
+
+CAMERA_TYPE_ACTIONS: Final[Mapping[int, frozenset[str]]] = MappingProxyType(
+    {
+        **dict.fromkeys((1, 8, 9, 14, 15), _CAMERA_ACTIONS - {"light_alarm"}),
+        **dict.fromkeys((19, 23, 24, 26, 49, 301, 302, 303, 311), _CAMERA_ACTIONS),
+    }
+)
+"""Per cloud device type, the per-mode actions the eufy app offers a camera of that type
+behind a station, besides the monitoring-centre report every device has (declared, eufy
+app): the light alarm only for some of them. A camera of another type has every camera
+flag. A light alarm bit reported for a camera without the flag is kept on every write."""
+
+_CAMERA_TYPE_FLAGS: Final[Mapping[int, Mapping[str, int]]] = MappingProxyType(
+    {
+        device_type: _row(Scope.CAMERA, names | {"report_monitor_center"})
+        for device_type, names in CAMERA_TYPE_ACTIONS.items()
+    }
+)
+
 DOORBELL_TYPE_ACTIONS: Final[Mapping[int, frozenset[str]]] = MappingProxyType(
     {
         **dict.fromkeys((5, 93), frozenset({"record", "notification"})),
@@ -420,8 +441,9 @@ _DEVICE_ALARM_DOORBELL_TYPES: Final = frozenset(
 def mode_action_flags(scope: Scope, device_type: int | None = None) -> Mapping[str, int]:
     """The named action bits of a device of ``scope`` with the cloud ``device_type``.
 
-    :data:`MODE_ACTION_FLAGS` of the scope; for a sensor of a known type that is not a
-    motion sensor's (:data:`MOTION_SENSOR_DEVICE_TYPES`), without
+    :data:`MODE_ACTION_FLAGS` of the scope; for a camera of a type
+    :data:`CAMERA_TYPE_ACTIONS` lists, those of its type; for a sensor of a known type that
+    is not a motion sensor's (:data:`MOTION_SENSOR_DEVICE_TYPES`), without
     ``motion_sensor_respond``. For a doorbell, those of its type
     (:data:`DOORBELL_TYPE_ACTIONS`), the whole row for a type whose catalogued doorbells
     have an alarm of their own, else (an unknown or unlisted type)
@@ -433,6 +455,8 @@ def mode_action_flags(scope: Scope, device_type: int | None = None) -> Mapping[s
         if device_type in _DEVICE_ALARM_DOORBELL_TYPES:
             return MODE_ACTION_FLAGS[scope]
         return _DOORBELL_DEFAULT_FLAGS
+    if scope is Scope.CAMERA and device_type is not None and device_type in _CAMERA_TYPE_FLAGS:
+        return _CAMERA_TYPE_FLAGS[device_type]
     known = device_type is not None
     if scope is Scope.SENSOR and known and device_type not in MOTION_SENSOR_DEVICE_TYPES:
         return _OTHER_SENSOR_FLAGS

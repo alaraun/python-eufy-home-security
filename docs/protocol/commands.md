@@ -1122,6 +1122,13 @@ by a receipt (code 0) and no `0x0547`.
   (`0x04B1`) and its light (`0x0578`) when it triggered in Away, while a camera at 9
   (record, notify) raised nothing. Its bit names are **[app]**.
 
+  Not every device gets every bit as a switch: the eufy app offers the light alarm (128)
+  to some cameras only (to none of cloud `device_type` 1, 8, 9, 14 and 15; others it
+  decides by product) and fewer bits to doorbells and sensors **[app]**.
+  `devices.settings.mode_action_flags` names the bits of each device (the light alarm on
+  every camera but those five types, also on some to which the eufy app offers none); a
+  bit it does not name stays as reported on every write.
+
   A station can report the mask as a signed byte: on a HomeBase 2 a camera's Home action
   was reported as -119, the byte of 137 (record, notification, light alarm) ([reported by
   users](../reference/hardware-verification.md#reported-by-users)). The eufy app tests

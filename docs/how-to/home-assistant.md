@@ -1310,15 +1310,19 @@ A closed session (`async_close`) never reconnects on its own — build a new
   `camera_action_custom_1`…`_3`, each doorbell `doorbell_action_<mode>`, each sensor
   `sensor_action_<mode>`, and `mode_action_flags(scope, device.device_type)` names the
   bits that apply to that device (camera: `record`, `camera_siren`, `station_alarm`,
-  `notification`, `light_alarm`, `report_monitor_center`; doorbell, as the eufy app
-  offers them per cloud `device_type` (`DOORBELL_TYPE_ACTIONS`): `record`,
-  `notification` and `report_monitor_center`, plus `station_alarm` for types 7, 16, 91
-  and 94-96, every camera flag for a doorbell with a siren and light of its own, and
-  `notification`, `station_alarm` and `report_monitor_center` for a type that is
-  unknown or in no list (`DOORBELL_DEFAULT_ACTIONS`); sensor: `notification`,
-  `station_alarm`, `report_monitor_center`, and `motion_sensor_respond` on a motion
-  sensor only, cloud `device_type` 10 or 127; `async_set_mode_action` refuses a flag
-  the device does not have). A flag is on as the app's checkbox is ticked:
+  `notification`, `report_monitor_center`, and `light_alarm` except for cloud
+  `device_type` 1, 8, 9, 14 and 15, the eufyCam, eufyCam E and eufyCam 2, 2C, 2 Pro and
+  2C Pro, to which the eufy app offers no light alarm (`CAMERA_TYPE_ACTIONS`; a light
+  alarm bit such a camera reports is kept on every write; other cameras keep it, also
+  some to which the eufy app, deciding by product, offers none); doorbell, as the eufy app
+  offers them per cloud `device_type` (`DOORBELL_TYPE_ACTIONS`): `record`, `notification`
+  and `report_monitor_center`, plus `station_alarm` for types 7, 16, 91 and 94-96, every
+  camera flag for a doorbell with a siren and light of its own, and `notification`,
+  `station_alarm` and `report_monitor_center` for a type that is unknown or in no list
+  (`DOORBELL_DEFAULT_ACTIONS`); sensor: `notification`, `station_alarm`,
+  `report_monitor_center`, and `motion_sensor_respond` on a motion sensor only, cloud
+  `device_type` 10 or 127; `async_set_mode_action` refuses a flag the device does not
+  have). A flag is on as the app's checkbox is ticked:
   `motion_sensor_respond` is the app's "React to motion", on while its bit (32) is
   **clear** (`MODE_ACTION_INVERTED`); read a switch with `mode_action_on(flag, mask)`,
   never `mask & bit`. Turning it off

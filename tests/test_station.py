@@ -2357,9 +2357,10 @@ _EUFYCAM_2C_SN = "T8113P0000000001"
 
 @pytest.fixture
 async def lit_hb2(fake: FakeStation) -> AsyncIterator[Station]:
-    """A HomeBase 2 whose second camera (channel 1) reports its Home action 137 (record,
-    notification, light alarm) as the signed byte -119."""
-    hb2 = _homebase2(fake, _EUFYCAM_2C_SN)
+    """A HomeBase 2 whose second camera, a eufyCam 2C (cloud type 8, no light alarm
+    action), reports its Home action 137 (record, notification, bit 128) as the signed
+    byte -119."""
+    hb2 = _homebase2(fake, _EUFYCAM_2C_SN, more_type=8)
     fake.params[0].update({1225: "1", 1166: "0", 1171: "0"})
     fake.params[1] = {1225: "-119", 1166: "0", 1171: "0"}
     yield hb2
@@ -2367,20 +2368,24 @@ async def lit_hb2(fake: FakeStation) -> AsyncIterator[Station]:
 
 
 @pytest.mark.parametrize("signed", [True, False])
-async def test_a_signed_home_action_turns_its_light_alarm_off_and_on(
+async def test_a_signed_home_action_keeps_bit_128_on_a_notification_write(
     lit_hb2: Station, fake: FakeStation, signed: bool
 ) -> None:
-    """The write carries the unsigned mask; a read-back of the same byte, signed or not,
-    confirms it."""
+    """The write carries the unsigned mask with bit 128 kept; a read-back of the same
+    byte, signed or not, confirms it."""
     fake.signed_actions = signed
     camera = _EUFYCAM_2C_SN
-    assert await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=camera) == 9
+    assert (
+        await lit_hb2.async_set_mode_action("home", "notification", False, device_sn=camera) == 129
+    )
     assert fake.mode_tables_received[-1]["devices"] == [
-        {"device_channel": 1, "action": 9},
+        {"device_channel": 1, "action": 129},
         {"device_channel": 0, "action": 1},
     ]
-    assert fake.params[1][1225] == "9"
-    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 137
+    assert fake.params[1][1225] == ("-127" if signed else "129")
+    assert (
+        await lit_hb2.async_set_mode_action("home", "notification", True, device_sn=camera) == 137
+    )
     assert fake.mode_tables_received[-1]["devices"][0] == {"device_channel": 1, "action": 137}
     assert fake.params[1][1225] == ("-119" if signed else "137")
     state = await lit_hb2.async_update()
@@ -2394,13 +2399,22 @@ async def test_a_signed_action_the_station_keeps_names_only_the_flag_not_applied
     monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
     fake.apply_settings = False  # a zero receipt, and the station keeps -119
     with pytest.raises(CommandNotAppliedError) as err:
-        await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=_EUFYCAM_2C_SN)
+        await lit_hb2.async_set_mode_action("home", "notification", False, device_sn=_EUFYCAM_2C_SN)
     assert str(err.value) == (
-        "home mode table not confirmed (T8113***0001 light_alarm: wrote off, station reports "
-        "on): command 1255 not confirmed: channel 1 param 1225 (camera_action_home): wrote 9, "
-        "station reports 137"
+        "home mode table not confirmed (T8113***0001 notification: wrote off, station reports "
+        "on): command 1255 not confirmed: channel 1 param 1225 (camera_action_home): wrote "
+        "129, station reports 137"
     )
     assert err.value.device_sns == (_EUFYCAM_2C_SN,)
+
+
+async def test_a_camera_without_the_light_alarm_refuses_it_and_sends_nothing(
+    lit_hb2: Station, fake: FakeStation
+) -> None:
+    with pytest.raises(UnsupportedError, match="'light_alarm' is not a flag of camera_action_home"):
+        await lit_hb2.async_set_mode_action("home", "light_alarm", False, device_sn=_EUFYCAM_2C_SN)
+    assert fake.mode_tables_received == []
+    assert fake.params[1][1225] == "-119"
 
 
 async def test_a_written_delay_the_station_does_not_report_is_not_read_as_0(
@@ -2423,16 +2437,18 @@ async def test_a_written_delay_the_station_does_not_report_is_not_read_as_0(
 async def test_signed_actions_signs_only_an_action_byte_with_bit_128(
     lit_hb2: Station, fake: FakeStation
 ) -> None:
-    """The light alarm alone (128) is signed; a mask above a byte and a delay of 128 s or more
-    are reported as written."""
+    """An action byte with bit 128 is signed; a mask above a byte and a delay of 128 s or
+    more are reported as written."""
     fake.signed_actions = True
     camera = _EUFYCAM_2C_SN
-    fake.params[1][1225] = "0"
-    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 128
+    fake.params[1][1225] = "136"
+    assert (
+        await lit_hb2.async_set_mode_action("home", "notification", False, device_sn=camera) == 128
+    )
     assert fake.params[1][1225] == "-128"
-    fake.params[1][1225] = "265"  # bit 256, record, notification
-    assert await lit_hb2.async_set_mode_action("home", "light_alarm", True, device_sn=camera) == 393
-    assert fake.params[1][1225] == "393"
+    fake.params[1][1225] = "393"  # bit 256, bit 128, record, notification
+    assert await lit_hb2.async_set_mode_action("home", "record", False, device_sn=camera) == 392
+    assert fake.params[1][1225] == "392"
     await lit_hb2.async_set_mode_delays("home", entry_s=180, entry_devices={camera: True})
     assert fake.params[1][1166] == "180"
 
@@ -3054,10 +3070,14 @@ async def test_async_camera_image_passes_numbered_keyframe_to_station_session(
 
 
 def _homebase2(
-    fake: FakeStation, *more_cameras: str, hub_sn: str = SYNTHETIC.homebase2_station_sn
+    fake: FakeStation,
+    *more_cameras: str,
+    hub_sn: str = SYNTHETIC.homebase2_station_sn,
+    more_type: int = CAMERA.device_type,
 ) -> Station:
     """A HomeBase 2 (history verb 10017; or the station ``hub_sn``) on ``fake`` with the
-    synthetic camera on channel 0 and ``more_cameras`` on the channels after it."""
+    synthetic camera on channel 0 and ``more_cameras`` (cloud type ``more_type``) on the
+    channels after it."""
     hb2_sn = hub_sn
     fake.serial = hb2_sn
     fake.static_key = static_key(hb2_sn, fake.did)
@@ -3067,7 +3087,13 @@ def _homebase2(
 
     session = StationSession(hb2_sn, credentials, host="127.0.0.1", port=fake.discovery_port)
     cameras = [
-        dataclasses.replace(CAMERA, device_sn=sn, station_sn=hb2_sn, channel=channel)
+        dataclasses.replace(
+            CAMERA,
+            device_sn=sn,
+            station_sn=hb2_sn,
+            channel=channel,
+            device_type=more_type if channel else CAMERA.device_type,
+        )
         for channel, sn in enumerate((SYNTHETIC.camera_sn, *more_cameras))
     ]
     return Station(dataclasses.replace(STATION, device_sn=hb2_sn), session, sub_devices=cameras)

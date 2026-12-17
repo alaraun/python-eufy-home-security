@@ -44,6 +44,7 @@ from .sections import (
     setting_section,
 )
 from .settings import (
+    CAMERA_TYPE_ACTIONS,
     DOORBELL_DEFAULT_ACTIONS,
     DOORBELL_TYPE_ACTIONS,
     MODE_ACTION_ALARM_AFFECTING,
@@ -93,6 +94,7 @@ from .types import (
 
 __all__ = [
     "ALARM_AFFECTING",
+    "CAMERA_TYPE_ACTIONS",
     "CHIME_TONES",
     "COMMAND_NAMES",
     "CROSS_CAMERA_ELIGIBLE_EVIDENCE",
