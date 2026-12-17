@@ -15,12 +15,11 @@ from ...devices.types import DeviceKind, model_for_serial
 from ...events import HistoryRecord
 from ...exceptions import (
     DeviceTimeoutError,
-    ProtocolError,
     RecordingRefError,
     RecordNotFoundError,
     UnsupportedError,
 )
-from ...recordings import RecordingRef, _second_after, encode_ref, issue_ref, row_started
+from ...recordings import RecordingRef, encode_ref, issue_ref, row_started, second_after
 from .._json import json_int
 from ..messages import (
     CMD_DATABASE,
@@ -194,12 +193,12 @@ class _DayWalk:
         """Continue a timestamp walk without losing rows tied at its boundary.
 
         Query one second after the oldest timestamp, including the boundary on
-        stations with either exclusive or inclusive cursors. Compensate for
-        identities at the boundary and, once inclusive behaviour is observed,
-        identities at the cursor itself.
+        stations with either exclusive or inclusive cursors. Keep the logical
+        page size during normal progression; compensate for known overlap
+        identities only when a full page makes no progress.
         """
         if len(rows) > self._wire_count:
-            raise ProtocolError("local history exceeded its requested count")
+            return self._local_warning("local history exceeded its requested count")
 
         short = len(rows) < self._wire_count
         if short:
@@ -213,29 +212,22 @@ class _DayWalk:
                 if not any(row.start_time for row in rows)
                 else "incomplete start_time data"
             )
-            _LOGGER.warning(
-                "%s: local history pagination stopped: %s",
-                self._log_name,
-                reason,
-            )
-            return reason
+            return self._local_warning(reason)
 
         fresh = False
         times: list[str] = []
         for row in rows:
             stamp = history_cursor_time(row.start_time or "")
-            if len(stamp) != 14 or not stamp.isascii() or not stamp.isdigit():
-                raise ProtocolError("local history has an invalid pagination timestamp")
             if not row.record_id:
-                raise ProtocolError("local history has no stable pagination identity")
+                return self._local_warning("local history has no stable pagination identity")
 
             try:
-                _second_after(stamp)
-            except ValueError as err:
-                raise ProtocolError("local history has an invalid pagination timestamp") from err
+                second_after(stamp)
+            except ValueError:
+                return self._local_warning("local history has an invalid pagination timestamp")
 
             if self._time_cursor != "0" and stamp > self._time_cursor:
-                raise ProtocolError("local history returned rows beyond its cursor")
+                return self._local_warning("local history returned rows beyond its cursor")
 
             if stamp == self._time_cursor:
                 self._inclusive_cursor = True
@@ -246,29 +238,35 @@ class _DayWalk:
                 self._local_times[row.record_id] = stamp
                 self._local_time_counts[stamp] = self._local_time_counts.get(stamp, 0) + 1
             elif previous != stamp:
-                raise ProtocolError("local history changed a pagination identity's timestamp")
+                return self._local_warning(
+                    "local history changed a pagination identity's timestamp"
+                )
 
             times.append(stamp)
 
         if not fresh:
-            # An inclusive cursor can also replay the following second.
-            # Recover at the same cursor if its overlap was underestimated.
-            overlap = self._local_time_counts.get(
-                self._boundary or "", 0
-            ) + self._local_time_counts.get(self._time_cursor, 0)
+            # A full overlap-only page may hide further identities.
+            # Expand at the same cursor under either cursor reading.
+            overlap = self._local_time_counts.get(self._boundary or "", 0)
+            if self._inclusive_cursor:
+                overlap += self._local_time_counts.get(self._time_cursor, 0)
+
             expanded = self._key.page_size + overlap
-            if (
-                self._inclusive_cursor
-                and expanded > self._wire_count
-                and len(self._pages) + 1 < HISTORY_MAX_PAGES
-            ):
+            if expanded > self._wire_count and len(self._pages) + 1 < HISTORY_MAX_PAGES:
                 self._wire_count = expanded
+                _LOGGER.debug(
+                    "%s: local history continuation count %d (%d logical, %d overlap)",
+                    self._log_name,
+                    self._wire_count,
+                    self._key.page_size,
+                    overlap,
+                )
                 return None
-            raise ProtocolError("local history pagination made no progress")
+            return self._local_warning("local history pagination made no progress")
 
         boundary = min(times)
         if self._boundary is not None and boundary > self._boundary:
-            raise ProtocolError("local history pagination moved backwards")
+            return self._local_warning("local history pagination moved backwards")
 
         if len(self._pages) + 1 >= HISTORY_MAX_PAGES:
             _LOGGER.warning(
@@ -279,22 +277,15 @@ class _DayWalk:
             )
             return "page limit"
 
-        cursor = _second_after(boundary)
-        overlap = self._local_time_counts.get(boundary, 0)
-        if self._inclusive_cursor:
-            overlap += self._local_time_counts.get(cursor, 0)
-
         self._boundary = boundary
-        self._time_cursor = cursor
-        self._wire_count = self._key.page_size + overlap
-        _LOGGER.debug(
-            "%s: local history continuation count %d (%d logical, %d overlap)",
-            self._log_name,
-            self._wire_count,
-            self._key.page_size,
-            overlap,
-        )
+        self._time_cursor = second_after(boundary)
+        self._wire_count = self._key.page_size
         return None
+
+    def _local_warning(self, reason: str) -> str:
+        """End this day's walk, retaining received rows for every reader."""
+        _LOGGER.warning("%s: local history pagination stopped: %s", self._log_name, reason)
+        return reason
 
 
 class HistoryQueries:

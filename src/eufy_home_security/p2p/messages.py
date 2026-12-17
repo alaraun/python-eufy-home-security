@@ -69,9 +69,10 @@ DB_QUERY_HISTORY = 10011
 #: whose thing description does not name :data:`DB_QUERY_HISTORY` (a HomeBase 2, a
 #: standalone camera; :func:`history_query_verb`): with the
 #: app's field set (:func:`local_events_query_payload`) it returns one page of
-#: ``count`` records of one day, newest first; ``start_time`` pages back from the
-#: oldest row's start time **[declared: app; the reply and its ``start_time`` paging
-#: verified on a HomeBase 2]**.
+#: ``count`` records of one day, newest first; the app pages from the oldest row's
+#: ``start_time`` **[declared: app; the reply and its ``start_time`` paging verified
+#: on a HomeBase 2]**. The library overlaps that second to retain tied rows
+#: (its own paging rule, from a contributor's HomeBase 2 measurements).
 DB_QUERY_LOCAL_EVENTS = 10017
 #: The event-count verb: per device the number of events and the path of the newest
 #: event's still (``crop_hb3_path``). A standalone T8170 answers it and not 10011;
@@ -438,8 +439,10 @@ def local_events_query_payload(
     recorded camera filter, :func:`history_query_device`). Without them the query is
     station-wide. Dates are ``YYYYMMDD``;
     the app asks for one day as ``start_date`` = that day, ``end_date`` = the next,
-    ``count`` 20. ``start_time`` ``"0"`` asks for the newest rows; a later page passes
-    the previous page's oldest ``start_time`` as :func:`history_cursor_time` renders it.
+    ``count`` 20. ``start_time`` ``"0"`` asks for the newest rows; the app passes the
+    previous page's oldest ``start_time`` as :func:`history_cursor_time` renders it.
+    The library's day walk instead asks from one second after the oldest start,
+    dedupes by record id and expands ``count`` only when a full page adds no new id.
     """
     return {
         "cmd": DB_QUERY_LOCAL_EVENTS,

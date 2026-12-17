@@ -20,6 +20,7 @@ from eufy_home_security.recordings import (
     encode_cursor,
     encode_ref,
     issue_ref,
+    second_after,
 )
 from eufy_home_security.testing import SYNTHETIC
 
@@ -253,3 +254,20 @@ def test_a_reference_is_no_page_cursor() -> None:
     text = encode_ref(RecordingRef(DAY, DAYED_ID, CAMERA), station_sn=STATION)
     with pytest.raises(RecordingCursorError, match="not a recordings cursor"):
         decode_cursor(text, **LISTING)
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2026091612131",
+        "2026091612131400",
+        "2026091612131x",
+        "\uff12\uff10\uff12\uff160916121314",
+        "20260230121314",
+        "20260916241314",
+        "99991231235959",
+    ],
+)
+def test_second_after_rejects_invalid_wall_clock_times(stamp: str) -> None:
+    with pytest.raises(ValueError, match=r"expected YYYYMMDDHHMMSS|day|hour|no time follows it"):
+        second_after(stamp)

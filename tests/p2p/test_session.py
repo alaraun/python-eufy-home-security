@@ -1879,7 +1879,7 @@ async def test_a_station_outside_the_homebase_3_family_is_paged_by_start_time() 
     assert history[19].start_time is not None
     assert history_cursor_time(history[19].start_time) == "20260916120047"
     assert second["start_time"] == "20260916120048"
-    assert second["count"] == 21
+    assert second["count"] == 20
     assert pages == 3 + 1  # 43 distinct rows in three pages; 14 in one  # hygiene: ok
     assert [r.record_id for r in older] == [r["record_id"] for r in today[9::-1]]
     assert all(q["start_time"] == "0" for q in station.history_queries[pages : pages + 1])

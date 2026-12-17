@@ -673,9 +673,24 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   `Station.async_history_record` does on a standalone device. Every hub (each kind-station
   product and each station the app addresses as a hub) keeps its list.
 
-  The next page passes the previous page's oldest `start_time` as `start_time`, separators stripped
-  (`YYYYMMDDHHMMSS`); a page shorter than `count`, or one that starts with the row the
-  last one started with, is the last. The app's per-query timeout is the thing
+  The app pages from the previous page's oldest `start_time`, separators stripped
+  (`YYYYMMDDHHMMSS`), with a count of 20 and keeps rows by `record_id`. A strictly older
+  cursor can therefore omit unseen recordings tied at the boundary second.
+  The library's own paging rule asks from one second after the oldest start (T+1),
+  deduping by `record_id`. It retains the logical page size (20 by default) while
+  full pages yield new identities. When a full page yields no new identity, it retries
+  at the same cursor with the logical size plus the number of known boundary identities
+  (also the cursor second's identities when an inclusive cursor has been observed).
+  After progress it returns to the logical size. A short page ends the day; a malformed
+  full page or a full page that cannot progress ends the day with a WARNING, retaining
+  the received rows. A station that silently caps a larger request may still hide rows
+  when a same-second crowd fills its capacity. A boundary at 23:59:59 uses the next day's
+  `000000` cursor with the original `start_date`; this rollover is tested synthetically,
+  not measured on hardware. The overlap rule is based on a contributor's HomeBase 2
+  measurements [reported], not an app rule; inclusive cursors and capped responses are
+  exercised synthetically. Other 10017 hardware remains unmeasured.
+
+  The app's per-query timeout is the thing
   property `device_query_event_timeout` (default 13 s), `device_query_event_retry_time`
   (default 2) retries; result codes `-1008` (storage removed) and `-118` (no card) mean
   "no database" and end the listing. The library takes the reply like a 10011 page
