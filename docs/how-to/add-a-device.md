@@ -63,6 +63,36 @@ The device configuration also gives `APP_PERIOD_PING`: the product codes whose f
 app keeps alive for a window after a command (`devices.model_settings.keepalive_window`,
 `docs/protocol/rtc-signaling.md` § Station link).
 
+Three more inputs give `APP_MODE_EDITOR_SERIALS` and `APP_MODE_EDITOR_TYPES`, the serials
+and cloud types of each device-row condition of the app's per-station mode editor
+(`devices.settings.mode_action_flags` decides from them which cameras offer the per-mode
+light alarm): the app's serial helpers (the class whose methods each test a serial by
+prefix, length and characters), the mode editor's source (the method that builds a
+device's row) and a roles file. The roles file is JSON written by hand for each app build
+from the mode editor's source: per role the library reads, the operands that one condition
+of the editor ORs, in its order (a helper's name, or a cloud type the condition compares
+the device's type with); the views of the light alarm's row, the device state fields and
+the type field the conditions read; and the skeleton of that source:
+
+```json
+{"roles": {"sensor_smoke": [22, "<helper>"], "indoor": ["<helper>"], "...": ["..."]},
+ "light_fields": ["<view>", "<view>"], "state_fields": ["<field>"],
+ "type_field": "<field>", "skeleton": "<--print-skeleton output>"}
+```
+
+The skeleton is the mode editor reduced to its branches, type tests, operators, state
+reads and the light row's visibility writes, with each helper call named by the roles that
+list it. The generator refuses a role that is not such a condition in the given source or
+that no serial fits, a helper whose body it cannot read, and a source whose skeleton is not
+the file's: a new or moved branch, a changed type test, type list or operator, or a light
+row shown in another branch stops the run until the chain is traced again and the file
+rewritten. It does not see a condition on anything but a serial helper, the cloud type or
+a state field (a null check flipped, another call or local, a negated parenthesised
+expression), nor a helper no role names being swapped for another. The roles the library
+reads are those of `devices/settings.py` (`tests/devices/test_settings.py` checks the
+generated module has each, and that the sensor and doorbell types equal the library's own
+tables).
+
 The kind is the product's category in the app, which decides whether the app shows a
 camera card and opens a live view. The nearest category that names a kind wins:
 `HomeBase` → `station`, `VideoDoorbell` → `doorbell`, `VideoSmartLock` and `SmartLock` →
@@ -82,7 +112,8 @@ with each app release, from that build's source files:
 uv run python scripts/gen_app_models.py --device-config <device configuration JSON> \
     --constants <model constants file> --type-map <device-type map file> \
     --device-types <device-type ints file> --station-check <station check source> \
-    --view-mode-check <view-mode check source>
+    --view-mode-check <view-mode check source> --serial-helpers <serial helpers source> \
+    --mode-editor <mode editor source> --mode-editor-roles <roles JSON>
 uv run python scripts/gen_device_matrix.py
 ```
 

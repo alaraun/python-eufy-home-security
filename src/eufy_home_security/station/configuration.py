@@ -614,11 +614,13 @@ class StationConfiguration:
 
     def _mode_action_spec(self, mode: GuardMode, channel: int) -> SettingDef:
         """The action-mask setting of the device on ``channel`` for ``mode``, with the
-        flags of its kind and cloud type; ``UnsupportedError`` for a mode without
+        flags of its kind, cloud type and serial; ``UnsupportedError`` for a mode without
         actions or a device of no catalogued kind."""
         key = mode_action_key(mode, scope_for_kind(self._kind_on(channel)))
         cloud = self._station._cloud_by_channel().get(channel)
-        return mode_table_setting(key).for_device_type(cloud.device_type if cloud else None)
+        if cloud is None:
+            return mode_table_setting(key).for_device_type(None)
+        return mode_table_setting(key).for_device_type(cloud.device_type, serial=cloud.device_sn)
 
     async def _async_edit_mode_table(
         self,
@@ -793,7 +795,9 @@ class StationConfiguration:
                     problems.append(f"{name} {what}: wrote {want}, station reports {got}")
                     continue
                 flags = mode_action_flags(
-                    scope_for_kind(self._kind_on(channel)), entry.device_type if entry else None
+                    scope_for_kind(self._kind_on(channel)),
+                    entry.device_type if entry else None,
+                    serial=entry.device_sn if entry else None,
                 )
                 for flag, bit in flags.items():
                     if (want ^ got) & bit:

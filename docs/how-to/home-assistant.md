@@ -1333,44 +1333,46 @@ A closed session (`async_close`) never reconnects on its own — build a new
   **Per-mode actions** — "sound the siren in Away", "notify in Home" — are bits of a
   per-mode action mask: each camera has `camera_action_away`, `camera_action_home` and
   `camera_action_custom_1`…`_3`, each doorbell `doorbell_action_<mode>`, each sensor
-  `sensor_action_<mode>`, and `mode_action_flags(scope, device.device_type)` names the
-  bits that apply to that device (camera: `record`, `camera_siren`, `station_alarm`,
-  `notification`, `report_monitor_center`, and `light_alarm` except for cloud
-  `device_type` 1, 8, 9, 14 and 15, the eufyCam, eufyCam E and eufyCam 2, 2C, 2 Pro and
-  2C Pro, to which the eufy app offers no light alarm (`CAMERA_TYPE_ACTIONS`; a light
-  alarm bit such a camera reports is kept on every write; other cameras keep it, also
-  some to which the eufy app, deciding by product, offers none); doorbell, as the eufy app
-  offers them per cloud `device_type` (`DOORBELL_TYPE_ACTIONS`): `record`, `notification`
-  and `report_monitor_center`, plus `station_alarm` for types 7, 16, 91 and 94-96, every
-  camera flag for a doorbell with a siren and light of its own, and `notification`,
-  `station_alarm` and `report_monitor_center` for a type that is unknown or in no list
+  `sensor_action_<mode>`, and `mode_action_flags(scope, device.device_type,
+  serial=device.device_sn)` names the bits that apply to that device (camera: `record`,
+  `camera_siren`, `station_alarm`, `notification`, `report_monitor_center`, and
+  `light_alarm` where the eufy app's mode editor shows it: never for cloud `device_type`
+  1, 8, 9, 14 and 15, the eufyCam, eufyCam E and eufyCam 2, 2C, 2 Pro and 2C Pro
+  (`CAMERA_TYPE_ACTIONS`), and for a camera of another type by its serial, for example not
+  on a T8400 or a T8130, on a T8170, and on a T8110 or a T814X by the serial's seventh
+  character; pass the serial: without it every camera outside the type list names
+  `light_alarm`; a light alarm bit a camera without the flag reports is kept on every
+  write); doorbell, as the eufy app offers them per cloud `device_type`
+  (`DOORBELL_TYPE_ACTIONS`): `record`, `notification` and `report_monitor_center`, plus
+  `station_alarm` for types 7, 16, 91 and 94-96, every camera flag for a doorbell with a
+  siren and light of its own, and `notification`, `station_alarm` and
+  `report_monitor_center` for a type that is unknown or in no list
   (`DOORBELL_DEFAULT_ACTIONS`); sensor: `notification`, `station_alarm`,
   `report_monitor_center`, and `motion_sensor_respond` on a motion sensor only, cloud
   `device_type` 10 or 127; `async_set_mode_action` refuses a flag the device does not
-  have). A flag is on as the app's checkbox is ticked:
-  `motion_sensor_respond` is the app's "React to motion", on while its bit (32) is
-  **clear** (`MODE_ACTION_INVERTED`); read a switch with `mode_action_on(flag, mask)`,
-  never `mask & bit`. Turning it off
-  sets the bit and, as the app does, also turns that sensor's `notification` and
+  have). A flag is on as the app's checkbox is ticked: `motion_sensor_respond` is the
+  app's "React to motion", on while its bit (32) is **clear** (`MODE_ACTION_INVERTED`);
+  read a switch with `mode_action_on(flag, mask)`, never `mask & bit`. Turning it off sets
+  the bit and, as the app does, also turns that sensor's `notification` and
   `station_alarm` off in the same write (`MODE_ACTION_CLEARS`); turning it on again
   restores neither, so refresh those switches after a write. `MODE_ACTION_ALARM_AFFECTING`
   names the flags whose change changes what sounds or flashes on a trigger
   (`camera_siren`, `station_alarm`, `light_alarm`, and `motion_sensor_respond` for the
   HomeBase alarm it clears): confirm those switches with the user; `record`,
   `notification`, `privacy` and `report_monitor_center` sound nothing.
-  `MODE_ACTION_LABELS` titles every flag. A siren accessory is of kind `other`, not `sensor`. One switch per (mode, flag), for
-  example "Front · Away · camera siren", written with
-  `station.async_set_mode_action("away", "camera_siren", on, device_sn=…)`: it reads the
-  current mask fresh, changes that one bit, writes and confirms by read-back. **Never
-  write a whole mask from Home Assistant state**: the bits without a name are mode bits,
-  and a raw write clears them. The alarm and leaving delays (`alarm_delay_<mode>`,
+  `MODE_ACTION_LABELS` titles every flag. A siren accessory is of kind `other`, not
+  `sensor`. One switch per (mode, flag), for example "Front · Away · camera siren",
+  written with `station.async_set_mode_action("away", "camera_siren", on, device_sn=…)`:
+  it reads the current mask fresh, changes that one bit, writes and confirms by read-back.
+  **Never write a whole mask from Home Assistant state**: the bits without a name are mode
+  bits, and a raw write clears them. The alarm and leaving delays (`alarm_delay_<mode>`,
   `leaving_delay_<mode>`, `RANGE` 0–300 s) are `number` entities on every camera and
   sensor, written with `async_set_setting`. They take only the app's choices,
-  `setting.values` = `MODE_DELAY_CHOICES` (0, 15, 30, 45, 60, 180, 300 s): any other
-  value is a `ValueError` before anything is sent, so offer those (a select, or a number
-  that snaps to them). These settings are not in the model files:
-  the library writes them through the station's mode tables. The table write is proven
-  on hardware; the flag names come from the app.
+  `setting.values` = `MODE_DELAY_CHOICES` (0, 15, 30, 45, 60, 180, 300 s): any other value
+  is a `ValueError` before anything is sent, so offer those (a select, or a number that
+  snaps to them). These settings are not in the model files: the library writes them
+  through the station's mode tables. The table write is proven on hardware; the flag names
+  come from the app.
 
   What to know before offering them:
   - Each write replaces the mode's whole table on the station (`SET_ALL_ACTION`): the

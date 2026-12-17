@@ -33,6 +33,7 @@ from ..p2p.mode_actions import (
     mode_action_on,
 )
 from ._device_alarm_data import DEVICE_ALARMS
+from .app_models import APP_MODE_EDITOR_SERIALS, APP_MODE_EDITOR_TYPES
 from .recipes import ConnectType
 from .types import MODELS, DeviceKind
 
@@ -138,12 +139,13 @@ class SettingDef:
             return scope is not Scope.STATION
         return self.scope is scope
 
-    def for_device_type(self, device_type: int | None) -> SettingDef:
-        """This setting as a device of cloud ``device_type`` carries it: an action mask
-        names :func:`mode_action_flags` of its scope and type; anything else is ``self``."""
+    def for_device_type(self, device_type: int | None, *, serial: str | None = None) -> SettingDef:
+        """This setting as a device of cloud ``device_type`` (and ``serial``) carries it:
+        an action mask names :func:`mode_action_flags` of its scope, type and serial;
+        anything else is ``self``."""
         if self.flags is None:
             return self
-        flags = mode_action_flags(self.scope, device_type)
+        flags = mode_action_flags(self.scope, device_type, serial=serial)
         return self if flags == self.flags else replace(self, flags=flags)
 
     def decode_flags(self, raw: str | int) -> tuple[frozenset[str], int]:
@@ -286,7 +288,7 @@ MODE_ACTION_FLAGS: Final[Mapping[Scope, Mapping[str, int]]] = MappingProxyType(
     {
         # The app's per-mode actions of a camera: record, notification, its own siren, the
         # HomeBase alarm and the light; plus the monitoring-centre report every device gets.
-        # No privacy or respond bit. The light depends on the camera's type
+        # No privacy or respond bit. The light depends on the camera's type and serial
         # (CAMERA_TYPE_ACTIONS, see mode_action_flags).
         Scope.CAMERA: MappingProxyType({name: ACTION_FLAGS[name] for name in _VIDEO_ACTIONS}),
         # A doorbell's: the camera's actions at most; which of them the app offers depends
@@ -380,8 +382,9 @@ CAMERA_TYPE_ACTIONS: Final[Mapping[int, frozenset[str]]] = MappingProxyType(
 )
 """Per cloud device type, the per-mode actions the eufy app offers a camera of that type
 behind a station, besides the monitoring-centre report every device has (declared, eufy
-app): the light alarm only for some of them. A camera of another type has every camera
-flag. A light alarm bit reported for a camera without the flag is kept on every write."""
+app): the light alarm only for some of them. For a camera of another type the eufy app
+decides the light alarm by the camera's serial (:func:`mode_action_flags`). A light alarm
+bit reported for a camera without the flag is kept on every write."""
 
 _CAMERA_TYPE_FLAGS: Final[Mapping[int, Mapping[str, int]]] = MappingProxyType(
     {
@@ -421,6 +424,61 @@ _DOORBELL_DEFAULT_FLAGS: Final = _row(
     Scope.DOORBELL, DOORBELL_DEFAULT_ACTIONS | {"report_monitor_center"}
 )
 
+_UNLIT_CAMERA_FLAGS: Final = _row(
+    Scope.CAMERA, _CAMERA_ACTIONS - {"light_alarm"} | {"report_monitor_center"}
+)
+
+#: The eufy app's mode editor's sensor and doorbell rows, which come before its camera
+#: rows and have no light alarm (declared, eufy app).
+_SENSOR_DOORBELL_ROLES: Final = (
+    "sensor_motion",
+    "sensor_water_glass",
+    "sensor_smoke",
+    "sensor_entry",
+    "sensor_panic_keyfob",
+    "doorbell",
+    "doorbell_battery",
+    "doorbell_solo",
+)
+
+_MODE_EDITOR_SERIALS: Final = APP_MODE_EDITOR_SERIALS
+_MODE_EDITOR_TYPES: Final = APP_MODE_EDITOR_TYPES
+
+
+def _fits(role: str, serial: str) -> bool:
+    """Whether ``serial`` fits a clause of the mode editor's condition ``role``
+    (:data:`~.app_models.APP_MODE_EDITOR_SERIALS`; a role without serials fits none)."""
+    return any(
+        serial.startswith(prefix)
+        and len(serial) >= min_length
+        and all(
+            (len(serial) > index and serial[index] == char) is equal for index, char, equal in tests
+        )
+        for prefix, min_length, tests in _MODE_EDITOR_SERIALS.get(role, ())
+    )
+
+
+def _mode_editor_shows_light(device_type: int | None, serial: str) -> bool:
+    """Whether the eufy app's per-station mode editor shows the light alarm on the row of
+    a camera of cloud ``device_type`` (one :data:`CAMERA_TYPE_ACTIONS` does not list) and
+    ``serial``: the editor's conditions in its order, the first that holds decides
+    (declared, eufy app). A camera no condition names has none, as in the editor's last
+    branch."""
+    serial = serial.strip().upper()
+    if any(
+        device_type in _MODE_EDITOR_TYPES.get(role, ()) or _fits(role, serial)
+        for role in _SENSOR_DOORBELL_ROLES
+    ):
+        return False
+    for group in ("indoor", "solo", "floodlight"):
+        if _fits(group, serial):
+            return _fits(f"{group}_light", serial)
+    if _fits("delivery_box", serial):
+        return False
+    if not _fits("wall_light", serial) or _fits("wall_light_excluded", serial):
+        return False
+    return _fits("wall_light_light", serial)
+
 
 def _alarm_behind_station(product_code: str) -> bool:
     """Whether the generated device-alarm table offers ``product_code`` an alarm of its
@@ -438,16 +496,21 @@ _DEVICE_ALARM_DOORBELL_TYPES: Final = frozenset(
 )
 
 
-def mode_action_flags(scope: Scope, device_type: int | None = None) -> Mapping[str, int]:
-    """The named action bits of a device of ``scope`` with the cloud ``device_type``.
+def mode_action_flags(
+    scope: Scope, device_type: int | None = None, *, serial: str | None = None
+) -> Mapping[str, int]:
+    """The named action bits of a device of ``scope`` with the cloud ``device_type`` and
+    the serial ``serial``.
 
     :data:`MODE_ACTION_FLAGS` of the scope; for a camera of a type
-    :data:`CAMERA_TYPE_ACTIONS` lists, those of its type; for a sensor of a known type that
-    is not a motion sensor's (:data:`MOTION_SENSOR_DEVICE_TYPES`), without
-    ``motion_sensor_respond``. For a doorbell, those of its type
-    (:data:`DOORBELL_TYPE_ACTIONS`), the whole row for a type whose catalogued doorbells
-    have an alarm of their own, else (an unknown or unlisted type)
-    :data:`DOORBELL_DEFAULT_ACTIONS`. Empty for a scope without per-mode actions.
+    :data:`CAMERA_TYPE_ACTIONS` lists, those of its type; for another camera with a
+    ``serial``, without ``light_alarm`` unless the eufy app's mode editor shows it for that
+    serial (declared, eufy app; see :func:`_mode_editor_shows_light`); without a serial (or
+    with an empty one), every camera flag. For a sensor of a known type that is not a motion
+    sensor's (:data:`MOTION_SENSOR_DEVICE_TYPES`), without ``motion_sensor_respond``. For a
+    doorbell, those of its type (:data:`DOORBELL_TYPE_ACTIONS`), the whole row for a type
+    whose catalogued doorbells have an alarm of their own, else (an unknown or unlisted
+    type) :data:`DOORBELL_DEFAULT_ACTIONS`. Empty for a scope without per-mode actions.
     """
     if scope is Scope.DOORBELL:
         if device_type is not None and device_type in _DOORBELL_TYPE_FLAGS:
@@ -455,8 +518,11 @@ def mode_action_flags(scope: Scope, device_type: int | None = None) -> Mapping[s
         if device_type in _DEVICE_ALARM_DOORBELL_TYPES:
             return MODE_ACTION_FLAGS[scope]
         return _DOORBELL_DEFAULT_FLAGS
-    if scope is Scope.CAMERA and device_type is not None and device_type in _CAMERA_TYPE_FLAGS:
-        return _CAMERA_TYPE_FLAGS[device_type]
+    if scope is Scope.CAMERA:
+        if device_type is not None and device_type in _CAMERA_TYPE_FLAGS:
+            return _CAMERA_TYPE_FLAGS[device_type]
+        if serial and serial.strip() and not _mode_editor_shows_light(device_type, serial):
+            return _UNLIT_CAMERA_FLAGS
     known = device_type is not None
     if scope is Scope.SENSOR and known and device_type not in MOTION_SENSOR_DEVICE_TYPES:
         return _OTHER_SENSOR_FLAGS
