@@ -6106,6 +6106,196 @@ async def test_pending_invitations_raise_when_no_region_answers() -> None:
     assert "login" not in cloud.calls
 
 
+async def test_pending_invitations_raise_the_first_scopes_error() -> None:
+    """Every scope failing raises the first scope's error (eu is asked first)."""
+    cloud = FakeCloud()
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=warm_store(email=SYNTHETIC.email, cloud=cloud), cloud=cloud
+    )
+    cloud.call_errors = [CloudApiError(10000, "server error"), _expired()]
+    with pytest.raises(CloudApiError) as caught:
+        await eufy.async_pending_invites()
+    assert not isinstance(caught.value, NoCachedSessionError)
+
+
+async def test_pending_invitations_one_failing_scope_and_none_listed_return_empty() -> None:
+    """One scope failing while the other answers with none returns no invitations."""
+    cloud = FakeCloud()
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=warm_store(email=SYNTHETIC.email, cloud=cloud), cloud=cloud
+    )
+    cloud.call_errors = [_expired()]  # eu, asked first
+    assert await eufy.async_pending_invites() == []
+
+
+_COTTAGE = {"id": 4, "house_id": "house-2", "house_name": "Cottage", "action_user_nick": "Kim"}
+
+
+def _invites_client(
+    cloud: FakeCloud,
+    country: Sequence[str] = (),
+    *,
+    edit: Callable[[dict[str, Any]], None],
+    scan_regions: bool = False,
+) -> EufySecurity:
+    """A warm client whose cached ``cloud`` section ``edit`` changes first."""
+    options: dict[str, Any] = {"country": list(country), "scan_regions": scan_regions}
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud, **options)
+    assert store.data is not None
+    edit(store.data["cloud"])
+    cloud.calls.clear()
+    return build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud, **options)
+
+
+async def test_a_read_every_scope_answers_is_complete() -> None:
+    cloud = FakeCloud(region="us", house_invites=[_COTTAGE])
+    read = await _invites_client(cloud, edit=lambda _: None).async_read_pending_invites()
+    assert [(i.region, i.house_name) for i in read.invites] == [("us", "Cottage")]
+    assert (read.answered, read.failed, read.not_asked, read.refused, read.suspended) == (
+        ("eu", "us"),
+        (),
+        (),
+        (),
+        (),
+    )
+    assert read.complete
+    assert "login" not in cloud.calls
+
+
+@pytest.mark.parametrize("failing", [1, 2], ids=["one-scope", "every-scope"])
+async def test_a_scope_whose_request_fails_makes_the_read_partial(failing: int) -> None:
+    """Nothing is raised, also when no scope answers; the failed scopes are named."""
+    cloud = FakeCloud(region="us", house_invites=[_COTTAGE])
+    eufy = _invites_client(cloud, edit=lambda _: None)
+    cloud.call_errors = [_expired()] * failing  # eu is asked first
+    read = await eufy.async_read_pending_invites()
+    assert read.failed == ("eu", "us")[:failing]
+    assert read.answered == ("eu", "us")[failing:]
+    assert len(read.invites) == 2 - failing
+    assert read.not_asked == read.refused == read.suspended == ()
+    assert not read.complete
+    assert "login" not in cloud.calls
+
+
+@pytest.mark.parametrize("dropped", [["us"], ["eu", "us"]], ids=["one-scope", "every-scope"])
+async def test_a_scope_without_a_session_is_not_asked_and_makes_the_read_partial(
+    dropped: list[str],
+) -> None:
+    """Both scopes listed devices, so the device list asks both."""
+    cloud = FakeCloud(house_invites=[_COTTAGE])
+
+    def drop(section: dict[str, Any]) -> None:
+        section["listed"]["us"]["devices"] = 1
+        for scope in dropped:
+            del section["sessions"][scope]
+
+    eufy = _invites_client(cloud, edit=drop)
+    read = await eufy.async_read_pending_invites()
+    assert read.not_asked == tuple(dropped)
+    assert read.answered == tuple(s for s in ("eu", "us") if s not in dropped)
+    assert read.failed == read.refused == read.suspended == ()
+    assert not read.complete
+    assert not any(call.endswith("@us") for call in cloud.calls)
+    assert "login" not in cloud.calls
+    assert await eufy.async_pending_invites() == list(read.invites)
+
+
+@pytest.mark.parametrize("session_kept", [False, True], ids=["no-session", "session-kept"])
+async def test_a_refused_extra_scope_leaves_the_read_complete(session_kept: bool) -> None:
+    """A scope the cloud refused a login for is not asked and does not count; while it
+    still holds a session, it is asked like any other."""
+    cloud = FakeCloud(country_regions={"EE": "eu", "CH": "eu"})
+
+    def refuse(section: dict[str, Any]) -> None:
+        section["refused"] = {"eu:CH": {"code": 1, "at": 0.0, "countries": ["CH"]}}
+        if not session_kept:
+            del section["sessions"]["eu:CH"]
+
+    eufy = _invites_client(cloud, ["EE", "CH"], edit=refuse)
+    read = await eufy.async_read_pending_invites()
+    scopes = (read.answered, read.failed, read.not_asked, read.refused)
+    if session_kept:
+        assert scopes == (("eu", "eu:CH"), (), (), ())
+    else:
+        assert scopes == (("eu",), (), (), ("eu:CH",))
+    assert read.suspended == ()
+    assert read.complete
+    assert "login" not in cloud.calls
+
+
+def _lapse_eu(section: dict[str, Any]) -> None:
+    section["sessions"]["eu"]["expires_at"] = time.time() - 10
+
+
+async def test_a_suspended_scope_whose_session_lapsed_leaves_the_read_complete() -> None:
+    """eu listed no devices, so no login or device list asks it until a rescan; a rescan
+    logs it in and the next read asks it."""
+    cloud = FakeCloud(region="us", house_invites=[_COTTAGE])
+    eufy = _invites_client(cloud, edit=_lapse_eu)
+    read = await eufy.async_read_pending_invites()
+    assert (read.answered, read.failed, read.not_asked, read.refused, read.suspended) == (
+        ("us",),
+        (),
+        (),
+        (),
+        ("eu",),
+    )
+    assert read.complete
+    assert read.covers(["us"])
+    assert not read.covers(["eu"])
+    assert "login" not in cloud.calls
+
+    await eufy.async_discover(rescan_regions=True)
+    read = await eufy.async_read_pending_invites()
+    assert read.answered == ("eu", "us")
+    assert read.suspended == read.not_asked == ()
+
+
+async def test_a_suspended_scope_is_not_asked_with_scan_regions() -> None:
+    """With ``scan_regions`` every device list asks a suspended scope, so one without a
+    session makes the read partial."""
+    cloud = FakeCloud(region="us", house_invites=[_COTTAGE])
+    read = await _invites_client(
+        cloud, edit=_lapse_eu, scan_regions=True
+    ).async_read_pending_invites()
+    assert (read.answered, read.not_asked, read.suspended) == (("us",), ("eu",), ())
+    assert not read.complete
+
+
+def test_a_pending_invitations_read_is_immutable_and_exported() -> None:
+    from eufy_home_security import PendingInvites  # noqa: PLC0415 - the public export
+
+    read = PendingInvites(answered=("eu",))
+    with pytest.raises(AttributeError):
+        read.answered = ()  # type: ignore[misc]
+    assert read.complete
+    assert not PendingInvites(failed=("eu",)).complete
+    assert not PendingInvites(not_asked=("eu",)).complete
+    assert PendingInvites(answered=("eu",), refused=("eu:CH",)).complete
+    assert PendingInvites(answered=("us",), suspended=("eu",)).complete
+
+
+def test_a_complete_read_covers_regions_unless_one_is_refused() -> None:
+    """A region in none of the lists is no longer a login scope: nothing to read."""
+    from eufy_home_security import PendingInvites  # noqa: PLC0415 - the public export
+
+    read = PendingInvites(answered=("eu",), refused=("eu:CH",))
+    assert read.covers(["eu", "eu", "us:DE"])
+    assert read.covers([])
+    assert not read.covers(["eu", "eu:CH"])
+    assert not PendingInvites(answered=("eu",), not_asked=("us",)).covers(["eu"])
+    assert not PendingInvites(answered=("eu",), failed=("us",)).covers([])
+    assert not PendingInvites(answered=("us",), suspended=("eu",)).covers(["us", "eu"])
+
+
+def test_covers_takes_no_bare_string() -> None:
+    """A str is an iterable of characters, not of regions."""
+    from eufy_home_security import PendingInvites  # noqa: PLC0415 - the public export
+
+    with pytest.raises(TypeError):
+        PendingInvites(answered=("eu",), refused=("eu:CH",)).covers("eu:CH")
+
+
 async def test_an_accepted_invitation_leaves_the_pending_list_without_a_login() -> None:
     entry = {"id": 3, "device_sn": SYNTHETIC.camera_sn, "user_id": "owner-1"}
     cloud = FakeCloud(device_invites=[entry])

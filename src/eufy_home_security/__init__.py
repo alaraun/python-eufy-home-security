@@ -27,7 +27,14 @@ if TYPE_CHECKING:
         ArmingMemberResult,
         ArmingOutcome,
     )
-    from .cloud.models import CloudDevice, CloudFace, CloudInvite, FirmwareUpdate, LoginCaptcha
+    from .cloud.models import (
+        CloudDevice,
+        CloudFace,
+        CloudInvite,
+        FirmwareUpdate,
+        LoginCaptcha,
+        PendingInvites,
+    )
     from .cloud.status import (
         CloudStatus,
         DeviceListSource,
@@ -320,7 +327,14 @@ _EXPORTS: dict[str, str] = {
     ),
     "AccountReport": "diagnostics",
     **dict.fromkeys(
-        ("CloudDevice", "CloudFace", "CloudInvite", "FirmwareUpdate", "LoginCaptcha"),
+        (
+            "CloudDevice",
+            "CloudFace",
+            "CloudInvite",
+            "FirmwareUpdate",
+            "LoginCaptcha",
+            "PendingInvites",
+        ),
         "cloud.models",
     ),
     **dict.fromkeys(
@@ -791,6 +805,7 @@ __all__ = [
     "PanTilt",
     "ParamChanged",
     "PathWarning",
+    "PendingInvites",
     "PinProtectedKeyError",
     "PresetPosition",
     "PresetSlotsFullError",

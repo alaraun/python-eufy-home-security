@@ -100,6 +100,15 @@ class StubCloud:
     def regions_with_session(self) -> list[str]:
         return ["eu"]
 
+    def login_scopes(self) -> list[str]:
+        return ["eu"]
+
+    def refused_regions(self) -> list[str]:
+        return []
+
+    def regions_to_list(self) -> list[str]:
+        return ["eu"]
+
     async def async_list_invites(self, region: str, *, login: bool = True) -> list[CloudInvite]:
         return list(StubCloud.invites)
 

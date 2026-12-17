@@ -28,7 +28,7 @@ from ._logging import Identifier, LogThrottle, Secret, redact_serial, register_s
 from .cloud import arming
 from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
-from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha
+from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha, PendingInvites
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.locks import STATE_CODES, LockReading, LockState
 from .devices.model_settings import (
@@ -764,20 +764,57 @@ class EufySecurity:
         app or with :meth:`async_accept_invite`), so a consumer can tell the user so.
         Two cloud requests per region: call it
         when the device list comes back empty or on a user's request, not on a timer.
+        :meth:`async_read_pending_invites` also names the login scopes the read covered.
         """
+        read, errors = await self._read_pending_invites()
+        if errors and not read.answered:
+            raise errors[0]
+        return list(read.invites)
+
+    async def async_read_pending_invites(self) -> PendingInvites:
+        """The invitations of :meth:`async_pending_invites` and the login scopes that
+        answered, failed, were not asked (no session), are refused or are suspended, so a
+        consumer can tell a complete read (:attr:`PendingInvites.complete`) from a partial
+        one.
+
+        Login-free, with the same requests; raises nothing for a scope's failure (each is
+        logged at debug and named in ``failed``), only a cache load's error.
+        """
+        read, _errors = await self._read_pending_invites()
+        return read
+
+    async def _read_pending_invites(self) -> tuple[PendingInvites, list[EufySecurityError]]:
+        """Ask every login scope with a session for its invitations; also the errors of
+        the failed scopes, in order."""
         await self._ensure_cache_loaded()
+        cloud = self.cloud
+        scopes = cloud.login_scopes()
+        asked = cloud.regions_with_session()
+        refused = set(cloud.refused_regions())
+        listed = set(cloud.regions_to_list())
         invites: list[CloudInvite] = []
-        errors: list[EufySecurityError] = []
-        regions = self.cloud.regions_with_session()
-        for region in regions:
+        answered: list[str] = []
+        errors: dict[str, EufySecurityError] = {}
+        for region in asked:
             try:
-                invites += await self.cloud.async_list_invites(region, login=False)
+                invites += await cloud.async_list_invites(region, login=False)
             except EufySecurityError as err:
                 _LOGGER.debug("pending invitations of the %s region not read: %r", region, err)
-                errors.append(err)
-        if errors and len(errors) == len(regions):
-            raise errors[0]
-        return invites
+                errors[region] = err
+            else:
+                answered.append(region)
+        unasked = [scope for scope in scopes if scope not in asked]
+        read = PendingInvites(
+            invites=tuple(invites),
+            answered=tuple(answered),
+            failed=tuple(errors),
+            not_asked=tuple(scope for scope in unasked if scope in listed),
+            refused=tuple(scope for scope in unasked if scope in refused),
+            suspended=tuple(
+                scope for scope in unasked if scope not in listed and scope not in refused
+            ),
+        )
+        return read, list(errors.values())
 
     async def async_accept_invite(self, invite: CloudInvite, *, code: str | None = None) -> None:
         """Accept a pending invitation from :meth:`async_pending_invites`, with the code
