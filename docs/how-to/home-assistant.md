@@ -4692,20 +4692,21 @@ integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra installe
 then a `Station` like any other: its session runs over the WebRTC data channel instead of
 P2P (commands, settings, parameters, history, events, the storage record). A held one
 reconnects on its own; a battery camera or doorbell on its own is reached on demand, as
-over P2P, and so is a lock on its own (a T8532 or T85M1, which MQTT does not serve then;
-`station.connects_on_demand`): its link comes up for an operation and closes after the
-model's keep-alive window idle (60 s or 300 s on a product the eufy app keeps a link alive
-for after a command; on the T8170, T8215, T8223 and T8224, whose link the app lets drop,
-within 5 s), so its state between operations comes from the cloud's device list and
-pushes. Its `SessionStats.connects_by_path` counts `webrtc`, and its session carries no
-media (`station.session.carries_media` is False): live view, recordings (download,
-playback and its 1025 command), a recording's trigger frame and the snapshot trigger raise
-`UnsupportedError` before anything is sent, as does a feature its model's data grades
-unknown. `station.image_sources(device_sn)` lists `THUMBNAIL` alone for its cameras (the
-history and the station's still ride the data channel), so a refresh source picked from it
-never lands on a refused one. `async_get_storage()` sends the storage query the eufy app
-sends the model (the 1307 record, on a T8040 the 11020 disk list, whose `StorageInfo`
-leaves the fields that reply lacks None: [commands.md § Disk
+over P2P, and so is a lock on its own (a T8532 or T85M1, whose lock and unlock go over
+MQTT at every firmware: `eufy.lock_control`; `station.connects_on_demand`): its link comes
+up for an operation and closes after the model's keep-alive window idle (60 s or 300 s on
+a product the eufy app keeps a link alive for after a command; on the T8170, T8215, T8223
+and T8224, whose link the app lets drop, within 5 s), so its state between operations
+comes from the cloud's device list and pushes. Its `SessionStats.connects_by_path` counts
+`webrtc`, and its session carries no media (`station.session.carries_media` is False):
+live view, recordings (download, playback and its 1025 command), a recording's trigger
+frame and the snapshot trigger raise `UnsupportedError` before anything is sent, as does a
+feature its model's data grades unknown. `station.image_sources(device_sn)` lists
+`THUMBNAIL` alone for its cameras (the history and the station's still ride the data
+channel), so a refresh source picked from it never lands on a refused one.
+`async_get_storage()` sends the storage query the eufy app sends the model (the 1307
+record, on a T8040 the 11020 disk list, whose `StorageInfo` leaves the fields that reply
+lacks None: [commands.md § Disk
 list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns the
 station's record. A setting whose write is a scalar (ECB-form) command, of the station or
 a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its

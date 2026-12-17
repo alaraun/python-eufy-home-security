@@ -46,6 +46,14 @@ lock configuration (`devices/_lock_routes_data.py`, `scripts/gen_lock_routes.py`
 | T8500, T8510 | 1911 (a BLE frame through the station) | current; no codec here |
 | T85D0, T85D2, T85F0, T85F1, T85F2, T85F3, T85L0, T85L1, T85P0, T85P1, T8506 with 7th serial character `8`; T8531, T8532, T85M0, T85M1, T85V0 not behind a station | MQTT (the 1940 frame over the eufy cloud's broker) | current; sent over the broker ([mqtt.md](mqtt.md#lock-commands)) |
 
+A lock of the MQTT row on its own (the T8531, T8532, T85M0, T85M1 and T85V0 by the
+standalone rule, the products of the always-MQTT rule anywhere) keeps it whatever reaches
+its own station: P2P, or WebRTC (the T8532 and T85M1 from their firmware 2.0.0.0,
+[media.md](media.md)); that firmware moves only the station's link, not the route. A lock of
+a P2P row on its own (the T8501, T8502, T8503, T8520, T8530 and the T8506 unless its 7th
+serial character is `8`) takes that form over its own station, and the T8500 and T8510 their
+1911 frame.
+
 The HKDF thresholds are the app's defaults for two Remote Config values; the generator takes
 a fetched Remote Config over them when it names the keys. Versions compare as the app
 compares a firmware with a Remote Config value: every character but digits and dots dropped,

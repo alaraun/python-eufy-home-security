@@ -38,10 +38,17 @@ it is not writable. It also decides which lock no station serves is served over 
 lock (graded `Capability.LOCK`) the rule selects that is no station and paired to no
 station the library can build (a Wi-Fi lock without a P2P id, or one paired to a station
 not on the list, reached only over WebRTC and not built over it, or with a P2P id that
-does not parse) is never in `EufySecurity.skipped_devices`. A lock that is itself a
-station the eufy app reaches only over WebRTC (a T8532 or T85M1 on its own from its
-firmware 2.0.0.0) is no MQTT lock: it is served over the library's WebRTC link with the
-`rtc` opt-in, reached on demand, else skipped as `rtc_unavailable` or `webrtc_only`.
+does not parse) is never in `EufySecurity.skipped_devices`. A lock the standalone rule
+routes over MQTT when it is not behind a station (the T8531, T8532, T85M0, T85M1 and
+T85V0, [locks.md](locks.md#routes)) keeps that route on its own whatever reaches its own
+station, as the eufy app sends its lock and unlock: P2P, or from the T8532's and T85M1's
+firmware 2.0.0.0 the eufy app's WebRTC path, which the library takes with the `rtc`
+opt-in, reached on demand. Its built station keeps its state; its commands go over the
+broker. Such a lock whose station is skipped (`rtc_unavailable` or `webrtc_only` without
+the WebRTC link, `bad_did`) is in `skipped_devices`. A lock of the always-MQTT rule takes
+MQTT anywhere; any other lock on its own takes its P2P form over its own station (the
+T8501, T8502, T8503, T8520, T8530 and the T8506 unless its 7th serial character is `8`),
+and the T8500 and T8510 their Bluetooth frame through it (1911).
 `EufySecurity.unserved_devices` names every selected lock that is not skipped and that no
 built station of the client serves with `served_by` `mqtt`: those, a lock paired to a
 station included as remote and a lock that is itself a station included as remote (MQTT is
