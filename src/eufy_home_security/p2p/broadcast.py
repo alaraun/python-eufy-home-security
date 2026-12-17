@@ -211,11 +211,12 @@ class _Tap:
 class StreamBroadcast:
     """One muxed MPEG-TS stream, shared by any number of subscribers.
 
-    The stream is opened by ``open_stream`` on the first subscriber and closed when the last
-    one leaves, so a camera is only woken while someone is watching. A subscriber or capture
-    that joins while that close (or the close at a grace's end, or :meth:`aclose`) runs starts
-    the next stream, which the closing one leaves alone. Subscribe with :meth:`subscribe`,
-    which yields muxed TS bytes:
+    The stream is opened by ``open_stream`` on the first subscriber and closed when the last one
+    leaves, so a camera is only woken while someone is watching. A subscriber or capture that
+    joins while that close (or the close at a grace's end, or :meth:`aclose`) runs starts the
+    next stream, which the closing one leaves alone. A subscriber released by its stream's end
+    reads that end however far behind it is, gets nothing of a later stream and does not hold
+    one open. Subscribe with :meth:`subscribe`, which yields muxed TS bytes:
 
     ```python
     broadcast = StreamBroadcast(lambda: session.async_open_live(0))
@@ -297,6 +298,7 @@ class StreamBroadcast:
         self._on_stream_closed: Callable[[], object] | None = on_stream_closed
         self._warned_awaitable_hook = False
         self._subscribers: set[_Subscriber] = set()
+        self._released: set[_Subscriber] = set()  # told their stream ended, not yet left
         self._taps: set[_Tap] = set()
         self._encoder = self._new_encoder()
         self._pump: asyncio.Task[None] | None = None
@@ -315,7 +317,7 @@ class StreamBroadcast:
 
     @property
     def subscribers(self) -> int:
-        """How many readers are attached."""
+        """How many readers the current stream has; one released by an end no longer counts."""
         return len(self._subscribers)
 
     @property
@@ -463,13 +465,17 @@ class StreamBroadcast:
             await stream.aclose()
 
     def _finish_subscribers(self) -> None:
-        """Tell every subscriber the stream is over.
+        """Tell every subscriber the stream is over, and detach it.
 
         The sentinel must arrive even when a reader's queue is full, or that reader
         waits forever on a stream that has already ended. A subscriber that is behind
-        has lost data anyway, so its backlog is dropped to make room.
+        has lost data anyway, so its backlog is dropped to make room. A released
+        subscriber gets nothing of a later stream (whose resync would drop the sentinel)
+        and does not hold that stream open.
         """
-        for sub in list(self._subscribers):
+        subscribers, self._subscribers = self._subscribers, set()
+        self._released |= subscribers
+        for sub in subscribers:
             try:
                 sub.queue.put_nowait(None)
             except asyncio.QueueFull:
@@ -503,12 +509,16 @@ class StreamBroadcast:
                     break
                 yield chunk
         finally:
+            released = sub in self._released
             self._subscribers.discard(sub)
+            self._released.discard(sub)
             if sub.dropped:
                 _LOGGER.debug(
                     "%s: subscriber fell behind and lost %d chunks", self._name, sub.dropped
                 )
-            if not self._subscribers and not self._taps and not self._in_grace():
+            # A released viewer waits for the close only as the last released one.
+            others = self._subscribers or (released and self._released)
+            if not others and not self._taps and not self._in_grace():
                 # The last viewer left: stop the camera rather than keep it awake.
                 await self._stop()
 
