@@ -527,10 +527,11 @@ firmware 2.0.0.0, and the T8170 in its window above. The library serves such a s
 over its WebRTC link with the opt-in (no media yet), its P2P id taken as given
 ([rtc-signaling.md § Station link](rtc-signaling.md#station-link)), else leaves it out
 with every device paired to it (`SkippedDevice` reason `rtc_unavailable`, or `webrtc_only`
-without the signaling inputs). The app sends a routed device's pan/tilt, preset and zoom
-commands over WebRTC too, and none of them has been tried over P2P on a routed device, so
-`Station.ptz_support` grades each of the three it would send `UNKNOWN` there with the
-route as the reason, and the calls refuse before sending
+without the signaling inputs); the T8532 or T85M1 left out this way still has its lock
+served over MQTT ([mqtt.md](mqtt.md#which-devices)). The app sends a routed device's
+pan/tilt, preset and zoom commands over WebRTC too, and none of them has been tried over
+P2P on a routed device, so `Station.ptz_support` grades each of the three it would send
+`UNKNOWN` there with the route as the reason, and the calls refuse before sending
 ([commands.md](commands.md#the-1700-wrapper-a-standalone-devices-commands-verified)). The
 app's one exception, a T8223 or T8224 behind a HomeBase 3 or HomeBase mini, when the
 station's own `is_connect_webrtc` reads 1, keeps every command but the live-stream ones on

@@ -44,13 +44,17 @@ T85V0, [locks.md](locks.md#routes)) keeps that route on its own whatever reaches
 station, as the eufy app sends its lock and unlock: P2P, or from the T8532's and T85M1's
 firmware 2.0.0.0 the eufy app's WebRTC path, which the library takes with the `rtc`
 opt-in, reached on demand. Its built station keeps its state; its commands go over the
-broker. Such a lock whose station is skipped (`rtc_unavailable` or `webrtc_only` without
-the WebRTC link, `bad_did`) is in `skipped_devices`. A lock of the always-MQTT rule takes
+broker. A lock of the MQTT row whose own station the library skips for its link
+(`rtc_unavailable` or `webrtc_only` without the WebRTC link, `bad_did`) is in
+`skipped_devices`, so no station is built for it, yet its lock is served over MQTT as for
+a Wi-Fi lock (`served_by` `mqtt`, its state kept, its commands over the broker): the eufy
+app locks it the same way, without a station link. A lock of the always-MQTT rule takes
 MQTT anywhere; any other lock on its own takes its P2P form over its own station (the
 T8501, T8502, T8503, T8520, T8530 and the T8506 unless its 7th serial character is `8`),
-and the T8500 and T8510 their Bluetooth frame through it (1911).
-`EufySecurity.unserved_devices` names every selected lock that is not skipped and that no
-built station of the client serves with `served_by` `mqtt`: those, a lock paired to a
+and the T8500 and T8510 their Bluetooth frame through it (1911): with its station skipped
+it is served by nothing. `EufySecurity.unserved_devices` names with `served_by` `mqtt`
+every selected lock that no built station of the client serves and that is not skipped, or
+is skipped as a lock of the MQTT row on its own as above: those, a lock paired to a
 station included as remote and a lock that is itself a station included as remote (MQTT is
 checked before remote), unless its station is one another account serves or the inclusion
 left out. A lock paired to a station the inclusion leaves out reads `none`: the client
@@ -70,6 +74,10 @@ pushes, and refuse its commands with `ServedByOtherAccountError`
 ends in `DeviceTimeoutError`. A claim is given up when the serving client closes or its
 device list no longer names the lock, and a claim held with a station when the station
 moves to an account that does not list the lock; the waiting accounts are told to rebuild.
+A lock that is its own station, which one account builds and another skips, goes to the
+account that builds the station, whichever discovered first and even against the owner's
+account: a station's claim beats a lock's claim of the same serial. The skipping account
+reads `other_account` until that account closes, then serves the lock over MQTT.
 
 With no MQTT device on the account the app asks for no certificate and opens no
 connection; the library does the same.

@@ -73,6 +73,7 @@ from eufy_home_security.exceptions import (
     CommunicationError,
     EmptyResponseError,
     EufySecurityError,
+    GuestAccessError,
     InviteCodeError,
     KeyExchangeRefusedError,
     KeyRejectedCause,
@@ -1499,8 +1500,8 @@ async def test_a_lock_behind_a_station_left_out_unbuildable_is_served_over_mqtt(
 ) -> None:
     """An MQTT lock paired to a station the library does not build (WebRTC only, its
     WebRTC inputs missing or the WebRTC link not enabled) is served over MQTT, not skipped
-    with it; an MQTT lock that is a skipped station itself (a P2P id that does not parse)
-    stays skipped and is served by nothing."""
+    with it; so is an MQTT lock that is itself a station skipped for its link (a P2P id that
+    does not parse), which stays in the skipped list."""
     devices = [
         station_device(WEBRTC_STATION_SN, name="Pro") | rtc_inputs,
         wifi_lock(WIFI_LOCK_SN, station_sn=WEBRTC_STATION_SN),
@@ -1517,7 +1518,26 @@ async def test_a_lock_behind_a_station_left_out_unbuildable_is_served_over_mqtt(
         (redact_serial(WEBRTC_STATION_SN), reason),
         (redact_serial(LOST_LOCK_SN), "bad_did"),
     ]
-    assert unserved == {WEBRTC_STATION_SN: "none", WIFI_LOCK_SN: "mqtt", LOST_LOCK_SN: "none"}
+    assert unserved == {WEBRTC_STATION_SN: "none", WIFI_LOCK_SN: "mqtt", LOST_LOCK_SN: "mqtt"}
+
+
+async def test_a_lock_behind_a_skipped_station_is_served_whatever_the_mapping_says() -> None:
+    """A station the client skips is never among the choices, so a mapping without it does
+    not leave out an MQTT lock paired to it: only a lock that is that station follows the
+    selection."""
+    devices = [
+        station_device(WEBRTC_STATION_SN, name="Pro"),
+        wifi_lock(WIFI_LOCK_SN, station_sn=WEBRTC_STATION_SN),
+    ]
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=devices), stations={})
+        try:
+            await eufy.async_discover(refresh=True)
+            unserved = served_by(eufy)
+        finally:
+            await eufy.async_close()
+    assert [s.reason for s in eufy.skipped_devices] == ["webrtc_only"]
+    assert unserved == {WEBRTC_STATION_SN: "none", WIFI_LOCK_SN: "mqtt"}
 
 
 async def test_a_lock_station_included_as_remote_is_served_over_mqtt() -> None:
@@ -2280,19 +2300,23 @@ async def test_a_lock_that_is_a_station_goes_to_its_owners_account_like_a_statio
             await member.async_close()
 
 
+@pytest.mark.parametrize("skipping_first", [True, False], ids=["skipping-first", "building-first"])
 async def test_a_lock_station_one_account_skips_is_built_by_another(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, skipping_first: bool
 ) -> None:
-    """An MQTT lock that is a station the eufy app reaches only over WebRTC is skipped by an
-    account without the WebRTC link; that account claims nothing for it, so an account with
-    the link builds it."""
+    """An MQTT lock that is a station the eufy app reaches only over WebRTC is claimed by itself
+    as a lock by an account without the WebRTC link; an account with the link builds the
+    station, whose claim wins the serial whichever discovers first, also against the lock's
+    owner. The skipping account then reads it as served by the other account until that one
+    closes, and serves it over MQTT from its next discovery."""
     monkeypatch.setattr(
         client_module,
         "app_webrtc_only",
         lambda device: device.serial == WIFI_LOCK_SN or app_webrtc_only(device),
     )
     monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
-    claims = StationClaims()
+    rebuilds: list[str] = []
+    claims = StationClaims(rebuilds.append)
     lock_station = wifi_lock(WIFI_LOCK_SN, p2p_did=SYNTHETIC.did, **RTC_INPUTS)
     remote = {WIFI_LOCK_SN: Reach.REMOTE}
     owners = {WIFI_LOCK_SN: SYNTHETIC.account_id}  # the skipping account owns it
@@ -2312,12 +2336,24 @@ async def test_a_lock_station_one_account_skips_is_built_by_another(
             rtc=True,
         )
         try:
-            await skipping.async_discover(refresh=True)
+            for eufy in (skipping, building) if skipping_first else (building, skipping):
+                await eufy.async_discover(refresh=True)
             assert [s.reason for s in skipping.skipped_devices] == ["rtc_unavailable"]
-            await building.async_discover(refresh=True)
             assert set(building.remote_stations) == {WIFI_LOCK_SN}
             assert building.stations_served_elsewhere == ()
             assert claims.holder(WIFI_LOCK_SN) == building.cache.account
+            assert rebuilds == ([skipping.cache.account] if skipping_first else [])
+            assert served_by(skipping) == {WIFI_LOCK_SN: "other_account"}
+            with pytest.raises(ServedByOtherAccountError):
+                await skipping.async_lock(WIFI_LOCK_SN)
+            await skipping.async_discover(refresh=True)  # its rebuild: it waits
+            assert claims.holder(WIFI_LOCK_SN) == building.cache.account
+
+            await building.async_close()
+            assert rebuilds[-1] == skipping.cache.account
+            await skipping.async_discover(refresh=True)
+            assert claims.holder(WIFI_LOCK_SN) == skipping.cache.account
+            assert served_by(skipping) == {WIFI_LOCK_SN: "mqtt"}
         finally:
             await building.async_close()
             await skipping.async_close()
@@ -6778,6 +6814,156 @@ async def test_a_t8532_on_its_own_included_as_remote_takes_its_commands_over_mqt
             await eufy.async_close()
     assert unserved == {WEBRTC_LOCK_SN: "mqtt"}
     assert (control.form, control.path) == (LockForm.MQTT, LockPath.MQTT)
+
+
+SOLO_LOCK_SN = "T85M0P5000000003"
+"""A lock of the standalone MQTT rule on its own, named in no decision of the client."""
+
+
+@pytest.mark.parametrize(
+    ("serial", "entry", "reason"),
+    [
+        pytest.param(
+            WEBRTC_LOCK_SN,
+            {"main_sw_version": "2.0.0.0"} | RTC_INPUTS,
+            "rtc_unavailable",
+            id="webrtc-not-opted-in",
+        ),
+        pytest.param(
+            WEBRTC_LOCK_SN, {"main_sw_version": "2.0.0.0"}, "webrtc_only", id="no-rtc-inputs"
+        ),
+        pytest.param(SOLO_LOCK_SN, {"p2p_did": LONG_DID}, "bad_did", id="bad-p2p-id"),
+    ],
+)
+async def test_a_lock_whose_own_station_is_skipped_is_served_over_mqtt(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    serial: str,
+    entry: dict[str, Any],
+    reason: str,
+) -> None:
+    """A lock whose route on its own is MQTT and whose own station the client skips for its
+    link (no WebRTC link, an entry without the WebRTC inputs, a P2P id that does not parse)
+    is served over MQTT, as the eufy app locks it: still in the skipped list (its station
+    is not built), ``served_by`` ``mqtt``, writable over MQTT, its state kept."""
+    monkeypatch.setattr(client_module, "_SKIP_THROTTLE", LogThrottle())
+    device = standalone_device(serial, **entry) | LOCKED_COPY
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]))
+        try:
+            with caplog.at_level(logging.WARNING, logger=client_module.__name__):
+                assert await eufy.async_discover(refresh=True) == []
+            control = eufy.lock_control(serial)
+            with pytest.raises(MqttAccountRequiredError):  # the MQTT path, before sending
+                await eufy.async_lock(serial)
+            unserved = served_by(eufy)
+            reading = eufy.lock_state(serial)
+        finally:
+            await eufy.async_close()
+    assert [(s.device_sn_redacted, s.reason) for s in eufy.skipped_devices] == [
+        (redact_serial(serial), reason)
+    ]
+    assert unserved == {serial: "mqtt"}
+    assert (control.form, control.path) == (LockForm.MQTT, LockPath.MQTT)
+    assert reading is not None
+    assert reading.state is LockState.LOCKED
+    assert "its lock is served over MQTT" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("serial", "reason"),
+    [
+        # A P2P row: its lock path is its own station's link.
+        pytest.param("T8501P5000000004", "no station session", id="p2p-row"),
+        # The 1911 row: Bluetooth frames through its station.
+        pytest.param("T8500P5000000005", "Bluetooth frames", id="bluetooth-row"),
+        # The always-MQTT row, but no MQTT connection of the eufy app selects it.
+        pytest.param("T8506P8000000006", "no MQTT connection", id="not-selected"),
+    ],
+)
+async def test_a_lock_station_skipped_for_its_link_without_an_mqtt_route_stays_unserved(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, serial: str, reason: str
+) -> None:
+    """A lock that is a station skipped for its link (a P2P id that does not parse) is served
+    by nothing when its route on its own is no MQTT route the client serves; its control
+    keeps its own refusal, and the skip line names no MQTT lock."""
+    monkeypatch.setattr(client_module, "_SKIP_THROTTLE", LogThrottle())
+    device = standalone_device(serial, p2p_did=LONG_DID)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]))
+        try:
+            with caplog.at_level(logging.WARNING, logger=client_module.__name__):
+                await eufy.async_discover(refresh=True)
+            control = eufy.lock_control(serial)
+            unserved = served_by(eufy)
+        finally:
+            await eufy.async_close()
+    assert [s.reason for s in eufy.skipped_devices] == ["bad_did"]
+    assert unserved == {serial: "none"}
+    assert control.path is None
+    assert reason in (control.reason or "")
+    assert "P2P id" in caplog.text
+    assert "MQTT" not in caplog.text
+
+
+async def test_a_lock_station_with_an_unusable_serial_stays_unserved() -> None:
+    """A lock whose serial cannot name it in an id is served by nothing, whatever its route."""
+    serial = "T8532P50000-0007"
+    device = standalone_device(serial, main_sw_version="2.0.0.0")
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]))
+        try:
+            await eufy.async_discover(refresh=True)
+            unserved = served_by(eufy)
+        finally:
+            await eufy.async_close()
+    assert [s.reason for s in eufy.skipped_devices] == ["bad_serial"]
+    assert unserved == {serial: "none"}
+
+
+async def test_a_guest_of_a_lock_whose_own_station_is_skipped_is_refused_as_a_guest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A guest of such a lock reads it as served over MQTT and gets ``GuestAccessError``: the
+    guest refusal holds whatever serves the lock."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    device = standalone_device(WEBRTC_LOCK_SN, main_sw_version="2.0.0.0") | RTC_INPUTS
+    device |= {"member": {"member_type": 0}}
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]))
+        try:
+            await eufy.async_discover(refresh=True)
+            control = eufy.lock_control(WEBRTC_LOCK_SN)
+            with pytest.raises(GuestAccessError):
+                await eufy.async_lock(WEBRTC_LOCK_SN)
+            unserved = served_by(eufy)
+        finally:
+            await eufy.async_close()
+    assert unserved == {WEBRTC_LOCK_SN: "mqtt"}
+    assert control.guest
+    assert control.path is None
+
+
+@pytest.mark.parametrize(
+    "stations", [{}, lambda device: None], ids=["mapping-without-it", "callable-none"]
+)
+async def test_a_skipped_lock_station_the_inclusion_leaves_out_is_served_by_nothing(
+    monkeypatch: pytest.MonkeyPatch, stations: Any
+) -> None:
+    """A lock station skipped for its link that the inclusion leaves out takes no part, as
+    when its station can be built: ``none``, no reading, its commands refused, no claim."""
+    monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
+    device = standalone_device(WEBRTC_LOCK_SN, main_sw_version="2.0.0.0") | RTC_INPUTS
+    claims = StationClaims()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]), claims=claims, stations=stations)
+        try:
+            await eufy.async_discover(refresh=True)
+            assert [s.reason for s in eufy.skipped_devices] == ["rtc_unavailable"]
+            assert claims.holder(WEBRTC_LOCK_SN) is None
+            await assert_lock_left_out(eufy, WEBRTC_LOCK_SN)
+        finally:
+            await eufy.async_close()
 
 
 async def test_the_live_call_opener_takes_the_clients_rtc_options(

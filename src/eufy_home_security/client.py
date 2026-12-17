@@ -30,6 +30,7 @@ from .cloud.api import CipherKeys, EufyCloudApi, HttpSession, PasswordSource
 from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_type
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha, PendingInvites
 from .cloud.status import CloudStatus, DeviceListSource
+from .devices.lock_routes import LockForm, lock_route
 from .devices.locks import STATE_CODES, LockReading, LockState
 from .devices.model_settings import (
     Setting,
@@ -169,10 +170,18 @@ type SkipReason = Literal[
 ]
 type ServedBy = Literal["other_account", "mqtt", "remote", "none"]
 
+_STATION_LINK_SKIPS: Final[frozenset[SkipReason]] = frozenset(
+    {"bad_did", "webrtc_only", "rtc_unavailable"}
+)
+"""The skip reasons that concern only a station's link: a lock that is such a station and
+takes lock and unlock over MQTT on its own is still served over MQTT, as the eufy app
+locks it without a station link."""
+
 
 @dataclass(frozen=True, slots=True)
 class SkippedDevice:
-    """A device on the account that the library builds nothing for, and why.
+    """A device on the account that the library builds nothing for (but a lock that is its
+    own station, see below), and why.
 
     ``reason`` is ``"bad_serial"`` (its serial cannot name it in an id, see
     :func:`~.identity.is_device_serial`), ``"bad_did"`` (a station the library reaches over
@@ -188,7 +197,12 @@ class SkippedDevice:
     no station and that the client serves over MQTT (graded
     :attr:`~.devices.capabilities.Capability.LOCK` and selected by
     :func:`~.mqtt.selection.is_mqtt_device`: a Wi-Fi lock, say) is never skipped for the
-    last four reasons: see :attr:`EufySecurity.unserved_devices`.
+    last four reasons: see :attr:`EufySecurity.unserved_devices`. Such a lock that is its own
+    station and takes lock and unlock over MQTT on its own
+    (:func:`~.devices.lock_routes.lock_route`: a T8532 on its own, say) is skipped for
+    ``"bad_did"``, ``"webrtc_only"`` or ``"rtc_unavailable"`` like any station (no station is
+    built: no camera, settings or station events), yet the client serves its lock over MQTT
+    (``served_by`` ``"mqtt"``), as the eufy app locks it without a station link.
     """
 
     device_sn_redacted: str
@@ -212,11 +226,13 @@ class UnservedDevice:
     ``"mqtt"`` (a lock the client serves over MQTT: graded
     :attr:`~.devices.capabilities.Capability.LOCK`, selected by
     :func:`~.mqtt.selection.is_mqtt_device` and not in
-    :attr:`EufySecurity.skipped_devices`; this client keeps its state from the device list,
+    :attr:`EufySecurity.skipped_devices`, or in it as its own station skipped for its link
+    while it takes lock and unlock over MQTT on its own (:class:`SkippedDevice`); this client
+    keeps its state from the device list,
     pushes and, through :meth:`EufySecurity.use_mqtt`, its MQTT status reports, and
     :meth:`EufySecurity.lock_control` says whether it takes commands), ``"remote"`` (its
     station, or itself, is included as remote: :attr:`EufySecurity.remote_stations`) or
-    ``"none"`` (nothing: a device in :attr:`EufySecurity.skipped_devices`, among them an
+    ``"none"`` (nothing: any other device in :attr:`EufySecurity.skipped_devices`, among them an
     MQTT device that is no lock).
 
     An MQTT lock that is no station, paired to no station this client holds, that several accounts
@@ -231,7 +247,9 @@ class UnservedDevice:
     station until its rebuild, as for any station, and serves the lock with it until then. When the
     serving client closes or its list no longer names the lock (or the station's account loses the
     station to one that does not list the lock), the others are told to rebuild (``on_change``) and
-    the next to discover it serves it.
+    the next to discover it serves it. A lock that is its own station this client skips is claimed
+    by itself the same way, but an account that builds that station wins it, whichever discovered
+    first and even from the owner's account; this client then reads ``"other_account"``.
     """
 
     device: CloudDevice
@@ -421,16 +439,18 @@ class EufySecurity:
         ``install`` (:class:`~.install.InstallState`) to every account, so a request
         throttle the cloud answers one account with holds off the others too.
 
-        ``stations`` selects stations (see :mod:`.inclusion`): a mapping by serial
-        or a synchronous callable taking a station's :class:`CloudDevice` record.
-        ``Reach.LOCAL`` builds a :class:`Station`, ``Reach.REMOTE`` a
-        :class:`RemoteStation`; a missing mapping entry, a None value or a callable
-        returning None leaves the station out, together with its paired devices,
-        without removing them from ``listed_devices``. Its push events are dropped.
-        None as the argument includes every station locally. Every non-None mapping value
-        and callable answer is converted to ``Reach``, so ``"local"`` and ``"remote"`` work
-        too. An invalid mapping value raises ValueError here, at construction, naming its
-        entry by the redacted serial.
+        ``stations`` selects stations (see :mod:`.inclusion`): a mapping by serial or a
+        synchronous callable taking a station's :class:`CloudDevice` record. ``Reach.LOCAL``
+        builds a :class:`Station`, ``Reach.REMOTE`` a :class:`RemoteStation`; a missing
+        mapping entry, a None value or a callable returning None leaves the station out,
+        together with its paired devices, without removing them from ``listed_devices``. Its
+        push events are dropped. A lock that is its own station skipped for its link and
+        served over MQTT is selected the same way (left out: not claimed, ``served_by``
+        ``none``); :meth:`async_station_choices` does not list it, so a mapping built from
+        the choices leaves it out. None as the argument includes every station locally.
+        Every non-None mapping value and callable answer is converted to ``Reach``, so
+        ``"local"`` and ``"remote"`` work too. An invalid mapping value raises ValueError
+        here, at construction, naming its entry by the redacted serial.
 
         The callable must be free of I/O. Its first answer for each station serial
         is retained for the client's lifetime, including None. Newly discovered
@@ -495,9 +515,10 @@ class EufySecurity:
         model's keep-alive window idle (:func:`~.devices.model_settings.keepalive_window`: the
         window the eufy app keeps the link of a product on its keep-alive list alive after a
         command; for any other product, which the app lets drop, at the first idle check after the
-        operation). Otherwise it is skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``).
-        The WebRTC link is declared from the eufy app and not verified on hardware: opt in to try
-        it.
+        operation). Otherwise it is skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``);
+        a lock that is such a station and takes MQTT on its own (a T8532 or T85M1 from firmware
+        2.0.0.0) still has its lock served over MQTT (:class:`SkippedDevice`). The WebRTC link is
+        declared from the eufy app and not verified on hardware: opt in to try it.
 
         ``_cloud_factory``, ``_discovery_port`` and ``_rtc_options`` are private seams for
         :mod:`eufy_home_security.testing` only: the factory is called like
@@ -910,15 +931,26 @@ class EufySecurity:
             devices, self._rtc_skip, mqtt_locks
         )
         self._mqtt_served = mqtt_locks - skipped
-        # A station's claim decides for the devices paired to it. The MQTT locks that are
-        # no station are claimed too: with an included station they are paired to that
-        # this account wins (so another account that lists the lock alone leaves it to this
-        # one), else by themselves (paired to none of the list's stations, or to one another
-        # account holds: served without it); a lock paired to a station the inclusion
-        # leaves out is claimed by nobody here.
+        # A station's claim decides for the devices paired to it. The MQTT locks served
+        # without a station this client builds (no station, or one it skips) are claimed
+        # too: with an included station they are paired to that this account wins (so
+        # another account that lists the lock alone leaves it to this one), else by
+        # themselves (paired to none of the list's stations, or to one another account
+        # holds: served without it; a skipped station of their own: an account that builds
+        # it wins it); a lock paired to a station the inclusion leaves out is claimed by
+        # nobody here.
         stations = {d.device_sn for d in candidates}
         included = [d for d in candidates if self._reach(d) is not None]
         left_out = stations - {d.device_sn for d in included}
+        # A skipped lock station served over MQTT follows the inclusion as its station would.
+        left_out |= {
+            d.device_sn
+            for d in devices
+            if d.is_station
+            and d.device_sn in self._mqtt_served
+            and d.device_sn not in stations
+            and self._reach(d) is None
+        }
         self._left_out = frozenset(left_out)
         locks = [
             d
@@ -937,7 +969,9 @@ class EufySecurity:
                 d.device_sn for d in locks if (d.station_sn or d.device_sn) not in held_stations
             )
         self.stations_served_elsewhere = tuple(d for d in included if d.device_sn not in served)
-        self._not_served = frozenset(d.device_sn for d in candidates if d.device_sn not in served)
+        self._not_served = frozenset(
+            d.device_sn for d in candidates if d.device_sn not in served
+        ) | (left_out - stations)
         on_demand_stations = await asyncio.to_thread(_load_settings, devices)
         await self._async_scan_models(devices, refresh=refresh or rescan_regions)
         built_now = frozenset(self.stations)
@@ -1896,7 +1930,9 @@ class EufySecurity:
         :meth:`use_mqtt`; a lock on the station path whose station this client does not run,
         a lock another account of the process serves (``served_by`` ``"other_account"``,
         :class:`UnservedDevice`) and a lock paired to a station the inclusion leaves out are
-        not writable. Sync; raises ``UnsupportedError`` for a device not listed."""
+        not writable. A lock of the MQTT route whose own station is skipped
+        (:class:`SkippedDevice`) takes its commands over MQTT as any other. Sync; raises
+        ``UnsupportedError`` for a device not listed."""
         return self._lock_of(device_sn)[2]
 
     async def async_lock(self, device_sn: str, *, timeout: float | None = None) -> LockState:
@@ -2762,7 +2798,7 @@ def _group(
     list[CloudDevice], dict[str, list[CloudDevice]], tuple[SkippedDevice, ...], frozenset[str]
 ]:
     """The stations in a device list, the devices paired to each, the skipped rest and the
-    skipped serials.
+    serials of the skipped devices nothing serves.
 
     A device whose serial cannot name it in an id (see
     :func:`~.identity.is_device_serial`) or a P2P station whose P2P id does not parse
@@ -2775,6 +2811,10 @@ def _group(
     (they are orphans). A device that is its own parent but has no P2P id is no station
     and is left out quietly. A device of ``mqtt`` (the locks the client serves over MQTT)
     that is no station and paired to no station of the list is neither a child nor skipped.
+    One that is a station skipped for its link (``"bad_did"``, ``"webrtc_only"``,
+    ``"rtc_unavailable"``) and takes lock and unlock over MQTT on its own
+    (:func:`~.devices.lock_routes.lock_route`) is skipped, but its serial is not among those
+    nothing serves: the client serves the lock over MQTT, as the eufy app locks it.
     Without ``log`` nothing is logged (a refresh that leaves the skip report to discovery).
     """
     skipped: list[SkippedDevice] = []
@@ -2783,7 +2823,13 @@ def _group(
     def skip(device: CloudDevice, reason: SkipReason) -> None:
         label = redact_serial(device.device_sn) if device.device_sn else "empty"
         skipped.append(SkippedDevice(label, reason))
-        skipped_serials.add(device.device_sn)
+        lock_served = (
+            reason in _STATION_LINK_SKIPS
+            and device.device_sn in mqtt
+            and lock_route(device.device_sn, behind_station=False) is LockForm.MQTT
+        )
+        if not lock_served:
+            skipped_serials.add(device.device_sn)
         if not log or not _SKIP_THROTTLE.should_log((reason, device.device_sn)):
             return
         if reason in ("webrtc_only", "rtc_unavailable") and not device.is_station:
@@ -2805,6 +2851,8 @@ def _group(
                 "no_did": (logging.INFO, "not a station (no P2P id) and paired to none"),
                 "orphan": (logging.WARNING, "its station is not on the account's device list"),
             }[reason]
+        if lock_served:
+            why += "; its lock is served over MQTT"
         _LOGGER.log(level, "skipping device %s: %s", label, why)
 
     webrtc_only = {
