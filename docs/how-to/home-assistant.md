@@ -2666,7 +2666,7 @@ sessions across all clients, a T8170 4, and a live open wakes a battery camera.
 | `ended_by_resize` | the last stream ended at a picture-size change (`on_resize="end"` only) |
 | `ended_by_codec_change` | the last stream ended at a video-codec change (either policy); reconnect |
 | `resizes` | size changes the running stream followed (`on_resize="continue"`) |
-| `subscribers` | how many readers are attached |
+| `subscribers` | how many readers the current stream has; one released by a stream's end or `aclose()` no longer counts, also before it has left |
 | `running` | whether the camera stream is open |
 | `aclose()` | stop the camera and release the subscribers attached when it is called; one that joins while it waits gets the next stream, as after the last leave; returns once the streams being stopped at the call are closed and then those another leave stopped during that wait (a stream stopped after that closes on its own), and a caller's timeout or cancel ends only the wait (the close goes on) |
 
@@ -2918,7 +2918,9 @@ These are handled inside `StreamBroadcast`; none need integration code:
   by the live frames would show about a picture group of broken video.
 - **Slow readers.** A subscriber that cannot keep up has its backlog dropped and resumes
   at a keyframe. It never stalls the camera — the station stops sending when its frames
-  are not read, which would end the stream for everyone.
+  are not read, which would end the stream for everyone. One whose stream has ended (the
+  camera's end, a resize or codec-change end, `aclose()`) reads that end however far
+  behind it is: it gets nothing of a later stream and does not keep one open.
 - **The codec is read per stream**, not assumed: a camera that sends H.264 is declared
   as H.264.
 - **A frame sent in parts** (a HomeBase 2 camera splits a large keyframe or P-frame over

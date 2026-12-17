@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -304,6 +305,134 @@ async def test_a_subscriber_with_a_full_queue_is_still_released_at_the_end() -> 
     seen = await asyncio.wait_for(drain(), 3)
     assert seen >= 0, "the iteration ended rather than hanging"
     await broadcast.aclose()
+
+
+async def _ends_within(gen: AsyncIterator[bytes], bound: float) -> bool:
+    """Whether ``gen`` reaches its end within ``bound`` seconds."""
+    try:
+        async with asyncio.timeout(bound):
+            async for _chunk in gen:
+                pass
+    except TimeoutError:
+        return False
+    return True
+
+
+async def _released_behind(
+    how: str,
+) -> tuple[StreamBroadcast, AsyncIterator[bytes], list[FakeStream]]:
+    """A broadcast whose first stream ended (``how``: ``aclose`` or its own end) with a
+    viewer that has not read it, its queue full; the streams it opened."""
+    streams: list[FakeStream] = []
+
+    async def open_stream() -> FakeStream:
+        own_end = how == "own end" and not streams
+        streams.append(FakeStream(settled(40 if own_end else 400), hold=not own_end))
+        return streams[-1]
+
+    broadcast = StreamBroadcast(open_stream, settle=0.0, queue_chunks=2, name="test")
+    behind = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(behind), 3)
+    await asyncio.sleep(0.05)  # its queue fills
+    if how == "aclose":
+        await asyncio.wait_for(broadcast.aclose(), 2)
+    await _until_closed(streams[0], 2)
+    return broadcast, behind, streams
+
+
+@pytest.mark.parametrize("how", ["aclose", "own end"])
+async def test_a_released_viewer_behind_on_reads_does_not_run_on_into_the_next_stream(
+    how: str,
+) -> None:
+    """A viewer whose stream ended keeps its end when a joiner's next stream fills its
+    queue: it ends rather than being resynced into the next stream."""
+    broadcast, behind, streams = await _released_behind(how)
+    async with contextlib.aclosing(broadcast.subscribe()) as joiner:
+        assert await asyncio.wait_for(anext(joiner), 3)
+        await asyncio.sleep(0.05)  # the next stream publishes
+        assert await _ends_within(behind, 0.5), "its stream ended, yet it streams the next one"
+        assert await asyncio.wait_for(anext(joiner), 1), "the joiner streams on"
+    await broadcast.aclose()
+    assert len(streams) == 2
+
+
+@pytest.mark.parametrize("joiner", ["viewer", "capture"])
+async def test_a_released_viewer_that_has_not_read_its_end_does_not_hold_the_next_stream(
+    joiner: str,
+) -> None:
+    """Only the running stream's viewers and captures hold it: the joiner's end closes it
+    while a viewer released from the previous stream has not read its end yet."""
+    broadcast, behind, streams = await _released_behind("aclose")
+    if joiner == "viewer":
+        async with contextlib.aclosing(broadcast.subscribe()) as viewer:
+            assert await asyncio.wait_for(anext(viewer), 3)
+            assert broadcast.subscribers == 1, "the joiner only"
+    else:
+        clip = await asyncio.wait_for(broadcast.async_capture(0.1, _discard), 3)
+        assert clip.complete
+    assert streams[1].closed, "the next stream's last holder left"
+    assert not broadcast.running
+    assert await _ends_within(behind, 0.5)
+
+
+async def _discard(_chunk: bytes) -> None:
+    pass
+
+
+async def test_a_viewer_ended_by_a_resize_is_no_live_view_while_it_reads_its_end() -> None:
+    """A viewer whose stream a resize ended, its end not read yet, is offered no speaker and
+    does not keep the camera open past the reconnect grace."""
+    stream = _SpeakerStream(_resize_run(), hold=True)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream), settle=0.0, on_resize="end", resize_grace=0.1, name="test"
+    )
+    viewer = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(viewer), 3)
+    async with asyncio.timeout(2):
+        while not broadcast.ended_by_resize:
+            await asyncio.sleep(0.005)
+    assert broadcast.running, "kept open for a reconnect"
+    assert not broadcast.talkback_ready, "its stream ended"
+    talk: Any = _FULL
+    assert broadcast.talkback_unready_reason(talk) == "Open the live view before starting talkback"
+    with pytest.raises(UnsupportedError, match="Open the live view"):
+        async with broadcast.async_talkback(talk):
+            pytest.fail("talkback offered on a live view whose stream ended")
+    await _until_closed(stream, 1)  # the viewer has not read its end
+    assert await _ends_within(viewer, 0.5)
+    assert not broadcast.running, "nobody rejoined within the grace"
+
+
+async def test_a_viewer_released_at_a_resize_gets_no_second_grace_past_its_own() -> None:
+    """A capture holds the camera past the grace of a resize; at a second resize the viewer
+    released at the first, its end not read yet, arms no grace: the capture's stop closes
+    the camera."""
+    wide = [replace(video(keyframe=i % 3 == 0, ms=2000 + i * 40), width=1600) for i in range(10)]
+    paced = [(0.0, f) for f in settled(7)] + [(0.03, f) for f in wide]
+    paced += [(0.01, video(keyframe=i % 3 == 0, ms=3000 + i * 40)) for i in range(400)]
+    stream = PacedStream(paced)
+    broadcast = StreamBroadcast(
+        lambda: _wrap(stream),
+        settle=0.0,
+        queue_chunks=2,
+        on_resize="end",
+        resize_grace=0.1,
+        name="test",
+    )
+    viewer = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(viewer), 3)
+    stop = asyncio.Event()
+    capture = asyncio.create_task(broadcast.async_capture(30.0, _discard, stop=stop))
+    async with asyncio.timeout(3):
+        for width in (1600, 2304):  # the first resize, then the second past its grace
+            while broadcast.size is None or broadcast.size[0] != width:
+                await asyncio.sleep(0.005)
+    assert not capture.done(), "the capture holds the camera"
+    stop.set()
+    clip = await asyncio.wait_for(capture, 3)
+    assert clip.stopped
+    assert not broadcast.running, "the capture was the last holder"
+    assert await _ends_within(viewer, 0.5)
 
 
 async def test_a_followed_stream_starts_at_once_and_an_ending_one_waits_out_the_ramp() -> None:
