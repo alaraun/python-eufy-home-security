@@ -466,6 +466,24 @@ the invitation from *inviter* to *home*", either in the eufy app or from the rep
 own step. `house_name` and `inviter` are for that message only: keep them out of logs and
 diagnostics (`as_redacted_dict()` has neither).
 
+`await eufy.async_read_pending_invites()` reads the same and also says which login scopes
+(regions, and the extra countries' `<region>:<country>`) the read covered, so a partial read
+is not mistaken for a complete one. It returns a `PendingInvites`: `invites`, and each login
+scope in one of `answered`, `failed` (asked; the request failed, logged at debug),
+`not_asked` (no session held or cached), `refused` (the cloud refused its login, as
+`eufy.cloud.refused_regions()` lists; no session to ask) and `suspended` (its last device
+list was empty, as `eufy.cloud.suspended_regions()` lists, and it holds no session; with
+`scan_regions` such a scope is `not_asked`). It raises nothing for a scope's failure, also
+when no scope answered. `complete` is true when no scope failed or went unasked: a refused
+or suspended scope does not count, as no login or device list asks it until a rescan
+(`async_discover(rescan_regions=True)` logs it in, and the next read asks it).
+`covers(regions)` is true for a complete read in which none of `regions` is refused or
+suspended (a region in none of the lists is no longer a login scope); it takes an iterable
+of regions and raises `TypeError` for a bare string. A repair that lists the invitations
+replaces its list only from a read that `covers` the regions of the invitations it lists
+(`invite.region`), and keeps it as it is otherwise; such a read with no invitations
+withdraws it. `async_pending_invites()` returns the invitations alone.
+
 `await eufy.async_accept_invite(invite, code=...)` accepts one, as the eufy app does,
 on the invitation's region (login-free). An invitation that `needs_code` takes the code
 its inviter shared: the library checks it on this host, as the app does, and never sends

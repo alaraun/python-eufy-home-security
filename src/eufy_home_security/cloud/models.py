@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -668,6 +668,46 @@ class CloudInvite:
             "created_at": self.created_at,
             "needs_code": self.needs_code,
         }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PendingInvites:
+    """One read of the invitations the account has not accepted, and the login scopes it
+    covered (:meth:`~eufy_home_security.EufySecurity.async_read_pending_invites`).
+
+    Every login scope (a region, or an extra country's ``<region>:<country>``) is in one of
+    ``answered`` (its invitations are in ``invites``), ``failed`` (asked; the request
+    failed), ``not_asked`` (no session held or cached: the read logs in nowhere),
+    ``refused`` (the cloud refused its login, :meth:`~.api.EufyCloudApi.refused_regions`,
+    and it holds no session) and ``suspended`` (its last device list was empty, it holds no
+    session, and no login or device list asks it until a rescan, as
+    :meth:`~.api.EufyCloudApi.regions_to_list` leaves it out; with ``scan_regions`` it is
+    ``not_asked``), each in login-scope order. An extra country whose home region is not
+    known yet has no login scope.
+    """
+
+    invites: tuple[CloudInvite, ...] = ()
+    answered: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    not_asked: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
+    suspended: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """Whether every login scope answered except the refused and suspended ones, which
+        no login or device list asks until a rescan."""
+        return not self.failed and not self.not_asked
+
+    def covers(self, regions: Iterable[str]) -> bool:
+        """Whether the read is :attr:`complete` and none of ``regions`` (an earlier read's
+        :attr:`CloudInvite.region` values) is refused or suspended; a region in none of
+        the lists is no longer a login scope and has nothing to read. ``TypeError`` for
+        a bare ``str``."""
+        if isinstance(regions, str):
+            raise TypeError("covers() takes an iterable of regions, not a str")
+        unread = {*self.refused, *self.suspended}
+        return self.complete and unread.isdisjoint(regions)
 
 
 _ECC_KEY_BYTES: Final = 32

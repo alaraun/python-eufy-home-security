@@ -16,6 +16,7 @@ if TYPE_CHECKING:
         CloudHouse,
         CloudInvite,
         LoginCountry,
+        PendingInvites,
         RsaKeyCheck,
     )
 
@@ -30,6 +31,7 @@ __all__ = [
     "CloudInvite",
     "EufyCloudApi",
     "LoginCountry",
+    "PendingInvites",
     "RsaKeyCheck",
     "cluster_host",
 ]
@@ -48,6 +50,7 @@ __getattr__, __dir__ = lazy_exports(
                 "CloudHouse",
                 "CloudInvite",
                 "LoginCountry",
+                "PendingInvites",
                 "RsaKeyCheck",
             ),
             "models",
