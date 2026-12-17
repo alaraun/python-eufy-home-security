@@ -1837,7 +1837,8 @@ async def test_history_stops_at_the_page_holding_a_row_older_than_wanted(
 
 async def test_a_station_outside_the_homebase_3_family_is_paged_by_start_time() -> None:
     """A HomeBase 2 gets the app's 10017 query: the filters at their "all" values, no
-    ids, a page of 20, and the next page from the oldest start_time of the last;
+    ids, a page of 20, and an overlapping continuation one second after the
+    oldest start_time of the last;
     ``before`` keeps the rows older than its record from the day's newest."""
     station = FakeStation(serial=_HB2_SN)
     await station.start()
@@ -1876,8 +1877,10 @@ async def test_a_station_outside_the_homebase_3_family_is_paged_by_start_time() 
     second = station.history_queries[1]
     assert second["start_date"] == "20260916"
     assert history[19].start_time is not None
-    assert second["start_time"] == history_cursor_time(history[19].start_time)
-    assert pages == 3 + 1  # 43 rows in 20, 20, 3; 14 rows in one page  # hygiene: ok
+    assert history_cursor_time(history[19].start_time) == "20260916120047"
+    assert second["start_time"] == "20260916120048"
+    assert second["count"] == 21
+    assert pages == 3 + 1  # 43 distinct rows in three pages; 14 in one  # hygiene: ok
     assert [r.record_id for r in older] == [r["record_id"] for r in today[9::-1]]
     assert all(q["start_time"] == "0" for q in station.history_queries[pages : pages + 1])
 
@@ -2211,8 +2214,7 @@ def _timeless_row(counter: int) -> dict[str, Any]:
 
 
 def _repeating_rows() -> list[dict[str, Any]]:
-    """Rows a start_time cursor cannot move past: one timed row among timeless ones,
-    so the second page starts with the first page's first row."""
+    """Rows without a reliable timestamp boundary: one timed row among timeless ones."""
     rows = [_timeless_row(n) for n in range(1, 31)]
     rows[24] = _history_row("20260916", 25)  # in the first page of 20, not its first row
     return rows
@@ -2227,7 +2229,7 @@ def _repeating_rows() -> list[dict[str, Any]]:
             {"keep": lambda r: r.record_id % 2 == 0},
             [
                 "page 1: 20 row(s), 20 new, 10 kept; asking the next",
-                "page 2: 5 row(s), 5 new, 2 kept; last page (short page)",
+                "page 2: 6 row(s), 5 new, 2 kept; last page (short page)",
             ],
             id="short-page",
         ),
@@ -2250,10 +2252,9 @@ def _repeating_rows() -> list[dict[str, Any]]:
             _repeating_rows(),
             {},
             [
-                "page 1: 20 row(s), 20 new, 20 kept; asking the next",
-                "page 2: 20 row(s), 1 new, 1 kept; last page (first row repeats)",
+                "page 1: 20 row(s), 20 new, 20 kept; last page (incomplete start_time data)",
             ],
-            id="first-row-repeats",
+            id="incomplete-start-time",
         ),
         pytest.param(
             SYNTHETIC.station_sn,

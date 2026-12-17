@@ -19,6 +19,7 @@ from eufy_home_security.devices.types import MODELS, DeviceKind
 from eufy_home_security.events import HistoryRecord
 from eufy_home_security.exceptions import (
     DeviceTimeoutError,
+    ProtocolError,
     RecordNotFoundError,
     UnsupportedError,
 )
@@ -1165,3 +1166,382 @@ async def test_hb2_a_replayed_row_with_other_fields_is_judged_again(
         )
         assert len(rows) == 22
         assert all(row.device_sn == camera for row in rows)
+
+
+# -- timestamp cursor boundary completeness (10017) -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("page_size", "known_at_boundary", "tie_size", "native"),
+    [
+        (20, 1, 2, False),
+        (50, 1, 2, False),
+        (100, 1, 2, False),
+        (20, 2, 3, False),
+        (20, 1, 21, False),
+        (20, 1, 100, False),
+        (20, 1, 2, True),
+    ],
+    ids=[
+        "split-20",
+        "split-50",
+        "split-100",
+        "two-known-boundary-rows",
+        "tie-group-21",
+        "tie-group-100",
+        "native-camera",
+    ],
+)
+async def test_timestamp_boundary_membership(
+    page_size: int,
+    known_at_boundary: int,
+    tie_size: int,
+    native: bool,
+) -> None:
+    """An exclusive timestamp cursor must not omit other rows at its boundary."""
+    fake = FakeStation(serial=HB2)
+    fake.local_events_up_to_cursor = False
+    fake.local_events_device_query = "filter"
+
+    newer = page_size - known_at_boundary
+    older = 5
+    total = newer + tie_size + older
+
+    cameras = (CAMERAS[0],) if native else CAMERAS
+    rows = _day_rows(DAYS[1], total, cameras)
+    rows.reverse()
+
+    boundary = rows[newer]["start_time"]
+    for row in rows[newer : newer + tie_size]:
+        row["start_time"] = boundary
+
+    fake.rows = rows
+
+    expected = [int(str(row["record_id"])) for row in rows]
+
+    async for session in _session(fake):
+        listed = await session.async_list_history(
+            DAYS[1],
+            count=None,
+            page_size=page_size,
+            device_sn=CAMERAS[0] if native else None,
+        )
+
+        actual = _ids(listed)
+        assert fake.history_queries
+        assert fake.history_queries[0]["count"] == page_size
+        assert len(fake.history_queries) >= 2
+
+        missing = set(expected) - set(actual)
+        assert not missing, f"10017 timestamp pagination omitted identities: {sorted(missing)}"
+        assert len(actual) == len(set(actual))
+        assert set(actual) == set(expected)
+
+
+@pytest.mark.parametrize(
+    ("page_size", "known", "tie_size", "wire_counts"),
+    [
+        (20, 1, 2, [20, 21]),
+        (50, 1, 2, [50, 51]),
+        (100, 1, 2, [100, 101]),
+        (20, 2, 3, [20, 22]),
+        (20, 1, 21, [20, 21, 41]),
+        (20, 1, 100, [20, 21, 41, 61, 81, 101, 21]),
+    ],
+)
+async def test_timestamp_wire_counts(
+    page_size: int,
+    known: int,
+    tie_size: int,
+    wire_counts: list[int],
+) -> None:
+    """The physical count compensates for known boundary identities."""
+    fake = FakeStation(serial=HB2)
+    newer = page_size - known
+    rows = _day_rows(DAYS[1], newer + tie_size + 5)
+    rows.reverse()
+
+    boundary = rows[newer]["start_time"]
+    for row in rows[newer : newer + tie_size]:
+        row["start_time"] = boundary
+
+    fake.rows = rows
+    expected = {int(str(row["record_id"])) for row in rows}
+
+    async for session in _session(fake):
+        actual = _ids(await session.async_list_history(DAYS[1], page_size=page_size, count=None))
+        assert set(actual) == expected
+        assert len(actual) == len(expected)
+
+        assert [q["count"] for q in fake.history_queries] == wire_counts
+
+
+@pytest.mark.parametrize("inclusive", [False, True])
+@pytest.mark.parametrize("total", [0, 19, 20, 21, 40, 41, 80])
+async def test_timestamp_unique_rows_and_final_overlap(
+    inclusive: bool,
+    total: int,
+) -> None:
+    """Empty, short and overlap-only final pages terminate without loss."""
+    fake = FakeStation(serial=HB2)
+    fake.local_events_up_to_cursor = inclusive
+    fake.rows = _day_rows(DAYS[1], total)
+
+    expected = [int(str(row["record_id"])) for row in reversed(fake.rows)]
+
+    async for session in _session(fake):
+        actual = _ids(await session.async_list_history(DAYS[1], page_size=20, count=None))
+
+        assert actual == expected
+        assert fake.history_queries[0]["count"] == 20
+
+        if not inclusive:
+            assert [q["count"] for q in fake.history_queries] == [20, *([21] * (total // 20))]
+
+
+@pytest.mark.parametrize("tie_size", [2, 21, 100])
+async def test_timestamp_inclusive_boundary_membership(
+    tie_size: int,
+) -> None:
+    """An inclusive station may replay both the boundary and its next second."""
+    fake = FakeStation(serial=HB2)
+    fake.local_events_up_to_cursor = True
+
+    newer = 19
+    rows = _day_rows(DAYS[1], newer + tie_size + 5)
+    rows.reverse()
+
+    boundary = rows[newer]["start_time"]
+    for row in rows[newer : newer + tie_size]:
+        row["start_time"] = boundary
+
+    fake.rows = rows
+    expected = {int(str(row["record_id"])) for row in rows}
+
+    async for session in _session(fake):
+        actual = _ids(await session.async_list_history(DAYS[1], page_size=20, count=None))
+
+        assert set(actual) == expected
+        assert len(actual) == len(expected)
+        assert fake.history_queries[0]["count"] == 20
+
+
+async def test_timestamp_collisions_in_shared_walk() -> None:
+    """Readers of a station-wide walk share physical overlap compensation."""
+    serial = "T8021" + SYNTHETIC.station_sn[5:]
+    fake = FakeStation(serial=serial)
+
+    rows = _day_rows(DAYS[1], 85)
+    rows.reverse()
+
+    for index in (19, 39, 59):
+        rows[index + 1]["start_time"] = rows[index]["start_time"]
+
+    fake.rows = rows
+    cameras = CAMERAS[:3]
+
+    expected = [
+        {int(str(row["record_id"])) for row in rows if row["device_sn"] == camera}
+        for camera in cameras
+    ]
+
+    async for session in _session(fake):
+        complete = await session.async_list_history(DAYS[1], page_size=20, count=None)
+        one_walk = len(fake.history_queries)
+        assert len(complete) == len(rows)
+
+        fake.history_queries.clear()
+
+        listed = await asyncio.gather(
+            *(
+                session.async_list_history(
+                    DAYS[1],
+                    page_size=20,
+                    count=None,
+                    device_sn=camera,
+                )
+                for camera in cameras
+            )
+        )
+
+        for result, wanted in zip(listed, expected, strict=True):
+            actual = _ids(result)
+            assert set(actual) == wanted
+            assert len(actual) == len(wanted)
+
+        assert len(fake.history_queries) == one_walk
+        assert session._history._walks == {}
+
+
+async def test_timestamp_native_filter_overlap_count() -> None:
+    """Overlap is counted over the selected camera's physical rows."""
+    fake = FakeStation(serial=HB2)
+    fake.local_events_device_query = "filter"
+
+    camera, other = CAMERAS[:2]
+    rows = _day_rows(DAYS[1], 30, (camera,))
+    rows.reverse()
+    boundary = rows[19]["start_time"]
+    rows[20]["start_time"] = boundary
+
+    unrelated = _day_rows(DAYS[1], 10, (other,))
+    for index, row in enumerate(unrelated, start=101):
+        row["record_id"] = DAY + index
+        row["start_time"] = boundary
+
+    fake.rows = rows + unrelated
+    expected = {int(str(row["record_id"])) for row in rows}
+
+    async for session in _session(fake):
+        actual = _ids(
+            await session.async_list_history(
+                DAYS[1],
+                page_size=20,
+                count=None,
+                device_sn=camera,
+            )
+        )
+
+        assert set(actual) == expected
+        assert len(actual) == len(expected)
+        assert [q["count"] for q in fake.history_queries] == [20, 21]
+        assert all(q.get("device_info") for q in fake.history_queries)
+
+
+@pytest.mark.parametrize("inclusive", [False, True])
+async def test_timestamp_midnight_rollover(
+    inclusive: bool,
+) -> None:
+    """T+1 crosses midnight without changing the queried station day."""
+    fake = FakeStation(serial=HB2)
+    fake.local_events_up_to_cursor = inclusive
+
+    rows = _day_rows(DAYS[1], 4)
+    for row in rows:
+        row["start_time"] = "2026-10-25 23:59:59"  # hygiene: ok
+
+    fake.rows = rows
+
+    expected = {int(str(row["record_id"])) for row in rows}
+
+    async for session in _session(fake):
+        actual = _ids(await session.async_list_history(DAYS[1], page_size=2, count=None))
+
+        assert set(actual) == expected
+        assert len(actual) == len(expected)
+
+        queries = fake.history_queries
+
+        assert [q["count"] for q in queries] == [2, 4, 6]
+        assert [q["start_time"] for q in queries] == [
+            "0",
+            "20261026000000",
+            "20261026000000",
+        ]
+        assert all(q["start_date"] == DAYS[1] for q in queries)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("start_time", "invalid", "invalid pagination timestamp"),
+        ("record_id", 0, "no stable pagination identity"),
+    ],
+)
+async def test_timestamp_invalid_full_page(
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    """A full page with an unusable pagination key must not silently truncate."""
+    fake = FakeStation(serial=HB2)
+    fake.rows = _day_rows(DAYS[1], 20)
+
+    fake.rows[-1][field] = value
+
+    async for session in _session(fake):
+        with pytest.raises(ProtocolError, match=message):
+            await session.async_list_history(DAYS[1], page_size=20, count=None)
+
+        assert len(fake.history_queries) == 1
+        assert session._history._walks == {}
+
+
+async def test_timestamp_shared_protocol_failure_and_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bad continuation fails shared readers and leaves a fresh walk possible."""
+    serial = "T8021" + SYNTHETIC.station_sn[5:]
+    fake = FakeStation(serial=serial)
+    fake.rows = _day_rows(DAYS[1], 60)
+
+    original = FakeStation._answer_local_events
+    corrupt = True
+
+    def answer(
+        station: FakeStation,
+        inner: dict[str, Any],
+    ) -> None:
+        if station is fake and corrupt:
+            query = inner.get("payload") or {}
+            if query.get("start_time") not in ("0", None):
+                # Simulate firmware ignoring the continuation cursor.
+                inner = {
+                    **inner,
+                    "payload": {**query, "start_time": "0"},
+                }
+
+        original(station, inner)
+
+    monkeypatch.setattr(FakeStation, "_answer_local_events", answer)
+
+    async for session in _session(fake):
+        results = await asyncio.gather(
+            *(
+                session.async_list_history(
+                    DAYS[1],
+                    page_size=20,
+                    count=None,
+                    device_sn=camera,
+                )
+                for camera in CAMERAS[:3]
+            ),
+            return_exceptions=True,
+        )
+
+        assert all(isinstance(result, ProtocolError) for result in results)
+        assert all("beyond its cursor" in str(result) for result in results)
+        assert len(fake.history_queries) == 2
+        assert session._history._walks == {}
+
+        corrupt = False
+        fake.history_queries.clear()
+
+        recovered = _ids(await session.async_list_history(DAYS[1], page_size=20, count=None))
+
+        expected = {int(str(row["record_id"])) for row in fake.rows}
+
+        assert set(recovered) == expected
+        assert len(recovered) == len(expected)
+        assert session._history._walks == {}
+
+
+async def test_timestamp_missing_time_preserves_received_rows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Missing timestamps prevent paging, not access to received rows."""
+    fake = FakeStation(serial=HB2)
+    fake.rows = _day_rows(DAYS[1], 20)
+    fake.rows[-1]["start_time"] = ""
+
+    expected = {int(str(row["record_id"])) for row in fake.rows}
+
+    async for session in _session(fake):
+        with caplog.at_level(logging.WARNING, logger=history_module.__name__):
+            actual = _ids(await session.async_list_history(DAYS[1], page_size=20, count=None))
+
+        assert set(actual) == expected
+        assert len(actual) == len(expected)
+        assert len(fake.history_queries) == 1
+        assert "incomplete start_time data" in caplog.text
+        assert session._history._walks == {}
