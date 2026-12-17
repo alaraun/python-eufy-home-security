@@ -2417,6 +2417,94 @@ async def test_a_camera_without_the_light_alarm_refuses_it_and_sends_nothing(
     assert fake.params[1][1225] == "-119"
 
 
+_INDOOR_2K_SN = "T8400P0000000001"
+_INDOOR_PT_4K_SN = "T8417P0000000001"
+
+
+@pytest.fixture
+def indoor_hb2(fake: FakeStation, request: pytest.FixtureRequest) -> Station:
+    """A HomeBase 2 whose second camera, of the (serial, cloud type) ``request.param``,
+    reports its Home action 137 (record, notification, bit 128)."""
+    serial, device_type = request.param
+    hb2 = _homebase2(fake, serial, more_type=device_type)
+    fake.params[0].update({1225: "1", 1166: "0", 1171: "0"})
+    fake.params[1] = {1225: "137", 1166: "0", 1171: "0"}
+    return hb2
+
+
+@pytest.mark.parametrize("indoor_hb2", [(_INDOOR_2K_SN, 30)], indirect=True)
+async def test_a_camera_whose_serial_has_no_light_alarm_refuses_it_and_keeps_its_bit(
+    indoor_hb2: Station, fake: FakeStation
+) -> None:
+    """An Indoor Cam 2K, whose row in the eufy app's mode editor has no light alarm."""
+    try:
+        with pytest.raises(UnsupportedError, match="'light_alarm' is not a flag"):
+            await indoor_hb2.async_set_mode_action(
+                "home", "light_alarm", False, device_sn=_INDOOR_2K_SN
+            )
+        assert fake.mode_tables_received == []
+        assert (
+            await indoor_hb2.async_set_mode_action(
+                "home", "notification", False, device_sn=_INDOOR_2K_SN
+            )
+            == 129
+        )
+    finally:
+        await indoor_hb2.async_close()
+
+
+@pytest.mark.parametrize("indoor_hb2", [(_INDOOR_PT_4K_SN, 105)], indirect=True)
+async def test_a_camera_whose_serial_has_the_light_alarm_writes_it(
+    indoor_hb2: Station, fake: FakeStation
+) -> None:
+    try:
+        assert (
+            await indoor_hb2.async_set_mode_action(
+                "home", "light_alarm", False, device_sn=_INDOOR_PT_4K_SN
+            )
+            == 9
+        )
+        assert fake.mode_tables_received[-1]["devices"][0] == {"device_channel": 1, "action": 9}
+    finally:
+        await indoor_hb2.async_close()
+
+
+@pytest.mark.parametrize("indoor_hb2", [(_INDOOR_2K_SN, 30)], indirect=True)
+async def test_an_unconfirmed_write_names_a_bit_the_serial_has_no_flag_for_as_the_action(
+    indoor_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
+    monkeypatch.setattr(fake, "_reported", lambda param, value: str(value & ~128))
+    try:
+        with pytest.raises(CommandNotAppliedError) as err:
+            await indoor_hb2.async_set_mode_action(
+                "home", "notification", False, device_sn=_INDOOR_2K_SN
+            )
+        assert str(err.value).startswith(
+            "home mode table not confirmed (T8400***0001 action: wrote 129, station reports 1)"
+        )
+    finally:
+        await indoor_hb2.async_close()
+
+
+async def test_a_channel_two_cloud_devices_claim_is_written_with_every_camera_flag(
+    fake: FakeStation,
+) -> None:
+    """With two cloud devices on one channel its serial and cloud type stay unknown: a
+    write by channel takes the device's kind from the station and every camera flag."""
+    hb2 = _homebase2(fake, _INDOOR_2K_SN, more_type=30)
+    twin = dataclasses.replace(hb2.sub_devices[1], device_sn=_INDOOR_PT_4K_SN)
+    hb2.sub_devices = (*hb2.sub_devices, twin)
+    fake.params[0].update({1225: "1", 1166: "0", 1171: "0"})
+    fake.params[1] = {1225: "137", 1166: "0", 1171: "0", 1400: "0"}  # 1400: a camera's
+    try:
+        await hb2.async_update()
+        assert await hb2.async_set_mode_action("home", "light_alarm", False, channel=1) == 9
+        assert fake.mode_tables_received[-1]["devices"][0] == {"device_channel": 1, "action": 9}
+    finally:
+        await hb2.async_close()
+
+
 async def test_a_written_delay_the_station_does_not_report_is_not_read_as_0(
     lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

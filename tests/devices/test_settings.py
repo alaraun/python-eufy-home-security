@@ -10,6 +10,10 @@ import pytest
 from eufy_home_security import devices
 from eufy_home_security.devices import settings
 from eufy_home_security.devices._device_alarm_data import DEVICE_ALARMS
+from eufy_home_security.devices.app_models import (
+    APP_MODE_EDITOR_SERIALS,
+    APP_MODE_EDITOR_TYPES,
+)
 from eufy_home_security.devices.device_alarm import device_alarms
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.settings import (
@@ -20,6 +24,7 @@ from eufy_home_security.devices.settings import (
     MODE_ACTION_FLAGS,
     MODE_ACTION_LABELS,
     MODE_TABLE_SETTINGS,
+    MOTION_SENSOR_DEVICE_TYPES,
     SCOPE_DEFAULT_CHANNEL,
     Scope,
     SettingKind,
@@ -198,7 +203,7 @@ _UNLIT_CAMERA = _FULL_CAMERA[:-1]
     [
         *((t, _UNLIT_CAMERA) for t in (1, 8, 9, 14, 15)),
         *((t, _FULL_CAMERA) for t in (19, 23, 24, 26, 49, 301, 302, 303, 311)),
-        # type unknown, or one the type list does not name: every camera flag
+        # without a serial, a type unknown or one the type list does not name: every flag
         (None, _FULL_CAMERA),
         (2, _FULL_CAMERA),
         (32, _FULL_CAMERA),
@@ -211,6 +216,192 @@ def test_a_camera_s_light_alarm_follows_its_cloud_type(
     action = mode_table_setting("camera_action_home").for_device_type(device_type)
     assert list(action.flags or {}) == flags
     assert dict(mode_action_flags(Scope.SUB_DEVICE, device_type)) == {}
+
+
+def _serial(prefix: str, rest: str = "P2000067890") -> str:
+    """A synthetic serial of ``prefix``."""
+    return prefix + rest
+
+
+@pytest.mark.parametrize(
+    ("serial", "device_type", "flags"),
+    [
+        # indoor cameras: the light only on those the editor's light condition names
+        (_serial("T8400"), 30, _UNLIT_CAMERA),
+        (_serial("T8417"), 105, _FULL_CAMERA),
+        (_serial("T817L"), None, _FULL_CAMERA),
+        # solo cameras
+        (_serial("T8130"), 32, _UNLIT_CAMERA),
+        (_serial("T8170"), 48, _FULL_CAMERA),
+        (_serial("T8423"), 38, _UNLIT_CAMERA),  # a floodlight the solo condition takes first
+        # the serial's seventh character picks the variant
+        (_serial("T8110", "P5000067890"), 10035, _UNLIT_CAMERA),
+        (_serial("T8110", "P2000067890"), 10035, _FULL_CAMERA),
+        (_serial("T8110", "P200006789"), 10035, _UNLIT_CAMERA),  # shorter than 16
+        (_serial("T814X", "P6000067890"), 10037, _UNLIT_CAMERA),
+        (_serial("T814X", "P9000067890"), 10037, _FULL_CAMERA),
+        (_serial("T814X", "P2000067890"), 10037, _FULL_CAMERA),
+        # floodlights
+        (_serial("T8422"), 37, _UNLIT_CAMERA),
+        (_serial("T8425"), 47, _FULL_CAMERA),
+        (_serial("T8L60"), None, _FULL_CAMERA),  # the floodlight condition takes it first
+        # the delivery box, wall lights
+        (_serial("T8790"), None, _UNLIT_CAMERA),
+        (_serial("T86C1"), 298, _FULL_CAMERA),
+        (_serial("T81A0"), 10005, _UNLIT_CAMERA),
+        (_serial("T84A1"), 151, _UNLIT_CAMERA),
+        # a catalogued camera no condition names: none, as the editor's last branch
+        (_serial("T8352"), None, _UNLIT_CAMERA),
+        # a product the generated app data does not know: every flag
+        (_serial("T8999"), None, _FULL_CAMERA),
+        (_serial("T8999"), 2, _UNLIT_CAMERA),  # a sensor's type decides first
+        # an empty or blank serial is none: every flag, no sensor row either
+        ("", None, _FULL_CAMERA),
+        ("  ", None, _FULL_CAMERA),
+        ("  ", 2, _FULL_CAMERA),
+        # the type list decides first
+        (_serial("T8417"), 8, _UNLIT_CAMERA),
+        (_serial("T8400"), 19, _FULL_CAMERA),
+        # a sensor's or a doorbell's type comes before every serial condition
+        *((_serial("T8170"), t, _UNLIT_CAMERA) for t in (2, 5, 7, 10, 16, 20, 22, 91, 93)),
+        *((_serial("T8170"), t, _UNLIT_CAMERA) for t in (94, 95, 96, 126, 127)),
+        # serials are read as the cloud lists them, in any case
+        (" t8417p2000067890 ", None, _FULL_CAMERA),
+        (" t8400p2000067890 ", None, _UNLIT_CAMERA),
+    ],
+)
+def test_with_its_serial_a_camera_s_light_alarm_follows_the_mode_editor(
+    serial: str, device_type: int | None, flags: list[str]
+) -> None:
+    assert list(mode_action_flags(Scope.CAMERA, device_type, serial=serial)) == flags
+    action = mode_table_setting("camera_action_away").for_device_type(device_type, serial=serial)
+    assert list(action.flags or {}) == flags
+
+
+def test_a_serial_changes_only_a_camera_s_flags() -> None:
+    serial = _serial("T8400")
+    for scope in Scope:
+        if scope is not Scope.CAMERA:
+            assert mode_action_flags(scope, 30, serial=serial) == mode_action_flags(scope, 30)
+
+
+_LIT = "T9001P2000067890"
+#: The mode editor's sensor and doorbell rows: by type, by serial or by both.
+_SENSOR_ROLES = (
+    "sensor_motion",
+    "sensor_water_glass",
+    "sensor_smoke",
+    "sensor_entry",
+    "sensor_panic_keyfob",
+    "doorbell",
+    "doorbell_battery",
+    "doorbell_solo",
+)
+_ROLES = (
+    *_SENSOR_ROLES,
+    "indoor",
+    "indoor_light",
+    "solo",
+    "solo_light",
+    "floodlight",
+    "floodlight_light",
+    "delivery_box",
+    "wall_light",
+    "wall_light_excluded",
+    "wall_light_light",
+)
+
+
+@pytest.mark.parametrize(
+    ("roles", "lit"),
+    [
+        *(({sensor, "indoor", "indoor_light"}, False) for sensor in _SENSOR_ROLES),
+        ({"indoor", "solo", "solo_light"}, False),
+        ({"indoor", "indoor_light", "solo"}, True),
+        ({"solo", "floodlight", "floodlight_light"}, False),
+        ({"solo", "solo_light", "floodlight"}, True),
+        ({"floodlight", "delivery_box", "wall_light", "wall_light_light"}, False),
+        ({"floodlight", "floodlight_light", "delivery_box"}, True),
+        ({"delivery_box", "wall_light", "wall_light_light"}, False),
+        ({"wall_light", "wall_light_excluded", "wall_light_light"}, False),
+        ({"wall_light", "wall_light_light"}, True),
+        ({"wall_light"}, False),
+        # a light condition counts only within its own branch
+        *(({role}, False) for role in _ROLES if role.endswith("_light")),
+    ],
+)
+def test_the_mode_editor_s_first_matching_condition_decides(
+    monkeypatch: pytest.MonkeyPatch, roles: set[str], lit: bool
+) -> None:
+    table = {role: ((_LIT[:5], 0, ()),) if role in roles else () for role in _ROLES}
+    monkeypatch.setattr(settings, "_MODE_EDITOR_SERIALS", table)
+    monkeypatch.setattr(settings, "_APP_PREFIXES", frozenset({_LIT[:5]}))
+    flags = mode_action_flags(Scope.CAMERA, None, serial=_LIT)
+    assert ("light_alarm" in flags) is lit
+
+
+@pytest.mark.parametrize(
+    ("clause", "serial", "fits"),
+    [
+        (("T9001", 0, ()), "T9001", True),
+        (("T9001", 0, ()), "T9002P2000067890", False),
+        (("T9001", 16, ()), "T9001P2000067890", True),
+        (("T9001", 16, ()), "T9001P200006789", False),
+        (("T9001", 0, ((6, "5", True),)), "T9001P5", True),
+        (("T9001", 0, ((6, "5", True),)), "T9001P4", False),
+        (("T9001", 0, ((6, "5", True),)), "T9001P", False),
+        (("T9001", 0, ((6, "5", False),)), "T9001P4", True),
+        (("T9001", 0, ((6, "5", False),)), "T9001P5", False),
+        (("T9001", 0, ((6, "5", False),)), "T9001P", True),  # too short: not a '5'
+        (("T9001", 0, ((6, "5", True), (7, "0", True))), "T9001P50", True),
+        (("T9001", 0, ((6, "5", True), (7, "0", True))), "T9001P51", False),
+    ],
+)
+def test_a_serial_fits_a_clause_by_prefix_length_and_characters(
+    monkeypatch: pytest.MonkeyPatch,
+    clause: tuple[str, int, tuple[tuple[int, str, bool], ...]],
+    serial: str,
+    fits: bool,
+) -> None:
+    table: dict[str, tuple[tuple[str, int, tuple[tuple[int, str, bool], ...]], ...]]
+    table = dict.fromkeys(_ROLES, ())
+    table.update(wall_light=(("T9001", 0, ()),), wall_light_light=(clause,))
+    monkeypatch.setattr(settings, "_MODE_EDITOR_SERIALS", table)
+    monkeypatch.setattr(settings, "_APP_PREFIXES", frozenset({"T9001", "T9002"}))
+    assert ("light_alarm" in mode_action_flags(Scope.CAMERA, None, serial=serial)) is fits
+
+
+@pytest.mark.parametrize("role", _SENSOR_ROLES)
+def test_a_camera_of_a_sensor_or_doorbell_row_s_type_has_no_light_alarm(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    lit = ((_LIT[:5], 0, ()),)
+    table = {role: lit if role in ("indoor", "indoor_light") else () for role in _ROLES}
+    monkeypatch.setattr(settings, "_MODE_EDITOR_SERIALS", table)
+    monkeypatch.setattr(settings, "_MODE_EDITOR_TYPES", {role: frozenset({9001})})
+    monkeypatch.setattr(settings, "_APP_PREFIXES", frozenset({_LIT[:5]}))
+    assert "light_alarm" not in mode_action_flags(Scope.CAMERA, 9001, serial=_LIT)
+    assert "light_alarm" in mode_action_flags(Scope.CAMERA, 9002, serial=_LIT)
+
+
+def test_the_generated_data_gives_every_mode_editor_role_the_library_reads() -> None:
+    assert set(APP_MODE_EDITOR_SERIALS) | set(APP_MODE_EDITOR_TYPES) == set(_ROLES)
+
+
+def test_every_product_a_mode_editor_condition_names_is_in_the_app_data() -> None:
+    """The unknown-product rule never shadows a condition of the mode editor."""
+    named = {clause[0] for clauses in APP_MODE_EDITOR_SERIALS.values() for clause in clauses}
+    assert named <= settings._APP_PREFIXES
+
+
+def test_the_mode_editor_s_sensor_and_doorbell_types_are_the_library_s() -> None:
+    """The types the mode editor gives a motion sensor's or a doorbell's row are those the
+    library reads such a device by."""
+    assert APP_MODE_EDITOR_TYPES["sensor_motion"] == MOTION_SENSOR_DEVICE_TYPES
+    doorbells = ("doorbell", "doorbell_battery", "doorbell_solo")
+    assert frozenset().union(*(APP_MODE_EDITOR_TYPES[r] for r in doorbells)) == set(
+        DOORBELL_TYPE_ACTIONS
+    )
 
 
 def test_a_camera_without_the_light_alarm_keeps_its_bit_on_a_write() -> None:

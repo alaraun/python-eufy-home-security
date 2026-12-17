@@ -1123,11 +1123,19 @@ by a receipt (code 0) and no `0x0547`.
   (record, notify) raised nothing. Its bit names are **[app]**.
 
   Not every device gets every bit as a switch: the eufy app offers the light alarm (128)
-  to some cameras only (to none of cloud `device_type` 1, 8, 9, 14 and 15; others it
-  decides by product) and fewer bits to doorbells and sensors **[app]**.
-  `devices.settings.mode_action_flags` names the bits of each device (the light alarm on
-  every camera but those five types, also on some to which the eufy app offers none); a
-  bit it does not name stays as reported on every write.
+  to some cameras only and fewer bits to doorbells and sensors **[app]**. Its per-station
+  mode editor decides a camera's light alarm by the cloud `device_type` first (none for 1,
+  8, 9, 14 and 15; shown for 19, 23, 24, 26, 49, 301-303 and 311), then by the camera's
+  serial: its serial conditions in order, by prefix and, for a few products, by a
+  character of the serial (a eufyCam C35 or C37 shows it or not by its seventh character);
+  a camera no condition names gets none. The conditions' serials and cloud types are
+  generated from the app (`devices.app_models.APP_MODE_EDITOR_SERIALS` and
+  `APP_MODE_EDITOR_TYPES`); their order is the library's, and the generator refuses an app
+  build whose mode editor branches differently. `devices.settings.mode_action_flags` names
+  the bits of each device the same way when it is given the device's serial, as the
+  station's writes do; without a serial, or for the serial of a product the generated app
+  data does not know (a newer product), it names the light alarm on every camera outside
+  the type list. A bit it does not name stays as reported on every write.
 
   A station can report the mask as a signed byte: on a HomeBase 2 a camera's Home action
   was reported as -119, the byte of 137 (record, notification, light alarm) ([reported by

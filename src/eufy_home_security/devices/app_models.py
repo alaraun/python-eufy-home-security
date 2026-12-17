@@ -7,10 +7,14 @@ none) and the app's product categories, nearest first (empty where the app files
 it under none). :data:`APP_STATIONS`: the serial prefixes the app addresses as a
 station. :data:`APP_NO_VIEW_MODE`: the serial prefixes whose live player adds no
 view mode to a live open. :data:`APP_PERIOD_PING`: the product codes whose link the
-app keeps alive for a window after a command."""
+app keeps alive for a window after a command. :data:`APP_MODE_EDITOR_SERIALS` and
+:data:`APP_MODE_EDITOR_TYPES`: per role of the per-station mode editor's device rows,
+the serials and the cloud types of that role."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 APP_VERSION: Final = "6.1.40"
@@ -281,5 +285,143 @@ APP_PERIOD_PING: Final[frozenset[str]] = frozenset({
     "T85M1",
     "T8602",
     "T8L60",
+})
+#: A serial fits a role when it fits one of its clauses (prefix, minimum length,
+#: character tests (index, character, equal)): it starts with the prefix, is at least
+#: that long and has (equal) or has not the character at each index
+#: (devices/settings.py ``mode_action_flags``).
+APP_MODE_EDITOR_SERIALS: Final[
+    Mapping[str, tuple[tuple[str, int, tuple[tuple[int, str, bool], ...]], ...]]
+] = MappingProxyType({
+    "delivery_box": (
+        ("T8790", 0, ()),
+    ),
+    "floodlight": (
+        ("T8420", 0, ()),
+        ("T8422", 0, ()),
+        ("T8423", 0, ()),
+        ("T8424", 0, ()),
+        ("T8425", 0, ()),
+        ("T8426", 0, ()),
+        ("T8L60", 0, ()),
+    ),
+    "floodlight_light": (
+        ("T8425", 0, ()),
+        ("T8426", 0, ()),
+        ("T8L60", 0, ()),
+    ),
+    "indoor": (
+        ("T817L", 0, ()),
+        ("T8400", 0, ()),
+        ("T8401", 0, ()),
+        ("T8410", 0, ()),
+        ("T8411", 0, ()),
+        ("T8414", 0, ()),
+        ("T8416", 0, ()),
+        ("T8417", 0, ()),
+        ("T8419", 0, ()),
+        ("T8440", 0, ()),
+        ("T8441", 0, ()),
+        ("T8442", 0, ()),
+        ("T8W11", 0, ()),
+    ),
+    "indoor_light": (
+        ("T817L", 0, ()),
+        ("T8417", 0, ()),
+    ),
+    "sensor_panic_keyfob": (
+        ("T90K0", 0, ()),
+        ("T90P0", 0, ()),
+    ),
+    "sensor_smoke": (
+        ("T8931", 0, ()),
+        ("T90C0", 0, ()),
+        ("T90S0", 0, ()),
+    ),
+    "sensor_water_glass": (
+        ("T8920", 0, ()),
+        ("T90F0", 0, ()),
+        ("T90G0", 0, ()),
+    ),
+    "solo": (
+        ("T8110", 16, ()),
+        ("T8115", 0, ()),
+        ("T8119", 0, ()),
+        ("T8122", 0, ()),
+        ("T8123", 0, ()),
+        ("T8124", 0, ()),
+        ("T8126", 0, ()),
+        ("T8127", 0, ()),
+        ("T8130", 0, ()),
+        ("T8131", 0, ()),
+        ("T8134", 0, ()),
+        ("T814X", 0, ()),
+        ("T8150", 0, ()),
+        ("T8151", 0, ()),
+        ("T8152", 0, ()),
+        ("T8153", 0, ()),
+        ("T8170", 0, ()),
+        ("T8171", 0, ()),
+        ("T8172", 0, ()),
+        ("T8173", 0, ()),
+        ("T8174", 0, ()),
+        ("T8180", 0, ()),
+        ("T8191", 0, ()),
+        ("T8215", 0, ()),
+        ("T8217", 0, ()),
+        ("T8404", 0, ()),
+        ("T8423", 0, ()),
+        ("T8452", 0, ()),
+        ("T8453", 0, ()),
+        ("T8602", 0, ()),
+        ("T86P2", 0, ()),
+        ("T8B00", 0, ()),
+    ),
+    "solo_light": (
+        ("T8110", 16, ((6, "5", False),)),
+        ("T8115", 0, ()),
+        ("T8119", 0, ()),
+        ("T8122", 0, ()),
+        ("T8123", 0, ()),
+        ("T8124", 0, ()),
+        ("T8126", 0, ()),
+        ("T8127", 0, ()),
+        ("T814X", 0, ((6, "6", False),)),
+        ("T8150", 0, ()),
+        ("T8151", 0, ()),
+        ("T8152", 0, ()),
+        ("T8153", 0, ()),
+        ("T8170", 0, ()),
+        ("T8172", 0, ()),
+        ("T8173", 0, ()),
+        ("T8174", 0, ()),
+        ("T8180", 0, ()),
+        ("T8191", 0, ()),
+        ("T8215", 0, ()),
+        ("T8217", 0, ()),
+        ("T86P2", 0, ()),
+    ),
+    "wall_light": (
+        ("T81A0", 0, ()),
+        ("T84A1", 0, ()),
+        ("T86C1", 0, ()),
+        ("T8L60", 0, ()),
+    ),
+    "wall_light_excluded": (
+        ("T8L60", 0, ()),
+    ),
+    "wall_light_light": (
+        ("T86C1", 0, ()),
+    ),
+})
+#: A device of one of a role's cloud types takes that role's row.
+APP_MODE_EDITOR_TYPES: Final[Mapping[str, frozenset[int]]] = MappingProxyType({
+    "doorbell": frozenset({5}),
+    "doorbell_battery": frozenset({7, 16, 91, 94, 95, 96}),
+    "doorbell_solo": frozenset({93}),
+    "sensor_entry": frozenset({2, 126}),
+    "sensor_motion": frozenset({10, 127}),
+    "sensor_smoke": frozenset({22}),
+    "sensor_water_glass": frozenset({20}),
 })
 # fmt: on

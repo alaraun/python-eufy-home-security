@@ -10,7 +10,13 @@ device-type map (``<map>.put(<type>, new String[]{<prefixes>})``, the type an in
 A fifth, the app's station check (the source of the one function that tells a station by
 its serial prefix), gives the prefixes the app addresses as a station; a sixth, the app's
 view-mode check (the source of the one function that tells, by serial prefix, a device
-whose live player adds no view mode to a live open), gives those prefixes.
+whose live player adds no view mode to a live open), gives those prefixes. The last three
+give the serials and cloud types of each device-row condition of the app's per-station
+mode editor: the app's serial helpers (one boolean test of a serial per method), the mode
+editor's source (the conditions that call them) and a roles file (JSON: per role name, the
+helpers and cloud types one condition of the mode editor ORs, in its order, plus the
+skeleton of the source it was written from; written per app build from the mode editor's
+source, see :func:`read_editor_roles` and :func:`mode_editor_roles`).
 
 The output lists, per five-character prefix any of them names: a constant naming it
 (the model constant, else the ``TYPE_*`` name of its device type), its device kind,
@@ -23,19 +29,24 @@ and reported. The station prefixes are every prefix the station check names, as 
 literal or as a model constant (:func:`check_prefixes`), and so are the view-mode
 check's. The keep-alive products are the product codes whose configured features
 (:func:`feature_products`) hold :data:`PERIOD_PING`: the products whose link the app keeps
-alive for a window after a command. ``--check`` compares with the committed module.
+alive for a window after a command. The mode-editor serials are, per role, the clauses a
+serial fits it by (:func:`helper_clauses`), and its types the cloud types it names.
+``--check`` compares with the committed module; ``--print-skeleton`` prints the mode
+editor's skeleton (:func:`mode_editor_skeleton`) for the roles file and writes nothing.
 
 Runs on a maintainer host (the app's code is not shipped):
 
     gen_app_models.py --device-config FILE --constants FILE --type-map FILE
                       --device-types FILE --station-check FILE
-                      --view-mode-check FILE [--app-version V]
-                      [--out FILE] [--check] [--allow-shrink]
+                      --view-mode-check FILE --serial-helpers FILE
+                      --mode-editor FILE --mode-editor-roles FILE [--app-version V]
+                      [--out FILE] [--check] [--allow-shrink] [--print-skeleton]
 
 It refuses (exit 1, nothing written) when the inputs give no rows, no station prefix, no
 view-mode prefix or no keep-alive product, a check whose ``startsWith`` names no
-five-character prefix, or fewer than :data:`SHRINK_MARGIN` of the rows ``--out`` holds
-unless ``--allow-shrink``.
+five-character prefix, a role that is no condition of the mode editor, a mode editor
+whose skeleton is not the roles file's, a helper it cannot read (:func:`helper_clauses`),
+or fewer than :data:`SHRINK_MARGIN` of the rows ``--out`` holds unless ``--allow-shrink``.
 """
 
 from __future__ import annotations
@@ -44,7 +55,9 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "src" / "eufy_home_security" / "devices" / "app_models.py"
@@ -104,6 +117,13 @@ CATEGORY_KINDS: dict[str, str] = {
 }
 
 Row = tuple[str, str | None, str, int | None, tuple[str, ...]]
+#: A character test of a serial: (index, character, equal). It holds when the serial has
+#: that character at that index (``equal``), or has not (not ``equal``; a serial too short
+#: for the index has not).
+CharTest = tuple[int, str, bool]
+#: A serial fits a clause (prefix, minimum length, character tests) when it starts with
+#: the prefix, is at least that long and every test holds.
+Clause = tuple[str, int, tuple[CharTest, ...]]
 
 
 def kind_of(constant: str) -> str:
@@ -224,6 +244,551 @@ def check_prefixes(check: str, constants_text: str) -> frozenset[str]:
     return frozenset(found)
 
 
+# Serial helpers. A helper's body reads as a set of clauses (an OR of ANDs of literals);
+# a literal is an atom of the serial and whether it holds. Atoms: ("prefix", p, 0),
+# ("len", "", n) for a length of at least n, ("char", c, i), ("empty", "", 0).
+Atom = tuple[str, str, int]
+Literal = tuple[Atom, bool]
+Clauses = set[frozenset[Literal]]
+
+_HELPER = re.compile(
+    r"public static (?:final )?boolean (\w+)\((?:final )?(?:java\.lang\.)?String (\w+)\) \{"
+)
+_CLASS = re.compile(r"\bclass (\w+)")
+_TOKEN = re.compile(
+    r"\s*(?:(?P<op>\|\||&&|==|!=|>=|>|!|\(|\)|\?|:|;|\{|\})|(?P<char>'[^'\\]')"
+    r"|(?P<str>\"[^\"\\]*\")|(?P<num>\d+)|(?P<word>[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*))"
+)
+_TRUE: frozenset[frozenset[Literal]] = frozenset({frozenset()})
+
+
+def _helper_bodies(helpers: str) -> dict[str, tuple[str, str]]:
+    """Each one-string boolean method of ``helpers``: its parameter's name and body."""
+    out: dict[str, tuple[str, str]] = {}
+    for match in _HELPER.finditer(helpers):
+        depth, end = 1, match.end()
+        while depth and end < len(helpers):
+            depth += {"{": 1, "}": -1}.get(helpers[end], 0)
+            end += 1
+        out[match.group(1)] = (match.group(2), helpers[match.end() : end - 1])
+    return out
+
+
+def _simplify(clause: frozenset[Literal]) -> frozenset[Literal] | None:
+    """``clause`` without the literals its others imply; None when it cannot hold."""
+    on = {atom for atom, holds in clause if holds}
+    if any((atom, False) in clause for atom in on):
+        return None
+    prefixes = {atom[1] for atom in on if atom[0] == "prefix"}
+    chars: dict[int, str] = {}
+    for kind, char, index in on:
+        if kind == "char" and chars.setdefault(index, char) != char:
+            return None
+    if len(prefixes) > 1 or (prefixes and ("empty", "", 0) in on):
+        return None
+    prefix = next(iter(prefixes), "")
+    floor = max([len(prefix), *(index + 1 for index in chars)])
+    out: set[Literal] = set()
+    for atom, holds in clause:
+        kind, char, number = atom
+        if kind in ("prefix", "empty") and prefix and not holds:
+            continue  # another prefix, an empty serial: implied false
+        if kind == "char" and number < len(prefix):
+            if (prefix[number] == char) != holds:
+                return None
+            continue
+        if kind == "char" and not holds and number in chars:
+            if chars[number] == char:
+                return None
+            continue
+        if kind == "len" and number <= floor:
+            if not holds:
+                return None
+            continue
+        out.add((atom, holds))
+    return frozenset(out)
+
+
+def _and(left: Clauses, right: Clauses) -> Clauses:
+    out: Clauses = set()
+    for a in left:
+        for b in right:
+            merged = _simplify(a | b)
+            if merged is not None:
+                out.add(merged)
+    return out
+
+
+def _not(clauses: Clauses) -> Clauses:
+    """The negation: an AND, over the clauses, of the OR of each one's negated literals."""
+    result: Clauses = set(_TRUE)
+    for clause in clauses:
+        result = _and(result, {frozenset({(atom, not holds)}) for atom, holds in clause})
+    return result
+
+
+class _Reader:
+    """Recursive-descent reader of one helper's body into clauses; a call of another
+    helper reads as that helper's clauses."""
+
+    def __init__(
+        self,
+        name: str,
+        bodies: dict[str, tuple[str, str]],
+        values: dict[str, str],
+        callers: tuple[str, ...] = (),
+    ) -> None:
+        self.name = name
+        self.param, body = bodies[name]
+        self.bodies = bodies
+        self.values = values
+        self.callers = (*callers, name)
+        self.tokens: list[tuple[str, str]] = []
+        pos, body = 0, body.strip()
+        while pos < len(body):
+            match = _TOKEN.match(body, pos)
+            if match is None or match.end() == pos:
+                raise ValueError(f"{name}: cannot read {body[pos : pos + 40]!r}")
+            kind = match.lastgroup or ""
+            self.tokens.append((kind, match.group(kind)))
+            pos = match.end()
+        self.pos = 0
+
+    def _fail(self) -> ValueError:
+        rest = " ".join(token for _, token in self.tokens[self.pos : self.pos + 8])
+        return ValueError(f"{self.name}: cannot read {rest!r}")
+
+    def _peek(self) -> str | None:
+        return self.tokens[self.pos][1] if self.pos < len(self.tokens) else None
+
+    def _take(self, *expected: str, kind: str | None = None) -> str:
+        if self.pos >= len(self.tokens):
+            raise self._fail()
+        got_kind, token = self.tokens[self.pos]
+        if (expected and token not in expected) or (kind and got_kind != kind):
+            raise self._fail()
+        self.pos += 1
+        return token
+
+    def _bool(self) -> bool:
+        return self._take("true", "false") == "true"
+
+    def body(self) -> Clauses:
+        """``if (c) { return v; }`` statements, then ``return e;``."""
+        if self._peek() == "if":
+            self._take("if")
+            self._take("(")
+            cond = self._expr()
+            self._take(")")
+            self._take("{")
+            self._take("return")
+            value = self._bool()
+            self._take(";")
+            self._take("}")
+            taken = cond if value else set()
+            return taken | _and(_not(cond), self.body())
+        self._take("return")
+        result = self._expr()
+        self._take(";")
+        if self.pos != len(self.tokens):
+            raise self._fail()
+        return result
+
+    def _expr(self) -> Clauses:
+        cond = self._disjunction()
+        if self._peek() != "?":
+            return cond
+        self._take("?")
+        then = self._bool()
+        self._take(":")
+        other = self._bool()
+        if then == other:
+            return set(_TRUE) if then else set()
+        return cond if then else _not(cond)
+
+    def _disjunction(self) -> Clauses:
+        out = self._conjunction()
+        while self._peek() == "||":
+            self._take("||")
+            out = out | self._conjunction()
+        return out
+
+    def _conjunction(self) -> Clauses:
+        out = self._unary()
+        while self._peek() == "&&":
+            self._take("&&")
+            out = _and(out, self._unary())
+        return out
+
+    def _unary(self) -> Clauses:
+        if self._peek() == "!":
+            self._take("!")
+            return _not(self._unary())
+        if self._peek() == "(":
+            self._take("(")
+            inner = self._expr()
+            self._take(")")
+            return inner
+        return self._atom()
+
+    def _call(self) -> None:
+        self._take("(")
+        self._take(self.param)
+        self._take(")")
+
+    def _literal(self, atom: Atom) -> Clauses:
+        return {frozenset({(atom, True)})}
+
+    def _atom(self) -> Clauses:
+        word = self._take(kind="word")
+        if word in ("true", "false"):
+            return set(_TRUE) if word == "true" else set()
+        if word.split(".")[-2:] == ["TextUtils", "isEmpty"]:
+            self._call()
+            return self._literal(("empty", "", 0))
+        if word == f"{self.param}.startsWith":
+            self._take("(")
+            kind, token = self.tokens[self.pos] if self.pos < len(self.tokens) else ("", "")
+            self.pos += 1
+            prefix = token[1:-1] if kind == "str" else self.values.get(token.split(".")[-1])
+            self._take(")")
+            if prefix is None:
+                raise self._fail()
+            if not PREFIX.fullmatch(prefix[:5]):
+                raise ValueError(f"{self.name}: startsWith {prefix!r} is no five-character prefix")
+            # a longer literal: its prefix and a test of each further character
+            atoms = [
+                ("prefix", prefix[:5], 0),
+                *(("char", c, i) for i, c in enumerate(prefix) if i >= 5),
+            ]
+            return {frozenset((atom, True) for atom in atoms)}
+        if word == f"{self.param}.length":
+            self._take("(")
+            self._take(")")
+            above = self._take(">=", ">") == ">"
+            return self._literal(("len", "", int(self._take(kind="num")) + above))
+        if word == f"{self.param}.charAt":
+            self._take("(")
+            index = int(self._take(kind="num"))
+            self._take(")")
+            equal = self._take("==", "!=") == "=="
+            test = self._literal(("char", self._take(kind="char")[1], index))
+            return test if equal else _not(test)
+        callee = word.split(".")[-1]
+        if self._peek() == "(" and "." not in word:
+            self._call()
+            if callee in self.callers:
+                raise ValueError(f"{self.name}: {callee} calls itself")
+            if callee not in self.bodies:
+                raise ValueError(f"{self.name}: no helper {callee}")
+            return _Reader(callee, self.bodies, self.values, self.callers).body()
+        self.pos -= 1
+        raise self._fail()
+
+
+def _implied(literal: Literal, clause: frozenset[Literal]) -> bool:
+    """Whether every serial that fits ``clause`` fits ``literal``."""
+    if literal in clause:
+        return True
+    (kind, char, index), holds = literal
+    return (
+        kind == "char"
+        and not holds
+        and any(
+            atom[0] == "char" and atom[2] == index and atom[1] != char and on for atom, on in clause
+        )
+    )
+
+
+def _covers(general: frozenset[Literal], special: frozenset[Literal]) -> bool:
+    return general != special and all(_implied(lit, special) for lit in general)
+
+
+def _reduced(clauses: Clauses) -> Clauses:
+    """``clauses`` closed under consensus (``a & x | b & !x`` adds ``a & b``), less every
+    clause another one covers: the shortest form of the same OR."""
+    out = set(clauses)
+    grown = True
+    while grown:
+        grown = False
+        out = {c for c in out if not any(_covers(other, c) for other in out)}
+        for a in list(out):
+            for b in list(out):
+                for atom, holds in a:
+                    if (atom, not holds) not in b:
+                        continue
+                    rest = (a - {(atom, holds)}) | (b - {(atom, not holds)})
+                    merged = _simplify(rest)
+                    if merged is not None and not any(
+                        other == merged or _covers(other, merged) for other in out
+                    ):
+                        out.add(merged)
+                        grown = True
+    return out
+
+
+def _as_clause(literals: frozenset[Literal], where: str) -> Clause:
+    prefixes = [atom[1] for atom, holds in literals if holds and atom[0] == "prefix"]
+    if not prefixes:
+        raise ValueError(f"{where}: a case with no serial prefix")
+    if any(atom[0] == "len" and not holds for atom, holds in literals):
+        raise ValueError(f"{where}: a length upper bound is not supported")
+    tests = sorted((atom[2], atom[1], holds) for atom, holds in literals if atom[0] == "char")
+    lengths = [atom[2] for atom, holds in literals if atom[0] == "len"]
+    return (prefixes[0], max(lengths, default=0), tuple(tests))
+
+
+def helper_clauses(helpers: str, constants_text: str, names: Iterable[str]) -> tuple[Clause, ...]:
+    """The clauses a serial fits when any of the helpers ``names`` holds for it: their
+    shortest form (:func:`_reduced`), sorted.
+
+    A helper's body is ``if (c) { return v; }`` statements, then ``return e;``, with ``e``
+    built of ``||``, ``&&``, ``!``, ``? true : false``, the serial's ``startsWith`` of a
+    literal or a model constant of five characters or more (resolved through
+    ``constants_text``; a longer one reads as its prefix and a test of each further
+    character), ``length() >= n`` or ``> n``, ``charAt(i) ==`` or ``!=`` a character,
+    ``TextUtils.isEmpty`` and calls of other helpers. Raises ValueError for anything else, a
+    helper that calls itself or that ``helpers`` lacks, and a case that names no
+    five-character prefix or that bounds the serial's length from above.
+    """
+    bodies = _helper_bodies(helpers)
+    values = dict(_CONSTANT.findall(constants_text))
+    found: Clauses = set()
+    for name in names:
+        if name not in bodies:
+            raise ValueError(f"no helper {name}")
+        found |= _Reader(name, bodies, values).body()
+    where = ", ".join(names)
+    return tuple(sorted(_as_clause(literals, where) for literals in _reduced(found)))
+
+
+#: An operand of a mode editor condition: a serial helper's name or a cloud type.
+RoleItem = str | int
+
+
+class EditorRoles(NamedTuple):
+    """The roles file: the mode editor's conditions by role and the fields that pin its
+    light decision.
+
+    ``roles``: per role, the operands one condition of the mode editor ORs, in its order
+    (a helper's name, or a cloud type the condition compares the device's type with).
+    ``light_fields``: the views whose visibility is the light alarm's row.
+    ``state_fields``: the device state fields the conditions read (kept in the skeleton).
+    ``type_field``: the device's cloud type field. ``skeleton``: :func:`mode_editor_skeleton`
+    of the source the roles were written from.
+    """
+
+    roles: dict[str, tuple[RoleItem, ...]]
+    light_fields: tuple[str, ...]
+    state_fields: tuple[str, ...]
+    type_field: str
+    skeleton: str
+
+
+def _names(value: object, what: str, *, empty: bool = False) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"the mode editor roles' {what} is no list of names")
+    if not value and not empty:
+        raise ValueError(f"the mode editor roles name no {what}")
+    return tuple(value)
+
+
+def read_editor_roles(roles_json: str) -> EditorRoles:
+    """The roles file (a JSON object: ``roles``, ``light_fields``, ``state_fields``,
+    ``type_field``, ``skeleton``); ValueError for one of another shape."""
+    try:
+        data = json.loads(roles_json)
+    except ValueError as exc:
+        raise ValueError(f"the mode editor roles are no JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("the mode editor roles are no JSON object")
+    roles = data.get("roles")
+    if not isinstance(roles, dict) or not roles:
+        raise ValueError("the mode editor roles name no role")
+    out: dict[str, tuple[RoleItem, ...]] = {}
+    for role, items in roles.items():
+        named = tuple(items) if isinstance(items, list) else ()
+        if not named or not all(
+            isinstance(i, str) or (isinstance(i, int) and not isinstance(i, bool)) for i in named
+        ):
+            raise ValueError(f"role {role!r}: {items!r} is no condition of the mode editor")
+        out[role] = named
+    type_field = data.get("type_field")
+    skeleton = data.get("skeleton")
+    if not isinstance(type_field, str) or not type_field:
+        raise ValueError("the mode editor roles name no type_field")
+    if not isinstance(skeleton, str):
+        raise ValueError("the mode editor roles hold no skeleton")
+    return EditorRoles(
+        out,
+        _names(data.get("light_fields"), "light_fields"),
+        _names(data.get("state_fields", []), "state_fields", empty=True),
+        type_field,
+        skeleton,
+    )
+
+
+def _type_operand(mode_editor: str, type_field: str) -> str:
+    """A pattern of the expressions that read a device's cloud type: the field and every
+    ``int`` local the mode editor assigns it to."""
+    field = re.escape(type_field)
+    names = set(re.findall(r"\bint ([\w$]+) = [\w$.]+\." + field + r";", mode_editor))
+    return "|".join([rf"[\w$]+\.{field}", *map(re.escape, sorted(names))])
+
+
+def _runs(mode_editor: str, helper_class: str, type_field: str) -> set[tuple[RoleItem, ...]]:
+    """The conditions of ``mode_editor``: each a run of operands joined only by ``||``, an
+    operand a call of ``helper_class`` (its name) or a test that the device's cloud type
+    equals a number (the number); a negated call or any other operand ends a run."""
+    operand = re.compile(
+        r"(?P<neg>!\s*)?(?:[\w$]+\.)*" + re.escape(helper_class) + r"\.(?P<call>\w+)\([\w.$]+\)"
+        r"|(?<![\w$.])(?:" + _type_operand(mode_editor, type_field) + r")\s*==\s*(?P<type>\d+)\b"
+    )
+    runs: set[tuple[RoleItem, ...]] = set()
+    run: list[RoleItem] = []
+    end = -1
+    for match in operand.finditer(mode_editor):
+        negated = bool(match.group("neg"))
+        if run and (negated or mode_editor[end : match.start()].strip() != "||"):
+            runs.add(tuple(run))
+            run = []
+        call = match.group("call")
+        run.append(call if call is not None else int(match.group("type")))
+        end = match.end()
+        if negated:
+            runs.add(tuple(run))
+            run = []
+    if run:
+        runs.add(tuple(run))
+    return runs
+
+
+_COMMENT_OR_STRING = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"', re.DOTALL)
+
+
+def mode_editor_skeleton(mode_editor: str, helper_class: str, spec: EditorRoles) -> str:
+    """The mode editor reduced to what its light decision reads, as one line of tokens.
+
+    In source order: each call of ``helper_class`` (``!`` when negated) as the roles that
+    name it (``a/b``; ``?`` for a helper no role names, so a build that only renames
+    helpers keeps the skeleton once the roles are rewritten), each comparison of the
+    device's cloud type with a number (``t==20``, ``t!=1``), each read of a state field
+    (``s0``, ``!s0``: its index in ``state_fields``), each visibility write of a light
+    field (``L0=<argument>``), ``if``, ``else``, ``return``, ``||``, ``&&`` and braces;
+    comments, strings and every other statement drop out, and so do braces left empty.
+    A new or moved branch, a changed type list or type, a moved light write or a changed
+    operator changes it; a condition on anything else (a null check, another call or local)
+    and a negation of a parenthesised expression do not show.
+    """
+    source = _COMMENT_OR_STRING.sub('""', mode_editor)
+    state = "|".join(map(re.escape, spec.state_fields)) or r"(?!)"
+    token = re.compile(
+        r"(?P<call>(?P<cneg>!\s*)?(?:[\w$]+\.)*" + re.escape(helper_class) + r"\.(?P<helper>\w+)\()"
+        r"|(?P<cmp>(?<![\w$.])(?:" + _type_operand(source, spec.type_field) + r")"
+        r"\s*(?P<op>==|!=)\s*(?P<num>\d+)\b)"
+        r"|(?P<state>(?P<sneg>!\s*)?(?<![\w$])[\w$]+\.(?P<field>" + state + r")\b)"
+        r"|(?P<vis>\b(?P<view>[\w$]+)\.setVisibility\((?P<arg>[^;]*)\)\s*;)"
+        r"|(?P<kw>\b(?:if|else|return)\b|\|\||&&|[{}])"
+    )
+    tags: dict[str, list[str]] = {}
+    for role, items in spec.roles.items():
+        for item in items:
+            if isinstance(item, str):
+                tags.setdefault(item, []).append(role)
+    out: list[str] = []
+    for match in token.finditer(source):
+        if match.group("call"):
+            tag = "/".join(sorted(set(tags.get(match.group("helper"), ["?"]))))
+            out.append(("!" if match.group("cneg") else "") + tag)
+        elif match.group("cmp"):
+            out.append(f"t{match.group('op')}{match.group('num')}")
+        elif match.group("state"):
+            index = spec.state_fields.index(match.group("field"))
+            out.append(("!" if match.group("sneg") else "") + f"s{index}")
+        elif match.group("vis"):
+            if match.group("view") in spec.light_fields:
+                index = spec.light_fields.index(match.group("view"))
+                out.append(f"L{index}={re.sub(r'\s+', '', match.group('arg'))}")
+        else:
+            out.append(match.group("kw"))
+    text, previous = " ".join(out), None
+    while text != previous:
+        previous, text = text, re.sub(r"\{ \}|\{\}", "", text)
+        text = " ".join(text.split())
+    return text
+
+
+def _first_difference(stored: str, found: str) -> str:
+    old, new = stored.split(), found.split()
+    at = next((i for i, (a, b) in enumerate(zip(old, new, strict=False)) if a != b), None)
+    at = min(len(old), len(new)) if at is None else at
+    return (
+        f"from token {at}: {' '.join(old[at : at + 6])!r} in the roles file, "
+        f"{' '.join(new[at : at + 6])!r} in the source"
+    )
+
+
+def mode_editor_roles(
+    roles_json: str, mode_editor: str, helper_class: str
+) -> dict[str, tuple[RoleItem, ...]]:
+    """The roles file's roles (:func:`read_editor_roles`), each checked against the mode
+    editor.
+
+    A role names the operands one condition of the mode editor ORs, in its order (see
+    :func:`_runs`), and the file's skeleton must equal the source's
+    (:func:`mode_editor_skeleton`), so a build that changes the editor's branches, its type
+    tests or where it shows the light alarm is refused until the roles are rewritten.
+    Raises ValueError for a role that is no such condition, a skeleton that differs and a
+    file of another shape.
+    """
+    spec = read_editor_roles(roles_json)
+    runs = _runs(mode_editor, helper_class, spec.type_field)
+    for role, items in spec.roles.items():
+        if items not in runs:
+            raise ValueError(f"role {role!r}: {list(items)!r} is no condition of the mode editor")
+    found = mode_editor_skeleton(mode_editor, helper_class, spec)
+    if found != spec.skeleton:
+        raise ValueError(
+            "the mode editor's skeleton differs from the roles file's "
+            f"({_first_difference(spec.skeleton, found)}); re-trace the mode editor and "
+            "rewrite the roles file"
+        )
+    return spec.roles
+
+
+def role_serials(
+    roles: dict[str, tuple[RoleItem, ...]], helpers: str, constants_text: str
+) -> dict[str, tuple[Clause, ...]]:
+    """Each role that names helpers with their clauses (:func:`helper_clauses`), by role
+    name; ValueError for a role no serial fits."""
+    out: dict[str, tuple[Clause, ...]] = {}
+    for role, items in sorted(roles.items()):
+        names = [item for item in items if isinstance(item, str)]
+        if not names:
+            continue
+        out[role] = helper_clauses(helpers, constants_text, names)
+        if not out[role]:
+            raise ValueError(f"role {role!r}: no serial fits {', '.join(names)}")
+    return out
+
+
+def role_types(roles: dict[str, tuple[RoleItem, ...]]) -> dict[str, frozenset[int]]:
+    """Each role that tests the cloud type with the types it names, by role name."""
+    return {
+        role: frozenset(i for i in items if isinstance(i, int))
+        for role, items in sorted(roles.items())
+        if any(isinstance(i, int) for i in items)
+    }
+
+
+def helper_class(helpers: str) -> str:
+    """The class name of the serial helpers' source; ValueError without one."""
+    match = _CLASS.search(helpers)
+    if match is None:
+        raise ValueError("the serial helpers' source names no class")
+    return match.group(1)
+
+
 def build(
     named: dict[str, list[str]],
     types: dict[str, int],
@@ -274,12 +839,21 @@ def _literal(row: Row) -> str:
     return f'    ("{prefix}", {name}, "{kind}", {device_type}, {chain}),'
 
 
+def _clause_literal(clause: Clause) -> str:
+    prefix, min_length, tests = clause
+    inner = ", ".join(f'({i}, "{c}", {equal})' for i, c, equal in tests)
+    return f'("{prefix}", {min_length}, ({inner}{"," if len(tests) == 1 else ""}))'
+
+
 def render(
     rows: list[Row],
     app_version: str,
     stations: frozenset[str],
     no_view_mode: frozenset[str],
     period_ping: frozenset[str],
+    *,
+    mode_editor_serials: dict[str, tuple[Clause, ...]],
+    mode_editor_types: dict[str, frozenset[int]],
 ) -> str:
     """The generated module's text."""
     lines = [
@@ -292,10 +866,14 @@ def render(
         "it under none). :data:`APP_STATIONS`: the serial prefixes the app addresses as a",
         "station. :data:`APP_NO_VIEW_MODE`: the serial prefixes whose live player adds no",
         "view mode to a live open. :data:`APP_PERIOD_PING`: the product codes whose link the",
-        'app keeps alive for a window after a command."""',
+        "app keeps alive for a window after a command. :data:`APP_MODE_EDITOR_SERIALS` and",
+        ":data:`APP_MODE_EDITOR_TYPES`: per role of the per-station mode editor's device rows,",
+        'the serials and the cloud types of that role."""',
         "",
         "from __future__ import annotations",
         "",
+        "from collections.abc import Mapping",
+        "from types import MappingProxyType",
         "from typing import Final",
         "",
         f'APP_VERSION: Final = "{app_version}"',
@@ -315,6 +893,28 @@ def render(
     lines += ["#: (devices/model_settings.py ``keepalive_window``)."]
     lines += ["APP_PERIOD_PING: Final[frozenset[str]] = frozenset({"]
     lines += [f'    "{code}",' for code in sorted(period_ping)]
+    lines += [
+        "})",
+        "#: A serial fits a role when it fits one of its clauses (prefix, minimum length,",
+    ]
+    lines += [
+        "#: character tests (index, character, equal)): it starts with the prefix, is at least"
+    ]
+    lines += ["#: that long and has (equal) or has not the character at each index"]
+    lines += ["#: (devices/settings.py ``mode_action_flags``)."]
+    lines += [
+        "APP_MODE_EDITOR_SERIALS: Final[",
+        "    Mapping[str, tuple[tuple[str, int, tuple[tuple[int, str, bool], ...]], ...]]",
+        "] = MappingProxyType({",
+    ]
+    for role, clauses in sorted(mode_editor_serials.items()):
+        lines += [f'    "{role}": (']
+        lines += [f"        {_clause_literal(clause)}," for clause in clauses]
+        lines += ["    ),"]
+    lines += ["})", "#: A device of one of a role's cloud types takes that role's row."]
+    lines += ["APP_MODE_EDITOR_TYPES: Final[Mapping[str, frozenset[int]]] = MappingProxyType({"]
+    for role, types in sorted(mode_editor_types.items()):
+        lines += [f'    "{role}": frozenset({{{", ".join(map(str, sorted(types)))}}}),']
     lines += ["})", "# fmt: on", ""]
     return "\n".join(lines)
 
@@ -339,6 +939,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--view-mode-check", type=Path, required=True, help="the app's view-mode check source"
     )
+    parser.add_argument(
+        "--serial-helpers", type=Path, required=True, help="the app's serial helpers source"
+    )
+    parser.add_argument(
+        "--mode-editor", type=Path, required=True, help="the app's mode editor source"
+    )
+    parser.add_argument(
+        "--mode-editor-roles",
+        type=Path,
+        required=True,
+        help="JSON: the mode editor's conditions by role and its skeleton",
+    )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument(
         "--app-version", default=DEFAULT_APP_VERSION, help="the app build the inputs are from"
@@ -346,6 +958,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="compare with --out, write nothing")
     parser.add_argument(
         "--allow-shrink", action="store_true", help="write even when rows drop beyond the margin"
+    )
+    parser.add_argument(
+        "--print-skeleton",
+        action="store_true",
+        help="print the mode editor's skeleton (JSON string) for the roles file, write nothing",
     )
     args = parser.parse_args(argv)
     sources = (
@@ -355,6 +972,9 @@ def main(argv: list[str] | None = None) -> int:
         args.device_types,
         args.station_check,
         args.view_mode_check,
+        args.serial_helpers,
+        args.mode_editor,
+        args.mode_editor_roles,
     )
     missing = [str(p) for p in sources if not p.is_file()]
     if missing:
@@ -367,6 +987,19 @@ def main(argv: list[str] | None = None) -> int:
         no_view_mode = check_prefixes(
             args.view_mode_check.read_text(encoding="utf-8"), constants_text
         )
+        helpers = args.serial_helpers.read_text(encoding="utf-8")
+        if args.print_skeleton:
+            spec = read_editor_roles(args.mode_editor_roles.read_text(encoding="utf-8"))
+            editor = args.mode_editor.read_text(encoding="utf-8")
+            print(json.dumps(mode_editor_skeleton(editor, helper_class(helpers), spec)))
+            return 0
+        roles = mode_editor_roles(
+            args.mode_editor_roles.read_text(encoding="utf-8"),
+            args.mode_editor.read_text(encoding="utf-8"),
+            helper_class(helpers),
+        )
+        serials = role_serials(roles, helpers, constants_text)
+        types = role_types(roles)
     except ValueError as exc:
         print(f"{exc}; nothing written", file=sys.stderr)
         return 1
@@ -400,7 +1033,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    text = render(rows, args.app_version, stations, no_view_mode, period_ping)
+    text = render(
+        rows,
+        args.app_version,
+        stations,
+        no_view_mode,
+        period_ping,
+        mode_editor_serials=serials,
+        mode_editor_types=types,
+    )
     if args.check:
         same = args.out.is_file() and args.out.read_text(encoding="utf-8") == text
         print("check: up to date" if same else f"check: {args.out} differs")

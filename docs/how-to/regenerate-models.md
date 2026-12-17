@@ -345,15 +345,23 @@ The other generators run few handler jobs and keep no store.
 
 ## The model list
 
-The model list (`devices/app_models.py`: every serial prefix the app names, with its
-kind, product categories and cloud device type, the prefixes it addresses as a station,
-and the product codes whose link it keeps alive after a command) comes from the same app
-build, through
-`scripts/gen_app_models.py`; see
+The model list (`devices/app_models.py`: every serial prefix the app names, with its kind,
+product categories and cloud device type, the prefixes it addresses as a station, the
+product codes whose link it keeps alive after a command, and the serials of each
+device-row condition of the per-station mode editor) comes from the same app build,
+through `scripts/gen_app_models.py`; see
 [add-a-device.md § The model](add-a-device.md#1-the-model). Regenerate it with the
-settings files, then the support matrix. The app build's thing-SDK version, which
-`sdk_version` conditions compare, is `THING_SDK_VERSION` in `devices/conditions.py`:
-set it to that build's version when the cache moves to a new build.
+settings files, then the support matrix. For each new build, write the mode editor's roles
+file again from that build's mode editor source (the helper and view names change between
+builds), then print the source's skeleton with `--print-skeleton` and compare it with the
+file's: equal, store it; different, the editor's chain changed, so trace it again against
+`devices/settings.py` (`_mode_editor_shows_light`) before storing it. The generator
+refuses a role that no condition of the source matches and a skeleton that differs, and
+the diff of `APP_MODE_EDITOR_SERIALS` and `APP_MODE_EDITOR_TYPES` against the previous
+build shows which cameras the per-mode light alarm moves for. The app build's thing-SDK
+version, which `sdk_version` conditions compare, is `THING_SDK_VERSION` in
+`devices/conditions.py`: set it to that build's version when the cache moves to a new
+build.
 
 ## Before a release
 
