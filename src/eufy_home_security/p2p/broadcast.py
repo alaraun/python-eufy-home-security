@@ -211,9 +211,11 @@ class _Tap:
 class StreamBroadcast:
     """One muxed MPEG-TS stream, shared by any number of subscribers.
 
-    The stream is opened by ``open_stream`` on the first subscriber and closed when the
-    last one leaves, so a camera is only woken while someone is watching. Subscribe with
-    :meth:`subscribe`, which yields muxed TS bytes:
+    The stream is opened by ``open_stream`` on the first subscriber and closed when the last
+    one leaves, so a camera is only woken while someone is watching. A subscriber or capture
+    that joins while that close (or the close at a grace's end, or :meth:`aclose`) runs starts
+    the next stream, which the closing one leaves alone. Subscribe with :meth:`subscribe`,
+    which yields muxed TS bytes:
 
     ```python
     broadcast = StreamBroadcast(lambda: session.async_open_live(0))
@@ -298,6 +300,7 @@ class StreamBroadcast:
         self._taps: set[_Tap] = set()
         self._encoder = self._new_encoder()
         self._pump: asyncio.Task[None] | None = None
+        self._newest: object | None = None  # the last pump's token, also once it ended
         self._ending: set[asyncio.Task[None]] = set()
         self._stream: FrameStream | None = None
         self._started = asyncio.Event()
@@ -307,7 +310,6 @@ class StreamBroadcast:
         self._grace_until: float | None = None
         self._grace_cap = 0.0
         self._grace_handle: asyncio.TimerHandle | None = None
-        self._grace_stop: asyncio.Task[None] | None = None
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -437,23 +439,28 @@ class StreamBroadcast:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Stop the camera stream and release every subscriber and capture.
+        """Stop the camera stream and release the subscribers and captures attached now.
 
-        Returns once every stop in progress has closed its stream. Cancelling the caller
-        (a timeout) raises in the caller; the close goes on in the background.
+        Waits for every stream being stopped when it is called, then once more for the
+        streams another stop released during that wait, and returns: a stream stopped
+        after that closes on its own, so viewers that keep leaving and rejoining cannot
+        hold it. A subscriber or capture that joins while it waits starts the next stream,
+        which stays open for it, as after the last leave. Cancelling the caller (a
+        timeout) raises in the caller; the close goes on in the background.
         """
         self._end_grace()
-        try:
-            await self._stop()
-        finally:
-            self._finish_subscribers()
-            self._end_taps()
+        self._end_holders()
+        self._release_pump()
+        for _ in range(2):  # the second pass: streams another stop released meanwhile
+            if self._ending:
+                await asyncio.wait(set(self._ending))
 
-    async def _close_stream(self) -> None:
-        stream, self._stream = self._stream, None
-        if stream is not None:
-            with contextlib.suppress(Exception):
-                await stream.aclose()
+    async def _close_stream(self, stream: FrameStream) -> None:
+        """Close ``stream``, and forget it unless a later open has replaced it."""
+        if self._stream is stream:
+            self._stream = None
+        with contextlib.suppress(Exception):
+            await stream.aclose()
 
     def _finish_subscribers(self) -> None:
         """Tell every subscriber the stream is over.
@@ -581,17 +588,21 @@ class StreamBroadcast:
     async def _stop(self) -> None:
         """Stop the pump and the camera stream, leaving subscribers untouched.
 
-        Waits for every pump still ending, also one another stop cancelled, so the close
-        hook has run when this returns.
+        Waits for every pump still ending, also one another stop cancelled, so each has
+        closed its stream and the close hook has run when this returns. A stream opened
+        meanwhile for a new subscriber stays open.
         """
+        self._release_pump()
+        if self._ending:
+            await asyncio.wait(set(self._ending))
+
+    def _release_pump(self) -> None:
+        """Cancel the pump and forget it, so the next join starts a new stream."""
         pump, self._pump = self._pump, None
         if pump is not None and not pump.done():
             pump.cancel()
             self._ending.add(pump)
             pump.add_done_callback(self._ending.discard)
-        if self._ending:
-            await asyncio.wait(set(self._ending))
-        await self._close_stream()
 
     def _ensure_pump(self) -> None:
         """Start the camera stream if it is not already running.
@@ -610,7 +621,9 @@ class StreamBroadcast:
         self._error = None
         self._ended_by_resize = False
         self._ended_by_codec_change = False
-        self._pump = asyncio.get_running_loop().create_task(self._run())
+        # The token is set before the task: an eager task's first step runs in create_task.
+        self._newest = token = object()
+        self._pump = asyncio.get_running_loop().create_task(self._run(token))
 
     def _new_encoder(
         self, *, settle: float | None = None, assume_audio: bool = False
@@ -663,14 +676,14 @@ class StreamBroadcast:
         if self._subscribers or self._taps:
             return  # the last one to leave closes the camera
         _LOGGER.debug("%s: nobody rejoined within the grace; closing", self._name)
-        self._grace_stop = asyncio.get_running_loop().create_task(self._stop())
+        self._release_pump()
 
     # ── the pump ─────────────────────────────────────────────────────────────
 
-    async def _run(self) -> None:
+    async def _run(self, token: object) -> None:
         """Run one camera stream; report its close once the task has ended."""
         try:
-            await self._pump_stream()
+            await self._pump_stream(token)
         finally:
             if (hook := self._on_stream_closed) is not None:
                 # Runs after the task is done (``running`` False), before its awaiters resume.
@@ -693,15 +706,15 @@ class StreamBroadcast:
                     self._name,
                 )
 
-    async def _pump_stream(self) -> None:
+    async def _pump_stream(self, token: object) -> None:
         """Read the camera, mux, and hand the bytes to every subscriber."""
         try:
             stream = await self._open_stream()
         except Exception as err:
-            self._error = err
             _LOGGER.debug("%s: could not open the camera stream: %s", self._name, err)
-            self._finish_subscribers()
-            self._end_taps()
+            if not self._superseded(token):
+                self._error = err
+                self._end_holders()
             return
 
         self._stream = stream
@@ -728,12 +741,28 @@ class StreamBroadcast:
         except asyncio.CancelledError:
             raise
         except Exception as err:
-            self._error = err
             _LOGGER.debug("%s: stream ended: %s", self._name, err)
+            if not self._superseded(token):
+                self._error = err
         finally:
-            await self._close_stream()
-            self._finish_subscribers()
-            self._end_taps()
+            await self._close_stream(stream)
+            if not self._superseded(token):
+                self._end_holders()
+
+    def _superseded(self, token: object) -> bool:
+        """Whether an open started after the pump of ``token``, so :attr:`error` and the
+        holders are the later one's.
+
+        A stop releases the pump; a subscriber or capture that joins while the stopped
+        pump still closes its stream starts the next one, and the ending pump must leave
+        it attached, and :attr:`error` to it, also once that stream has ended.
+        """
+        return self._newest is not token
+
+    def _end_holders(self) -> None:
+        """Tell every subscriber and capture the stream is over."""
+        self._finish_subscribers()
+        self._end_taps()
 
     def _restart_at(self, frame: MediaFrame, *, codec_changed: bool) -> bool:
         """End the subscribers' stream at ``frame``; False when the camera closes too.

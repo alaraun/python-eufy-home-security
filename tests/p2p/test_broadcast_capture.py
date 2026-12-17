@@ -421,4 +421,52 @@ async def test_a_capture_that_reaches_its_length_is_not_stopped() -> None:
     assert not clip.ended_early
 
 
+class SlowCloseStream(FakeStream):
+    """Holds open; closing takes ``delay`` seconds and sets ``closing`` when it begins."""
+
+    def __init__(self, frames: list[MediaFrame], *, delay: float) -> None:
+        super().__init__(frames, hold=True)
+        self.delay = delay
+        self.closing = asyncio.Event()
+
+    async def aclose(self) -> None:
+        self.closing.set()
+        await asyncio.sleep(self.delay)
+        self.closed = True
+
+
+class GatedStream(FakeStream):
+    """Holds its frames until ``go`` is set."""
+
+    def __init__(self, frames: list[MediaFrame]) -> None:
+        super().__init__(frames, hold=True)
+        self.go = asyncio.Event()
+
+    async def _iter(self) -> AsyncIterator[MediaFrame]:
+        await self.go.wait()
+        async for frame in super()._iter():
+            yield frame
+
+
+async def test_a_capture_joining_while_the_camera_closes_records_the_next_stream() -> None:
+    """The closing stream ends only its own holders: a capture that joins during the close
+    records the next open's stream."""
+    closing, following = SlowCloseStream(camera(2), delay=0.2), GatedStream(camera(6))
+    opened, open_stream = _opener(closing, following)
+    broadcast = StreamBroadcast(open_stream, name="test")  # type: ignore[arg-type]
+    viewer = broadcast.subscribe()
+    assert await asyncio.wait_for(anext(viewer), 3)
+    leave = asyncio.create_task(viewer.aclose())
+    await asyncio.wait_for(closing.closing.wait(), 2)
+    capture = asyncio.create_task(broadcast.async_capture(1.0, Sink()))
+    await leave
+    following.go.set()
+    clip = await asyncio.wait_for(capture, 3)
+    assert clip.complete
+    assert not clip.ended_early
+    assert opened == [closing, following]
+    await asyncio.sleep(0.05)
+    assert following.closed, "the capture was the last holder"
+
+
 pytestmark = pytest.mark.asyncio
