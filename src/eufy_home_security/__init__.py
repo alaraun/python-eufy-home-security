@@ -262,6 +262,7 @@ if TYPE_CHECKING:
         MIN_STATION_SESSIONS,
         STATION_SESSION_LIMIT,
         CommandOutcome,
+        DeviceEventSummary,
     )
     from .p2p.session.media_stream import LiveStream
     from .p2p.session.stats import ConnInitShape, KeyProbe, SessionStats
@@ -582,6 +583,7 @@ _EXPORTS: dict[str, str] = {
             "MIN_STATION_SESSIONS",
             "STATION_SESSION_LIMIT",
             "CommandOutcome",
+            "DeviceEventSummary",
         ),
         "p2p.session",
     ),
@@ -713,6 +715,7 @@ __all__ = [
     "DeviceAlarm",
     "DeviceAlarmChanged",
     "DeviceBusyError",
+    "DeviceEventSummary",
     "DeviceListSource",
     "DeviceTimeoutError",
     "DevicesChanged",

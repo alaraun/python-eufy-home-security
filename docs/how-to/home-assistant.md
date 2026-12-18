@@ -3063,6 +3063,17 @@ that does not keeps the cut.
 
 #### The station's recordings
 
+- **Station-wide event summaries:** `await station.async_event_summaries(timeout=None)`
+  returns a tuple of frozen `DeviceEventSummary` objects in one successful query
+  (10013), rather than querying each camera. Each has `device_sn` (None for an
+  unnamed item), optional `sensor_id`, `event_count` and `newest_still` (a station
+  media path or None). Counts cover all retained history rows, including station
+  and sensor events and rows without video, not just playable recordings or new
+  events. Deletion and retention rotation are unverified; unchanged counts and
+  still paths do not establish unchanged history. An empty database reply is
+  retried until the timeout (`DeviceTimeoutError`); a rejected request raises a
+  typed command error, including code -1008 if storage was removed. Do not treat
+  an omitted device, timeout or rejection as zero retained rows.
 - `await station.async_list_recordings(device_sn=None, *, days=2, since=None,
   limit=None, before=None, until=None, timeout=None)`: the history rows with a
   recording, newest first, of one camera or of every camera paired here; one history

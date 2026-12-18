@@ -235,6 +235,7 @@ from ..p2p.params import (
 from ..p2p.session import (
     STATION_HEADER_CHANNEL,
     CommandOutcome,
+    DeviceEventSummary,
     RecipeReply,
     StationSession,
 )
@@ -5148,6 +5149,16 @@ class Station:
         reads it, each announced as :class:`~..events.StorageChanged`.
         """
         return self.session.storage
+
+    async def async_event_summaries(
+        self, *, timeout: float | None = None
+    ) -> tuple[DeviceEventSummary, ...]:
+        """Every device's retained-history count and newest still, in one query (10013).
+
+        Includes non-video rows. An empty database reply is retried, not read as
+        zero counts. See :meth:`~..p2p.session.StationSession.async_event_summaries`.
+        """
+        return await self.session.async_event_summaries(timeout=timeout)
 
     async def async_list_history(
         self, start_date: str, end_date: str | None = None, **kwargs: Any

@@ -614,7 +614,7 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   `account_id`.
 - **Query verb.** `10000` returns rows. `10017` (the app's QUERY_LOCAL) answers
   `-6006 ERROR_NO_SUPPORT`. `10006`, `10009` and `10011` answer `SUCCESSFUL` with no
-  rows. `10013` returns only the newest crop per device.
+  rows. `10013` returns the per-device event counts and newest still paths.
 - `device_info` may list the station serial as well as cameras; the paired serials
   come from the cloud device list.
 - **Reply:** `0x051A` with `{"cmd": 10000, "count": n, "data": [...], "mIntRet": 0, "msg": "SUCCESSFUL"}`.
@@ -623,6 +623,20 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   `video_type`, `storage_path` (`.zxvideo`), `thumb_path`, `crop_path`. Rows with
   empty paths are **station** events (arming, alarms). Their details are a JSON
   string in `str_extra` carrying the push `msg_type` ([events.md](events.md)).
+- **Station-wide event summary (verb `10013`):** the database request carries
+  `{"cmd": 10013, "table": "history_record_info", "transaction": "…"}`, with no
+  device or date filter. The `0x051A` reply lists items in `data`, each naming
+  `device_sn` (sometimes empty on a standalone T8170), optionally `sensor_id`,
+  and a `payload` with `event_count` and `crop_hb3_path`. The count is the
+  device's retained history rows of all kinds, including arming and sensor events
+  and rows without video; it is not the count of new events. Deletion and
+  retention rotation are unverified. `StationSession.async_event_summaries`
+  and `Station.async_event_summaries` return every item, with an empty still path
+  read as None. The existing single-device summary uses the same parser.
+  An empty `data` list is not a zero count: the database is not ready, so the
+  query is resent within its timeout. Non-zero codes raise the typed command
+  error; `-1008` means the storage was removed. On a standalone T8170 this command
+  can answer even when the history list does not.
 - **History list (verb `10011`), as the app sends it:** no `device_info`,
   `mChannel` 255, `start_date` = the day, `end_date` = the next day, `count` 30 for the
   first page and 50 for the next, `start_id` 0 and then the previous reply's `end_id`,

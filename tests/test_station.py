@@ -26,7 +26,7 @@ import eufy_home_security.p2p.session as session_mod
 import eufy_home_security.station as station_mod
 import eufy_home_security.station.base as station_base
 import eufy_home_security.station.ptz as station_ptz
-from eufy_home_security import MediumState, ZoomRefusal, ZoomRefusedError
+from eufy_home_security import DeviceEventSummary, MediumState, ZoomRefusal, ZoomRefusedError
 from eufy_home_security._logging import LogThrottle, redact_serial
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices import live_open as live_open_module
@@ -205,6 +205,18 @@ async def station(fake: FakeStation) -> AsyncIterator[Station]:
     st = Station(STATION, session, sub_devices=[CAMERA])
     yield st
     await st.async_close()
+
+
+async def test_station_event_summaries(station: Station, fake: FakeStation) -> None:
+    fake.event_summaries = {
+        SYNTHETIC.station_sn: {"event_count": 4},
+        SYNTHETIC.camera_sn: {"event_count": 11, "crop_hb3_path": "/zx/synthetic_snapshot.jpg"},
+    }
+    assert await station.async_event_summaries(timeout=2.0) == (
+        DeviceEventSummary(SYNTHETIC.station_sn, None, 4, None),
+        DeviceEventSummary(SYNTHETIC.camera_sn, None, 11, "/zx/synthetic_snapshot.jpg"),
+    )
+    assert fake.event_count_queries == 1
 
 
 async def test_update_builds_a_snapshot(station: Station, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7721,8 +7733,10 @@ async def test_standalone_async_camera_image_thumbnail(
 
 
 async def test_standalone_async_camera_image_thumbnail_no_event(
-    standalone_station: Station,
+    standalone_station: Station, fake: FakeStation
 ) -> None:
+    # A successful summary with zero rows, not a database that has not answered yet.
+    fake.event_summaries = {standalone_station.serial: {"event_count": 0}}
     with pytest.raises(RecordNotFoundError):
         await standalone_station.async_camera_image("T8170P2000054321", ImageSource.THUMBNAIL)
 
