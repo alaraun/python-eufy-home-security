@@ -1067,6 +1067,7 @@ async def test_every_station_1350_body_names_the_station_channel(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
     fake.station.reply_to_settings = True
+    fake.station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": 0}}
     fake.station.guard_mode = int(GuardMode.HOME)  # as its dump reports
     fake.station.images["/zx/still.jpg"] = b"\xff\xd8still"
     session = make()
