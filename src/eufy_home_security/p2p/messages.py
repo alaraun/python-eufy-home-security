@@ -35,7 +35,7 @@ from ..events import is_station_recording_path
 from ..exceptions import ProtocolError, UnsupportedError
 from ..models import STATION_CHANNEL, GuardMode
 from . import crypto
-from ._json import loads_json, raw_decode_json
+from ._json import json_int, loads_json, raw_decode_json
 from .params import GUARD_MODE_PARAM
 from .xzyh import Frame, FrameCipher, FrameType, encode_frame
 
@@ -60,6 +60,9 @@ SOUND_ALARM_SECONDS = (30,)
 #: list, used for the ``event_record`` / person tables. On history it returns only
 #: a subset of the records.
 DB_QUERY = 10000
+#: Station-wide calendar activity (declared by the app on standalone devices;
+#: reported on HomeBase 2 and HomeBase 3). Both date bounds are inclusive.
+DB_HISTORY_DATES = 10008
 
 #: The history-list verb the app uses: with the app's field set
 #: (:func:`history_query_payload`) it returns one page of ``count`` records of one
@@ -335,6 +338,47 @@ def database_query_payload(
         "table": table,
         "transaction": transaction,
     }
+
+
+def history_dates_payload(start_date: date, end_date: date, *, transaction: str) -> dict[str, Any]:
+    """The station-wide calendar request (10008), with inclusive date bounds."""
+    if start_date > end_date:
+        raise ValueError("start_date must not be after end_date")
+    return {
+        "cmd": DB_HISTORY_DATES,
+        "table": "history_record_info",
+        "payload": {
+            "start_date": start_date.isoformat().replace("-", ""),
+            "end_date": end_date.isoformat().replace("-", ""),
+        },
+        "transaction": transaction,
+    }
+
+
+def decode_history_dates(obj: Mapping[str, Any], start_date: date, end_date: date) -> list[date]:
+    """Decode the active station dates, not the number of rows on those dates."""
+    data = obj.get("data")
+    if not isinstance(data, list):
+        raise ProtocolError("history dates reply does not contain a data list")
+    days: set[date] = set()
+    for item in data:
+        if not isinstance(item, Mapping):
+            raise ProtocolError("history dates reply contains an invalid item")
+        raw = item.get("days")
+        if not isinstance(raw, str) or len(raw) != 8 or not raw.isascii() or not raw.isdigit():
+            raise ProtocolError("history dates reply contains an invalid date")
+        try:
+            day = date.fromisoformat(raw)
+        except ValueError as err:
+            raise ProtocolError("history dates reply contains an invalid date") from err
+        if not start_date <= day <= end_date:
+            raise ProtocolError("history dates reply contains a date outside the request")
+        count = json_int(item.get("count"))
+        if count is None or count < 0:
+            raise ProtocolError("history dates reply contains an invalid activity flag")
+        if count:
+            days.add(day)
+    return sorted(days)
 
 
 def event_count_payload(transaction: str) -> dict[str, Any]:

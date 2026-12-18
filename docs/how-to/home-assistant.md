@@ -3146,6 +3146,14 @@ that does not keeps the cut.
   is read as zero. A rejected request raises a typed command error, including
   code -1008 if storage was removed **[declared: app]**. Do not treat an
   omitted device, timeout or rejection as zero retained rows.
+- `await station.async_list_history_dates(start_date, end_date, timeout=None)`:
+  one station-wide calendar query (10008), taking two `date` values with both
+  bounds included and returning sorted active `date` values. Includes days
+  with station and sensor events even when there are no playable recordings.
+  There is no camera filter and no per-day recording count. An empty successful
+  reply is an empty date list; a reversed range raises `ValueError` before
+  sending. On standalone cameras the app declares the command but hardware
+  behaviour is unverified.
 - `await station.async_list_recordings(device_sn=None, *, days=2, since=None,
   limit=None, before=None, until=None, timeout=None)`: the history rows with a
   recording, newest first, of one camera or of every camera paired here; one history

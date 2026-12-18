@@ -229,6 +229,14 @@ async def test_station_event_summaries_review_forwards_timeout(
         await station.async_event_summaries(timeout=0.5)
 
 
+async def test_station_list_history_dates(station: Station, fake: FakeStation) -> None:
+    fake.history_date_items = [{"days": "20260916", "count": 1}]
+    assert await station.async_list_history_dates(
+        date(2026, 9, 14), date(2026, 9, 18), timeout=2.0
+    ) == [date(2026, 9, 16)]
+    assert len(fake.history_date_queries) == 1
+
+
 async def test_update_builds_a_snapshot(station: Station, monkeypatch: pytest.MonkeyPatch) -> None:
     assert station.channels == {0}
     await station.session.async_connect()
