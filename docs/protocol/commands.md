@@ -623,6 +623,17 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   `video_type`, `storage_path` (`.zxvideo`), `thumb_path`, `crop_path`. Rows with
   empty paths are **station** events (arming, alarms). Their details are a JSON
   string in `str_extra` carrying the push `msg_type` ([events.md](events.md)).
+- **History calendar (verb `10008`):** the app sends
+  `{"cmd": 10008, "table": "history_record_info", "payload": {"start_date": "YYYYMMDD", "end_date": "YYYYMMDD"}}`
+  plus the usual transaction. Both bounds are inclusive. The `0x051A` reply
+  echoes the transaction and lists active dates in `data`, as items
+  `{"days": "YYYYMMDD", "count": 1}`. The count is an activity flag, not the
+  number of recordings. The request names no camera; it describes all history
+  rows kept by the station, including days with non-video events.
+  `Station.async_list_history_dates` returns sorted calendar dates, accepts
+  an empty successful reply, rejects a reversed range before sending, and
+  raises typed errors on rejection or timeout. Reported on both HomeBase 2
+  and HomeBase 3; standalone cameras remain declared by the app, not verified.
 - **History list (verb `10011`), as the app sends it:** no `device_info`,
   `mChannel` 255, `start_date` = the day, `end_date` = the next day, `count` 30 for the
   first page and 50 for the next, `start_id` 0 and then the previous reply's `end_id`,

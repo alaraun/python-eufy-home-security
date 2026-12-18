@@ -5149,6 +5149,16 @@ class Station:
         """
         return self.session.storage
 
+    async def async_list_history_dates(
+        self, start_date: date, end_date: date, *, timeout: float | None = None
+    ) -> list[date]:
+        """The station's active history dates (10008), sorted, both bounds inclusive.
+
+        A single station-wide request, including dates with non-video history.
+        See :meth:`~..p2p.session.StationSession.async_list_history_dates`.
+        """
+        return await self.session.async_list_history_dates(start_date, end_date, timeout=timeout)
+
     async def async_list_history(
         self, start_date: str, end_date: str | None = None, **kwargs: Any
     ) -> list[HistoryRecord]:

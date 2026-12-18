@@ -1304,6 +1304,10 @@ _STATION_REQUESTS: dict[str, tuple[Callable[[StationSession], Any], int]] = {
         lambda s: s.async_query_events([SYNTHETIC.camera_sn], "20260101", "20260102"),
         FrameType.CMD_TRANSFER,
     ),
+    "history dates": (
+        lambda s: s.async_list_history_dates(date(2026, 9, 14), date(2026, 9, 16)),
+        FrameType.CMD_TRANSFER,
+    ),
     "event summary": (
         lambda s: s.async_event_summary(SYNTHETIC.camera_sn),
         FrameType.CMD_TRANSFER,
@@ -5264,6 +5268,140 @@ async def test_session_live_keeps_delivering_with_pings(
         frame = await asyncio.wait_for(fetch_one(), timeout=0.3)
         assert frame is not None
         await stream.aclose()
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize("clear_replies", [False, True])
+async def test_async_list_history_dates(station: FakeStation, clear_replies: bool) -> None:
+    station.clear_replies = clear_replies
+    station.history_date_items = [
+        {"days": "20260918", "count": 1},
+        {"days": "20260914", "count": 1},
+        {"days": "20260916", "count": 2},
+        {"days": "20260914", "count": 1},
+        {"days": "20260915", "count": 0},
+    ]
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(date(2026, 9, 14), date(2026, 9, 18)) == [
+            date(2026, 9, 14),
+            date(2026, 9, 16),
+            date(2026, 9, 18),
+        ]
+        assert len(station.history_date_queries) == 1
+        query = station.history_date_queries[0]
+        assert query["transaction"].isdigit()
+        assert query == {
+            "cmd": 10008,
+            "table": "history_record_info",
+            "payload": {"start_date": "20260914", "end_date": "20260918"},
+            "transaction": query["transaction"],
+        }
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_same_day_and_empty(station: FakeStation) -> None:
+    day = date(2026, 9, 16)
+    station.history_date_items = [{"days": "20260916", "count": 1}]
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(day, day) == [day]
+        station.history_date_items = []
+        assert await session.async_list_history_dates(day, day) == []
+        assert len(station.history_date_queries) == 2
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_reversed_range_sends_nothing(station: FakeStation) -> None:
+    session = make_session(station, Provider(station))
+    try:
+        with pytest.raises(ValueError, match="start_date"):
+            await session.async_list_history_dates(date(2026, 9, 18), date(2026, 9, 14))
+        assert not session.connected
+        assert not station.history_date_queries
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_ignores_unrelated_replies(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.history_date_items = [{"days": "20260916", "count": 1}]
+    answer = station._answer_history_dates
+
+    def with_unrelated_replies(inner: dict[str, Any]) -> None:
+        unrelated = {
+            "mIntRet": 0,
+            "count": 1,
+            "data": [{"days": "20260914", "count": 1}],
+        }
+        station._send_reply(
+            FrameType.DB_SYNC,
+            {**unrelated, "cmd": 10008, "transaction": "stale"},
+        )
+        station._send_reply(
+            FrameType.DB_SYNC,
+            {**unrelated, "cmd": 10013, "transaction": inner["transaction"]},
+        )
+        answer(inner)
+
+    monkeypatch.setattr(station, "_answer_history_dates", with_unrelated_replies)
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(date(2026, 9, 14), date(2026, 9, 18)) == [
+            date(2026, 9, 16)
+        ]
+        assert len(station.history_date_queries) == 1
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"days": "20260230", "count": 1},
+        {"days": "20260913", "count": 1},
+        {"days": "2026-09-16", "count": 1},
+        {"days": "20260916", "count": "invalid"},
+    ],
+)
+async def test_history_dates_rejects_invalid_items(
+    station: FakeStation, item: dict[str, Any]
+) -> None:
+    station.history_date_items = [item]
+    session = make_session(station, Provider(station))
+    try:
+        with pytest.raises(ProtocolError, match="history date"):
+            await session.async_list_history_dates(date(2026, 9, 14), date(2026, 9, 18))
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_rejection_raises_its_code(station: FakeStation) -> None:
+    station.history_dates_reply_code = -104
+    session = make_session(station, Provider(station))
+    try:
+        with pytest.raises(AccountRejectedError) as rejected:
+            await session.async_list_history_dates(date(2026, 9, 14), date(2026, 9, 18))
+        assert rejected.value.code == -104
+        assert len(station.history_date_queries) == 1
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_timeout(station: FakeStation) -> None:
+    station.history_dates_answer = False
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_list_history_dates(
+                date(2026, 9, 14), date(2026, 9, 18), timeout=0.3
+            )
+        assert len(station.history_date_queries) == 1
     finally:
         await session.async_close()
 
