@@ -19,7 +19,7 @@ from ...exceptions import (
     RecordNotFoundError,
     UnsupportedError,
 )
-from ...recordings import RecordingRef, encode_ref, issue_ref, row_started
+from ...recordings import RecordingRef, encode_ref, issue_ref, row_started, second_after
 from .._json import json_int
 from ..messages import (
     CMD_DATABASE,
@@ -51,8 +51,8 @@ HISTORY_JOIN_WINDOW = 8.0
 long as its first page has not arrived **[declared: app]**. Later requests walk the day
 again (see docs/protocol/commands.md § Shared day walks)."""
 
-_Ask = Callable[[int, str], Awaitable[tuple[list[HistoryRecord], int | None]]]
-"""One page of a walk's day from a ``start_id`` and a ``start_time`` cursor."""
+_Ask = Callable[[int, str, int], Awaitable[tuple[list[HistoryRecord], int | None]]]
+"""One page of a walk, from its ID cursor, time cursor and physical count."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +106,11 @@ class _DayWalk:
         self._local = key.verb == DB_QUERY_LOCAL_EVENTS
         self._cursor = key.start_id
         self._time_cursor = "0"
-        self._first_id: int | None = None
+        self._wire_count = key.page_size
+        self._local_times: dict[int, str] = {}
+        self._local_time_counts: dict[str, int] = {}
+        self._boundary: str | None = None
+        self._inclusive_cursor = False
         self._seen: set[int] = {key.start_id} if key.start_id else set()
         self._next: asyncio.Task[None] | None = None
         self._error: Exception | None = None
@@ -146,7 +150,12 @@ class _DayWalk:
     async def _ask_next(self) -> None:
         """Ask the walk's next page; an error is kept for every reader, not raised here."""
         try:
-            rows, oldest = await self._ask(0 if self._local else self._cursor, self._time_cursor)
+            rows, oldest = await self._ask(
+                0 if self._local else self._cursor,
+                self._time_cursor,
+                self._wire_count,
+            )
+            ending = self._ending(rows, oldest)
         except Exception as err:  # raised to the readers by page()
             self._error = err
             self._error_tb = err.__traceback__
@@ -154,30 +163,22 @@ class _DayWalk:
             return
         finally:
             self._next = None
-        self._pages.append(_Page(rows, self._ending(rows, oldest)))
+        self._pages.append(_Page(rows, ending))
         if len(self._pages) == 1:
             self._settled(self)
 
     def _ending(self, rows: list[HistoryRecord], oldest: int | None) -> str | None:
         """Why the day ends after ``rows`` (None: ask the next page), the next cursor set."""
+        if self._local:
+            return self._local_ending(rows)
+
         fresh = [r for r in rows if not r.record_id or r.record_id not in self._seen]
         self._seen.update(r.record_id for r in fresh)
         if len(rows) < self._key.page_size:
             return "short page"
-        if self._local:
-            # The app's paging: the oldest start_time of the page, and a page that starts
-            # with the same row as the last one ends the day.
-            times = [r.start_time for r in rows if r.start_time]
-            if rows[0].record_id and rows[0].record_id == self._first_id:
-                return "first row repeats"
-            if not times:
-                return "no start_time to page from"
-            self._first_id = rows[0].record_id
-            self._time_cursor = history_cursor_time(min(times))
-        elif not fresh or oldest is None or oldest == self._cursor:
+        if not fresh or oldest is None or oldest == self._cursor:
             return "no new cursor"
-        else:
-            self._cursor = oldest
+        self._cursor = oldest
         if len(self._pages) + 1 >= HISTORY_MAX_PAGES:
             _LOGGER.warning(
                 "%s: history of %s still had rows after %d pages; the rest is left out",
@@ -187,6 +188,104 @@ class _DayWalk:
             )
             return "page limit"
         return None
+
+    def _local_ending(self, rows: list[HistoryRecord]) -> str | None:
+        """Continue a timestamp walk without losing rows tied at its boundary.
+
+        Query one second after the oldest timestamp, including the boundary on
+        stations with either exclusive or inclusive cursors. Keep the logical
+        page size during normal progression; compensate for known overlap
+        identities only when a full page makes no progress.
+        """
+        if len(rows) > self._wire_count:
+            return self._local_warning("local history exceeded its requested count")
+
+        short = len(rows) < self._wire_count
+        if short:
+            return "short page"
+
+        # Preserve access to rows without timestamps, but do not
+        # advance a cursor from a page with an uncertain time boundary.
+        if any(not row.start_time for row in rows):
+            reason = (
+                "no start_time to page from"
+                if not any(row.start_time for row in rows)
+                else "incomplete start_time data"
+            )
+            return self._local_warning(reason)
+
+        fresh = False
+        times: list[str] = []
+        for row in rows:
+            stamp = history_cursor_time(row.start_time or "")
+            if not row.record_id:
+                return self._local_warning("local history has no stable pagination identity")
+
+            try:
+                second_after(stamp)
+            except ValueError:
+                return self._local_warning("local history has an invalid pagination timestamp")
+
+            if self._time_cursor != "0" and stamp > self._time_cursor:
+                return self._local_warning("local history returned rows beyond its cursor")
+
+            if stamp == self._time_cursor:
+                self._inclusive_cursor = True
+
+            previous = self._local_times.get(row.record_id)
+            if previous is None:
+                fresh = True
+                self._local_times[row.record_id] = stamp
+                self._local_time_counts[stamp] = self._local_time_counts.get(stamp, 0) + 1
+            elif previous != stamp:
+                return self._local_warning(
+                    "local history changed a pagination identity's timestamp"
+                )
+
+            times.append(stamp)
+
+        if not fresh:
+            # A full overlap-only page may hide further identities.
+            # Expand at the same cursor under either cursor reading.
+            overlap = self._local_time_counts.get(self._boundary or "", 0)
+            if self._inclusive_cursor:
+                overlap += self._local_time_counts.get(self._time_cursor, 0)
+
+            expanded = self._key.page_size + overlap
+            if expanded > self._wire_count and len(self._pages) + 1 < HISTORY_MAX_PAGES:
+                self._wire_count = expanded
+                _LOGGER.debug(
+                    "%s: local history continuation count %d (%d logical, %d overlap)",
+                    self._log_name,
+                    self._wire_count,
+                    self._key.page_size,
+                    overlap,
+                )
+                return None
+            return self._local_warning("local history pagination made no progress")
+
+        boundary = min(times)
+        if self._boundary is not None and boundary > self._boundary:
+            return self._local_warning("local history pagination moved backwards")
+
+        if len(self._pages) + 1 >= HISTORY_MAX_PAGES:
+            _LOGGER.warning(
+                "%s: history of %s still had rows after %d pages; the rest is left out",
+                self._log_name,
+                self._key.day.isoformat(),
+                HISTORY_MAX_PAGES,
+            )
+            return "page limit"
+
+        self._boundary = boundary
+        self._time_cursor = second_after(boundary)
+        self._wire_count = self._key.page_size
+        return None
+
+    def _local_warning(self, reason: str) -> str:
+        """End this day's walk, retaining received rows for every reader."""
+        _LOGGER.warning("%s: local history pagination stopped: %s", self._log_name, reason)
+        return reason
 
 
 class HistoryQueries:
@@ -499,11 +598,13 @@ class HistoryQueries:
             )
         else:
 
-            async def ask(cursor: int, time_cursor: str) -> tuple[list[HistoryRecord], int | None]:
+            async def ask(
+                cursor: int, time_cursor: str, wire_count: int
+            ) -> tuple[list[HistoryRecord], int | None]:
                 return await self._history_page(
                     key.day,
                     cursor,
-                    key.page_size,
+                    wire_count,
                     key.timeout,
                     resend=True,
                     verb=key.verb,

@@ -172,7 +172,7 @@ class RecordingRef:
         with the rows of the next second, then those of ``started``'s, and starts the
         second page with the rows of ``started``'s second. Neither reaches a row behind
         a full page of rows that started in its own second."""
-        return None if self.started is None else (_second_after(self.started), self.started)
+        return None if self.started is None else (second_after(self.started), self.started)
 
 
 def row_started(row: HistoryRecord) -> str | None:
@@ -180,10 +180,8 @@ def row_started(row: HistoryRecord) -> str | None:
     if row.start_time is None:
         return None
     text = history_cursor_time(row.start_time)
-    if len(text) != 14 or not text.isascii() or not text.isdigit():
-        return None
     try:
-        _second_after(text)
+        second_after(text)
     except ValueError:
         return None
     return text
@@ -239,7 +237,7 @@ def decode_ref(text: object, *, station_sn: str, device_sns: Iterable[str]) -> R
     started = match["started"]
     if started is not None:
         try:
-            _second_after(started)
+            second_after(started)
         except ValueError as err:
             raise RecordingRefError("the recording reference names no valid start time") from err
     record_id = int(match["id"])
@@ -249,9 +247,11 @@ def decode_ref(text: object, *, station_sn: str, device_sns: Iterable[str]) -> R
     return RecordingRef(day, record_id, device_sn, started)
 
 
-def _second_after(text: str) -> str:
+def second_after(text: str) -> str:
     """The ``YYYYMMDDHHMMSS`` wall-clock time one second after ``text``; ValueError when
     ``text`` is no valid time or the last one."""
+    if len(text) != 14 or not text.isascii() or not text.isdigit():
+        raise ValueError("expected YYYYMMDDHHMMSS")
     clock = time(int(text[8:10]), int(text[10:12]), int(text[12:14]))
     try:
         after = datetime.combine(_parse_day(text[:8]), clock) + timedelta(seconds=1)
