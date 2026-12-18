@@ -675,6 +675,14 @@ class FakeStation:
     names a sensor's, as the eufy app's sensor screens do): ``"ignore"`` lists every
     device's rows, ``"filter"`` only the named devices' rows (as a HomeBase 2 answers,
     verification log), ``"none"`` no rows at all."""
+    history_date_items: list[dict[str, Any]] = field(default_factory=list)
+    """The activity items of a 10008 calendar reply, in the station's order."""
+    history_date_queries: list[dict[str, Any]] = field(default_factory=list)
+    """The calendar requests received by this station."""
+    history_dates_reply_code: int = 0
+    """The calendar reply's mIntRet (non-zero: no items)."""
+    history_dates_answer: bool = True
+    """Whether the station answers a calendar request."""
     event_summaries: dict[str, dict[str, Any]] = field(default_factory=dict)
     """The event-count (10013) item ``payload`` by device serial, as the T8170 answers:
     ``{"event_count": 11, "crop_hb3_path": "…_snapshot.jpg", "crop_cloud_path": ""}``."""
@@ -1715,6 +1723,8 @@ class FakeStation:
                 self._answer_history(inner)
             elif inner.get("cmd") == 10017:
                 self._answer_local_events(inner)
+            elif inner.get("cmd") == 10008:
+                self._answer_history_dates(inner)
             elif inner.get("cmd") == 10013:
                 self._answer_event_count(inner)
             else:
@@ -1937,6 +1947,26 @@ class FakeStation:
             return False
         self.history_ignored -= 1
         return True
+
+    def _answer_history_dates(self, inner: dict[str, Any]) -> None:
+        """The 10008 calendar reply, with the requested transaction echoed."""
+        self.history_date_queries.append(inner)
+        if not self.history_dates_answer:
+            return
+        code = self.history_dates_reply_code
+        items = self.history_date_items if code == 0 else []
+        self._send_reply(
+            FrameType.DB_SYNC,
+            {
+                "cmd": 10008,
+                "table": "history_record_info",
+                "transaction": inner.get("transaction"),
+                "mIntRet": code,
+                "msg": P2P_ERROR_CODES.get(code, ""),
+                "count": len(items),
+                "data": items,
+            },
+        )
 
     def _answer_event_count(self, inner: dict[str, Any]) -> None:
         """An event-count reply (10013): one item per device of :attr:`event_summaries`,
