@@ -940,6 +940,40 @@ async def test_event_trigger_frame_addresses_the_events_camera(
     assert [(o["cmd"], o["mChannel"]) for o in fake.received] == opens  # nothing sent
 
 
+@pytest.mark.parametrize(("number", "expected"), [(1, 1), (3, 3), (5, 3)])
+async def test_event_trigger_frame_selects_numbered_keyframe(
+    station: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    number: int,
+    expected: int,
+) -> None:
+    """Select a distinct stored picture, or the last one in a shorter recording."""
+    event = SecurityEvent(
+        source=EventSource.P2P,
+        station_sn=SYNTHETIC.station_sn,
+        device_sn=SYNTHETIC.camera_sn,
+        channel=5,
+        video_path="/zx/clip.zxvideo",
+    )
+    fake.recording_frames = MEDIA_GOP * 3
+    send = fake.send_video
+
+    def tagged(body: bytes, *, keyframe: bool, counter: int = 0, **kw: Any) -> None:
+        send(
+            body + bytes([counter]) if keyframe else body,
+            keyframe=keyframe,
+            counter=counter,
+            **kw,
+        )
+
+    monkeypatch.setattr(fake, "send_video", tagged)
+    frame = await station.async_event_trigger_frame(event, keyframe_number=number)
+    assert frame == MEDIA_KEYFRAME + bytes([(expected - 1) * MEDIA_GOP + 1])
+    assert not fake.live_opens
+    assert [(o["cmd"], o["mChannel"]) for o in fake.received] == [(1025, 0)]
+
+
 async def test_fetch_still_labels_the_format(station: Station, fake: FakeStation) -> None:
     fake.images["/zx/t.jpg"] = b"v8_eufysecurity" + b"\x00" * 8
     still = await station.async_fetch_still("/zx/t.jpg")
