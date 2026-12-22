@@ -532,6 +532,25 @@ async def test_status_reads_the_cached_device_list_then_devices_refreshes_it(
     assert StubCloud.rescans[-1] is True
 
 
+async def test_devices_lists_a_locks_battery_level(
+    fake: FakeStation,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serial = "T85D0P2000000001"
+    params = [{"param_type": 6001, "param_value": "62"}]
+    record = {"device_sn": serial, "parent_sn": serial, "device_type": 202, "params": params}
+    lock = CloudDevice.from_api(record | {"device_name": "Door", "device_new_pn": "T85D0"})
+
+    async def devices(self: StubCloud, **_kwargs: bool) -> list[CloudDevice]:
+        return [lock]
+
+    monkeypatch.setattr(StubCloud, "async_get_devices", devices)
+    assert await run(["devices"], tmp_path) == 0
+    assert capsys.readouterr().out.splitlines()[-1].split()[-1] == "62%"
+
+
 async def test_invites_lists_then_accepts_one_asking_for_its_code(
     fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -87,6 +87,7 @@ from ..devices.model_settings import (
     battery_reads,
     body_with_account,
     declares_battery,
+    has_battery_level,
     json_frame_text,
     load_device_data,
     mode_table_settings,
@@ -1735,10 +1736,7 @@ class Station:
             # Lazy: an uncatalogued serial returns None before settings_for can raise.
             yield from self.settings_for(serial)
 
-        declared = declares_battery(serial, settings())
-        if declared is True:
-            return bool(battery_reads(self._product_code(serial)))
-        return declared
+        return has_battery_level(serial, self._product_code(serial), settings())
 
     def battery_voltage_support(self, device_sn: str) -> Evidence:
         """How :attr:`SubDeviceState.battery_voltage` of ``device_sn`` is known: the

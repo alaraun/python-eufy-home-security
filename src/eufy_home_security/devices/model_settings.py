@@ -103,6 +103,7 @@ __all__ = [
     "declares_motion_test",
     "decode_object",
     "derived_form",
+    "has_battery_level",
     "json_frame_text",
     "keepalive_window",
     "load_device_data",
@@ -1704,6 +1705,15 @@ def declares_battery(serial: str, settings: Iterable[Setting]) -> bool | None:
     return (BATTERY_PROPERTY in keys) if keys else None
 
 
+def has_battery_level(
+    serial: str, product_code: str | None, settings: Iterable[Setting]
+) -> bool | None:
+    """:func:`declares_battery`, False also for a model whose declared level is a voltage
+    (:func:`battery_reads` ``()``)."""
+    declared = declares_battery(serial, settings)
+    return bool(battery_reads(product_code)) if declared is True else declared
+
+
 def reached_on_demand(serial: str, product_code: str | None) -> bool:
     """Whether the client reaches the station ``serial`` (model ``product_code``) only on
     demand, never over a held session, whether its link is P2P or WebRTC: it is on the eufy
@@ -1862,11 +1872,16 @@ class BatteryRead:
     def first_level(reads: Iterable[BatteryRead], params: Mapping[int, str | None]) -> int | None:
         """The level of the first of ``reads`` that ``params`` report; None when they
         report none of them, or the first reported is no level."""
-        for read in reads:
-            raw = params.get(read.param)
-            if raw is not None:
-                return read.level(raw)
-        return None
+        read = BatteryRead.first_reported(reads, params)
+        raw = None if read is None else params[read.param]
+        return None if read is None or raw is None else read.level(raw)
+
+    @staticmethod
+    def first_reported(
+        reads: Iterable[BatteryRead], params: Mapping[int, str | None]
+    ) -> BatteryRead | None:
+        """The first of ``reads`` that ``params`` report, whatever it reads as."""
+        return next((read for read in reads if params.get(read.param) is not None), None)
 
 
 DEFAULT_BATTERY_READS: Final = (BatteryRead(PARAM_BATTERY),)
@@ -1909,7 +1924,7 @@ def battery_reads(product_code: str | None, *, standalone: bool = False) -> tupl
 
 
 def _is_smart_lock(product_code: str) -> bool:
-    model = model_for_serial(product_code.upper())
+    model = model_for_serial(product_code)
     return model is not None and SMART_LOCK_CATEGORY in model.categories
 
 

@@ -304,7 +304,12 @@ lock and on whether it is paired to a station (`devices.model_settings.battery_r
 | the same lock behind a station | what its settings file names (`battery`, [models-schema.md](../reference/models-schema.md#top-level)): 1101, for the T8503 also 6001 after it |
 | a video lock, anywhere | the same |
 
-A 6001 that is no level is not replaced by 1101. A negative value is never a level.
+A 6001 that is no level (0, 255 or empty) is not replaced by 1101. A negative value is never a level.
+
+The lock's own status report (`A1`, [Commands](#commands) step 4) names the level too; one not
+above 0 is none. For a lock no station of the client serves, `EufySecurity.lock_battery` holds
+the newer of that report and the device list's copy (`LockBatteryChanged`). For a lock a
+station serves the library reads the parameters above only.
 
 ## Not covered
 

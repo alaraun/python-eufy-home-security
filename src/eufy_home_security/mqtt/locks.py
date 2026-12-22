@@ -8,8 +8,8 @@ message whose payload carries only ``account_id`` (that user id), ``device_sn`` 
 the eufy app's lock card sends it (declared, eufy app; docs/protocol/mqtt.md § Lock commands). The
 publish has 15 s, the answer 20 s from the broker's acknowledgement. The lock answers in a device
 message on its response topic with the frame encrypted under the key its own ``time`` names, and
-reports its state in a status report the same way, which goes into the lock's one merged reading
-(:class:`~..station.locks.LockStates`).
+reports its state and battery level in a status report the same way, which goes into the lock's
+one merged reading (:class:`~..station.locks.LockStates`).
 The same refusals, waits and confirmation as the station path apply
 (:mod:`~..lock_commands.control`, :mod:`~..station.lock_control`).
 """
@@ -169,6 +169,7 @@ class MqttLocks:
                     )
                 )
             return
+        states.on_battery(serial, report.battery)
         states.on_report(serial, report.state_code, broker=True)
 
     async def async_command(

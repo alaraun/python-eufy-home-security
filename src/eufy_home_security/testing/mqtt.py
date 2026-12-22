@@ -513,7 +513,7 @@ class FakeMqttLock:
     ``received``
     records each command as decrypted: ``(action, seq_num)``. Call :meth:`attach`.
     :meth:`async_report` sends a status report the lock makes by itself (moved by hand or
-    by key).
+    by key). Every status report names the battery level ``battery``.
     """
 
     broker: FakeMqttBroker
@@ -521,6 +521,7 @@ class FakeMqttLock:
     product_code: str
     owner_user_id: str
     state_code: int = 3
+    battery: int = 90
     answer_code: int = 0
     move_to: int | None = None
     report: bool = True
@@ -544,7 +545,7 @@ class FakeMqttLock:
         ``time_value`` (no command asked for it)."""
         self.state_code = state_code
         key = cm2.time_key(self.owner_user_id, time_value)
-        report = bytes([0, 0xA1, 1, 90, 0xA2, 1, state_code])
+        report = bytes([0, 0xA1, 1, self.battery, 0xA2, 1, state_code])
         await self.broker.send(
             response_topic(self.product_code, self.serial),
             self._message(
@@ -682,7 +683,7 @@ class FakeMqttLock:
                 if self.move_to is not None
                 else (4 if action is LockAction.LOCK else 3)
             )
-        report = bytes([self.status_code, 0xA1, 1, 90, 0xA2, 1, self.state_code])
+        report = bytes([self.status_code, 0xA1, 1, self.battery, 0xA2, 1, self.state_code])
         status = message(key, cm2.STATUS_COMMAND, report, time_text)
         if self.report and self.report_first:
             await self.broker.send(topic, status)

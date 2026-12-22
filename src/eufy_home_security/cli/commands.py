@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
     from ..client import EufySecurity
     from ..cloud.api import EufyCloudApi
+    from ..cloud.models import CloudDevice
     from ..devices.model_settings import Setting, Value
     from ..mqtt.account import EufyMqttAccount
     from ..p2p.session.media_stream import LiveStream
@@ -340,8 +341,17 @@ async def cmd_devices(ctx: Context) -> int:
         devices = await eufy.cloud.async_get_devices(
             refresh=True, rescan_regions=ctx.args.rescan_regions
         )
-    print(render.render_devices(devices, show_serials=ctx.show_serials))
+    batteries = await asyncio.to_thread(_lock_batteries, devices)  # reads package data
+    print(render.render_devices(devices, show_serials=ctx.show_serials, batteries=batteries))
     return 0
+
+
+def _lock_batteries(devices: Sequence[CloudDevice]) -> dict[str, int]:
+    """The battery level the device list gives for each lock, by serial."""
+    from ..station.locks import listed_battery  # noqa: PLC0415 - loads the lock ciphers
+
+    levels = {d.device_sn: listed_battery(d) for d in devices}
+    return {serial: battery.level for serial, battery in levels.items() if battery is not None}
 
 
 def mqtt_account(cloud: EufyCloudApi) -> EufyMqttAccount:

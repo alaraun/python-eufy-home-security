@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Never, assert_never, cast
 
 from .._logging import redact, redact_serial
@@ -31,6 +32,7 @@ from ..events import (
     Event,
     GarageDoorChanged,
     GuardModeChanged,
+    LockBatteryChanged,
     LockStateChanged,
     ManagedAlarmChanged,
     MotionActivity,
@@ -117,7 +119,14 @@ def render_discovered(stations: Sequence[DiscoveredStation]) -> str:
     return "\n".join([f"{len(stations)} station(s) answered:", *_table(rows)])
 
 
-def render_devices(devices: Sequence[CloudDevice], *, show_serials: bool) -> str:
+def render_devices(
+    devices: Sequence[CloudDevice],
+    *,
+    show_serials: bool,
+    batteries: Mapping[str, int] = MappingProxyType({}),
+) -> str:
+    """The account's devices under their stations. ``batteries`` gives the level of each lock
+    the list names one for; without any the table has no such column."""
     if not devices:
         return "The account has no devices."
     stations = [d for d in devices if d.is_station]
@@ -143,11 +152,15 @@ def render_devices(devices: Sequence[CloudDevice], *, show_serials: bool) -> str
             str(model.kind) if model else "",
             str(model.evidence.support) if model else "unknown",
             device.region or "",
+            *battery(device),
         )
 
-    rows: list[tuple[str, ...]] = [
-        ("NAME", "CHANNEL", "SERIAL", "MODEL", "KIND", "SUPPORT", "REGION")
-    ]
+    def battery(device: CloudDevice) -> tuple[str, ...]:
+        level = batteries.get(device.device_sn)
+        return () if not batteries else ("",) if level is None else (f"{level}%",)
+
+    header = ("NAME", "CHANNEL", "SERIAL", "MODEL", "KIND", "SUPPORT", "REGION")
+    rows: list[tuple[str, ...]] = [(*header, "BATTERY") if batteries else header]
     for station in stations:
         rows.append(row(station, ""))
         rows.extend(row(child, "└ ") for child in children.get(station.device_sn, []))
@@ -1278,6 +1291,12 @@ def _zoom_line(event: ZoomChanged, show: bool) -> str:
 def _lock_line(event: LockStateChanged, show: bool) -> str:
     via = f"push {event.event_type}" if event.event_type is not None else event.source.value
     return _on_serial(event.device_sn, show, f"lock: {event.state.value} ({via})")
+
+
+@_renders(LockBatteryChanged)
+def _lock_battery_line(event: LockBatteryChanged, show: bool) -> str:
+    text = f"lock battery: {event.level}% ({event.source.value})"
+    return _on_serial(event.device_sn, show, text)
 
 
 @_renders(GarageDoorChanged)

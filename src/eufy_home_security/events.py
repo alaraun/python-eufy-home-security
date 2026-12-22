@@ -1837,6 +1837,25 @@ class LockStateChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class LockBatteryChanged:
+    """The battery level of a lock no station of the client serves differs from the one the
+    client last knew, the first level included (``EufySecurity.lock_battery``).
+
+    Emitted by :class:`~.client.EufySecurity` from the device list's copy (``source``
+    CLOUD) or the lock's own status report over the MQTT broker (LOCK). A repeated level
+    emits nothing, though the reading takes its time. ``level`` is in %, ``observed_at``
+    the reading's time (:class:`~.devices.locks.LockBattery`), ``station_sn`` always None
+    (a station's lock reports its level in ``StationState.devices``).
+    """
+
+    device_sn: str
+    level: int
+    source: LockStateSource
+    station_sn: str | None = None
+    observed_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class GarageDoorChanged:
     """A garage door's state differs from the one the station last knew.
 
@@ -2246,6 +2265,7 @@ type Event = (
     | PresetsChanged
     | ZoomChanged
     | LockStateChanged
+    | LockBatteryChanged
     | GarageDoorChanged
 )
 type EventCallback = Callable[[Event], None]

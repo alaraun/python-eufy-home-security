@@ -31,15 +31,17 @@ from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_ty
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha, PendingInvites
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.lock_routes import LockForm, lock_route
-from .devices.locks import STATE_CODES, LockReading, LockState, LockStateSource
+from .devices.locks import STATE_CODES, LockBattery, LockReading, LockState, LockStateSource
 from .devices.model_settings import (
     Setting,
     bundled_codes,
     bundled_td_version,
     canonical_code,
+    has_battery_level,
     keepalive_window,
     load_device_data,
     reached_on_demand,
+    settings_of,
 )
 from .devices.quick_response import QuickResponse
 from .devices.support import Evidence, Support
@@ -61,6 +63,7 @@ from .events import (
     GuardModeChanged,
     GuardModeOrigin,
     GuardModeTracker,
+    LockBatteryChanged,
     LockStateChanged,
     MqttConnectionChanged,
     PushChanged,
@@ -126,7 +129,7 @@ from .p2p.session.link import LinkHost, StationLink
 from .p2p.transport import ConnectPath, PPPPTransport, Wake
 from .rtc.config import RtcConfig, missing_inputs
 from .station import RemoteStation, Station, station_block_aliases, station_channels
-from .station.locks import ListedLocks, LockStates, is_graded_lock
+from .station.locks import ListedLocks, LockStates, is_graded_lock, kept_battery_param
 from .storage import SessionCache, Store
 
 if TYPE_CHECKING:
@@ -1844,7 +1847,8 @@ class EufySecurity:
         ``account`` (an :class:`~.mqtt.account.EufyMqttAccount` the consumer started for
         this account); None stops. Their status reports from the broker go into each
         lock's one merged reading (its station's, or the client's for a lock no station of
-        this client serves: :class:`~.events.LockStateChanged` with ``station_sn`` None),
+        this client serves: :class:`~.events.LockStateChanged` with ``station_sn`` None, and
+        the battery level a report names, :meth:`lock_battery`),
         which a command reads and waits on; a lock another account of the process serves,
         or one paired to a station the inclusion leaves out, has no reading here, and its
         reports are dropped. Each command reads the
@@ -1931,7 +1935,9 @@ class EufySecurity:
         ]
 
     def _on_kept_lock_state(self, event: Event) -> None:
-        if isinstance(event, LockStateChanged) and event.station_sn in (None, event.device_sn):
+        if isinstance(event, (LockStateChanged, LockBatteryChanged)) and (
+            event.station_sn in (None, event.device_sn)
+        ):
             self._keep_lock_states()
 
     def _keep_lock_states(self) -> None:
@@ -1944,7 +1950,9 @@ class EufySecurity:
         not written. A station's reading that is the list's copy is in its cached entry already. A
         listed device that is no longer such a lock (paired to a built station now, its own
         station's session held, served by another account, or left out by the inclusion, itself or
-        with the station it is paired to) has its kept state dropped. In the store with the next
+        with the station it is paired to) has its kept state dropped. The battery level of each
+        lock of :meth:`_copy_locks` is kept the same way, in the parameter its entry gives the level
+        in (:func:`~.station.locks.kept_battery_param`). In the store with the next
         save (the next fetch, :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
         locks: list[tuple[CloudDevice, LockStates]] = [
             (d, self._listed_locks) for d in self._copy_locks()
@@ -1958,6 +1966,13 @@ class EufySecurity:
         for serial in self.listed_devices:
             if serial not in kept and self.cache.drop_device_params(serial):
                 self._kept_unsaved = True
+        for device in self._copy_locks():
+            battery = self._listed_locks.battery(device.device_sn)
+            param = kept_battery_param(device)
+            if battery is not None and param is not None:
+                level, at = str(battery.level), battery.observed_at
+                if self.cache.set_device_param(device.device_sn, param, level, at):
+                    self._kept_unsaved = True
         for device, states in locks:
             param = states.param_of(device)
             reading = states.taken(device.device_sn)
@@ -2043,11 +2058,7 @@ class EufySecurity:
         if station is not None and (station.is_standalone or device_sn != station.serial):
             device = station.sub_device(device_sn)
             return station, device, station.lock_control(device_sn)
-        listed = self.listed_devices.get(device_sn)
-        if listed is None:
-            raise UnsupportedError(
-                f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
-            )
+        listed = self._require_listed(device_sn)
         from .mqtt.locks import mqtt_lock_control  # noqa: PLC0415 - no aiomqtt needed
 
         control = mqtt_lock_control(listed)
@@ -2071,11 +2082,48 @@ class EufySecurity:
         states = self._lock_states(device_sn)
         if states is not None:
             return states.reading(device_sn)
-        if device_sn in self.listed_devices:  # a built station's own serial, say
-            return None
-        raise UnsupportedError(
-            f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
-        )
+        self._require_listed(device_sn)
+        return None  # a built station's own serial, say
+
+    def lock_battery(self, device_sn: str) -> LockBattery | None:
+        """The battery level of the lock ``device_sn`` no built station of this client serves
+        (:attr:`unserved_devices`), with its source and time: the device list's copy (the
+        cached list's at start) or the level of the lock's own status report over the MQTT
+        broker, whichever is newer. A silent lock keeps its last level; nothing is asked of
+        the lock or the cloud for it. Each change emits
+        :class:`~.events.LockBatteryChanged`.
+
+        None while nothing was reported, for a lock without a level (:meth:`has_battery`
+        False), a device that is no lock, a lock another account serves, and for a device a
+        built station serves (its level is ``StationState.devices[...].battery``). Sync;
+        raises ``UnsupportedError`` for a device not listed.
+        """
+        if self._listed_locks.serves(device_sn):
+            return self._listed_locks.battery(device_sn)
+        self._require_listed(device_sn)
+        return None
+
+    def has_battery(self, device_sn: str) -> bool | None:
+        """Whether the device ``device_sn`` has a battery level, by the rule of
+        :meth:`~.station.Station.has_battery`, whichever station serves it, or none. None
+        for a model without a settings list. Sync; raises ``UnsupportedError`` for a device
+        not listed."""
+        station = self.station_for(device_sn)
+        if station is not None:
+            return station.has_battery(device_sn)
+        code = self._require_listed(device_sn).product_code
+        settings: Iterable[Setting] = ()
+        if code is not None:
+            settings = settings_of(code, standalone=True).values() or self._listed_settings(code)
+        return has_battery_level(device_sn, code, settings)
+
+    def _require_listed(self, device_sn: str) -> CloudDevice:
+        listed = self.listed_devices.get(device_sn)
+        if listed is None:
+            raise UnsupportedError(
+                f"{redact_serial(device_sn)} is not in the device list", device_sn=device_sn
+            )
+        return listed
 
     def lock_control(self, device_sn: str) -> LockControl:
         """Whether this client can lock and unlock ``device_sn``, over which path (its

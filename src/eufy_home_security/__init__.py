@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from .devices.lights import Light, LightBrightness, LightColorTemperature
     from .devices.live_open import LiveRoute
     from .devices.live_view import Lens, LensReport, LensSource, LensView
-    from .devices.locks import LockReading, LockState, LockStateSource
+    from .devices.locks import LockBattery, LockReading, LockState, LockStateSource
     from .devices.model_settings import (
         Setting,
         SettingControl,
@@ -118,6 +118,7 @@ if TYPE_CHECKING:
         GuardModeChanged,
         GuardModeOrigin,
         HistoryRecord,
+        LockBatteryChanged,
         LockStateChanged,
         ManagedAlarmChanged,
         ManagedAlarmEnd,
@@ -358,7 +359,9 @@ _EXPORTS: dict[str, str] = {
     ),
     **dict.fromkeys(("Light", "LightBrightness", "LightColorTemperature"), "devices.lights"),
     "MiniBaseChime": "devices.chimes",
-    **dict.fromkeys(("LockReading", "LockState", "LockStateSource"), "devices.locks"),
+    **dict.fromkeys(
+        ("LockBattery", "LockReading", "LockState", "LockStateSource"), "devices.locks"
+    ),
     **dict.fromkeys(
         (
             "Setting",
@@ -458,6 +461,7 @@ _EXPORTS: dict[str, str] = {
             "GuardModeChanged",
             "GuardModeOrigin",
             "HistoryRecord",
+            "LockBatteryChanged",
             "LockStateChanged",
             "ManagedAlarmChanged",
             "ManagedAlarmEnd",
@@ -780,6 +784,8 @@ __all__ = [
     "LiveRoute",
     "LiveStream",
     "LiveStreamLimitError",
+    "LockBattery",
+    "LockBatteryChanged",
     "LockNotMovedError",
     "LockReading",
     "LockReplyMismatchError",
