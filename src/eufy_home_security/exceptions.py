@@ -423,13 +423,13 @@ class KeyRejectedCause(StrEnum):
     """The reply's ECIES tag check fails under the named cipher's key, and an ECC key the
     client holds (any station's cache) under another cipher id
     (:attr:`KeyRejectedError.matching_cipher_id`) passes it. The session does not switch
-    to that key."""
+    to that key by itself (:meth:`~.client.EufySecurity.async_enable_key_override`)."""
     EARLIER_KEY_COPY = "earlier_key_copy"
     """The reply's ECIES tag check fails under the re-fetched key of the named cipher, and
     an earlier copy of the same cipher's key the client holds (another station's cache)
     passes it: eufy serves a new key for that cipher and the station still wraps to the
     earlier one. ``matching_cipher_id`` equals ``cipher_id``. The session does not switch
-    to that key."""
+    to that key by itself, as above."""
     UNWRAP_FAILED = "unwrap_failed"
     """Any other failure to unwrap the session key: an RSA reply, an ECIES reply whose
     blob does not decode, or one that passes the tag check but carries no 32-byte key."""
@@ -464,6 +464,43 @@ class KeyRejectedError(HandshakeError):
         self.cipher_id = cipher_id
         self.matching_cipher_id = matching_cipher_id
         self.other_keys_tried = other_keys_tried
+
+
+class KeyOverrideRefusal(StrEnum):
+    """Why no key override was stored (:attr:`KeyOverrideError.reason`)."""
+
+    NO_REJECTED_REPLY = "no_rejected_reply"
+    """The client holds no reply of this station that its named key failed: the station did
+    not answer since the client started, is not one this client serves over P2P, or
+    failed for another reason."""
+    NOT_ECIES = "not_ecies"
+    """The station answers with the legacy RSA handshake, whose reply has no tag a key can
+    be checked against."""
+    NAMED_KEY_WORKS = "named_key_works"
+    """The key of the cipher the station names works: the station connected with it since,
+    or it opens the rejected reply, as held or, when no held key of the owner does, as eufy
+    serves it. Nothing to override;
+    :meth:`~.client.EufySecurity.async_reset_key_refresh` lets the station fetch it."""
+    NO_MATCHING_KEY = "no_matching_key"
+    """No key of the station's owner opens the reply, the whole cipher table included."""
+
+
+class KeyOverrideError(EufySecurityError):
+    """:meth:`~.client.EufySecurity.async_enable_key_override` stored no override;
+    ``reason`` says why. ``cipher_id`` is the cipher the station named, None without a
+    rejected reply."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: KeyOverrideRefusal,
+        cipher_id: int | None = None,
+        device_sn: str | None = None,
+    ) -> None:
+        super().__init__(message, device_sn=device_sn)
+        self.reason = reason
+        self.cipher_id = cipher_id
 
 
 class CipherUnusableError(HandshakeError):

@@ -507,6 +507,19 @@ class FakeCloud:
         merged = {p["param_type"]: p["param_value"] for p in entry.get("params", [])}
         entry["params"] = _param_list({**merged, **params})
 
+    def misfile_key(self, station: FakeStation, cipher_id: int) -> None:
+        """Have the cloud hold ``station``'s own ECC key under ``cipher_id`` only and another
+        key under the id the station names, so its handshake is rejected until
+        :meth:`~..client.EufySecurity.async_enable_key_override`. The cloud holds no other
+        cipher for it but those in ``cipher_records``, and :func:`warm_store` caches none."""
+        if cipher_id == station.cipher_id:
+            raise ValueError("the station names that cipher itself")
+        self.cipher_keys.pop(station.serial, None)
+        self.cipher_records[station.cipher_id] = {
+            "ecc_private_key": FakeStation().ecc_private_key_hex
+        }
+        self.cipher_records[cipher_id] = {"ecc_private_key": station.ecc_private_key_hex}
+
     def make_api(
         self,
         session: HttpSession,
