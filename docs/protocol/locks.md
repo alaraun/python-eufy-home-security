@@ -81,8 +81,11 @@ or parameter picks between them, and the library ports both.
   part only without one). An absent `short_user_id` is sent as each form sends it: 1940 as
   an empty `A5` entry, 1961 by leaving the field out; 1930 needs its 2 bytes. 1961 leaves an
   absent `admin_user_id` out too.
-- **Result**: an answer code 0 is accepted (the state change follows), anything else is
-  refused; the 1940 answer also names "already unlocked" (48) and "already locked" (49).
+- **Result**: an answer code 0 is accepted (the state change follows). The lock's answer can
+  also say it already is there: "already unlocked" is 48 and "already locked" 49 on the 1940
+  form (P2P and MQTT), 0x50 and 0x51 on the 1930 form (declared, eufy app; no lock seen to
+  send them). The 1961 form has no such answer known to the library. Any other code is
+  refused.
   A well-formed answer for another lock, another command or another time value (both
   times positive as signed 32-bit hex, as the app reads them, and different) raises
   `LockReplyMismatchError` (the caller keeps waiting); anything that does not decode raises
@@ -205,46 +208,65 @@ acknowledgement alone never counts. In order:
    claim, with its station or by itself, [mqtt.md](mqtt.md#which-devices)) raises
    `ServedByOtherAccountError` (an `UnsupportedError`) before any other check. A lock
    paired to a station the client's inclusion leaves out is writable on neither path and
-   raises `UnsupportedError` (`its station is left out by the inclusion`). A lock
-   whose reading already is the asked state returns it at once and sends nothing (the
-   app's lock card offers lock only for a lock it shows open, unlock otherwise), unless
-   that reading is a push that may be older than the lock's last report (another state,
-   dated no later, on another clock): then the command is sent.
-   The reading is the lock's one merged reading of every source (its station's reports,
-   pushes, its status reports over the station or MQTT; the newest report wins,
-   [events.md](events.md#lock-pushes-declared-app)) on both paths, never the MQTT reports
-   alone. An unknown or offline reading refuses nothing.
+   raises `UnsupportedError` (`its station is left out by the inclusion`). The lock's
+   reading decides nothing here: it can be old whatever its source (a door opened by hand
+   while the station was offline, a cloud copy, a late push), so the command is sent also
+   when the reading already is the asked state, unknown or offline.
 2. **The station's result** (P2P): a non-zero code raises `CommandRejectedError(code)`,
    except -151 (sequence number refused) on the 1940 and 1930 forms, where the wait for the
    lock's answer goes on, as in the app. On the 1961 form the station's result is the
    lock's answer: any non-zero code refuses, -151 included. Over MQTT the broker's
    acknowledgement takes its place (15 s; [mqtt.md](mqtt.md#lock-commands)).
 3. **The lock's answer** (1940 and 1930: a through-data notify `{"cmd": 1940|1930,
-   "payload": {"dev_sn": ..., ...}}`; over MQTT a device message on the response topic): an
-   answer to another request (another time value) is skipped; a non-zero answer code (48/49:
-   already unlocked/locked, or another) raises `CommandRejectedError(code)`. A -151 followed
-   by neither an answer nor a resend within the wait raises `CommandRejectedError(-151)`.
+   "payload": {"dev_sn": ..., ...}}`; over MQTT a device message on the response topic):
+   an answer to another request (another time value) is skipped. "Already locked" to a
+   lock command, or "already unlocked" to an unlock (the codes above), is the lock's own
+   word on its state: the reading takes it (`source` `lock`) and the call returns at
+   once. Any other non-zero code, the "already" code of the other state included, raises
+   `CommandRejectedError(code)` and leaves the reading as it was. A -151 followed by
+   neither an answer nor a resend within the wait raises `CommandRejectedError(-151)`.
 4. **The state**: the asked state from any source (the lock's status report, `0x4A` in the
-   1940 through data: a code byte, then `A1` the battery level and `A2` the lock-state code,
-   a missing entry read as 0 as the app reads it; a parameter dump or notify; a push)
-   taken after the send returns it, also when it comes before the lock's answer; `jammed`
-   or `intermediate` raises `LockNotMovedError` (`err.state`); a status report with a
-   non-zero code raises `CommandRejectedError`; another state keeps the wait, so a stale
-   dump does not end it. Nor does an unsettled push: one of another state than the lock's
-   last status or parameter report, dated no later than it (on another clock its order
-   against that report is unknown, [events.md](events.md#lock-pushes-declared-app)); the
-   next report taken or a push dated after it does. This rule and the last are the
-   library's: the app ends on the first status report with code 0, whatever state it
-   names.
+   1940 through data: a code byte, then `A1` the battery level and `A2` the lock-state
+   code, a missing entry read as 0 as the app reads it; a parameter dump or notify; a push)
+   taken after the send returns it, also when it comes before the lock's answer, or when
+   the station's result never comes (the connection lost, the wait for it run out);
+   `jammed` or `intermediate` raises `LockNotMovedError` (`err.state`); a status report
+   with a non-zero code raises `CommandRejectedError`; another state keeps the wait, so a
+   stale dump does not end it. Nor does an unsettled push: one of another state than the
+   lock's last status or parameter report, dated no later than it (on another clock its
+   order against that report is unknown, [events.md](events.md#lock-pushes-declared-app));
+   the next report taken or a push dated after it does. Nor does a report from before the
+   send, which tells nothing about the command, whatever state it names: a push dated
+   before it (delivered late, or by a clock that runs behind), the device list's copy
+   unless the cloud dates it after the send, a dump or notify that came in before the send,
+   a dump that only repeats the value the station had reported on the current connection by
+   then (without such a value the first dump after the send is news, whatever it repeats
+   from an earlier connection). Such a push still becomes the lock's reading, which step 5
+   may use. The send is the moment the command goes out, after any wait behind a parameter
+   read or for the broker connection. These rules are the library's: the app ends on the
+   first status report with code 0, whatever state it names.
+5. **An accepted command and no report.** Whether a lock that already is in the asked
+   state reports it again after it accepted a command is not known. So when the lock
+   accepted the command and the whole 30 s passed without a report that ends the wait,
+   the call returns the asked state if the lock's last report was that state and came in a
+   push, or from the station or the lock itself on the connection that is up now: a lock
+   that had moved would have reported it. It raises `DeviceTimeoutError` instead when that
+   is not certain enough: the last report is another state or there is none; it is the
+   device list's copy (the cached list's after a restart too), or came over an earlier
+   connection to the station or the broker; another state came during the wait, also from a
+   device list's copy older than the command; the last report is a push of unknown order
+   (step 4) or dates from before a command for another state that ended unconfirmed; the
+   call's `timeout` cut the 30 s; or the connection to the station or the broker was
+   lost meanwhile, so a report could have been missed. A lock that never answers
+   and reports nothing is always a `DeviceTimeoutError`, whatever its reading. This rule is
+   the library's.
 
 From the lock's accepting answer until a report ends the wait, the lock reads `locking` or
 `unlocking` (`LockStateSource.COMMAND`). A call that fails after that (a timeout, a lost
 connection) or is cancelled leaves it so until the lock's next report taken, at most
 `LOCK_CONFIRM_TIMEOUT` (30 s) after the answer; a refusing status report ends it at once.
-While it lasts the next command is sent whatever the last report says, since the reading is
-never an asked state. When it ends the lock reads its last report again; a lock with
-nothing reported before it reads `unknown` (`LockStateSource.COMMAND`), the state its
-`LockStateChanged` names.
+When it ends the lock reads its last report again; a lock with nothing reported before it
+reads `unknown` (`LockStateSource.COMMAND`), the state its `LockStateChanged` names.
 
 The waits are the app's: 20 s for the lock's answer (over MQTT counted from the broker's
 acknowledgement, which has 15 s), then 30 s for its state. A `timeout` caps the whole

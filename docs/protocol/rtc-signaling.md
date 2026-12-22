@@ -804,9 +804,9 @@ supervisor) is the same as over P2P; only the link differs:
   `p2p_ping_timeout` (60 s on the T8174, T8180, T8532 and T85M1), else 300 s, the app's
   default. The link of any other product it lets drop after the command **[app]**. A
   station the library holds (the T9000, T8N00, T7000, T8040 and a mains T8404) keeps its
-  link up and the session reconnects by itself. A battery camera or doorbell on its own
-  (by the rule of a P2P station: `reached_on_demand`, `Station.connects_on_demand`) and a
-  lock on its own (the T8532 and T85M1) are reached on demand: the link comes up for an
+  link up and the session reconnects by itself. A battery camera, doorbell or lock on
+  its own (the T8532 and T85M1 among them) is reached on demand, by the rule of a P2P
+  station (`reached_on_demand`, `Station.connects_on_demand`): the link comes up for an
   operation and closes after the model's window idle
   (`devices.model_settings.keepalive_window`); on a product off the keep-alive list (the
   T8170, T8215, T8223 and T8224) it closes at the session's first idle check after the

@@ -723,17 +723,18 @@ Other lock pushes (low battery, a door left open, tamper) set no state. A lock's
 report (over its station after a lock command, or over the MQTT broker,
 [mqtt.md](mqtt.md#lock-commands)) sets it with `source` `lock`
 ([locks.md](locks.md#commands)). Between them the lock state comes from its lock-state
-parameter (1912 behind a station, 6000 for a lock that is its own station; the `lock`
-block of its settings file), from a dump, a parameter notify or the device list's copy. A
-lock no station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a
-station this client does not run) has the same reading, kept by the client from the
-device list's copy, its pushes and its MQTT status reports. The cached device list keeps
-its last reading taken as that copy (the eufy app writes each status into its record), and
-the client fetches the list once at start (beside the stations' start) when no list was
-fetched in this run, then on the cloud-state interval. Whether such a lock's broker
-connection is up arrives as `MqttConnectionChanged` ([mqtt.md](mqtt.md#the-client)).
-Every source feeds one reading per lock, and the newest report wins, with the guard mode's
-bounds:
+parameter (1912 behind a station, 6000 for a lock that is its own station; the `lock` block
+of its settings file), from a dump, a parameter notify or the device list's copy. A lock no
+station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a station this
+client does not run) has the same reading, kept by the client from the device list's copy,
+its pushes and its MQTT status reports. The cached device list keeps its newest reading as
+that copy, by the reading's own time (a time ahead of the client's clock holds no later
+reading back; the eufy app writes each status into its record), as it keeps that of a lock
+that is its own station reached on demand, and the client fetches the list once at start
+(beside the stations' start) when no list was fetched in this run, then on the cloud-state
+interval. Whether such a lock's broker connection is up arrives as `MqttConnectionChanged`
+([mqtt.md](mqtt.md#the-client)). Every source feeds one reading per lock, and the newest
+report wins, with the guard mode's bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older
@@ -741,18 +742,22 @@ bounds:
   MQTT, the cloud's upload time of its copy). A push of another state than that last
   report, dated no later than it, is taken, but the two clocks leave their order unknown:
   until a report that settles it (a later push, a push of the report's state, the lock's
-  own report, a parameter report taken), a lock command is sent whatever the reading says
-  and such a push does not end a command's wait for its state
-  ([locks.md](locks.md#commands));
+  own report, a parameter report taken), such a push neither ends a command's wait for its
+  state nor stands for a report the lock did not send. A push dated before a command was
+  sent does not end that command's wait either ([locks.md](locks.md#commands));
 - the lock's own status report (dated by its arrival) is always taken, and its code
   becomes the lock's last value;
-- a parameter report is taken when its value differs from the lock's last value, and also
-  when it repeats the value but dates from after the push or status report the state came
-  from: a dump taken after a push replaces it. A push-only state (`jammed`) therefore lasts
-  until the next such report. A changed value from the device list's copy dated more than
-  30 s before the lock's reading is about an earlier state and is dropped; a copy without
-  an upload time never replaces a dated reading (it is taken only while every reading the
-  lock has is undated).
+- a parameter report is taken when its value differs from the lock's last value and it
+  arrived after the lock's last status report, and also when it repeats the value but dates
+  from after the push or status report the state came from (a dump taken after a push
+  replaces it), or comes from the station while the state is the device list's copy. A
+  push-only state (`jammed`) therefore lasts until the next such report. A changed value
+  from the device list's copy dated more than 30 s before the lock's reading is about an
+  earlier state and is dropped; a copy without an upload time never replaces a dated
+  reading (it is taken only while every reading the lock has is undated). While a lock
+  command is out, a copy undated or dated before its send, a dump or notify that came in
+  before the send, or a dump that repeats the value the station had reported on the current
+  connection by then, does not end its wait, nor the `locking` or `unlocking` it left.
 
 ## De-duplication across channels
 

@@ -693,11 +693,13 @@ class SessionCache:
     ) -> bool:
         """Keep one parameter of the cached entry of ``device_sn`` (``param_type``, ``param_value``
         and ``update_time`` only), replacing the one of that id it keeps: the client's newest
-        reading of a value the cached entry does not carry otherwise (a lock no station serves, its
-        lock state). :meth:`cached_devices` reads it as one of the entry's ``params``; a fetched
-        list (:meth:`set_devices`) keeps it while the device is listed, replaced by the list's own
-        when that is at least as new. Returns whether it changed anything: False also without a
-        cached entry for ``device_sn``."""
+        reading of a value the cached entry does not carry as new (the state of a lock no station
+        serves, or of one that is its own station reached on demand). :meth:`cached_devices` reads
+        it as one of the entry's ``params``; a fetched list (:meth:`set_devices`) keeps it while
+        the device is listed, replaced by the list's own when that is at least as new. Returns
+        whether it changed anything: False also without a cached entry for ``device_sn``, and
+        when the entry carries that parameter with a later time than ``updated_at`` that is
+        not in the future (a push is dated by another clock, which can run ahead)."""
         entries = self._doc.get("devices")
         listed = entries if isinstance(entries, list) else []
         entry = next(
@@ -710,6 +712,16 @@ class SessionCache:
             param["update_time"] = updated_at
         kept = [p for p in entry.get(KEPT_PARAMS_KEY) or () if isinstance(p, dict)]
         if param in kept:
+            return False
+        carried = (
+            _epoch_or_none(p.get("update_time"))
+            for p in _with_kept_params(entry).get("params") or ()
+            if isinstance(p, dict) and p.get("param_type") == param_id
+        )
+        now = time.time()  # a time ahead of this clock orders nothing
+        if updated_at is not None and any(
+            at is not None and updated_at < at <= now for at in carried
+        ):
             return False
         entry[KEPT_PARAMS_KEY] = [p for p in kept if p.get("param_type") != param_id] + [param]
         return True

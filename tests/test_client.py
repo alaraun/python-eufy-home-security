@@ -71,6 +71,7 @@ from eufy_home_security.exceptions import (
     CloudApiError,
     CloudError,
     CommunicationError,
+    DeviceTimeoutError,
     EmptyResponseError,
     EufySecurityError,
     GuestAccessError,
@@ -141,6 +142,7 @@ from eufy_home_security.testing.cloud import (
     station_device,
     thing_description,
 )
+from eufy_home_security.testing.locks import FakeLock
 from tests.p2p.test_transport import _PunchToServer
 
 OTHER_STATION_SN = "T8030P2000054321"
@@ -1205,6 +1207,205 @@ async def test_a_locks_first_kept_state_is_in_the_store_after_the_fetch(fetch: s
         assert entry["kept_params"] == [lock_state_param("4", 1_700_000_000.0)]
     finally:
         await eufy.async_close()
+
+
+OWN_LOCK_SN = "T85M0P0000000000"  # a battery lock that is its own station
+
+
+async def lock_after_a_restart(
+    cloud: FakeCloud, store: MemoryStore, *, fetch: bool = False
+) -> tuple[LockState, float | None] | None:
+    """What a new client on ``store`` reads for :data:`OWN_LOCK_SN` from the cached list, or
+    (``fetch``) after the list is fetched as at start."""
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud, store=store)
+        try:
+            await eufy.async_discover()
+            assert OWN_LOCK_SN in eufy.stations
+            if fetch:
+                await eufy.async_refresh_cloud_state()
+            reading = eufy.lock_state(OWN_LOCK_SN)
+        finally:
+            await eufy.async_close()
+    return None if reading is None else (reading.state, reading.observed_at)
+
+
+async def test_a_lock_on_its_own_reads_its_last_reading_after_a_restart() -> None:
+    """A battery lock that is its own station keeps its last reading (a push here) in the
+    cached device list, as a lock no station serves does: a restart, and the list fetched at
+    start while the cloud's copy is older, read it; a newer copy replaces it."""
+    device = standalone_device(OWN_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[device])
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    push = unlock_push(OWN_LOCK_SN, station_sn=OWN_LOCK_SN)
+    assert push.event_time_ms is not None
+    pushed = push.event_time_ms / 1000
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud, store=store)
+        await eufy.async_discover()
+        eufy._on_push(push)
+        await eufy.async_close()
+    assert await lock_after_a_restart(cloud, store) == (LockState.UNLOCKED, pushed)
+    assert await lock_after_a_restart(cloud, store, fetch=True) == (LockState.UNLOCKED, pushed)
+    device["params"] = [lock_state_param("4", pushed + 1)]
+    assert await lock_after_a_restart(cloud, store, fetch=True) == (LockState.LOCKED, pushed + 1)
+    assert await lock_after_a_restart(cloud, store) == (LockState.LOCKED, pushed + 1)
+
+
+@pytest.mark.parametrize("sn", [OWN_LOCK_SN, WIFI_LOCK_SN], ids=["own-station", "station-less"])
+async def test_a_locks_reading_is_not_kept_over_a_newer_cached_copy(sn: str) -> None:
+    """A list fetched into the cache without being applied (the session probe) carries a newer
+    lock state: another lock's report does not put this lock's older reading back over it."""
+    other = wifi_lock("T85L0P2000000009", params=[lock_state_param("4", 1_700_000_000.0)])
+    make = standalone_device if sn == OWN_LOCK_SN else wifi_lock
+    device = make(sn, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(devices=[device, other])
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud, store=MemoryStore())
+        try:
+            await eufy.async_discover(refresh=True)
+            pushed_ms = int(time.time() * 1000) - 60_000
+            push = unlock_push(sn, station_sn=sn if sn == OWN_LOCK_SN else None)
+            eufy._on_push(replace(push, event_time_ms=pushed_ms))
+            newer = lock_state_param("4", pushed_ms / 1000 + 1)
+            device["params"] = [newer]
+            await eufy.async_probe_cloud_session()
+            eufy._on_push(unlock_push("T85L0P2000000009"))
+            entries = eufy.cache.cached_devices() or []
+        finally:
+            await eufy.async_close()
+    assert next(e for e in entries if e["device_sn"] == sn)["params"] == [newer]
+
+
+@pytest.mark.parametrize("sn", [OWN_LOCK_SN, WIFI_LOCK_SN], ids=["own-station", "station-less"])
+async def test_a_locks_own_report_is_kept_over_a_push_dated_ahead(sn: str) -> None:
+    """A push is dated by another clock: one dated ahead of this host's does not keep the
+    lock's own later report out of the cached list."""
+    device = (standalone_device if sn == OWN_LOCK_SN else wifi_lock)(
+        sn, params=[lock_state_param("4", 1_700_000_000.0)]
+    )
+    push = unlock_push(sn, station_sn=sn if sn == OWN_LOCK_SN else None)
+    ahead = replace(push, event_time_ms=int(time.time() * 1000) + 60_000)
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]), store=MemoryStore())
+        try:
+            await eufy.async_discover(refresh=True)
+            eufy._on_push(ahead)
+            states = eufy._lock_states(sn)
+            assert states is not None
+            states.on_report(sn, 4)
+            (entry,) = eufy.cache.cached_devices() or []
+        finally:
+            await eufy.async_close()
+    assert [p["param_value"] for p in entry["params"] if p["param_type"] == 6000] == ["4"]
+
+
+async def test_a_lock_on_its_own_keeps_the_state_a_wake_read() -> None:
+    """The state read from the lock itself (``async_update(wake=True)``) is kept over a restart."""
+    fake = FakeStation(
+        serial=OWN_LOCK_SN, receipt_len=STANDALONE_RECEIPT_LEN, params={0: {6000: "3"}}
+    )
+    device = standalone_device(OWN_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    cloud = FakeCloud(
+        devices=[device],
+        owner_ids={OWN_LOCK_SN: fake.account_id},
+        cipher_keys={OWN_LOCK_SN: fake.ecc_private_key_hex},
+    )
+    store = MemoryStore()
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud, store=store)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {OWN_LOCK_SN: "127.0.0.1"}
+            try:
+                await eufy.async_discover(refresh=True)
+                await eufy.stations[OWN_LOCK_SN].async_update(wake=True)
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+    restarted = await lock_after_a_restart(cloud, store)
+    assert restarted is not None
+    assert restarted[0] is LockState.UNLOCKED
+
+
+async def test_an_undated_copy_of_a_lock_on_its_own_is_not_kept_as_a_reading() -> None:
+    """The device list's copy of the lock state is in the cached entry already: one without a
+    time is not kept with the time it was read, so the next list's copy replaces it."""
+    undated = {"param_type": 6000, "param_value": "4"}
+    device = standalone_device(OWN_LOCK_SN, params=[undated])
+    cloud = FakeCloud(devices=[device])
+    store = MemoryStore()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, cloud, store=store)
+        await eufy.async_discover(refresh=True)
+        await eufy.async_refresh_cloud_state()
+        device["params"] = [undated | {"param_value": "3"}]
+        await eufy.async_probe_cloud_session()
+        await eufy.async_close()
+    restarted = await lock_after_a_restart(cloud, store)
+    assert restarted is not None
+    assert restarted[0] is LockState.UNLOCKED
+
+
+async def test_a_held_lock_on_its_own_keeps_no_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lock whose session is held reads its state from the lock at start: the cached list
+    keeps no reading of it."""
+    monkeypatch.setattr(client_module, "reached_on_demand", lambda *_: False)
+    device = standalone_device(OWN_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+    store = MemoryStore()
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[device]), store=store)
+        (station,) = await eufy.async_discover(refresh=True)
+        assert not station.connects_on_demand
+        eufy._on_push(unlock_push(OWN_LOCK_SN, station_sn=OWN_LOCK_SN))
+        reading = eufy.lock_state(OWN_LOCK_SN)
+        assert reading is not None
+        assert reading.state is LockState.UNLOCKED
+        await eufy.async_close()
+    assert store.data is not None
+    (entry,) = store.data["devices"]
+    assert "kept_params" not in entry
+
+
+async def test_a_lock_on_its_own_that_another_account_takes_over_loses_its_kept_state() -> None:
+    """The shared account keeps the reading of a lock whose station it serves; once the
+    owner's account serves the station, its next discovery drops it, also while its own
+    station is still built."""
+    claims = StationClaims(lambda _account: None)
+    member_store = MemoryStore()
+
+    def cloud(user_id: str) -> FakeCloud:
+        device = standalone_device(OWN_LOCK_SN, params=[lock_state_param("4", 1_700_000_000.0)])
+        return FakeCloud(
+            devices=[device], owner_ids={OWN_LOCK_SN: SYNTHETIC.account_id}, user_id=user_id
+        )
+
+    def kept() -> object:
+        assert member_store.data is not None
+        (entry,) = member_store.data["devices"]
+        return entry.get("kept_params")
+
+    async with aiohttp.ClientSession() as http:
+        owner = account(http, cloud(SYNTHETIC.account_id), claims=claims, store=MemoryStore())
+        member = account(
+            http, cloud(MEMBER_ID), email=MEMBER_EMAIL, claims=claims, store=member_store
+        )
+        try:
+            await member.async_discover(refresh=True)
+            member._on_push(unlock_push(OWN_LOCK_SN, station_sn=OWN_LOCK_SN))
+            await member.async_discover(refresh=True)
+            assert kept()
+            await owner.async_discover(refresh=True)
+            await member.async_discover(refresh=True)
+            assert OWN_LOCK_SN in member.stations
+            assert [d.device_sn for d in member.stations_served_elsewhere] == [OWN_LOCK_SN]
+            assert kept() is None
+        finally:
+            await member.async_close()
+            await owner.async_close()
+    assert kept() is None
 
 
 async def test_a_station_and_a_lock_needing_a_start_fetch_share_one() -> None:
@@ -3628,6 +3829,9 @@ async def test_a_mains_station_only_its_servers_reach_is_offered_as_local(
 DECLARED_BATTERY_SN = "T81A0P2000012345"
 """A standalone camera off the app's on-demand list whose settings declare the battery
 device flag."""
+LOCK_SN = "T85M0P2000012345"
+"""A standalone lock off the list whose settings declare the battery device flag."""
+LOCK_DID = "EUPRAMA-654323-ABCDE"
 HELD_SN = "T8203P2000012345"
 """A standalone doorbell off the list whose settings do not declare the flag: held."""
 
@@ -3636,14 +3840,15 @@ HELD_SN = "T8203P2000012345"
 async def test_a_station_whose_settings_declare_the_battery_flag_is_not_probed_through_its_servers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The setup probe and the choice follow the stations' on-demand rule: a camera off
-    the app's list whose settings declare the battery device flag is not woken; a doorbell
-    without the flag is probed."""
+    """The setup probe and the choice follow the stations' on-demand rule: a camera and a
+    lock off the app's list whose settings declare the battery device flag are not woken; a
+    doorbell without the flag is probed."""
     _lan_answers(monkeypatch)
     punches = Punches(monkeypatch)
     cloud = FakeCloud(
         devices=[
             station_device(DECLARED_BATTERY_SN, did=BATTERY_DID, name="Wall light"),
+            station_device(LOCK_SN, did=LOCK_DID, name="Front door"),
             station_device(HELD_SN, did=OTHER_DID, name="Doorbell"),
         ]
     )
@@ -3652,8 +3857,9 @@ async def test_a_station_whose_settings_declare_the_battery_flag_is_not_probed_t
         choices = {c.serial: c for c in await eufy.async_station_choices()}
         await eufy.async_close()
 
-    battery, held = choices[DECLARED_BATTERY_SN], choices[HELD_SN]
-    assert (battery.connects_on_demand, battery.rendezvous) == (True, None)
+    held = choices[HELD_SN]
+    for battery in (choices[DECLARED_BATTERY_SN], choices[LOCK_SN]):
+        assert (battery.connects_on_demand, battery.rendezvous) == (True, None)
     assert (held.connects_on_demand, held.rendezvous) == (False, False)
     assert punches.probed == [OTHER_DID]
     assert _dsk_calls(cloud) == [f"dsk:{redact_serial(HELD_SN)}"]
@@ -4718,12 +4924,54 @@ async def test_on_demand_station_discover_and_start(sn: str) -> None:
             fake.stop()
 
 
+async def test_a_standalone_battery_lock_keeps_its_state_without_a_session() -> None:
+    """A lock off the app's on-demand list that is its own station: its state is the device
+    list's copy, a push changes it, a poll reads it, and nothing connects to the lock."""
+    sn = "T85M0P0000000000"
+    device = standalone_device(
+        sn,
+        device_type=299,
+        params=[
+            {"param_type": 6000, "param_value": "4", "update_time": 1600000000.0},
+            {"param_type": 1101, "param_value": "87", "update_time": 1600000000.0},
+        ],
+    )
+    fake = FakeStation(serial=sn, receipt_len=STANDALONE_RECEIPT_LEN, params={299: {6000: "3"}})
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, FakeCloud(devices=[device]))
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            (station,) = await eufy.async_discover()
+            try:
+                await eufy.async_start(p2p=True, push=False)
+                reading = eufy.lock_state(sn)
+                assert reading is not None
+                assert (reading.state, reading.source) == (
+                    LockState.LOCKED,
+                    LockStateSource.CLOUD,
+                )
+                eufy._on_push(unlock_push(sn, station_sn=sn))
+                state = await station.async_update()
+                assert state.devices[0].battery == 87
+                pushed = eufy.lock_state(sn)
+                assert pushed is not None
+                assert pushed.state is LockState.UNLOCKED
+                assert fake.conn_inits == 0
+            finally:
+                await eufy.async_close()
+    finally:
+        fake.stop()
+
+
 @pytest.mark.parametrize(
     ("sn", "on_demand", "battery"),
     [
         ("T8170P0000000000", True, True),  # on the app's list
         ("T8153P0000000000", True, None),  # on the app's list, no settings
         ("T81A0P0000000000", True, True),  # off the list, the battery device flag
+        ("T8530P0000000000", True, True),  # a lock off the list, the battery device flag
         ("T84A1P0000000000", False, False),  # wired wall light: the flag declared False
         ("T8203P0000000000", False, True),  # a doorbell listing a battery, without the flag
         ("T8191P0000000000", False, None),  # a camera without settings: unknown
@@ -6863,8 +7111,8 @@ async def test_a_webrtc_only_station_is_reached_on_demand_as_a_p2p_station_is(
     monkeypatch: pytest.MonkeyPatch, sn: str, on_demand: bool, idle_close: float | None
 ) -> None:
     """A standalone device the eufy app reaches only over WebRTC is reached on demand by
-    the rule a P2P station is (the battery-device flag, the app's list) or as a lock, and
-    its link closes after the model's keep-alive window (none off the app's list)."""
+    the rule a P2P station is (the battery-device flag, the app's list), and its link
+    closes after the model's keep-alive window (none off the app's list)."""
     monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
     async with aiohttp.ClientSession() as http:
         eufy = account(http, FakeCloud(devices=[station_device(sn) | RTC_INPUTS]), rtc=True)
@@ -7186,4 +7434,47 @@ async def test_paired_motion_activity_from_device_list(refresh: str) -> None:
         assert fake.history_queries == []
     finally:
         await eufy.async_close()
+        fake.stop()
+
+
+async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> None:
+    """A device list fetched while a taken command waits for the lock carries the asked state
+    from before the command: it does not confirm it, and the command times out."""
+    sn = "T8530P2000000001"
+    member = {
+        "admin_user_id": SYNTHETIC.account_id,
+        "member_type": 2,
+        "member_user_id": SYNTHETIC.account_id,
+        "short_user_id": "0001",
+    }
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    locked = {"param_type": 6000, "param_value": "4", "update_time": 1600000000.0}
+    device = standalone_device(sn, params=[battery], member=member)
+    fake = FakeStation(serial=sn, receipt_len=STANDALONE_RECEIPT_LEN, params={0: {1101: "80"}})
+    fake.locks[0] = FakeLock(serial=sn, channel=0, state_param=6000, report=False)
+    cloud = FakeCloud(
+        devices=[device],
+        owner_ids={sn: fake.account_id},
+        cipher_keys={sn: fake.ecc_private_key_hex},
+    )
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            try:
+                command = asyncio.create_task(eufy.async_lock(sn, timeout=1.5))
+                async with asyncio.timeout(1):
+                    while (reading := eufy.lock_state(sn)) is None:
+                        await asyncio.sleep(0.01)
+                assert reading.state is LockState.LOCKING
+                device["params"] = [battery, locked]
+                await eufy.async_refresh_cloud_state()
+                with pytest.raises(DeviceTimeoutError, match="locked state"):
+                    await command
+            finally:
+                await eufy.async_close()
+    finally:
         fake.stop()

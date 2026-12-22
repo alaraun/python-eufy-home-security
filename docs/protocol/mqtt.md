@@ -43,9 +43,9 @@ routes over MQTT when it is not behind a station (the T8531, T8532, T85M0, T85M1
 T85V0, [locks.md](locks.md#routes)) keeps that route on its own whatever reaches its own
 station, as the eufy app sends its lock and unlock: P2P, or from the T8532's and T85M1's
 firmware 2.0.0.0 the eufy app's WebRTC path, which the library takes with the `rtc`
-opt-in, reached on demand. Its built station keeps its state; its commands go over the
-broker. A lock of the MQTT row whose own station the library skips for its link
-(`rtc_unavailable` or `webrtc_only` without the WebRTC link, `bad_did`) is in
+opt-in; either link is reached on demand. Its built station keeps its state; its commands
+go over the broker. A lock of the MQTT row whose own station the library skips for its
+link (`rtc_unavailable` or `webrtc_only` without the WebRTC link, `bad_did`) is in
 `skipped_devices`, so no station is built for it, yet its lock is served over MQTT as for
 a Wi-Fi lock (`served_by` `mqtt`, its state kept, its commands over the broker): the eufy
 app locks it the same way, without a station link. A lock of the always-MQTT rule takes
@@ -301,13 +301,18 @@ command as the eufy app's lock card and lock screens send it, for every MQTT loc
 The app's thing-model screens of some locks build another form (`apiCommand` 1940, another
 key order, an `account_id` of `""` inside `trans`); the library does not send it.
 
-The publish has 15 s for the broker's acknowledgement, then the lock 20 s to answer, then 30 s
-to report the asked state; a `timeout` caps the whole call and each wait keeps its own
-default within it. The lock answers in a
-device message (`cmd` 8) on its response topic: its through data `{"dev_sn", "lock_payload",
-"time"}` names the lock (the topic's lock when `dev_sn` is missing) and opens under the key
-its own `time` names; an answer to another request is skipped. The refusals, waits and
-sequence numbers of [locks.md](locks.md#commands) apply.
+The publish has 15 s for the broker's acknowledgement, then the lock 20 s to answer, then
+30 s to report the asked state; a `timeout` caps the whole call and each wait keeps its own
+default within it. The lock answers in a device message (`cmd` 8) on its response topic:
+its through data `{"dev_sn", "lock_payload", "time"}` names the lock (the topic's lock when
+`dev_sn` is missing) and opens under the key its own `time` names; an answer to another
+request is skipped. The refusals, waits, sequence numbers and what confirms a command
+("already locked" answers, an accepted command without a report) are those of
+[locks.md](locks.md#commands): the command is published whatever the lock's reading says, a
+report that comes in while it waits for the broker connection does not end it, and a broker
+connection lost during the state wait, or since the lock's last status report when nothing
+newer came (a push, or a dump of its station on the connection up now), leaves an
+unreported command unconfirmed.
 
 The lock's status reports (device messages on its response topic, read as its answers are,
 under the key user id of the lock's cloud record) set its state with `source` `lock`: in

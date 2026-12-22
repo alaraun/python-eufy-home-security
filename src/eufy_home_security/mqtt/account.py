@@ -325,6 +325,7 @@ class EufyMqttAccount:
         publish_timeout: float | None = None,
         account_id: str | None = None,
         extra_fields: bool = True,
+        on_send: Callable[[], None] | None = None,
     ) -> MqttMessage:
         """:meth:`.EufyMqttClient.async_request` on the client of ``device_sn``'s scope."""
         return await self.client_for(device_sn).async_request(
@@ -335,4 +336,5 @@ class EufyMqttAccount:
             publish_timeout=publish_timeout,
             account_id=account_id,
             extra_fields=extra_fields,
+            on_send=on_send,
         )

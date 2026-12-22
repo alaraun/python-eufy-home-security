@@ -174,7 +174,7 @@ provides where it lives.
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
 | `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, the key override a user agreed to (`key_override`: the two cipher ids, the key and the owner's account id; see [§ A key filed under another cipher](#a-key-filed-under-another-cipher)), a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
-| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`), dropped once a station of the client or another account serves the lock, or the inclusion leaves it (or the station it is paired to) out. The member's e-mail and phone, MAC addresses and the rest never reach the store | on every device-list fetch (`async_discover(refresh=True)`, the cloud-state refresh, the session probe, a firmware or owner-id refresh), which keeps a lock's kept state while the lock is listed (the newer of it and the fetched copy); the kept state also when it changes; an entry stored with more fields is reduced on load |
+| `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, and a lock that is its own station reached on demand, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`; for the latter only one that is not the list's own copy), dropped once the lock is paired to a station of the client or another account serves it, or the inclusion leaves it (or the station it is paired to) out. The member's e-mail and phone, MAC addresses and the rest never reach the store | on every device-list fetch (`async_discover(refresh=True)`, the cloud-state refresh, the session probe, a firmware or owner-id refresh), which keeps a lock's kept state while the lock is listed (the newer of it and the fetched copy); the kept state also when it changes; an entry stored with more fields is reduced on load |
 | `push` | FCM credentials, the registered token, recent push ids and guard-mode times | on push start; delivery state written at most 30 s after it changes, and on close |
 | `refresh_attempts` | when the owner id (account-wide) and each station's cipher key were last force-fetched | with those fetches |
 | `throttle` | hold-off end times (requests, logins) and recent login attempts | when the cloud throttles, and on every login |
@@ -514,16 +514,16 @@ firmware and returns a `FirmwareUpdate` per device that does. See
 A normal HA restart performs no login and no device fetch: `async_login()` and
 `async_discover()` answer from the document, and the P2P sessions need only the cached
 station identities and cipher keys. The same holds during a eufy cloud outage or a
-throttle: every entity is built and local control works. Only the FCM push needs the
-cloud to be answering when it starts; `async_start()` logs that failure instead of
-raising, so call it again later to retry the push. One exception: a station reached on
-demand (`station.connects_on_demand`) and a lock no station of the client serves (a Wi-Fi
-lock) read their state from the cached list at once (for such a lock its last reading
-taken: the fetched copy, a push, its MQTT status report), and `async_start(p2p=True)`
-starts one device-list fetch for both to replace it when no list was fetched in this run,
-as the eufy app shows its kept record and refreshes its list when it starts. That fetch
-runs beside the stations' start, not before it: a slow or unanswering cloud delays no
-station and does not hold up `async_start()` (see [§ Locks](#locks)).
+throttle: every entity is built and local control works. Only the FCM push needs the cloud
+to be answering when it starts; `async_start()` logs that failure instead of raising, so
+call it again later to retry the push. One exception: a station reached on demand
+(`station.connects_on_demand`) and a lock no station of the client serves (a Wi-Fi lock)
+read their state from the cached list at once (a lock, on demand or without a station, its
+last reading taken: the fetched copy, a push, its MQTT status report), and
+`async_start(p2p=True)` starts one device-list fetch for both to replace it when no list
+was fetched in this run, as the eufy app shows its kept record and refreshes its list when
+it starts. That fetch runs beside the stations' start, not before it: a slow or unanswering
+cloud delays no station and does not hold up `async_start()` (see [§ Locks](#locks)).
 
 ## Which stations to include
 
@@ -540,7 +540,7 @@ and opens no session:
 | `reachable_via` | `ConnectPath.LAN` (`"lan"`) if the station answered LAN discovery, `ConnectPath.RENDEZVOUS` (`"rendezvous"`) if a punch through its rendezvous servers reached it (another subnet behind a stateful gateway, or another site; see the network section), None if neither did |
 | `reach` | `Reach.LOCAL` when `reachable_via` is set, else `Reach.REMOTE`. A station reached through its servers gets the same full session as one on the LAN |
 | `rendezvous` | the rendezvous probe's outcome: True (reached, or a built station whose last link came through the servers: its last link of this run, or before the first the path stored from an earlier run), False (no punch within the probe's time), None (not tried or not finished: it answered the LAN probe, it is reached on demand, it lists no servers, its DSK could not be fetched, it is built and its last link did not come through the servers, or its probe was still running when the probe budget ended) |
-| `connects_on_demand` | a battery station reached on demand, by the rule a built station follows (the eufy app's list, or a camera or doorbell whose bundled settings declare it a battery device); one that did not answer the LAN probe is **not** probed through its servers, since the punch would wake it |
+| `connects_on_demand` | a battery station reached on demand, by the rule a built station follows (the eufy app's list, or a camera, doorbell or lock whose bundled settings declare it a battery device); one that did not answer the LAN probe is **not** probed through its servers, since the punch would wake it |
 | `sub_devices` | the cameras and sensors paired to it; they are included with it |
 | `supported` | whether the device catalog knows the model |
 | `enabled_by_default` | local **and** supported |
@@ -592,7 +592,7 @@ the flow before the user enables one.
   with its sub-devices; one whose `reachable_via` is `"rendezvous"` labelled "reachable
   through eufy's servers (local control)". Then every remote station, **not**
   preselected, labelled "remote: events only, no arming, settings or live view"; a
-  remote one with `connects_on_demand` also "battery camera: not checked through eufy's
+  remote one with `connects_on_demand` also "battery device: not checked through eufy's
   servers, which would wake it". Show an unsupported station as "not supported yet"
   and leave it unselected.
 - Store the answer as `entry.options["stations"] = {serial: "local" | "remote"}` and
@@ -815,10 +815,10 @@ A `DataUpdateCoordinator[StationState]` per station:
     own events are `AlarmChanged` and `AlarmDelayChanged`.
   - `ConnectionChanged(connected=False)`: `coordinator.async_set_update_error(...)`.
 - **A battery station (`station.connects_on_demand`) must not be polled over P2P.** A
-  held session keeps a battery camera awake, so the library holds none for it: the
+  held session keeps a battery device awake, so the library holds none for it: the
   prefixes the eufy app does not reconnect (`ON_DEMAND_PREFIXES`, a T8170 among them)
-  and every camera or doorbell whose bundled settings declare it a battery device
-  (`device_is_battery_device` with the default True: a T81A0).
+  and every camera, doorbell or lock whose bundled settings declare it a battery device
+  (`device_is_battery_device` with the default True: a T81A0, a T85M0 lock).
   Gate polling on `station.connects_on_demand`, the decision taken, not on
   `has_battery()`, which is also True for models the rule leaves held (a T8203 doorbell,
   a cloud-listed model):
@@ -840,7 +840,7 @@ A `DataUpdateCoordinator[StationState]` per station:
     devices (see **State** below). The same interval keeps that copy fresh for every
     station, battery or not, and a station without a copy yet (a list cached by an older
     version) is fetched once at start.
-  - Every command (arm, a setting, a snapshot) **wakes the camera first**: the library
+  - Every command (arm, a setting, a snapshot) **wakes the device first**: the library
     fetches its device session key (DSK, cached ~1 h) and pokes its rendezvous servers
     so it punches back over the LAN, then connects — the same path the eufy app uses. A
     `status` from cold sleep takes about 6.5 s; allow ~10 s. It can still fail with
@@ -2245,28 +2245,40 @@ it) or `DeviceBusyError` (a command for that lock still waits). After sending th
 `CommandRejectedError` (`err.code`; -151 is a refused sequence number),
 `LockNotMovedError` (`err.state`: jammed or stopped between positions) or
 `DeviceTimeoutError`. Every one of them imports from
-`eufy_home_security` itself, as every library error does. A lock whose reading (below: one
-merged reading of every source, never the MQTT reports alone) already is the asked state
-returns at once, sending nothing (not while that reading is a push that may be older than
-the lock's last report, below). Each wait is the app's: on the station path the connect,
-the lock's public key (a cloud call, on the 1961 and 1930 forms) and the station's result
-come first, with no bound of their own beyond the session's, then 20 s for the lock's
-answer; over MQTT up to 15 s for the broker to take the command (a connection that is not
-up gets 10 s of them), then 20 s for the answer; on both, then 30 s for the state.
-`timeout` caps the whole call, every step above included, and each wait keeps its own
-default within it: `timeout=75` still ends a lock that never answers after 20 s, and
-`timeout=5` ends any step after 5 s in all. Run it as a task and let `LockStateChanged`
-drive the entity. Once the lock took the command (its answer accepted it) the lock reads
-`locking` or `unlocking` (`source` `command`) until a report ends the wait. When the call
-then fails (a timeout, a lost connection) or is cancelled, the lock keeps reading `locking`
-or `unlocking` until its next report taken, at most 30 s (the app's state wait) after the
-take, then its last report again (with a `LockStateChanged`; `unknown`, `source`
-`command`, when nothing was reported before, and `lock_state` gives that reading too). A
-refusing status report ends it at once. Meanwhile the next lock or unlock is always sent,
-as the reading is never the asked state; a call cancelled before the lock took it leaves
-the reading as it was. A command names the account's nickname as
-its sender, as the app does (`eufy.cloud.display_name`: the e-mail's local part only when
-the account has none).
+`eufy_home_security` itself, as every library error does.
+
+The command is always sent, also when the lock's reading already is the asked state: that
+reading can be old (a cloud copy, a push, a station that missed a move by hand), so do not
+skip the call on it in the integration either. For a lock that already is there: its
+"already locked" (or "already unlocked") answer or a state report returns the state at
+once; an accepted command after which it reports nothing returns the asked state after the
+whole 30 s state wait, when its last report was that state, came in a push or over the
+connection that is up now, and that connection held; otherwise the call raises
+`DeviceTimeoutError`. So a state known only from the device list (`source` `cloud`, also
+the kept state after a restart), or from an earlier connection (a lock woken for each
+command), confirms nothing: on a lock that stays silent each such command ends in
+`DeviceTimeoutError`, repeated ones too, until the lock is heard again. A caller's
+`timeout` that leaves less than 30 s for the state wait turns the second case into the
+third, so give it at least 75 s (95 s with room for a connect). Which of these a lock
+takes is not known: none was tested.
+
+Each wait is the app's: on the station path the connect, the lock's public key (a cloud
+call, on the 1961 and 1930 forms) and the station's result come first, with no bound of
+their own beyond the session's, then 20 s for the lock's answer; over MQTT up to 15 s for
+the broker to take the command (a connection that is not up gets 10 s of them), then 20 s
+for the answer; on both, then 30 s for the state. `timeout` caps the whole call, every
+step above included, and each wait keeps its own default within it: `timeout=75` still
+ends a lock that never answers after 20 s, and `timeout=5` ends any step after 5 s in all.
+Run it as a task and let `LockStateChanged` drive the entity. Once the lock took the
+command (its answer accepted it) the lock reads `locking` or `unlocking` (`source`
+`command`) until a report ends the wait. When the call then fails (a timeout, a lost
+connection) or is cancelled, the lock keeps reading `locking` or `unlocking` until its
+next report taken, at most 30 s (the app's state wait) after the take, then its last
+report again (with a `LockStateChanged`; `unknown`, `source` `command`, when nothing was
+reported before, and `lock_state` gives that reading too). A refusing status report ends
+it at once. A call cancelled before the lock took it leaves the reading as it was. A
+command names the account's nickname as its sender, as the app does
+(`eufy.cloud.display_name`: the e-mail's local part only when the account has none).
 Declared from the eufy app, not tested on hardware.
 
 `eufy.lock_state(device_sn)` gives the lock's one merged `LockReading`, whichever station
@@ -2307,19 +2319,22 @@ push taken, or more than 30 s older than the lock's last status report or parame
 (a push is dated by the lock's or the cloud's clock, a report by its arrival). A push of
 another state than the lock's last status or parameter report, dated no later than it, is
 shown, but the two may have come in either order: until the reading takes its next report
-(another push of the same kind leaves the order unknown too), a lock or unlock command is
-sent even when the reading already is the asked state, and such a push does not confirm a
-command waiting for its state. So on a lock whose clock runs behind and that sends no
-report of its own after a command, the command can end unconfirmed (`DeviceTimeoutError`)
-though the lock moved, as the push that would confirm it is dated before the lock's last
+(another push of the same kind leaves the order unknown too), such a push does not confirm
+a command waiting for its state, nor stand for a report the lock did not send. A push
+dated before a command was sent does not end that command's wait either. So on a lock
+whose clock runs behind and that sends no report of its own after a command, a push
+confirms the command only once the 30 s state wait is over, and not at all
+(`DeviceTimeoutError`, though the lock moved) when it is dated before the lock's last
 report. The lock's own status report is always taken; a parameter value is taken when it
 differs from the lock's last value (the last status report's code included), and also when
-it repeats but dates from after the push the state came from. So the next dump after a push
-replaces it, and `jammed`, which only a push reports, lasts until the lock's next report
+it repeats but dates from after the push the state came from, or comes from the station
+while the state is the device list's copy. So the next dump after a push replaces it, and
+`jammed`, which only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
-replaces a dated reading. Keep `state` (and `raw`) as attributes when the entity maps
+replaces a dated reading, and one undated or dated before a lock command still out does not
+end that command. Keep `state` (and `raw`) as attributes when the entity maps
 passage and privacy mode to unlocked and locked. A lock that no station of this client
 serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_state`) from
 the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status
@@ -2329,14 +2344,35 @@ out). The cached device list keeps such a lock's last reading taken as its lock-
 parameter (the fetched copy, or the newer push or MQTT status report written into it, as
 the eufy app writes each status into its record), so after a warm start `eufy.lock_state`
 reads it at once: `source` `cloud`, `observed_at` the value's time, and
-`eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
-starts one fetch of the list beside the stations' start (not awaited) when no list was
-fetched in this run, and the fetched copy replaces that state unless the kept one is newer;
-the loop then refreshes it every `cloud_state_refresh` seconds as it does a station's copy
-(also on an account without any station); an account without such a lock or a station
-reached on demand fetches nothing more at start. A cache written by an older version keeps
-no state for the lock: `lock_state` is None until that fetch. A lock that is its own
-station takes its MQTT status reports into its station's reading.
+`eufy.device_list_source` `"cache"` says the list is the cached one.
+`async_start(p2p=True)` starts one fetch of the list beside the stations' start (not
+awaited) when no list was fetched in this run, and the fetched copy replaces that state
+unless the kept one is newer; the loop then refreshes it every `cloud_state_refresh`
+seconds as it does a station's copy (also on an account without any station); an account
+without such a lock or a station reached on demand fetches nothing more at start. A cache
+written by an older version keeps no state for the lock: `lock_state` is None until that
+fetch. A lock that is its own station takes its MQTT status reports into its station's
+reading.
+
+A lock that is its own station (a T8530, T8531, T8532, T85M0, T85M1 or T85V0 without a
+HomeBase, for example) is reached on demand (`station.connects_on_demand`), as a battery
+camera is: no session is held, `station.async_update()` does not wake it once it has a
+state (a lock whose list entry carries no parameters at all has none, so each poll tries to
+connect until one read succeeds), and its availability is `SubDeviceState.online`. Its lock
+state comes from pushes, its MQTT status reports where MQTT serves it, and the device
+list's copy (at start and every `cloud_state_refresh` seconds); when the list has no lock
+state for it, `lock_state` is None until one of the others gives one. The cached device
+list keeps its last reading too, so a restart reads that one and not an older copy of the
+cloud's. Its other events (a ring, a detection, a tamper alert) come only by push while it
+sleeps, so run push for it. Lock and unlock on the `mqtt` path need no session. On the
+`station` path (a T8530) the command wakes the lock first, which takes some seconds, as
+does a settings write or a live view. A lock command is always sent, whatever the reading
+says. A lock that accepts it and reports nothing is confirmed after the 30 s only by a push
+or a report on the connection the command opened; with a reading from the cloud's copy or
+kept over a restart the call raises `DeviceTimeoutError`. When a push was lost, the reading
+is as old as the cloud's copy, which the lock uploaded last and the client fetches every
+`cloud_state_refresh` seconds. `await eufy.async_refresh_cloud_state()` fetches that copy
+now, and `station.async_update(wake=True)` reads the lock itself.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`
@@ -4859,9 +4895,9 @@ integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra installe
 (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls `aioice`). It is
 then a `Station` like any other: its session runs over the WebRTC data channel instead of
 P2P (commands, settings, parameters, history, events, the storage record). A held one
-reconnects on its own; a battery camera or doorbell on its own is reached on demand, as
-over P2P, and so is a lock on its own (a T8532 or T85M1, whose lock and unlock go over
-MQTT at every firmware: `eufy.lock_control`; `station.connects_on_demand`): its link comes
+reconnects on its own; a battery camera, doorbell or lock on its own is reached on
+demand, as over P2P (`station.connects_on_demand`; a T8532's or T85M1's lock and unlock go
+over MQTT at every firmware: `eufy.lock_control`): its link comes
 up for an operation and closes after the model's keep-alive window idle (60 s or 300 s on
 a product the eufy app keeps a link alive for after a command; on the T8170, T8215, T8223
 and T8224, whose link the app lets drop, within 5 s), so its state between operations
