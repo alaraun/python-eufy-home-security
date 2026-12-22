@@ -18,9 +18,11 @@ from eufy_home_security.rtc.media import (
     H265Depacketizer,
     PayloadType,
     RtcpApp,
+    RtpDrop,
     RtpPacket,
     TurnServer,
     candidate_body,
+    drop_text,
     is_rtcp,
 )
 
@@ -60,10 +62,28 @@ def test_rtp_header_with_csrc_extension_and_padding() -> None:
     assert packet.payload == b"nal"
 
 
-@pytest.mark.parametrize("data", [b"\x80" * 4, b"\x40" + bytes(11), rtp(b"", ext=b"")[:13]])
-def test_a_malformed_rtp_packet_is_refused(data: bytes) -> None:
-    with pytest.raises(ProtocolError):
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b"\x80" * 11, RtpDrop.SHORT),
+        (b"\x40" + bytes(11), RtpDrop.VERSION),
+        (rtp(b"", ext=b"")[:15], RtpDrop.EXTENSION),
+        (rtp(b"", ext=bytes(4))[:19], RtpDrop.HEADER),
+        (rtp(b"", csrc=2)[:19], RtpDrop.HEADER),
+        (rtp(b"", pad=1)[:12] + b"\x02", RtpDrop.PADDING),
+    ],
+)
+def test_a_malformed_rtp_packet_is_refused_with_its_reason(data: bytes, reason: RtpDrop) -> None:
+    assert RtpPacket.read(data) is reason
+    with pytest.raises(ProtocolError, match=drop_text(reason)):
         RtpPacket.parse(data)
+
+
+@pytest.mark.parametrize("data", [rtp(b""), rtp(b"", ext=b""), rtp(b"", csrc=1), rtp(b"", pad=2)])
+def test_a_packet_of_headers_and_padding_alone_reads(data: bytes) -> None:
+    packet = RtpPacket.read(data)
+    assert isinstance(packet, RtpPacket)
+    assert packet.payload == b""
 
 
 def test_rtcp_is_told_apart_from_rtp() -> None:
@@ -481,6 +501,37 @@ def test_a_payload_reads_as_a_payload_header_of_its_codec(
     assert depacketizer.reads_as_payload_header(payload) is reads
 
 
+@pytest.mark.parametrize(
+    ("depacketizer", "payload", "types"),
+    [
+        (H264Depacketizer, SPS, [7]),
+        (H264Depacketizer, _stap_a(SPS, PPS), [7, 8]),
+        (H264Depacketizer, _fu_a(IDR, 8)[0], [5]),
+        (H264Depacketizer, _fu_a(IDR, 8)[1], []),
+        (H264Depacketizer, b"\xe7sps", []),
+        (H265Depacketizer, _ap(VPS, HSPS), [32, 33]),
+        (H265Depacketizer, _fu(HIDR, 8)[0], [19]),
+        (H265Depacketizer, _fu(HIDR, 8)[1], []),
+        (H265Depacketizer, b"\x40\x09", []),
+        (H265Depacketizer, b"", []),
+    ],
+)
+def test_the_nal_units_a_payload_begins(
+    depacketizer: type[H264Depacketizer | H265Depacketizer], payload: bytes, types: list[int]
+) -> None:
+    assert depacketizer.begun_types(payload) == types
+
+
+def test_an_empty_payload_only_takes_its_sequence_number() -> None:
+    """In place, a fragmented NAL unit goes on over it; out of place, the unit is lost."""
+    first, last = _fu_a(IDR, len(IDR) // 2 + 1)
+    for empty, units in ((2, 1), (7, 0)):
+        dep = H264Depacketizer()
+        assert dep.push(RtpPacket.parse(rtp(first, seq=1))) == []
+        assert dep.push(RtpPacket.parse(rtp(b"", seq=empty, ts=1, marker=True))) == []
+        assert len(dep.push(RtpPacket.parse(rtp(last, seq=empty + 1, marker=True)))) == units
+
+
 def _h264(payload: bytes, seq: int, ts: int, *, marker: bool = False) -> RtpPacket:
     return RtpPacket.parse(rtp(payload, seq=seq, ts=ts, marker=marker))
 
@@ -559,6 +610,20 @@ def test_a_frame_that_goes_on_from_a_whole_nal_unit_after_a_cut_is_not_counted()
     dep.lose()
     assert [u.timestamp for u in dep.push(_h264(SLICE, 10, 40, marker=True))] == [40]
     assert dep.cut_frames == 2
+
+
+def test_padding_right_after_a_cut_leaves_the_cut_to_the_next_packet() -> None:
+    """An empty packet begins no frame: the one after it, a fragment's middle, still loses its
+    frame."""
+    dep = H264Depacketizer()
+    dep.lose()
+    packets = [
+        _h264(b"", 7, 3000),
+        _h264(b"\x7c\x05rest", 8, 3000),
+        _h264(b"\x61tail", 9, 3000, marker=True),
+    ]
+    assert [unit for packet in packets for unit in dep.push(packet)] == []
+    assert dep.cut_frames == 1
 
 
 def test_a_cut_ends_a_fragment_in_progress() -> None:
