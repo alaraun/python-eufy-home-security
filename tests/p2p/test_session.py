@@ -5316,6 +5316,92 @@ async def test_history_dates_reversed_range_sends_nothing(station: FakeStation) 
         await session.async_close()
 
 
+@pytest.mark.parametrize("echo", ["numeric", "missing", "null"])
+async def test_history_dates_review_transaction_echo(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, echo: str
+) -> None:
+    def answer(inner: dict[str, Any]) -> None:
+        station.history_date_queries.append(inner)
+        reply: dict[str, Any] = {
+            "cmd": 10008,
+            "table": "history_record_info",
+            "mIntRet": 0,
+            "count": 1,
+            "data": [{"days": "20260916", "count": 1}],
+        }
+        if echo == "numeric":
+            reply["transaction"] = int(inner["transaction"])
+        elif echo == "null":
+            reply["transaction"] = None
+        station._send_reply(FrameType.DB_SYNC, reply)
+
+    monkeypatch.setattr(station, "_answer_history_dates", answer)
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(
+            date(2026, 9, 14), date(2026, 9, 18), timeout=2.0
+        ) == [date(2026, 9, 16)]
+        assert len(station.history_date_queries) == 1
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize("answer_to_first", [False, True], ids=["latest", "earlier"])
+async def test_history_dates_review_resends(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, answer_to_first: bool
+) -> None:
+    def answer(inner: dict[str, Any]) -> None:
+        station.history_date_queries.append(inner)
+        if len(station.history_date_queries) < 3:
+            return
+        transaction = (
+            station.history_date_queries[0]["transaction"]
+            if answer_to_first
+            else inner["transaction"]
+        )
+        station._send_reply(
+            FrameType.DB_SYNC,
+            {
+                "cmd": 10008,
+                "table": "history_record_info",
+                "transaction": transaction,
+                "mIntRet": 0,
+                "count": 1,
+                "data": [{"days": "20260916", "count": 1}],
+            },
+        )
+
+    monkeypatch.setattr(station, "_answer_history_dates", answer)
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(
+            date(2026, 9, 14), date(2026, 9, 18), timeout=2.0
+        ) == [date(2026, 9, 16)]
+        assert len(station.history_date_queries) == 3
+        assert len({query["transaction"] for query in station.history_date_queries}) == 3
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_review_persistent_timeout(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.history_dates_answer = False
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    session = make_session(station, Provider(station))
+    try:
+        await session.async_connect()
+        with pytest.raises(DeviceTimeoutError):
+            await session.async_list_history_dates(
+                date(2026, 9, 14), date(2026, 9, 18), timeout=0.5
+            )
+        assert len(station.history_date_queries) > 1
+    finally:
+        await session.async_close()
+
+
 async def test_history_dates_ignores_unrelated_replies(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -659,7 +659,10 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   rows kept by the station, including days with non-video events.
   `Station.async_list_history_dates` returns sorted calendar dates, accepts
   an empty successful reply, rejects a reversed range before sending, and
-  raises typed errors on rejection or timeout. Reported on both HomeBase 2
+  raises typed errors on rejection or timeout. The library accepts numeric
+  transaction echoes and replies without a transaction, as for history pages.
+  An unanswered query is resent every two seconds within the timeout, accepting
+  a reply to any of the sent transactions. Reported on both HomeBase 2
   and HomeBase 3; standalone cameras remain declared by the app, not verified.
 - **History list (verb `10011`), as the app sends it:** no `device_info`,
   `mChannel` 255, `start_date` = the day, `end_date` = the next day, `count` 30 for the

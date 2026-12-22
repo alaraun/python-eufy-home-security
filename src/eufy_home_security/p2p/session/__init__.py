@@ -345,7 +345,9 @@ MEDIA_DRAIN_MAX = 5.0
 """The longest an open waits for the previous stream to go quiet."""
 EVENT_COUNT_RESEND = 2.0
 """How often an unanswered event-count query (10013) is sent again: a just-woken T8170
-ignores one sent immediately but answers one sent 5 s later within 0.3 s."""
+ignores one sent immediately but answers one sent 5 s later within 0.3 s.
+History calendar queries (10008) use the same resend interval; their behaviour
+on standalone cameras is not yet verified."""
 STORAGE_TIMEOUT = 30.0
 """Seconds a JSON storage query waits for its reply: the app's default request timeout.
 A station that refuses the query ends the wait sooner with its receipt (a HomeBase 2
@@ -2628,6 +2630,9 @@ class StationSession:
 
         Includes dates with only non-video rows. No device filter or per-day row
         counts. An empty successful list means no active dates in the range.
+        An unanswered query is resent every :data:`EVENT_COUNT_RESEND` seconds
+        until a reply or the timeout. Replies to any of the sent transactions,
+        including numeric echoes or replies without a transaction, are accepted.
         The app declares this query for standalone cameras, not yet verified there.
         """
         if start_date > end_date:
@@ -2636,16 +2641,21 @@ class StationSession:
         await self.async_connect()
         creds = self._require_creds()
         async with self._op("history dates"):
-            transaction = str(int(time.time() * 1000))
-            payload = history_dates_payload(start_date, end_date, transaction=transaction)
-            body = self._station_msg(creds.account_id, CMD_DATABASE, payload)
+            sent: set[str] = set()
+
+            def send() -> None:
+                transaction = str(int(time.time() * 1000))
+                sent.add(transaction)
+                payload = history_dates_payload(start_date, end_date, transaction=transaction)
+                self._send_secure(self._station_msg(creds.account_id, CMD_DATABASE, payload))
 
             def match(inbound: Inbound) -> list[date] | None:
                 if inbound.type != FrameType.DB_SYNC or (obj := inbound.json()) is None:
                     return None
                 if json_int(obj.get("cmd")) != DB_HISTORY_DATES:
                     return None
-                if obj.get("transaction") != transaction:
+                echoed = obj.get("transaction")
+                if echoed is not None and str(echoed) not in sent:
                     return None
                 code = json_int(obj.get("mIntRet"))
                 if code is None:
@@ -2654,8 +2664,13 @@ class StationSession:
                     raise _rejection(CMD_DATABASE, code, str(obj.get("msg", "")))
                 return decode_history_dates(obj, start_date, end_date)
 
-            days = await self._request(
-                lambda: self._send_secure(body), match, timeout=timeout, label="history dates"
+            days = await self._request_resending(
+                send,
+                match,
+                timeout=timeout,
+                every=EVENT_COUNT_RESEND,
+                label="history dates",
+                answer="history dates",
             )
         return cast(list[date], days)
 

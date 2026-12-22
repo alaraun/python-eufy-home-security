@@ -5198,7 +5198,8 @@ class Station:
     ) -> list[date]:
         """The station's active history dates (10008), sorted, both bounds inclusive.
 
-        A single station-wide request, including dates with non-video history.
+        One successful station-wide query, including dates with non-video history.
+        Unanswered requests are resent within the timeout.
         See :meth:`~..p2p.session.StationSession.async_list_history_dates`.
         """
         return await self.session.async_list_history_dates(start_date, end_date, timeout=timeout)
