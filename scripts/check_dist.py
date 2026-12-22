@@ -5,16 +5,18 @@
 
 Checks, in order: exactly one sdist and one wheel of the project's name and version;
 ``twine check --strict`` and ``check-wheel-contents``; the sdist holds only what builds
-the wheel; the wheel rebuilt from the sdist is byte-identical to the one given; the
-wheel and the sdist each install into a clean venv, import, find their package data and
-run ``eufy-security --help`` outside the source tree; ``uv tool install`` and
-``uvx --from <wheel>`` run the CLI. Needs ``uv`` and network access (dependencies,
-check tools). Exits non-zero on the first failure.
+the wheel and is a pax archive; the wheel rebuilt from the sdist is byte-identical to
+the one given; the wheel and the sdist each install into a clean venv, import, find their
+package data and run ``eufy-security --help`` outside the source tree; ``uv tool install``
+and ``uvx --from <wheel>`` run the CLI. Needs ``uv`` 0.11.9 or newer and network access
+(dependencies, check tools). Exits non-zero on the first failure.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
+import io
 import os
 import subprocess
 import sys
@@ -37,6 +39,7 @@ WHEEL_REQUIRED = (
     f"{MODULE}/py.typed",
     f"{MODULE}/devices/data/models/T8160.json",
 )
+POSIX_MAGIC = b"ustar\x0000"  # magic and version of a ustar or pax header
 JUNK = ("__pycache__/", ".pyc", ".pyo", ".DS_Store", ".orig", ".rej")
 TWINE = "twine>=6.1"  # Metadata-Version 2.4 (PEP 639 license expressions)
 CHECK_WHEEL_CONTENTS = "check-wheel-contents>=0.6"
@@ -70,6 +73,19 @@ def unexpected_sdist_members(names: Iterable[str], stem: str) -> list[str]:
             or (_junk(name) and name.removeprefix(f"{stem}/") not in SDIST_EXTRA)
         )
     ]
+
+
+def non_pax_members(sdist: Path) -> list[str]:
+    """Members whose tar header is not POSIX (GNU or V7 style); PyPI wants a pax archive."""
+    data = gzip.decompress(sdist.read_bytes())
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        return [
+            member.name
+            for member in archive
+            # its own header, the block before its data; an extended header comes earlier
+            for header in (member.offset_data - tarfile.BLOCKSIZE,)
+            if data[header + 257 : header + 265] != POSIX_MAGIC
+        ]
 
 
 def unexpected_wheel_members(names: Iterable[str], dist_info: str) -> list[str]:
@@ -112,6 +128,8 @@ def _check_contents(sdist: Path, wheel: Path, stem: str) -> None:
         sdist_names = archive.getnames()
     if bad := unexpected_sdist_members(sdist_names, stem):
         _fail(f"unexpected sdist members: {bad[:10]}")
+    if bad := non_pax_members(sdist):
+        _fail(f"sdist is not a pax archive: {len(bad)} members, first {bad[0]}")
     with zipfile.ZipFile(wheel) as archive:
         wheel_names = archive.namelist()
     if bad := unexpected_wheel_members(wheel_names, f"{stem}.dist-info"):
