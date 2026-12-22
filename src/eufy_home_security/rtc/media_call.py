@@ -4,12 +4,12 @@
 (channel = the camera's channel), reads the device's answer (its ``sdp_info``: ICE
 credentials, content key and IV), runs ICE as the controlled side with the candidates
 exchanged as INFO ``{"candidate": ...}``, and returns a :class:`MediaCall` whose
-:meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): SRTP under
-the template key, the in-frame layer under the answer's call key and IV
+:meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): plain RTP,
+the in-frame layer under the answer's call key and IV
 (:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device INFO
 changes neither) when the station encrypts. Closing the stream runs the caller's stop and
 hangs the call up. A failure before the call is up hangs it up and closes the connection.
-Declared (eufy app); not run against a device yet.
+Declared (eufy app); no frame has been decoded from a device yet.
 """
 
 from __future__ import annotations
@@ -37,10 +37,9 @@ from .ice import IceAgent
 from .live_media import RtcMediaReceiver
 from .live_stream import FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, RtcLiveStream
 from .media import TurnServer
-from .sdp import SDES_INLINE_KEY, SdpInfo
+from .sdp import SdpInfo
 from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, note_info_fields
 from .signaling import CallEventKind
-from .srtp import SrtpContext
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,7 +89,7 @@ class MediaCall:
             finally:
                 await self.close()
 
-        receiver = RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), self.cipher)
+        receiver = RtcMediaReceiver(self.cipher)
         return RtcLiveStream(
             self.ice,
             receiver,

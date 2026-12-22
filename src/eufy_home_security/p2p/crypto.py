@@ -355,6 +355,14 @@ def conn_init_tag_matches(conn_init: ConnInit, ecc_private_key_hex: str) -> bool
     return _tag_matches(hmac_key, conn_init.body, CONN_INIT_ECIES_LEN)
 
 
+def opens_conn_init(conn_init: ConnInit, ecc_private_key_hex: str) -> bool:
+    """:func:`conn_init_tag_matches`, False also where that raises (nothing to compare)."""
+    try:
+        return conn_init_tag_matches(conn_init, ecc_private_key_hex)
+    except ProtocolError:
+        return False
+
+
 def load_rsa_private_key(text: str) -> rsa.RSAPrivateKey:
     """An RSA private key from the cloud's ``private_key``: base64 DER, with or without
     PEM armour and line breaks (the app strips both and reads PKCS#8).

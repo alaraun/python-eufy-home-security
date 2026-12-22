@@ -79,12 +79,15 @@ from .exceptions import (
     EmptyResponseError,
     EufySecurityError,
     KeyExchangeRefusedError,
+    KeyOverrideError,
+    KeyOverrideRefusal,
     ModelDataError,
     MqttAccountRequiredError,
     NoCachedSessionError,
     ProtocolError,
     ServedByOtherAccountError,
     SessionReplacedError,
+    StorageError,
     UnsupportedError,
     VideoEncryptedPictureError,
 )
@@ -103,8 +106,9 @@ from .network import (
     lan_path_for,
     with_discovery,
 )
-from .p2p.crypto import CONN_INIT_NO_CIPHER
+from .p2p.crypto import CONN_INIT_ECC_VERSION, CONN_INIT_NO_CIPHER, ConnInit, opens_conn_init
 from .p2p.did import Did
+from .p2p.key_override import KeyOverride, StoredKeyOverride
 from .p2p.media import StillFormat, classify_still, decode_still
 from .p2p.pppp import BROADCAST, DISCOVERY_PORT
 from .p2p.session import (
@@ -753,7 +757,7 @@ class EufySecurity:
         Read-only and login-free: it asks only regions whose session is held or cached,
         caches nothing and changes no station. ``ciphers`` adds one cipher-table sweep
         per station owner, and checks every swept ECC key against the last CONN_INIT reply
-        a station's re-fetched key failed (:attr:`StationSession.rejected_conn_init`: kept
+        a station's named key failed (:attr:`StationSession.rejected_conn_init`: kept
         after a later successful handshake, until the session is rebuilt), cipher ids only.
         A few cloud requests per region: call it when a user asks (a diagnostics download),
         not on a timer.
@@ -886,6 +890,132 @@ class EufySecurity:
         """
         await self._ensure_cache_loaded()
         await self.cloud.async_reset_key_refresh(serial)
+
+    def key_override(self, serial: str) -> KeyOverride | None:
+        """The key override stored for a station (:meth:`async_enable_key_override`), by
+        cipher ids; None without one. No I/O; read after the cache was loaded (a login or
+        a discovery does)."""
+        stored = self.cache.key_override(serial)
+        return None if stored is None else stored.override
+
+    async def async_enable_key_override(self, serial: str) -> KeyOverride:
+        """Let a station whose named cipher's key does not open its handshake reply
+        (``KeyRejectedError``) connect with the key of the same owner that does.
+
+        The eufy app offers no such choice: call it only after the user agreed. It checks the
+        reply the station's last connect was rejected on against the ECC keys held for
+        stations of the same owner, then against the owner's cipher table
+        (:meth:`EufyCloudApi.async_list_ciphers`: one ``get_ciphers`` request, login-free).
+        The key that passes the reply's tag check is stored as the station's
+        :class:`KeyOverride` and its key-refresh latch released, so the next attempt connects.
+        A station that has an override already keeps it: nothing is checked or sent.
+
+        Every later handshake still tries the named cipher's key first, and the override's
+        only when that one fails the tag check. The override is dropped when the held copy of
+        the named key opens the reply, the override's key fails, the station names another
+        cipher or it has another owner. The named key is not fetched again while the override's
+        works: a station whose named key eufy corrected returns to it only after
+        :meth:`async_remove_key_override`.
+
+        Raises :class:`KeyOverrideError` (``reason``) when there is nothing to override or no
+        key fits, the cloud call's typed errors (:class:`NoCachedSessionError` without a
+        usable cloud session) and :class:`StorageError` when the cache cannot be saved; no
+        new override is stored then.
+        """
+        await self._ensure_cache_loaded()
+        async with self._credentials_lock:
+            stored = self.cache.key_override(serial)
+            found = stored is None
+            if stored is None:
+                stored = await self._find_key_override(serial)
+                self.cache.set_key_override(serial, stored)
+            try:
+                await self.cloud.async_reset_key_refresh(serial)  # saves the cache
+            except BaseException:
+                if found:
+                    self.cache.drop_key_override(serial)  # not saved: no connect may use it
+                raise
+        override = stored.override
+        if found:
+            _LOGGER.info(
+                "%s: key override stored: the station names cipher %d, cipher %d's key opens "
+                "its reply",
+                redact_serial(serial),
+                override.named_cipher_id,
+                override.used_cipher_id,
+            )
+        return override
+
+    async def async_remove_key_override(self, serial: str) -> bool:
+        """Forget a station's key override; whether one was stored. A session that is up
+        stays up; the next handshake uses the named cipher's key alone and fetches it again
+        when the held copy fails. After a :class:`StorageError` the override is still
+        stored: call it again."""
+        await self._ensure_cache_loaded()
+        async with self._credentials_lock:
+            stored = self.cache.key_override(serial)
+            if not self.cache.drop_key_override(serial):
+                return False
+            try:
+                await self.cache.async_save()
+            except BaseException:
+                if stored is not None:
+                    self.cache.set_key_override(serial, stored)  # a repeated call removes it
+                raise
+        _LOGGER.info("%s: key override dropped: removed on request", redact_serial(serial))
+        return True
+
+    async def _find_key_override(self, serial: str) -> StoredKeyOverride:
+        """The key of the station's owner that opens its rejected reply (see
+        :meth:`async_enable_key_override`), or :class:`KeyOverrideError`."""
+        reply = self._open_key_rejection(serial)
+        owner = await self.cloud.async_get_station_owner_id(serial)
+        own = self.cache.cipher_key(serial, reply.cipher_id)
+        if own is not None and opens_conn_init(reply, own):
+            raise _named_key_works(serial, reply.cipher_id)
+        opening = _opening_keys(reply, self.cache.owner_ecc_cipher_keys(owner))
+        if not opening:
+            records = await self.cloud.async_list_ciphers(serial, owner, login=False)
+            reply = self._open_key_rejection(serial)  # the station may have retried meanwhile
+            opening = _opening_keys(reply, ((r.cipher_id, r.ecc_private_key) for r in records))
+            if reply.cipher_id in opening:
+                raise _named_key_works(serial, reply.cipher_id)
+        if not opening:
+            raise KeyOverrideError(
+                f"no key of the owner of {redact_serial(serial)} opens its handshake reply",
+                reason=KeyOverrideRefusal.NO_MATCHING_KEY,
+                cipher_id=reply.cipher_id,
+                device_sn=serial,
+            )
+        used, key = next(iter(opening.items()))
+        return StoredKeyOverride(
+            override=KeyOverride(named_cipher_id=reply.cipher_id, used_cipher_id=used),
+            account_id=owner,
+            ecc_private_key=key,
+        )
+
+    def _open_key_rejection(self, serial: str) -> ConnInit:
+        """The reply the station's last connect was rejected on, or :class:`KeyOverrideError`."""
+        station = self.stations.get(serial)
+        session = None if station is None else station.session
+        rejected = None if session is None else session.rejected_conn_init
+        version = None if session is None else session.stats().conn_init_version
+        if version is not None and version != CONN_INIT_ECC_VERSION:
+            raise KeyOverrideError(
+                f"{redact_serial(serial)} answers the legacy RSA handshake, whose reply a key "
+                "cannot be checked against",
+                reason=KeyOverrideRefusal.NOT_ECIES,
+                device_sn=serial,
+            )
+        if session is None or rejected is None:
+            raise KeyOverrideError(
+                f"no rejected handshake reply of {redact_serial(serial)} is held",
+                reason=KeyOverrideRefusal.NO_REJECTED_REPLY,
+                device_sn=serial,
+            )
+        if session.open_key_rejection is None:
+            raise _named_key_works(serial, rejected.cipher_id)
+        return rejected
 
     async def _ensure_cache_loaded(self) -> None:
         """Read the store before anything reads or writes the cache.
@@ -1070,6 +1200,7 @@ class EufySecurity:
             wake_provider=self._wake_provider(device),
             key_refresh=_CachedKeyRefreshLatch(self.cache, serial),
             held_keys=self.cache.ecc_cipher_keys,
+            key_override=_CachedKeyOverride(self.cache, serial),
             extra_hosts=extra_search_hosts(device, self._search_host(device)),
             connect_path=self.cache.link_path(serial),
             lan_reply_blocked=self.cache.lan_reply_blocked(serial),
@@ -2548,8 +2679,9 @@ class EufySecurity:
         or that another group of the house has, no member or a mode that cannot be a
         target (``ValueError``, both before any request); a member that is not a station
         or standalone device of the house, or a house already holding
-        :data:`~.cloud.arming.MAX_GROUPS_PER_HOUSE` groups, or a custom mode a member's
-        station does not have while its mode list is known (:class:`UnsupportedError`;
+        :data:`~.cloud.arming.MAX_GROUPS_PER_HOUSE` groups, a custom mode a member's
+        station does not have while its mode list is known, or Off for a member whose
+        station the eufy app does not offer it on (:class:`UnsupportedError`;
         :meth:`Station.target_mode_name`). A member's ``mode`` title is its station's
         name for the mode (a custom mode's own title) where known.
         :class:`ProtocolError` when the cloud accepts the group but does not list it.
@@ -2592,7 +2724,7 @@ class EufySecurity:
         :meth:`async_create_arming_group`, plus ``ValueError`` when neither ``name`` nor
         ``members`` is given and :class:`UnsupportedError` for a group the house does
         not have. A member keeping its mode keeps the mode name stored with it unless
-        its station names the mode.
+        its station names the mode; one keeping Off needs no local station.
         """
         if name is None and members is None:
             raise ValueError("pass a name or members to update an arming group")
@@ -2606,7 +2738,9 @@ class EufySecurity:
         chosen = (
             group.members
             if targets is None
-            else arming.build_members(house, targets, group, titles=self._member_titles(targets))
+            else arming.build_members(
+                house, targets, group, titles=self._member_titles(targets, group.members)
+            )
         )
         await self.cloud.async_update_arming_group(
             house.house_id,
@@ -2649,7 +2783,7 @@ class EufySecurity:
         (a station reached on demand is woken), ``ALREADY`` when it reports the target mode,
         else ``CHANGED`` with the mode it applied, or ``FAILED`` with the error, also
         for a member this client has no local station for (remote, served by another
-        account, left out) or whose target mode the library cannot write. Partial
+        account, left out) or whose station does not have the target mode. Partial
         application is normal: :attr:`~.cloud.arming.ArmingActivation.complete` says
         whether every member is in its target mode.
         """
@@ -2682,7 +2816,7 @@ class EufySecurity:
             )
 
         mode = member.mode
-        if not isinstance(mode, GuardMode) or mode not in arming.MODE_TITLES:
+        if not isinstance(mode, GuardMode):
             error = UnsupportedError(f"guard mode {int(mode)} cannot be written")
             return result(arming.ArmingOutcome.FAILED, error=error)
         station = self.stations.get(member.device_sn)
@@ -2703,13 +2837,24 @@ class EufySecurity:
             return result(arming.ArmingOutcome.FAILED, error=err)
         return result(arming.ArmingOutcome.CHANGED, applied=applied)
 
-    def _member_titles(self, targets: Mapping[str, GuardMode]) -> dict[str, str]:
+    def _member_titles(
+        self, targets: Mapping[str, GuardMode], stored: Iterable[arming.ArmingGroupMember] = ()
+    ) -> dict[str, str]:
         """Each target's mode name on its local station where that station's modes are
-        known (:meth:`Station.target_mode_name`, which refuses a custom mode the station
-        does not have)."""
+        known (:meth:`Station.target_mode_name`, which refuses a mode the station does not
+        have). Off needs that station: without one the library cannot tell whether the eufy
+        app offers it, and raises ``UnsupportedError``, except for a member of the group's
+        ``stored`` ones that already has Off."""
         titles: dict[str, str] = {}
+        kept_off = {member.device_sn for member in stored if member.mode == GuardMode.OFF}
         for serial, mode in targets.items():
             station = self.stations.get(serial)
+            if station is None and mode is GuardMode.OFF and serial not in kept_off:
+                raise UnsupportedError(
+                    f"{redact_serial(serial)} has no local station in this client to check "
+                    "for the Off mode (6)",
+                    device_sn=serial,
+                )
             if station is not None and (name := station.target_mode_name(mode)) is not None:
                 titles[serial] = name
         return titles
@@ -2781,6 +2926,42 @@ class _CachedKeyRefreshLatch:
                 "%s: key accepted; key-refresh latch cleared", redact_serial(self._serial)
             )
             await self._cache.async_save()
+
+
+class _CachedKeyOverride:
+    """The key override of one station, persisted in the session cache."""
+
+    def __init__(self, cache: SessionCache, serial: str) -> None:
+        self._cache = cache
+        self._serial = serial
+
+    def current(self) -> StoredKeyOverride | None:
+        return self._cache.key_override(self._serial)
+
+    async def async_drop(self, stored: StoredKeyOverride, reason: str) -> None:
+        if self.current() != stored:
+            return
+        self._cache.drop_key_override(self._serial)
+        _LOGGER.info("%s: key override dropped: %s", redact_serial(self._serial), reason)
+        try:
+            await self._cache.async_save()
+        except StorageError as err:
+            # The handshake goes on: a restart that reads the override back decides it again.
+            _LOGGER.warning("session cache not saved: %s", err)
+
+
+def _opening_keys(reply: ConnInit, keys: Iterable[tuple[int, str | None]]) -> dict[int, str]:
+    """The (cipher id, ECC key) pairs of ``keys`` whose key opens ``reply``."""
+    return {cid: key for cid, key in keys if key and opens_conn_init(reply, key)}
+
+
+def _named_key_works(serial: str, cipher_id: int) -> KeyOverrideError:
+    return KeyOverrideError(
+        f"cipher {cipher_id}'s own key works for {redact_serial(serial)}: nothing to override",
+        reason=KeyOverrideRefusal.NAMED_KEY_WORKS,
+        cipher_id=cipher_id,
+        device_sn=serial,
+    )
 
 
 def _last_login(cache: SessionCache) -> float | None:

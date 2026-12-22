@@ -480,13 +480,14 @@ takes both.
 
 A member is `{"device_sn", "mode", "mode_id"}`: the station's (or standalone device's)
 serial, never a paired device's; `mode_id` the guard mode it takes (command 1224's codes:
-0 Away, 1 Home, 2 Schedule, 3–5 Custom 1–3, 47 Geofencing, 63 Disarmed); `mode` the mode's
-display name when saved (`Away`, `Home`, `Disarmed`, `Schedule`, `Geofencing`, or a custom
-mode's own name), display only. The library sends those English names and `Custom N` for
-a custom mode whose name it does not know, and keeps a stored name for a member whose mode
-does not change. `user_name` is the account's nickname, as the app sends it: the login
-answer's `nick_name`, else the profile's (`get_profile` above, asked once and cached with
-the session), else the e-mail's local part.
+0 Away, 1 Home, 2 Schedule, 3–5 Custom 1–3, 6 Off on a station the app offers it on, 47
+Geofencing, 63 Disarmed); `mode` the mode's display name when saved (`Away`, `Home`,
+`Off`, `Disarmed`, `Schedule`, `Geofencing`, or a custom mode's own name), display only.
+The library sends those English names and `Custom N` for a custom mode whose name it does
+not know, and keeps a stored name for a member whose mode does not change. `user_name` is
+the account's nickname, as the app sends it: the login answer's `nick_name`, else the
+profile's (`get_profile` above, asked once and cached with the session), else the e-mail's
+local part.
 
 A group (`data.groups[]`): `group_id` (string), `group_name`, `status` (`"1"` on the group
 the app shows highlighted, `"0"` otherwise; read as the last activated group, inferred),
@@ -587,8 +588,10 @@ instead in both cases
 **[verified]**) as `CipherRecord`s, uncached; `CipherRecord.check_rsa()` and
 `ecc_state` report whether each key is usable without exposing it. The account report
 (`async_account_report`) also checks each swept ECC key against the CONN_INIT reply a
-station's re-fetched key failed, by cipher id only
+station's named key failed, by cipher id only
 ([session-crypto.md](session-crypto.md#conn_init-establishing-the-session-key-verified)).
+Enabling a [key override](session-crypto.md#key-override-the-librarys-own-opt-in) sends the
+same request once.
 
 The key belongs to the **cipher id under the owner**, not to the serial **[verified]**:
 asked for ids 0–400 with each serial on one account (a HomeBase 3, a T8170, two T8160
@@ -697,7 +700,7 @@ per start.
 | account password | until the cloud rejects it | a lost session (expiry, cache layout change) logs in again unattended |
 | `key_ident`, `shared_key`, `auth_token`, logged-in `user_id` | until expiry, a session-expired answer, or a kick-out (26084, which also blocks automatic logins until a forced one) | a login per start hits 100028 |
 | per-station owner `admin_user_id` | until the sharing changes | every command needs it |
-| per-station `ecc_private_key` of the cipher the station names (`ciphers.<id>`), its RSA `private_key` when served (`rsa_ciphers.<id>`), and that id (`cipher_id`) | until the station is re-bound | several round trips behind a WAF, and may cost a login |
+| per-station `ecc_private_key` of the cipher the station names (`ciphers.<id>`), its RSA `private_key` when served (`rsa_ciphers.<id>`), that id (`cipher_id`), and a key override's key (`key_override`) | until the station is re-bound | several round trips behind a WAF, and may cost a login |
 | FCM credentials and token | install-scoped | Google identity of the install ([events.md](events.md)) |
 
 Rules the library follows: at most one automatic re-login per call, and only on a
@@ -722,7 +725,9 @@ credentials, network) sets nothing, so it cannot wedge the station. While the la
 set, a rejected key raises `KeyRejectedError` without contacting the cloud. One more
 automatic fetch is allowed once `KEY_REFRESH_SLOW_RETRY` (24 h) has passed, and that
 fetch re-stamps the latch. The latch clears when a handshake succeeds, on
-`async_reset_key_refresh(serial)` (the release), and on `async_reauthenticate`. Each
+`async_reset_key_refresh(serial)` (the release), on `async_enable_key_override(serial)`
+([session-crypto.md](session-crypto.md#key-override-the-librarys-own-opt-in)), and on
+`async_reauthenticate`. Each
 fetch that returned the key the handshake uses (the RSA key for the RSA handshake, else
 the ECC key) emits `CredentialsRefreshed`; one that leaves an RSA station on its static
 key emits none.

@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 
 from eufy_home_security.rtc.reorder import (
+    MAX_DROPOUT,
+    MAX_MISORDER,
     REORDER_DEPTH,
     REORDER_WINDOW,
     Released,
@@ -62,9 +64,10 @@ class Rules:
 
 def test_the_bounds_hold_the_apps_packet_buffer_and_a_short_wait() -> None:
     """At most 512 packets held (the app's packet buffer starts at that size), a gap waited
-    for 0.1 s."""
+    for 0.1 s; a packet more than 3000 ahead or 256 behind is far from the others."""
     assert REORDER_DEPTH == 512
     assert REORDER_WINDOW == 0.1
+    assert (MAX_DROPOUT, MAX_MISORDER) == (3000, 256)
 
 
 def test_packets_in_order_pass_at_once() -> None:
@@ -172,6 +175,28 @@ def test_the_order_is_by_extended_index_across_a_sequence_wrap() -> None:
     assert buf.stats.reordered == 1
 
 
+def test_a_sequence_number_extends_to_the_index_nearest_the_highest_taken() -> None:
+    buf = buffer()
+    wrap = 1 << 16
+    assert buf.extend(5) == wrap + 5  # room for packets before the first
+    buf.push(buf.extend(5), 5)
+    assert buf.extend(0xFFFE) == wrap - 2
+    assert buf.extend(5 + 0x7FFF) == wrap + 5 + 0x7FFF
+    assert buf.extend(5 + 0x8000) == 5 + 0x8000  # half the range away: behind
+    for sequence in range(5, 0xFFFF, MAX_DROPOUT):
+        buf.push(buf.extend(sequence), 0)
+    assert buf.extend(3) == 2 * wrap + 3
+    buf.push(buf.extend(3), 0)
+    buf.push(buf.extend(0xFFFF), 0)  # late, from before the wrap
+    assert buf.extend(4) == 2 * wrap + 4
+
+
+def test_a_packet_from_before_a_wrap_behind_the_first_one_is_put_in_front() -> None:
+    buf = buffer(frames=Rules(opens={0xFFFF}))
+    assert buf.push(buf.extend(0), 0) == []
+    assert buf.push(buf.extend(0xFFFF), 0xFFFF) == [Released(0xFFFF, False), Released(0, False)]
+
+
 def test_a_given_up_gap_releases_from_the_lowest_held_packet_not_the_oldest() -> None:
     clock = Clock()
     buf = buffer(clock, window=0.5)
@@ -180,6 +205,106 @@ def test_a_given_up_gap_releases_from_the_lowest_held_packet_not_the_oldest() ->
     out = buf.push(6, 6)
     assert out == [Released(3, True), Released(5, True), Released(6, False)]
     assert (buf.stats.lost, buf.held) == (3, 0)
+
+
+# ── packets far from the others ──────────────────────────────────────────────
+
+AT = 100_000  # the last index taken before a far packet
+
+
+@pytest.mark.parametrize(
+    ("index", "far"),
+    [
+        (AT + MAX_DROPOUT, False),
+        (AT + MAX_DROPOUT + 1, True),
+        (AT + 1 - MAX_MISORDER, False),
+        (AT - MAX_MISORDER, True),
+    ],
+    ids=["ahead", "far-ahead", "behind", "far-behind"],
+)
+def test_the_order_restarts_only_at_packets_far_from_the_others(index: int, far: bool) -> None:
+    """A near packet ahead is held behind its gap, a near one behind is late, and the next
+    one changes neither; two far ones in a row restart the order at the first."""
+    buf = buffer()
+    buf.push(AT, AT)
+    out = push_all(buf, [index, index + 1])
+    assert out == ([Released(index, True), Released(index + 1, False)] if far else [])
+    assert buf.stats.order_restarts == int(far)
+    behind = not far and index < AT
+    assert (buf.stats.late, buf.held) == (2 * behind, 2 * (not far and not behind))
+
+
+def test_the_dropout_is_counted_from_the_highest_packet_held() -> None:
+    buf = buffer()
+    push_all(buf, [AT, AT + MAX_DROPOUT, AT + 2 * MAX_DROPOUT])
+    assert (buf.held, buf.stats.late) == (2, 0)
+
+
+@pytest.mark.parametrize("far", [AT + 30_000, AT - 30_000], ids=["ahead", "behind"])
+def test_one_far_packet_is_dropped_and_the_order_goes_on(far: int) -> None:
+    """Also when its follower comes after a packet in order: it no longer counts."""
+    buf = buffer()
+    buf.push(AT, AT)
+    assert push_all(buf, [far, AT + 1, far + 1, AT + 2]) == [
+        Released(AT + 1, False),
+        Released(AT + 2, False),
+    ]
+    assert buf.stats == ReorderStats(late=2)
+
+
+def test_a_late_packet_after_a_far_one_drops_it_too() -> None:
+    """Any packet between a far one and its follower cancels the restart, a duplicate too."""
+    buf = buffer()
+    far = AT + 30_000
+    buf.push(AT, AT)
+    assert push_all(buf, [far, AT, far + 1, AT + 1]) == [Released(AT + 1, False)]
+    assert buf.stats == ReorderStats(late=3)
+
+
+def test_far_packets_that_do_not_follow_each_other_do_not_restart_the_order() -> None:
+    """A duplicate, a skipped number and the number before: each takes the place of the one
+    kept aside."""
+    buf = buffer()
+    far = AT + 30_000
+    buf.push(AT, AT)
+    assert push_all(buf, [far, far, far + 2, far + 1]) == []
+    assert buf.stats == ReorderStats(late=3)
+    assert buf.push(far + 2, far + 2) == [Released(far + 1, True), Released(far + 2, False)]
+    assert buf.stats == ReorderStats(late=3, order_restarts=1)
+
+
+def test_a_restarted_order_drops_the_packets_held_and_goes_on_in_its_new_numbers() -> None:
+    """The old numbers are far from the new ones, and so may restart the order again."""
+    buf = buffer()
+    buf.push(buf.extend(40_000), 0)
+    assert buf.push(buf.extend(40_002), 2) == []
+    assert buf.push(buf.extend(100), 10) == []
+    assert buf.push(buf.extend(101), 11) == [Released(10, True), Released(11, False)]
+    assert buf.held == 0
+    assert buf.push(buf.extend(102), 12) == [Released(12, False)]
+    assert buf.push(buf.extend(40_003), 3) == []
+    assert buf.push(buf.extend(40_004), 4) == [Released(3, True), Released(4, False)]
+    assert buf.stats == ReorderStats(order_restarts=2)
+
+
+def test_an_order_restarted_lower_again_and_again_goes_on() -> None:
+    buf = buffer()
+    sequence = 0
+    buf.push(buf.extend(sequence), 0)
+    for restarts in range(1, 9):
+        sequence = (sequence - 30_000) % (1 << 16)
+        for step in range(2):
+            out = buf.push(buf.extend(sequence + step), step)
+        assert out == [Released(0, True), Released(1, False)]
+        assert buf.stats == ReorderStats(order_restarts=restarts)
+
+
+def test_a_far_packet_at_the_edge_of_the_range_is_followed_past_it() -> None:
+    """The follower of a packet half the range ahead extends to an index behind."""
+    buf = buffer()
+    buf.push(buf.extend(0), 0)
+    assert buf.push(buf.extend(0x7FFF), 1) == []
+    assert buf.push(buf.extend(0x8000), 2) == [Released(1, True), Released(2, False)]
 
 
 # ── the start of an SSRC's packets ───────────────────────────────────────────

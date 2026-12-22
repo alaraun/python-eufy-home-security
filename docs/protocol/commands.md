@@ -200,6 +200,7 @@ that serves reads, and do not resend into a stall — each resend queues again.
 | 1 | Home | **[verified]** |
 | 2 | Schedule | **[verified]** as the *selected* mode (see below) |
 | 3, 4, 5 | Custom 1, 2, 3 | **[app]** |
+| 6 | Off, only where the app offers it (see below) | **[declared: app]**, the station's report of it reported by a user |
 | 47 | Geofence | **[app]** |
 | 63 | Disarmed | **[verified]** |
 
@@ -214,6 +215,16 @@ that serves reads, and do not resend into a stall — each resend queues again.
   station model's generated data (`model_settings.arms_by_scalar`). A camera paired to a
   HomeBase is armed through the HomeBase, in the HomeBase's form. Not verified on
   hardware for the scalar form.
+
+- **Off (6) [declared, eufy app].** "All alarms off", a mode of its own beside Disarmed (63,
+  "Disable all device triggers"); it is sent like every other mode. The app offers it on a
+  station whose stored mode list (1256) has an entry for 6, and adds it to the list when
+  all three hold: a keypad (cloud `device_type` 11) is paired to the station; the station's
+  firmware reaches the app's bundled threshold 2.0.8.4, compared as one number (the digits
+  up to the first other character, dots dropped: `3.4.2.6h` is 3426); and the station is no
+  T7000, T8N00, T9000 or T90H1 (`APP_OFF_MODE_FIRMWARE` and `APP_NO_OFF_MODE` in
+  `devices/app_models.py`, generated). The library writes 6 under the same rule and raises
+  `UnsupportedError` before sending elsewhere. The write is not verified on hardware.
 
 - `user_name` is free text. The station records it in its event history as "by
   <user_name>" without authenticating it. The station also writes an `ARMING_EVT`
@@ -1436,7 +1447,8 @@ Codec: `p2p/station_config_codecs.py` (pure); absent or blank means "not set".
 
 **Mode list (1256).** Home (1), Away (0) and Disarmed (63) always exist and the app
 shows them as "Home", "Away" and "Disarmed" whatever the list says; Custom 1–3 (3, 4,
-5) exist only when listed, under their `title`. A write is a frame of type 1256 whose
+5) exist only when listed, under their `title`; an entry for Off (6) makes the app offer Off,
+and a write keeps it. A write is a frame of type 1256 whose
 body is the same document, stored as-is: `operate_type` 100 adds (the list with the new
 entry), 101 deletes (the list without the mode), 102 modifies (the list with the entry
 changed); `mode_id` names the mode concerned. The written list never carries Disarmed.

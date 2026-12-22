@@ -20,8 +20,8 @@ streams that need it and hung up when the last of them closed. A data call that 
 meanwhile (the station hung up, its data channel or ICE failed) is placed again by the
 next open that needs it; a stop whose data call is not up is not sent (the close never
 places a data call). The open names the station's next message id, 1 to 255, then 1
-again (per station, as the eufy app counts it). Declared (eufy app); not run against a
-device yet.
+again (per station, as the eufy app counts it). Declared (eufy app); no frame has been
+decoded from a device yet.
 """
 
 from __future__ import annotations

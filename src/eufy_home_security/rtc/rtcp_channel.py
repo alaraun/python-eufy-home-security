@@ -1,8 +1,7 @@
 """The reliable command channel carried inside RTCP APP packets on an RTC call.
 
 Commands travel in RTCP APP packets with name ``AZWC`` and subtype 0, sent with the
-client's audio SSRC, raw over ICE (not SRTCP: the call keys SRTP through SDES and
-runs no DTLS), so inbound packets are taken out before any SRTCP unprotect. Inside
+client's audio SSRC, plain over ICE (no SRTCP, as all of a live call's packets). Inside
 each packet is one frame of a small reliable protocol. This module is the frame codec
 and the channel; wrapping a frame in an RTCP APP packet (:class:`~.media.RtcpApp`) and
 moving it over ICE is the caller's job.

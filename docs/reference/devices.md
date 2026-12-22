@@ -431,7 +431,7 @@ Kind markers (a block without a known serial): 1601, 1605, 1609
 | away | 0 | verified | live guard-mode transitions through the library, T8030 HomeBase 3 fw 3.8.7.4 (each reported over P2P (0x047f) and read back from the parameter dump) |
 | home | 1 | verified | live guard-mode transitions through the library, T8030 HomeBase 3 fw 3.8.7.4 (each reported over P2P (0x047f) and read back from the parameter dump) |
 | custom_1 | 3 | verified | live guard-mode transitions through the library, T8030 HomeBase 3 fw 3.8.7.4 (each reported over P2P (0x047f) and read back from the parameter dump) |
-| off | 6 | declared | eufy app guard-mode enum (GUARD_TYPE_OFF = 6) (no use found in the app and never reported by a station; report-only: the library refuses to write it and disarms with 63) |
+| off | 6 | declared | eufy app: a mode of the station's stored list, or of a station with a keypad (written only where the app offers it; its report by a station is reported by a user (HomeBase 2 with a keypad)) |
 | disarmed | 63 | verified | live guard-mode transitions through the library, T8030 HomeBase 3 fw 3.8.7.4 (each reported over P2P (0x047f) and read back from the parameter dump) |
 
 Modes not listed carry no recorded evidence.

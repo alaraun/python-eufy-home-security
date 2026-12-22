@@ -14,8 +14,6 @@ from eufy_home_security.rtc.frame_crypto import MediaCipher
 from eufy_home_security.rtc.live_media import RtcMediaReceiver
 from eufy_home_security.rtc.live_stream import RtcLiveStream
 from eufy_home_security.rtc.media import RtcpApp
-from eufy_home_security.rtc.sdp import SDES_INLINE_KEY
-from eufy_home_security.rtc.srtp import SrtpContext
 from eufy_home_security.testing.rtc import PipeIce
 from eufy_home_security.testing.rtc_media import (
     MEDIA_IV,
@@ -56,9 +54,7 @@ def stream(
     log_name: str = "station",
     channel: int | None = None,
 ) -> RtcLiveStream:
-    receiver = RtcMediaReceiver(
-        SrtpContext.from_inline(SDES_INLINE_KEY), MediaCipher(MEDIA_KEY, MEDIA_IV)
-    )
+    receiver = RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV))
     return RtcLiveStream(
         ice,
         receiver,
@@ -192,9 +188,9 @@ async def test_heartbeats_alone_are_no_media() -> None:
     assert live.receive_stats.heartbeats == 3
 
 
-async def test_plain_rtp_video_is_media_that_decodes_no_keyframe() -> None:
+async def test_video_under_another_key_is_media_that_decodes_no_keyframe() -> None:
     client, device = pair()
-    tx = FakeRtcMediaSender(VideoCodec.H264, srtp=False)
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=b"0123456789abcdef")
     live = stream(client, Stops(), first=0.2)
     async with asyncio.timeout(1):
         await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
@@ -347,7 +343,7 @@ async def test_rtcp_reaches_its_handler() -> None:
         seen.append(packet)
         got.set()
 
-    receiver = RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None)
+    receiver = RtcMediaReceiver(None)
     live = RtcLiveStream(client, receiver, stop=Stops(), on_rtcp=on_rtcp)
     packet = RtcpApp(0, 7, b"AZWC", b"body").encode()
     async with asyncio.timeout(5):
@@ -375,9 +371,7 @@ async def test_a_stream_whose_stop_closes_the_connection_ends_cleanly() -> None:
         await client.close()
         await asyncio.sleep(0.01)  # the pump sees the closed connection
 
-    s = RtcLiveStream(
-        client, RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None), stop=stop
-    )
+    s = RtcLiveStream(client, RtcMediaReceiver(None), stop=stop)
     await asyncio.sleep(0)
     await s.aclose()
     with pytest.raises(StopAsyncIteration):
@@ -392,9 +386,7 @@ async def test_a_cancel_of_the_closer_during_aclose_reaches_it() -> None:
         assert closer is not None
         asyncio.get_running_loop().call_soon(closer.cancel)  # lands while the pump ends
 
-    s = RtcLiveStream(
-        client, RtcMediaReceiver(SrtpContext.from_inline(SDES_INLINE_KEY), None), stop=stop
-    )
+    s = RtcLiveStream(client, RtcMediaReceiver(None), stop=stop)
     await asyncio.sleep(0)
     closer = asyncio.get_running_loop().create_task(s.aclose())
     await asyncio.wait({closer})
@@ -490,9 +482,7 @@ async def test_a_keyframe_tap_gets_no_keyframe_arriving_after_the_close() -> Non
 
     live = RtcLiveStream(
         client,
-        RtcMediaReceiver(
-            SrtpContext.from_inline(SDES_INLINE_KEY), MediaCipher(MEDIA_KEY, MEDIA_IV)
-        ),
+        RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV)),
         stop=stop,
     )
     async with asyncio.timeout(5):

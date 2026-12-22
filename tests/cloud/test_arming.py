@@ -190,12 +190,14 @@ def test_a_name_the_app_refuses_is_a_value_error(name: str) -> None:
         arming.check_group_name(name)
 
 
-def test_every_writable_mode_can_be_a_target_and_off_cannot() -> None:
+def test_every_guard_mode_can_be_a_target() -> None:
     assert arming.target_modes({SYNTHETIC.station_sn: "away", SYNTHETIC.camera_sn: 63}) == {
         SYNTHETIC.station_sn: GuardMode.AWAY,
         SYNTHETIC.camera_sn: GuardMode.DISARMED,
     }
-    for bad in (GuardMode.OFF, 7, "armed", True):
+    assert arming.target_mode(6) is GuardMode.OFF
+    assert arming.target_mode("off") is GuardMode.DISARMED
+    for bad in (7, "armed", True):
         with pytest.raises(ValueError, match="guard mode"):
             arming.target_mode(bad)
     with pytest.raises(ValueError, match="at least one member"):
@@ -240,8 +242,9 @@ def test_house_rules_unique_names_known_groups_and_professional_arming() -> None
     assert not arming.uses_professional_arming([SYNTHETIC.station_sn, SYNTHETIC.camera_sn])
 
 
-def test_every_writable_guard_mode_has_a_title() -> None:
-    assert set(arming.MODE_TITLES) == set(GuardMode) - {GuardMode.OFF}
+def test_every_guard_mode_has_a_title() -> None:
+    assert set(arming.MODE_TITLES) == set(GuardMode)
+    assert arming.mode_title(GuardMode.OFF) == "Off"
     assert arming.mode_title(GuardMode.GEOFENCE) == "Geofencing"
     assert arming.mode_title(99) == "99"
 

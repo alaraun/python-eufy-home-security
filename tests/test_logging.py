@@ -94,6 +94,36 @@ def test_an_invitations_sealed_code_is_masked() -> None:
     assert sealed[:-4] not in str(Payload({"invites": [{"encrypted_data": sealed}]}))
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("setup_code", "12345678"),
+        ("setupCode", "12345678"),
+        ("setup_id", "X-HM://0000TEST0TEST"),
+        ("setupId", "X-HM://0000TEST0TEST"),
+        ("p2p_license", "TESTLI"),
+        ("ndt_license", "TESTLI"),
+    ],
+)
+def test_payload_masks_a_device_s_pairing_and_license_values(key: str, value: str) -> None:
+    entry = {"device_model": "T8030", key: value}
+    assert str(Payload(entry)) == f'{{"device_model": "T8030", "{key}": "***"}}'
+    assert value not in str(Payload({"data": json.dumps([entry])}))
+    assert str(Payload({key: ""})) == f'{{"{key}": ""}}'
+
+
+def test_payload_masks_the_family_id_of_a_member_record() -> None:
+    entry = {"member": {"family_id": 987654321, "member_type": 1}}
+    assert str(Payload(entry)) == '{"member": {"family_id": "***4321", "member_type": 1}}'
+
+
+def test_payload_masks_the_station_wifi_mac_parameter() -> None:
+    entry = {"params": [{"param_type": 1071, "param_value": "02005E001234"}]}
+    shown = str(Payload(entry))
+    assert "02005E001234" not in shown
+    assert '"***1234"' in shown
+
+
 def test_a_credential_still_shows_whether_one_was_given() -> None:
     assert str(Credential(None)) == "None"
     assert str(Credential("")) == ""
@@ -168,6 +198,7 @@ def _secrets_restored() -> Iterator[None]:
         ("action_user_nick", "Kim Smith", "***mith"),
         ("nick", "Kim", "***"),
         ("address", "Main St 1", "***St 1"),
+        ("cpuid", "000a00b0c000d0ee", "***d0ee"),
     ],
 )
 @pytest.mark.usefixtures("_secrets_restored")
@@ -304,6 +335,23 @@ def test_hexdump_stars_identifying_json_members() -> None:
 
     set_secret_logging(True)
     assert str(HexDump(data)) != str(HexDump(hidden))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("setup_code", "12345678"),
+        ("p2p_license", "TESTLI"),
+        ("password", "hunter2x"),
+        ("dsk_key", "abcdefgh"),
+    ],
+)
+def test_hexdump_stars_credential_and_secret_json_members(key: str, value: str) -> None:
+    data = json.dumps({"cmd": 1350, key: value}).encode()
+    hidden = _hidden_bytes(data)
+    assert len(hidden) == len(data)
+    assert value.encode() not in hidden
+    assert b'"cmd": 1350' in hidden
 
 
 @pytest.mark.usefixtures("_secrets_restored")

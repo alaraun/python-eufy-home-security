@@ -7,6 +7,7 @@ import gc
 import importlib.util
 import inspect
 import logging
+import socket
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
@@ -140,6 +141,18 @@ def test_without_aioice_the_transport_names_the_extra(monkeypatch: pytest.Monkey
         IceTransport()
 
 
+async def connect_both(aioice: Any, client: IceTransport, device: Any, lines: list[str]) -> None:
+    """Connect ``client`` (credentials ``abcd``, candidate ``lines``) and its ``device``."""
+    for line in lines:
+        await device.add_remote_candidate(aioice.Candidate.from_sdp(line[len("candidate:") :]))
+    device.remote_username, device.remote_password = "abcd", "p" * 22
+    async with asyncio.timeout(10):
+        await asyncio.gather(
+            client.connect(remote_ufrag=device.local_username, remote_pwd=device.local_password),
+            device.connect(),
+        )
+
+
 @needs_aioice
 async def test_the_controlled_client_connects_to_a_controlling_peer(
     loopback_only: None, aioice: Any
@@ -158,16 +171,7 @@ async def test_the_controlled_client_connects_to_a_controlling_peer(
         assert connection._use_ipv6 is False
         assert (connection.local_username, connection.local_password) == ("abcd", "p" * 22)
         assert all(line.startswith("candidate:") for line in lines)
-        for line in lines:
-            await device.add_remote_candidate(aioice.Candidate.from_sdp(line[len("candidate:") :]))
-        device.remote_username, device.remote_password = "abcd", "p" * 22
-        async with asyncio.timeout(10):
-            await asyncio.gather(
-                client.connect(
-                    remote_ufrag=device.local_username, remote_pwd=device.local_password
-                ),
-                device.connect(),
-            )
+        await connect_both(aioice, client, device, lines)
         assert client.selected_pair() == ("host", "host")
         await client.send(b"to device")
         async with asyncio.timeout(5):
@@ -179,6 +183,33 @@ async def test_the_controlled_client_connects_to_a_controlling_peer(
         await device.close()
     with pytest.raises(CommunicationError):
         await client.recv()
+
+
+@needs_aioice
+async def test_a_datagram_from_an_address_of_no_candidate_pair_is_not_taken(
+    loopback_only: None, aioice: Any
+) -> None:
+    """Nothing authenticates a media packet, so its source address is the only check."""
+    client = IceTransport()
+    device = aioice.Connection(ice_controlling=True, components=1, use_ipv6=False)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger:
+        stranger.bind(("127.0.0.1", 0))
+        try:
+            await device.gather_candidates()
+            for candidate in device.local_candidates:
+                client.add_remote_candidate(f"candidate:{candidate.to_sdp()}")
+            lines = await client.gather(local_ufrag="abcd", local_pwd="p" * 22, turn=None)
+            await connect_both(aioice, client, device, lines)
+            assert client._connection is not None
+            local = client._connection.local_candidates[0]
+            stranger.sendto(b"\x80\x61 from a stranger", (local.host, local.port))
+            await asyncio.sleep(0.05)  # the stranger's datagram is read first
+            await device.send(b"\x80\x61 from the device")
+            async with asyncio.timeout(5):
+                assert await client.recv() == b"\x80\x61 from the device"
+        finally:
+            await client.close()
+            await device.close()
 
 
 @needs_aioice

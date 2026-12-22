@@ -14,7 +14,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
-from types import MappingProxyType
 from typing import Any, Final
 
 from .._logging import redact, redact_serial
@@ -39,13 +38,10 @@ NAME_FORBIDDEN_CHARACTERS: Final = frozenset(
 """Characters the app refuses in a group name (with emoji)."""
 _EMOJI_JOINERS: Final = frozenset("\u200d\ufe0f\u20e3")
 
-MODE_TITLES: Final[Mapping[GuardMode, str]] = MappingProxyType(
-    {mode: label for mode, label in GUARD_MODE_LABELS.items() if mode is not GuardMode.OFF}
-)
+MODE_TITLES: Final[Mapping[GuardMode, str]] = GUARD_MODE_LABELS
 """The ``mode`` title sent with each member: the app's English mode names, which are
 the display labels (:data:`~..models.GUARD_MODE_LABELS`). For a custom mode the app
-sends the mode's own name; ``Custom N`` stands in when it is not known. Every writable
-guard mode is a key (:attr:`GuardMode.OFF` is report-only)."""
+sends the mode's own name; ``Custom N`` stands in when it is not known."""
 
 
 class ArmingGroupPreset(IntEnum):
@@ -302,13 +298,10 @@ def _emoji(char: str) -> bool:
 
 
 def target_mode(mode: GuardMode | int | str) -> GuardMode:
-    """``mode`` as a writable :class:`GuardMode` (a name or a code, see
-    :meth:`GuardMode.parse`); :class:`ValueError` for anything else, including the
-    report-only :attr:`GuardMode.OFF`."""
-    parsed = GuardMode.parse(mode)
-    if parsed not in MODE_TITLES:
-        raise ValueError(f"guard mode {parsed.name.lower()} cannot be a group target")
-    return parsed
+    """``mode`` as a :class:`GuardMode` (a name or a code, see :meth:`GuardMode.parse`);
+    :class:`ValueError` for anything else. Whether the member's station has the mode is
+    the client's check."""
+    return GuardMode.parse(mode)
 
 
 def mode_title(mode: GuardMode | int) -> str:

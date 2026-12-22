@@ -115,6 +115,7 @@ from ..crypto import (
     load_rsa_private_key,
 )
 from ..did import Did
+from ..key_override import KeyOverrideStore
 from ..media import (
     DECODABLE_STILLS,
     PLAY_CTRL_VALUES,
@@ -418,7 +419,8 @@ class P2PCredentials(CommandIdentity):
 
     ``account_id`` and ``user_name`` as :class:`CommandIdentity`. ``ecc_private_key`` is the
     owner's private key of cipher ``cipher_id``, the cipher the station names in its
-    CONN_INIT (40 on a HomeBase 3, 98 on a T8170); empty when the cipher has none.
+    CONN_INIT (40 on a HomeBase 3, 98 on a T8170) or, once a key override opened the
+    reply, that override's; empty when the cipher has none.
     ``rsa_private_key`` is the same cipher's RSA key (the cloud's ``private_key``),
     which a station answering with the RSA CONN_INIT needs; None when not held.
     """
@@ -603,6 +605,7 @@ class StationSession:
         local_networks: Sequence[IPv4Network] | None = None,
         e2e_keys: E2EKeyProvider | None = None,
         held_keys: HeldKeys | None = None,
+        key_override: KeyOverrideStore | None = None,
         command_channel: int = STATION_CHANNEL,
         link_factory: Callable[[LinkHost], StationLink] | None = None,
     ) -> None:
@@ -627,6 +630,7 @@ class StationSession:
         # a recording fails naming its cipher).
         # held_keys: the ECC keys the client already holds for the account, tried against
         # a CONN_INIT reply the named cipher's key fails the tag check of (reported only).
+        # key_override: the station's opt-in key override (none: the named key only).
         # link_factory: builds the link to the station from the session (None: P2P, from
         # the P2P arguments above; another link leaves them unused).
         self.serial = serial.strip()
@@ -740,6 +744,7 @@ class StationSession:
                 lan_reply_blocked=lan_reply_blocked,
                 local_networks=local_networks,
                 held_keys=held_keys,
+                key_override=key_override,
                 health=self._health,
                 throttle=self._throttle,
                 log_name=self._log_name,
@@ -785,10 +790,18 @@ class StationSession:
     @property
     def rejected_conn_init(self) -> ConnInit | None:
         """The last ECIES CONN_INIT reply of the station that the re-fetched key failed the
-        tag check of (public bytes, see :attr:`P2PLink.rejected_conn_init`); None before
-        one and on a link other than P2P. What :meth:`EufySecurity.async_account_report`
-        checks the owner's swept cipher table against."""
+        tag check of, or a key override opened in the named key's place (public bytes, see
+        :attr:`P2PLink.rejected_conn_init`); None before one and on a link other than P2P.
+        What :meth:`EufySecurity.async_account_report` checks the owner's swept cipher table
+        against."""
         return None if self._p2p_link is None else self._p2p_link.rejected_conn_init
+
+    @property
+    def open_key_rejection(self) -> ConnInit | None:
+        """:attr:`rejected_conn_init` until a handshake of this session succeeds without a key
+        override, then None: what :meth:`EufySecurity.async_enable_key_override` looks a key
+        up for."""
+        return None if self._p2p_link is None else self._p2p_link.open_key_rejection
 
     @property
     def static_key_session(self) -> bool:
@@ -1163,6 +1176,7 @@ class StationSession:
             cipher_id=link.cipher_id,
             conn_init_reply=link.conn_init_reply,
             key_probe=link.key_probe,
+            key_override=link.key_override,
             static_key_session=self.static_key_session,
             media_frames_dropped_for_reader=media.dropped_for_reader,
             media_frames_skipped_for_keyframe=media.skipped_for_keyframe,
@@ -1399,14 +1413,11 @@ class StationSession:
         report, then reads the mode back. A busy result is resent once
         (:func:`~.core.resend_busy`).
 
-        A later report or dump still moves the mode. :attr:`GuardMode.OFF` is report-only
-        and raises :class:`UnsupportedError` before anything is sent: disarm with
-        :attr:`GuardMode.DISARMED`.
+        A later report or dump still moves the mode. Whether the station has ``mode`` is
+        the caller's check (:meth:`~...station.Station.target_mode_name`).
         """
         request_started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
-        if mode is GuardMode.OFF:
-            raise UnsupportedError("guard mode OFF (6) is report-only; disarm with DISARMED (63)")
         await self.async_connect()
         creds = self._require_creds()
         if scalar and self._p2p_link is None:
@@ -3115,6 +3126,7 @@ class StationSession:
             local_networks=p2p._local_networks,
             e2e_keys=self._e2e_keys,
             held_keys=p2p._held_keys,
+            key_override=p2p._key_override,
             command_channel=self._command_channel,
         )
         short._e2e_cipher_keys = self._e2e_cipher_keys

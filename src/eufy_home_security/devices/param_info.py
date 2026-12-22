@@ -45,6 +45,7 @@ from ..models import (
     PARAM_SUB1G_RSSI,
     PARAM_SUB_DEVICE_ASSOCIATION,
     PARAM_SUB_DEVICE_SERIALS,
+    PARAM_WIFI_MAC,
     PARAM_WIFI_RSSI,
     PARAM_WORKING_DAYS,
     SIREN_ACTION_PARAMS,
@@ -127,6 +128,7 @@ STATE_PARAM_INFO: Final[Mapping[int, _StateParam]] = MappingProxyType(
         PARAM_PIR_EVENT_MS: _StateParam("pir_event_ms", "last PIR event", _epoch_ms),
         PARAM_FIRMWARE: _StateParam("firmware", "firmware version"),
         PARAM_LAN_IP: _StateParam("lan_ip", "station LAN address", _address),
+        PARAM_WIFI_MAC: _StateParam("wifi_mac", "station Wi-Fi MAC address", _identifier),
         PARAM_EMMC_USED_PERCENT: _StateParam("emmc_used_percent", "eMMC used", _number("%")),
         PARAM_HUB_NAME: _StateParam("hub_name", "station name", _identifier),
         PARAM_HUB_STATUS: _StateParam(

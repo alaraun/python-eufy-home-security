@@ -127,7 +127,10 @@ HomeBase 3 firmware 3.7.4.3 to 4.1.9.999, or a Video Doorbell T8223/T8224 there 
 a T8025, for example) opens its live view, and takes its live image, over a WebRTC live
 call with the same opt-in, where the library builds its handler's open and stop (each on
 the call the eufy app picks: the live call or the station's data call; declared, not
-verified on hardware; `station.live_support` says which). The read-only `eufy-security
+verified on hardware; `station.live_support` says which). Such a view is not
+authenticated: [someone on the network path can replace the
+picture](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/protocol/rtc-signaling.md#media-plane).
+The read-only `eufy-security
 diagnose rtc` helps build its support: see
 [how-to/diagnose-rtc.md](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/how-to/diagnose-rtc.md).
 

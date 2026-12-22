@@ -115,7 +115,12 @@ from ..devices.settings import (
     report_value,
     scope_for_kind,
 )
-from ..devices.station_config_support import StationFeature, restart_command, station_config_models
+from ..devices.station_config_support import (
+    StationFeature,
+    adds_off_mode,
+    restart_command,
+    station_config_models,
+)
 from ..devices.station_config_support import config_support as station_config_support
 from ..devices.support import Evidence, Support
 from ..devices.talkback import (
@@ -744,6 +749,9 @@ class StationState:
     active_mode: GuardMode | int | None = None
     """The effective guard mode, the one in force (param 1151; ``guard_mode`` when the
     dump lacks it): a schedule slot's mode while Schedule is selected."""
+    adds_off_mode: bool = False
+    """Whether the eufy app adds the Off mode to this station's mode list
+    (:func:`~..devices.station_config_support.adds_off_mode`): the station has a keypad."""
     firmware: str | None
     devices: Mapping[int, SubDeviceState]
     params: Mapping[int, str | None] = field(repr=False)
@@ -2335,6 +2343,12 @@ class Station:
                 by_channel[device.channel] = device
         return by_channel
 
+    def _adds_off_mode(self, dump_firmware: str | None = None) -> bool:
+        """:attr:`StationState.adds_off_mode` by the station's own firmware report, else
+        the cloud's."""
+        firmware = dump_firmware or self.device.main_sw_version
+        return adds_off_mode(self.serial, firmware, [d.device_type for d in self.sub_devices])
+
     def _state(self, dump: ParamDump) -> StationState:
         cloud_by_channel = self._cloud_by_channel()
         blocks = {ch: params for ch, params in dump.devices.items() if ch != STATION_CHANNEL}
@@ -2409,6 +2423,7 @@ class Station:
             product_code=product_code,
             guard_mode=guard_mode,
             active_mode=active_mode,
+            adds_off_mode=self._adds_off_mode(dump_firmware),
             firmware=dump_firmware or self.device.main_sw_version,
             devices=devices,
             params=dict(station),
@@ -2489,8 +2504,9 @@ class Station:
 
         Raises ``UnsupportedError`` before anything is sent for a station model on
         record whose guard mode is *unknown* (:meth:`config_support`: the T8021 and
-        T8028), and for a custom mode the station does not have while its mode list is
-        known (:meth:`target_mode_name`).
+        T8028), for a custom mode the station does not have while its mode list is
+        known, and for :attr:`GuardMode.OFF` on a station the eufy app does not offer it on
+        (:meth:`target_mode_name`). The name ``"off"`` is a disarm (:meth:`GuardMode.parse`).
         """
         guard = GuardMode.parse(mode)
         self._require_guard_mode()
@@ -2917,7 +2933,9 @@ class Station:
         mode, an arming-group member); None while its mode list is not known (no
         state yet, or no source carries the list).
 
-        Raises ``UnsupportedError`` for a custom mode the known list does not define.
+        Raises ``UnsupportedError`` for a custom mode the known list does not define, and
+        for Off unless the eufy app offers it on this station: its mode list holds Off, or
+        the app adds it (:attr:`StationState.adds_off_mode`).
         """
         return self._configuration.target_mode_name(mode)
 

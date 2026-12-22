@@ -9,6 +9,7 @@ from typing import Any
 
 from ...devices.live_view import LensReport
 from ...exceptions import KeyRejectedCause
+from ..key_override import KeyOverride
 from ..media import MediaRecordShape, VideoCodec
 
 STAT_KEY_LIMIT = 64
@@ -212,6 +213,10 @@ class SessionStats:
     """The result of the last check of the other held ECC keys against a reply the
     station's own key failed the tag check of (:class:`KeyProbe`), kept after a later
     handshake succeeds; None before one."""
+    key_override: KeyOverride | None = None
+    """The key override the station's last CONN_INIT reply was opened with
+    (:class:`~..key_override.KeyOverride`, cipher ids only); None when the named cipher's
+    key opened it, or none did."""
     static_key_session: bool = False
     """Whether the current RSA session runs under the static key
     (:attr:`StationSession.static_key_session`)."""

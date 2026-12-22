@@ -34,9 +34,11 @@ from ._station_config_data import (
     REMOTE_CONFIG_TEMPLATE,
     RESTART_COMMAND,
 )
+from .app_models import APP_NO_OFF_MODE, APP_OFF_MODE_FIRMWARE
 from .capabilities import PROFILES, Capability
 from .support import Evidence, Support
 from .types import serial_prefix
+from .versions import remote_build_reached
 
 
 class StationFeature(StrEnum):
@@ -322,6 +324,23 @@ def cross_camera_eligible(serials: Iterable[str | None]) -> tuple[str, ...]:
     """The serials of ``serials`` (the devices paired to one station) that cross-camera
     tracking can follow (:func:`cross_camera_candidate`), in their order."""
     return tuple(s for s in serials if s is not None and cross_camera_candidate(s))
+
+
+#: The cloud ``device_type`` of a keypad paired to a station.
+KEYPAD_DEVICE_TYPE: Final = 11
+
+
+def adds_off_mode(serial: str, firmware: str | None, device_types: Iterable[int]) -> bool:
+    """Whether the eufy app adds the Off guard mode (6) to a station's mode list when the
+    list the station stores (param 1256) lacks it: a keypad is among the paired devices
+    (their cloud ``device_types``), the station's ``firmware`` reaches
+    :data:`~.app_models.APP_OFF_MODE_FIRMWARE` and its ``serial`` has no prefix of
+    :data:`~.app_models.APP_NO_OFF_MODE`. Declared (eufy app)."""
+    return (
+        KEYPAD_DEVICE_TYPE in device_types
+        and remote_build_reached(firmware or "", APP_OFF_MODE_FIRMWARE)
+        and serial_prefix(serial) not in APP_NO_OFF_MODE
+    )
 
 
 def restart_command(product_code: str | None) -> tuple[int, int | None] | None:

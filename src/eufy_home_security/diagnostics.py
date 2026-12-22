@@ -36,11 +36,10 @@ from .devices.recipes import connect_type
 from .exceptions import (
     AuthenticationError,
     EufySecurityError,
-    ProtocolError,
     RateLimitedError,
     SessionReplacedError,
 )
-from .p2p.crypto import ConnInit, conn_init_tag_matches
+from .p2p.crypto import ConnInit, opens_conn_init
 from .storage import SessionCache
 
 __all__ = [
@@ -146,8 +145,10 @@ class DeviceEntryReport:
     the same label as :attr:`OwnerCiphersReport.owner`. ``camera_info`` is the
     :data:`CAMERA_INFO_PARAM` value of the cloud's parameter snapshot; ``param_ids`` the
     ids that snapshot holds (values left out). ``named_cipher_id`` is the cipher the
-    station named in its last CONN_INIT to this library. ``served`` tells whether this
-    client built a station for it (None before a discovery).
+    station named in its last CONN_INIT to this library, ``override_cipher_id`` the cipher
+    its stored key override uses instead (:class:`~.p2p.key_override.KeyOverride`; None
+    without one). ``served`` tells whether this client built a station for it (None before a
+    discovery).
     """
 
     device_sn: str
@@ -175,6 +176,7 @@ class DeviceEntryReport:
     rendezvous_servers: int
     named_cipher_id: int | None
     served: bool | None
+    override_cipher_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -183,7 +185,8 @@ class CipherReport:
 
     ``named_by`` lists the stations (serials redacted) that named this cipher in their
     last CONN_INIT; ``opens_rejected_reply_of`` the served stations (serials redacted)
-    whose last CONN_INIT reply the re-fetched key failed the tag check of
+    whose last CONN_INIT reply the re-fetched key failed the tag check of, or a key override
+    opened in the named key's place
     (:attr:`~.p2p.session.StationSession.rejected_conn_init`: kept after a later successful
     handshake, until the session is rebuilt) and this record's ECC key passes it: the
     record whose key the station wraps to.
@@ -492,14 +495,7 @@ def _opens_rejected(record: CipherRecord, replies: Mapping[str, ConnInit]) -> tu
     key = record.ecc_private_key
     if not key:
         return ()
-    opened: list[str] = []
-    for serial, reply in replies.items():
-        try:
-            if conn_init_tag_matches(reply, key):
-                opened.append(redact_serial(serial))
-        except ProtocolError:
-            continue
-    return tuple(opened)
+    return tuple(redact_serial(sn) for sn, reply in replies.items() if opens_conn_init(reply, key))
 
 
 def _cipher_report(
@@ -546,6 +542,7 @@ def _device_report(
     camera_info = next((p.value for p in params if p.param_id == CAMERA_INFO_PARAM), None)
     model = first.model
     owner = _owner_id(devices, user_id)
+    override = cache.key_override(serial) if is_station else None
     served = (
         None
         if served_stations is None
@@ -581,6 +578,7 @@ def _device_report(
         rendezvous_servers=max(len(d.rendezvous_servers) for d in devices),
         named_cipher_id=cache.station_named_cipher_id(serial) if is_station else None,
         served=served,
+        override_cipher_id=None if override is None else override.override.used_cipher_id,
     )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from eufy_home_security.devices.versions import (
+    remote_build_reached,
     remote_version_at_least,
     version_bigger_than,
     version_equals,
@@ -79,3 +80,25 @@ def test_version_equals(a: str, b: str, equal: bool) -> None:
 )
 def test_remote_version_at_least(device: str, threshold: str, expected: bool) -> None:
     assert remote_version_at_least(device, threshold) is expected
+
+
+@pytest.mark.parametrize(
+    ("device", "threshold", "expected"),
+    [
+        ("2.0.8.4", "2.0.8.4", True),
+        ("2.0.8.3", "2.0.8.4", False),
+        ("3.4.2.6h", "2.0.8.4", True),  # cut at the first letter: 3426
+        ("2.0.8.3h9", "2.0.8.4", False),  # 2083, not 20839
+        ("2.0. 8.4", "2.0.8.4", True),  # spaces are dropped, not a cut
+        ("1.10.8.4", "2.0.8.4", True),  # one number, 11084: not field by field
+        ("3.4.2", "2.0.8.4", False),  # 342
+        ("v3.4.2.6", "2.0.8.4", False),  # a leading letter does not parse
+        ("", "2.0.8.4", False),
+        ("0.0", "0.0", False),  # 0 reaches nothing
+        ("2.0.8.4", "", False),
+        ("99999.99999.9", "2.0.8.4", False),  # over 32 bits
+        pytest.param("9" * 5000, "2.0.8.4", False, id="more digits than int() takes"),
+    ],
+)
+def test_remote_build_reached(device: str, threshold: str, expected: bool) -> None:
+    assert remote_build_reached(device, threshold) is expected

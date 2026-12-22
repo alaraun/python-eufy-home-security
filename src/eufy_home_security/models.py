@@ -34,8 +34,9 @@ class GuardMode(IntEnum):
     CUSTOM_2 = 4
     CUSTOM_3 = 5
     OFF = 6
-    """Report-only: a station may report it, the library never writes it (see
-    ``devices.capabilities.GUARD_MODE_EVIDENCE``)."""
+    """All alarms off, a mode of its own beside ``DISARMED``. Written only to a station the
+    eufy app offers it on, one with a keypad as a rule (see
+    :attr:`~.station_config.StationConfig.settable_modes`)."""
     GEOFENCE = 47
     DISARMED = 63
 
@@ -56,9 +57,11 @@ class GuardMode(IntEnum):
     def parse(cls, value: str | int) -> GuardMode:
         """Parse a mode from its name (``"away"``, ``"custom_2"``, ``"off"``) or code.
 
-        The name ``"off"`` is :attr:`DISARMED` (63, the code that is written), not
-        :attr:`OFF`. Raises :class:`ValueError` (listing the valid names) for anything
-        else, including booleans — ``True`` is an ``int`` to Python, not a guard mode.
+        The name ``"off"`` is :attr:`DISARMED` (63), which every station takes; :attr:`OFF`
+        is named by its code 6 or the member itself, so a mode saved to be restored is saved
+        as its code, not its name. Raises :class:`ValueError` (listing the valid names) for
+        anything else, including booleans — ``True`` is an ``int`` to Python, not a guard
+        mode.
         """
         if isinstance(value, GuardMode):
             return value
@@ -232,6 +235,8 @@ PARAM_HUB_UPGRADE = 1133
 
 # Parameter ids on the station's own block (dev_type 255).
 PARAM_LAN_IP = 1176
+PARAM_WIFI_MAC = 1071
+"""The station's Wi-Fi MAC address (cloud record), 12 hex digits."""
 PARAM_EMMC_USED_PERCENT = 1190
 PARAM_HUB_NAME = 1216
 PARAM_SUB_DEVICE_SERIALS = 1072
@@ -249,7 +254,13 @@ the library's ``SDINFO_EX`` table (``p2p.storage_info.SD_STATUS_GROUPS``)."""
 SUBSYSTEM_FIRMWARE_PARAMS: Final = tuple(range(5006, 5013))
 """Version strings of the station's subsystems; no vendor code names the subsystems."""
 
-#: Parameters whose values name the house or its devices: logs show them redacted.
+#: Parameters whose values identify the house or its devices: logs show them redacted.
 IDENTIFYING_PARAMS = frozenset(
-    {PARAM_DEVICE_NAME, PARAM_HUB_NAME, PARAM_SUB_DEVICE_SERIALS, PARAM_SUB_DEVICE_ASSOCIATION}
+    {
+        PARAM_DEVICE_NAME,
+        PARAM_HUB_NAME,
+        PARAM_SUB_DEVICE_SERIALS,
+        PARAM_SUB_DEVICE_ASSOCIATION,
+        PARAM_WIFI_MAC,
+    }
 )

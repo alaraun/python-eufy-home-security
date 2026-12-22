@@ -237,7 +237,10 @@ def build_parser() -> argparse.ArgumentParser:
     guard.add_argument(
         "mode",
         nargs="?",
-        help="for set: away, home, schedule, custom_1..3, geofence, disarmed, or a numeric code",
+        help=(
+            "for set: away, home, schedule, custom_1..3, geofence, disarmed (also: off), or a "
+            "numeric code (6: the Off mode of a station with a keypad)"
+        ),
     )
 
     settings = command("settings", "list a model's settings, or the per-mode settings (no login)")

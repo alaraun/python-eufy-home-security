@@ -8,7 +8,7 @@ from eufy_home_security._logging import set_secret_logging
 from eufy_home_security.devices.model_settings import BatteryRead
 from eufy_home_security.devices.param_info import param_info
 from eufy_home_security.devices.settings import Scope
-from eufy_home_security.models import PARAM_DEVICE_NAME, STATION_CHANNEL
+from eufy_home_security.models import PARAM_DEVICE_NAME, PARAM_WIFI_MAC, STATION_CHANNEL
 
 
 @pytest.fixture
@@ -170,6 +170,12 @@ def test_param_info_identifying() -> None:
     assert info.change("OldName", "NewName") == "device_name (device name): OldName → NewName"
     assert info.describe("NewName") == "device_name (device name) = NewName"
     assert info.raw("NewName") == "'NewName'"
+
+
+def test_the_station_wifi_mac_is_shown_redacted() -> None:
+    info = param_info(PARAM_WIFI_MAC, STATION_CHANNEL)
+    assert info.raw("02005E001234") == "'***1234'"
+    assert info.describe("02005E001234") == "wifi_mac (station Wi-Fi MAC address) = ***1234"
 
 
 @pytest.mark.usefixtures("_secrets_restored")

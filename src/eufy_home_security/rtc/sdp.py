@@ -65,7 +65,8 @@ _SSRC_DIGITS: Final = 10
 ANSWER_PREFIXES: Final = ("a=ice-ufrag:", "a=ice-pwd:", "a=ssrc:")
 
 #: The constant SDES master key of the SDP template, base64 of a 30-byte
-#: AES_CM_128_HMAC_SHA1_80 key+salt; the same key both directions, DTLS off.
+#: AES_CM_128_HMAC_SHA1_80 key+salt; the same key both directions, DTLS off. Neither side
+#: applies it: a call's packets are plain RTP and RTCP.
 SDES_INLINE_KEY: Final = "FvLcvU2P3ZWmQxgPAgcDu7Zl9vftYElFOjEzhWs5"
 
 _CRYPTO_LINE: Final = f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{SDES_INLINE_KEY}"
