@@ -16,7 +16,9 @@ mode editor: the app's serial helpers (one boolean test of a serial per method),
 editor's source (the conditions that call them) and a roles file (JSON: per role name, the
 helpers and cloud types one condition of the mode editor ORs, in its order, plus the
 skeleton of the source it was written from; written per app build from the mode editor's
-source, see :func:`read_editor_roles` and :func:`mode_editor_roles`).
+source, see :func:`read_editor_roles` and :func:`mode_editor_roles`). The app's mode list (the
+source of the method that lists a station's guard modes) and its bundled Remote Config
+defaults give the condition the Off mode is added on (:func:`off_mode_rule`).
 
 The output lists, per five-character prefix any of them names: a constant naming it
 (the model constant, else the ``TYPE_*`` name of its device type), its device kind,
@@ -30,7 +32,9 @@ literal or as a model constant (:func:`check_prefixes`), and so are the view-mod
 check's. The keep-alive products are the product codes whose configured features
 (:func:`feature_products`) hold :data:`PERIOD_PING`: the products whose link the app keeps
 alive for a window after a command. The mode-editor serials are, per role, the clauses a
-serial fits it by (:func:`helper_clauses`), and its types the cloud types it names.
+serial fits it by (:func:`helper_clauses`), and its types the cloud types it names. The Off
+mode's rule is the station firmware the app adds it from and the prefixes it never adds it
+for.
 ``--check`` compares with the committed module; ``--print-skeleton`` prints the mode
 editor's skeleton (:func:`mode_editor_skeleton`) for the roles file and writes nothing.
 
@@ -39,13 +43,15 @@ Runs on a maintainer host (the app's code is not shipped):
     gen_app_models.py --device-config FILE --constants FILE --type-map FILE
                       --device-types FILE --station-check FILE
                       --view-mode-check FILE --serial-helpers FILE
-                      --mode-editor FILE --mode-editor-roles FILE [--app-version V]
+                      --mode-editor FILE --mode-editor-roles FILE --mode-list FILE
+                      --remote-config-defaults FILE [--app-version V]
                       [--out FILE] [--check] [--allow-shrink] [--print-skeleton]
 
 It refuses (exit 1, nothing written) when the inputs give no rows, no station prefix, no
 view-mode prefix or no keep-alive product, a check whose ``startsWith`` names no
 five-character prefix, a role that is no condition of the mode editor, a mode editor
-whose skeleton is not the roles file's, a helper it cannot read (:func:`helper_clauses`),
+whose skeleton is not the roles file's, a helper it cannot read (:func:`helper_clauses`), a
+mode list that adds the Off mode on another condition or a threshold the defaults lack,
 or fewer than :data:`SHRINK_MARGIN` of the rows ``--out`` holds unless ``--allow-shrink``.
 """
 
@@ -454,6 +460,7 @@ class _Reader:
             self._take(")")
             if prefix is None:
                 raise self._fail()
+            prefix = prefix.upper()  # the library compares a serial in upper case
             if not PREFIX.fullmatch(prefix[:5]):
                 raise ValueError(f"{self.name}: startsWith {prefix!r} is no five-character prefix")
             # a longer literal: its prefix and a test of each further character
@@ -560,6 +567,40 @@ def helper_clauses(helpers: str, constants_text: str, names: Iterable[str]) -> t
         found |= _Reader(name, bodies, values).body()
     where = ", ".join(names)
     return tuple(sorted(_as_clause(literals, where) for literals in _reduced(found)))
+
+
+#: The branch of the mode list that adds the Off mode (6): not in the stored list, a Remote
+#: Config threshold the station's firmware reaches, a count above 0 (the station's keypads)
+#: and a serial helper that does not hold.
+_OFF_MODE = re.compile(
+    r"if \(!\w+ && [\w.$]+\(\)\.\w+\(\"(?P<key>\w+)\", [\w.$]+\)"
+    r" && [\w.$]+(?:\(\)\.\w+)?\([\w.$]+\) > 0"
+    r" && !(?:[\w$]+\.)+(?P<helper>\w+)\([\w.$]+\)\) \{[^{}]*?\.mode = 6;"
+)
+
+
+def off_mode_rule(
+    mode_list: str, helpers: str, constants_text: str, defaults: str
+) -> tuple[str, frozenset[str]]:
+    """The station firmware the app adds the Off mode from and the serial prefixes it never
+    adds it for.
+
+    ``mode_list`` names the Remote Config key and the serial helper (:data:`_OFF_MODE`),
+    ``defaults`` (the app's bundled Remote Config defaults, XML) the key's value. Raises
+    ValueError for a mode list without exactly one such branch, a key the defaults lack or
+    give no version, and a helper that tests more than a prefix.
+    """
+    found = list(_OFF_MODE.finditer(mode_list))
+    if len(found) != 1:
+        raise ValueError(f"the mode list adds the Off mode in {len(found)} known branches, not 1")
+    key, helper = found[0].group("key", "helper")
+    value = re.search(rf"<key>\s*{key}\s*</key>\s*<value>\s*([\d.]+)\s*</value>", defaults)
+    if value is None:
+        raise ValueError(f"the Remote Config defaults give no version for {key}")
+    clauses = helper_clauses(helpers, constants_text, [helper])
+    if not clauses or any(length or tests for _, length, tests in clauses):
+        raise ValueError(f"{helper}: not a test of serial prefixes alone")
+    return value.group(1), frozenset(prefix for prefix, *_ in clauses)
 
 
 #: An operand of a mode editor condition: a serial helper's name or a cloud type.
@@ -854,6 +895,7 @@ def render(
     *,
     mode_editor_serials: dict[str, tuple[Clause, ...]],
     mode_editor_types: dict[str, frozenset[int]],
+    off_mode: tuple[str, frozenset[str]],
 ) -> str:
     """The generated module's text."""
     lines = [
@@ -868,7 +910,9 @@ def render(
         "view mode to a live open. :data:`APP_PERIOD_PING`: the product codes whose link the",
         "app keeps alive for a window after a command. :data:`APP_MODE_EDITOR_SERIALS` and",
         ":data:`APP_MODE_EDITOR_TYPES`: per role of the per-station mode editor's device rows,",
-        'the serials and the cloud types of that role."""',
+        "the serials and the cloud types of that role. :data:`APP_OFF_MODE_FIRMWARE` and",
+        ":data:`APP_NO_OFF_MODE`: the station firmware the app offers the Off guard mode from",
+        'and the serial prefixes it never adds it for."""',
         "",
         "from __future__ import annotations",
         "",
@@ -915,6 +959,16 @@ def render(
     lines += ["APP_MODE_EDITOR_TYPES: Final[Mapping[str, frozenset[int]]] = MappingProxyType({"]
     for role, types in sorted(mode_editor_types.items()):
         lines += [f'    "{role}": frozenset({{{", ".join(map(str, sorted(types)))}}}),']
+    firmware, no_off_mode = off_mode
+    lines += [
+        "})",
+        "#: The app adds the Off guard mode to a station with a keypad from this firmware",
+        "#: (devices/station_config_support.py ``adds_off_mode``) ...",
+        f'APP_OFF_MODE_FIRMWARE: Final = "{firmware}"',
+        "#: ... unless the station's serial has one of these prefixes.",
+        "APP_NO_OFF_MODE: Final[frozenset[str]] = frozenset({",
+    ]
+    lines += [f'    "{prefix}",' for prefix in sorted(no_off_mode)]
     lines += ["})", "# fmt: on", ""]
     return "\n".join(lines)
 
@@ -951,6 +1005,15 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="JSON: the mode editor's conditions by role and its skeleton",
     )
+    parser.add_argument(
+        "--mode-list", type=Path, required=True, help="the app's guard-mode list source"
+    )
+    parser.add_argument(
+        "--remote-config-defaults",
+        type=Path,
+        required=True,
+        help="the app's bundled Remote Config defaults (XML)",
+    )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument(
         "--app-version", default=DEFAULT_APP_VERSION, help="the app build the inputs are from"
@@ -975,6 +1038,8 @@ def main(argv: list[str] | None = None) -> int:
         args.serial_helpers,
         args.mode_editor,
         args.mode_editor_roles,
+        args.mode_list,
+        args.remote_config_defaults,
     )
     missing = [str(p) for p in sources if not p.is_file()]
     if missing:
@@ -1000,6 +1065,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         serials = role_serials(roles, helpers, constants_text)
         types = role_types(roles)
+        off_mode = off_mode_rule(
+            args.mode_list.read_text(encoding="utf-8"),
+            helpers,
+            constants_text,
+            args.remote_config_defaults.read_text(encoding="utf-8"),
+        )
     except ValueError as exc:
         print(f"{exc}; nothing written", file=sys.stderr)
         return 1
@@ -1041,6 +1112,7 @@ def main(argv: list[str] | None = None) -> int:
         period_ping,
         mode_editor_serials=serials,
         mode_editor_types=types,
+        off_mode=off_mode,
     )
     if args.check:
         same = args.out.is_file() and args.out.read_text(encoding="utf-8") == text

@@ -2548,8 +2548,9 @@ class EufySecurity:
         or that another group of the house has, no member or a mode that cannot be a
         target (``ValueError``, both before any request); a member that is not a station
         or standalone device of the house, or a house already holding
-        :data:`~.cloud.arming.MAX_GROUPS_PER_HOUSE` groups, or a custom mode a member's
-        station does not have while its mode list is known (:class:`UnsupportedError`;
+        :data:`~.cloud.arming.MAX_GROUPS_PER_HOUSE` groups, a custom mode a member's
+        station does not have while its mode list is known, or Off for a member whose
+        station the eufy app does not offer it on (:class:`UnsupportedError`;
         :meth:`Station.target_mode_name`). A member's ``mode`` title is its station's
         name for the mode (a custom mode's own title) where known.
         :class:`ProtocolError` when the cloud accepts the group but does not list it.
@@ -2592,7 +2593,7 @@ class EufySecurity:
         :meth:`async_create_arming_group`, plus ``ValueError`` when neither ``name`` nor
         ``members`` is given and :class:`UnsupportedError` for a group the house does
         not have. A member keeping its mode keeps the mode name stored with it unless
-        its station names the mode.
+        its station names the mode; one keeping Off needs no local station.
         """
         if name is None and members is None:
             raise ValueError("pass a name or members to update an arming group")
@@ -2606,7 +2607,9 @@ class EufySecurity:
         chosen = (
             group.members
             if targets is None
-            else arming.build_members(house, targets, group, titles=self._member_titles(targets))
+            else arming.build_members(
+                house, targets, group, titles=self._member_titles(targets, group.members)
+            )
         )
         await self.cloud.async_update_arming_group(
             house.house_id,
@@ -2649,7 +2652,7 @@ class EufySecurity:
         (a station reached on demand is woken), ``ALREADY`` when it reports the target mode,
         else ``CHANGED`` with the mode it applied, or ``FAILED`` with the error, also
         for a member this client has no local station for (remote, served by another
-        account, left out) or whose target mode the library cannot write. Partial
+        account, left out) or whose station does not have the target mode. Partial
         application is normal: :attr:`~.cloud.arming.ArmingActivation.complete` says
         whether every member is in its target mode.
         """
@@ -2682,7 +2685,7 @@ class EufySecurity:
             )
 
         mode = member.mode
-        if not isinstance(mode, GuardMode) or mode not in arming.MODE_TITLES:
+        if not isinstance(mode, GuardMode):
             error = UnsupportedError(f"guard mode {int(mode)} cannot be written")
             return result(arming.ArmingOutcome.FAILED, error=error)
         station = self.stations.get(member.device_sn)
@@ -2703,13 +2706,24 @@ class EufySecurity:
             return result(arming.ArmingOutcome.FAILED, error=err)
         return result(arming.ArmingOutcome.CHANGED, applied=applied)
 
-    def _member_titles(self, targets: Mapping[str, GuardMode]) -> dict[str, str]:
+    def _member_titles(
+        self, targets: Mapping[str, GuardMode], stored: Iterable[arming.ArmingGroupMember] = ()
+    ) -> dict[str, str]:
         """Each target's mode name on its local station where that station's modes are
-        known (:meth:`Station.target_mode_name`, which refuses a custom mode the station
-        does not have)."""
+        known (:meth:`Station.target_mode_name`, which refuses a mode the station does not
+        have). Off needs that station: without one the library cannot tell whether the eufy
+        app offers it, and raises ``UnsupportedError``, except for a member of the group's
+        ``stored`` ones that already has Off."""
         titles: dict[str, str] = {}
+        kept_off = {member.device_sn for member in stored if member.mode == GuardMode.OFF}
         for serial, mode in targets.items():
             station = self.stations.get(serial)
+            if station is None and mode is GuardMode.OFF and serial not in kept_off:
+                raise UnsupportedError(
+                    f"{redact_serial(serial)} has no local station in this client to check "
+                    "for the Off mode (6)",
+                    device_sn=serial,
+                )
             if station is not None and (name := station.target_mode_name(mode)) is not None:
                 titles[serial] = name
         return titles

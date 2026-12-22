@@ -10,6 +10,7 @@ import pytest
 
 from eufy_home_security.devices import station_config_support as scs
 from eufy_home_security.devices._station_config_data import FEATURES
+from eufy_home_security.devices.app_models import APP_NO_OFF_MODE, APP_OFF_MODE_FIRMWARE
 from eufy_home_security.devices.model_settings import settings_of
 from eufy_home_security.devices.station_config_support import (
     ALARM_AFFECTING,
@@ -296,3 +297,27 @@ def test_the_table_is_what_the_generator_writes() -> None:
         timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("serial", "firmware", "device_types", "added"),
+    [
+        ("T8010P0000000001", "3.4.2.6h", (10, 2, 11), True),
+        ("T8030P0000000001", "3.8.7.4", (11,), True),
+        ("T8010P0000000001", "3.4.2.6h", (10, 2), False),  # no keypad
+        ("T8010P0000000001", "3.4.2.6h", (), False),
+        ("T8010P0000000001", APP_OFF_MODE_FIRMWARE, (11,), True),
+        ("T8010P0000000001", "2.0.8.3", (11,), False),
+        ("T8010P0000000001", None, (11,), False),
+        *((f"{prefix}P0000000001", "9.9.9.9", (11,), False) for prefix in sorted(APP_NO_OFF_MODE)),
+        ("t9000p0000000001", "9.9.9.9", (11,), False),
+    ],
+)
+def test_the_off_mode_is_added_for_a_keypad_from_a_firmware(
+    serial: str, firmware: str | None, device_types: tuple[int, ...], added: bool
+) -> None:
+    assert scs.adds_off_mode(serial, firmware, device_types) is added
+
+
+def test_the_keypad_type_is_the_catalogued_one() -> None:
+    assert MODELS["T8960"].cloud_device_type == scs.KEYPAD_DEVICE_TYPE

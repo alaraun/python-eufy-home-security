@@ -480,13 +480,14 @@ takes both.
 
 A member is `{"device_sn", "mode", "mode_id"}`: the station's (or standalone device's)
 serial, never a paired device's; `mode_id` the guard mode it takes (command 1224's codes:
-0 Away, 1 Home, 2 Schedule, 3–5 Custom 1–3, 47 Geofencing, 63 Disarmed); `mode` the mode's
-display name when saved (`Away`, `Home`, `Disarmed`, `Schedule`, `Geofencing`, or a custom
-mode's own name), display only. The library sends those English names and `Custom N` for
-a custom mode whose name it does not know, and keeps a stored name for a member whose mode
-does not change. `user_name` is the account's nickname, as the app sends it: the login
-answer's `nick_name`, else the profile's (`get_profile` above, asked once and cached with
-the session), else the e-mail's local part.
+0 Away, 1 Home, 2 Schedule, 3–5 Custom 1–3, 6 Off on a station the app offers it on, 47
+Geofencing, 63 Disarmed); `mode` the mode's display name when saved (`Away`, `Home`,
+`Off`, `Disarmed`, `Schedule`, `Geofencing`, or a custom mode's own name), display only.
+The library sends those English names and `Custom N` for a custom mode whose name it does
+not know, and keeps a stored name for a member whose mode does not change. `user_name` is
+the account's nickname, as the app sends it: the login answer's `nick_name`, else the
+profile's (`get_profile` above, asked once and cached with the session), else the e-mail's
+local part.
 
 A group (`data.groups[]`): `group_id` (string), `group_name`, `status` (`"1"` on the group
 the app shows highlighted, `"0"` otherwise; read as the last activated group, inferred),

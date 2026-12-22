@@ -15,13 +15,13 @@ import re
 from typing import Final
 
 _TRAILING_LETTERS: Final = re.compile(r"[a-zA-Z]+$")
-_INTEGER: Final = re.compile(r"[+-]?\d+")
+_INTEGER: Final = re.compile(r"[+-]?\d{1,64}")  # int() raises on thousands of digits
 _INT_MIN: Final = -(2**31)
 _INT_MAX: Final = 2**31 - 1
 
 
 def _int_or_none(part: str) -> int | None:
-    """``part`` as a 32-bit integer (optional sign, digits only), or None."""
+    """``part`` as a 32-bit integer (optional sign, up to 64 digits), or None."""
     if not _INTEGER.fullmatch(part):
         return None
     value = int(part)
@@ -78,6 +78,24 @@ def version_equals(a: str, b: str) -> bool:
     if any(_at(left, i) != _at(right, i) for i in range(run)):
         return False
     return left[run:] == right[run:]
+
+
+_BUILD: Final = re.compile(r"[0-9.]+")
+
+
+def _build_number(version: str) -> int:
+    text = version.replace(" ", "")
+    run = _BUILD.match(text)
+    return _int_or_none((run.group() if run else text).replace(".", "")) or 0
+
+
+def remote_build_reached(version: str, threshold: str) -> bool:
+    """Whether ``version`` reaches ``threshold`` as the app gates a feature that compares the
+    digits as one number: spaces dropped, cut at the first character that is no digit or
+    dot, dots dropped (``"3.4.2.6h"`` -> 3426), so the fields are not compared one by one.
+    False when either side is empty, 0 or does not parse. **[declared: eufy app]**"""
+    left, right = _build_number(version), _build_number(threshold)
+    return bool(left and right) and left >= right
 
 
 _REMOTE_DROP: Final = re.compile(r"[^0-9.]")

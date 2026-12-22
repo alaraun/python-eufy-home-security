@@ -433,6 +433,12 @@ def test_status_json_is_serialisable_and_unredacted() -> None:
     assert data["guard_mode"] == "home"
 
 
+@pytest.mark.parametrize("mode", [None, *GuardMode])
+def test_status_json_carries_a_mode_code_that_sets_the_same_mode(mode: GuardMode | None) -> None:
+    code = render.status_json(_state(guard_mode=mode), name="Home Base")["guard_mode_code"]
+    assert (None if code is None else GuardMode.parse(str(code))) is mode
+
+
 def test_devices_listing() -> None:
     devices = [
         CloudDevice(device_sn=SYNTHETIC.station_sn, device_type=18, name="Home Base", region="us"),

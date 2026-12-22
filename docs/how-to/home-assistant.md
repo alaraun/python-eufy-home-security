@@ -1160,7 +1160,7 @@ A closed session (`async_close`) never reconnects on its own — build a new
   `GuardMode.SCHEDULE`, show the panel from `active_mode` and expose "schedule" as an
   attribute (or as the selected option of a mode `select`). Test for disarmed with
   `mode.is_disarmed`, not `mode is GuardMode.DISARMED`: the station can also report
-  `GuardMode.OFF` (6), which is a disarm too but cannot be written. An unknown code
+  `GuardMode.OFF` (6, "all alarms off"), which is a disarmed state too. An unknown code
   arrives as a plain `int`. The alarm lifecycle comes from **`AlarmChanged`**:
   `alarming=True` → triggered, `alarming=False` → back to the armed state. It is one
   start and one end per alarm across both channels (the P2P tone frames and the cloud
@@ -3989,13 +3989,20 @@ The models are exported from the package root: `ArmingGroupList`, `ArmingGroup`,
   a slow timer, not per poll.
 - **Refusals before any write.** A name the app refuses (blank, over 31 characters with
   one above U+00FF counting two, special characters such as `!`, `/`, `'` or an emoji)
-  or already used in the house, no member, or a mode that cannot be written
-  (`GuardMode.OFF`, an unknown code): `ValueError`, before any request for the name and
-  the modes. A member that is not a station or standalone device of the house (a paired
-  camera, say), a 21st group, or a custom mode a member's station does not have while
-  that station's mode list is known (`Station.target_mode_name`): `UnsupportedError`.
-  Each member's `mode` title is its station's name for the mode (a custom mode's own
-  title) where the station's list is known.
+  or already used in the house, no member, or an unknown mode code: `ValueError`, before
+  any request for the name and the modes. A member that is not a station or standalone
+  device of the house (a paired camera, say), a 21st group, a custom mode a member's
+  station does not have while that station's mode list is known, or Off (6) for a
+  station the eufy app does not offer it on or that this client has no local station for
+  (`Station.target_mode_name`; a member without a local station that the group already
+  stores with Off keeps it): `UnsupportedError`. Each member's `mode` title is its
+  station's name for the mode (a custom mode's own title) where the station's list is
+  known.
+- **Off as a member's mode.** Pass `GuardMode.OFF` or 6: the name `"off"` stores Disarmed,
+  also for a member the group holds with Off. A member whose local station no longer offers
+  Off (its keypad was removed) is refused in `members`, even when the group stores Off for
+  it: give it another mode or leave it out. A rename keeps it, and an activation reports it
+  as `FAILED` with nothing sent, unless the station already reports Off.
 - **Activation changes the alarm state** of every member: offer it as a button or a
   service action the user presses, never from an automation the integration starts by
   itself. The activation is recorded in the cloud first; if that fails it raises and no
@@ -4045,24 +4052,33 @@ station.config  # the same, built from the current state, no I/O
     names them, with the user's title (`Custom N` when the title is blank), and while the
     station reports one as its mode;
   - Schedule when the schedule has a slot or Schedule is selected;
-  - Geofencing while it is selected and Off while the station reports it: the library
-    cannot tell whether a station offers either otherwise. The eufy app shows a
-    Geofencing tile among its modes all the time, but geofencing follows the phones
-    running the app, which Home Assistant cannot do, so it is never in `settable_modes`.
+  - Off where the eufy app offers it: the mode list names it, or the station has a keypad,
+    a firmware from the app's threshold on and is no T7000, T8N00, T9000 or T90H1
+    (`StationState.adds_off_mode`); also while the station reports it;
+  - Geofencing while it is selected: the library cannot tell whether a station offers it
+    otherwise. The eufy app shows a Geofencing tile among its modes all the time, but
+    geofencing follows the phones running the app, which Home Assistant cannot do, so it
+    is never in `settable_modes`.
 
   A mode outside `modes` does not exist on the station: mark its per-mode entities
   unavailable (or do not create them) instead of showing `unknown`. Without a mode list
-  from either source (`config.sources["modes"]` is `APP_DEFAULT`) only the built-in modes
-  are listed; the client's cloud refresh fills it in.
+  from either source (`config.sources["modes"]` is `APP_DEFAULT`) no custom mode is
+  listed; the client's cloud refresh fills it in.
 - **Setting a mode.** `async_set_guard_mode` writes every mode in `settable_modes`: the
-  defined modes except Off, which is report-only, and Geofencing. A custom mode is written through 1224
-  like a built-in one; one the station does not have is refused (`UnsupportedError`,
-  nothing sent) while its mode list is known, and sent as asked while it is not. A
-  station model whose `config_support(StationFeature.GUARD_MODE)` is `UNKNOWN` (the
-  T8021, whose thing description has no guard-mode selection, and the T8028, whose
-  handler builds no 1224 request) is refused before sending (`UnsupportedError`,
-  `device_sn` the station): hide the mode control there. A station whose model is not a
-  station on record is written as before.
+  defined modes except Geofencing, and except Off where the station reports it but the
+  eufy app does not offer it. Off (6) turns all alarms off, Disarmed (63) disables the
+  devices' triggers: show both where both are settable, and keep a plain "disarm" action
+  on `DISARMED`, which every station takes. The name `"off"` parses to `DISARMED`; pass
+  `GuardMode.OFF` or 6 for Off. To save a mode and restore it later, keep the code
+  (`int(mode)`), not the name: a saved `"off"` would come back as Disarmed. Off on a
+  station that does not offer it is refused (`UnsupportedError`, nothing sent). A custom
+  mode is written through 1224 like a built-in one; one the station does not have is
+  refused (`UnsupportedError`, nothing sent) while its mode list is known, and sent as
+  asked while it is not. A station model whose `config_support(StationFeature.GUARD_MODE)`
+  is `UNKNOWN` (the T8021, whose thing description has no guard-mode selection, and the
+  T8028, whose handler builds no 1224 request) is refused before sending
+  (`UnsupportedError`, `device_sn` the station): hide the mode control there. A station
+  whose model is not a station on record is written as before.
 - **Names.** `ModeInfo.name` is the display name. For a code alone, `GuardMode.label` (or
   `guard_mode_label(code)`, which also names an unknown code) gives the sentence-case
   label: Away, Home, Schedule, Custom 1-3, Off, Geofencing, Disarmed.

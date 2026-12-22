@@ -216,7 +216,8 @@ class StationConfig:
     for the rule."""
     settable_modes: tuple[GuardMode, ...]
     """The defined modes :meth:`~.station.Station.async_set_guard_mode` writes: every
-    defined mode except Off, which is report-only."""
+    defined mode except Geofencing, and except Off where the station reports it but the
+    eufy app does not offer it."""
     guard_mode: GuardMode | int | None
     """The selected mode (param 1224); None before the station reports it."""
     effective_mode: GuardMode | int | None
@@ -255,9 +256,10 @@ class StationConfig:
 
         Home, Away and Disarmed always. Custom 1-3 when the mode list (param 1256)
         lists them, or while the station reports one as its mode. Schedule when the
-        schedule has a slot or Schedule is selected. Geofencing while it is selected,
-        Off while the station reports it (current or in force): the library cannot see
-        whether either is offered otherwise.
+        schedule has a slot or Schedule is selected. Off when the mode list lists it, when
+        the app adds it (:attr:`~.station.StationState.adds_off_mode`), or while the station
+        reports it (current or in force). Geofencing while it is selected: the library
+        cannot see whether it is offered otherwise.
         """
         return self.mode(code) is not None
 
@@ -308,13 +310,13 @@ def build_station_config(state: StationState) -> StationConfig:
         if value is not None:
             sources[name] = state.param_sources.get(pid, ValueSource.P2P)
 
-    modes = _defined_modes(custom_modes, schedule, (guard_mode, active_mode))
-    # Off is report-only; geofencing follows the phones running the eufy app.
-    settable = tuple(
-        m.code
-        for m in modes
-        if isinstance(m.code, GuardMode) and m.code not in (GuardMode.OFF, GuardMode.GEOFENCE)
+    offers_off = state.adds_off_mode or (
+        custom_modes is not None and custom_modes.get(GuardMode.OFF) is not None
     )
+    modes = _defined_modes(custom_modes, schedule, (guard_mode, active_mode), offers_off)
+    # Geofencing follows the phones running the eufy app.
+    unset = {GuardMode.GEOFENCE} if offers_off else {GuardMode.GEOFENCE, GuardMode.OFF}
+    settable = tuple(m.code for m in modes if isinstance(m.code, GuardMode) and m.code not in unset)
     defined = [m.code for m in modes if isinstance(m.code, GuardMode)]
     mode_tables = {
         mode: _mode_table(state, mode, sources, unreadable)
@@ -381,6 +383,7 @@ def _defined_modes(
     custom_modes: CustomModes | None,
     schedule: Schedule | None,
     reported: tuple[GuardMode | int | None, GuardMode | int | None],
+    offers_off: bool,
 ) -> tuple[ModeInfo, ...]:
     """The modes the app lists (see :meth:`StationConfig.is_defined`), in its order."""
     in_use = {m for m in reported if m is not None}
@@ -393,7 +396,9 @@ def _defined_modes(
             defined = entry is not None or mode in in_use
         elif mode is GuardMode.SCHEDULE:
             defined = bool(schedule is not None and schedule.slots) or mode in in_use
-        elif mode in (GuardMode.OFF, GuardMode.GEOFENCE):
+        elif mode is GuardMode.OFF:
+            defined = offers_off or mode in in_use
+        elif mode is GuardMode.GEOFENCE:
             defined = mode in in_use
         else:
             defined = True
