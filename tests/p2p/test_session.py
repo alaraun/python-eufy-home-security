@@ -430,17 +430,6 @@ async def test_an_unanswered_arm_to_the_current_mode_is_confirmed_by_read_back(
     assert station.received[-1]["cmd"] == 1224
 
 
-async def test_report_only_off_is_refused_before_sending(station: FakeStation) -> None:
-    session = make_session(station, Provider(station))
-    try:
-        with pytest.raises(UnsupportedError):
-            await session.async_set_guard_mode(GuardMode.OFF)
-    finally:
-        await session.async_close()
-    assert station.received == []
-    assert station.conn_inits == 0
-
-
 async def test_an_arm_only_acknowledged_is_not_applied(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

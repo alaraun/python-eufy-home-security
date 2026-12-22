@@ -29,6 +29,7 @@ from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import FakeStation
 from tests.test_station_config import (
     CAMERA,
+    KEYPAD,
     STATION,
     _cloud_entry,
     b64,
@@ -603,6 +604,82 @@ async def test_a_custom_mode_the_known_list_lacks_is_not_set(
     assert err.value.device_sn == station.serial
     assert [c for c in fake.received if c["cmd"] == 1224] == []
     assert await station.async_set_guard_mode("custom_1") is GuardMode.CUSTOM_1
+
+
+def _writes(fake: FakeStation) -> list[dict[str, Any]]:
+    return [c for c in fake.received if c["cmd"] == 1224]
+
+
+@pytest.mark.parametrize("read_first", [True, False])
+async def test_off_is_refused_before_sending_where_the_app_does_not_offer_it(
+    station: Station, fake: FakeStation, read_first: bool
+) -> None:
+    if read_first:
+        await station.async_update()
+    opened = fake.conn_inits
+    for off in (GuardMode.OFF, 6, "6"):
+        with pytest.raises(UnsupportedError, match="offers no Off mode") as err:
+            await station.async_set_guard_mode(off)
+        assert err.value.device_sn == station.serial
+    assert _writes(fake) == []
+    assert fake.conn_inits == opened == int(read_first)  # the refusal opens no session
+
+
+async def test_a_reported_off_alone_does_not_make_it_writable(
+    station: Station, fake: FakeStation
+) -> None:
+    fake.params[255][1224] = "6"
+    state = await station.async_update()
+    assert state.guard_mode is GuardMode.OFF
+    with pytest.raises(UnsupportedError, match="offers no Off mode"):
+        await station.async_set_guard_mode(GuardMode.OFF)
+    assert _writes(fake) == []
+
+
+@pytest.mark.parametrize("read_first", [True, False])
+async def test_off_is_written_as_6_on_a_station_with_a_keypad(
+    station: Station, fake: FakeStation, read_first: bool
+) -> None:
+    station.update_sub_devices([CAMERA, KEYPAD])
+    if read_first:
+        await station.async_update()
+    assert await station.async_set_guard_mode(GuardMode.OFF) is GuardMode.OFF
+    assert [c["payload"]["mode_type"] for c in _writes(fake)] == [6]
+    assert fake.guard_mode == GuardMode.OFF
+
+
+async def test_off_is_refused_again_once_the_keypad_is_removed(
+    station: Station, fake: FakeStation
+) -> None:
+    station.update_sub_devices([CAMERA, KEYPAD])
+    await station.async_update()
+    assert await station.async_set_guard_mode(GuardMode.OFF) is GuardMode.OFF
+    station.update_sub_devices([CAMERA])
+    config = station.config
+    assert config is not None
+    assert config.is_defined(GuardMode.OFF)  # still the reported mode
+    assert GuardMode.OFF not in config.settable_modes
+    with pytest.raises(UnsupportedError, match="offers no Off mode"):
+        await station.async_set_guard_mode(GuardMode.OFF)
+    assert len(_writes(fake)) == 1
+
+
+async def test_off_is_written_where_the_stored_mode_list_has_it(
+    station: Station, fake: FakeStation
+) -> None:
+    station.apply_cloud_device(_cloud_entry({1256: mode_list((6, "Off", 1))}))
+    await station.async_update()
+    assert station.target_mode_name(GuardMode.OFF) == "Off"
+    assert await station.async_set_guard_mode(GuardMode.OFF) is GuardMode.OFF
+
+
+async def test_the_name_off_disarms_on_a_station_with_a_keypad(
+    station: Station, fake: FakeStation
+) -> None:
+    station.update_sub_devices([CAMERA, KEYPAD])
+    await station.async_update()
+    assert await station.async_set_guard_mode("off") is GuardMode.DISARMED
+    assert fake.guard_mode == GuardMode.DISARMED
 
 
 async def _station_of(fake: FakeStation, pn: str) -> Station:

@@ -136,6 +136,8 @@ class ConfigurationOwner(Protocol):
 
     def _state(self, dump: ParamDump) -> StationState: ...
 
+    def _adds_off_mode(self) -> bool: ...
+
     async def async_update(self, *, wake: bool = False) -> StationState: ...
 
     def _config_rules(self) -> ConfigRules: ...
@@ -475,6 +477,16 @@ class StationConfiguration:
     def target_mode_name(self, mode: GuardMode) -> str | None:
         """See :meth:`Station.target_mode_name`."""
         config = self._station.config
+        if mode is GuardMode.OFF and not (
+            self._station._adds_off_mode()
+            if config is None
+            else GuardMode.OFF in config.settable_modes
+        ):
+            raise UnsupportedError(
+                f"the eufy app offers no Off mode (6) on {self._station._log_name}; "
+                "disarm with DISARMED (63)",
+                device_sn=self._station.serial,
+            )
         if config is None or config.sources.get("modes") in (None, ValueSource.APP_DEFAULT):
             return None
         if mode in CUSTOM_MODES and not config.is_defined(mode):

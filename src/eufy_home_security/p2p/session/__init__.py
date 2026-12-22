@@ -1379,14 +1379,11 @@ class StationSession:
         report, then reads the mode back. A busy result is resent once
         (:func:`~.core.resend_busy`).
 
-        A later report or dump still moves the mode. :attr:`GuardMode.OFF` is report-only
-        and raises :class:`UnsupportedError` before anything is sent: disarm with
-        :attr:`GuardMode.DISARMED`.
+        A later report or dump still moves the mode. Whether the station has ``mode`` is
+        the caller's check (:meth:`~...station.Station.target_mode_name`).
         """
         request_started = time.monotonic()
         timeout = _or(timeout, COMMAND_TIMEOUT)
-        if mode is GuardMode.OFF:
-            raise UnsupportedError("guard mode OFF (6) is report-only; disarm with DISARMED (63)")
         await self.async_connect()
         creds = self._require_creds()
         if scalar and self._p2p_link is None:

@@ -44,6 +44,13 @@ CAMERA = CloudDevice(
     station_sn=SYNTHETIC.station_sn,
     channel=0,
 )
+KEYPAD = CloudDevice(
+    device_sn="T8960P0000000001",
+    device_type=11,
+    name="Keypad",
+    station_sn=SYNTHETIC.station_sn,
+    channel=17,
+)
 
 
 def b64(obj: object) -> str:
@@ -99,10 +106,11 @@ def state_of(
     cloud: dict[int, str] | None = None,
     blocks: dict[int, dict[int, str]] | None = None,
     pn: str | None = None,
+    sub_devices: tuple[CloudDevice, ...] = (CAMERA,),
 ) -> StationState:
     """The state of the synthetic hub from its own block, a cloud copy and device blocks;
     ``pn`` makes it a station of that product code."""
-    st = _offline_station(pn=pn)
+    st = _offline_station(sub_devices, pn=pn)
     if cloud is not None:
         st.apply_cloud_device(_cloud_entry(cloud, pn=pn))
     dump = ParamDump()
@@ -200,17 +208,49 @@ def test_schedule_is_defined_by_a_slot_or_the_selection(
     assert (GuardMode.SCHEDULE in config.settable_modes) is defined
 
 
-def test_geofencing_and_off_are_defined_only_while_reported_and_never_settable() -> None:
+def test_geofencing_is_defined_only_while_reported_and_never_settable() -> None:
     assert not config_of({1224: "0"}).is_defined(GuardMode.GEOFENCE)
-    assert not config_of({1224: "0"}).is_defined(GuardMode.OFF)
-
     geofence = config_of({1224: "47", 1151: "1"})
     assert geofence.mode_name(GuardMode.GEOFENCE) == "Geofencing"
     assert GuardMode.GEOFENCE not in geofence.settable_modes
 
-    off = config_of({1224: "6"})
-    assert off.is_defined(GuardMode.OFF)
-    assert GuardMode.OFF not in off.settable_modes
+
+@pytest.mark.parametrize(
+    ("params", "sub_devices", "defined", "settable"),
+    [
+        ({1224: "0"}, (CAMERA,), False, False),
+        ({1224: "6"}, (CAMERA,), True, False),  # reported, not offered
+        ({1224: "2", 1151: "6"}, (CAMERA,), True, False),
+        ({1224: "0"}, (CAMERA, KEYPAD), True, True),
+        ({1224: "0", 1256: mode_list((6, "Off", 1))}, (CAMERA,), True, True),  # listed
+        ({1224: "0", 1256: mode_list((3, "A", 1))}, (CAMERA, KEYPAD), True, True),
+        ({1224: "0", 1256: mode_list((3, "A", 1))}, (CAMERA,), False, False),
+    ],
+)
+def test_off_is_settable_where_the_list_has_it_or_a_keypad_is_paired(
+    params: dict[int, str], sub_devices: tuple[CloudDevice, ...], defined: bool, settable: bool
+) -> None:
+    config = config_of(params, sub_devices=sub_devices)
+    assert config.is_defined(GuardMode.OFF) is defined
+    assert (GuardMode.OFF in config.settable_modes) is settable
+    assert GuardMode.GEOFENCE not in config.settable_modes
+    assert GuardMode.DISARMED in config.settable_modes
+
+
+@pytest.mark.parametrize(
+    ("dumped", "listed", "added"),
+    [("3.4.2.6h", "1.0.0.0", True), ("1.0.0.0", "3.4.2.6h", False), (None, "3.4.2.6h", True)],
+)
+def test_the_off_mode_goes_by_the_stations_own_firmware_report_first(
+    dumped: str | None, listed: str, added: bool
+) -> None:
+    st = _offline_station((KEYPAD,))
+    st.device = dataclasses.replace(st.device, main_sw_version=listed)
+    dump = ParamDump()
+    dump.ingest({"params": [{"dev_type": 255, "param_type": 1224, "param_value": "0"}]})
+    if dumped is not None:
+        dump.meta["main_sw_version"] = dumped
+    assert st._state(dump).adds_off_mode is added
 
 
 def test_modes_follow_the_app_order() -> None:

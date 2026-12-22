@@ -483,9 +483,9 @@ GUARD_MODE_EVIDENCE: Final[Mapping[GuardMode, Evidence]] = MappingProxyType(
         GuardMode.CUSTOM_1: _GUARD_WRITE_LIVE,
         GuardMode.OFF: Evidence(
             Support.DECLARED,
-            "eufy app guard-mode enum (GUARD_TYPE_OFF = 6)",
-            "no use found in the app and never reported by a station; report-only: "
-            "the library refuses to write it and disarms with 63",
+            "eufy app: a mode of the station's stored list, or of a station with a keypad",
+            "written only where the app offers it; its report by a station is reported by a "
+            "user (HomeBase 2 with a keypad)",
         ),
         GuardMode.DISARMED: _GUARD_WRITE_LIVE,
     }

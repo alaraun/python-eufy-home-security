@@ -34,8 +34,9 @@ class GuardMode(IntEnum):
     CUSTOM_2 = 4
     CUSTOM_3 = 5
     OFF = 6
-    """Report-only: a station may report it, the library never writes it (see
-    ``devices.capabilities.GUARD_MODE_EVIDENCE``)."""
+    """All alarms off, a mode of its own beside ``DISARMED``. Written only to a station the
+    eufy app offers it on, one with a keypad as a rule (see
+    :attr:`~.station_config.StationConfig.settable_modes`)."""
     GEOFENCE = 47
     DISARMED = 63
 
@@ -56,9 +57,11 @@ class GuardMode(IntEnum):
     def parse(cls, value: str | int) -> GuardMode:
         """Parse a mode from its name (``"away"``, ``"custom_2"``, ``"off"``) or code.
 
-        The name ``"off"`` is :attr:`DISARMED` (63, the code that is written), not
-        :attr:`OFF`. Raises :class:`ValueError` (listing the valid names) for anything
-        else, including booleans — ``True`` is an ``int`` to Python, not a guard mode.
+        The name ``"off"`` is :attr:`DISARMED` (63), which every station takes; :attr:`OFF`
+        is named by its code 6 or the member itself, so a mode saved to be restored is saved
+        as its code, not its name. Raises :class:`ValueError` (listing the valid names) for
+        anything else, including booleans — ``True`` is an ``int`` to Python, not a guard
+        mode.
         """
         if isinstance(value, GuardMode):
             return value

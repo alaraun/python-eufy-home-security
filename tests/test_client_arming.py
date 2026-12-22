@@ -171,7 +171,6 @@ async def test_create_sends_the_apps_body_and_returns_the_listed_group() -> None
         ("Night!", {SYNTHETIC.station_sn: "away"}, "special characters"),
         ("x" * 32, {SYNTHETIC.station_sn: "away"}, "at most 31"),
         ("Leaving", {}, "at least one member"),
-        ("Leaving", {SYNTHETIC.station_sn: GuardMode.OFF}, "cannot be a group target"),
         ("Leaving", {SYNTHETIC.station_sn: 7}, "invalid guard mode"),
     ],
 )
@@ -424,10 +423,13 @@ class ModesStation:
     """A local station whose mode list is known: Custom 1 is "Night watch"."""
 
     serial: str
+    offers_off: bool = False
 
     def target_mode_name(self, mode: GuardMode) -> str | None:
         if mode is GuardMode.CUSTOM_2:
             raise UnsupportedError("no Custom 2")
+        if mode is GuardMode.OFF and not self.offers_off:
+            raise UnsupportedError("no Off")
         return "Night watch" if mode is GuardMode.CUSTOM_1 else mode.label
 
 
@@ -454,3 +456,65 @@ async def test_member_modes_are_checked_and_named_by_their_station() -> None:
             ],
         }
     ]
+
+
+async def test_off_is_a_member_mode_only_where_its_station_offers_it() -> None:
+    cloud = _cloud()
+    eufy = _client(cloud)
+    off = {SYNTHETIC.station_sn: GuardMode.OFF}
+    with pytest.raises(UnsupportedError, match="no local station") as err:
+        await eufy.async_create_arming_group("Porch", off)
+    assert err.value.device_sn == SYNTHETIC.station_sn
+    eufy.stations[SYNTHETIC.station_sn] = cast("Station", ModesStation(SYNTHETIC.station_sn))
+    with pytest.raises(UnsupportedError, match="no Off"):
+        await eufy.async_create_arming_group("Porch", off)
+    assert _arming_bodies(cloud, const.ARMING_GROUP_ADD_PATH) == []
+    eufy.stations[SYNTHETIC.station_sn] = cast(
+        "Station", ModesStation(SYNTHETIC.station_sn, offers_off=True)
+    )
+    created = await eufy.async_create_arming_group("Porch", off)
+    assert [(m.mode, m.title) for m in created.members] == [(GuardMode.OFF, "Off")]
+
+
+async def test_a_stored_off_member_without_a_local_station_is_kept_on_an_update() -> None:
+    cloud = _cloud()
+    away, off = _member(SYNTHETIC.station_sn, 0, "Away"), _member(OTHER_STATION_SN, 6, "Off")
+    cloud.arming_groups[HOUSE] = [_group(GROUP, "Night", away, off)]
+    eufy = _client(cloud)
+    await eufy.async_update_arming_group(
+        GROUP, members={SYNTHETIC.station_sn: "home", OTHER_STATION_SN: GuardMode.OFF}
+    )
+    [body] = _arming_bodies(cloud, const.ARMING_GROUP_UPDATE_PATH)
+    assert [(m["mode_id"], m["mode"]) for m in body["devices"]] == [(1, "Home"), (6, "Off")]
+    with pytest.raises(UnsupportedError, match="no local station"):
+        await eufy.async_update_arming_group(GROUP, members={SYNTHETIC.station_sn: GuardMode.OFF})
+
+
+async def test_a_stored_off_is_not_kept_where_the_local_station_no_longer_offers_it() -> None:
+    cloud = _cloud()
+    away, off = _member(SYNTHETIC.station_sn, 0, "Away"), _member(OTHER_STATION_SN, 6, "Off")
+    elsewhere = _group("group-2", "Holiday", _member(SYNTHETIC.station_sn, 6, "Off"))
+    cloud.arming_groups[HOUSE] = [_group(GROUP, "Night", away, off), elsewhere]
+    eufy = _client(cloud)
+    with pytest.raises(UnsupportedError, match="no local station"):  # stored in another group
+        await eufy.async_update_arming_group(GROUP, members={SYNTHETIC.station_sn: GuardMode.OFF})
+    eufy.stations[OTHER_STATION_SN] = cast("Station", ModesStation(OTHER_STATION_SN))
+    with pytest.raises(UnsupportedError, match="no Off"):
+        await eufy.async_update_arming_group(
+            GROUP, members={SYNTHETIC.station_sn: "home", OTHER_STATION_SN: GuardMode.OFF}
+        )
+    assert _arming_bodies(cloud, const.ARMING_GROUP_UPDATE_PATH) == []
+    await eufy.async_update_arming_group(GROUP, name="Late")
+    [body] = _arming_bodies(cloud, const.ARMING_GROUP_UPDATE_PATH)
+    assert [m["mode_id"] for m in body["devices"]] == [0, 6]  # a rename checks no mode
+
+
+async def test_activation_writes_a_stored_off_member() -> None:
+    cloud = _cloud()
+    cloud.arming_groups[HOUSE] = [_group(GROUP, "Night", _member(SYNTHETIC.station_sn, 6, "Off"))]
+    eufy = _client(cloud)
+    stub = StubStation(SYNTHETIC.station_sn, cloud, mode=GuardMode.DISARMED)
+    _install(eufy, stub)
+    activation = await eufy.async_activate_arming_group(GROUP)
+    assert activation.complete
+    assert [mode for mode, _ in stub.writes] == [GuardMode.OFF]
