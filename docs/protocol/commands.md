@@ -1811,12 +1811,14 @@ the door). The receipt only says the camera took it. The door reports its new st
 "notify_tag": …}}` ([events.md](events.md#other-station-initiated-frames)); the app waits
 for that report (up to 300 s), shows the door opening or closing until it arrives, and
 ends the wait on it whatever state it carries, keeping its bits as the door-state
-parameter. The library (`Station.async_open_garage_door`, `async_close_garage_door`)
-waits as long, ends the wait on the commanded door's notify (one naming the other door is
-taken and the wait goes on; one without `door_id` counts for both) and keeps the notify's
-bits as the held parameter 7500: it returns when the report is the asked state and raises
-`DoorNotMovedError` with the reported state otherwise (an operate command waits for a
-known state). A parameter report of the asked state also ends the wait. When the call is
+parameter. The app offers only the opposite of the door's reported state. The library
+(`Station.async_open_garage_door`, `async_close_garage_door`) reads the parameters before a
+command and sends nothing to a door that reads the asked state; it waits as long, ends the
+wait on the commanded door's notify (one naming the other door is taken and the wait goes
+on; one without `door_id` counts for both) and keeps the notify's bits as the held
+parameter 7500: it returns when the report is the asked state and raises
+`DoorNotMovedError` with the reported state otherwise (an operate command waits for a known
+state). A parameter report of the asked state also ends the wait. When the call is
 cancelled after the camera took an open or close, the door reads opening or closing until a
 report of that door or of a new state, at most 300 s (`GARAGE_CONFIRM_TIMEOUT`) after the
 take (then its last report again, as the app's wait ends), and meanwhile the next open or

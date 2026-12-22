@@ -521,6 +521,105 @@ async def test_a_door_in_the_asked_state_sends_nothing(garage: Station, fake: Fa
     assert fake.doorbell_payloads == []
 
 
+def _report(fake: FakeStation, value: str) -> None:
+    """The unit's door-state parameter reads ``value`` from now on; nothing is notified."""
+    fake.params[0][7500] = fake.params[255][7500] = value
+
+
+async def test_a_door_that_moved_unreported_is_read_before_a_command(
+    garage: Station, fake: FakeStation
+) -> None:
+    """Held closed, open in fact: the close is sent."""
+    _report(fake, "9")
+    assert garage.garage_doors()[0].state is GarageDoorState.CLOSED
+    assert await garage.async_close_garage_door(GARAGE_SN, 1) is GarageDoorState.CLOSED
+    assert [p["data"]["type"] for p in fake.doorbell_payloads] == [0]
+
+
+async def test_a_door_that_reached_the_asked_state_unreported_gets_no_command(
+    garage: Station, fake: FakeStation
+) -> None:
+    """Held closed, open in fact: an open sends nothing."""
+    _report(fake, "9")
+    assert await garage.async_open_garage_door(GARAGE_SN, 1) is GarageDoorState.OPEN
+    assert fake.doorbell_payloads == []
+
+
+async def test_a_door_known_only_from_the_cloud_is_read_before_a_command(
+    fake: FakeStation,
+) -> None:
+    """The first command after a start, before any dump: the cloud's copy says closed."""
+    station = _own_garage(fake)
+    _report(fake, "9")
+    listed = {7500: CLOSED_BOTH, 7501: "3", 7502: "15"}
+    raw = {"params": [{"param_type": k, "param_value": v} for k, v in listed.items()]}
+    station = Station(dataclasses.replace(station.device, raw=raw), _session(fake, GARAGE_SN))
+    station.update_sub_devices([])
+    try:
+        assert station.garage_doors()[0].state is GarageDoorState.CLOSED
+        assert await station.async_close_garage_door(GARAGE_SN, 1) is GarageDoorState.CLOSED
+    finally:
+        await station.async_close()
+    assert [p["data"]["type"] for p in fake.doorbell_payloads] == [0]
+
+
+async def test_a_paired_unit_is_read_on_its_own_channel(fake: FakeStation) -> None:
+    station = _paired_garage(fake)
+    try:
+        await station.async_update()
+        fake.params[2][7500] = "9"
+        serial = PAIRED_GARAGE.device_sn
+        assert await station.async_open_garage_door(serial, 1) is GarageDoorState.OPEN
+    finally:
+        await station.async_close()
+    assert fake.doorbell_payloads == []
+
+
+async def test_a_door_that_cannot_be_read_gets_no_command(
+    garage: Station, fake: FakeStation
+) -> None:
+    """The read is bounded by the call's ``timeout``, and the unit is free afterwards."""
+    fake.answer_params = False
+    async with asyncio.timeout(3):
+        with pytest.raises(DeviceTimeoutError, match="no reply from the station"):
+            await garage.async_open_garage_door(GARAGE_SN, 1, timeout=0.3)
+    assert fake.doorbell_payloads == []
+    fake.answer_params = True
+    assert await garage.async_open_garage_door(GARAGE_SN, 1) is GarageDoorState.OPEN
+
+
+async def test_the_read_has_its_own_bound(
+    garage: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A camera that answers no read fails the call long before the door's own wait ends."""
+    monkeypatch.setattr(garage_module, "PARAM_QUERY_TIMEOUT", 0.2)
+    fake.answer_params = False
+    async with asyncio.timeout(3):
+        with pytest.raises(DeviceTimeoutError, match="no reply from the station"):
+            await garage.async_open_garage_door(GARAGE_SN, 1)
+
+
+async def test_a_second_command_during_the_read_is_busy(garage: Station, fake: FakeStation) -> None:
+    fake.answer_params = False
+    first = asyncio.create_task(garage.async_open_garage_door(GARAGE_SN, 1))
+    await asyncio.sleep(0.05)
+    with pytest.raises(DeviceBusyError):
+        await garage.async_open_garage_door(GARAGE_SN, 1)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert fake.doorbell_payloads == []
+    assert garage.garage_doors()[0].state is GarageDoorState.CLOSED
+
+
+async def test_a_unit_whose_dump_lacks_the_door_state_keeps_the_last_known_one(
+    garage: Station, fake: FakeStation
+) -> None:
+    del fake.params[0][7500], fake.params[255][7500]
+    assert await garage.async_close_garage_door(GARAGE_SN, 1) is GarageDoorState.CLOSED
+    assert fake.doorbell_payloads == []
+
+
 async def test_an_unknown_door_needs_operate(garage: Station, fake: FakeStation) -> None:
     fake.params[0][7500] = fake.params[255][7500] = "16"  # door 1 unknown
     await garage.async_update()
@@ -672,6 +771,7 @@ async def test_a_report_of_another_state_ends_the_wait_at_once(
     events = _events(garage)
     task = asyncio.create_task(garage.async_open_garage_door(GARAGE_SN, 1))
     await _sent(fake)
+    await _notified(events, 1)  # the receipt is processed: the door reads opening
     fake.send_json(0x0547, {"cmd": 7500, "payload": {"door_id": 2, "type": 2 | 4}})
     await _notified(events, 2)
     assert [d.state for d in garage.garage_doors()] == [
@@ -770,6 +870,16 @@ async def test_a_cancelled_open_keeps_the_door_opening_and_a_close_is_sent(
         (1, GarageDoorState.CLOSING, GarageDoorSource.COMMAND),
         (1, GarageDoorState.CLOSED, GarageDoorSource.NOTIFY),
     ]
+
+
+async def test_a_moving_door_that_would_read_unknown_can_be_reversed(
+    garage: Station, fake: FakeStation
+) -> None:
+    await _cancelled_while_moving(garage, fake)
+    _report(fake, "16")  # door 1 unknown between its sensors
+    fake.garage_moves = True
+    assert await garage.async_close_garage_door(GARAGE_SN, 1) is GarageDoorState.CLOSED
+    assert [p["data"]["type"] for p in fake.doorbell_payloads] == [1, 0]
 
 
 def _hold_expiry(garage: Station, door: int = 1) -> asyncio.TimerHandle:
@@ -1087,6 +1197,154 @@ async def test_a_garage_camera_behind_a_station_takes_the_notify_on_its_channel(
     assert states == [GarageDoorState.CLOSED, GarageDoorState.OPEN]
     assert held == "6"  # filed on the camera's channel
     assert own_after == own  # the station's own parameter is untouched
+
+
+def _paired_with_cloud_copy(fake: FakeStation, held: str, copy: str) -> Station:
+    """A HomeBase whose garage camera reports ``held`` while the device list says ``copy``."""
+    fake.params[2] = {7500: held, 7501: "3", 7502: "15"}
+    listed = {7500: copy, 7501: "3", 7502: "15"}
+    raw = {"params": [{"param_type": k, "param_value": v} for k, v in listed.items()]}
+    station = Station(STATION, _session(fake, SYNTHETIC.station_sn))
+    station.update_sub_devices([dataclasses.replace(PAIRED_GARAGE, raw=raw)])
+    return station
+
+
+@pytest.mark.parametrize(
+    ("held", "copy", "sent"), [("9", CLOSED_BOTH, [0]), (CLOSED_BOTH, "9", [])]
+)
+async def test_a_read_without_the_cameras_block_keeps_its_last_report_over_the_clouds_copy(
+    fake: FakeStation, held: str, copy: str, sent: list[int]
+) -> None:
+    """A HomeBase's answer that lacks the camera drops its held parameters; the door keeps
+    the camera's own last report, so a close goes to the open door and never to a closed one."""
+    station = _paired_with_cloud_copy(fake, held, copy)
+    serial = PAIRED_GARAGE.device_sn
+    try:
+        await station.async_update()
+        block = fake.params.pop(2)
+        fake.garage_moves = True
+        closing = asyncio.create_task(station.async_close_garage_door(serial, 1, timeout=5))
+        if sent:
+            async with asyncio.timeout(4):
+                while not fake.doorbell_payloads:
+                    await asyncio.sleep(0.01)
+            notify = {"cmd": 7500, "mChannel": 2, "payload": {"door_id": 1, "type": 10}}
+            fake.send_json(0x0547, notify)
+        assert await closing is GarageDoorState.CLOSED
+    finally:
+        await station.async_close()
+    assert block[7500] == held
+    assert [p["data"]["type"] for p in fake.doorbell_payloads] == sent
+
+
+async def test_the_first_dump_after_a_door_notify_is_taken_where_it_repeats_the_clouds_copy(
+    fake: FakeStation,
+) -> None:
+    station = _paired_with_cloud_copy(fake, CLOSED_BOTH, CLOSED_BOTH)
+    serial = PAIRED_GARAGE.device_sn
+    events = _events(station)
+    try:
+        await station.session.async_connect()
+        fake.send_json(0x0547, {"cmd": 7500, "mChannel": 2, "payload": {"door_id": 1, "type": 9}})
+        await _notified(events, 1)
+        assert station.garage_doors(serial)[0].state is GarageDoorState.OPEN
+        assert await station.async_close_garage_door(serial, 1, timeout=3) is (
+            GarageDoorState.CLOSED
+        )
+    finally:
+        await station.async_close()
+    assert fake.doorbell_payloads == []
+
+
+@pytest.mark.parametrize(("read", "sent"), [("9", []), (CLOSED_BOTH, [1])])
+async def test_an_operate_call_goes_by_the_state_the_read_gives(
+    garage: Station, fake: FakeStation, read: str, sent: list[int]
+) -> None:
+    """Held unknown, known in fact: an open door gets no command, a closed one the open
+    command, never the operate command."""
+    _report(fake, "24")  # door 1 unknown
+    await garage.async_update()
+    _report(fake, read)
+    assert await garage.async_open_garage_door(GARAGE_SN, 1, operate=True) is GarageDoorState.OPEN
+    assert [p["data"]["type"] for p in fake.doorbell_payloads] == sent
+
+
+async def test_a_command_reads_while_the_other_door_is_held_moving(
+    garage: Station, fake: FakeStation
+) -> None:
+    await _cancelled_while_moving(garage, fake)
+    _report(fake, "6")  # door 2 open in fact
+    fake.garage_moves = True
+    assert await garage.async_close_garage_door(GARAGE_SN, 2) is GarageDoorState.CLOSED
+    assert [p["data"]["type"] for p in fake.doorbell_payloads] == [1, 2]
+
+
+async def test_the_read_counts_against_the_calls_timeout(
+    garage: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.garage_moves = False
+    dump, loop = fake.send_param_dump, asyncio.get_running_loop()
+    monkeypatch.setattr(
+        fake, "send_param_dump", lambda **kw: loop.call_later(0.6, lambda: dump(**kw))
+    )
+    started = loop.time()
+    with pytest.raises(DeviceTimeoutError, match="door 1 reported no open"):
+        await garage.async_open_garage_door(GARAGE_SN, 1, timeout=1.0)
+    assert loop.time() - started < 1.4
+
+
+@pytest.mark.parametrize(
+    ("dated", "state"),
+    [
+        (-60, GarageDoorState.OPEN),
+        (None, GarageDoorState.OPEN),
+        (60, GarageDoorState.CLOSED),
+    ],
+    ids=["older", "undated", "newer"],
+)
+async def test_a_cloud_copy_replaces_the_cameras_own_report_only_when_dated_after_it(
+    fake: FakeStation, dated: int | None, state: GarageDoorState
+) -> None:
+    """The camera reported open, then the hub's dump lacks it; the device list says closed."""
+    station = _paired_garage(fake)
+    fake.params[2][7500] = "9"
+    try:
+        await station.async_update()
+        del fake.params[2]
+        await station.async_update()
+        updated = None if dated is None else _now_ms() + dated * 1000
+        station.update_sub_devices([_copy(PAIRED_GARAGE, 7500, CLOSED_BOTH, updated)])
+        assert station._garage.state(PAIRED_GARAGE.device_sn, 1) is state
+    finally:
+        await station.async_close()
+
+
+async def test_a_repeated_report_renews_the_date_a_cloud_copy_is_held_against(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each dump dates the camera's report anew, also with the same value; a device list
+    read while the report is held does not."""
+    now = time.time()
+    at = now - 1000
+    monkeypatch.setattr(time, "time", lambda: at)
+    station = _paired_garage(fake)
+    fake.params[2][7500] = "9"
+    states = []
+    try:
+        await station.async_update()
+        at = now - 500
+        await station.async_update()
+        at = now
+        station.update_sub_devices([PAIRED_GARAGE])
+        del fake.params[2]
+        await station.async_update()
+        for dated in (now - 700, now - 200):
+            copy = _copy(PAIRED_GARAGE, 7500, CLOSED_BOTH, int(dated * 1000))
+            station.update_sub_devices([copy])
+            states.append(station._garage.state(PAIRED_GARAGE.device_sn, 1))
+    finally:
+        await station.async_close()
+    assert states == [GarageDoorState.OPEN, GarageDoorState.CLOSED]
 
 
 async def test_a_garage_camera_without_a_dump_reads_the_cloud_copy(fake: FakeStation) -> None:

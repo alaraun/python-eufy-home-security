@@ -2447,26 +2447,31 @@ state returns, another one (the door stopped, reversed, or reads `unknown`) rais
 `DoorNotMovedError` (`err.state`, `err.door`). A report of the camera's other door is
 shown and the wait goes on. No report within `timeout` (default `GARAGE_CONFIRM_TIMEOUT`,
 300 s, the app's wait) raises `DeviceTimeoutError` and the door reads its last reported
-state again; run the call as a task and let the events drive the entity. A door already in
-the asked state returns at once. To reverse a moving door (a close while the open still
-waits), cancel the running task first: a second command while one waits raises
-`DeviceBusyError`. The cancelled call sends nothing; once the camera took its command, the
-door keeps reading `opening`/`closing` (state and `GarageDoorChanged`) until a report of
-that door or of a new state, at most `GARAGE_CONFIRM_TIMEOUT` (300 s) after the take (then
-it reads its last report again, with a `GarageDoorChanged`, as the app's wait ends), and
-meanwhile the next open or close of the door is sent even where its last report is the asked
-state (a close after a cancelled open of a door last reported closed). "Took" means the
-library has processed the camera's receipt: a call cancelled before that, or in the same
-instant as the receipt arrives, leaves the door at its last reported state. A reversing call
-can end on the cancelled command's own report (the door notify of the open, say): it then
-raises `DoorNotMovedError` with that state while the door may still reverse, so take the
-error as no final state and let the door's next report (`GarageDoorChanged`) set the entity.
-A door in an `unknown` state raises `DoorStateUnknownError` (an `UnsupportedError`), since
-open and close cannot be told apart: pass `operate=True` for the app's operate command,
-which runs the motor whichever way it moves the door (offer it as a separate button or
-confirm it, never as a plain open). A door without a bound motor raises `UnsupportedError`,
-a second command while one waits on the camera `DeviceBusyError`, a refused command
-`CommandRejectedError`.
+state again; run the call as a task and let the events drive the entity. Each call first
+reads the station's parameters, so the door's own state decides, not the cloud's copy or a
+report from before a lost notify: a door that reads the asked state returns without a
+command, and a failed read raises with no command sent (`DeviceTimeoutError` too, when the
+station does not answer). An answer without the door's state keeps the last known one (the
+device list's copy only where it is dated after the camera's own last report). A door that
+a cancelled command still moves (below) is not read first, so it can always be reversed. To
+reverse a moving door (a close while the open still waits), cancel the running task first:
+a second command while one waits raises `DeviceBusyError`. The cancelled call sends
+nothing; once the camera took its command, the door keeps reading `opening`/`closing`
+(state and `GarageDoorChanged`) until a report of that door or of a new state, at most
+`GARAGE_CONFIRM_TIMEOUT` (300 s) after the take (then it reads its last report again, with
+a `GarageDoorChanged`, as the app's wait ends), and meanwhile the next open or close of the
+door is sent even where its last report is the asked state (a close after a cancelled open
+of a door last reported closed). "Took" means the library has processed the camera's
+receipt: a call cancelled before that, or in the same instant as the receipt arrives,
+leaves the door at its last reported state. A reversing call can end on the cancelled
+command's own report (the door notify of the open, say): it then raises `DoorNotMovedError`
+with that state while the door may still reverse, so take the error as no final state and
+let the door's next report (`GarageDoorChanged`) set the entity. A door in an `unknown`
+state raises `DoorStateUnknownError` (an `UnsupportedError`), since open and close cannot
+be told apart: pass `operate=True` for the app's operate command, which runs the motor
+whichever way it moves the door (offer it as a separate button or confirm it, never as a
+plain open). A door without a bound motor raises `UnsupportedError`, a second command while
+one waits on the camera `DeviceBusyError`, a refused command `CommandRejectedError`.
 
 ### MiniBase Chimes
 

@@ -1668,6 +1668,12 @@ class Station:
         """Close garage door ``door`` (1 or 2) of ``device_sn`` and wait until the door
         reports closed.
 
+        First reads the station's parameters, so the door's own state decides what is sent,
+        not the cloud's copy or a report from before a lost notify; a failed read raises and
+        no command is sent. A camera whose answer lacks the door state keeps the last known
+        one (the device list's copy only where it is dated after the camera's own last
+        report), and a door a cancelled command still moves (below) is not read.
+
         Sends the eufy app's door command (the model's ``garage`` command: a body with the
         door's ``type`` and the account's nickname) on the device's channel. It confirms
         by a state report, as the app does (the app ends its wait on any door report of
@@ -1680,14 +1686,14 @@ class Station:
         (a parameter dump or notify) also returns, and a report of the device's other door
         is shown while the wait goes on. No report within ``timeout`` seconds (default
         :data:`~.garage.GARAGE_CONFIRM_TIMEOUT`, the app's wait) raises
-        ``DeviceTimeoutError``. A door already in the asked state returns at once; nothing
-        is sent, unless a cancelled command still moves it (below).
+        ``DeviceTimeoutError``. A door that reads the asked state returns it and no command
+        is sent, unless a cancelled command still moves the door (below).
 
         A door whose state is unknown raises ``DoorStateUnknownError`` unless ``operate``
         is set: then the app's operate command is sent, which runs the motor whichever way
         it moves the door, and the call returns the next known state the door reports.
 
-        Raises before anything is sent: ``UnsupportedError`` for a device without garage
+        Raises before the read: ``UnsupportedError`` for a device without garage
         doors or a door without a bound motor, ``ValueError`` for another door number,
         ``DeviceBusyError`` while another door command of this client waits on the device
         (to reverse a moving door, cancel the waiting call first). Cancelling sends nothing:
