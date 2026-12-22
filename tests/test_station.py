@@ -940,12 +940,12 @@ async def test_event_trigger_frame_addresses_the_events_camera(
     assert [(o["cmd"], o["mChannel"]) for o in fake.received] == opens  # nothing sent
 
 
-@pytest.mark.parametrize(("number", "expected"), [(1, 1), (3, 3), (5, 3)])
+@pytest.mark.parametrize(("number", "expected"), [(None, 1), (1, 1), (3, 3), (5, 3)])
 async def test_event_trigger_frame_selects_numbered_keyframe(
     station: Station,
     fake: FakeStation,
     monkeypatch: pytest.MonkeyPatch,
-    number: int,
+    number: int | None,
     expected: int,
 ) -> None:
     """Select a distinct stored picture, or the last one in a shorter recording."""
@@ -968,10 +968,32 @@ async def test_event_trigger_frame_selects_numbered_keyframe(
         )
 
     monkeypatch.setattr(fake, "send_video", tagged)
-    frame = await station.async_event_trigger_frame(event, keyframe_number=number)
+    if number is None:
+        frame = await station.async_event_trigger_frame(event)
+    else:
+        frame = await station.async_event_trigger_frame(event, keyframe_number=number)
     assert frame == MEDIA_KEYFRAME + bytes([(expected - 1) * MEDIA_GOP + 1])
     assert not fake.live_opens
     assert [(o["cmd"], o["mChannel"]) for o in fake.received] == [(1025, 0)]
+
+
+async def test_event_trigger_frame_rejects_zero_keyframe(
+    station: Station, fake: FakeStation
+) -> None:
+    """A zero keyframe number is rejected without starting playback."""
+    event = SecurityEvent(
+        source=EventSource.P2P,
+        station_sn=SYNTHETIC.station_sn,
+        device_sn=SYNTHETIC.camera_sn,
+        channel=5,
+        video_path="/zx/clip.zxvideo",
+    )
+
+    with pytest.raises(ValueError, match="keyframe_number must be at least 1"):
+        await station.async_event_trigger_frame(event, keyframe_number=0)
+
+    assert not fake.received
+    assert not fake.live_opens
 
 
 async def test_fetch_still_labels_the_format(station: Station, fake: FakeStation) -> None:

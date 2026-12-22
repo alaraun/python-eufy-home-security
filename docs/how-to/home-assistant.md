@@ -2445,6 +2445,9 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
   `TRIGGER_FRAME` is `async_event_trigger_frame` (a short-lived second session, so
   arming and polls are never delayed); `LIVE` wakes the event's camera. Each source
   fails on its own, so "the thumbnail at once, then HD" is two calls.
+  For a later keyframe than the first, call
+  `async_event_trigger_frame(event, keyframe_number=n)`, which returns the bytes.
+  A shorter recording gives its last keyframe.
 - **On demand, without a detection:** `await station.async_camera_image(device_sn,
   source, days=7)`. `THUMBNAIL` and `TRIGGER_FRAME` come from the camera's newest
   recorded event in the history (today, then back day by day), with the camera asleep:
