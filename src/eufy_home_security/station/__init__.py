@@ -3993,9 +3993,13 @@ class Station:
         event: SecurityEvent,
         *,
         trailing_frames: int = 0,
+        keyframe_number: int = 1,
         first_frame_timeout: float | None = None,
     ) -> bytes:
-        """The trigger frame of an event's recording (:meth:`async_trigger_frame`).
+        """The selected keyframe of an event's recording (:meth:`async_trigger_frame`).
+
+        ``keyframe_number`` is 1-based, defaults to the first keyframe and falls back
+        to the last one in a shorter recording.
 
         The camera is the event's ``device_sn`` when it is paired here, else its
         ``channel``. Raises :class:`~..exceptions.UnsupportedError`, before anything is
@@ -4011,6 +4015,7 @@ class Station:
             event.video_path,
             channel=channel,
             trailing_frames=trailing_frames,
+            keyframe_number=keyframe_number,
             first_frame_timeout=first_frame_timeout,
         )
 
