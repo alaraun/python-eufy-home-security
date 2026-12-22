@@ -92,23 +92,68 @@ session    = PKCS7-unpad(AES-128-CBC-decrypt(aes_key, iv, ct))   # exactly 32 by
   tells a stale key apart from a dead link.
 - When the re-fetched key fails the tag check too, the library tries the other ECC keys
   it already holds for the account (the cached keys of every station, at most
-  `KEY_PROBE_LIMIT` = 32, one ECDH each, no cloud call) against the same reply's key blob
-  and reports the cipher id whose key passes the tag check, or none: at DEBUG, in
+  `KEY_PROBE_LIMIT` = 32, one ECDH each, no cloud call) against the same reply's key
+  blob and reports the cipher id whose key passes the tag check, or none: at DEBUG, in
   `SessionStats.key_probe` (`KeyProbe`: `cipher_id`, `other_keys_tried`,
   `matching_cipher_id`, `cause`) and on the `KeyRejectedError` (`cause`
   `key_under_other_id`; `earlier_key_copy` when another station's earlier copy of the
-  named cipher's key opens it; `key_mismatch` when none does). Cipher ids only, never key
-  bytes. The session does not switch to the matching key: the eufy app looks the key up
-  only under the id the station names and tries no other on a failure **[declared:
-  app]**. A reply that fails for another reason (no curve point, a session key that is
-  not 32 bytes, an RSA reply) is not probed and gives `cause` `unwrap_failed`.
-- The session keeps that rejected reply (public bytes, not in the stats; kept after a
-  later successful handshake, until the session is rebuilt). The account report
+  named cipher's key opens it; `key_mismatch` when none does). Cipher ids only, never
+  key bytes. The session does not switch to the matching key by itself: the eufy app
+  looks the key up only under the id the station names and tries no other on a failure
+  **[declared: app]**; only a [key override](#key-override-the-librarys-own-opt-in)
+  does. A reply that fails for another reason (no curve point, a session key that is not
+  32 bytes, an RSA reply) is not probed and gives `cause` `unwrap_failed`.
+- The session keeps that rejected reply, or the one a key override opened in the named
+  key's place (public bytes, not in the stats; kept after a later successful handshake,
+  until the session is rebuilt). The account report
   (`async_account_report`, with its cipher sweep of ids 0–400 per owner) checks every
   swept ECC key of the station's owner against it and names the matching records
   (`CipherReport.opens_rejected_reply_of`), with no request beyond the sweep. The sweep
   is the library's own diagnostic, not a path of the eufy app, which asks only the id
   the station names on connect.
+
+### Key override (the library's own, opt-in)
+
+A station can name cipher X while its reply opens only under the key eufy files under
+another id Y of the same owner. The eufy app has no step for this: it knows only the key of
+X. `EufySecurity.async_enable_key_override(serial)` stores an override for such a station,
+after its user agreed. Not verified on hardware.
+
+- **Finding the key.** The kept rejected reply is checked against the ECC keys cached for
+  stations of the same owner, then against the owner's cipher table (one `get_ciphers` for
+  ids 0–400, without a login). Only a key that passes the reply's HMAC tag check is taken; a
+  caller cannot name an id. When the key of X opens the reply, there is nothing to override
+  (`KeyOverrideError`, `named_key_works`): the held copy is checked first, the key eufy serves
+  for X only when no held key fits and the request is sent. "Same owner" goes by the owner id
+  cached for each station, so a key cached before its station changed owner counts as the new
+  owner's; like every key it is taken only if it opens this station's reply.
+- **What is stored.** `stations.<serial>.key_override`: X (`named`), Y (`used`), the key and
+  the owner's account id, apart from the station's `ciphers`. An end-to-end encrypted
+  recording keeps using the key of the cipher its own record names. Y equals X when the key
+  is an earlier copy of X's.
+- **At a handshake** the key of X is always tried first:
+
+| the reply | the session | the override |
+|---|---|---|
+| names another cipher than X | goes on without the override | dropped |
+| opens under X's key | runs on it | dropped |
+| fails the tag check under X's key, opens under the override's | runs on the override's key, before any re-fetch | kept |
+| fails the tag check under both | goes on without the override: one re-fetch of X's key, else `KeyRejectedError` | dropped |
+| fails the tag check under X's key, and the station's owner is not the override's | the same | dropped |
+| is an RSA reply naming X | the RSA handshake (no tag to check a key against) | kept, not used |
+
+- **Back to the key of X.** X's key is not fetched again while the override's key works. When
+  eufy corrects it, the station stays on the override until `async_remove_key_override`: the
+  next connect then fetches X's key (at most every 15 min, as every re-fetch). It returns by
+  itself only once the held copy of X's key opens the reply.
+- **A forged reply can end an override, never store one.** The reply is encrypted under the
+  static key alone, so a host on the LAN that answers in the station's place can name another
+  cipher, or send a reply neither key opens. The override is dropped and has to be enabled
+  again.
+- The connect asks the cloud for nothing the station without an override would not ask for.
+  A HomeBase 2 recording file read in its native form, whose keyframes are wrapped to the
+  key of the handshake, is decoded with the override's key while the session runs on it
+  **[inferred]**.
 
 ### Reply version and encryption type **[declared: app]**
 

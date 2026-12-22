@@ -173,7 +173,7 @@ provides where it lives.
 | `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer (the answer then goes once more under a new key exchange, and a new picture its 100033 brings is kept under that one). `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
 | `replaced` | when another client's login ended the session | set by a kick-out; blocks every non-forced login until `async_login(force=True)` or `async_reauthenticate(…, take_over=True)` |
-| `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
+| `stations.<serial>` | the owner's account id, the ECC private key of each cipher fetched for it (`ciphers`) and its RSA private key when served (`rsa_ciphers`), `cipher_id` (the cipher the station names in its handshake: 40 on a HomeBase 3, 98 on a T8170), the key-refresh latch, the key override a user agreed to (`key_override`: the two cipher ids, the key and the owner's account id; see [§ A key filed under another cipher](#a-key-filed-under-another-cipher)), a standalone camera's device session key (`dsk`, with its expiry), how its last link came up (`link_path`: `lan` / `rendezvous`, with `lan_reply_blocked: true` when that link needed a punch because its LAN reply was blocked) and each camera's preset slots (`presets`) | keys on a P2P handshake failure: one fetch, then latched until a handshake succeeds, the latch is reset, or 24 h pass. `dsk` when a wake needs it and less than 5 min of it remain; `link_path` (and `lan_reply_blocked`) when a link comes up on another path or flag than the stored one, dropped when a whole device list (fetched, or the cached one) no longer names the station, kept on a list the cloud did not answer whole (`device_list_source` `fallback` / `unsent`); a cache without it loads as before; `presets` on each preset read that differs |
 | `devices` | the `get_devs_list` entries, each reduced to the fields `CloudDevice` reads (serials, type, name, channel, DID, IP, firmware versions, `app_conn`, the product code `device_new_pn`, the member's `admin_user_id` and `member_type`, and `cloud_region`, the region that listed it); the cloud's `params` snapshot for a station and a device on the eufy app's on-demand list (`devices.connects_on_demand`), and a station's `time_zone`; for a lock no station of the client serves, its last lock state as its lock-state parameter (`kept_params`: `param_type`, `param_value`, `update_time`), dropped once a station of the client or another account serves the lock, or the inclusion leaves it (or the station it is paired to) out. The member's e-mail and phone, MAC addresses and the rest never reach the store | on every device-list fetch (`async_discover(refresh=True)`, the cloud-state refresh, the session probe, a firmware or owner-id refresh), which keeps a lock's kept state while the lock is listed (the newer of it and the fetched copy); the kept state also when it changes; an entry stored with more fields is reduced on load |
 | `push` | FCM credentials, the registered token, recent push ids and guard-mode times | on push start; delivery state written at most 30 s after it changes, and on close |
 | `refresh_attempts` | when the owner id (account-wide) and each station's cipher key were last force-fetched | with those fetches |
@@ -202,7 +202,7 @@ station's ECC key is enough to control that station from the LAN. So:
 - create the HA `Store` with `private=True` and `atomic_writes=True` (HA's default is a
   plain overwrite: a crash mid-write would lose the session and `openudid`);
 - never put the document in diagnostics or logs unredacted: drop `password`, `cloud`,
-  `push`, `openudid` and every `ciphers` entry;
+  `push`, `openudid` and every `ciphers`, `rsa_ciphers` and `key_override` entry;
 - do not expose it as an entity attribute.
 
 ### Where it lives
@@ -422,8 +422,9 @@ them", including devices the library does not serve:
   model, catalogue support grade, product code, the cloud's own model field, station
   kind (`connect_type`), firmware and hardware versions, the parameter ids of the cloud
   snapshot, the camera-info parameter (a version-8 hint), the cipher its station named
-  in its last CONN_INIT, and `served` (whether this client built a station for it; None
-  before a discovery).
+  in its last CONN_INIT, the cipher its key override uses instead (`override_cipher_id`,
+  None without one), and `served` (whether this client built a station for it; None before
+  a discovery).
   A device listed by the security realm but not by `house` is one the library does not
   serve.
 - `login_country`, `country_source` (`option`, `ip`), `home_region`: the country the
@@ -435,10 +436,12 @@ them", including devices the library does not serve:
   one `get_ciphers` request: per cipher id whether the ECC key and the RSA key are
   usable, the RSA key's letter case and size, which stations named it, and
   `opens_rejected_reply_of`: the served stations (redacted) whose last CONN_INIT reply
-  their re-fetched key failed (`KeyRejectedError`; kept after a later successful
-  handshake, until the session is rebuilt) and this record's ECC key opens. That names
-  the record a station wraps its session key to when it is not the one it names (ids
-  only; no request beyond the sweep; the session still uses only the named cipher).
+  their re-fetched key failed (`KeyRejectedError`), or a key override opened in the named
+  key's place, and this record's ECC key opens (the reply is kept after a later successful
+  handshake, until the session is rebuilt). That names the record a station wraps its
+  session key to when it is not the one it names (ids only; no request beyond the sweep;
+  the session uses that key only with a
+  [key override](#a-key-filed-under-another-cipher)).
 - Serials redacted; no user id, house id, DID, IP, name, key or parameter value (but
   the camera-info one). Error texts have serials, account ids and e-mail addresses
   redacted.
@@ -1122,6 +1125,59 @@ same state on demand. Map it:
 | `credentials_unavailable` | a held station's entities unavailable (an on-demand station: the repair only). With `error=None` the reason is the `CloudProblem` already emitted; with a `RefreshCooldownError` just wait, no repair |
 | `protocol` | entities unavailable; log it, the supervisor retries |
 | `closed` | the integration's own `async_close`: nothing to do |
+
+### A key filed under another cipher
+
+A station can name one cipher in its handshake while only the key eufy files under
+another cipher id of the same owner opens its reply. Another fetch brings the same wrong
+key, so the station stays at `KeyRejectedError`. A key override lets it connect with the
+key that fits. **The eufy app offers no such choice**, so the library never takes it by itself,
+and the repair must say so and ask. It has not been tested on a real device.
+
+- **Offer it** in the fix flow of the `KeyRejectedError` repair, beside the existing choice
+  (`async_reset_key_refresh`), for every `cause` but `unwrap_failed`. The text says: eufy
+  serves a key this device does not accept; the integration can look for another key of the
+  same owner that does; the eufy app offers no such choice and it has not been tested on a
+  real device; one request goes to eufy; the device then stays on that key, also when eufy
+  corrects its own, until the choice is removed or that key stops working; it can be removed at
+  any time. On a member account the stored key belongs to the owner and may also open the
+  owner's other devices; the text says that too.
+- **On yes**, `override = await eufy.async_enable_key_override(serial)`. The library checks
+  the reply the station was rejected on against the keys it holds for the same owner, then
+  against the owner's cipher table (one request, no login), stores the key that opens it and
+  releases the key-refresh latch. The caller names no cipher id. A second call returns the
+  stored override and asks nothing. Call it while the entry is loaded: the reply is kept by
+  the running client, not in the store.
+- **Then reload the entry**, as the repair's other choice does: the supervisor's next retry
+  can be 5 minutes away. The override is in the store, so the new client connects with it,
+  without a cloud call. `ConnectionChanged(connected=True)` clears the repair as always.
+- **`KeyOverrideError.reason`** when nothing was stored:
+
+| `reason` | text |
+|---|---|
+| `no_rejected_reply` | the device has not answered since the integration started; wait until it was tried again, then repeat |
+| `not_ecies` | the device uses the older handshake, for which a key cannot be checked |
+| `named_key_works` | eufy's key for this device works (again): choose the normal retry (`async_reset_key_refresh`) |
+| `no_matching_key` | none of the owner's keys fits; removing and adding the device in the eufy app is what is left to try |
+
+  A cloud error of the request (`NoCachedSessionError` without a usable cloud session,
+  `RateLimitedError`, `SessionReplacedError`, …) is raised as it is, and so is the
+  `StorageError` of a store that cannot save; no new override is stored then.
+- **When it ends.** Each handshake still tries the held copy of the named cipher's key first,
+  but that key is not fetched again while the override's key works. So a key eufy corrects is
+  picked up only after the override is removed. The library drops the override by itself when
+  the held copy opens the reply, when the override's key fails, when the station names another
+  cipher or when it has another owner; a rejection after that raises the repair again. A host
+  on the LAN that answers in the station's place can end an override this way, never store one:
+  the user enables it again.
+- **Show and remove it:** `eufy.key_override(serial)` gives the stored `KeyOverride`
+  (`named_cipher_id`, `used_cipher_id`; no key) or None, `await
+  eufy.async_remove_key_override(serial)` removes it (after a `StorageError` it is still
+  stored: call it again). A session that is up stays up; the next handshake uses the named key
+  alone and fetches it again when the held copy fails, so reload the entry. The log has one
+  INFO line when an override is stored and one when it is dropped, with the reason.
+- **In tests**, `FakeCloud.misfile_key(station, cipher_id)` has the fake cloud file the
+  station's key under another id.
 
 `station_closed` is the station's own PPPP `CLOSE`: a HomeBase ends a session of its
 own accord when more clients hold sessions than it serves (a HomeBase 3: 9, a T8170: 4; it then closes
@@ -4333,7 +4389,8 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
-| `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too |
+| `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it by itself; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too. For every `cause` but `unwrap_failed` the repair can offer a key override as a second choice ([§ A key filed under another cipher](#a-key-filed-under-another-cipher)) |
+| `KeyOverrideError` (from `async_enable_key_override`; `reason`, `cipher_id`) | not a reauth: no key override was stored. Show the form again with a text per `reason` ([§ A key filed under another cipher](#a-key-filed-under-another-cipher)) |
 | `UnsupportedConnInitError` (a `HandshakeError` and an `UnsupportedError`; `length`, `version`, `encryption`) | the station's CONN_INIT reply has a form no key unwraps (fewer than 4 bytes, or an ECIES reply shorter than its key blob); raised at once, no key was fetched; `ConnectionChanged.cause` reads `unsupported`, not `key_rejected`. Not a reauth and not a stale key: raise one non-fixable repair issue saying the station's connection form is not supported yet, naming `length` and `version`; clear it on `ConnectionChanged(connected=True)`. Catch it before `HandshakeError` and `UnsupportedError` |
 | `RefreshCooldownError` (a `RateLimitedError`, `code` 0) | the library's own spacing of key fetches, not a eufy throttle: no repair, just wait |
 | `CipherUnavailableError` (an `EmptyResponseError`; `cipher_id`, `owner_source`, `retry_after`) | the cloud has no key for the cipher a station on the ECIES handshake named, under the owner id asked (a station on the legacy RSA handshake runs under the static key instead, with no error) (`owner_source`: `"member.admin_user_id"` or `"own user id"`). Not a reauth and not an outage of the station: the share or the station's binding needs the owner. Raise one non-fixable repair issue naming the station and `cipher_id`; clear it on `ConnectionChanged(connected=True)`. The library asks the same station and cipher again only after `retry_after` (an hour) or once a refreshed device list names another owner id; until then every attempt raises this without a request. A reload of the entry asks once more |
@@ -4583,7 +4640,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
   station, whether the owner id is cached, `cipher_id` (the cipher the station uses),
   `cipher_id_named` (whether the station named it in a handshake; false means `cipher_id`
   is the default 40 and no handshake has completed), `cipher_cached` (whether its key
-  is), and the key-refresh latch state.
+  is), `key_override` (the stored override's `named_cipher_id` and `used_cipher_id`, or
+  None), and the key-refresh latch state.
 - `CloudDevice.as_redacted_dict()` gives a device without its DID, IP or owner id (only
   whether each is present) and with redacted serials.
 - `StationState.cloud_param_ids` names the station parameters read from the cloud's copy
@@ -4642,20 +4700,21 @@ the legacy RSA handshake) and the `cipher_id` it named, once a CONN_INIT reply a
 reply), the shape of the last reply, one the session refused included, and `key_probe` (`KeyProbe`:
 `cipher_id`, `other_keys_tried`, `matching_cipher_id`, and its `cause`), the last check of the other
 held ECC keys against a reply the re-fetched key failed (None before one; kept after a later
-success). `static_key_session` is True on an RSA session whose key is the static key (cipher 0, a
-reply with fewer than 128 bytes after its cipher id, a station that wraps its static key, or a
-cipher the cloud serves no usable RSA key for): it works, but none of its pushes is authenticated
-(see `docs/protocol/session-crypto.md`). `state_frames_by_encryption` counts the state frames taken
-by encryption (`"type2"`, `"type1"`, `"clear"`, `"gcm"`, `"ecb"`, …), and `state_authenticated` is
-False while the station's state came only in clear or under the static key (an RSA station such as a
-T8414 sends its state under the static key), True once it came under a key only the session holds,
-None before any. Both are information only: state counts under any encryption, as in the eufy app.
-`lens_lists_by_channel` (filled only by `Station.stats()`; empty from the session's own `stats()`) gives, per channel of a camera sent a
-layout (a multi-camera open behind a HomeBase 3), a `LensReport(count, source)`: its lens
-count and where the list came from (`LensSource.STATION`, `CLOUD` or `NONE`); other
-cameras and standalone devices have no entry. For "a multi-lens camera shows one lens",
-look there; for `state_authenticated` False on an RSA station, or unauthenticated pushes,
-at `static_key_session`.
+success). `key_override` (`KeyOverride`: `named_cipher_id`, `used_cipher_id`) is the key override
+the last reply was opened with, None when the named cipher's key opened it. `static_key_session` is
+True on an RSA session whose key is the static key (cipher 0, a reply with fewer than 128 bytes
+after its cipher id, a station that wraps its static key, or a cipher the cloud serves no usable RSA
+key for): it works, but none of its pushes is authenticated (see `docs/protocol/session-crypto.md`).
+`state_frames_by_encryption` counts the state frames taken by encryption (`"type2"`, `"type1"`,
+`"clear"`, `"gcm"`, `"ecb"`, …), and `state_authenticated` is False while the station's state came
+only in clear or under the static key (an RSA station such as a T8414 sends its state under the
+static key), True once it came under a key only the session holds, None before any. Both are
+information only: state counts under any encryption, as in the eufy app. `lens_lists_by_channel`
+(filled only by `Station.stats()`; empty from the session's own `stats()`) gives, per channel of a
+camera sent a layout (a multi-camera open behind a HomeBase 3), a `LensReport(count, source)`: its
+lens count and where the list came from (`LensSource.STATION`, `CLOUD` or `NONE`); other cameras and
+standalone devices have no entry. For "a multi-lens camera shows one lens", look there; for
+`state_authenticated` False on an RSA station, or unauthenticated pushes, at `static_key_session`.
 `rtc_live_call` (filled only by `Station.stats()`) is what the newest WebRTC live call of a camera
 behind the station received, open or ended (a call whose live open failed after its connection came
 up included), None before one: `channel` (the camera's; a call that fails before its connection, at

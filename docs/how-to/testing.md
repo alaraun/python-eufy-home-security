@@ -64,7 +64,9 @@ async def test_warm_start_needs_no_cloud() -> None:
 - **Cloud answers.** `FakeCloud` fields are live: change `devices`, `owner_ids` or
   `cipher_keys` between steps. `cipher_ids_held` limits the cipher ids the cloud holds
   a key for (None: any); a request for another id gets the empty answer, which the
-  library raises as `CipherUnavailableError`. Set `login_error` to the error a password login meets,
+  library raises as `CipherUnavailableError`. `misfile_key(station, cipher_id)` files a
+  station's own key under another cipher id than it names, so its handshake is rejected
+  until `async_enable_key_override`. Set `login_error` to the error a password login meets,
   and `call_errors` to the errors the next other requests meet, in order. `enc_text` is
   what the account check every login sends first answers (`"sha2"`: the login wraps the
   password's SHA-256; None: the password as given); the checks are counted in
