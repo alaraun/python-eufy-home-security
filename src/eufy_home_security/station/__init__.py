@@ -1613,7 +1613,8 @@ class Station:
         says, which can be old. A lock that already is locked confirms by its "already
         locked" answer or a state report; one that accepts and reports nothing is taken as
         locked after the whole state wait, on a connection that held, if its last report was
-        locked and nothing puts that in doubt, and raises ``DeviceTimeoutError`` otherwise.
+        locked, came in a push or on that connection and nothing puts it in doubt (never the
+        device list's copy), and raises ``DeviceTimeoutError`` otherwise.
         The waits are the eufy app's: 20 s for the lock's answer, then 30 s for its state
         (the connect, public-key query and send before them have no bound of their own
         beyond the session's). ``timeout`` caps the whole call, those steps included, and

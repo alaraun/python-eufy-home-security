@@ -842,24 +842,301 @@ def test_a_list_copy_after_a_finished_command_is_an_ordinary_report() -> None:
     states.watch(LOCK_SN, lambda _reading: None)()  # sent, and ended
     devices[:] = [_copied(now - 10)]
     states.refresh()
-    assert states.stands(LOCK_SN, LockState.LOCKED)
+    assert states.reading(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+    assert not states.unsettled(LOCK_SN)
 
 
-def test_a_stations_own_report_ends_a_command_whatever_its_date() -> None:
-    """Only the device list's copy is judged by its date: a parameter the station reports
-    while the command is out may be dated by a device clock that runs behind."""
+@pytest.mark.parametrize("source", ["copy", "report"])
+async def test_an_mqtt_reading_that_may_be_old_does_not_stand_for_a_missing_report(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """The device list's copy (the kept state of a warm start too), or the lock's report
+    from before its broker connection dropped, confirms no command the lock took without a
+    report. The lock's next report does stand."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    account = await _served(rig)
+    try:
+        if source == "copy":
+            _list_copy(rig, "4", time.time() - 600)
+        else:
+            await _reads(rig, wifi_lock, 4)
+            account._connection_changed(False, (LOCK_SN,))
+            account._connection_changed(True, (LOCK_SN,))
+        wifi_lock.report = False
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await rig.eufy.async_lock(LOCK_SN)
+        await wifi_lock.async_report(4)
+        await until(
+            lambda: rig.eufy.lock_state(LOCK_SN).source is LockStateSource.LOCK  # type: ignore[union-attr]
+        )
+        await asyncio.sleep(0.02)
+        assert await rig.eufy.async_lock(LOCK_SN) is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize("how", ["detached", "served-elsewhere"])
+async def test_a_broker_connection_that_ended_unwatched_puts_its_reports_in_the_past(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The connection ended after ``use_mqtt(None)``, or while another account served the
+    lock: on the next one the lock's earlier report confirms no silent command."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    account = await _served(rig)
+    await _reads(rig, wifi_lock, 4)
+    if how == "detached":
+        rig.eufy.use_mqtt(None)
+        await account.async_stop()
+    else:
+        with monkeypatch.context() as patched:
+            patched.setattr(rig.eufy, "_served_elsewhere", lambda _device: True)
+            await account.async_stop()
+    account = await _served(rig)
+    wifi_lock.report = False
+    try:
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await rig.eufy.async_lock(LOCK_SN)
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize(
+    ("source", "event", "stands"),
+    [
+        ("dump", "station-down", False),
+        ("dump", "station-back", False),
+        ("dump", "broker-back", True),
+        ("report", "station-back", True),
+        ("already", "station-back", True),
+        ("report", "broker-back", False),
+        ("report", "station-down, broker-back", False),
+    ],
+)
+async def test_an_mqtt_lock_behind_a_station_stands_by_the_connection_its_report_came_on(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, source: str, event: str, stands: bool
+) -> None:
+    """A silent lock with two sources: its station's dump stands while that station's
+    connection is the same, the lock's own report while the broker's is."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    fake_station = FakeStation()
+    fake_station.serial = VIDEO_LOCK_SN
+    fake_station.static_key = static_key(VIDEO_LOCK_SN, fake_station.did)
+    if source == "dump":
+        for block in (fake_station.params[0], fake_station.params[255]):
+            block |= {6000: "4"}
+    await fake_station.start()
+    device = dataclasses.replace(
+        lock(VIDEO_LOCK_SN, "T8531"), station_sn=VIDEO_LOCK_SN, p2p_did=SYNTHETIC.did
+    )
+    fake = FakeMqttLock(
+        broker=rig.broker, serial=VIDEO_LOCK_SN, product_code="T8531", owner_user_id=OWNER
+    )
+    fake.attach()
+    station = Station(device, _station_session(fake_station, VIDEO_LOCK_SN))
+    rig.eufy.stations[VIDEO_LOCK_SN] = station
+    account = await _served(rig, device)
+    try:
+        await station.session.async_connect()
+        if source == "dump":
+            await station.async_update()
+        elif source == "already":
+            fake.answer_code = 49
+            assert await rig.eufy.async_lock(VIDEO_LOCK_SN) is LockState.LOCKED
+            fake.answer_code = 0
+        else:
+            await fake.async_report(4)
+        await until(lambda: rig.eufy.lock_state(VIDEO_LOCK_SN) is not None)
+        if "broker-back" in event:
+            account._connection_changed(False, (VIDEO_LOCK_SN,))
+            account._connection_changed(True, (VIDEO_LOCK_SN,))
+        if "station" in event:
+            fake_station.send_close()
+            await until(lambda: not station.session.connected)
+        if event == "station-back":
+            await station.session.async_connect()
+        fake.report = False
+        if stands:
+            assert await rig.eufy.async_lock(VIDEO_LOCK_SN) is LockState.LOCKED
+        else:
+            with pytest.raises(DeviceTimeoutError, match="locked state"):
+                await rig.eufy.async_lock(VIDEO_LOCK_SN)
+    finally:
+        await account.async_stop()
+        rig.eufy.stations.pop(VIDEO_LOCK_SN)
+        await station.async_close()
+        fake_station.stop()
+
+
+@pytest.mark.parametrize("broker", ["up", "dropped"])
+async def test_a_new_links_first_dump_confirms_an_mqtt_lock_last_heard_over_the_broker(
+    rig: Rig, broker: str
+) -> None:
+    """The station said locked on its earlier link, the lock then unlocked over the broker. The
+    command moves it, its own report is lost, and the station's dump on a new link says so."""
+    fake_station = FakeStation()
+    fake_station.serial = VIDEO_LOCK_SN
+    fake_station.static_key = static_key(VIDEO_LOCK_SN, fake_station.did)
+    for block in (fake_station.params[0], fake_station.params[255]):
+        block |= {6000: "4"}
+    await fake_station.start()
+    device = dataclasses.replace(
+        lock(VIDEO_LOCK_SN, "T8531"), station_sn=VIDEO_LOCK_SN, p2p_did=SYNTHETIC.did
+    )
+    fake = FakeMqttLock(
+        broker=rig.broker, serial=VIDEO_LOCK_SN, product_code="T8531", owner_user_id=OWNER
+    )
+    fake.attach()
+    station = Station(device, _station_session(fake_station, VIDEO_LOCK_SN))
+    rig.eufy.stations[VIDEO_LOCK_SN] = station
+    account = await _served(rig, device)
+    try:
+        await station.async_update()
+        await fake.async_report(3)
+        await until(lambda: _is(rig, LockState.UNLOCKED))
+        fake_station.send_close()
+        await until(lambda: not station.session.connected)
+        if broker == "dropped":
+            account._connection_changed(False, (VIDEO_LOCK_SN,))
+            account._connection_changed(True, (VIDEO_LOCK_SN,))
+        fake.report = False
+        locking = asyncio.create_task(rig.eufy.async_lock(VIDEO_LOCK_SN))
+        await until(lambda: _is(rig, LockState.LOCKING))
+        await station.async_update()
+        assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+        rig.eufy.stations.pop(VIDEO_LOCK_SN)
+        await station.async_close()
+        fake_station.stop()
+
+
+async def test_a_dump_while_a_command_waits_for_the_broker_does_not_end_it(rig: Rig) -> None:
+    """The broker connection is still coming up when the command is called, and the station's
+    first dump says locked while the door is open: the command goes out and moves the lock."""
+    fake_station = FakeStation()
+    fake_station.params[1] = {1912: "4"}
+    await fake_station.start()
+    device = dataclasses.replace(lock(), station_sn=SYNTHETIC.station_sn, channel=1)
+    hub = CloudDevice(
+        device_sn=SYNTHETIC.station_sn,
+        device_type=0,
+        name="Base",
+        station_sn=SYNTHETIC.station_sn,
+        p2p_did=SYNTHETIC.did,
+    )
+    fake = FakeMqttLock(
+        broker=rig.broker, serial=LOCK_SN, product_code="T85D0", owner_user_id=OWNER
+    )
+    fake.attach()
+    station = Station(
+        hub, _station_session(fake_station, SYNTHETIC.station_sn), sub_devices=[device]
+    )
+    rig.eufy.stations[SYNTHETIC.station_sn] = station
+    account = await _served(rig, device)
+    connected = account.client_for(LOCK_SN)._connected
+    try:
+        connected.clear()
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN))
+        await asyncio.sleep(0.01)
+        await station.async_update()
+        assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+        await asyncio.sleep(0.02)
+        assert not locking.done()
+        assert fake.received == []
+        connected.set()
+        assert await locking is LockState.LOCKED
+        assert len(fake.received) == 1
+    finally:
+        await account.async_stop()
+        rig.eufy.stations.pop(SYNTHETIC.station_sn)
+        await station.async_close()
+        fake_station.stop()
+
+
+async def test_a_command_that_never_went_out_leaves_the_mqtt_reading_as_it_was(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, 3)
+        account.client_for(LOCK_SN)._connected.clear()
+        with pytest.raises(DeviceTimeoutError):
+            await rig.eufy.async_lock(LOCK_SN, timeout=0.05)
+        assert wifi_lock.received == []
+        assert not rig.eufy._listed_locks.unsettled(LOCK_SN)
+    finally:
+        await account.async_stop()
+
+
+def _is(rig: Rig, state: LockState) -> bool:
+    reading = rig.eufy.lock_state(VIDEO_LOCK_SN)
+    return reading is not None and reading.state is state
+
+
+async def test_a_push_from_before_an_mqtt_command_does_not_end_it(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    account = await _served(rig)
+    wifi_lock.answer = False
+    try:
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN, timeout=0.5))
+        await until(lambda: bool(wifi_lock.received))
+        rig.eufy._deliver(_push(262, int((time.time() - 20) * 1000)))
+        assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+        with pytest.raises(DeviceTimeoutError, match="answer"):
+            await locking
+    finally:
+        await account.async_stop()
+
+
+@pytest.mark.parametrize("links", [(1, 2, 2), (-1, -1, 2)], ids=["read-again", "read-while-down"])
+def test_a_station_value_belongs_to_the_link_it_was_first_read_on(
+    links: tuple[int, int, int],
+) -> None:
+    """A held value read again on a new link, or first read with the station down, is not that
+    link's: the link's first dump after the send confirms the command, though it repeats it."""
     now = 1_700_000_000
 
     class Reported(ListedLocks):
+        at, link = now, links[0]
+
+        def _link(self) -> int:
+            return self.link
+
         def _report(self, device: CloudDevice, param_id: int) -> ParamReport | None:
-            return ParamReport("4", ValueSource.NOTIFY, now - 10)
+            return ParamReport("4", ValueSource.P2P, self.at)
+
+    states = Reported(EventBus(), lambda: [lock()], now_ms=lambda: (now + 10) * 1000)
+    states.refresh()
+    states.link = links[1]
+    states.refresh()
+    assert states.on_push(_push(258, (now + 5) * 1000))
+    seen: list[LockState] = []
+    states.watch(LOCK_SN, lambda reading: seen.append(reading.state))
+    states.at, states.link = now + 11, links[2]
+    states.refresh()
+    assert seen == [LockState.LOCKED]
+
+
+@pytest.mark.parametrize("source", [ValueSource.P2P, ValueSource.NOTIFY])
+@pytest.mark.parametrize(("seconds", "ends"), [(-10, False), (0, True)])
+def test_a_stations_own_report_ends_a_command_only_from_its_send_on(
+    source: ValueSource, seconds: int, ends: bool
+) -> None:
+    now = 1_700_000_000
+    reports: list[ParamReport] = []
+
+    class Reported(ListedLocks):
+        def _report(self, device: CloudDevice, param_id: int) -> ParamReport | None:
+            return next(iter(reports), None)
 
     states = Reported(EventBus(), lambda: [lock()], now_ms=lambda: now * 1000)
     seen: list[LockState] = []
     states.watch(LOCK_SN, lambda reading: seen.append(reading.state))
+    reports.append(ParamReport("4", source, now + seconds))
     states.refresh()
-    assert seen == [LockState.LOCKED]
-    assert not states.unsettled(LOCK_SN)
+    assert seen == ([LockState.LOCKED] if ends else [])
+    assert states.unsettled(LOCK_SN) is not ends
 
 
 @pytest.mark.parametrize(("value", "stands"), [("4", True), ("3", False)])
@@ -1191,14 +1468,16 @@ def test_of_two_reports_in_one_millisecond_the_later_taken_is_the_last() -> None
 
 
 @pytest.mark.parametrize(
-    ("offset_ms", "ends"), [(-3_000, False), (1, True)], ids=["unsettled", "settled"]
+    ("offset_ms", "ends"),
+    [(-3_000, False), (1, False), (60_000, True)],
+    ids=["unsettled", "before-the-send", "after-the-send"],
 )
-async def test_only_a_settled_push_ends_an_mqtt_commands_wait(
+async def test_only_a_settled_push_from_after_the_send_ends_an_mqtt_commands_wait(
     rig: Rig, wifi_lock: FakeMqttLock, offset_ms: int, ends: bool
 ) -> None:
     """An unlock the lock took waits for its state: a push of that state dated before the
-    lock's last report (the order of the two unknown) does not end the wait, the lock's
-    own report does; a push dated after the report ends it."""
+    lock's last report (the order of the two unknown), or after it and before the send, does
+    not end the wait, the lock's own report does; a push dated after the send ends it."""
     account = await _served(rig)
     try:
         await wifi_lock.async_report(4)
@@ -1206,6 +1485,7 @@ async def test_only_a_settled_push_ends_an_mqtt_commands_wait(
         reported = rig.eufy.lock_state(LOCK_SN).observed_at  # type: ignore[union-attr]
         assert reported is not None
         wifi_lock.report = False
+        await asyncio.sleep(0.01)  # the send is later than a push dated 1 ms after the report
         unlocking = asyncio.create_task(rig.eufy.async_unlock(LOCK_SN, timeout=5))
         await until(
             lambda: rig.eufy.lock_state(LOCK_SN).state is LockState.UNLOCKING  # type: ignore[union-attr]

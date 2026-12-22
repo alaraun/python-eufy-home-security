@@ -38,6 +38,7 @@ from ..devices.lock_routes import LockForm, lock_route
 from ..devices.locks import LockReading, LockState
 from ..exceptions import (
     CommandRejectedError,
+    CommunicationError,
     DeviceBusyError,
     DeviceTimeoutError,
     LockNotMovedError,
@@ -122,6 +123,10 @@ class _Sent:
     """The through-data answer's reader; None when the station's result is the answer."""
 
 
+def _nothing() -> None:
+    """No watch."""
+
+
 @dataclass(slots=True)
 class _Pending:
     device_sn: str
@@ -136,6 +141,9 @@ class _Pending:
     """The station refused the last send for its sequence number (-151)."""
     sent_out: bool = False
     """The command's frame went out; the station's result may still be pending."""
+    going_out: Callable[[], None] = _nothing
+    """Called right before the command's first frame goes out: starts the wait for the state."""
+    unwatch: Callable[[], None] = _nothing
 
 
 async def _within[T](
@@ -431,20 +439,18 @@ class StationLockControl:
                 pending.resends.append(loop.create_task(again()))
 
             pending.resend = resend
-        # Armed at the send, as the app's wait starts there: a reading the connect brought
-        # (a dump repeating an old fault) does not end the command.
         self._pending[serial] = pending
-        unwatch = self._locks.watch(serial, on_reading)
+
+        def watch() -> None:
+            pending.unwatch = self._locks.watch(serial, on_reading)
+
+        # Armed as the frame goes out, as the app's wait starts there: a reading the connect
+        # or a parameter read ahead of the command brought does not end it.
+        pending.going_out = watch
         taken_at: float | None = None
         keep = True  # no word on the state: a taken command holds its move
         try:
-            applied = await _within(
-                deadline,
-                timeout,
-                serial,
-                self._send(sent, channel, pending),
-                sent=lambda: pending.sent_out,
-            )
+            applied = await self._send_within(deadline, timeout, sent, channel, pending)
             if sent.read is None and applied:  # the station's result is the lock's answer
                 pending.answer.set_result(LockReply(0, LockResult.ACCEPTED))
             budget = phase_wait(LOCK_ANSWER_TIMEOUT, deadline, loop.time())
@@ -481,10 +487,10 @@ class StationLockControl:
             keep = False  # the lock refused it: it does not move
             raise
         finally:
-            if keep:
+            if keep and pending.sent_out:
                 self._locks.unconfirmed(serial, target)
             self._locks.end_move(serial, taken_at=taken_at, keep=keep)
-            unwatch()
+            pending.unwatch()
             self._pending.pop(serial, None)
             for task in pending.resends:
                 task.cancel()
@@ -492,13 +498,39 @@ class StationLockControl:
                 if future.done() and not future.cancelled():
                     future.exception()  # retrieved: another outcome decided the command
 
+    async def _send_within(
+        self,
+        deadline: float | None,
+        timeout: float | None,
+        sent: _Sent,
+        channel: int,
+        pending: _Pending,
+    ) -> bool:
+        """:meth:`_send` by the call's ``deadline`` (:func:`_within`). A send that ends without
+        the station's result (a lost connection, a wait that ran out) once the lock's state
+        is in gives False: the state decides."""
+        try:
+            return await _within(
+                deadline,
+                timeout,
+                pending.device_sn,
+                self._send(sent, channel, pending),
+                sent=lambda: pending.sent_out,
+            )
+        except CommunicationError:
+            if not pending.state.done():
+                raise
+            return False
+
     async def _send(self, sent: _Sent, channel: int, pending: _Pending) -> bool:
         """Send ``sent``; whether the station gave a result. A non-zero result raises,
         except the sequence refusal of a through-data form (its answer is still awaited;
         ``pending.refused`` records it, ``pending.sent_out`` that the frame went out)."""
 
         def going_out() -> asyncio.Future[Any]:
-            pending.sent_out = True
+            if not pending.sent_out:
+                pending.sent_out = True
+                pending.going_out()
             return asyncio.get_running_loop().create_future()  # the station's result decides
 
         try:

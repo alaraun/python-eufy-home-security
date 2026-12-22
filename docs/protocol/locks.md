@@ -226,31 +226,40 @@ acknowledgement alone never counts. In order:
    `CommandRejectedError(code)` and leaves the reading as it was. A -151 followed by
    neither an answer nor a resend within the wait raises `CommandRejectedError(-151)`.
 4. **The state**: the asked state from any source (the lock's status report, `0x4A` in the
-   1940 through data: a code byte, then `A1` the battery level and `A2` the lock-state code,
-   a missing entry read as 0 as the app reads it; a parameter dump or notify; a push)
-   taken after the send returns it, also when it comes before the lock's answer; `jammed`
-   or `intermediate` raises `LockNotMovedError` (`err.state`); a status report with a
-   non-zero code raises `CommandRejectedError`; another state keeps the wait, so a stale
-   dump does not end it. Nor does an unsettled push: one of another state than the lock's
-   last status or parameter report, dated no later than it (on another clock its order
-   against that report is unknown, [events.md](events.md#lock-pushes-declared-app)); the
-   next report taken or a push dated after it does. Nor does the device list's copy, fetched
-   while the command is out, unless the cloud dates it after the send: an undated or older
-   one tells nothing about the command, whatever state it names. These three rules are the
-   library's: the app ends on the first status report with code 0, whatever state it
-   names.
+   1940 through data: a code byte, then `A1` the battery level and `A2` the lock-state
+   code, a missing entry read as 0 as the app reads it; a parameter dump or notify; a push)
+   taken after the send returns it, also when it comes before the lock's answer, or when
+   the station's result never comes (the connection lost, the wait for it run out);
+   `jammed` or `intermediate` raises `LockNotMovedError` (`err.state`); a status report
+   with a non-zero code raises `CommandRejectedError`; another state keeps the wait, so a
+   stale dump does not end it. Nor does an unsettled push: one of another state than the
+   lock's last status or parameter report, dated no later than it (on another clock its
+   order against that report is unknown, [events.md](events.md#lock-pushes-declared-app));
+   the next report taken or a push dated after it does. Nor does a report from before the
+   send, which tells nothing about the command, whatever state it names: a push dated
+   before it (delivered late, or by a clock that runs behind), the device list's copy
+   unless the cloud dates it after the send, a dump or notify that came in before the send,
+   a dump that only repeats the value the station had reported on the current connection by
+   then (without such a value the first dump after the send is news, whatever it repeats
+   from an earlier connection). Such a push still becomes the lock's reading, which step 5
+   may use. The send is the moment the command goes out, after any wait behind a parameter
+   read or for the broker connection. These rules are the library's: the app ends on the
+   first status report with code 0, whatever state it names.
 5. **An accepted command and no report.** Whether a lock that already is in the asked
    state reports it again after it accepted a command is not known. So when the lock
    accepted the command and the whole 30 s passed without a report that ends the wait,
-   the call returns the asked state if the lock's last report before it was that state,
-   from any source: a lock that had moved would have reported it. It raises
-   `DeviceTimeoutError` instead when that is not certain enough: the last report is
-   another state or there is none; another state came during the wait, also from a
+   the call returns the asked state if the lock's last report was that state and came in a
+   push, or from the station or the lock itself on the connection that is up now: a lock
+   that had moved would have reported it. It raises `DeviceTimeoutError` instead when that
+   is not certain enough: the last report is another state or there is none; it is the
+   device list's copy (the cached list's after a restart too), or came over an earlier
+   connection to the station or the broker; another state came during the wait, also from a
    device list's copy older than the command; the last report is a push of unknown order
    (step 4) or dates from before a command for another state that ended unconfirmed; the
    call's `timeout` cut the 30 s; or the connection to the station or the broker was
-   lost meanwhile, so a report could have been missed. A lock that never answers is
-   always a `DeviceTimeoutError`, whatever its reading. This rule is the library's.
+   lost meanwhile, so a report could have been missed. A lock that never answers
+   and reports nothing is always a `DeviceTimeoutError`, whatever its reading. This rule is
+   the library's.
 
 From the lock's accepting answer until a report ends the wait, the lock reads `locking` or
 `unlocking` (`LockStateSource.COMMAND`). A call that fails after that (a timeout, a lost

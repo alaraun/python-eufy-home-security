@@ -2252,10 +2252,15 @@ reading can be old (a cloud copy, a push, a station that missed a move by hand),
 skip the call on it in the integration either. For a lock that already is there: its
 "already locked" (or "already unlocked") answer or a state report returns the state at
 once; an accepted command after which it reports nothing returns the asked state after the
-whole 30 s state wait, when its last report was that state and the connection held;
-otherwise the call raises `DeviceTimeoutError`. A caller's `timeout` that leaves less than
-30 s for the state wait turns the second case into the third, so give it at least 75 s (95
-s with room for a connect). Which of these a lock takes is not known: none was tested.
+whole 30 s state wait, when its last report was that state, came in a push or over the
+connection that is up now, and that connection held; otherwise the call raises
+`DeviceTimeoutError`. So a state known only from the device list (`source` `cloud`, also
+the kept state after a restart), or from an earlier connection (a lock woken for each
+command), confirms nothing: on a lock that stays silent each such command ends in
+`DeviceTimeoutError`, repeated ones too, until the lock is heard again. A caller's
+`timeout` that leaves less than 30 s for the state wait turns the second case into the
+third, so give it at least 75 s (95 s with room for a connect). Which of these a lock
+takes is not known: none was tested.
 
 Each wait is the app's: on the station path the connect, the lock's public key (a cloud
 call, on the 1961 and 1930 forms) and the station's result come first, with no bound of
@@ -2315,14 +2320,16 @@ push taken, or more than 30 s older than the lock's last status report or parame
 another state than the lock's last status or parameter report, dated no later than it, is
 shown, but the two may have come in either order: until the reading takes its next report
 (another push of the same kind leaves the order unknown too), such a push does not confirm
-a command waiting for its state, nor stand for a report the lock did not send. So on a
-lock whose clock runs behind and that sends no report of its own after a command, the
-command can end unconfirmed (`DeviceTimeoutError`) though the lock moved, as the push that
-would confirm it is dated before the lock's last report. The lock's own status report is
-always taken; a parameter value is taken when it differs from the lock's last value (the
-last status report's code included), and also when it repeats but dates from after the
-push the state came from. So the next dump after a push replaces it, and `jammed`, which
-only a push reports, lasts until the lock's next report
+a command waiting for its state, nor stand for a report the lock did not send. A push
+dated before a command was sent does not end that command's wait either. So on a lock
+whose clock runs behind and that sends no report of its own after a command, a push
+confirms the command only once the 30 s state wait is over, and not at all
+(`DeviceTimeoutError`, though the lock moved) when it is dated before the lock's last
+report. The lock's own status report is always taken; a parameter value is taken when it
+differs from the lock's last value (the last status report's code included), and also when
+it repeats but dates from after the push the state came from, or comes from the station
+while the state is the device list's copy. So the next dump after a push replaces it, and
+`jammed`, which only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never

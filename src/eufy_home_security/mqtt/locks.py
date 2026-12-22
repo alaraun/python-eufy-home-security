@@ -169,7 +169,7 @@ class MqttLocks:
                     )
                 )
             return
-        states.on_report(serial, report.state_code)
+        states.on_report(serial, report.state_code, broker=True)
 
     async def async_command(
         self,
@@ -255,7 +255,12 @@ class MqttLocks:
             if not state.done() and not states.unsettled(serial) and ends_wait(taken.state, target):
                 state.set_result(taken.state)
 
-        unwatch = states.watch(serial, on_reading)
+        unwatch: Callable[[], None] | None = None
+
+        def going_out() -> None:
+            nonlocal unwatch
+            unwatch = states.watch(serial, on_reading)
+
         self._states[serial] = state
         taken_at: float | None = None
         keep = True  # no word on the state: a taken command holds its move
@@ -286,6 +291,9 @@ class MqttLocks:
                     publish_timeout=phase_wait(LOCK_PUBLISH_TIMEOUT, deadline, loop.time()),
                     account_id=user_id,
                     extra_fields=False,
+                    # The wait starts as the command goes out: a report from while it waited
+                    # for the broker connection does not end it.
+                    on_send=going_out,
                 )
             )
             ends: set[asyncio.Future[Any]] = {asking, state}
@@ -307,7 +315,7 @@ class MqttLocks:
                 asking.result()
                 reply = replies[-1]
                 if ALREADY_STATES.get(reply.result) is target:
-                    states.on_already(serial, target)  # ends the state wait
+                    states.on_already(serial, target, broker=True)  # ends the state wait
                 elif reply.result is not LockResult.ACCEPTED:
                     raise CommandRejectedError(
                         cm2.P2P_COMMAND,
@@ -334,10 +342,11 @@ class MqttLocks:
             keep = False  # the lock refused it: it does not move
             raise
         finally:
-            if keep:
+            if keep and unwatch is not None:
                 states.unconfirmed(serial, target)
             states.end_move(serial, taken_at=taken_at, keep=keep)
-            unwatch()
+            if unwatch is not None:
+                unwatch()
 
     async def _confirm(
         self,
