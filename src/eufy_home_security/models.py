@@ -232,6 +232,8 @@ PARAM_HUB_UPGRADE = 1133
 
 # Parameter ids on the station's own block (dev_type 255).
 PARAM_LAN_IP = 1176
+PARAM_WIFI_MAC = 1071
+"""The station's Wi-Fi MAC address (cloud record), 12 hex digits."""
 PARAM_EMMC_USED_PERCENT = 1190
 PARAM_HUB_NAME = 1216
 PARAM_SUB_DEVICE_SERIALS = 1072
@@ -249,7 +251,13 @@ the library's ``SDINFO_EX`` table (``p2p.storage_info.SD_STATUS_GROUPS``)."""
 SUBSYSTEM_FIRMWARE_PARAMS: Final = tuple(range(5006, 5013))
 """Version strings of the station's subsystems; no vendor code names the subsystems."""
 
-#: Parameters whose values name the house or its devices: logs show them redacted.
+#: Parameters whose values identify the house or its devices: logs show them redacted.
 IDENTIFYING_PARAMS = frozenset(
-    {PARAM_DEVICE_NAME, PARAM_HUB_NAME, PARAM_SUB_DEVICE_SERIALS, PARAM_SUB_DEVICE_ASSOCIATION}
+    {
+        PARAM_DEVICE_NAME,
+        PARAM_HUB_NAME,
+        PARAM_SUB_DEVICE_SERIALS,
+        PARAM_SUB_DEVICE_ASSOCIATION,
+        PARAM_WIFI_MAC,
+    }
 )

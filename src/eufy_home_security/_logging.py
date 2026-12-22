@@ -115,8 +115,21 @@ class Credential:
 
 
 #: Key fragments whose values :class:`Payload` treats as credentials: masked with
-#: :class:`Credential`, no tail (case-insensitive).
-CREDENTIAL_KEY_PARTS: Final = ("password", "passwd", "captcha", "verify_code", "answer")
+#: :class:`Credential`, no tail (case-insensitive). A device's ``setup_code`` pairs it over
+#: HomeKit and its ``setup_id`` is the setup link that carries the code; a ``p2p_license``
+#: proves a station's identity to the signaling servers.
+CREDENTIAL_KEY_PARTS: Final = (
+    "password",
+    "passwd",
+    "captcha",
+    "verify_code",
+    "answer",
+    "setup_code",
+    "setupcode",
+    "setup_id",
+    "setupid",
+    "license",
+)
 
 #: Key fragments whose values :class:`Payload` treats as secrets (case-insensitive).
 SENSITIVE_KEY_PARTS: Final = (
@@ -170,8 +183,9 @@ IDENTIFYING_KEYS: Final = LOCATION_KEYS | frozenset(
         "sn", "s", "serial", "serialnumber", "devicesn", "stationsn", "parentsn", "did",
         "p2pdid", "hddlabel", "curstoragelabel", "oldstoragelabel",
         "name", "devicename", "stationname", "devicealiasname", "homename", "roomname",
-        "houseid", "homeid", "roomid", "mac", "btmac", "wifimac", "ssid", "wifissid",
+        "houseid", "homeid", "familyid", "roomid", "mac", "btmac", "wifimac", "ssid", "wifissid",
         "appconn", "p2pconn", "ip", "ipaddr", "macaddr", "bssid", "localip", "androidid", "fid", "housename",
+        "cpuid",
         # media on the station's disk
         "file", "filepath", "path", "thumbpath", "storagepath", "croppath", "videopath",
         "coverpath", "cloudpath", "crophb3path", "cropcloudpath", "snapshotcloud", "mp4cloud",
@@ -387,11 +401,12 @@ def register_secret_bytes(*values: bytes | str) -> None:
 
 def _hidden_bytes(data: bytes) -> bytes:
     """``data`` with serials, DIDs (struct and text form), 40-hex account ids, the values
-    of JSON members under an identifying key (:func:`_identifying`) and any registered
+    of JSON members under a credential, sensitive or identifying key and any registered
     secret bytes starred out in place, so a hexdump keeps its offsets."""
     out = bytearray(data)
     for match in _JSON_MEMBER_BYTES.finditer(data):
-        if _identifying(match[1].decode("ascii")):
+        key = match[1].decode("ascii")
+        if _credential(key) or _sensitive(key) or _identifying(key):
             out[match.start(2) : match.end(2)] = b"*" * (match.end(2) - match.start(2))
     for pattern in (_SERIAL_BYTES, _DID_STRUCT_BYTES, _DID_TEXT_BYTES, _ACCOUNT_ID_BYTES):
         for match in pattern.finditer(data):
