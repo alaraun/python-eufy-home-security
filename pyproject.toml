@@ -1,5 +1,7 @@
 [build-system]
-requires = ["uv_build>=0.11,<0.13"]
+# 0.13 is the first to write the sdist in the pax format PyPI asks for. uv 0.9.5 to 0.11.8
+# cannot unpack it, so a plain `uv build`, which builds the wheel from it, fails there.
+requires = ["uv_build>=0.13,<0.15"]
 build-backend = "uv_build"
 
 [project]

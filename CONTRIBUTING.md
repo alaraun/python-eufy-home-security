@@ -66,10 +66,12 @@ uv run --no-project python scripts/check_dist.py --dist dist
 ```
 
 `check_dist.py` is what CI runs on every push: `twine check --strict`,
-`check-wheel-contents`, an sdist that holds only the build inputs, a wheel rebuilt
-from the sdist that is byte-identical, and the wheel and the sdist each installed
-into a clean venv (import, package data, `eufy-security --help`), plus
-`uv tool install` and `uvx`. Without `--dist` it builds into a temporary directory.
+`check-wheel-contents`, an sdist that holds only the build inputs and is a pax archive
+(the tar format PyPI asks for), a wheel rebuilt from the sdist that is byte-identical,
+and the wheel and the sdist each installed into a clean venv (import, package data,
+`eufy-security --help`), plus `uv tool install` and `uvx`. Without `--dist` it builds
+into a temporary directory. Both commands need uv 0.11.9 or newer: 0.9.5 to 0.11.8
+cannot unpack the sdist.
 Builds are reproducible: `uv_build` fixes timestamps and ownership, so the same tree
 gives the same bytes.
 
