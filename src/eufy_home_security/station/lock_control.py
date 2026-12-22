@@ -45,7 +45,7 @@ from ..exceptions import (
     LockReplyMismatchError,
     UnsupportedError,
 )
-from ..lock_commands import anker, cm2
+from ..lock_commands import anker, ble, cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
     ALREADY_STATES,
@@ -338,6 +338,8 @@ class StationLockControl:
             return _Sent(
                 request.command, request.payload, read=lambda a: cm2.parse_on_off_reply(a, request)
             )
+        if form is LockForm.P2P_1911:
+            return self._build_1911(device, action, user_name, now)
         user = anker.AnkerUser(device.owner_user_id, user_name, device.short_user_id)
         if form is LockForm.P2P_1961_PLAIN:
             plain = anker.build_1961_plain_request(action, user)
@@ -364,6 +366,40 @@ class StationLockControl:
             lock_ecdh_public_key=key if ecdh else None,
         )
         return _Sent(cm.command, cm.payload, read=lambda a: anker.parse_1930_reply(a, cm))
+
+    def _build_1911(
+        self, device: CloudDevice, action: LockAction, user_name: str, now: float
+    ) -> _Sent:
+        """The 1911 request of a Bluetooth lock: keyed to its station and named for the
+        station's member record, as the app reads it; the lock's own record stands in for a
+        field the station's leaves out (docs/protocol/locks.md § 1911). The
+        station's result is the lock's answer, as on the 1961 form."""
+        serial = device.device_sn
+        station = self._station.device
+        member = station.raw.get("member")
+        member = member if isinstance(member, Mapping) else {}
+        admin = station.owner_user_id or device.owner_user_id
+        short = station.short_user_id or device.short_user_id
+        nick = member.get("nick_name")
+        if not admin or not short:
+            raise UnsupportedError(
+                f"{redact_serial(serial)}: a 1911 command needs the station member's admin id "
+                "and short user id, which the device list leaves out",
+                device_sn=serial,
+            )
+        try:
+            request = ble.build_1911_request(
+                action,
+                admin_user_id=admin,
+                short_user_id=short,
+                nickname=nick if isinstance(nick, str) and nick else user_name,
+                station_sn=station.device_sn,
+                seq_num=self._sequences.next(serial),
+                timestamp=int(now),
+            )
+        except ValueError as err:
+            raise UnsupportedError(f"{redact_serial(serial)}: {err}", device_sn=serial) from err
+        return _Sent(request.command, request.payload)
 
     def _require_cloud(self, serial: str) -> LockCloud:
         if self._cloud is None:

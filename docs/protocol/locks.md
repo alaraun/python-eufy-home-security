@@ -43,7 +43,7 @@ lock configuration (`devices/_lock_routes_data.py`, `scripts/gen_lock_routes.py`
 | T8530 | 1961 (plain JSON) | current |
 | T8501, T8503 | 1930 (ECIES-wrapped key) | current |
 | T8501, T8503 reporting parameter 6610 = `"1"` | 1930 (ECDH key) | current |
-| T8500, T8510 | 1911 (a BLE frame through the station) | current; no codec here |
+| T8500, T8510 behind a station | 1911 (a BLE frame through the station) | current |
 | T85D0, T85D2, T85F0, T85F1, T85F2, T85F3, T85L0, T85L1, T85P0, T85P1, T8506 with 7th serial character `8`; T8531, T8532, T85M0, T85M1, T85V0 not behind a station | MQTT (the 1940 frame over the eufy cloud's broker) | current; sent over the broker ([mqtt.md](mqtt.md#lock-commands)) |
 
 A lock of the MQTT row on its own (the T8531, T8532, T85M0, T85M1 and T85V0 by the
@@ -54,8 +54,9 @@ library skips that station (no WebRTC link, an entry without the WebRTC inputs, 
 that does not parse), the lock is still served over MQTT, as the eufy app locks it
 ([mqtt.md](mqtt.md#which-devices)). A lock of a P2P row on its own (the T8501, T8502, T8503,
 T8520, T8530 and the T8506 unless its 7th serial character is `8`) takes that form over its
-own station, and the T8500 and T8510 their 1911 frame; with that station skipped it takes no
-command.
+own station; with that station skipped it takes no command. The T8500 and T8510 have no
+station of their own: their 1911 frame needs the station they are paired to, and one the
+device list pairs to none is refused.
 
 The HKDF thresholds are the app's defaults for two Remote Config values; the generator takes
 a fetched Remote Config over them when it names the keys. Versions compare as the app
@@ -171,6 +172,37 @@ answer frame is `FF 09 | length | version | device type | command | C0 | body | 
 length field is not read). A version other than 33 means the body is encrypted under the
 request's key. The first byte of the body is the result code.
 
+## 1911: a BLE frame through the station
+
+A Bluetooth lock (device type 50) has no P2P endpoint; the station it is paired to (a
+HomeBase or a Smart Lock Wi-Fi Bridge) passes the frame on over Bluetooth. Every field names
+the **station's** member record (`admin_user_id`, `short_user_id`, `nick_name`), not the
+lock's; the library takes the lock's record for a field the station's entry leaves out, and
+the account's display name for a missing nickname.
+
+Body (on/off TLV): `A1 02 <short user id, 2 bytes BE> | A2 01 <1 lock, 0 unlock> |
+A3 04 <Unix time u32 LE> | A4 <length> <nickname UTF-8, at most 255 bytes>`.
+
+Plaintext: `{"channel": 0, "lock_cmd": 8, "lock_payload": "<body base64>", "seq_num"}`,
+written compact in that order; the lock's channel rides only the 1350 wrapper. `seq_num`
+follows the per-lock rule of the 1940 and 1930 forms ([Shared parts](#shared-parts)): the
+current time + 1 for a lock with nothing stored.
+
+Blob: the plaintext zero-padded to whole AES blocks, then AES-128-CBC/PKCS#7 under the
+**station lock key** with the station serial's IV, base64. The key, from the 40-character
+admin id `A` and the 16-character station serial `S` (UTF-8 bytes), is
+`key[i] = seed[i] + S[(S[i]·3 + 5) mod 16] + A[(A[i]·3 + 5) mod 40]` (mod 256) with
+`seed = 68 AD B8 26 95 63 92 11 A1 87 36 39 D2 9E 91 59`.
+
+The P2P payload object is `{"account_id", "cmd": 1911, "mChannel", "mValue3": 0,
+"payload": {"payload": "<blob>"}}` on the lock's channel. The **answer** is the station's
+result code, as on the 1961 form; the lock's state report confirms the command.
+
+Grade: declared (eufy app). eufy-security-client sends the same frame and eufy-sdk seals
+byte-identical blobs for the same input, its run moving a T8510 behind a T8021 both ways
+(`tests/lock_commands/test_ble.py` checks against its vectors). Reported working on a T8510
+(fw 2.0.2.3) behind a T8021 (fw 3.2.3.6h): lock and unlock.
+
 ## ECIES
 
 P-256 ECIES as the station's session handshake uses it ([session-crypto.md](session-crypto.md)):
@@ -187,9 +219,9 @@ alone) and return the `LockState` once the lock reports the asked state. A stati
 acknowledgement alone never counts. In order:
 
 1. **Before sending** (nothing goes out on a refusal). `lock_control(device_sn)` decides
-   from the route, the firmware and the cloud record, without a session: no route, the
-   1911 form, or a station route whose station this client does not run raise
-   `UnsupportedError`; an account whose member record for the lock names a
+   from the route, the firmware and the cloud record, without a session: no route, a
+   1911 lock paired to no station, or a station route whose station this client does not
+   run raise `UnsupportedError`; an account whose member record for the lock names a
    guest (`member_type` 0, or none named, which the app reads as 0) raises
    `GuestAccessError`, as the app refuses guests. A cloud entry without a member record
    raises `UnsupportedError`, as the app sends nothing then; a record without
@@ -327,7 +359,7 @@ answered, whatever used it) each say that it is online. The push that calls a lo
 ## Not covered
 
 - The app's status query over MQTT: the library sends none.
-- The 1911 form (T8500, T8510): the BLE frame through the station is not built;
-  `lock_control()` says so.
+- The 1911 form's other `lock_cmd` values (status query, settings) and the lock's 1911
+  notifications: only lock and unlock are built.
 - Multi-packet frames: a lock command and its answer fit one packet; a multi-packet answer
   raises `ProtocolError`.

@@ -1700,7 +1700,6 @@ async def test_a_partial_member_record_still_sends(
 @pytest.mark.parametrize(
     ("serial", "form", "words"),
     [
-        ("T8500P2000000001", LockForm.P2P_1911, "Bluetooth"),
         ("T85D0P2000000001", LockForm.MQTT, "mqtt"),
     ],
 )
@@ -1716,6 +1715,126 @@ async def test_a_route_this_path_cannot_send_is_refused(
     finally:
         await station.async_close()
     assert lock.received == []
+
+
+# ── 1911 (a Bluetooth lock's frame, through its station) ─────────────────────
+
+LOCK_1911 = "T8510P2000000001"
+STATION_ADMIN = "f" * 40
+
+
+def _ble_lock(**changes: object) -> CloudDevice:
+    """A Bluetooth lock (device type 50) paired to the station."""
+    return _lock(LOCK_1911, 1, device_type=50, **changes)
+
+
+async def _ble_hub(
+    fake: FakeStation,
+    lock: FakeLock,
+    *,
+    member: dict[str, str] | None = None,
+    **changes: object,
+) -> Station:
+    """The station of a 1911 lock; ``member`` is the station's own member record."""
+    fake.locks[lock.channel] = lock
+    fake.params.setdefault(lock.channel, {})[1912] = str(lock.state_code)
+    station_device = STATION
+    if member is not None:
+        station_device = dataclasses.replace(
+            STATION,
+            owner_user_id=member.get("admin_user_id"),
+            short_user_id=member.get("short_user_id"),
+            raw={"member": member},
+        )
+    station = Station(
+        station_device,
+        _session(fake),
+        sub_devices=[_ble_lock(**changes)],
+        lock_cloud=_Cloud(lock),
+    )
+    await station.async_update()
+    return station
+
+
+@pytest.mark.parametrize("action", [LockAction.LOCK, LockAction.UNLOCK])
+async def test_a_bluetooth_lock_takes_its_1911_frame_keyed_to_the_station_member(
+    fake: FakeStation, action: LockAction
+) -> None:
+    """The blob is sealed with the station's member record and the station serial; the
+    station's result is the lock's answer, and its state report confirms the command."""
+    lock = FakeLock(
+        serial=LOCK_1911,
+        channel=1,
+        station_sn=SYNTHETIC.station_sn,
+        admin_user_id=STATION_ADMIN,
+        state_code=4 if action is LockAction.UNLOCK else 3,
+    )
+    member = {"admin_user_id": STATION_ADMIN, "short_user_id": "000a", "nick_name": "Station Nick"}
+    station = await _ble_hub(fake, lock, member=member)
+    try:
+        control_ = station.lock_control(LOCK_1911)
+        assert (control_.form, control_.path) == (LockForm.P2P_1911, LockPath.STATION)
+        run = station.async_lock if action is LockAction.LOCK else station.async_unlock
+        expected = LockState.LOCKED if action is LockAction.LOCK else LockState.UNLOCKED
+        assert await run(LOCK_1911) is expected
+    finally:
+        await station.async_close()
+    assert [(c, a) for c, a, _ in lock.received] == [(1911, action)]
+    assert lock.names == ["Station Nick"]
+    assert lock.user_ids == ["000a"]
+
+
+async def test_a_bluetooth_lock_falls_back_to_its_own_member_record(fake: FakeStation) -> None:
+    """A station entry without a member record: the lock's own admin and short ids key the
+    blob, and the account's display name is the sender."""
+    lock = FakeLock(
+        serial=LOCK_1911, channel=1, station_sn=SYNTHETIC.station_sn, admin_user_id="0" * 40
+    )
+    station = await _ble_hub(fake, lock)
+    try:
+        assert await station.async_lock(LOCK_1911) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert lock.names == ["Synthetic Nick"]
+    assert lock.user_ids == ["0001"]
+
+
+async def test_a_bluetooth_lock_refused_by_its_station_raises(fake: FakeStation) -> None:
+    lock = FakeLock(
+        serial=LOCK_1911,
+        channel=1,
+        station_sn=SYNTHETIC.station_sn,
+        admin_user_id="0" * 40,
+        result_code=-1,
+    )
+    station = await _ble_hub(fake, lock)
+    try:
+        with pytest.raises(CommandRejectedError):
+            await station.async_lock(LOCK_1911)
+    finally:
+        await station.async_close()
+
+
+async def test_a_bluetooth_lock_without_member_ids_is_refused_before_sending(
+    fake: FakeStation,
+) -> None:
+    lock = FakeLock(serial=LOCK_1911, channel=1, station_sn=SYNTHETIC.station_sn)
+    station = await _ble_hub(fake, lock, owner_user_id=None, short_user_id=None, member_type=1)
+    try:
+        with pytest.raises(UnsupportedError, match="short user id"):
+            await station.async_lock(LOCK_1911)
+    finally:
+        await station.async_close()
+    assert lock.received == []
+
+
+def test_a_bluetooth_lock_without_a_station_keeps_its_refusal() -> None:
+    """A 1911 lock the device list pairs to no other station has no one to pass its frame."""
+    device = _ble_lock(station_sn=LOCK_1911)
+    refused = control.lock_control(LockForm.P2P_1911, device)
+    assert refused.path is None
+    assert "Bluetooth frames" in (refused.reason or "")
+    assert control.lock_control(LockForm.P2P_1911, _ble_lock()).path is LockPath.STATION
 
 
 LOCK_T8506 = "T8506P2000000001"

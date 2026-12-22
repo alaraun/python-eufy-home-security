@@ -1,5 +1,6 @@
 """A smart lock behind the fake station (:class:`FakeLock`): it answers the lock and unlock
-commands of every P2P form the library sends (1940 cm2, 1961 JSON, 1930 cm), as a lock is
+commands of every P2P form the library sends (1940 cm2, 1961 JSON, 1930 cm, 1911 through the
+station), as a lock is
 declared to (docs/protocol/locks.md § Commands), and reports its new state.
 
 Synthetic keys only: the lock's ECC and ECDH key pairs are generated per instance; give
@@ -17,15 +18,19 @@ from typing import TYPE_CHECKING, Any, Final
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from ..lock_commands import anker, cm2, frames
+from ..exceptions import ProtocolError
+from ..lock_commands import anker, ble, cm2, frames
 from ..lock_commands.actions import LockAction, cbc_decrypt, serial_iv
+from ..p2p._json import parse_json
 from ..p2p.crypto import ecies_decrypt
 from ..p2p.xzyh import FrameType
 
 if TYPE_CHECKING:
     from .station import FakeStation
 
-LOCK_COMMANDS: Final = frozenset({cm2.P2P_COMMAND, anker.COMMAND_1961, anker.COMMAND_1930})
+LOCK_COMMANDS: Final = frozenset(
+    {cm2.P2P_COMMAND, anker.COMMAND_1961, anker.COMMAND_1930, ble.COMMAND_1911}
+)
 """The 1350 commands a :class:`FakeLock` answers."""
 LOCKED: Final = 4
 UNLOCKED: Final = 3
@@ -66,9 +71,12 @@ class FakeLock:
     ``seq_after_answer`` sends a sequence report of that number naming the on/off command
     right after a 1940 answer.
     ``status_code`` is the code of a 1940 lock's status report (0: a state).
+    ``station_sn`` and ``admin_user_id`` key a 1911 blob (the station's serial and its
+    member's admin id); a blob that does not open under them is dropped, as the lock drops it.
     ``received`` records each command as decrypted: ``(command, action, seq_num)``;
     ``names`` its sender name (the account's nickname), ``user_ids`` the user id it names
-    (1940 ``A2``, 1961 ``userId``; None when left out, and for 1930, which names none).
+    (1940 ``A2``, 1961 ``userId``, 1911 the short user id as hex; None when left out, and
+    for 1930, which names none).
     """
 
     serial: str
@@ -86,6 +94,8 @@ class FakeLock:
     result: bool = True
     seq_after_answer: int | None = None
     status_code: int = 0
+    station_sn: str = ""
+    admin_user_id: str = ""
     ecc_key: ec.EllipticCurvePrivateKey = field(
         default_factory=lambda: ec.generate_private_key(ec.SECP256R1())
     )
@@ -114,6 +124,8 @@ class FakeLock:
             self._on_1940(station, obj["payload"])
         elif command == anker.COMMAND_1961:
             self._on_1961(station, obj)
+        elif command == ble.COMMAND_1911:
+            self._on_1911(station, obj["payload"])
         else:
             self._on_1930(station, obj["payload"])
 
@@ -225,6 +237,26 @@ class FakeLock:
         code = self.result_code if self.result_code != 0 else self.answer_code
         self._result(station, anker.COMMAND_1961, code)
         if code == 0:
+            self._moved(action)
+            self._report_param(station)
+
+    def _on_1911(self, station: FakeStation, payload: Mapping[str, Any]) -> None:
+        key = ble.station_lock_key(self.admin_user_id, self.station_sn)
+        try:
+            plain = cbc_decrypt(
+                base64.b64decode(payload["payload"]), key, serial_iv(self.station_sn)
+            )
+            blob = parse_json(plain.rstrip(b"\0"))
+        except (ProtocolError, ValueError):
+            self._result(station, ble.COMMAND_1911, 0)  # the station takes it; the lock ignores it
+            return
+        body = tlv_entries(base64.b64decode(blob["lock_payload"]))
+        action = LockAction.LOCK if body[0xA2] == b"\x01" else LockAction.UNLOCK
+        self.received.append((ble.COMMAND_1911, action, int(blob["seq_num"])))
+        self.names.append(body[0xA4].decode())
+        self.user_ids.append(body[0xA1].hex())
+        self._result(station, ble.COMMAND_1911, self.result_code)
+        if self.result_code == 0:
             self._moved(action)
             self._report_param(station)
 
