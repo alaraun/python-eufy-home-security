@@ -9,7 +9,9 @@ station. :data:`APP_NO_VIEW_MODE`: the serial prefixes whose live player adds no
 view mode to a live open. :data:`APP_PERIOD_PING`: the product codes whose link the
 app keeps alive for a window after a command. :data:`APP_MODE_EDITOR_SERIALS` and
 :data:`APP_MODE_EDITOR_TYPES`: per role of the per-station mode editor's device rows,
-the serials and the cloud types of that role."""
+the serials and the cloud types of that role. :data:`APP_OFF_MODE_FIRMWARE` and
+:data:`APP_NO_OFF_MODE`: the station firmware the app offers the Off guard mode from
+and the serial prefixes it never adds it for."""
 
 from __future__ import annotations
 
@@ -423,5 +425,15 @@ APP_MODE_EDITOR_TYPES: Final[Mapping[str, frozenset[int]]] = MappingProxyType({
     "sensor_motion": frozenset({10, 127}),
     "sensor_smoke": frozenset({22}),
     "sensor_water_glass": frozenset({20}),
+})
+#: The app adds the Off guard mode to a station with a keypad from this firmware
+#: (devices/station_config_support.py ``adds_off_mode``) ...
+APP_OFF_MODE_FIRMWARE: Final = "2.0.8.4"
+#: ... unless the station's serial has one of these prefixes.
+APP_NO_OFF_MODE: Final[frozenset[str]] = frozenset({
+    "T7000",
+    "T8N00",
+    "T9000",
+    "T90H1",
 })
 # fmt: on

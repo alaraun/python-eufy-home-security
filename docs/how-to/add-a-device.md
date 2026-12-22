@@ -93,6 +93,14 @@ reads are those of `devices/settings.py` (`tests/devices/test_settings.py` check
 generated module has each, and that the sensor and doorbell types equal the library's own
 tables).
 
+Two more inputs give the rule of the Off guard mode
+(`devices.station_config_support.adds_off_mode`): the app's mode list (the source of the
+method that lists a station's guard modes) and its bundled Remote Config defaults (XML).
+The generator reads the branch that adds mode 6: the Remote Config key, whose default is
+`APP_OFF_MODE_FIRMWARE`, and the serial helper, whose prefixes are `APP_NO_OFF_MODE`. It
+refuses a branch with another condition, a key the defaults lack and a helper that tests
+more than a prefix.
+
 The kind is the product's category in the app, which decides whether the app shows a
 camera card and opens a live view. The nearest category that names a kind wins:
 `HomeBase` → `station`, `VideoDoorbell` → `doorbell`, `VideoSmartLock` and `SmartLock` →
@@ -113,7 +121,8 @@ uv run python scripts/gen_app_models.py --device-config <device configuration JS
     --constants <model constants file> --type-map <device-type map file> \
     --device-types <device-type ints file> --station-check <station check source> \
     --view-mode-check <view-mode check source> --serial-helpers <serial helpers source> \
-    --mode-editor <mode editor source> --mode-editor-roles <roles JSON>
+    --mode-editor <mode editor source> --mode-editor-roles <roles JSON> \
+    --mode-list <mode list source> --remote-config-defaults <Remote Config defaults XML>
 uv run python scripts/gen_device_matrix.py
 ```
 

@@ -14,7 +14,9 @@ from eufy_home_security.devices.app_models import (
     APP_MODE_EDITOR_SERIALS,
     APP_MODE_EDITOR_TYPES,
     APP_MODELS,
+    APP_NO_OFF_MODE,
     APP_NO_VIEW_MODE,
+    APP_OFF_MODE_FIRMWARE,
     APP_PERIOD_PING,
     APP_STATIONS,
     APP_VERSION,
@@ -136,10 +138,53 @@ public class Helpers {
         return str.startsWith("T9101") && str.charAt(1) == '8';
     }
 
+    public static boolean isHub(String str) {
+        return isHubNine(str) || str.startsWith("T9001");
+    }
+
+    public static boolean isHubNine(String str) {
+        if (TextUtils.isEmpty(str)) {
+            return false;
+        }
+        return str.startsWith("T9002") || str.startsWith("t9002");
+    }
+
     public static boolean isCount(int i) {
         return i == 301;
     }
 }
+"""
+# The app's guard-mode list: the branch that adds the Off mode, between two others.
+_MODE_LIST = """
+        if (!z2) {
+            Mode mode3 = new Mode();
+            mode3.mode = 0;
+            this.modes.add(1, mode3);
+        }
+        if (!z9 && a.b.Remote.get().reached("off_since", this.station.version) && Stations.get()\
+.keypads(this.station.sn) > 0 && !a.b.Helpers.isHub(this.station.sn)) {
+            Mode mode4 = new Mode();
+            mode4.mode = 6;
+            this.modes.add(2, mode4);
+        }
+        if (!z10) {
+            Mode mode5 = new Mode();
+            mode5.mode = 63;
+        }
+"""
+_REMOTE_DEFAULTS = """
+    <entry>
+        <key>off_since_beta
+        </key>
+        <value>9.9.9.9
+        </value>
+    </entry>
+    <entry>
+        <key>off_since
+        </key>
+        <value>1.0.8.4
+        </value>
+    </entry>
 """
 # The mode editor's device-row conditions: type tests, helper calls, the light row's writes.
 _MODE_EDITOR = """
@@ -635,6 +680,7 @@ def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> 
         frozenset({"T9101", "T9101E"}),
         mode_editor_serials={"alpha": (("T9101", 0, ()), ("T9104", 16, ((6, "5", False),)))},
         mode_editor_types={"motion": frozenset({10, 127})},
+        off_mode=("1.0.8.4", frozenset({"T9001", "T9002"})),
     )
     exec(compile(text, "app_models", "exec"), namespace)  # noqa: S102
     assert (namespace["APP_VERSION"], namespace["APP_MODELS"]) == ("9.9.9", tuple(rows))
@@ -645,6 +691,8 @@ def test_the_rendered_module_holds_the_rows(gen: ModuleType, tmp_path: Path) -> 
         "alpha": (("T9101", 0, ()), ("T9104", 16, ((6, "5", False),)))
     }
     assert namespace["APP_MODE_EDITOR_TYPES"] == {"motion": frozenset({10, 127})}
+    assert namespace["APP_OFF_MODE_FIRMWARE"] == "1.0.8.4"
+    assert namespace["APP_NO_OFF_MODE"] == frozenset({"T9001", "T9002"})
     for table in ("APP_MODE_EDITOR_SERIALS", "APP_MODE_EDITOR_TYPES"):
         assert isinstance(namespace[table], MappingProxyType)
 
@@ -659,6 +707,9 @@ def test_the_committed_module_is_in_the_catalogue() -> None:
     assert set(APP_NO_VIEW_MODE) <= set(MODELS)
     assert APP_PERIOD_PING
     assert {code[:5] for code in APP_PERIOD_PING} <= set(MODELS)
+    assert APP_OFF_MODE_FIRMWARE
+    assert APP_NO_OFF_MODE
+    assert set(APP_NO_OFF_MODE) <= set(MODELS)
     assert all(APP_MODE_EDITOR_SERIALS.values())
     assert all(APP_MODE_EDITOR_TYPES.values())
     assert isinstance(APP_MODE_EDITOR_SERIALS, MappingProxyType)
@@ -671,6 +722,7 @@ def test_check_without_the_app_tables_exits_2(gen: ModuleType, tmp_path: Path) -
     args += ["--type-map", missing, "--device-types", missing, "--station-check", missing]
     args += ["--view-mode-check", missing, "--serial-helpers", missing]
     args += ["--mode-editor", missing, "--mode-editor-roles", missing]
+    args += ["--mode-list", missing, "--remote-config-defaults", missing]
     assert gen.main([*args, "--app-version", "9.9.9", "--check"]) == 2
 
 
@@ -683,6 +735,7 @@ def _inputs(
     station_check: str = _STATION_CHECK,
     view_mode_check: str = _VIEW_MODE_CHECK,
     roles: str = _MODE_EDITOR_ROLES,
+    mode_list: str = _MODE_LIST,
 ) -> list[str]:
     files = {
         "device-config": config,
@@ -694,6 +747,8 @@ def _inputs(
         "serial-helpers": _SERIAL_HELPERS,
         "mode-editor": _MODE_EDITOR,
         "mode-editor-roles": roles,
+        "mode-list": mode_list,
+        "remote-config-defaults": _REMOTE_DEFAULTS,
     }
     args: list[str] = []
     for flag, text in files.items():
@@ -791,6 +846,49 @@ def test_roles_the_inputs_do_not_bear_out_are_refused_and_nothing_is_written(
     )
 
 
+def test_the_off_mode_rule_is_read_from_the_mode_list(gen: ModuleType) -> None:
+    rule = gen.off_mode_rule(_MODE_LIST, _SERIAL_HELPERS, _CONSTANTS, _REMOTE_DEFAULTS)
+    assert rule == ("1.0.8.4", frozenset({"T9001", "T9002"}))
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("mode4.mode = 6;", "mode4.mode = 7;", "in 0 known branches"),
+        ("> 0 &&", "> 1 &&", "in 0 known branches"),
+        ("&& !a.b", "&& a.b", "in 0 known branches"),
+        ("isHub(this.station.sn)) {", "isHub(this.station.sn) && x) {", "in 0 known branches"),
+        ('"off_since"', '"off_until"', "no version for off_until"),
+        ("isHub(", "isLate(", "isLate: not a test of serial prefixes alone"),
+        ("isHub(", "isMarked(", "isMarked: not a test of serial prefixes alone"),
+        ("isHub(", "isNever(", "isNever: not a test of serial prefixes alone"),
+        ("isHub(", "isGone(", "no helper isGone"),
+    ],
+)
+def test_another_off_mode_branch_is_refused(
+    gen: ModuleType, old: str, new: str, error: str
+) -> None:
+    assert _MODE_LIST.count(old) == 1
+    changed = _MODE_LIST.replace(old, new)
+    with pytest.raises(ValueError, match=error):
+        gen.off_mode_rule(changed, _SERIAL_HELPERS, _CONSTANTS, _REMOTE_DEFAULTS)
+
+
+def test_a_mode_list_without_the_off_mode_writes_nothing(
+    gen: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out.py"
+    args = [*_inputs(tmp_path, mode_list=""), "--out", str(out), "--app-version", "9.9.9"]
+    assert gen.main(args) == 1
+    assert "in 0 known branches" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_two_off_mode_branches_are_refused(gen: ModuleType) -> None:
+    with pytest.raises(ValueError, match="in 2 known branches"):
+        gen.off_mode_rule(_MODE_LIST * 2, _SERIAL_HELPERS, _CONSTANTS, _REMOTE_DEFAULTS)
+
+
 def test_print_skeleton_prints_the_mode_editor_s_and_writes_nothing(
     gen: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -813,6 +911,7 @@ def test_a_shrinking_catalogue_needs_allow_shrink(gen: ModuleType, tmp_path: Pat
         frozenset({"T9002"}),
         mode_editor_serials={"alpha": (("T9003", 0, ()),)},
         mode_editor_types={},
+        off_mode=("1.0.8.4", frozenset({"T9001"})),
     )
     out.write_text(before, encoding="utf-8")
     args = [*_inputs(tmp_path), "--out", str(out), "--app-version", "9.9.9"]
@@ -830,7 +929,7 @@ def test_a_drop_within_the_margin_is_written(gen: ModuleType, tmp_path: Path) ->
     assert 'APP_VERSION: Final = "9.9.9"' in out.read_text(encoding="utf-8")
 
 
-#: The app's nine input files for the generator, kept privately (git-ignored); the
+#: The app's eleven input files for the generator, kept privately (git-ignored); the
 #: test below skips without them.
 APP_INPUTS = ROOT / ".work" / "cache" / "app_models"
 _APP_INPUT_FILES = {
@@ -843,6 +942,8 @@ _APP_INPUT_FILES = {
     "--serial-helpers": "serial_helpers.java",
     "--mode-editor": "mode_editor.java",
     "--mode-editor-roles": "mode_editor_roles.json",
+    "--mode-list": "mode_list.java",
+    "--remote-config-defaults": "remote_config_defaults.xml",
 }
 
 
