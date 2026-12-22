@@ -4,6 +4,28 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.28](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.27...v0.4.28) (2026-12-22)
+
+
+### Features
+
+* **client:** opt-in key override (`async_enable_key_override`): a station whose handshake names a cipher whose key does not open its reply can connect with the key of the same owner that does; the eufy app offers no such choice, not verified on hardware ([integration issue 288](https://github.com/alaraun/homeassistant-eufy-home-security/issues/288), [integration issue 271](https://github.com/alaraun/homeassistant-eufy-home-security/issues/271)) ([#374](https://github.com/alaraun/python-eufy-home-security/issues/374)) ([1001377](https://github.com/alaraun/python-eufy-home-security/commit/10013773e6a920b3b24f57a78d58da068b5f61c1))
+* **garage:** `DoorStateReadError` says that the door's state could not be read before an open or close and that no command was sent ([#381](https://github.com/alaraun/python-eufy-home-security/issues/381)) ([e3211f8](https://github.com/alaraun/python-eufy-home-security/commit/e3211f8d6a75179d343408b8916cf9832eb5691b))
+* **history:** `async_event_summaries` returns every device's retained event count and newest still of a station in one query by [@screamerbg](https://github.com/screamerbg) in [#366](https://github.com/alaraun/python-eufy-home-security/issues/366) ([ec1e7c6](https://github.com/alaraun/python-eufy-home-security/commit/ec1e7c652e9299eeee81d3fd1da059a135d439a4))
+* **history:** `async_list_history_dates` returns the dates that hold recordings or other history rows on a station, in one query by [@screamerbg](https://github.com/screamerbg) in [#367](https://github.com/alaraun/python-eufy-home-security/issues/367) ([426403e](https://github.com/alaraun/python-eufy-home-security/commit/426403e247b550bd24c48167e086ad2a91e2610d))
+* **locks:** give the battery level of a lock no station serves (EufySecurity.lock_battery, has_battery, LockBatteryChanged), and read the level of a lock without a camera on its own from the parameter the eufy app reads ([integration issue 313](https://github.com/alaraun/homeassistant-eufy-home-security/issues/313)) ([#380](https://github.com/alaraun/python-eufy-home-security/issues/380)) ([56ad9e0](https://github.com/alaraun/python-eufy-home-security/commit/56ad9e059cde471382838b97e57f5815c1d50cff))
+* **media:** `async_event_trigger_frame` takes `keyframe_number`, a later keyframe than the first of the event's recording by [@screamerbg](https://github.com/screamerbg) in [#368](https://github.com/alaraun/python-eufy-home-security/issues/368) ([932c680](https://github.com/alaraun/python-eufy-home-security/commit/932c680b2796592f5deb80fceb97dceffe8f23cf))
+* write the Off guard mode (6) on stations where the eufy app offers it, such as a HomeBase with a keypad ([integration issue 317](https://github.com/alaraun/homeassistant-eufy-home-security/issues/317)) ([#372](https://github.com/alaraun/python-eufy-home-security/issues/372)) ([a0d2474](https://github.com/alaraun/python-eufy-home-security/commit/a0d24742df2e82eb7bfa19a907cbe53d9afc8a67))
+
+
+### Bug Fixes
+
+* **devices:** a battery lock on its own (T85M0, T8530, T8532, T85M1, T8504) is reached only on demand, so a held session no longer drains its battery ([integration issue 315](https://github.com/alaraun/homeassistant-eufy-home-security/issues/315)) ([#376](https://github.com/alaraun/python-eufy-home-security/issues/376)) ([5215c72](https://github.com/alaraun/python-eufy-home-security/commit/5215c7282962af0ab07abc047413df8cd71ac435))
+* **garage:** an open or close reads the door's state from the camera first, so an old state no longer skips a needed command or sends one the door does not need ([#379](https://github.com/alaraun/python-eufy-home-security/issues/379)) ([3d245f3](https://github.com/alaraun/python-eufy-home-security/commit/3d245f30d087a1ad41d9c803dc0df243b06e7d84))
+* **locks:** a lock or unlock command is always sent, also when the last known state already is the asked one; an old device-list copy, notification or repeated station value no longer ends the command ([#375](https://github.com/alaraun/python-eufy-home-security/issues/375)) ([fd87cd1](https://github.com/alaraun/python-eufy-home-security/commit/fd87cd1b63a358e66b88ae49e8129987790b67a9))
+* **logging:** mask a device's setup code, setup link, P2P license, cpuid, family id and Wi-Fi MAC address in debug logs ([#370](https://github.com/alaraun/python-eufy-home-security/issues/370)) ([f12d9cf](https://github.com/alaraun/python-eufy-home-security/commit/f12d9cf18652afa87a5194cf455d0c91ac14c9ef))
+* **rtc:** read a WebRTC live call's media as plain RTP, as the eufy app does, so the video of a camera behind a HomeBase 3 or T8025 is no longer dropped as unauthenticated ([integration issue 268](https://github.com/alaraun/homeassistant-eufy-home-security/issues/268), [integration issue 182](https://github.com/alaraun/homeassistant-eufy-home-security/issues/182), [integration issue 324](https://github.com/alaraun/homeassistant-eufy-home-security/issues/324)) ([#373](https://github.com/alaraun/python-eufy-home-security/issues/373)) ([8a3a2ad](https://github.com/alaraun/python-eufy-home-security/commit/8a3a2ad5cdb11ff68a91ff93400b377171538032))
+
 ## [0.4.27](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.26...v0.4.27) (2026-12-18)
 
 
