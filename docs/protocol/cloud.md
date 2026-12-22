@@ -1,10 +1,10 @@
 # Cloud: eufy_mega
 
-The cloud provides four things, all needed before any local traffic: a login
-session, the device list, the station owner's user id, and the station's cipher 40
-private key. After those are cached, a client can run a HomeBase on the LAN with no
-cloud calls at all. Only cloud push ([events.md](events.md)) stays on the cloud; a
-standalone battery camera also needs a [DSK](#device-session-key-dsk) for each wake,
+The cloud provides four things, all needed before any local traffic: a login session,
+the device list, the station owner's user id, and the station's cipher 40 private key.
+After those are cached, a client can run a HomeBase on the LAN with no cloud calls at
+all. Only cloud push ([events.md](events.md)) stays on the cloud; a battery camera,
+doorbell or lock on its own also needs a [DSK](#device-session-key-dsk) for each wake,
 and a station LAN discovery does not reach needs one to connect through its rendezvous
 servers.
 

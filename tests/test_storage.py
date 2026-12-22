@@ -5,6 +5,7 @@ import json
 import stat
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -998,6 +999,9 @@ async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -
     assert cache.set_device_param(lock_sn, 6000, "4", 1700000000.0)
     assert not cache.set_device_param(lock_sn, 6000, "4", 1700000000.0)  # unchanged
     assert not cache.set_device_param("T85L0P2000000002", 6000, "4", None)  # not listed
+    assert not cache.set_device_param(lock_sn, 6000, "3", 1699999999.0)  # older than the kept
+    assert cache.set_device_param(lock_sn, 6000, "3", 1700000000.0)  # as old, another value
+    assert cache.set_device_param(lock_sn, 6000, "4", None)
     assert cache.set_device_param(lock_sn, 6000, "3", None)
     assert cache.set_device_param(lock_sn, 1912, "4", 2.0)
     await cache.async_save()
@@ -1071,6 +1075,11 @@ async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -
             "params": [own[1], {"param_type": 1101, "param_value": "90", "update_time": 5.0}],
         }
     ]
+    solo = "T8170P2000012346"
+    own = [lock_param(1101, "87", 9.0)]
+    reloaded.set_devices([{"device_sn": solo, "device_type": 48, "params": own}])
+    assert not reloaded.set_device_param(solo, 1101, "90", 5.0)  # older than the entry's own
+    assert reloaded.set_device_param(solo, 1224, "1", 5.0)  # another parameter
 
 
 @pytest.mark.parametrize(
@@ -1084,3 +1093,23 @@ async def test_a_kept_parameter_rides_on_its_cached_entry_while_it_is_listed() -
 )
 def test_a_storage_error_always_names_a_reason(err: OSError, reason: str) -> None:
     assert storage._reason(err) == reason
+
+
+@pytest.mark.parametrize("carrier", ["listed", "kept"])
+@pytest.mark.parametrize(("ahead", "refused"), [(-1.0, True), (0.0, True), (1.0, False)])
+async def test_a_carried_time_ahead_of_the_clock_keeps_no_reading_out(
+    monkeypatch: pytest.MonkeyPatch, carrier: str, ahead: float, refused: bool
+) -> None:
+    """A reading older than the one the entry carries (the list's own or the kept one) is
+    refused up to a carried time of now; one dated after now refuses nothing."""
+    now, solo = 1_700_000_100.0, "T8170P2000012346"
+    monkeypatch.setattr(storage, "time", SimpleNamespace(time=lambda: now))
+    cache = SessionCache(MemoryStore(), "user@example.com")
+    await cache.async_load()
+    listed = [lock_param(1101, "87", now + ahead)] if carrier == "listed" else []
+    cache.set_devices([{"device_sn": solo, "device_type": 48, "params": listed}])
+    if carrier == "kept":
+        assert cache.set_device_param(solo, 1101, "87", now + ahead)
+    assert cache.set_device_param(solo, 1101, "90", now - 5) is not refused
+    (entry,) = cache.cached_devices() or []
+    assert [p["param_value"] for p in entry["params"]] == ["87" if refused else "90"]

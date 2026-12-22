@@ -255,7 +255,7 @@ MODELS: Final[Mapping[str, DeviceModel]] = MappingProxyType(_models)
 
 #: Serial prefixes the eufy app leaves out of its P2P reconnect (battery SoloCams,
 #: battery doorbells, trackers, locks): it connects them when it comes to the
-#: foreground, but reconnects only the other stations when their session drops. A
+#: foreground, but reconnects only the other stations when a session drops. A
 #: prefix, not a catalog model: most of them are not catalogued. The list leaves out
 #: newer battery models; the client adds those by their declared battery device flag
 #: (:func:`~.model_settings.reached_on_demand`).
@@ -270,9 +270,9 @@ ON_DEMAND_PREFIXES: Final = frozenset(
 )  # fmt: skip
 ON_DEMAND_EVIDENCE: Final = Evidence(
     Support.DECLARED,
-    "eufy app: the serial prefixes its P2P watchdog and auto-reconnect leave out",
-    "the app reconnects every other station's session every 60 s while it is in the "
-    "foreground, and closes every session 120 s after it leaves",
+    "eufy app: the serial prefixes its P2P reconnect leaves out",
+    "the app reconnects the other stations' sessions when one drops, and closes every "
+    "session 120 s after it leaves the foreground",
 )
 
 

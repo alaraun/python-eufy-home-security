@@ -43,9 +43,9 @@ routes over MQTT when it is not behind a station (the T8531, T8532, T85M0, T85M1
 T85V0, [locks.md](locks.md#routes)) keeps that route on its own whatever reaches its own
 station, as the eufy app sends its lock and unlock: P2P, or from the T8532's and T85M1's
 firmware 2.0.0.0 the eufy app's WebRTC path, which the library takes with the `rtc`
-opt-in, reached on demand. Its built station keeps its state; its commands go over the
-broker. A lock of the MQTT row whose own station the library skips for its link
-(`rtc_unavailable` or `webrtc_only` without the WebRTC link, `bad_did`) is in
+opt-in; either link is reached on demand. Its built station keeps its state; its commands
+go over the broker. A lock of the MQTT row whose own station the library skips for its
+link (`rtc_unavailable` or `webrtc_only` without the WebRTC link, `bad_did`) is in
 `skipped_devices`, so no station is built for it, yet its lock is served over MQTT as for
 a Wi-Fi lock (`served_by` `mqtt`, its state kept, its commands over the broker): the eufy
 app locks it the same way, without a station link. A lock of the always-MQTT rule takes

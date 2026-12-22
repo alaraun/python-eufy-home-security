@@ -59,8 +59,8 @@ e-mail + password
 The cloud is a **bootstrap**, not a control path: the library has no cloud command
 path, and once the items below are cached a HomeBase 3 and its cameras are operated
 over the LAN alone **[verified]** (a warm start makes no cloud call; a cloud throttle
-or outage does not touch the P2P sessions). A standalone battery camera is the
-exception, because it can only be woken through eufy's servers.
+or outage does not touch the P2P sessions). A battery camera, doorbell or lock on its own
+is the exception, because it can only be woken through eufy's servers.
 
 | item | needed for | lifetime | local alternative |
 |---|---|---|---|
@@ -69,7 +69,7 @@ exception, because it can only be woken through eufy's servers.
 | owner `admin_user_id` ([rule](cloud.md#owner-account_id)) | every P2P command (any other id is acknowledged and dropped) | until the sharing changes | cached; a station push also carries it (`rec_content[].account`) |
 | `ecc_private_key` of the cipher the station names (40 on a HomeBase 3, 98 on a T8170) | unwrapping the CONN_INIT session key: **the hard dependency** | until the station is re-bound **[open]** | **none.** The station encrypts the session key to the account's P-256 key from pairing; the private half exists only in eufy's cloud. Cached for good; a rotation costs one fetch |
 | DSK and the rendezvous servers (`app_conn`) | waking a sleeping battery station, and connecting any station LAN discovery does not reach ([p2p-transport.md](p2p-transport.md#waking-a-battery-station-verified)) | ~1 h, per client | a station on the LAN: none. A battery station or one only the servers reach: none (see below) |
-| cloud `params` snapshot | the state of a sleeping camera without waking it; a station's settings its dump lacks | refreshed hourly while the client runs a station or keeps a lock no station serves, else with the device list | wake the camera, which needs the cloud anyway; a hub's cloud-only settings show the app's defaults |
+| cloud `params` snapshot | the state of a sleeping battery device on its own without waking it; a station's settings its dump lacks | refreshed hourly while the client runs a station or keeps a lock no station serves, else with the device list | wake the device, which needs the cloud anyway; a hub's cloud-only settings show the app's defaults |
 | cloud push (FCM) | a guard-mode change as it happens | install-scoped | on fw 3.8.7.4 the station announces app, schedule and P2P changes itself (`0x047F`, [events.md](events.md#guard-mode-announcements)); keypad changes are untested. On fw 3.8.6.0 app changes reach only the push |
 
 **HomeBase 3 and its paired cameras.** After the bootstrap (login, device list, owner
@@ -78,12 +78,12 @@ database, stills, live video and recording download are LAN-only. The cloud is
 contacted again only for a cipher key that stops unwrapping, a sharing change or a new
 device.
 
-**Standalone battery camera (T8170).** Asleep, it answers no `LAN_SEARCH`; its only
-standing link is to eufy's PPPP rendezvous servers, and the wake needs a fresh DSK from
-the cloud plus UDP to those servers. The data path then punches back over the LAN
-without a relay, so operation is local but each wake-hour costs a cloud call. A station
-on another subnet or at another site connects the same way (mains powered or not); a
-relay, for two NATs a punch cannot cross, is not implemented. MQTT is
+**Battery device on its own (verified on a T8170 camera).** Asleep, it answers no
+`LAN_SEARCH`; its only standing link is to eufy's PPPP rendezvous servers, and the wake
+needs a fresh DSK from the cloud plus UDP to those servers. The data path then punches
+back over the LAN without a relay, so operation is local but each wake-hour costs a
+cloud call. A station on another subnet or at another site connects the same way (mains
+powered or not); a relay, for two NATs a punch cannot cross, is not implemented. MQTT is
 not a channel for a camera: the broker grants no camera topic **[verified]**. The eufy
 app reaches its Wi-Fi locks through that broker instead ([mqtt.md](mqtt.md), **[app]**).
 

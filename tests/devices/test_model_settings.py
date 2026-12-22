@@ -42,7 +42,7 @@ from eufy_home_security.devices.model_settings import (
 from eufy_home_security.devices.param_info import STATE_PARAM_INFO
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.settings import Scope, SettingUnit, mode_table_setting
-from eufy_home_security.devices.types import model_for_serial
+from eufy_home_security.devices.types import DeviceKind, model_for_serial
 from eufy_home_security.exceptions import ModelDataError, UnsupportedError
 from eufy_home_security.p2p.mode_actions import ACTION_FLAGS, MODE_DELAY_CHOICES
 from eufy_home_security.testing import SYNTHETIC
@@ -311,8 +311,10 @@ def test_every_catalogued_model_declares_a_battery_as_its_file_lists_battery_val
         ("T8203P0000000001", "T8203", False),  # a doorbell without the flag
         ("T8030P0000000001", "T8030", False),  # a station without it
         ("T9000P0000000001", "T9000", False),  # a station with it: not this rule's
-        ("T8530P0000000001", "T8530", False),  # a lock with it: not this rule's
-        ("T8530P0000000001", "T81A0", False),  # the serial's kind decides, not the file's
+        ("T85M0P0000000001", "T85M0", True),  # a lock off the list
+        ("T85M2P0000000001", "T85M2", False),  # a lock without a file: unknown
+        ("T870GP0000000001", "T870G", False),  # a sensor with it: not this rule's
+        ("T870GP0000000001", "T81A0", False),  # the serial's kind decides, not the file's
     ],
 )
 def test_reached_on_demand_takes_the_app_list_or_the_battery_device_flag(
@@ -352,20 +354,16 @@ def test_reached_on_demand_reads_the_flags_declared_default_as_its_own_station(
 
 
 @pytest.mark.parametrize(
-    ("serial", "code", "webrtc_only", "expected"),
+    "code",
     [
-        ("T8532P0000000001", "T8532", True, True),  # a lock reached only over WebRTC
-        ("T85M1P0000000001", "T85M1", True, True),
-        ("T8532P0000000001", "T8532", False, False),  # over P2P: held, as before
-        ("T8404P0000000001", "T8404", True, False),  # a mains camera stays held
-        ("T9000P0000000001", "T9000", True, False),  # a station: held despite its battery flag
-        ("T8172P0000000001", "T8172", True, True),  # the battery flag, as over P2P
+        code
+        for code in bundled_codes()
+        if (model := model_for_serial(f"{code}P0000000001")) and model.kind is DeviceKind.LOCK
     ],
 )
-def test_a_lock_the_app_reaches_only_over_webrtc_is_reached_on_demand(
-    serial: str, code: str, webrtc_only: bool, expected: bool
-) -> None:
-    assert reached_on_demand(serial, code, webrtc_only=webrtc_only) is expected
+def test_every_bundled_lock_model_is_reached_on_demand(code: str) -> None:
+    """Every lock runs on a battery: by the app's list or by the flag its file declares."""
+    assert reached_on_demand(f"{code[:5]}P0000000001", code) is True
 
 
 def test_a_malformed_settings_file_is_not_reached_on_demand(
