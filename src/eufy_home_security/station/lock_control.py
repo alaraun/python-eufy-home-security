@@ -8,9 +8,14 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
 2. the station's result: a non-zero code refuses the command, except the sequence refusal
    (-151) on the through-data forms, where the lock's answer is still awaited;
 3. the lock's answer (1940/1930 through data; 1961 rides the station's result): an answer
-   to another request is skipped, a refusal raises :class:`CommandRejectedError`;
+   to another request is skipped, "already there" is the lock's report of the asked state, a
+   refusal raises :class:`CommandRejectedError`;
 4. the lock's state: the asked state returns it, a fault state raises
-   :class:`LockNotMovedError`; none within the wait raises :class:`DeviceTimeoutError`.
+   :class:`LockNotMovedError`; no report within the whole wait, on a connection that held,
+   returns the asked state where the last report from before still stands
+   (:meth:`~.locks.LockStates.stands`), else raises :class:`DeviceTimeoutError`.
+
+A command is sent whatever the lock's reading says, which can be old.
 
 A lock's sequence report (1916) stores its number (for a 1961 lock: the shared counter) and
 resends a pending 1940 command with the next one, as the app does. A command the station
@@ -33,6 +38,7 @@ from ..devices.lock_routes import LockForm, lock_route
 from ..devices.locks import LockReading, LockState
 from ..exceptions import (
     CommandRejectedError,
+    CommunicationError,
     DeviceBusyError,
     DeviceTimeoutError,
     LockNotMovedError,
@@ -42,6 +48,7 @@ from ..exceptions import (
 from ..lock_commands import anker, cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
+    ALREADY_STATES,
     FAULT_STATES,
     LOCK_ANSWER_TIMEOUT,
     LOCK_CONFIRM_TIMEOUT,
@@ -116,6 +123,10 @@ class _Sent:
     """The through-data answer's reader; None when the station's result is the answer."""
 
 
+def _nothing() -> None:
+    """No watch."""
+
+
 @dataclass(slots=True)
 class _Pending:
     device_sn: str
@@ -130,6 +141,9 @@ class _Pending:
     """The station refused the last send for its sequence number (-151)."""
     sent_out: bool = False
     """The command's frame went out; the station's result may still be pending."""
+    going_out: Callable[[], None] = _nothing
+    """Called right before the command's first frame goes out: starts the wait for the state."""
+    unwatch: Callable[[], None] = _nothing
 
 
 async def _within[T](
@@ -372,9 +386,6 @@ class StationLockControl:
                 f"{redact_serial(device_sn)}: a lock command is still waiting for the lock",
                 device_sn=device_sn,
             )
-        target = TARGET_STATES[action]
-        if self._locks.settled(device_sn, target):
-            return target
         if not has_member_record(device):  # as the app: no member record, no command
             raise UnsupportedError(
                 f"{redact_serial(device_sn)}: the cloud record names no member for the lock",
@@ -382,7 +393,7 @@ class StationLockControl:
             )
         self._busy.add(device_sn)
         try:
-            return await self._run(device, form, action, target, timeout)
+            return await self._run(device, form, action, TARGET_STATES[action], timeout)
         finally:
             self._busy.discard(device_sn)
 
@@ -428,20 +439,18 @@ class StationLockControl:
                 pending.resends.append(loop.create_task(again()))
 
             pending.resend = resend
-        # Armed at the send, as the app's wait starts there: a reading the connect brought
-        # (a dump repeating an old fault) does not end the command.
         self._pending[serial] = pending
-        unwatch = self._locks.watch(serial, on_reading)
+
+        def watch() -> None:
+            pending.unwatch = self._locks.watch(serial, on_reading)
+
+        # Armed as the frame goes out, as the app's wait starts there: a reading the connect
+        # or a parameter read ahead of the command brought does not end it.
+        pending.going_out = watch
         taken_at: float | None = None
-        keep = True  # a taken command whose wait fails or is cancelled holds its move
+        keep = True  # no word on the state: a taken command holds its move
         try:
-            applied = await _within(
-                deadline,
-                timeout,
-                serial,
-                self._send(sent, channel, pending),
-                sent=lambda: pending.sent_out,
-            )
+            applied = await self._send_within(deadline, timeout, sent, channel, pending)
             if sent.read is None and applied:  # the station's result is the lock's answer
                 pending.answer.set_result(LockReply(0, LockResult.ACCEPTED))
             budget = phase_wait(LOCK_ANSWER_TIMEOUT, deadline, loop.time())
@@ -458,18 +467,11 @@ class StationLockControl:
                     device_sn=serial,
                 ) from None
             if done is pending.answer:
-                reply = pending.answer.result()
-                if reply.result is not LockResult.ACCEPTED:
-                    raise CommandRejectedError(
-                        sent.command,
-                        reply.code,
-                        f"{redact_serial(serial)}: {reply.result.value}",
-                        device_sn=serial,
-                    )
+                self._take_answer(pending.answer.result(), sent, serial, target)
                 if not pending.state.done():
                     taken_at = self._locks.begin_move(serial, action)
                     budget = phase_wait(LOCK_CONFIRM_TIMEOUT, deadline, loop.time())
-                    await self._first(pending, budget, serial, f"{target.value} state", state=True)
+                    await self._confirm(pending, budget, serial, target)
             state = pending.state.result()
             keep = False
             if state in FAULT_STATES:
@@ -485,8 +487,10 @@ class StationLockControl:
             keep = False  # the lock refused it: it does not move
             raise
         finally:
+            if keep and pending.sent_out:
+                self._locks.unconfirmed(serial, target)
             self._locks.end_move(serial, taken_at=taken_at, keep=keep)
-            unwatch()
+            pending.unwatch()
             self._pending.pop(serial, None)
             for task in pending.resends:
                 task.cancel()
@@ -494,13 +498,39 @@ class StationLockControl:
                 if future.done() and not future.cancelled():
                     future.exception()  # retrieved: another outcome decided the command
 
+    async def _send_within(
+        self,
+        deadline: float | None,
+        timeout: float | None,
+        sent: _Sent,
+        channel: int,
+        pending: _Pending,
+    ) -> bool:
+        """:meth:`_send` by the call's ``deadline`` (:func:`_within`). A send that ends without
+        the station's result (a lost connection, a wait that ran out) once the lock's state
+        is in gives False: the state decides."""
+        try:
+            return await _within(
+                deadline,
+                timeout,
+                pending.device_sn,
+                self._send(sent, channel, pending),
+                sent=lambda: pending.sent_out,
+            )
+        except CommunicationError:
+            if not pending.state.done():
+                raise
+            return False
+
     async def _send(self, sent: _Sent, channel: int, pending: _Pending) -> bool:
         """Send ``sent``; whether the station gave a result. A non-zero result raises,
         except the sequence refusal of a through-data form (its answer is still awaited;
         ``pending.refused`` records it, ``pending.sent_out`` that the frame went out)."""
 
         def going_out() -> asyncio.Future[Any]:
-            pending.sent_out = True
+            if not pending.sent_out:
+                pending.sent_out = True
+                pending.going_out()
             return asyncio.get_running_loop().create_future()  # the station's result decides
 
         try:
@@ -521,6 +551,41 @@ class StationLockControl:
             raise
         pending.refused = False
         return outcome is CommandOutcome.APPLIED
+
+    def _take_answer(self, reply: LockReply, sent: _Sent, serial: str, target: LockState) -> None:
+        """Take the lock's answer: "already there" as its report of ``target`` (which ends
+        the state wait), a refusal as :class:`CommandRejectedError`."""
+        if ALREADY_STATES.get(reply.result) is target:
+            self._locks.on_already(serial, target)
+        elif reply.result is not LockResult.ACCEPTED:
+            raise CommandRejectedError(
+                sent.command,
+                reply.code,
+                f"{redact_serial(serial)}: {reply.result.value}",
+                device_sn=serial,
+            )
+
+    async def _confirm(
+        self, pending: _Pending, budget: float, serial: str, target: LockState
+    ) -> None:
+        """Wait up to ``budget`` s for the state of a lock that accepted the command. The
+        whole wait without a report, on a connection that held, leaves the lock where its
+        last report put it; :class:`DeviceTimeoutError` when that is not ``target``, is in
+        doubt, or the lock's silence says nothing (a wait the call's own timeout cut, a
+        connection lost meanwhile)."""
+        session = self._station.session
+        link = session.link_generation
+        try:
+            await self._first(pending, budget, serial, f"{target.value} state", state=True)
+        except DeviceTimeoutError:
+            if (
+                budget < LOCK_CONFIRM_TIMEOUT
+                or not session.connected
+                or session.link_generation != link
+                or not self._locks.stands(serial, target)
+            ):
+                raise
+            pending.state.set_result(target)
 
     async def _first(
         self, pending: _Pending, budget: float, serial: str, what: str, *, state: bool = False

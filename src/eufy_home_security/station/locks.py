@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING, Final
 from .._logging import LogThrottle, redact_serial
 from ..cloud.models import CloudDevice
 from ..devices.capabilities import Capability, profile_for_serial
-from ..devices.locks import PUSH_STATES, LockReading, LockState, LockStateSource, state_of_code
+from ..devices.locks import (
+    PUSH_STATES,
+    STATE_CODES,
+    LockReading,
+    LockState,
+    LockStateSource,
+    state_of_code,
+)
 from ..devices.model_settings import lock_state_read
 from ..devices.support import Support
 from ..events import (
@@ -71,6 +78,23 @@ class _Report:
     source: LockStateSource
 
 
+_BROKER: Final = 0
+"""The link of a report that came over the MQTT broker (a station's links count from 1)."""
+_NO_LINK: Final = -1
+"""No link: the station's is down, or a lost broker connection put the report in the past."""
+
+
+@dataclass(slots=True)
+class _Sent:
+    """A command's send, against which the reports taken while it is out are judged."""
+
+    ms: int
+    """Epoch ms."""
+    held: str | None
+    """The lock-state value the lock's station had reported by then on the link up now (its
+    dump or notify) and has only repeated since; None without one."""
+
+
 @dataclass(slots=True)
 class _Move:
     """A command of this client the lock took."""
@@ -78,6 +102,8 @@ class _Move:
     reading: LockReading
     """Locking or unlocking, from :attr:`~..devices.locks.LockStateSource.COMMAND`."""
     target: LockState
+    sent: _Sent | None
+    """The command's send (:meth:`LockStates.watch`)."""
     waiting: bool = True
     """The command's call still waits; False: it failed or was cancelled (held)."""
 
@@ -113,8 +139,21 @@ class LockStates:
       their arrival or the cloud, a push by the lock's or the cloud's clock). A push of
       another state than that last report, dated no later than it, may be older or newer
       than it: the reading is unsettled (:meth:`unsettled`) until a report taken settles
-      it; it neither skips a command nor ends a command's wait;
+      it; it does not end a command's wait;
+    * a parameter report from the lock's station that repeats a value read from the device
+      list's copy is taken too: the station vouches for it. A station's value that arrived
+      before the lock's own last status report is never taken after it;
+    * while a command is out (from its send to the end of its wait or hold), a report from
+      before the send cannot tell what the command did and never ends the wait: a push dated
+      before it, a device list's copy undated or dated before it, a station's value that came
+      in before it, or a dump that only repeats the value the station had reported on this
+      link by then.
+      The copy and the dump do not end the hold either, and leave the reading unsettled when
+      they name another state than the one standing;
     * the lock's own status report is always taken.
+
+    No reading keeps a command from being sent: any of them can be old. What a lock that
+    accepted a command and reported nothing is taken to be, see :meth:`stands`.
 
     A command of this client the lock took makes it read locking or unlocking
     (:meth:`begin_move`) until a report ends the command's wait, or, when its call failed
@@ -138,9 +177,18 @@ class LockStates:
         self._last_report: dict[str, _Report] = {}
         """Per lock, its latest dated parameter report or own status report."""
         self._unsettled: set[str] = set()
-        """Locks whose reading is a push that may be older than the lock's last report."""
+        """Locks whose reading may not be their last state: a push that may be older than the
+        lock's last report, or any report from before an unconfirmed command
+        (:meth:`unconfirmed`)."""
         self._unsettled_log = LogThrottle()
         self._watchers: dict[str, list[Callable[[LockReading], None]]] = {}
+        self._sent: dict[str, _Sent] = {}
+        """Per lock a command waits for, its send."""
+        self._live: dict[str, tuple[int, int]] = {}
+        """Per lock, its last report over a session or the broker: the time it dates from
+        (epoch ms) and the station link it came on (:meth:`_link`)."""
+        self._station_value: dict[str, tuple[int, int]] = {}
+        """Per lock, the same of the last lock-state value its station reported."""
         self._moving: dict[str, _Move] = {}
         """Per lock, locking or unlocking: a command of this client the lock took, while it
         waits and, after its call failed or was cancelled, until the lock's next report or
@@ -166,6 +214,12 @@ class LockStates:
     def _station_sn(self) -> str | None:
         return None
 
+    def _link(self) -> int:
+        """The link the lock's reports other than the broker's come on now: its station's
+        (the generation), :data:`_NO_LINK` while that is down; :data:`_BROKER` for a lock
+        without a station."""
+        return _BROKER
+
     # ── reading ──────────────────────────────────────────────────────────────
 
     def reading(self, device_sn: str) -> LockReading | None:
@@ -178,17 +232,33 @@ class LockStates:
         """The lock's last report taken, without a command's locking or unlocking."""
         return self._readings.get(device_sn)
 
-    def settled(self, device_sn: str, state: LockState) -> bool:
-        """Whether the lock's reading is ``state`` and no report taken may be newer than it:
-        a lock command for ``state`` then has nothing to do. False while the reading is a
-        push of another state than the lock's last dated report, dated no later than it
-        (the order of the two is unknown), so the command is sent."""
-        reading = self.reading(device_sn)
-        return reading is not None and reading.state is state and not self.unsettled(device_sn)
+    def stands(self, device_sn: str, state: LockState) -> bool:
+        """Whether the lock's last report taken is ``state``, nothing puts it in doubt
+        (:meth:`unsettled`), and it came in a push or from the lock's station or the lock
+        itself on the link that is up now: a move could have been missed since an earlier
+        link, and the device list's copy (the cached list's too) says nothing of when the
+        lock was last heard. Alone it proves nothing: it only decides what a lock that
+        accepted a command for ``state`` and then reported no other state for the whole
+        state wait is taken to be."""
+        reading = self.taken(device_sn)
+        if reading is None or reading.state is not state or self.unsettled(device_sn):
+            return False
+        if reading.source is LockStateSource.PUSH:
+            return True
+        live = self._live.get(device_sn)
+        return (
+            reading.source is not LockStateSource.CLOUD
+            and live is not None
+            and live[1] != _NO_LINK
+            and live[1] in (_BROKER, self._link())
+        )
 
     def unsettled(self, device_sn: str) -> bool:
-        """Whether the lock's reading is a push that may be older than its last report (see
-        :meth:`settled`): it neither skips nor ends a command's wait."""
+        """Whether the lock's last report taken may not be its last state: a push of another
+        state than the report before it, dated no later (the order of the two is unknown),
+        which does not end a command's wait either, or a report from before a command for
+        another state that ended unconfirmed (:meth:`unconfirmed`). The next report taken
+        settles it."""
         return device_sn in self._unsettled
 
     def serves(self, device_sn: str) -> bool:
@@ -205,15 +275,33 @@ class LockStates:
 
     def watch(self, device_sn: str, callback: Callable[[LockReading], None]) -> Callable[[], None]:
         """Call ``callback`` with every reading taken for ``device_sn`` (a repeated state
-        included) until the returned unsubscribe is called."""
+        included) until the returned unsubscribe is called. For a command sent now, one per
+        lock at a time."""
         watchers = self._watchers.setdefault(device_sn, [])
         watchers.append(callback)
+        self._sent[device_sn] = _Sent(self._now_ms(), self._held(device_sn))
 
         def unsubscribe() -> None:
             if callback in watchers:
                 watchers.remove(callback)
+                self._sent.pop(device_sn, None)
 
         return unsubscribe
+
+    def _held(self, device_sn: str) -> str | None:
+        """The lock-state value the lock's station last reported, when that came on the link
+        up now: a dump on a new link is news, also when it repeats. A value not taken yet
+        (its dump has not settled) counts as this link's."""
+        link = self._link()
+        if link == _NO_LINK:
+            return None
+        device = next((d for d in self._lock_devices() if d.device_sn == device_sn), None)
+        param = None if device is None else self.param_of(device)
+        report = None if device is None or param is None else self._report(device, param)
+        if report is None or report.source is ValueSource.CLOUD:
+            return None
+        read_at, read_on = self._station_value.get(device_sn, (0, _NO_LINK))
+        return report.value if read_on == link or (_ms(report.at) or 0) > read_at else None
 
     # ── reports ──────────────────────────────────────────────────────────────
 
@@ -231,10 +319,21 @@ class LockStates:
             if at is not None:
                 source = _SOURCES.get(report.source, LockStateSource.P2P)
                 self._dated(device_sn, _Report(at, state_of_code(report.value), source))
-            if self._raw.get(device_sn) == report.value:
-                if not self._after_push(device_sn, at):
+            copy = report.source is ValueSource.CLOUD
+            if at is not None and not copy:
+                if at > self._station_value.get(device_sn, (0, _NO_LINK))[0]:
+                    self._station_value[device_sn] = (at, self._link())
+                if self._before_own_report(device_sn, at):
                     continue
-            elif report.source is ValueSource.CLOUD and self._older_copy(device_sn, at):
+                self._heard(device_sn, at, self._link())
+            repeats = not copy and self._repeats_held(device_sn, report)
+            if self._raw.get(device_sn) == report.value:
+                if not self._after_push(device_sn, at) and (copy or not self._is_copy(device_sn)):
+                    continue
+            elif copy and self._older_copy(device_sn, at):
+                continue
+            early = repeats or self._before_command(device_sn, at)
+            if early and self.stands(device_sn, state_of_code(report.value)):
                 continue
             self._raw[device_sn] = report.value
             self._set(
@@ -245,6 +344,8 @@ class LockStates:
                     raw=report.value,
                     observed_at=report.at,
                 ),
+                unsettled=early,
+                early=early,
             )
 
     def _dated(self, device_sn: str, report: _Report) -> None:
@@ -252,6 +353,36 @@ class LockStates:
         last = self._last_report.get(device_sn)
         if last is None or report.at >= last.at:
             self._last_report[device_sn] = report
+
+    def _before_own_report(self, device_sn: str, at: int) -> bool:
+        """Whether a station's value that arrived at ``at`` is older than the lock's own last
+        status report (a held value read again). A report dated ahead of the clock (set back
+        since) orders nothing."""
+        last = self._last_report.get(device_sn)
+        return (
+            last is not None
+            and last.source is LockStateSource.LOCK
+            and at < last.at <= self._now_ms()
+        )
+
+    def _heard(self, device_sn: str, at: int, link: int) -> None:
+        """Keep the time and link of the lock's newest report over a session or the broker
+        (a held value read again keeps its own)."""
+        live = self._live.get(device_sn)
+        if live is None or at > live[0]:
+            self._live[device_sn] = (at, link)
+
+    def missed(self, device_sn: str) -> None:
+        """The lock's broker connection went down: a report may be missed, so its last one,
+        when it came over the broker, no longer stands for a silent lock (:meth:`stands`)
+        until the next."""
+        if (live := self._live.get(device_sn)) is not None and live[1] == _BROKER:
+            self._live[device_sn] = (live[0], _NO_LINK)
+
+    def _is_copy(self, device_sn: str) -> bool:
+        """Whether the lock's reading is the device list's copy."""
+        reading = self._readings.get(device_sn)
+        return reading is not None and reading.source is LockStateSource.CLOUD
 
     def _after_push(self, device_sn: str, at: int | None) -> bool:
         """Whether a report dated ``at`` replaces the push the lock's state came from."""
@@ -269,6 +400,28 @@ class LockStates:
         if reading is None or held is None:
             return False
         return at is None or at < held - LOCK_REPORT_SLACK_SECONDS * 1000
+
+    def _before_command(self, device_sn: str, at: int | None) -> bool:
+        """Whether a command is out and a report dated ``at`` (None: undated) is not known
+        to date from after its send."""
+        sent = self._send_of(device_sn)
+        return sent is not None and (at is None or at < sent.ms)
+
+    def _repeats_held(self, device_sn: str, report: ParamReport) -> bool:
+        """Whether a command is out and the station's ``report`` is a dump that only repeats
+        the value held at the send. Another value ends that: the held one is news again."""
+        sent = self._send_of(device_sn)
+        if sent is None or sent.held is None:
+            return False
+        if sent.held != report.value:
+            sent.held = None
+            return False
+        return report.source is ValueSource.P2P
+
+    def _send_of(self, device_sn: str) -> _Sent | None:
+        """The send of the command that waits for the lock or holds its move."""
+        move = self._moving.get(device_sn)
+        return self._sent.get(device_sn, None if move is None else move.sent)
 
     def on_param(self, event: ParamChanged) -> None:
         if any(self.param_of(d) == event.param_id for d in self._lock_devices()):
@@ -291,7 +444,10 @@ class LockStates:
             _LOGGER.debug("%s: dropping a lock push older than its state", redact_serial(device_sn))
             return False
         state = PUSH_STATES[event_type]
-        unsettled = self._predates_report(device_sn, at, state)
+        early = self._before_command(device_sn, at)
+        unsettled = self._predates_report(device_sn, at, state) or (
+            early and self.unsettled(device_sn)
+        )
         self._push_ms[device_sn] = self._pushed_ms[device_sn] = at
         self._set(
             device_sn,
@@ -302,6 +458,7 @@ class LockStates:
                 observed_at=at / 1000,
             ),
             unsettled=unsettled,
+            early=early,
         )
         return True
 
@@ -317,8 +474,7 @@ class LockStates:
             return False
         if self._unsettled_log.should_log(device_sn):
             _LOGGER.debug(
-                "%s: lock push (%s) dated %d ms, last report (%s: %s) dated %d ms: order "
-                "unknown, the next lock command is sent",
+                "%s: lock push (%s) dated %d ms, last report (%s: %s) dated %d ms: order unknown",
                 redact_serial(device_sn),
                 state.value,
                 at,
@@ -328,13 +484,14 @@ class LockStates:
             )
         return True
 
-    def on_report(self, device_sn: str, state_code: int) -> None:
-        """Take the lock's own status report (a lock-state code), news from now; its code
-        becomes the lock's last value, so a later parameter report of another value is
-        news."""
+    def on_report(self, device_sn: str, state_code: int, *, broker: bool = False) -> None:
+        """Take the lock's own status report (a lock-state code; ``broker``: it came over the
+        MQTT broker), news from now; its code becomes the lock's last value, so a later
+        parameter report of another value is news."""
         now = self._now_ms()
         self._push_ms[device_sn] = now
         self._dated(device_sn, _Report(now, state_of_code(state_code), LockStateSource.LOCK))
+        self._heard(device_sn, now, _BROKER if broker else self._link())
         self._raw[device_sn] = str(state_code)
         self._set(
             device_sn,
@@ -346,7 +503,26 @@ class LockStates:
             ),
         )
 
-    def _set(self, device_sn: str, reading: LockReading, *, unsettled: bool = False) -> None:
+    def on_already(self, device_sn: str, state: LockState, *, broker: bool = False) -> None:
+        """Take the lock's answer that it already is in ``state`` as its own report."""
+        self.on_report(device_sn, STATE_CODES[state], broker=broker)
+
+    def unconfirmed(self, device_sn: str, target: LockState) -> None:
+        """A command for ``target`` was sent and its call ended without the lock's word on
+        its state (a timeout, a lost connection, a cancel): the lock may have moved, so a
+        last report of another state is in doubt until the next one."""
+        reading = self.taken(device_sn)
+        if reading is not None and reading.state is not target:
+            self._unsettled.add(device_sn)
+
+    def _set(
+        self,
+        device_sn: str,
+        reading: LockReading,
+        *,
+        unsettled: bool = False,
+        early: bool = False,
+    ) -> None:
         old = self.reading(device_sn)
         self._readings[device_sn] = reading
         if unsettled:
@@ -356,13 +532,15 @@ class LockStates:
         move = self._moving.get(device_sn)
         # A command's own wait goes on past a report that does not end it (a stale dump, a
         # push that may predate the last report); a failed or cancelled command's hold ends
-        # at the lock's next report.
+        # at the lock's next report. An early report ends no wait, and no hold but a push's.
         if move is not None and (
-            not move.waiting or (not unsettled and ends_wait(reading.state, move.target))
+            (not unsettled and not early and ends_wait(reading.state, move.target))
+            if move.waiting
+            else (not early or reading.source is LockStateSource.PUSH)
         ):
             del self._moving[device_sn]
             self._end_hold(device_sn)
-        for watcher in list(self._watchers.get(device_sn, ())):
+        for watcher in () if early else list(self._watchers.get(device_sn, ())):
             watcher(reading)
         self._emit(device_sn, old)
 
@@ -399,6 +577,7 @@ class LockStates:
                 observed_at=self._now_ms() / 1000,
             ),
             target=TARGET_STATES[action],
+            sent=self._sent.get(device_sn),
         )
         self._emit(device_sn, old)
         return asyncio.get_running_loop().time()
@@ -479,6 +658,10 @@ class StationLocks(LockStates):
     @property
     def _station_sn(self) -> str | None:
         return self._station.serial
+
+    def _link(self) -> int:
+        session = self._station.session
+        return session.link_generation if session.connected else _NO_LINK
 
     def param_of(self, device: CloudDevice) -> int | None:
         if not is_graded_lock(device):

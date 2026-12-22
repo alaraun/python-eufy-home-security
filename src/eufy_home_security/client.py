@@ -1863,6 +1863,7 @@ class EufySecurity:
         if self._mqtt_unwatch is not None:
             self._mqtt_unwatch()
             self._mqtt_unwatch = None
+            self._broker_missed(self.listed_devices)
         if account is not None:
             self._mqtt_unlisten = account.add_cloud_error_listener(self._on_mqtt_cloud_error)
             self._mqtt_unwatch = account.add_connection_listener(self._on_mqtt_connection)
@@ -1879,7 +1880,17 @@ class EufySecurity:
         self._cloud_failed(error, None)
 
     def _on_mqtt_connection(self, connected: bool, device_sns: tuple[str, ...]) -> None:
+        if not connected:
+            self._broker_missed(device_sns)
         self._bus.emit(MqttConnectionChanged(connected=connected, device_sns=device_sns))
+
+    def _broker_missed(self, device_sns: Iterable[str]) -> None:
+        """No broker connection reports ``device_sns`` now: told to every lock state kept,
+        also of a lock another account serves meanwhile."""
+        kept = (self._listed_locks, *(s._locks for s in self.stations.values()))
+        for device_sn in device_sns:
+            for states in kept:
+                states.missed(device_sn)
 
     def _listed_device(self, device_sn: str) -> CloudDevice | None:
         return self.listed_devices.get(device_sn)

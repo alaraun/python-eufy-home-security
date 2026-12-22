@@ -536,11 +536,13 @@ class EufyMqttClient:
         sess_id: str | None = None,
         account_id: str | None = None,
         extra_fields: bool = True,
+        on_send: Callable[[], None] | None = None,
     ) -> MqttHead:
         """Publish the command ``trans`` to MQTT device ``device_sn``; returns the sent head.
 
         ``account_id`` names the payload's account (default: the device's owner id);
-        ``extra_fields`` as :func:`~.envelope.build_request` takes it.
+        ``extra_fields`` as :func:`~.envelope.build_request` takes it. ``on_send`` is called
+        right before the message goes out, once a connection is up.
         Returns once the broker acknowledged the message, which is no answer of the device
         (see :meth:`async_request`). Raises :class:`UnsupportedError` for a device this
         client does not serve and :class:`CommunicationError` when no connection is up
@@ -566,6 +568,8 @@ class EufyMqttClient:
             extra_fields=extra_fields,
         )
         topic = request_topic(topic_code(device), device_sn)
+        if on_send is not None:
+            on_send()
         try:
             await client.publish(topic, body, qos=_QOS, retain=False)
         except self._aiomqtt.MqttError as err:
@@ -585,13 +589,14 @@ class EufyMqttClient:
         publish_timeout: float | None = None,
         account_id: str | None = None,
         extra_fields: bool = True,
+        on_send: Callable[[], None] | None = None,
     ) -> MqttMessage:
         """Publish ``trans`` to ``device_sn`` and return the first message of that device
         ``match`` accepts (default: the request's ``msg_seq`` or ``sess_id``, the SDK's
         correlation). Raises :class:`DeviceTimeoutError` when none arrives within
-        ``timeout`` seconds, and what :meth:`async_publish` raises; ``account_id`` and
-        ``extra_fields`` as there. With ``publish_timeout`` the publish has that long
-        (:class:`DeviceTimeoutError` when the broker does not acknowledge it) and
+        ``timeout`` seconds, and what :meth:`async_publish` raises; ``account_id``,
+        ``extra_fields`` and ``on_send`` as there. With ``publish_timeout`` the publish has
+        that long (:class:`DeviceTimeoutError` when the broker does not acknowledge it) and
         ``timeout`` starts at the acknowledgement."""
         loop = asyncio.get_running_loop()
         future: asyncio.Future[MqttMessage] = loop.create_future()
@@ -605,7 +610,13 @@ class EufyMqttClient:
         entry = (match or default, future)
         self._waiters.setdefault(device_sn, []).append(entry)
         publish = asyncio.ensure_future(
-            self.async_publish(device_sn, trans, account_id=account_id, extra_fields=extra_fields)
+            self.async_publish(
+                device_sn,
+                trans,
+                account_id=account_id,
+                extra_fields=extra_fields,
+                on_send=on_send,
+            )
         )
         try:
             async with asyncio.timeout(

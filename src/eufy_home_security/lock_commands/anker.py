@@ -55,6 +55,13 @@ VERSION_ECDH: Final = 20
 VERSION_PLAIN_ANSWER: Final = 33
 """An answer frame of this version carries its body unencrypted."""
 
+_RESULTS_1930: Final = {
+    0: LockResult.ACCEPTED,
+    0x50: LockResult.ALREADY_UNLOCKED,
+    0x51: LockResult.ALREADY_LOCKED,
+}
+"""The 1930 answer codes the eufy app names; any other is a refusal."""
+
 _AES_KEY_LEN: Final = 16
 _ECIES_IV_LEN: Final = 16
 _PUBLIC_KEY_LEN: Final = 64
@@ -169,7 +176,8 @@ def build_1961_plain_request(action: LockAction, user: AnkerUser) -> Anker1961Re
 
 
 def parse_1961_result(code: int) -> LockReply:
-    """The 1961 command's result code: 0 accepted, anything else refused."""
+    """The 1961 command's result code: 0 accepted, anything else refused (the form names no
+    "already there" code)."""
     return LockReply(code, LockResult.ACCEPTED if code == 0 else LockResult.REFUSED)
 
 
@@ -278,4 +286,4 @@ def parse_1930_reply(answer: Mapping[str, object], request: Anker1930Request) ->
     if not body:
         raise ProtocolError("lock answer body is empty")
     code = body[0]
-    return LockReply(code, LockResult.ACCEPTED if code == 0 else LockResult.REFUSED)
+    return LockReply(code, _RESULTS_1930.get(code, LockResult.REFUSED))

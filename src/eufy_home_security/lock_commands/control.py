@@ -16,7 +16,7 @@ from ..devices.lock_routes import LockForm
 from ..devices.locks import LockState
 from ..exceptions import GuestAccessError, UnsupportedError
 from ..mqtt.selection import is_mqtt_device
-from .actions import LockAction
+from .actions import LockAction, LockResult
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
@@ -55,6 +55,11 @@ TARGET_STATES: Final[Mapping[LockAction, LockState]] = {
     LockAction.LOCK: LockState.LOCKED,
     LockAction.UNLOCK: LockState.UNLOCKED,
 }
+ALREADY_STATES: Final[Mapping[LockResult, LockState]] = {
+    LockResult.ALREADY_LOCKED: LockState.LOCKED,
+    LockResult.ALREADY_UNLOCKED: LockState.UNLOCKED,
+}
+"""The state a lock names by answering that it already is there."""
 FAULT_STATES: Final = frozenset({LockState.JAMMED, LockState.INTERMEDIATE})
 """States that end a command's wait as not applied: the bolt is stuck."""
 

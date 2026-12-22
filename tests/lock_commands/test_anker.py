@@ -219,7 +219,14 @@ def test_1961_keeps_an_empty_short_user_id() -> None:
 
 @pytest.mark.parametrize(
     ("code", "result"),
-    [(0, LockResult.ACCEPTED), (1, LockResult.REFUSED), (-1, LockResult.REFUSED)],
+    [
+        (0, LockResult.ACCEPTED),
+        (1, LockResult.REFUSED),
+        (-1, LockResult.REFUSED),
+        (49, LockResult.REFUSED),
+        (51, LockResult.REFUSED),
+        (0x51, LockResult.REFUSED),
+    ],
 )
 def test_1961_result_code(code: int, result: LockResult) -> None:
     assert anker.parse_1961_result(code) == LockReply(code, result)
@@ -318,7 +325,17 @@ def _answer_1930(
     return {"dev_sn": serial, "lock_payload": raw.hex()}
 
 
-@pytest.mark.parametrize(("code", "result"), [(0, LockResult.ACCEPTED), (1, LockResult.REFUSED)])
+@pytest.mark.parametrize(
+    ("code", "result"),
+    [
+        (0, LockResult.ACCEPTED),
+        (1, LockResult.REFUSED),
+        (0x50, LockResult.ALREADY_UNLOCKED),
+        (0x51, LockResult.ALREADY_LOCKED),
+        (48, LockResult.REFUSED),  # the 1940 form's codes
+        (49, LockResult.REFUSED),
+    ],
+)
 def test_1930_answer_code(code: int, result: LockResult) -> None:
     assert anker.parse_1930_reply(_answer_1930(code), _request_1930()) == LockReply(code, result)
 
