@@ -680,6 +680,10 @@ class FakeStation:
     ``{"event_count": 11, "crop_hb3_path": "…_snapshot.jpg", "crop_cloud_path": ""}``."""
     event_count_ignored: int = 0
     """Event-count queries dropped before one is answered (a T8170 woken moments ago)."""
+    event_count_empty: int = 0
+    """Initial event-count queries answered with an empty list (database not ready)."""
+    event_summary_sensor_ids: dict[str, int | str] = field(default_factory=dict)
+    """Optional top-level sensor identifiers in the event-count items, by device serial."""
     event_count_unnamed: bool = False
     """Name no device in the event-count items (``"device_sn": ""``), as a T8170 sometimes does."""
     event_count_queries: int = 0
@@ -1945,11 +1949,16 @@ class FakeStation:
         if self.event_count_queries <= self.event_count_ignored:
             return
         code = self.event_count_reply_code
-        items = [
-            {"device_sn": "" if self.event_count_unnamed else sn, "payload": dict(payload)}
-            for sn, payload in self.event_summaries.items()
-            if code == 0
-        ]
+        items: list[dict[str, Any]] = []
+        if code == 0 and self.event_count_queries > self.event_count_empty:
+            for sn, payload in self.event_summaries.items():
+                item: dict[str, Any] = {
+                    "device_sn": "" if self.event_count_unnamed else sn,
+                    "payload": dict(payload),
+                }
+                if sn in self.event_summary_sensor_ids:
+                    item["sensor_id"] = self.event_summary_sensor_ids[sn]
+                items.append(item)
         self._send_reply(
             FrameType.DB_SYNC,
             {

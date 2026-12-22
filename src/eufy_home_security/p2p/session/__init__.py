@@ -516,11 +516,31 @@ class CommandOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class EventSummary:
-    """One device's event count and the path of its newest event's still (10013)."""
+    """One device's retained-history count and the path of its newest still (10013)."""
 
     event_count: int
     newest_still: str | None
-    """A station media path (``…_snapshot.jpg``), or None when there is no event."""
+    """A station media path (``…_snapshot.jpg``), or None when no still is reported."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceEventSummary:
+    """One item of a station's event-count reply (10013).
+
+    A device can have a separate item for each sensor_id.
+    """
+
+    device_sn: str | None
+    """None when the device is unnamed in the reply (seen on a standalone T8170)."""
+    sensor_id: int | str | None
+    """The item's sensor identifier, when present."""
+    event_count: int
+    """The item's retained history rows of every kind, not a count of new events.
+
+    A missing or null count is read as zero.
+    """
+    newest_still: str | None
+    """The station media path (``crop_hb3_path``), or None when not reported."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2601,40 +2621,82 @@ class StationSession:
     async def async_event_summary(
         self, device_sn: str, *, timeout: float | None = None
     ) -> EventSummary:
-        """How many events ``device_sn`` has and the path of its newest still (10013).
+        """One device's count and newest still from :meth:`async_event_summaries`.
 
-        The query a standalone device answers where it does not answer the history
-        list (10011). A device the reply does not list has no events. A T8170 just
-        woken ignores database queries for a few seconds (its storage is not ready),
-        so the query is resent every :data:`EVENT_COUNT_RESEND` seconds until
-        answered or ``timeout``.
+        Returns the device's first item when it has several sensor identifiers.
+        A device not named in a non-empty successful reply keeps the legacy
+        zero-count, no-still result. A standalone T8170 sometimes answers with
+        just one unnamed item: its summary is returned for the requested device.
+        An empty reply is not a zero-count result.
+        """
+        summaries = await self.async_event_summaries(timeout=timeout)
+        unnamed = len(summaries) == 1 and summaries[0].device_sn is None
+        for summary in summaries:
+            if summary.device_sn == device_sn or unnamed:
+                return EventSummary(summary.event_count, summary.newest_still)
+        return EventSummary(0, None)
+
+    async def async_event_summaries(
+        self, *, timeout: float | None = None
+    ) -> tuple[DeviceEventSummary, ...]:
+        """Read every device's retained-history count and newest still (10013).
+
+        One station-wide query, without a device or date filter. A count includes
+        station, sensor and other rows without video. It is not a new-event
+        counter; how counts follow deletion and retention rotation is unverified.
+        A standalone T8170 may answer this query where it ignores a history list.
+
+        No reply or a reply without rows is retried every
+        :data:`EVENT_COUNT_RESEND` seconds until a non-empty reply arrives or
+        raises :class:`DeviceTimeoutError`. A missing or null item count is
+        read as zero. A non-zero result raises the typed command error;
+        -1008 means the storage was removed (declared by the app).
         """
         timeout = _or(timeout, HISTORY_QUERY_TIMEOUT)
         await self.async_connect()
         creds = self._require_creds()
 
-        def match(inbound: Inbound) -> EventSummary | None:
+        def match(inbound: Inbound) -> tuple[DeviceEventSummary, ...] | None:
             if inbound.type != FrameType.DB_SYNC or (obj := inbound.json()) is None:
                 return None
             if json_int(obj.get("cmd")) != DB_EVENT_COUNT:
                 return None
             code = json_int(obj.get("mIntRet"))
             if code is not None and code != 0:
-                raise _rejection(CMD_DATABASE, code, str(obj.get("msg", "")))
-            data = obj.get("data")
-            items = [i for i in (data if isinstance(data, list) else ()) if isinstance(i, Mapping)]
-            # A T8170 sometimes names no device ("device_sn": ""): its one item is its own.
-            unnamed = len(items) == 1 and not items[0].get("device_sn")
-            for item in items:
-                if item.get("device_sn") == device_sn or unnamed:
-                    info = item.get("payload")
-                    info = info if isinstance(info, Mapping) else {}
-                    path = info.get("crop_hb3_path")
-                    return EventSummary(
-                        event_count=json_int(info.get("event_count")) or 0,
+                message = "storage was removed" if code == -1008 else str(obj.get("msg", ""))
+                raise _rejection(CMD_DATABASE, code, message)
+            if "mIntRet" in obj and code is None:
+                raise ProtocolError("event count reply has an invalid return code")
+            rows = decode_database_rows(obj)
+            if not rows:
+                return None  # no rows in any form: the database is not ready
+            items: list[DeviceEventSummary] = []
+            for item in rows:
+                info = item.get("payload")
+                if not isinstance(info, Mapping):
+                    raise ProtocolError("event count reply contains an invalid item")
+                raw_count = info.get("event_count")
+                count = 0 if raw_count is None else json_int(raw_count)
+                if count is None or count < 0:
+                    raise ProtocolError("event count reply contains an invalid event_count")
+                serial = item.get("device_sn")
+                if serial is not None and not isinstance(serial, str):
+                    raise ProtocolError("event count reply contains an invalid device_sn")
+                sensor_id = item.get("sensor_id")
+                if sensor_id is not None and (
+                    isinstance(sensor_id, bool) or not isinstance(sensor_id, (int, str))
+                ):
+                    raise ProtocolError("event count reply contains an invalid sensor_id")
+                path = info.get("crop_hb3_path")
+                items.append(
+                    DeviceEventSummary(
+                        device_sn=serial or None,
+                        sensor_id=sensor_id,
+                        event_count=count,
                         newest_still=path if isinstance(path, str) and path else None,
                     )
-            return EventSummary(event_count=0, newest_still=None)
+                )
+            return tuple(items)
 
         def send() -> None:
             transaction = str(int(time.time() * 1000))
@@ -2642,7 +2704,7 @@ class StationSession:
             self._send_secure(self._station_msg(creds.account_id, CMD_DATABASE, payload))
 
         async with self._op("event count"):
-            summary = await self._request_resending(
+            summaries = await self._request_resending(
                 send,
                 match,
                 timeout=timeout,
@@ -2650,7 +2712,7 @@ class StationSession:
                 label="event count",
                 answer="event count",
             )
-        return cast(EventSummary, summary)
+        return cast(tuple[DeviceEventSummary, ...], summaries)
 
     async def async_list_history(
         self,

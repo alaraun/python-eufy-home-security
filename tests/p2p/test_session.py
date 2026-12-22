@@ -11,7 +11,7 @@ import socket
 import struct
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, date, datetime
 from typing import Any, Literal, cast
 
@@ -1297,6 +1297,7 @@ _STATION_REQUESTS: dict[str, tuple[Callable[[StationSession], Any], int]] = {
         lambda s: s.async_event_summary(SYNTHETIC.camera_sn),
         FrameType.CMD_TRANSFER,
     ),
+    "event summaries": (lambda s: s.async_event_summaries(), FrameType.CMD_TRANSFER),
     "still": (lambda s: s.async_fetch_still("/zx/crop.jpg"), FrameType.CMD_TRANSFER),
     "history": (_list_history, FrameType.CMD_TRANSFER),
 }
@@ -5278,6 +5279,332 @@ async def test_async_event_summary_returns_counts_and_path(station: FakeStation)
         await session.async_close()
 
 
+@pytest.mark.parametrize("sensor_id", [0, "synthetic-sensor"])
+async def test_async_event_summaries_returns_all_items_in_one_query(
+    station: FakeStation, sensor_id: int | str
+) -> None:
+    sensor_sn = "T8910" + SYNTHETIC.camera_sn[5:]
+    path = "/zx/synthetic_snapshot.jpg"
+    station.event_summaries = {
+        SYNTHETIC.station_sn: {"event_count": 0, "crop_hb3_path": ""},
+        SYNTHETIC.camera_sn: {"event_count": "11", "crop_hb3_path": path},
+        sensor_sn: {"event_count": 3},
+    }
+    station.event_summary_sensor_ids = {sensor_sn: sensor_id}
+    session = make_session(station, Provider(station))
+    try:
+        summaries = await session.async_event_summaries()
+        assert summaries == (
+            session_module.DeviceEventSummary(SYNTHETIC.station_sn, None, 0, None),
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, None, 11, path),
+            session_module.DeviceEventSummary(sensor_sn, sensor_id, 3, None),
+        )
+        assert station.event_count_queries == 1
+        queries = [command["payload"] for command in station.received if command.get("cmd") == 1306]
+        assert len(queries) == 1
+        assert set(queries[0]) == {"cmd", "table", "transaction"}
+        assert queries[0]["cmd"] == 10013
+        assert queries[0]["table"] == "history_record_info"
+        with pytest.raises(FrozenInstanceError):
+            summaries[0].event_count = 99  # type: ignore[misc]
+        assert await session.async_event_summary(SYNTHETIC.camera_sn) == EventSummary(11, path)
+        assert station.event_count_queries == 2
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "station_wide"])
+async def test_event_summary_empty_data_is_not_ready(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": 3}}
+    station.event_count_empty = 2
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    session = make_session(station, Provider(station))
+    try:
+        if legacy:
+            assert await session.async_event_summary(SYNTHETIC.camera_sn) == EventSummary(3, None)
+        else:
+            assert await session.async_event_summaries() == (
+                session_module.DeviceEventSummary(SYNTHETIC.camera_sn, None, 3, None),
+            )
+        assert station.event_count_queries == 3
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "station_wide"])
+async def test_event_summary_persistent_empty_data_times_out(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    # A station whose database never becomes ready, not a device with zero rows.
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    session = make_session(station, Provider(station))
+    try:
+        request = (
+            session.async_event_summary(SYNTHETIC.camera_sn, timeout=0.5)
+            if legacy
+            else session.async_event_summaries(timeout=0.5)
+        )
+        with pytest.raises(DeviceTimeoutError, match=r"^no event count answer within 0\.5s$"):
+            await request
+        assert station.event_count_queries > 1
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "station_wide"])
+async def test_event_summary_removed_storage_raises(station: FakeStation, legacy: bool) -> None:
+    station.event_count_reply_code = -1008
+    session = make_session(station, Provider(station))
+    try:
+        request = (
+            session.async_event_summary(SYNTHETIC.camera_sn)
+            if legacy
+            else session.async_event_summaries()
+        )
+        with pytest.raises(CommandRejectedError, match="storage was removed") as rejected:
+            await request
+        assert rejected.value.code == -1008
+        assert station.event_count_queries == 1
+    finally:
+        await session.async_close()
+
+
+async def test_async_event_summaries_rejects_invalid_count(station: FakeStation) -> None:
+    station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": "invalid"}}
+    session = make_session(station, Provider(station))
+    try:
+        with pytest.raises(ProtocolError, match="invalid event_count"):
+            await session.async_event_summaries()
+    finally:
+        await session.async_close()
+
+
+def _event_count_review_replies(
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    *replies: dict[str, Any],
+) -> None:
+    """Reply with each supplied response, then repeat the last one."""
+
+    def answer(inner: dict[str, Any]) -> None:
+        reply = replies[min(station.event_count_queries, len(replies) - 1)]
+        station.event_count_queries += 1
+        station._send_reply(
+            FrameType.DB_SYNC,
+            {
+                "cmd": 10013,
+                "transaction": inner.get("transaction"),
+                "mIntRet": 0,
+                **reply,
+            },
+        )
+
+    monkeypatch.setattr(station, "_answer_event_count", answer)
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [
+        pytest.param({"data": "[]"}, id="string-empty-list"),
+        pytest.param({"data": None}, id="null-data"),
+        pytest.param({}, id="missing-data"),
+    ],
+)
+async def test_event_summaries_review_empty_response(
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    empty: dict[str, Any],
+) -> None:
+    _event_count_review_replies(
+        station,
+        monkeypatch,
+        empty,
+        {"data": [{"device_sn": SYNTHETIC.camera_sn, "payload": {"event_count": 3}}]},
+    )
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_event_summaries(timeout=2.0) == (
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, None, 3, None),
+        )
+        assert station.event_count_queries == 2
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({}, id="missing-count"),
+        pytest.param({"event_count": None}, id="null-count"),
+    ],
+)
+async def test_event_summaries_review_missing_count(
+    station: FakeStation, payload: dict[str, Any]
+) -> None:
+    station.event_summaries = {
+        SYNTHETIC.station_sn: payload,
+        SYNTHETIC.camera_sn: {"event_count": 11},
+    }
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_event_summaries() == (
+            session_module.DeviceEventSummary(SYNTHETIC.station_sn, None, 0, None),
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, None, 11, None),
+        )
+        assert station.event_count_queries == 1
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        pytest.param(
+            {"mIntRet": "invalid"},
+            "invalid return code",
+            id="invalid-return-code",
+        ),
+        pytest.param(
+            {"data": [{"device_sn": SYNTHETIC.camera_sn}]},
+            "invalid item",
+            id="missing-payload",
+        ),
+        pytest.param(
+            {"data": [{"payload": {"event_count": -1}}]},
+            "invalid event_count",
+            id="negative-count",
+        ),
+        pytest.param(
+            {"data": [{"device_sn": 123, "payload": {"event_count": 1}}]},
+            "invalid device_sn",
+            id="invalid-device-sn",
+        ),
+        pytest.param(
+            {"data": [{"sensor_id": True, "payload": {"event_count": 1}}]},
+            "invalid sensor_id",
+            id="boolean-sensor-id",
+        ),
+        pytest.param(
+            {"data": [{"sensor_id": [], "payload": {"event_count": 1}}]},
+            "invalid sensor_id",
+            id="invalid-sensor-id",
+        ),
+    ],
+)
+async def test_event_summaries_review_invalid_reply(
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: dict[str, Any],
+    message: str,
+) -> None:
+    _event_count_review_replies(station, monkeypatch, reply)
+    session = make_session(station, Provider(station))
+    try:
+        with pytest.raises(ProtocolError, match=message):
+            await session.async_event_summaries()
+    finally:
+        await session.async_close()
+
+
+async def test_event_summaries_review_invalid_still_path(
+    station: FakeStation,
+) -> None:
+    station.event_summaries = {
+        SYNTHETIC.camera_sn: {"event_count": 3, "crop_hb3_path": 123},
+    }
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_event_summaries() == (
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, None, 3, None),
+        )
+    finally:
+        await session.async_close()
+
+
+async def test_event_summaries_review_two_unnamed_items(
+    station: FakeStation,
+) -> None:
+    station.event_count_unnamed = True
+    station.event_summaries = {
+        SYNTHETIC.station_sn: {"event_count": 4},
+        SYNTHETIC.camera_sn: {"event_count": 11},
+    }
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_event_summaries() == (
+            session_module.DeviceEventSummary(None, None, 4, None),
+            session_module.DeviceEventSummary(None, None, 11, None),
+        )
+        assert await session.async_event_summary(SYNTHETIC.camera_sn) == EventSummary(0, None)
+    finally:
+        await session.async_close()
+
+
+async def test_event_summaries_review_first_sensor_item(
+    station: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _event_count_review_replies(
+        station,
+        monkeypatch,
+        {
+            "data": [
+                {
+                    "device_sn": SYNTHETIC.camera_sn,
+                    "sensor_id": 1,
+                    "payload": {"event_count": 4},
+                },
+                {
+                    "device_sn": SYNTHETIC.camera_sn,
+                    "sensor_id": 2,
+                    "payload": {"event_count": 11},
+                },
+            ],
+        },
+    )
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_event_summaries() == (
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, 1, 4, None),
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, 2, 11, None),
+        )
+        assert await session.async_event_summary(SYNTHETIC.camera_sn) == EventSummary(4, None)
+    finally:
+        await session.async_close()
+
+
+async def test_async_event_summaries_ignores_other_database_reply(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.event_summaries = {SYNTHETIC.camera_sn: {"event_count": 3}}
+    answer = station._answer_event_count
+
+    def answer_with_unrelated_reply(inner: dict[str, Any]) -> None:
+        station._send_reply(
+            FrameType.DB_SYNC,
+            {
+                "cmd": 10011,
+                "transaction": inner.get("transaction"),
+                "mIntRet": 0,
+                "data": [{"device_sn": SYNTHETIC.camera_sn, "payload": {"event_count": 99}}],
+            },
+        )
+        answer(inner)
+
+    monkeypatch.setattr(station, "_answer_event_count", answer_with_unrelated_reply)
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_event_summaries() == (
+            session_module.DeviceEventSummary(SYNTHETIC.camera_sn, None, 3, None),
+        )
+        assert station.event_count_queries == 1
+    finally:
+        await session.async_close()
+
+
 async def test_async_event_summary_rejection_raises_its_code(station: FakeStation) -> None:
     station.event_count_reply_code = -104
     session = make_session(station, Provider(station))
@@ -5305,6 +5632,9 @@ async def test_async_event_summary_unnamed_single_item(station: FakeStation) -> 
         await session.async_connect()
         summary = await session.async_event_summary(SYNTHETIC.camera_sn)
         assert summary == EventSummary(event_count=11, newest_still=path)
+        assert await session.async_event_summaries() == (
+            session_module.DeviceEventSummary(None, None, 11, path),
+        )
     finally:
         await session.async_close()
 
