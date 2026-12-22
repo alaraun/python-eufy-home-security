@@ -650,6 +650,20 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   raise the typed command error; `-1008` means the storage was removed
   **[declared: app]**. On a standalone T8170 this command
   can answer even when the history list does not.
+- **History calendar (verb `10008`):** the app sends
+  `{"cmd": 10008, "table": "history_record_info", "payload": {"start_date": "YYYYMMDD", "end_date": "YYYYMMDD"}}`
+  plus the usual transaction. Both bounds are inclusive. The `0x051A` reply
+  echoes the transaction and lists active dates in `data`, as items
+  `{"days": "YYYYMMDD", "count": 1}`. The count is an activity flag, not the
+  number of recordings. The request names no camera; it describes all history
+  rows kept by the station, including days with non-video events.
+  `Station.async_list_history_dates` returns sorted calendar dates, accepts
+  an empty successful reply, rejects a reversed range before sending, and
+  raises typed errors on rejection or timeout. The library accepts numeric
+  transaction echoes and replies without a transaction, as for history pages.
+  An unanswered query is resent every two seconds within the timeout, accepting
+  a reply to any of the sent transactions. Reported on both HomeBase 2
+  and HomeBase 3; standalone cameras remain declared by the app, not verified.
 - **History list (verb `10011`), as the app sends it:** no `device_info`,
   `mChannel` 255, `start_date` = the day, `end_date` = the next day, `count` 30 for the
   first page and 50 for the next, `start_id` 0 and then the previous reply's `end_id`,
