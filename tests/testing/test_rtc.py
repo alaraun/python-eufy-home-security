@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import sys
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -148,3 +150,52 @@ def test_the_webrtc_fakes_static_key_bodies_go_in_clear(monkeypatch: pytest.Monk
         (0x0517, bytes(16)),
         (FrameType.NOTIFY_PAYLOAD, b'{"cmd": 1}\x00\x00'),
     ]
+
+
+_HOLD_A_PORT = """
+import socket, sys
+held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+held.bind(("0.0.0.0", 0))
+print(held.getsockname()[1], flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.fixture
+def foreign_port() -> Iterator[int]:
+    """A UDP port another process holds."""
+    with subprocess.Popen(
+        [sys.executable, "-c", _HOLD_A_PORT], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as other:
+        assert other.stdout is not None
+        yield int(other.stdout.readline())
+        other.kill()
+
+
+def _called_from(*ports: int) -> FakeRtcServer:
+    """A fake that got one private CALL from each of ``ports``."""
+    fake = FakeRtcServer(call_reply="silent")
+    for port in ports:
+        call = _packet(MessageType.CALL, _call("u" * 16), mode=codec.WORK_PROTOCOL, sub_id=1)
+        fake.datagram_received(call, ("127.0.0.1", port))
+    return fake
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_port_another_process_took_is_no_open_call(foreign_port: int) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as own:
+        own.bind(("0.0.0.0", 0))  # noqa: S104 - the client's bind
+        port = own.getsockname()[1]
+        fake = _called_from(foreign_port, port, port)  # the last call got an ended one's port
+        assert fake.open_call_ports() == [port]
+    assert fake.open_call_ports() == []
+
+
+def test_without_proc_any_holder_of_the_port_counts(
+    foreign_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_proc(path: str) -> list[str]:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr("os.listdir", no_proc)
+    assert _called_from(foreign_port).open_call_ports() == [foreign_port]

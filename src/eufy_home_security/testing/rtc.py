@@ -404,18 +404,20 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def open_call_ports(self) -> list[int]:
         """The client ports of the private CALLs received over UDP whose socket is still
-        bound, in order; a call the client ended (locally, no HANGUP) has none."""
-        ports = []
+        bound, in order; a call the client ended (locally, no HANGUP) has none.
+
+        On Linux only this process's sockets count: another process can take the port of
+        an ended call. Elsewhere any holder of the port does."""
+        own = _own_udp_ports()
+        ports: list[int] = []
         for item in self.of_type(MessageType.CALL):
             if item.header.is_response or item.via != "udp":
                 continue
             if not CallBody.decode(item.body).uuid:
                 continue
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                try:
-                    probe.bind(("0.0.0.0", item.addr[1]))  # noqa: S104 - the client's bind
-                except OSError:
-                    ports.append(item.addr[1])
+            port = item.addr[1]
+            if port not in ports and (_udp_port_taken(port) if own is None else port in own):
+                ports.append(port)
         return ports
 
     def hang_up(self) -> None:
@@ -926,6 +928,39 @@ def _seal_notification(key: bytes, frame: bytes) -> bytes:
     header[0x0D] = 1
     struct.pack_into("<I", header, 0x06, len(sealed) + 12)
     return bytes(header) + sealed[-16:] + nonce + sealed[:-16]
+
+
+def _own_udp_ports() -> frozenset[int] | None:
+    """The IPv4 UDP ports this process has bound; None where ``/proc`` does not tell."""
+    try:
+        fds = [int(name) for name in os.listdir("/proc/self/fd")]
+    except OSError:
+        return None
+    ports = set()
+    for fd in fds:
+        try:
+            copy = os.dup(fd)
+        except OSError:  # closed since, as the listing's own is
+            continue
+        try:
+            sock = socket.socket(fileno=copy)
+        except OSError:  # not a socket
+            os.close(copy)
+            continue
+        with sock:
+            if sock.family == socket.AF_INET and sock.type == socket.SOCK_DGRAM:
+                ports.add(sock.getsockname()[1])
+    return frozenset(ports)
+
+
+def _udp_port_taken(port: int) -> bool:
+    """Whether any process has ``port`` bound."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind(("0.0.0.0", port))  # noqa: S104 - the client's bind
+        except OSError:
+            return True
+    return False
 
 
 def _call_kind(payload: dict[str, Any] | None) -> int:
