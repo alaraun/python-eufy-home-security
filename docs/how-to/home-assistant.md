@@ -3184,8 +3184,9 @@ that does not keeps the cut.
   omitted device, timeout or rejection as zero retained rows.
 - `await station.async_list_history_dates(start_date, end_date, timeout=None)`:
   one successful station-wide calendar query (10008), taking two `date` values with both
-  bounds included and returning sorted active `date` values. Includes days
-  with station and sensor events even when there are no playable recordings.
+  bounds included and returning sorted active `date` values, the station's own
+  calendar days. Includes days with station and sensor events even when there are
+  no playable recordings.
   There is no camera filter and no per-day recording count. An empty successful
   reply is an empty date list; a reversed range raises `ValueError` before
   sending. Unanswered queries are resent every two seconds until answered or

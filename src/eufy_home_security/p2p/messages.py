@@ -61,7 +61,7 @@ SOUND_ALARM_SECONDS = (30,)
 #: a subset of the records.
 DB_QUERY = 10000
 #: Station-wide calendar activity (declared by the app on standalone devices;
-#: reported on HomeBase 2 and HomeBase 3). Both date bounds are inclusive.
+#: verified on HomeBase 3, reported on HomeBase 2). Both date bounds are inclusive.
 DB_HISTORY_DATES = 10008
 
 #: The history-list verb the app uses: with the app's field set
@@ -356,8 +356,15 @@ def history_dates_payload(start_date: date, end_date: date, *, transaction: str)
 
 
 def decode_history_dates(obj: Mapping[str, Any], start_date: date, end_date: date) -> list[date]:
-    """Decode the active station dates, not the number of rows on those dates."""
+    """Decode the active station dates, not the number of rows on those dates.
+
+    No dates: an empty list, the string ``"[]"`` or an empty one, null, or no ``data``.
+    """
     data = obj.get("data")
+    if isinstance(data, str):
+        data = loads_json(data) if data.strip() else None
+    if data is None:
+        return []
     if not isinstance(data, list):
         raise ProtocolError("history dates reply does not contain a data list")
     days: set[date] = set()

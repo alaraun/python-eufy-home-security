@@ -5305,6 +5305,71 @@ async def test_history_dates_same_day_and_empty(station: FakeStation) -> None:
         await session.async_close()
 
 
+def _answer_history_dates_with(
+    monkeypatch: pytest.MonkeyPatch, station: FakeStation, **fields: Any
+) -> None:
+    """The fake answers each 10008 query with ``fields`` besides its verb and transaction."""
+
+    def answer(inner: dict[str, Any]) -> None:
+        station.history_date_queries.append(inner)
+        reply = {"cmd": 10008, "mIntRet": 0, "transaction": inner["transaction"], **fields}
+        station._send_reply(FrameType.DB_SYNC, reply)
+
+    monkeypatch.setattr(station, "_answer_history_dates", answer)
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [{"data": "[]"}, {"data": ""}, {"data": None}, {}],
+    ids=["string", "blank", "null", "missing"],
+)
+async def test_history_dates_without_rows_are_an_empty_list(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, empty: dict[str, Any]
+) -> None:
+    _answer_history_dates_with(monkeypatch, station, **empty)
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(date(2026, 8, 1), date(2026, 8, 31)) == []
+        assert len(station.history_date_queries) == 1
+    finally:
+        await session.async_close()
+
+
+async def test_history_dates_in_a_string_are_read(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _answer_history_dates_with(monkeypatch, station, data='[{"days": "20260816", "count": 1}]')
+    session = make_session(station, Provider(station))
+    try:
+        assert await session.async_list_history_dates(date(2026, 8, 1), date(2026, 8, 31)) == [
+            date(2026, 8, 16)
+        ]
+    finally:
+        await session.async_close()
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"data": {}}, "data list"),
+        ({"data": "["}, "invalid JSON"),
+        ({"data": [], "mIntRet": "x"}, "return code"),
+        ({"mIntRet": None}, "return code"),
+    ],
+    ids=["object", "broken-string", "return-code", "no-return-code"],
+)
+async def test_history_dates_malformed_reply_raises(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], message: str
+) -> None:
+    _answer_history_dates_with(monkeypatch, station, **fields)
+    session = make_session(station, Provider(station))
+    try:
+        with pytest.raises(ProtocolError, match=message):
+            await session.async_list_history_dates(date(2026, 8, 1), date(2026, 8, 31))
+    finally:
+        await session.async_close()
+
+
 async def test_history_dates_reversed_range_sends_nothing(station: FakeStation) -> None:
     session = make_session(station, Provider(station))
     try:
@@ -5442,6 +5507,7 @@ async def test_history_dates_ignores_unrelated_replies(
         {"days": "20260913", "count": 1},
         {"days": "2026-09-16", "count": 1},
         {"days": "20260916", "count": "invalid"},
+        {"days": "20260916", "count": -1},
     ],
 )
 async def test_history_dates_rejects_invalid_items(
