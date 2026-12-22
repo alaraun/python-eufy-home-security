@@ -1577,7 +1577,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
     for the motion sensor; `wifi_rssi` / `sub1g_rssi` if you need both), `firmware`.
     `battery` is None for a model whose thing description declares no `battery_value`
     (a siren, a keypad, most stations, a mains-powered camera): the eufy app shows no
-    level for it, at most its low-battery flag.
+    level for it, at most its low-battery flag. A lock without a camera that is its own
+    station reports it in another parameter than one behind a station
+    ([locks.md](../protocol/locks.md#battery-level)); `battery` covers both.
   - `SubDeviceState.kind` (`DeviceKind`) picks the platforms for a device.
   - `pir_event_ms` is the time of the sensor's last PIR event: fine for a "last motion"
     timestamp sensor, never for availability or "last seen". A quiet, healthy sensor

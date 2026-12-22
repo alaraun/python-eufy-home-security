@@ -26,6 +26,9 @@ SERIAL_PREFIX_LEN: Final = 5
 CAMERA_CATEGORY: Final = "Camera"
 #: The eufy app's product category of its accessories: sirens, sensors, keypads, keyfobs.
 SENSOR_CATEGORY: Final = "Sensor"
+#: The eufy app's product category of its locks without a camera (a video lock is under
+#: another one).
+SMART_LOCK_CATEGORY: Final = "SmartLock"
 
 
 class DeviceKind(StrEnum):

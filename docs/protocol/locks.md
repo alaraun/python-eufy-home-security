@@ -292,6 +292,20 @@ app keeps them: a restart starts again from these fallbacks.
 `v3/app/public_key/query` (type 2 the ECC key, 3 the ECDH key), cached in memory per lock and
 type.
 
+## Battery level
+
+**[declared: app]**, not checked on hardware. Which parameter gives the level depends on the
+lock and on whether it is paired to a station (`devices.model_settings.battery_reads`, its
+`standalone`):
+
+| lock | read from |
+|---|---|
+| a lock without a camera (the app's product category `SmartLock`) on its own | 6001, where 0 and 255 are no level. When the lock does not report 6001: what its settings file names, which is the library's addition (the app shows no level then) |
+| the same lock behind a station | what its settings file names (`battery`, [models-schema.md](../reference/models-schema.md#top-level)): 1101, for the T8503 also 6001 after it |
+| a video lock, anywhere | the same |
+
+A 6001 that is no level is not replaced by 1101. A negative value is never a level.
+
 ## Not covered
 
 - The 1911 form (T8500, T8510): the BLE frame through the station is not built;

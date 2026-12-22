@@ -38,7 +38,7 @@ from typing import Any, Final, cast
 
 from .._logging import redact_serial
 from ..exceptions import ModelDataError, UnsupportedError
-from ..models import PARAM_BATTERY
+from ..models import PARAM_BATTERY, PARAM_LOCK_BATTERY
 from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
 from .app_models import APP_PERIOD_PING
@@ -62,13 +62,20 @@ from .settings import (
     SettingUnit,
 )
 from .timezones import TIMEZONE_DOMAIN, decode_zone, encode_zone, time_zones, zone_ids
-from .types import DeviceKind, connects_on_demand, model_for_serial, serial_product_code
+from .types import (
+    SMART_LOCK_CATEGORY,
+    DeviceKind,
+    connects_on_demand,
+    model_for_serial,
+    serial_product_code,
+)
 
 __all__ = [
     "BINARY_MEANINGS",
     "CHIME_SETTING",
     "DEFAULT_BATTERY_READS",
     "IDENTIFIER",
+    "LOCK_BATTERY_READ",
     "OBJECT_SLOT",
     "PARENTLESS_ONLY",
     "BatteryRead",
@@ -1866,14 +1873,23 @@ DEFAULT_BATTERY_READS: Final = (BatteryRead(PARAM_BATTERY),)
 """The battery read of a model without a file, or whose file declares a level and names
 no read: param 1101 as reported."""
 
+LOCK_BATTERY_READ: Final = BatteryRead(
+    PARAM_LOCK_BATTERY, MappingProxyType({"0": None, "255": None})
+)
+"""The battery read of a lock on its own, 0 and 255 being no level **[declared]**."""
 
-def battery_reads(product_code: str | None) -> tuple[BatteryRead, ...]:
+
+def battery_reads(product_code: str | None, *, standalone: bool = False) -> tuple[BatteryRead, ...]:
     """The parameters a device of ``product_code`` reports its battery level in, first
     one first: ``()`` when its file declares no :data:`BATTERY_PROPERTY` (no level, as
     the eufy app shows none), else the file's ``battery``; :data:`DEFAULT_BATTERY_READS`
     without a code, a file or a ``battery`` in it. Reads like :func:`settings_of` (same
     memo) and raises like it. Parameters with a reported voltage
     conversion are excluded from percentage reads.
+
+    ``standalone``: the device is paired to no station. A lock without a camera then reads
+    :data:`LOCK_BATTERY_READ` first, as the eufy app's lock page does; its file's reads
+    after it are the library's fallback for a lock that reports no such parameter.
     """
     if product_code is None or not _PRODUCT_CODE.fullmatch(product_code):
         return DEFAULT_BATTERY_READS
@@ -1885,16 +1901,26 @@ def battery_reads(product_code: str | None) -> tuple[BatteryRead, ...]:
     reads = model.battery or DEFAULT_BATTERY_READS
     scale = battery_voltage_scale(product_code)
     if scale is not None:
-        return tuple(read for read in reads if read.param != scale.param)
+        reads = tuple(read for read in reads if read.param != scale.param)
+    if standalone and _is_smart_lock(product_code):
+        others = (read for read in reads if read.param != LOCK_BATTERY_READ.param)
+        return (LOCK_BATTERY_READ, *others)
     return reads
 
 
-def battery_level(product_code: str | None, params: Mapping[int, str | None]) -> int | None:
+def _is_smart_lock(product_code: str) -> bool:
+    model = model_for_serial(product_code.upper())
+    return model is not None and SMART_LOCK_CATEGORY in model.categories
+
+
+def battery_level(
+    product_code: str | None, params: Mapping[int, str | None], *, standalone: bool = False
+) -> int | None:
     """The battery level of a device of ``product_code`` from its reported ``params``,
     as the eufy app reads it: the first of :func:`battery_reads` the device reports,
     through its levels. None when it reports none, or no level, and for a model whose
     file declares no :data:`BATTERY_PROPERTY`."""
-    return BatteryRead.first_level(battery_reads(product_code), params)
+    return BatteryRead.first_level(battery_reads(product_code, standalone=standalone), params)
 
 
 class SdStatusSource(StrEnum):
