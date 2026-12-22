@@ -10,7 +10,9 @@ import os
 import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+from types import ModuleType
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -122,8 +124,10 @@ def today(monkeypatch: pytest.MonkeyPatch) -> datetime:
     return _freeze(monkeypatch, NOW)
 
 
-def _freeze(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> datetime:
-    """Freeze the station's clock to ``moment``; returns it host-local."""
+def _freeze(
+    monkeypatch: pytest.MonkeyPatch, moment: datetime, module: ModuleType = station_history
+) -> datetime:
+    """Freeze ``module``'s clock to ``moment``; returns it host-local."""
     now = moment.astimezone()
 
     class Frozen(datetime, metaclass=_AnyDatetime):
@@ -131,7 +135,7 @@ def _freeze(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> datetime:
         def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
             return now if tz is None else now.astimezone(tz)
 
-    monkeypatch.setattr(station_history, "datetime", Frozen)
+    monkeypatch.setattr(module, "datetime", Frozen)
     return now
 
 
@@ -316,6 +320,89 @@ async def test_recordings_until_outside_the_window(
 
 def _cursor(position: RecordingPosition, device_sn: str | None = SYNTHETIC.camera_sn) -> str:
     return encode_cursor(position, station_sn=SYNTHETIC.station_sn, device_sn=device_sn)
+
+
+@pytest.mark.parametrize("hours", [13, -13])
+async def test_the_recordings_window_counts_back_from_today_in_the_given_zone(
+    station: Station, fake: FakeStation, today: datetime, hours: int
+) -> None:
+    """13 hours from UTC, noon UTC falls on the day after or before the UTC one."""
+    zone = timezone(timedelta(hours=hours))
+    local = NOW.astimezone(zone)
+    assert local.date() != NOW.date()
+    days = [local - timedelta(days=n) for n in range(3)]
+    stamps = [d.strftime("%Y%m%d") for d in days]
+    fake.rows = [_row(d, 9 - n, SYNTHETIC.camera_sn) for n, d in enumerate(days)]
+
+    assert _counters(await station.async_list_recordings(days=2, zone=zone)) == [9, 8]
+    assert _asked(fake) == stamps[:2]
+    page = await station.async_list_recordings_page(days=2, limit=5, zone=zone)
+    assert (_counters(list(page.rows)), page.next_cursor) == ([9, 8], None)
+    assert _asked(fake) == stamps[:2]
+
+    # a later day counts as today, a datetime as its day in the zone
+    for until in (days[0].date() + timedelta(days=2), NOW):
+        assert _counters(await station.async_list_recordings(days=1, until=until, zone=zone)) == [9]
+        page = await station.async_list_recordings_page(days=1, limit=5, until=until, zone=zone)
+        assert _counters(list(page.rows)) == [9]
+        assert _asked(fake) == stamps[:1] * 2
+
+    await station.async_list_recordings(days=3, since=NOW, zone=zone)
+    assert _asked(fake) == stamps[:1]
+
+
+async def test_a_recordings_position_on_the_zones_today_is_not_moved_to_an_older_day(
+    station: Station, fake: FakeStation, today: datetime
+) -> None:
+    zone = timezone(timedelta(hours=13))
+    local = NOW.astimezone(zone)
+    fake.rows = [_row(local, n, SYNTHETIC.camera_sn) for n in (9, 8, 7)]
+    sn = SYNTHETIC.camera_sn
+    page = await station.async_list_recordings_page(sn, days=1, limit=2, zone=zone)
+    assert _counters(list(page.rows)) == [9, 8]
+    page = await station.async_list_recordings_page(
+        sn, days=1, limit=2, cursor=page.next_cursor, zone=zone
+    )
+    assert _counters(list(page.rows)) == [7]
+    before = int(local.strftime("%Y%m%d")) * HISTORY_RECORD_COUNTER + 9
+    assert _counters(await station.async_list_recordings(days=1, before=before, zone=zone)) == [
+        8,
+        7,
+    ]
+    assert set(_asked(fake)) == {local.strftime("%Y%m%d")}
+
+
+@pytest.mark.parametrize("zone_id", ["Pacific/Auckland", "Pacific/Honolulu"])
+async def test_the_newest_camera_image_is_looked_for_from_the_stations_today(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, zone_id: str
+) -> None:
+    """A row of the station's own day is found with ``days=1`` where the host is on
+    another date."""
+    moment = {
+        "Pacific/Auckland": datetime(2026, 9, 16, 12, 30, tzinfo=UTC),  # hygiene: ok
+        "Pacific/Honolulu": datetime(2026, 9, 16, 9, 30, tzinfo=UTC),  # hygiene: ok
+    }[zone_id]
+    _freeze(monkeypatch, moment, module=station_module)
+    local = moment.astimezone(ZoneInfo(zone_id))
+    assert local.date() != moment.date()
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        SYNTHETIC.station_sn, credentials, host="127.0.0.1", port=fake.discovery_port
+    )
+    entry = dataclasses.replace(STATION, raw={"time_zone": encode_zone(zone_id)})
+    station = Station(entry, session, sub_devices=[CAMERA])
+    try:
+        fake.rows = [_row(local, 5, SYNTHETIC.camera_sn)]
+        record = await station._newest_camera_record(
+            SYNTHETIC.camera_sn, ImageSource.TRIGGER_FRAME, 1
+        )
+        assert record.record_id % HISTORY_RECORD_COUNTER == 5
+        assert _asked(fake) == [local.strftime("%Y%m%d")]
+    finally:
+        await station.async_close()
 
 
 def _day(day: datetime) -> str:

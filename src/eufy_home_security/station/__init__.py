@@ -4203,8 +4203,9 @@ class Station:
         """An image of a paired camera on demand, without waiting for a detection.
 
         ``THUMBNAIL`` and ``TRIGGER_FRAME`` come from the camera's newest recorded event
-        in the station's history (today, then day by day back over ``days`` days); the
-        camera stays asleep. ``LIVE`` is a live keyframe now and wakes a battery camera.
+        in the station's history (today in the station's time zone, the host's where it is
+        not known, then day by day back over ``days`` days); the camera stays asleep.
+        ``LIVE`` is a live keyframe now and wakes a battery camera.
         The image's ``record_id`` and ``recorded_at`` say which event it shows.
         ``keyframe_number`` selects the 1-based recording keyframe for
         ``TRIGGER_FRAME`` only; the default is the original first keyframe. Values
@@ -4370,7 +4371,7 @@ class Station:
             scan = _HistoryScan(device_sn, "thumb_path")
         else:
             scan = _HistoryScan(device_sn, "storage_path")
-        today = datetime.now().astimezone().date()  # the host's day; stations keep local time
+        today = datetime.now(await self._device_zone()).date()  # the station's own day
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
             row = await self.session.async_scan_camera_history(day, device_sn, keep=scan.usable)
@@ -5268,16 +5269,22 @@ class Station:
         limit: int | None = None,
         before: int | None = None,
         until: date | None = None,
+        zone: tzinfo | None = None,
         timeout: float | None = None,
     ) -> list[HistoryRecord]:
         """The recordings on the station's disk, newest first: the history rows with a
         valid :attr:`~..events.HistoryRecord.video_path`, of ``device_sn`` (None: every
         camera paired here).
 
-        Covers today and ``days - 1`` days back (the host's days; stations keep local
-        time), one history query per day and page; with ``since``, only rows that
-        started at or after it, and days before its day are not asked. The camera is not
-        woken. A standalone device lists no recordings: an empty list.
+        Covers today and ``days - 1`` days back, one history query per day and page;
+        with ``since``, only rows that started at or after it, and days before its day
+        are not asked. ``zone`` (None: the host's) says which day is today and which day
+        a ``datetime`` given as ``since`` or ``until`` falls on; each day asked is the
+        station's local day of that date. Pass the consumer's zone where the host's can
+        differ, as in a container on UTC: no day after today is listed. With a ``zone``
+        ahead of the station's, ``since`` can leave out rows of the station's day before
+        its own. The camera is not woken. A standalone device lists no recordings: an
+        empty list.
 
         Pages (for a list view, prefer :meth:`async_list_recordings_page`, whose cursor
         works on every station): ``limit`` stops the walk as soon as that many rows are
@@ -5286,7 +5293,7 @@ class Station:
         cursor) starts below that row, in its day. A page shorter than ``limit`` means
         the window holds no more; a full page may be followed by an empty one. ``until``
         starts the walk at that day: its rows and older ones (a later day counts as
-        today; a ``datetime`` as its host-local day). ``days`` still counts back from
+        today; a ``datetime`` as its day in ``zone``). ``days`` still counts back from
         today, so an ``until`` before the window lists nothing. ``before`` wins over
         ``until``. Raises :class:`ValueError`, before anything is sent, for ``days`` or
         ``limit`` below 1 and a ``before`` that carries no day
@@ -5306,6 +5313,7 @@ class Station:
             limit=limit,
             before=before,
             until=until,
+            zone=zone,
             timeout=timeout,
         )
 
@@ -5318,6 +5326,7 @@ class Station:
         cursor: str | None = None,
         until: date | None = None,
         page_days: int | None = None,
+        zone: tzinfo | None = None,
         timeout: float | None = None,
     ) -> RecordingsPage:
         """One page of :meth:`async_list_recordings` (the same rows, window and
@@ -5330,6 +5339,8 @@ class Station:
         day it names when the last page ended on a day boundary; ``cursor`` wins over
         ``until`` (the day the first page starts at, as in :meth:`async_list_recordings`).
         ``page_days`` bounds the days one page asks (None: the rest of the window).
+        ``zone`` is read as in :meth:`async_list_recordings`: pass the same one for every
+        page, since the window counts back from its today.
 
         ``next_cursor`` is None when the window holds no more: a full page names its
         last row (the next page may be empty), or its last row with a ``record_id``
@@ -5352,6 +5363,7 @@ class Station:
             cursor=cursor,
             until=until,
             page_days=page_days,
+            zone=zone,
             timeout=timeout,
         )
 

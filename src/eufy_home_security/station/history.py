@@ -27,14 +27,14 @@ from ..recordings import (
 )
 
 
-def _host_today() -> date:
-    """Today in the host's zone: the newest day of a recordings window."""
-    return datetime.now().astimezone().date()
+def _today(zone: tzinfo | None) -> date:
+    """Today in ``zone`` (None: the host's): the newest day of a recordings window."""
+    return datetime.now(zone).date()
 
 
-def _host_day(value: date) -> date:
-    """A day, or a ``datetime``'s host-local day."""
-    return value.astimezone().date() if isinstance(value, datetime) else value
+def _day_in(value: date, zone: tzinfo | None) -> date:
+    """A day, or a ``datetime``'s day in ``zone`` (None: the host's)."""
+    return value.astimezone(zone).date() if isinstance(value, datetime) else value
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +274,7 @@ class StationHistory:
         limit: int | None = None,
         before: int | None = None,
         until: date | None = None,
+        zone: tzinfo | None = None,
         timeout: float | None = None,
     ) -> list[HistoryRecord]:
         """See :meth:`Station.async_list_recordings`."""
@@ -288,14 +289,14 @@ class StationHistory:
             self._station.channel_for(device_sn)  # raises for a device not paired here
         if self._station.is_standalone:
             return []
-        today = _host_today()
+        today = _today(zone)
         first = today - timedelta(days=days - 1)
         if since is not None:
-            first = max(first, since.astimezone().date())
+            first = max(first, _day_in(since, zone))
         if cursor_day is not None:
             last = min(today, cursor_day)
         elif until is not None:
-            last = min(today, _host_day(until))
+            last = min(today, _day_in(until, zone))
         else:
             last = today
         if first > last:
@@ -319,6 +320,7 @@ class StationHistory:
         cursor: str | None = None,
         until: date | None = None,
         page_days: int | None = None,
+        zone: tzinfo | None = None,
         timeout: float | None = None,
     ) -> RecordingsPage:
         """See :meth:`Station.async_list_recordings_page`."""
@@ -335,12 +337,12 @@ class StationHistory:
             self._station.channel_for(device_sn)  # raises for a device not paired here
         if self._station.is_standalone:
             return RecordingsPage((), None)
-        today = _host_today()
+        today = _today(zone)
         first = today - timedelta(days=days - 1)
         if position is not None:
             start = min(today, position.day)
         elif until is not None:
-            start = min(today, _host_day(until))
+            start = min(today, _day_in(until, zone))
         else:
             start = today
         oldest = first if page_days is None else max(first, start - timedelta(days=page_days - 1))
