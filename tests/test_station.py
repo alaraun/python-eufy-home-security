@@ -237,6 +237,14 @@ async def test_station_list_history_dates(station: Station, fake: FakeStation) -
     assert len(fake.history_date_queries) == 1
 
 
+async def test_station_list_history_dates_passes_the_timeout_on(
+    station: Station, fake: FakeStation
+) -> None:
+    fake.history_dates_answer = False
+    with pytest.raises(DeviceTimeoutError, match=r"^no history dates answer within 0\.5s$"):
+        await station.async_list_history_dates(date(2026, 9, 14), date(2026, 9, 18), timeout=0.5)
+
+
 async def test_update_builds_a_snapshot(station: Station, monkeypatch: pytest.MonkeyPatch) -> None:
     assert station.channels == {0}
     await station.session.async_connect()
