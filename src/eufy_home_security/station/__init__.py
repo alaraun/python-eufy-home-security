@@ -1671,10 +1671,13 @@ class Station:
         reports closed.
 
         First reads the station's parameters, so the door's own state decides what is sent,
-        not the cloud's copy or a report from before a lost notify; a failed read raises and
-        no command is sent. A camera whose answer lacks the door state keeps the last known
-        one (the device list's copy only where it is dated after the camera's own last
-        report), and a door a cancelled command still moves (below) is not read.
+        not the cloud's copy or a report from before a lost notify. No command is sent when
+        the read fails: an unanswered read, an unreachable station or a link lost meanwhile
+        raises ``DoorStateReadError`` (a ``DeviceTimeoutError``), any other connect failure
+        (a ``HandshakeError``, a cloud error of the key fetch) its own error. A camera whose
+        answer lacks the door state keeps the last known one (the device list's copy only
+        where it is dated after the camera's own last report), and a door a cancelled command
+        still moves (below) is not read.
 
         Sends the eufy app's door command (the model's ``garage`` command: a body with the
         door's ``type`` and the account's nickname) on the device's channel. It confirms
@@ -1687,8 +1690,8 @@ class Station:
         unknown) raises ``DoorNotMovedError`` naming it. Another report of the asked state
         (a parameter dump or notify) also returns, and a report of the device's other door
         is shown while the wait goes on. No report within ``timeout`` seconds (default
-        :data:`~.garage.GARAGE_CONFIRM_TIMEOUT`, the app's wait) raises
-        ``DeviceTimeoutError``. A door that reads the asked state returns it and no command
+        :data:`~.garage.GARAGE_CONFIRM_TIMEOUT`, the app's wait) raises a plain
+        ``DeviceTimeoutError``, and so does a command the device did not answer. A door that reads the asked state returns it and no command
         is sent, unless a cancelled command still moves the door (below).
 
         A door whose state is unknown raises ``DoorStateUnknownError`` unless ``operate``

@@ -2458,40 +2458,44 @@ with open and close where `motor_bound`. Each change emits
 `GarageDoorChanged(station_sn, device_sn, door, state, source)`: `source` `p2p`, `notify`,
 `cloud` (the door-state parameter or the camera's door notify) or `command`.
 
-`await station.async_open_garage_door(device_sn, door)` and `async_close_garage_door`
-send the app's door command and **confirm by the door's report**: the door reads
+`await station.async_open_garage_door(device_sn, door)` and `async_close_garage_door` send
+the app's door command and **confirm by the door's report**: the door reads
 `opening`/`closing` until the camera's next door notify for it (the camera reports no
 movement; the app shows the same between its send and the report). That report ends the
-wait, as it ends the app's, and the door reads the reported state at once: the asked
-state returns, another one (the door stopped, reversed, or reads `unknown`) raises
-`DoorNotMovedError` (`err.state`, `err.door`). A report of the camera's other door is
-shown and the wait goes on. No report within `timeout` (default `GARAGE_CONFIRM_TIMEOUT`,
-300 s, the app's wait) raises `DeviceTimeoutError` and the door reads its last reported
-state again; run the call as a task and let the events drive the entity. Each call first
-reads the station's parameters, so the door's own state decides, not the cloud's copy or a
-report from before a lost notify: a door that reads the asked state returns without a
-command, and a failed read raises with no command sent (`DeviceTimeoutError` too, when the
-station does not answer). An answer without the door's state keeps the last known one (the
-device list's copy only where it is dated after the camera's own last report). A door that
-a cancelled command still moves (below) is not read first, so it can always be reversed. To
-reverse a moving door (a close while the open still waits), cancel the running task first:
-a second command while one waits raises `DeviceBusyError`. The cancelled call sends
-nothing; once the camera took its command, the door keeps reading `opening`/`closing`
-(state and `GarageDoorChanged`) until a report of that door or of a new state, at most
-`GARAGE_CONFIRM_TIMEOUT` (300 s) after the take (then it reads its last report again, with
-a `GarageDoorChanged`, as the app's wait ends), and meanwhile the next open or close of the
-door is sent even where its last report is the asked state (a close after a cancelled open
-of a door last reported closed). "Took" means the library has processed the camera's
-receipt: a call cancelled before that, or in the same instant as the receipt arrives,
-leaves the door at its last reported state. A reversing call can end on the cancelled
-command's own report (the door notify of the open, say): it then raises `DoorNotMovedError`
-with that state while the door may still reverse, so take the error as no final state and
-let the door's next report (`GarageDoorChanged`) set the entity. A door in an `unknown`
-state raises `DoorStateUnknownError` (an `UnsupportedError`), since open and close cannot
-be told apart: pass `operate=True` for the app's operate command, which runs the motor
-whichever way it moves the door (offer it as a separate button or confirm it, never as a
-plain open). A door without a bound motor raises `UnsupportedError`, a second command while
-one waits on the camera `DeviceBusyError`, a refused command `CommandRejectedError`.
+wait, as it ends the app's, and the door reads the reported state at once: the asked state
+returns, another one (the door stopped, reversed, or reads `unknown`) raises
+`DoorNotMovedError` (`err.state`, `err.door`). A report of the camera's other door is shown
+and the wait goes on. No report within `timeout` (default `GARAGE_CONFIRM_TIMEOUT`, 300 s,
+the app's wait) raises `DeviceTimeoutError` and the door reads its last reported state
+again; run the call as a task and let the events drive the entity. Each call first reads
+the station's parameters, so the door's own state decides, not the cloud's copy or a report
+from before a lost notify: a door that reads the asked state returns without a command.
+When the read fails, no command is sent: `DoorStateReadError` (a `DeviceTimeoutError`) when
+the station does not answer it, cannot be reached or the link goes down meanwhile, any
+other connect failure (a `HandshakeError`, a cloud error of the key fetch) with its own
+error. A plain `DeviceTimeoutError` or `StationUnreachableError` can follow a command that
+went out, so catch `DoorStateReadError` first to tell the user that nothing was sent. An
+answer without the door's state keeps the last known one (the device list's copy only where
+it is dated after the camera's own last report). A door that a cancelled command still
+moves (below) is not read first, so it can always be reversed. To reverse a moving door (a
+close while the open still waits), cancel the running task first: a second command while
+one waits raises `DeviceBusyError`. The cancelled call sends nothing; once the camera took
+its command, the door keeps reading `opening`/`closing` (state and `GarageDoorChanged`)
+until a report of that door or of a new state, at most `GARAGE_CONFIRM_TIMEOUT` (300 s)
+after the take (then it reads its last report again, with a `GarageDoorChanged`, as the
+app's wait ends), and meanwhile the next open or close of the door is sent even where its
+last report is the asked state (a close after a cancelled open of a door last reported
+closed). "Took" means the library has processed the camera's receipt: a call cancelled
+before that, or in the same instant as the receipt arrives, leaves the door at its last
+reported state. A reversing call can end on the cancelled command's own report (the door
+notify of the open, say): it then raises `DoorNotMovedError` with that state while the door
+may still reverse, so take the error as no final state and let the door's next report
+(`GarageDoorChanged`) set the entity. A door in an `unknown` state raises
+`DoorStateUnknownError` (an `UnsupportedError`), since open and close cannot be told apart:
+pass `operate=True` for the app's operate command, which runs the motor whichever way it
+moves the door (offer it as a separate button or confirm it, never as a plain open). A door
+without a bound motor raises `UnsupportedError`, a second command while one waits on the
+camera `DeviceBusyError`, a refused command `CommandRejectedError`.
 
 ### MiniBase Chimes
 
@@ -4500,6 +4504,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `ManagedAlarmEndedError` (`reason`) | the managed alarm ended before its first start was taken: `stopped` (a stop of the device, its stop sent), `duration` (the duration ran out during that start) or `closed` (the station closed); none runs and no `ManagedAlarmChanged` came. Leave the entity off; not an error for the user who pressed stop |
 | `CaptureStoppedError` | a live capture's `stop` was set before its first keyframe: nothing was recorded, nothing to store. Not an error for the user who pressed stop |
 | `ConfigChangedError` (`config`, `expected`) | a write's `expect_revision` is stale: the station's configuration changed elsewhere and nothing was sent. Show `err.config` and let the user redo the edit; not an outage |
+| `DoorStateReadError` (a `DeviceTimeoutError`) | the read of a garage door's state before an open or close failed (no answer, station unreachable, link lost); no command was sent. `raise HomeAssistantError` saying so; the door keeps its last reported state. Catch it before `DeviceTimeoutError`, which can follow a sent command |
 | `DoorStateUnknownError` (an `UnsupportedError`) | a garage door's state is unknown, so open and close were refused; nothing was sent. `raise HomeAssistantError` and offer the operate action (`operate=True`) separately |
 | `DoorNotMovedError` (a `CommandNotAppliedError`; `door`, `state`) | the camera took a garage-door command, but the door's report says `state` (closed after an open, open after a close, or unknown): blocked or reversed. The door's entity already shows `state`; `raise HomeAssistantError` naming it, never retry on its own. Catch it before `CommandNotAppliedError` |
 | `ChimeLimitError` (an `UnsupportedError`; `limit`) | `async_set_chime_enabled`: the doorbell already has `limit` chimes switched on, as the eufy app blocks it; nothing was written (the list was only read). `raise ServiceValidationError` ("the doorbell takes at most `limit` chimes switched on") and leave the switch off |
