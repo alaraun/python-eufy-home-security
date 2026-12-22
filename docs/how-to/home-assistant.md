@@ -2540,6 +2540,12 @@ image.
   `RecordNotFoundError` when a later detection's still replaced it or there is no dated
   still (give up). On a T8170 the still was named 2 s after the
   trigger and the call took 2.5 s (one sample).
+- **A standalone camera's database is not ready:** a `THUMBNAIL` request
+  through `async_camera_image`, or through `async_event_thumbnail` without a
+  bound still path, retries the event-count query for up to 15 s by default
+  (or the supplied event thumbnail timeout). If no rows arrive, it raises
+  `DeviceTimeoutError` rather than reporting that there is no still. Other
+  commands to that camera wait while the query is in progress.
 - **A standalone camera's HD image:** a woken T8170 climbs 1280×720 → 1920×1080 →
   2880×1616 over about 8.5 s, so a plain `LIVE` image is its first rung (1280×720 in
   5.2 s). `async_event_image(event, LIVE, full_resolution=True)` (also on
@@ -3067,13 +3073,16 @@ that does not keeps the cut.
   returns a tuple of frozen `DeviceEventSummary` objects in one successful query
   (10013), rather than querying each camera. Each has `device_sn` (None for an
   unnamed item), optional `sensor_id`, `event_count` and `newest_still` (a station
-  media path or None). Counts cover all retained history rows, including station
+  media path or None). A device can have a separate item per `sensor_id`; the
+  existing single-device `async_event_summary` returns its first item.
+  Counts cover all retained history rows, including station
   and sensor events and rows without video, not just playable recordings or new
   events. Deletion and retention rotation are unverified; unchanged counts and
-  still paths do not establish unchanged history. An empty database reply is
-  retried until the timeout (`DeviceTimeoutError`); a rejected request raises a
-  typed command error, including code -1008 if storage was removed. Do not treat
-  an omitted device, timeout or rejection as zero retained rows.
+  still paths do not establish unchanged history. A reply without rows is
+  retried until the timeout (`DeviceTimeoutError`); a missing or null item count
+  is read as zero. A rejected request raises a typed command error, including
+  code -1008 if storage was removed **[declared: app]**. Do not treat an
+  omitted device, timeout or rejection as zero retained rows.
 - `await station.async_list_recordings(device_sn=None, *, days=2, since=None,
   limit=None, before=None, until=None, timeout=None)`: the history rows with a
   recording, newest first, of one camera or of every camera paired here; one history

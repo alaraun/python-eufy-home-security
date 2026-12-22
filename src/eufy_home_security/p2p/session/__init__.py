@@ -523,14 +523,20 @@ class EventSummary:
 
 @dataclass(frozen=True, slots=True)
 class DeviceEventSummary:
-    """One item of a station's event-count reply (10013)."""
+    """One item of a station's event-count reply (10013).
+
+    A device can have a separate item for each sensor_id.
+    """
 
     device_sn: str | None
     """None when the device is unnamed in the reply (seen on a standalone T8170)."""
     sensor_id: int | str | None
     """The item's sensor identifier, when present."""
     event_count: int
-    """The device's retained history rows of every kind, not a count of new events."""
+    """The item's retained history rows of every kind, not a count of new events.
+
+    A missing or null count is read as zero.
+    """
     newest_still: str | None
     """The station media path (``crop_hb3_path``), or None when not reported."""
 
@@ -2606,6 +2612,7 @@ class StationSession:
     ) -> EventSummary:
         """One device's count and newest still from :meth:`async_event_summaries`.
 
+        Returns the device's first item when it has several sensor identifiers.
         A device not named in a non-empty successful reply keeps the legacy
         zero-count, no-still result. A standalone T8170 sometimes answers with
         just one unnamed item: its summary is returned for the requested device.
@@ -2628,10 +2635,11 @@ class StationSession:
         counter; how counts follow deletion and retention rotation is unverified.
         A standalone T8170 may answer this query where it ignores a history list.
 
-        No reply or an empty data list means the database has not answered yet.
-        Resend every :data:`EVENT_COUNT_RESEND` seconds until a non-empty reply
-        arrives or raise :class:`DeviceTimeoutError`. A non-zero result raises
-        the typed command error; -1008 means the storage was removed.
+        No reply or a reply without rows is retried every
+        :data:`EVENT_COUNT_RESEND` seconds until a non-empty reply arrives or
+        raises :class:`DeviceTimeoutError`. A missing or null item count is
+        read as zero. A non-zero result raises the typed command error;
+        -1008 means the storage was removed (declared by the app).
         """
         timeout = _or(timeout, HISTORY_QUERY_TIMEOUT)
         await self.async_connect()
@@ -2648,18 +2656,16 @@ class StationSession:
                 raise _rejection(CMD_DATABASE, code, message)
             if "mIntRet" in obj and code is None:
                 raise ProtocolError("event count reply has an invalid return code")
-            data = obj.get("data")
-            if not isinstance(data, list):
-                raise ProtocolError("event count reply does not contain a data list")
-            if not data:
-                return None
+            rows = decode_database_rows(obj)
+            if not rows:
+                return None  # no rows in any form: the database is not ready
             items: list[DeviceEventSummary] = []
-            for item in data:
-                if not isinstance(item, Mapping) or not isinstance(
-                    info := item.get("payload"), Mapping
-                ):
+            for item in rows:
+                info = item.get("payload")
+                if not isinstance(info, Mapping):
                     raise ProtocolError("event count reply contains an invalid item")
-                count = json_int(info.get("event_count"))
+                raw_count = info.get("event_count")
+                count = 0 if raw_count is None else json_int(raw_count)
                 if count is None or count < 0:
                     raise ProtocolError("event count reply contains an invalid event_count")
                 serial = item.get("device_sn")

@@ -633,9 +633,11 @@ Names for every id: `src/eufy_home_security/devices/command_types.py`.
   retention rotation are unverified. `StationSession.async_event_summaries`
   and `Station.async_event_summaries` return every item, with an empty still path
   read as None. The existing single-device summary uses the same parser.
-  An empty `data` list is not a zero count: the database is not ready, so the
-  query is resent within its timeout. Non-zero codes raise the typed command
-  error; `-1008` means the storage was removed. On a standalone T8170 this command
+  A reply without rows (`data` empty, null or missing) is not a zero count: the
+  database is not ready **[declared: app]**, so the query is resent within its
+  timeout. An item without `event_count` counts 0 **[declared: app]**. Non-zero codes
+  raise the typed command error; `-1008` means the storage was removed
+  **[declared: app]**. On a standalone T8170 this command
   can answer even when the history list does not.
 - **History list (verb `10011`), as the app sends it:** no `device_info`,
   `mChannel` 255, `start_date` = the day, `end_date` = the next day, `count` 30 for the

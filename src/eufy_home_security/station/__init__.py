@@ -4024,6 +4024,10 @@ class Station:
         event's; :class:`~..exceptions.StillNotWrittenError` when it is older (not
         written yet: retry once, later), :class:`~..exceptions.RecordNotFoundError` when
         it is newer (a later detection replaced it).
+        While the database is not ready, the event-count query is retried
+        until ``timeout`` (15 seconds by default), then raises
+        :class:`~..exceptions.DeviceTimeoutError`. Other commands to that
+        camera wait while the query is in progress.
         """
         self._require_own_event(event)
         if self.session.standalone and event.thumb_path is None:
@@ -4168,6 +4172,11 @@ class Station:
         ``keyframe_number`` selects the 1-based recording keyframe for
         ``TRIGGER_FRAME`` only; the default is the original first keyframe. Values
         other than 1 with ``LIVE`` or ``THUMBNAIL`` raise :class:`ValueError`.
+
+        A standalone camera's ``THUMBNAIL`` uses its event-count query. While
+        the database is not ready, the query is retried for up to 15 seconds,
+        then raises :class:`~..exceptions.DeviceTimeoutError`. Other commands
+        to that camera wait while the query is in progress.
 
         ``wait`` applies to ``LIVE`` only (see :meth:`async_snapshot`): past the session
         budget it waits up to the first-frame timeout for a stream to end (the default),
@@ -5155,8 +5164,9 @@ class Station:
     ) -> tuple[DeviceEventSummary, ...]:
         """Every device's retained-history count and newest still, in one query (10013).
 
-        Includes non-video rows. An empty database reply is retried, not read as
-        zero counts. See :meth:`~..p2p.session.StationSession.async_event_summaries`.
+        Includes non-video rows and separate items per sensor identifier.
+        A reply without rows is retried, not read as zero counts.
+        See :meth:`~..p2p.session.StationSession.async_event_summaries`.
         """
         return await self.session.async_event_summaries(timeout=timeout)
 

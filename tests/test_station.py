@@ -219,6 +219,16 @@ async def test_station_event_summaries(station: Station, fake: FakeStation) -> N
     assert fake.event_count_queries == 1
 
 
+async def test_station_event_summaries_review_forwards_timeout(
+    station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.event_count_ignored = 100
+    monkeypatch.setattr(session_module, "EVENT_COUNT_RESEND", 0.2)
+    monkeypatch.setattr(session_module, "HISTORY_QUERY_TIMEOUT", 1.0)
+    with pytest.raises(DeviceTimeoutError, match=r"^no event count answer within 0\.5s$"):
+        await station.async_event_summaries(timeout=0.5)
+
+
 async def test_update_builds_a_snapshot(station: Station, monkeypatch: pytest.MonkeyPatch) -> None:
     assert station.channels == {0}
     await station.session.async_connect()
