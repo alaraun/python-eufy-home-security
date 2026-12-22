@@ -31,6 +31,7 @@ from eufy_home_security.events import (
     EventSource,
     GarageDoorChanged,
     GuardModeChanged,
+    LockBatteryChanged,
     LockStateChanged,
     ManagedAlarmChanged,
     ManagedAlarmEnd,
@@ -982,6 +983,28 @@ def test_lock_and_garage_door_changes_render_and_serialise() -> None:
         "unlocked",
         259,
     )
+
+
+def test_a_lock_battery_change_renders_and_serialises() -> None:
+    event = LockBatteryChanged(
+        device_sn=SYNTHETIC.camera_sn, level=62, source=LockStateSource.LOCK, observed_at=1.0
+    )
+    line = render.render_event(event, now=NOW, show_serials=False)
+    assert line.endswith("lock battery: 62% (lock)")
+    data = json.loads(json.dumps(render.event_json(event)))
+    assert (data["type"], data["level"], data["source"]) == ("LockBatteryChanged", 62, "lock")
+
+
+def test_the_devices_listing_shows_the_battery_level_of_a_lock() -> None:
+    devices = [
+        CloudDevice(device_sn="T85D0P2000000001", device_type=202, name="Door", region="eu"),
+        CloudDevice(device_sn=SYNTHETIC.camera_sn, device_type=19, name="Front", region="eu"),
+    ]
+    text = render.render_devices(devices, show_serials=False, batteries={devices[0].device_sn: 62})
+    header, door, front = text.splitlines()
+    assert header.split()[-1] == "BATTERY"
+    assert door.split()[-1] == "62%"
+    assert front.split()[-1] == "eu"
 
 
 def test_alarm_delay_changed_renders_and_serialises() -> None:

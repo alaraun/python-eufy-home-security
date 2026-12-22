@@ -87,6 +87,7 @@ from ..devices.model_settings import (
     battery_reads,
     body_with_account,
     declares_battery,
+    has_battery_level,
     json_frame_text,
     load_device_data,
     mode_table_settings,
@@ -515,7 +516,8 @@ class SubDeviceState:
     name: str | None
     battery: int | None
     """Battery level in %, from the parameters the model's settings file names (1101
-    when it names none, see :func:`~..devices.model_settings.battery_level`); None
+    when it names none; 6001 first for a lock without a camera that is its own station,
+    see :func:`~..devices.model_settings.battery_level`); None
     when the block reports none of them or a value the model reads as no level, and for
     a model whose settings, bundled or listed, declare no level
     (:meth:`Station.has_battery` False: a siren, a keypad, a mains-powered camera,
@@ -1734,10 +1736,7 @@ class Station:
             # Lazy: an uncatalogued serial returns None before settings_for can raise.
             yield from self.settings_for(serial)
 
-        declared = declares_battery(serial, settings())
-        if declared is True:
-            return bool(battery_reads(self._product_code(serial)))
-        return declared
+        return has_battery_level(serial, self._product_code(serial), settings())
 
     def battery_voltage_support(self, device_sn: str) -> Evidence:
         """How :attr:`SubDeviceState.battery_voltage` of ``device_sn`` is known: the
@@ -1765,7 +1764,9 @@ class Station:
             return battery_reads(None)
         if declares_battery(serial, self._settings_of(serial)) is False:
             return ()
-        return battery_reads(self._product_code(serial))
+        return battery_reads(
+            self._product_code(serial), standalone=serial == self.serial and self.is_standalone
+        )
 
     def _settings_of(self, serial: str) -> tuple[Setting, ...]:
         """:meth:`settings_for` of ``serial``, paired or not (a dump can name a device

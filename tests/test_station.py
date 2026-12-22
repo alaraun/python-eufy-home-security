@@ -60,6 +60,7 @@ from eufy_home_security.devices.model_settings import (
     PARENTLESS_ONLY,
     SdStatusGroups,
     SettingMeaning,
+    battery_reads,
     bundled_codes,
     mode_table_settings,
     settings_of,
@@ -1985,6 +1986,19 @@ def test_settings_for_lists_the_model_then_the_mode_tables() -> None:
     standalone = _standalone_t8170()
     assert {s.key for s in standalone.settings_for()} == set(settings_of("T8170"))
     assert standalone.settings_for(_T8170_SN) == standalone.settings_for()
+
+
+@pytest.mark.parametrize("parent", [None, SYNTHETIC.station_sn])
+def test_a_paired_lock_reads_its_battery_as_its_model_does(parent: str | None) -> None:
+    """A lock behind a station does not report its level in 6001, also when the station
+    names itself as its own parent."""
+    lock = dataclasses.replace(
+        CAMERA, device_sn="T8520P2000000005", station_sn=SYNTHETIC.station_sn, channel=2
+    )
+    hub = _hub_with(lock)
+    hub.device = dataclasses.replace(hub.device, station_sn=parent)
+    assert hub.is_standalone is (parent is not None)
+    assert hub._battery_reads(lock.device_sn) == battery_reads("T8520")
 
 
 def test_has_battery_follows_the_models_thing_description() -> None:

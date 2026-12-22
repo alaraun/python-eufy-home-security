@@ -20,9 +20,21 @@ import pytest
 from eufy_home_security import MqttConnectionChanged
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.lock_routes import LockForm
-from eufy_home_security.devices.locks import LockReading, LockState, LockStateSource
+from eufy_home_security.devices.locks import (
+    LockBattery,
+    LockReading,
+    LockState,
+    LockStateSource,
+)
 from eufy_home_security.devices.types import MODELS
-from eufy_home_security.events import Event, EventBus, EventSource, LockStateChanged, SecurityEvent
+from eufy_home_security.events import (
+    Event,
+    EventBus,
+    EventSource,
+    LockBatteryChanged,
+    LockStateChanged,
+    SecurityEvent,
+)
 from eufy_home_security.exceptions import (
     CommandRejectedError,
     CommunicationError,
@@ -145,6 +157,49 @@ async def test_an_mqtt_lock_command_names_the_accounts_nickname(
     finally:
         await account.async_stop()
     assert wifi_lock.names == [sender]
+
+
+async def test_the_locks_status_report_gives_its_battery_level(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    account = await _served(rig)
+    events = _events(rig)
+
+    def levels() -> list[int]:
+        return [e.level for e in events if isinstance(e, LockBatteryChanged)]
+
+    try:
+        assert rig.eufy.lock_battery(LOCK_SN) is None
+        wifi_lock.battery = 64
+        await wifi_lock.async_report(4)
+        await until(lambda: levels() == [64])
+        assert rig.eufy.lock_battery(LOCK_SN) == LockBattery(level=64, source=LockStateSource.LOCK)
+        wifi_lock.battery = 63
+        assert await rig.eufy.async_unlock(LOCK_SN) is LockState.UNLOCKED
+        await until(lambda: levels() == [64, 63])
+        wifi_lock.battery = 0
+        await wifi_lock.async_report(4)
+        await until(lambda: rig.eufy.lock_state(LOCK_SN) == _reading(LockState.LOCKED, "4"))
+        assert levels() == [64, 63]
+    finally:
+        await account.async_stop()
+
+
+async def test_a_refusing_status_report_names_no_battery_level(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    account = await _served(rig)
+    wifi_lock.status_code = 5
+    try:
+        with pytest.raises(CommandRejectedError):
+            await rig.eufy.async_lock(LOCK_SN)
+        assert rig.eufy.lock_battery(LOCK_SN) is None
+    finally:
+        await account.async_stop()
+
+
+def _reading(state: LockState, raw: str) -> LockReading:
+    return LockReading(state=state, source=LockStateSource.LOCK, raw=raw)
 
 
 # The app's lock message for LOCK_SN, key user OWNER, nickname "Synthetic Nick", short id
@@ -1536,12 +1591,16 @@ async def test_each_report_taken_emits_one_event_and_sets_the_public_reading(
     none."""
     account = await _served(rig)
     events = _events(rig)
+
+    def states() -> int:
+        return sum(isinstance(e, LockStateChanged) for e in events)
+
     try:
         await wifi_lock.async_report(4)
-        await until(lambda: len(events) == 1)
+        await until(lambda: states() == 1)
         first = rig.eufy.lock_state(LOCK_SN)
         await wifi_lock.async_report(4)
-        await until(lambda: len(events) == 2)
+        await until(lambda: states() == 2)
         again = rig.eufy.lock_state(LOCK_SN)
         rig.eufy._deliver(_push(258, int(time.time() * 1000) - 60_000))  # older: dropped
     finally:

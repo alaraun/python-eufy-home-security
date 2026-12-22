@@ -15,11 +15,13 @@ from eufy_home_security.devices.battery_voltage import battery_voltage_scale
 from eufy_home_security.devices.model_settings import (
     BATTERY_PROPERTY,
     DEFAULT_BATTERY_READS,
+    LOCK_BATTERY_READ,
     BatteryRead,
     battery_level,
     battery_reads,
     bundled_codes,
 )
+from eufy_home_security.devices.types import DeviceKind, model_for_serial
 from eufy_home_security.exceptions import ModelDataError
 
 GOOD_ENTRY = {"access": "ro", "kind": "bool", "read": None, "section": "other", "role": "status"}
@@ -150,6 +152,42 @@ def test_bundled_models_read_their_battery_as_their_file_says(
     code: str, params: dict[int, str], level: int | None
 ) -> None:
     assert battery_level(code, params) == level
+
+
+@pytest.mark.parametrize(
+    ("code", "params", "level"),
+    [
+        ("T8520", {6001: "55"}, 55),
+        ("t8520", {6001: "55"}, 55),
+        ("T8520", {1101: "30", 6001: "55"}, 55),  # the lock page's parameter first
+        ("T8520", {1101: "30"}, 30),  # the model's own read where the lock reports no other
+        ("T8520", {1101: "30", 6001: "0"}, None),  # reported, and no level
+        ("T8520", {6001: "255"}, None),
+        ("T8520", {6001: "-1"}, None),
+        ("T8503", {1101: "30", 6001: "55"}, 55),
+        ("T85P1", {1101: "255"}, None),  # the model's own read keeps its levels
+        ("T8530", {1101: "30", 6001: "55"}, 30),  # a video lock
+        ("T8530", {6001: "55"}, None),
+        ("T8170", {6001: "55"}, None),  # a camera
+        ("T9ZZ9", {6001: "55"}, None),
+    ],
+)
+def test_a_lock_on_its_own_reads_its_own_battery_parameter_first(
+    code: str, params: dict[int, str], level: int | None
+) -> None:
+    assert battery_level(code, params, standalone=True) == level
+
+
+@pytest.mark.parametrize("code", bundled_codes())
+def test_only_a_lock_without_a_camera_reads_another_parameter_on_its_own(code: str) -> None:
+    model = model_for_serial(code)
+    assert model is not None
+    paired, alone = battery_reads(code), battery_reads(code, standalone=True)
+    if model.kind is DeviceKind.LOCK and not model.has_camera:
+        assert alone == (LOCK_BATTERY_READ, *(r for r in paired if r.param != 6001))
+        assert len(alone) == 2
+    else:
+        assert alone == paired
 
 
 @pytest.mark.parametrize(

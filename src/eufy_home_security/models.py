@@ -181,6 +181,9 @@ class ValueSource(StrEnum):
 # Names follow the app's CommandType enum; the guard-mode id lives with the dump
 # model (``p2p.params.GUARD_MODE_PARAM``).
 PARAM_BATTERY = 1101
+PARAM_LOCK_BATTERY = 6001
+"""The battery level of a lock on its own, which the eufy app also writes each level of the
+lock's status report to."""
 PARAM_DEV_STATUS = 1131
 """The sub-device's own online flag, which the eufy app names ``GET_DEV_STATUS``: ``1``
 online, ``0`` offline, and anything above ``1`` offline with a reason code the app

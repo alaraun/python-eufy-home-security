@@ -1577,7 +1577,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
     for the motion sensor; `wifi_rssi` / `sub1g_rssi` if you need both), `firmware`.
     `battery` is None for a model whose thing description declares no `battery_value`
     (a siren, a keypad, most stations, a mains-powered camera): the eufy app shows no
-    level for it, at most its low-battery flag.
+    level for it, at most its low-battery flag. A lock without a camera that is its own
+    station reports it in another parameter than one behind a station
+    ([locks.md](../protocol/locks.md#battery-level)); `battery` covers both.
   - `SubDeviceState.kind` (`DeviceKind`) picks the platforms for a device.
   - `pir_event_ms` is the time of the sensor's last PIR event: fine for a "last motion"
     timestamp sensor, never for availability or "last seen". A quiet, healthy sensor
@@ -2354,6 +2356,24 @@ written by an older version keeps no state for the lock: `lock_state` is None un
 fetch. A lock that is its own station takes its MQTT status reports into its station's
 reading.
 
+**Battery of a lock no station serves** (declared, eufy app; not checked on hardware). Such a
+lock has no `SubDeviceState`, so the client keeps its level: `eufy.lock_battery(device_sn)`
+gives a `LockBattery(level, source, observed_at)`, or None while the lock reported no level.
+`level` is in %; `source` is `cloud` (the device list's copy, dated by the cloud's upload time
+or None) or `lock` (the level the lock's MQTT status report names, dated by its arrival). A
+report is always taken; a list copy is taken unless it is undated or dated before the
+reading. A silent lock keeps its last level. Each changed level, the first included, emits
+`LockBatteryChanged(device_sn, level, source, station_sn, observed_at)` with `station_sn`
+None; a repeated one emits nothing. The cached device list keeps the last level, so a warm
+start reads it at once (`source` `cloud`). A cache written by an older version keeps none
+until the fetch at start. Nothing is polled and no lock is woken for it.
+
+Build a battery sensor for each `mqtt` row of `eufy.unserved_devices` (below) where
+`eufy.has_battery(device_sn)` is not False: the rule of `station.has_battery`, for every
+listed device, whichever station serves it. `lock_battery` is None for a lock a built station
+serves (read `SubDeviceState.battery` there) and for one another account serves;
+`UnsupportedError` for a device not listed.
+
 A lock that is its own station (a T8530, T8531, T8532, T85M0, T85M1 or T85V0 without a
 HomeBase, for example) is reached on demand (`station.connects_on_demand`), as a battery
 camera is: no session is held, `station.async_update()` does not wake it once it has a
@@ -2385,7 +2405,7 @@ it or a skipped lock station it leaves out included), then `mqtt`, then `remote`
 | `served_by` | the device | entities from this entry |
 |---|---|---|
 | `other_account` | another account of the process serves it: it is a lock the `mqtt` row would take, paired to no station this entry's account holds, whose claim another account holds, with the station it is paired to or by itself (below); or any other device whose station (or itself) is in `eufy.stations_served_elsewhere` | none: that account's entry builds them. This client keeps no lock state for such a lock (`eufy.lock_state` None, no `LockStateChanged`), drops its pushes and refuses its commands with `ServedByOtherAccountError` |
-| `mqtt` | a lock (graded `Capability.LOCK`) the MQTT selection serves ([protocol/mqtt.md](../protocol/mqtt.md#which-devices)) that is not in `skipped_devices`: a Wi-Fi lock without a P2P id, or one paired to a station that is not on the list, that another account holds without listing the lock (below), that the library does not build (WebRTC only without the WebRTC link, a P2P id that does not parse) or that is included as remote, or a lock that is itself a station included as remote; also a lock of the MQTT route that is its own station in `skipped_devices` as `rtc_unavailable`, `webrtc_only` or `bad_did` (a T8532 or T85M1 on its own from firmware 2.0.0.0 without the WebRTC link, say) that the inclusion does not leave out: the eufy app locks it without a station link | a `lock` entity on its own device (no station of this entry to link to), state from `eufy.lock_state` and `LockStateChanged` (`station_sn` None), lock and unlock per `eufy.lock_control`; a command needs `eufy.use_mqtt(account)` with a running `EufyMqttAccount` (the `mqtt` extra), else it raises `MqttAccountRequiredError` |
+| `mqtt` | a lock (graded `Capability.LOCK`) the MQTT selection serves ([protocol/mqtt.md](../protocol/mqtt.md#which-devices)) that is not in `skipped_devices`: a Wi-Fi lock without a P2P id, or one paired to a station that is not on the list, that another account holds without listing the lock (below), that the library does not build (WebRTC only without the WebRTC link, a P2P id that does not parse) or that is included as remote, or a lock that is itself a station included as remote; also a lock of the MQTT route that is its own station in `skipped_devices` as `rtc_unavailable`, `webrtc_only` or `bad_did` (a T8532 or T85M1 on its own from firmware 2.0.0.0 without the WebRTC link, say) that the inclusion does not leave out: the eufy app locks it without a station link | a `lock` entity on its own device (no station of this entry to link to), state from `eufy.lock_state` and `LockStateChanged` (`station_sn` None), a battery sensor from `eufy.lock_battery` and `LockBatteryChanged`, lock and unlock per `eufy.lock_control`; a command needs `eufy.use_mqtt(account)` with a running `EufyMqttAccount` (the `mqtt` extra), else it raises `MqttAccountRequiredError` |
 | `remote` | its station (or itself) is included as remote (`eufy.remote_stations`) and it is no lock the `mqtt` row takes | as for the remote station's devices: cloud pushes only |
 | `none` | nothing: any other device in `skipped_devices` (an MQTT device that is no lock, a chime, among them), or a station left out by the inclusion and its devices, or a skipped lock station of the `mqtt` row the inclusion leaves out | none. This client keeps no lock state for a lock paired to a station left out (`eufy.lock_state` None), and `eufy.lock_control` says it is not writable, so its commands raise `UnsupportedError` |
 

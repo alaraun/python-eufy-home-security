@@ -38,7 +38,7 @@ from typing import Any, Final, cast
 
 from .._logging import redact_serial
 from ..exceptions import ModelDataError, UnsupportedError
-from ..models import PARAM_BATTERY
+from ..models import PARAM_BATTERY, PARAM_LOCK_BATTERY
 from ..p2p._json import json_int, parse_json
 from ..p2p.mode_actions import ACTION_FLAGS
 from .app_models import APP_PERIOD_PING
@@ -62,13 +62,20 @@ from .settings import (
     SettingUnit,
 )
 from .timezones import TIMEZONE_DOMAIN, decode_zone, encode_zone, time_zones, zone_ids
-from .types import DeviceKind, connects_on_demand, model_for_serial, serial_product_code
+from .types import (
+    SMART_LOCK_CATEGORY,
+    DeviceKind,
+    connects_on_demand,
+    model_for_serial,
+    serial_product_code,
+)
 
 __all__ = [
     "BINARY_MEANINGS",
     "CHIME_SETTING",
     "DEFAULT_BATTERY_READS",
     "IDENTIFIER",
+    "LOCK_BATTERY_READ",
     "OBJECT_SLOT",
     "PARENTLESS_ONLY",
     "BatteryRead",
@@ -96,6 +103,7 @@ __all__ = [
     "declares_motion_test",
     "decode_object",
     "derived_form",
+    "has_battery_level",
     "json_frame_text",
     "keepalive_window",
     "load_device_data",
@@ -1697,6 +1705,15 @@ def declares_battery(serial: str, settings: Iterable[Setting]) -> bool | None:
     return (BATTERY_PROPERTY in keys) if keys else None
 
 
+def has_battery_level(
+    serial: str, product_code: str | None, settings: Iterable[Setting]
+) -> bool | None:
+    """:func:`declares_battery`, False also for a model whose declared level is a voltage
+    (:func:`battery_reads` ``()``)."""
+    declared = declares_battery(serial, settings)
+    return bool(battery_reads(product_code)) if declared is True else declared
+
+
 def reached_on_demand(serial: str, product_code: str | None) -> bool:
     """Whether the client reaches the station ``serial`` (model ``product_code``) only on
     demand, never over a held session, whether its link is P2P or WebRTC: it is on the eufy
@@ -1855,25 +1872,39 @@ class BatteryRead:
     def first_level(reads: Iterable[BatteryRead], params: Mapping[int, str | None]) -> int | None:
         """The level of the first of ``reads`` that ``params`` report; None when they
         report none of them, or the first reported is no level."""
-        for read in reads:
-            raw = params.get(read.param)
-            if raw is not None:
-                return read.level(raw)
-        return None
+        read = BatteryRead.first_reported(reads, params)
+        raw = None if read is None else params[read.param]
+        return None if read is None or raw is None else read.level(raw)
+
+    @staticmethod
+    def first_reported(
+        reads: Iterable[BatteryRead], params: Mapping[int, str | None]
+    ) -> BatteryRead | None:
+        """The first of ``reads`` that ``params`` report, whatever it reads as."""
+        return next((read for read in reads if params.get(read.param) is not None), None)
 
 
 DEFAULT_BATTERY_READS: Final = (BatteryRead(PARAM_BATTERY),)
 """The battery read of a model without a file, or whose file declares a level and names
 no read: param 1101 as reported."""
 
+LOCK_BATTERY_READ: Final = BatteryRead(
+    PARAM_LOCK_BATTERY, MappingProxyType({"0": None, "255": None})
+)
+"""The battery read of a lock on its own, 0 and 255 being no level **[declared]**."""
 
-def battery_reads(product_code: str | None) -> tuple[BatteryRead, ...]:
+
+def battery_reads(product_code: str | None, *, standalone: bool = False) -> tuple[BatteryRead, ...]:
     """The parameters a device of ``product_code`` reports its battery level in, first
     one first: ``()`` when its file declares no :data:`BATTERY_PROPERTY` (no level, as
     the eufy app shows none), else the file's ``battery``; :data:`DEFAULT_BATTERY_READS`
     without a code, a file or a ``battery`` in it. Reads like :func:`settings_of` (same
     memo) and raises like it. Parameters with a reported voltage
     conversion are excluded from percentage reads.
+
+    ``standalone``: the device is paired to no station. A lock without a camera then reads
+    :data:`LOCK_BATTERY_READ` first, as the eufy app's lock page does; its file's reads
+    after it are the library's fallback for a lock that reports no such parameter.
     """
     if product_code is None or not _PRODUCT_CODE.fullmatch(product_code):
         return DEFAULT_BATTERY_READS
@@ -1885,16 +1916,26 @@ def battery_reads(product_code: str | None) -> tuple[BatteryRead, ...]:
     reads = model.battery or DEFAULT_BATTERY_READS
     scale = battery_voltage_scale(product_code)
     if scale is not None:
-        return tuple(read for read in reads if read.param != scale.param)
+        reads = tuple(read for read in reads if read.param != scale.param)
+    if standalone and _is_smart_lock(product_code):
+        others = (read for read in reads if read.param != LOCK_BATTERY_READ.param)
+        return (LOCK_BATTERY_READ, *others)
     return reads
 
 
-def battery_level(product_code: str | None, params: Mapping[int, str | None]) -> int | None:
+def _is_smart_lock(product_code: str) -> bool:
+    model = model_for_serial(product_code)
+    return model is not None and SMART_LOCK_CATEGORY in model.categories
+
+
+def battery_level(
+    product_code: str | None, params: Mapping[int, str | None], *, standalone: bool = False
+) -> int | None:
     """The battery level of a device of ``product_code`` from its reported ``params``,
     as the eufy app reads it: the first of :func:`battery_reads` the device reports,
     through its levels. None when it reports none, or no level, and for a model whose
     file declares no :data:`BATTERY_PROPERTY`."""
-    return BatteryRead.first_level(battery_reads(product_code), params)
+    return BatteryRead.first_level(battery_reads(product_code, standalone=standalone), params)
 
 
 class SdStatusSource(StrEnum):

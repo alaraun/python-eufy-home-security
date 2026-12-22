@@ -135,6 +135,22 @@ class LockReading:
     observed_at: float | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LockBattery:
+    """The battery level of a lock no station of the client serves
+    (:meth:`~..client.EufySecurity.lock_battery`), in %.
+
+    ``source`` is :attr:`LockStateSource.LOCK` for the level in the lock's own status report,
+    :attr:`LockStateSource.CLOUD` for the device list's copy. ``observed_at`` is the epoch
+    time in seconds it dates from: the report's arrival, or the cloud's upload time of the
+    copy (None without one). It takes no part in equality.
+    """
+
+    level: int
+    source: LockStateSource
+    observed_at: float | None = field(default=None, compare=False)
+
+
 _DECLARED: Final = Evidence(
     Support.DECLARED,
     "declared (eufy app): the model's smart_lock_onoff_status read and the lock card's "

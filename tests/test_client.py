@@ -4966,6 +4966,35 @@ async def test_a_standalone_battery_lock_keeps_its_state_without_a_session() -> 
 
 
 @pytest.mark.parametrize(
+    ("sn", "params", "level"),
+    [
+        ("T8520P0000000000", {6001: "55"}, 55),
+        ("T8520P0000000000", {1101: "30", 6001: "55"}, 55),
+        ("T8520P0000000000", {1101: "30"}, 30),
+        ("T8530P0000000000", {1101: "30", 6001: "55"}, 30),  # a video lock
+    ],
+)
+async def test_a_lock_that_is_its_own_station_reads_its_battery_from_the_device_list(
+    sn: str, params: dict[int, str], level: int
+) -> None:
+    """A lock without a camera reports its level in 6001 on its own; the device list's
+    copy gives it without a session."""
+    listed = [
+        {"param_type": pid, "param_value": value, "update_time": 1600000000.0}
+        for pid, value in {6000: "4", **params}.items()
+    ]
+    async with aiohttp.ClientSession() as http:
+        eufy = account(http, FakeCloud(devices=[standalone_device(sn, params=listed)]))
+        (station,) = await eufy.async_discover()
+        try:
+            assert station.has_battery() is True
+            assert station.state is not None
+            assert station.state.devices[0].battery == level
+        finally:
+            await eufy.async_close()
+
+
+@pytest.mark.parametrize(
     ("sn", "on_demand", "battery"),
     [
         ("T8170P0000000000", True, True),  # on the app's list

@@ -16,17 +16,19 @@ from ..devices.capabilities import Capability, profile_for_serial
 from ..devices.locks import (
     PUSH_STATES,
     STATE_CODES,
+    LockBattery,
     LockReading,
     LockState,
     LockStateSource,
     state_of_code,
 )
-from ..devices.model_settings import lock_state_read
+from ..devices.model_settings import BatteryRead, battery_reads, lock_state_read
 from ..devices.support import Support
 from ..events import (
     GUARD_PUSH_MAX_AGE_SECONDS,
     GUARD_REPORT_SLACK_SECONDS,
     EventBus,
+    LockBatteryChanged,
     LockStateChanged,
     ParamChanged,
     SecurityEvent,
@@ -503,6 +505,10 @@ class LockStates:
             ),
         )
 
+    def on_battery(self, device_sn: str, level: int) -> None:
+        """Take the battery level of the lock's own status report (0: it named none). A
+        station's lock reports its level in the station's parameters; nothing is kept here."""
+
     def on_already(self, device_sn: str, state: LockState, *, broker: bool = False) -> None:
         """Take the lock's answer that it already is in ``state`` as its own report."""
         self.on_report(device_sn, STATE_CODES[state], broker=broker)
@@ -683,6 +689,10 @@ class ListedLocks(LockStates):
     (:class:`LockStates`), each its own: the device list's copy of its lock-state
     parameter, pushes and its own status reports (over the MQTT broker).
 
+    Also each lock's battery level (:meth:`battery`), from the device list's copy and the
+    lock's status reports: a report is always taken, a copy unless it is undated or dated
+    before the reading. A silent lock keeps its last level.
+
     ``devices`` gives those locks' current device-list entries; events name no station.
     """
 
@@ -695,6 +705,7 @@ class ListedLocks(LockStates):
     ) -> None:
         super().__init__(bus, now_ms=now_ms)
         self._devices = devices
+        self._batteries: dict[str, LockBattery] = {}
 
     def _lock_devices(self) -> Iterable[CloudDevice]:
         return self._devices()
@@ -710,3 +721,83 @@ class ListedLocks(LockStates):
         return (
             None if cloud is None else ParamReport(cloud.value, ValueSource.CLOUD, cloud.updated_at)
         )
+
+    def battery(self, device_sn: str) -> LockBattery | None:
+        """The lock's battery level; None while it reported none."""
+        return self._batteries.get(device_sn)
+
+    def refresh(self) -> None:
+        """Take each lock's battery level and state parameter where they are news."""
+        for device in self._lock_devices():
+            copy = listed_battery(device)
+            if copy is not None and not self._older_battery(device.device_sn, copy.observed_at):
+                self._set_battery(device.device_sn, copy)
+        super().refresh()
+
+    def on_battery(self, device_sn: str, level: int) -> None:
+        """Take the battery level of the lock's own status report, news from now; one that is
+        not above 0 is no level, as the eufy app reads it."""
+        device = next((d for d in self._lock_devices() if d.device_sn == device_sn), None)
+        if level <= 0 or device is None or not lock_battery_reads(device):
+            return
+        at = self._now_ms() / 1000
+        self._set_battery(
+            device_sn, LockBattery(level=level, source=LockStateSource.LOCK, observed_at=at)
+        )
+
+    def _older_battery(self, device_sn: str, at: float | None) -> bool:
+        """Whether a copy dated ``at`` (None: undated) is older than the lock's level. A level
+        dated ahead of the clock (set back since) orders nothing."""
+        held = self._batteries.get(device_sn)
+        if held is None or held.observed_at is None:
+            return False
+        return held.observed_at * 1000 <= self._now_ms() and (at is None or at < held.observed_at)
+
+    def _set_battery(self, device_sn: str, battery: LockBattery) -> None:
+        old = self._batteries.get(device_sn)
+        self._batteries[device_sn] = battery
+        if old is None or old.level != battery.level:
+            self._bus.emit(
+                LockBatteryChanged(
+                    device_sn=device_sn,
+                    level=battery.level,
+                    source=battery.source,
+                    station_sn=self._station_sn,
+                    observed_at=battery.observed_at,
+                )
+            )
+
+
+def lock_battery_reads(device: CloudDevice) -> tuple[BatteryRead, ...]:
+    """The parameters the listed lock ``device`` reports its battery level in, first one
+    first; ``()`` for a device that is no graded lock (:func:`is_graded_lock`) or whose
+    model declares no level."""
+    if not is_graded_lock(device):
+        return ()
+    alone = device.station_sn in (None, device.device_sn)
+    return battery_reads(device.product_code, standalone=alone)
+
+
+def kept_battery_param(device: CloudDevice) -> int | None:
+    """The parameter the cached entry of the listed lock ``device`` keeps its battery level
+    in: the first of :func:`lock_battery_reads` the entry reports, so a newer list replaces
+    the kept level, else the last one, which a level the list names later is read before or
+    replaces; None for a device it names none for."""
+    reads = lock_battery_reads(device)
+    values = {p.param_id: p.value for p in device.cloud_params}
+    read = BatteryRead.first_reported(reads, values) or next(reversed(reads), None)
+    return None if read is None else read.param
+
+
+def listed_battery(device: CloudDevice) -> LockBattery | None:
+    """The battery level the device-list entry ``device`` gives for a lock; None for no
+    level or a device :func:`lock_battery_reads` names no parameter for."""
+    params = {p.param_id: p for p in device.cloud_params}
+    values = {param_id: p.value for param_id, p in params.items()}
+    read = BatteryRead.first_reported(lock_battery_reads(device), values)
+    level = None if read is None else read.level(values[read.param])
+    if read is None or level is None:
+        return None
+    return LockBattery(
+        level=level, source=LockStateSource.CLOUD, observed_at=params[read.param].updated_at
+    )
