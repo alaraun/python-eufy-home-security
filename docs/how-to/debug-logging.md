@@ -66,18 +66,19 @@ By default no log line, wire dumps included, carries a secret or an identifier:
 
 | what | shown as |
 |---|---|
-| the account password, e-mailed verification codes, captcha answers and captcha ids, the password's ECDH wrap | `***` (no tail, no length) |
+| the account password, e-mailed verification codes, captcha answers and captcha ids, the password's ECDH wrap, a device's HomeKit setup code and setup link (`setup_code`, `setup_id`), its P2P license | `***` (no tail, no length) |
 | tokens, keys, ECDH secrets | `***cdef` |
 | serials | `T8030***2345` (model prefix and last four) |
-| account and user ids, user names and nicknames, e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house ids, the disk serial and label, `openudid`, the FCM `android_id` and message ids, the cloud `key_ident` of a session or a login challenge, media paths | `***` plus the last four characters, or only stars for a short value |
+| account and user ids, user names and nicknames, e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house and family ids, the disk serial and label, the `cpuid`, `openudid`, the FCM `android_id` and message ids, the cloud `key_ident` of a session or a login challenge, media paths | `***` plus the last four characters, or only stars for a short value |
 | public IP addresses | `***` plus the last four characters |
 | private, loopback and link-local IP addresses, host names | in full: they show which network path was taken |
 
 The rules:
 
 - A logged JSON body (a cloud request or response, a P2P command or notification, a
-  push) is masked by key: `SENSITIVE_KEY_PARTS` for secrets and `IDENTIFYING_KEYS` for
-  identifiers (`_logging.py`), with case, `_` and `-` ignored. Its house-location keys
+  push) is masked by key: `CREDENTIAL_KEY_PARTS` and `SENSITIVE_KEY_PARTS` for secrets
+  (a key that contains the word, case ignored) and `IDENTIFYING_KEYS` for identifiers
+  (case, `_` and `-` ignored), all in `_logging.py`. Its house-location keys
   are the public `LOCATION_KEYS`, plus keys whose last word is `address`, `addr` or
   one of its coordinate words (`gps_latitude`, `sw_lat`, `neLng`);
   `redact_location` drops them from a value shown outside the logs. A string that holds
@@ -90,16 +91,16 @@ The rules:
 - A captcha picture (the `item` of a `passport/generate/captcha` answer) is logged as its
   length only (`<image 3412 chars>`), with the secrets switch too.
 - A hexdump stars out serials, DIDs (struct and text form), 40-hex account ids and the
-  values of clear JSON members under an identifying key in place, so its offsets stay
-  valid. The rest is encrypted traffic or protocol bytes.
+  values of clear JSON members under a secret or identifying key in place, so its
+  offsets stay valid. The rest is encrypted traffic or protocol bytes.
 - A settings write in a frame of its own type logs its body masked the same way: the
   string frame (`tx string cmd 1414 ch0 number 1: {"lat": "******", "lng": "*******"}`,
   a floodlight's dusk-to-dawn location, one star per character) and the JSON-text frame
   (`tx JSON frame 1271 ch1 (76 bytes): {"account_id": "***4567", "snooze_time": 1800}`).
   The wire logger's frame line of a body that is no JSON object (the string frame's 261
   bytes, coordinates and owner id included) is a hexdump, masked as above.
-- Parameter values that identify the house (device and station names, the paired
-  serial list, the LAN address) are redacted in the parameter lines (below); a value
+- Parameter values that identify the house (device and station names, the
+  cross-camera tracking serials, the LAN address, the station's Wi-Fi MAC address) are redacted in the parameter lines (below); a value
   holding a JSON object, as text or base64, is shown with its identifying members masked.
 - Exception messages carry no serial, DID, record id or path.
 
