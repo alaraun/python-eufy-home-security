@@ -42,7 +42,7 @@ class LockForm(StrEnum):
     P2P_1930_ECDH = "p2p_1930_ecdh"
     """The same keyed by ECDH with the lock's ECDH public key."""
     P2P_1911 = "p2p_1911"
-    """A BLE frame through the station (1911); no codec in this library."""
+    """A Bluetooth frame the station passes on to the lock (1911), keyed to the station."""
     MQTT = "mqtt"
     """The cm2 frame over the eufy cloud's MQTT broker; no transport in this library."""
 
