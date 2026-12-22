@@ -273,7 +273,8 @@ refused, and neither of the two (`needs_media`) where the session's link carries
   `channel`.
 - `Station.async_camera_image(device_sn, source, days=7)` → `CameraImage`: without an
   event. For `THUMBNAIL` / `TRIGGER_FRAME` it lists the history one day at a time, today
-  first (the host's local date; HomeBase 2 names the camera, other hubs ask for all rows, see
+  first (the date in the station's time zone, the host's where it is not known; HomeBase 2
+  names the camera, other hubs ask for all rows, see
   [commands.md](commands.md#event-database-1306-verified)), takes the newest row of that
   camera whose `thumb_path` (`.jpg`, or a HomeBase 2's `.jpg` under `/media/`) or
   `storage_path` (`.zxvideo`, or HomeBase 2's validated `.dat` recording paths) passes

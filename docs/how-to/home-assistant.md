@@ -2571,7 +2571,8 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
   A shorter recording gives its last keyframe.
 - **On demand, without a detection:** `await station.async_camera_image(device_sn,
   source, days=7)`. `THUMBNAIL` and `TRIGGER_FRAME` come from the camera's newest
-  recorded event in the history (today, then back day by day), with the camera asleep:
+  recorded event in the history (today in the station's time zone, then back day by
+  day), with the camera asleep:
   this gives an HD image at setup, after a restart, or from a "refresh image" button,
   without spending battery. `record_id` and `recorded_at` say which event it shows;
   `RecordNotFoundError` when there is none in the window (for example after a format).
@@ -3222,12 +3223,18 @@ that does not keeps the cut.
   the timeout (`DeviceTimeoutError`). On standalone cameras the app declares
   the command but hardware behaviour is unverified.
 - `await station.async_list_recordings(device_sn=None, *, days=2, since=None,
-  limit=None, before=None, until=None, timeout=None)`: the history rows with a
+  limit=None, before=None, until=None, zone=None, timeout=None)`: the history rows with a
   recording, newest first, of one camera or of every camera paired here; one history
   query per day and page, the camera asleep. Pass `since` (the newest `started_at`
   already stored) for an incremental sync. A standalone camera lists none.
+- **Which day is today:** `zone` (a `tzinfo`) on both list calls sets it, and the day a
+  `datetime` in `since` or `until` falls on; None takes the host's zone. Pass Home
+  Assistant's (`dt_util.get_default_time_zone()`): in a container on UTC the host's day
+  is another one for the hours between the two midnights, and no day after today is
+  listed. Count `days` and `until` in the same zone, and pass it for every page.
 - **A page for a list view:** `await station.async_list_recordings_page(device_sn=None,
-  *, limit, days=2, cursor=None, until=None, page_days=None, timeout=None)` returns a
+  *, limit, days=2, cursor=None, until=None, page_days=None, zone=None, timeout=None)`
+  returns a
   `RecordingsPage(rows, next_cursor)`: up to `limit` rows (a tuple, newest first) and the
   cursor of the next page, None when the window holds no more. Only today and the days
   back to the page's last row are asked, at most `page_days` of them (None: the rest of
@@ -3246,8 +3253,8 @@ that does not keeps the cut.
   "invalid format". `async_list_recordings(limit=…, before=<record_id>)` still pages
   as before, but only by ids that carry a day; `before` is deprecated in favour of the
   page call.
-- **Go to a day:** `until=<date>` lists that day's rows and older ones (host-local days,
-  like the window), combinable with `limit`; the next page is the page's `next_cursor`
+- **Go to a day:** `until=<date>` lists that day's rows and older ones (up to today in
+  `zone`), combinable with `limit`; the next page is the page's `next_cursor`
   as usual, and `cursor` (or `before`) wins when both are given. `days` still counts
   back from today: an `until` before the window lists nothing, a day after today lists
   from today. Size `days` to reach the chosen day (`(today - until).days + n`).
