@@ -2245,28 +2245,35 @@ it) or `DeviceBusyError` (a command for that lock still waits). After sending th
 `CommandRejectedError` (`err.code`; -151 is a refused sequence number),
 `LockNotMovedError` (`err.state`: jammed or stopped between positions) or
 `DeviceTimeoutError`. Every one of them imports from
-`eufy_home_security` itself, as every library error does. A lock whose reading (below: one
-merged reading of every source, never the MQTT reports alone) already is the asked state
-returns at once, sending nothing (not while that reading is a push that may be older than
-the lock's last report, below). Each wait is the app's: on the station path the connect,
-the lock's public key (a cloud call, on the 1961 and 1930 forms) and the station's result
-come first, with no bound of their own beyond the session's, then 20 s for the lock's
-answer; over MQTT up to 15 s for the broker to take the command (a connection that is not
-up gets 10 s of them), then 20 s for the answer; on both, then 30 s for the state.
-`timeout` caps the whole call, every step above included, and each wait keeps its own
-default within it: `timeout=75` still ends a lock that never answers after 20 s, and
-`timeout=5` ends any step after 5 s in all. Run it as a task and let `LockStateChanged`
-drive the entity. Once the lock took the command (its answer accepted it) the lock reads
-`locking` or `unlocking` (`source` `command`) until a report ends the wait. When the call
-then fails (a timeout, a lost connection) or is cancelled, the lock keeps reading `locking`
-or `unlocking` until its next report taken, at most 30 s (the app's state wait) after the
-take, then its last report again (with a `LockStateChanged`; `unknown`, `source`
-`command`, when nothing was reported before, and `lock_state` gives that reading too). A
-refusing status report ends it at once. Meanwhile the next lock or unlock is always sent,
-as the reading is never the asked state; a call cancelled before the lock took it leaves
-the reading as it was. A command names the account's nickname as
-its sender, as the app does (`eufy.cloud.display_name`: the e-mail's local part only when
-the account has none).
+`eufy_home_security` itself, as every library error does.
+
+The command is always sent, also when the lock's reading already is the asked state: that
+reading can be old (a cloud copy, a push, a station that missed a move by hand), so do not
+skip the call on it in the integration either. For a lock that already is there: its
+"already locked" (or "already unlocked") answer or a state report returns the state at
+once; an accepted command after which it reports nothing returns the asked state after the
+whole 30 s state wait, when its last report was that state and the connection held;
+otherwise the call raises `DeviceTimeoutError`. A caller's `timeout` that leaves less than
+30 s for the state wait turns the second case into the third, so give it at least 75 s (95
+s with room for a connect). Which of these a lock takes is not known: none was tested.
+
+Each wait is the app's: on the station path the connect, the lock's public key (a cloud
+call, on the 1961 and 1930 forms) and the station's result come first, with no bound of
+their own beyond the session's, then 20 s for the lock's answer; over MQTT up to 15 s for
+the broker to take the command (a connection that is not up gets 10 s of them), then 20 s
+for the answer; on both, then 30 s for the state. `timeout` caps the whole call, every
+step above included, and each wait keeps its own default within it: `timeout=75` still
+ends a lock that never answers after 20 s, and `timeout=5` ends any step after 5 s in all.
+Run it as a task and let `LockStateChanged` drive the entity. Once the lock took the
+command (its answer accepted it) the lock reads `locking` or `unlocking` (`source`
+`command`) until a report ends the wait. When the call then fails (a timeout, a lost
+connection) or is cancelled, the lock keeps reading `locking` or `unlocking` until its
+next report taken, at most 30 s (the app's state wait) after the take, then its last
+report again (with a `LockStateChanged`; `unknown`, `source` `command`, when nothing was
+reported before, and `lock_state` gives that reading too). A refusing status report ends
+it at once. A call cancelled before the lock took it leaves the reading as it was. A
+command names the account's nickname as its sender, as the app does
+(`eufy.cloud.display_name`: the e-mail's local part only when the account has none).
 Declared from the eufy app, not tested on hardware.
 
 `eufy.lock_state(device_sn)` gives the lock's one merged `LockReading`, whichever station
@@ -2307,15 +2314,15 @@ push taken, or more than 30 s older than the lock's last status report or parame
 (a push is dated by the lock's or the cloud's clock, a report by its arrival). A push of
 another state than the lock's last status or parameter report, dated no later than it, is
 shown, but the two may have come in either order: until the reading takes its next report
-(another push of the same kind leaves the order unknown too), a lock or unlock command is
-sent even when the reading already is the asked state, and such a push does not confirm a
-command waiting for its state. So on a lock whose clock runs behind and that sends no
-report of its own after a command, the command can end unconfirmed (`DeviceTimeoutError`)
-though the lock moved, as the push that would confirm it is dated before the lock's last
-report. The lock's own status report is always taken; a parameter value is taken when it
-differs from the lock's last value (the last status report's code included), and also when
-it repeats but dates from after the push the state came from. So the next dump after a push
-replaces it, and `jammed`, which only a push reports, lasts until the lock's next report
+(another push of the same kind leaves the order unknown too), such a push does not confirm
+a command waiting for its state, nor stand for a report the lock did not send. So on a
+lock whose clock runs behind and that sends no report of its own after a command, the
+command can end unconfirmed (`DeviceTimeoutError`) though the lock moved, as the push that
+would confirm it is dated before the lock's last report. The lock's own status report is
+always taken; a parameter value is taken when it differs from the lock's last value (the
+last status report's code included), and also when it repeats but dates from after the
+push the state came from. So the next dump after a push replaces it, and `jammed`, which
+only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
@@ -2329,14 +2336,15 @@ out). The cached device list keeps such a lock's last reading taken as its lock-
 parameter (the fetched copy, or the newer push or MQTT status report written into it, as
 the eufy app writes each status into its record), so after a warm start `eufy.lock_state`
 reads it at once: `source` `cloud`, `observed_at` the value's time, and
-`eufy.device_list_source` `"cache"` says the list is the cached one. `async_start(p2p=True)`
-starts one fetch of the list beside the stations' start (not awaited) when no list was
-fetched in this run, and the fetched copy replaces that state unless the kept one is newer;
-the loop then refreshes it every `cloud_state_refresh` seconds as it does a station's copy
-(also on an account without any station); an account without such a lock or a station
-reached on demand fetches nothing more at start. A cache written by an older version keeps
-no state for the lock: `lock_state` is None until that fetch. A lock that is its own
-station takes its MQTT status reports into its station's reading.
+`eufy.device_list_source` `"cache"` says the list is the cached one.
+`async_start(p2p=True)` starts one fetch of the list beside the stations' start (not
+awaited) when no list was fetched in this run, and the fetched copy replaces that state
+unless the kept one is newer; the loop then refreshes it every `cloud_state_refresh`
+seconds as it does a station's copy (also on an account without any station); an account
+without such a lock or a station reached on demand fetches nothing more at start. A cache
+written by an older version keeps no state for the lock: `lock_state` is None until that
+fetch. A lock that is its own station takes its MQTT status reports into its station's
+reading.
 
 `eufy.unserved_devices` lists the devices of the last discovery's list that no built
 station of this client serves, in list order, as `UnservedDevice(device, served_by)`

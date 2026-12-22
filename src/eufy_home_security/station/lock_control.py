@@ -8,9 +8,14 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
 2. the station's result: a non-zero code refuses the command, except the sequence refusal
    (-151) on the through-data forms, where the lock's answer is still awaited;
 3. the lock's answer (1940/1930 through data; 1961 rides the station's result): an answer
-   to another request is skipped, a refusal raises :class:`CommandRejectedError`;
+   to another request is skipped, "already there" is the lock's report of the asked state, a
+   refusal raises :class:`CommandRejectedError`;
 4. the lock's state: the asked state returns it, a fault state raises
-   :class:`LockNotMovedError`; none within the wait raises :class:`DeviceTimeoutError`.
+   :class:`LockNotMovedError`; no report within the whole wait, on a connection that held,
+   returns the asked state where the last report from before still stands
+   (:meth:`~.locks.LockStates.stands`), else raises :class:`DeviceTimeoutError`.
+
+A command is sent whatever the lock's reading says, which can be old.
 
 A lock's sequence report (1916) stores its number (for a 1961 lock: the shared counter) and
 resends a pending 1940 command with the next one, as the app does. A command the station
@@ -42,6 +47,7 @@ from ..exceptions import (
 from ..lock_commands import anker, cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
+    ALREADY_STATES,
     FAULT_STATES,
     LOCK_ANSWER_TIMEOUT,
     LOCK_CONFIRM_TIMEOUT,
@@ -372,9 +378,6 @@ class StationLockControl:
                 f"{redact_serial(device_sn)}: a lock command is still waiting for the lock",
                 device_sn=device_sn,
             )
-        target = TARGET_STATES[action]
-        if self._locks.settled(device_sn, target):
-            return target
         if not has_member_record(device):  # as the app: no member record, no command
             raise UnsupportedError(
                 f"{redact_serial(device_sn)}: the cloud record names no member for the lock",
@@ -382,7 +385,7 @@ class StationLockControl:
             )
         self._busy.add(device_sn)
         try:
-            return await self._run(device, form, action, target, timeout)
+            return await self._run(device, form, action, TARGET_STATES[action], timeout)
         finally:
             self._busy.discard(device_sn)
 
@@ -433,7 +436,7 @@ class StationLockControl:
         self._pending[serial] = pending
         unwatch = self._locks.watch(serial, on_reading)
         taken_at: float | None = None
-        keep = True  # a taken command whose wait fails or is cancelled holds its move
+        keep = True  # no word on the state: a taken command holds its move
         try:
             applied = await _within(
                 deadline,
@@ -458,18 +461,11 @@ class StationLockControl:
                     device_sn=serial,
                 ) from None
             if done is pending.answer:
-                reply = pending.answer.result()
-                if reply.result is not LockResult.ACCEPTED:
-                    raise CommandRejectedError(
-                        sent.command,
-                        reply.code,
-                        f"{redact_serial(serial)}: {reply.result.value}",
-                        device_sn=serial,
-                    )
+                self._take_answer(pending.answer.result(), sent, serial, target)
                 if not pending.state.done():
                     taken_at = self._locks.begin_move(serial, action)
                     budget = phase_wait(LOCK_CONFIRM_TIMEOUT, deadline, loop.time())
-                    await self._first(pending, budget, serial, f"{target.value} state", state=True)
+                    await self._confirm(pending, budget, serial, target)
             state = pending.state.result()
             keep = False
             if state in FAULT_STATES:
@@ -485,6 +481,8 @@ class StationLockControl:
             keep = False  # the lock refused it: it does not move
             raise
         finally:
+            if keep:
+                self._locks.unconfirmed(serial, target)
             self._locks.end_move(serial, taken_at=taken_at, keep=keep)
             unwatch()
             self._pending.pop(serial, None)
@@ -521,6 +519,41 @@ class StationLockControl:
             raise
         pending.refused = False
         return outcome is CommandOutcome.APPLIED
+
+    def _take_answer(self, reply: LockReply, sent: _Sent, serial: str, target: LockState) -> None:
+        """Take the lock's answer: "already there" as its report of ``target`` (which ends
+        the state wait), a refusal as :class:`CommandRejectedError`."""
+        if ALREADY_STATES.get(reply.result) is target:
+            self._locks.on_already(serial, target)
+        elif reply.result is not LockResult.ACCEPTED:
+            raise CommandRejectedError(
+                sent.command,
+                reply.code,
+                f"{redact_serial(serial)}: {reply.result.value}",
+                device_sn=serial,
+            )
+
+    async def _confirm(
+        self, pending: _Pending, budget: float, serial: str, target: LockState
+    ) -> None:
+        """Wait up to ``budget`` s for the state of a lock that accepted the command. The
+        whole wait without a report, on a connection that held, leaves the lock where its
+        last report put it; :class:`DeviceTimeoutError` when that is not ``target``, is in
+        doubt, or the lock's silence says nothing (a wait the call's own timeout cut, a
+        connection lost meanwhile)."""
+        session = self._station.session
+        link = session.link_generation
+        try:
+            await self._first(pending, budget, serial, f"{target.value} state", state=True)
+        except DeviceTimeoutError:
+            if (
+                budget < LOCK_CONFIRM_TIMEOUT
+                or not session.connected
+                or session.link_generation != link
+                or not self._locks.stands(serial, target)
+            ):
+                raise
+            pending.state.set_result(target)
 
     async def _first(
         self, pending: _Pending, budget: float, serial: str, what: str, *, state: bool = False

@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING, Final
 from .._logging import LogThrottle, redact_serial
 from ..cloud.models import CloudDevice
 from ..devices.capabilities import Capability, profile_for_serial
-from ..devices.locks import PUSH_STATES, LockReading, LockState, LockStateSource, state_of_code
+from ..devices.locks import (
+    PUSH_STATES,
+    STATE_CODES,
+    LockReading,
+    LockState,
+    LockStateSource,
+    state_of_code,
+)
 from ..devices.model_settings import lock_state_read
 from ..devices.support import Support
 from ..events import (
@@ -113,8 +120,11 @@ class LockStates:
       their arrival or the cloud, a push by the lock's or the cloud's clock). A push of
       another state than that last report, dated no later than it, may be older or newer
       than it: the reading is unsettled (:meth:`unsettled`) until a report taken settles
-      it; it neither skips a command nor ends a command's wait;
+      it; it does not end a command's wait;
     * the lock's own status report is always taken.
+
+    No reading keeps a command from being sent: any of them can be old. What a lock that
+    accepted a command and reported nothing is taken to be, see :meth:`stands`.
 
     A command of this client the lock took makes it read locking or unlocking
     (:meth:`begin_move`) until a report ends the command's wait, or, when its call failed
@@ -138,7 +148,9 @@ class LockStates:
         self._last_report: dict[str, _Report] = {}
         """Per lock, its latest dated parameter report or own status report."""
         self._unsettled: set[str] = set()
-        """Locks whose reading is a push that may be older than the lock's last report."""
+        """Locks whose reading may not be their last state: a push that may be older than the
+        lock's last report, or any report from before an unconfirmed command
+        (:meth:`unconfirmed`)."""
         self._unsettled_log = LogThrottle()
         self._watchers: dict[str, list[Callable[[LockReading], None]]] = {}
         self._moving: dict[str, _Move] = {}
@@ -178,17 +190,20 @@ class LockStates:
         """The lock's last report taken, without a command's locking or unlocking."""
         return self._readings.get(device_sn)
 
-    def settled(self, device_sn: str, state: LockState) -> bool:
-        """Whether the lock's reading is ``state`` and no report taken may be newer than it:
-        a lock command for ``state`` then has nothing to do. False while the reading is a
-        push of another state than the lock's last dated report, dated no later than it
-        (the order of the two is unknown), so the command is sent."""
-        reading = self.reading(device_sn)
+    def stands(self, device_sn: str, state: LockState) -> bool:
+        """Whether the lock's last report taken is ``state`` and nothing puts it in doubt
+        (:meth:`unsettled`). Alone it proves nothing, as it can be old: it only decides what
+        a lock that accepted a command for ``state`` and then reported no other state for
+        the whole state wait is taken to be."""
+        reading = self.taken(device_sn)
         return reading is not None and reading.state is state and not self.unsettled(device_sn)
 
     def unsettled(self, device_sn: str) -> bool:
-        """Whether the lock's reading is a push that may be older than its last report (see
-        :meth:`settled`): it neither skips nor ends a command's wait."""
+        """Whether the lock's last report taken may not be its last state: a push of another
+        state than the report before it, dated no later (the order of the two is unknown),
+        which does not end a command's wait either, or a report from before a command for
+        another state that ended unconfirmed (:meth:`unconfirmed`). The next report taken
+        settles it."""
         return device_sn in self._unsettled
 
     def serves(self, device_sn: str) -> bool:
@@ -317,8 +332,7 @@ class LockStates:
             return False
         if self._unsettled_log.should_log(device_sn):
             _LOGGER.debug(
-                "%s: lock push (%s) dated %d ms, last report (%s: %s) dated %d ms: order "
-                "unknown, the next lock command is sent",
+                "%s: lock push (%s) dated %d ms, last report (%s: %s) dated %d ms: order unknown",
                 redact_serial(device_sn),
                 state.value,
                 at,
@@ -345,6 +359,18 @@ class LockStates:
                 observed_at=now / 1000,
             ),
         )
+
+    def on_already(self, device_sn: str, state: LockState) -> None:
+        """Take the lock's answer that it already is in ``state`` as its own report."""
+        self.on_report(device_sn, STATE_CODES[state])
+
+    def unconfirmed(self, device_sn: str, target: LockState) -> None:
+        """A command for ``target`` was sent and its call ended without the lock's word on
+        its state (a timeout, a lost connection, a cancel): the lock may have moved, so a
+        last report of another state is in doubt until the next one."""
+        reading = self.taken(device_sn)
+        if reading is not None and reading.state is not target:
+            self._unsettled.add(device_sn)
 
     def _set(self, device_sn: str, reading: LockReading, *, unsettled: bool = False) -> None:
         old = self.reading(device_sn)

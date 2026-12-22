@@ -741,9 +741,8 @@ bounds:
   MQTT, the cloud's upload time of its copy). A push of another state than that last
   report, dated no later than it, is taken, but the two clocks leave their order unknown:
   until a report that settles it (a later push, a push of the report's state, the lock's
-  own report, a parameter report taken), a lock command is sent whatever the reading says
-  and such a push does not end a command's wait for its state
-  ([locks.md](locks.md#commands));
+  own report, a parameter report taken), such a push neither ends a command's wait for its
+  state nor stands for a report the lock did not send ([locks.md](locks.md#commands));
 - the lock's own status report (dated by its arrival) is always taken, and its code
   becomes the lock's last value;
 - a parameter report is taken when its value differs from the lock's last value, and also

@@ -306,8 +306,11 @@ to report the asked state; a `timeout` caps the whole call and each wait keeps i
 default within it. The lock answers in a
 device message (`cmd` 8) on its response topic: its through data `{"dev_sn", "lock_payload",
 "time"}` names the lock (the topic's lock when `dev_sn` is missing) and opens under the key
-its own `time` names; an answer to another request is skipped. The refusals, waits and
-sequence numbers of [locks.md](locks.md#commands) apply.
+its own `time` names; an answer to another request is skipped. The refusals, waits, sequence
+numbers and what confirms a command ("already locked" answers, an accepted command without a
+report) are those of [locks.md](locks.md#commands): the command is published whatever the
+lock's reading says, and a broker connection lost during the state wait leaves an unreported
+command unconfirmed.
 
 The lock's status reports (device messages on its response topic, read as its answers are,
 under the key user id of the lock's cloud record) set its state with `source` `lock`: in

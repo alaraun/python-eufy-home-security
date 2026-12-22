@@ -605,14 +605,147 @@ async def test_a_silent_mqtt_lock_times_out_within_the_given_timeout(
         await account.async_stop()
 
 
-async def test_an_mqtt_lock_already_locked_sends_nothing(rig: Rig, wifi_lock: FakeMqttLock) -> None:
+async def _reads(rig: Rig, wifi_lock: FakeMqttLock, code: int) -> None:
+    """The lock reports ``code`` by itself and the client reads it."""
+    await wifi_lock.async_report(code)
+    await until(lambda: rig.eufy.lock_state(LOCK_SN) is not None)
+
+
+async def test_an_mqtt_lock_that_reads_locked_still_gets_the_lock_command(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    """Opened by hand with no report of it: the reading says locked, the command goes out
+    and the lock's report confirms it."""
     account = await _served(rig)
     try:
-        assert await rig.eufy.async_lock(LOCK_SN, timeout=5) is LockState.LOCKED
+        await _reads(rig, wifi_lock, 4)
+        wifi_lock.state_code = 3
         assert await rig.eufy.async_lock(LOCK_SN, timeout=5) is LockState.LOCKED
     finally:
         await account.async_stop()
     assert [a for a, _ in wifi_lock.received] == [LockAction.LOCK]
+    assert wifi_lock.state_code == 4
+
+
+@pytest.mark.parametrize(
+    ("action", "code", "before"),
+    [(LockAction.LOCK, 49, 3), (LockAction.UNLOCK, 48, 4)],
+)
+async def test_an_mqtt_locks_already_there_answer_is_its_state(
+    rig: Rig, wifi_lock: FakeMqttLock, action: LockAction, code: int, before: int
+) -> None:
+    state = LockState.LOCKED if action is LockAction.LOCK else LockState.UNLOCKED
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, before)
+        events = _events(rig)
+        wifi_lock.answer_code = code
+        command = rig.eufy.async_lock if action is LockAction.LOCK else rig.eufy.async_unlock
+        async with asyncio.timeout(5):
+            assert await command(LOCK_SN) is state
+    finally:
+        await account.async_stop()
+    changes = [(e.state, e.source) for e in events if isinstance(e, LockStateChanged)]
+    assert changes == [(state, LockStateSource.LOCK)]
+
+
+@pytest.mark.parametrize(
+    ("action", "code", "before"),
+    [(LockAction.LOCK, 48, 4), (LockAction.UNLOCK, 49, 3), (LockAction.LOCK, 1, 4)],
+)
+async def test_a_refusing_mqtt_answer_raises_whatever_the_reading(
+    rig: Rig, wifi_lock: FakeMqttLock, action: LockAction, code: int, before: int
+) -> None:
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, before)
+        reading = rig.eufy.lock_state(LOCK_SN)
+        wifi_lock.answer_code = code
+        command = rig.eufy.async_lock if action is LockAction.LOCK else rig.eufy.async_unlock
+        with pytest.raises(CommandRejectedError) as raised:
+            await command(LOCK_SN, timeout=5)
+        assert rig.eufy.lock_state(LOCK_SN) == reading
+    finally:
+        await account.async_stop()
+    assert raised.value.code == code
+
+
+async def test_an_accepted_mqtt_command_without_a_report_ends_as_the_standing_reading(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole state wait passed with no other state: the locked reading stands. A wait
+    the caller's timeout cut confirms nothing."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 1.0)
+    account = await _served(rig)
+    loop = asyncio.get_running_loop()
+    try:
+        await _reads(rig, wifi_lock, 4)
+        wifi_lock.report = False
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await rig.eufy.async_lock(LOCK_SN, timeout=0.8)
+        started = loop.time()
+        async with asyncio.timeout(5):
+            assert await rig.eufy.async_lock(LOCK_SN) is LockState.LOCKED
+        assert loop.time() - started >= 1.0
+        assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+    finally:
+        await account.async_stop()
+
+
+async def test_silence_on_a_lost_mqtt_connection_confirms_nothing(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The broker connection dropped and came back while the lock's report was awaited: a
+    report may have been missed, so the locked reading does not stand."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 1.0)
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, 4)
+        wifi_lock.report = False
+        listeners = len(account._connection_listeners)
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN))
+        await until(
+            lambda: rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKING  # type: ignore[union-attr]
+        )
+        rig.broker.drop_connections()
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await locking
+        assert len(account._connection_listeners) == listeners
+    finally:
+        await account.async_stop()
+
+
+async def test_a_silent_mqtt_lock_is_a_timeout_whatever_the_reading(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, 4)
+        wifi_lock.answer = False
+        with pytest.raises(DeviceTimeoutError, match="no answer"):
+            await rig.eufy.async_lock(LOCK_SN, timeout=0.5)
+    finally:
+        await account.async_stop()
+
+
+async def test_an_unconfirmed_mqtt_unlock_leaves_the_locked_reading_in_doubt(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.3)
+    monkeypatch.setattr(control, "LOCK_CONFIRM_TIMEOUT", 0.3)
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, 4)
+        wifi_lock.report = False
+        with pytest.raises(DeviceTimeoutError, match="unlocked state"):
+            await rig.eufy.async_unlock(LOCK_SN)
+        await until(
+            lambda: rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+        )
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await rig.eufy.async_lock(LOCK_SN)
+    finally:
+        await account.async_stop()
 
 
 async def test_a_second_mqtt_command_while_one_waits_is_busy(
@@ -749,6 +882,7 @@ async def test_a_writable_mqtt_lock_without_its_connection_is_a_communication_er
         await account.async_start([lock()])
         await account.async_stop()
     rig.eufy.use_mqtt(account)
+    rig.eufy._listed_locks.on_report(LOCK_SN, 4)  # a reading of the asked state is no answer
     assert rig.eufy.lock_control(LOCK_SN).writable
     with pytest.raises(CommunicationError, match="no MQTT connection") as caught:
         await rig.eufy.async_lock(LOCK_SN)
@@ -807,64 +941,49 @@ async def test_a_push_older_than_the_mqtt_report_keeps_the_mqtt_reading(
     rig: Rig, wifi_lock: FakeMqttLock
 ) -> None:
     """The newest report wins: a push dated before the lock's MQTT report by more than the
-    slack is dropped and the next lock command is answered from the reading, sending
-    nothing."""
+    slack is dropped."""
     account = await _served(rig)
     try:
         before = int(time.time() * 1000) - LOCK_REPORT_SLACK_SECONDS * 1000 - 1
         assert await rig.eufy.async_lock(LOCK_SN, timeout=5) is LockState.LOCKED
         rig.eufy._deliver(_push(258, before))
-        assert await rig.eufy.async_lock(LOCK_SN, timeout=5) is LockState.LOCKED
+        assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
     finally:
         await account.async_stop()
-    assert [a for a, _ in wifi_lock.received] == [LockAction.LOCK]
 
 
-async def test_a_push_inside_the_slack_before_an_mqtt_report_is_taken_and_commands_go_out() -> None:
+def test_a_push_inside_the_slack_before_an_mqtt_report_is_taken_as_unsettled() -> None:
     """The lock's MQTT report is dated by its arrival, a push by its event time on the
     lock's or the cloud's clock. Unlocked 1.5 s after a locked report, on a clock 2 s
-    behind, the push is dated before the report: it is taken, and as the order of the two
-    is unknown, neither command is answered from the reading."""
+    behind, the push is dated before the report: it is taken, the order of the two
+    unknown."""
     now = 1_700_000_000_000
-    device = lock()
-    states = ListedLocks(EventBus(), lambda: [device], now_ms=lambda: now)
-    account = _Recording()
-    locks = _listed_lock_commands(account, device, states=states)
-    control = mqtt_lock_control(device)
+    states = ListedLocks(EventBus(), lambda: [lock()], now_ms=lambda: now)
     states.on_report(LOCK_SN, 4)
     assert states.on_push(_push(258, now + 1_500 - 2_000)) is True
     assert states.reading(LOCK_SN).state is LockState.UNLOCKED  # type: ignore[union-attr]
-    for action in (LockAction.LOCK, LockAction.UNLOCK):
-        with pytest.raises(DeviceTimeoutError):
-            await locks.async_command(device, action, control=control, timeout=5)
-    assert len(account.waits) == 2
+    assert states.unsettled(LOCK_SN)
+    assert not states.stands(LOCK_SN, LockState.UNLOCKED)
 
 
-async def test_a_second_push_of_the_same_state_before_an_mqtt_report_keeps_the_order_unknown(
+def test_a_second_push_of_the_same_state_before_an_mqtt_report_keeps_the_order_unknown(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Two lock pushes dated before an unlocked MQTT report (inside the slack) may both
-    predate it: the second one does not settle the reading, so a lock command is sent.
+    predate it: the second one does not settle the reading.
     The unknown order is logged once per lock (throttled)."""
     caplog.set_level(logging.DEBUG, logger="eufy_home_security.station.locks")
     now = 1_700_000_000_000
-    device = lock()
-    states = ListedLocks(EventBus(), lambda: [device], now_ms=lambda: now)
-    account = _Recording()
-    locks = _listed_lock_commands(account, device, states=states)
+    states = ListedLocks(EventBus(), lambda: [lock()], now_ms=lambda: now)
     states.on_report(LOCK_SN, 3)
     assert states.on_push(_push(262, now - 500)) is True
     assert states.on_push(_push(262, now - 400)) is True
     assert states.reading(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
-    with pytest.raises(DeviceTimeoutError):
-        await locks.async_command(
-            device, LockAction.LOCK, control=mqtt_lock_control(device), timeout=5
-        )
-    assert len(account.waits) == 1
+    assert states.unsettled(LOCK_SN)
     unknown = [r.getMessage() for r in caplog.records if "order unknown" in r.getMessage()]
     assert unknown == [
         f"T85D0***4321: lock push (locked) dated {now - 500} ms, last report (lock: unlocked) "
-        f"dated {now} ms: order unknown, the next lock command is sent"
+        f"dated {now} ms: order unknown"
     ]
 
 
@@ -881,23 +1000,15 @@ async def test_each_lock_logs_its_own_unknown_order(caplog: pytest.LogCaptureFix
     assert [line.split(":")[0] for line in unknown] == ["T85D0***4321", "T85L0***4322"]
 
 
-async def test_of_two_reports_in_one_millisecond_the_later_taken_is_the_last() -> None:
+def test_of_two_reports_in_one_millisecond_the_later_taken_is_the_last() -> None:
     """Two reports of the lock dated the same millisecond: the one taken later is the last
-    report a push is ordered against. A push of its state dated before it settles nothing
-    new, so an unlock is answered from the reading."""
+    report a push is ordered against, so a push of its state dated before it is settled."""
     now = 1_700_000_000_000
-    device = lock()
-    states = ListedLocks(EventBus(), lambda: [device], now_ms=lambda: now)
-    account = _Recording()
-    locks = _listed_lock_commands(account, device, states=states)
+    states = ListedLocks(EventBus(), lambda: [lock()], now_ms=lambda: now)
     states.on_report(LOCK_SN, 4)
     states.on_report(LOCK_SN, 3)  # the same millisecond, taken later
     assert states.on_push(_push(257, now - 500)) is True
-    state = await locks.async_command(
-        device, LockAction.UNLOCK, control=mqtt_lock_control(device), timeout=5
-    )
-    assert state is LockState.UNLOCKED
-    assert account.waits == []
+    assert states.stands(LOCK_SN, LockState.UNLOCKED)
 
 
 @pytest.mark.parametrize(

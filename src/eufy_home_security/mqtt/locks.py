@@ -10,7 +10,8 @@ publish has 15 s, the answer 20 s from the broker's acknowledgement. The lock an
 message on its response topic with the frame encrypted under the key its own ``time`` names, and
 reports its state in a status report the same way, which goes into the lock's one merged reading
 (:class:`~..station.locks.LockStates`).
-The same refusals and waits as the station path apply (:mod:`~..lock_commands.control`).
+The same refusals, waits and confirmation as the station path apply
+(:mod:`~..lock_commands.control`, :mod:`~..station.lock_control`).
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from ..exceptions import (
 from ..lock_commands import cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
+    ALREADY_STATES,
     FAULT_STATES,
     LOCK_ANSWER_TIMEOUT,
     LOCK_CONFIRM_TIMEOUT,
@@ -202,9 +204,6 @@ class MqttLocks:
                 f"{redact_serial(serial)}: a lock command is still waiting for the lock",
                 device_sn=serial,
             )
-        target = TARGET_STATES[action]
-        if states.settled(serial, target):  # every source's reading, never MQTT's alone
-            return target
         if not self._account.serves(serial):
             # Selected (the control says writable), but the account runs no client for it
             # now: not started, starting, stopped or a failed start. A connection problem.
@@ -220,7 +219,7 @@ class MqttLocks:
                 states=states,
                 user_id=user_id,
                 action=action,
-                target=target,
+                target=TARGET_STATES[action],
                 timeout=timeout,
             )
         finally:
@@ -259,7 +258,7 @@ class MqttLocks:
         unwatch = states.watch(serial, on_reading)
         self._states[serial] = state
         taken_at: float | None = None
-        keep = True  # a taken command whose wait fails or is cancelled holds its move
+        keep = True  # no word on the state: a taken command holds its move
         try:
             replies: list[LockReply] = []
 
@@ -306,21 +305,20 @@ class MqttLocks:
                         device_sn=serial,
                     )
                 asking.result()
-                if replies[-1].result is not LockResult.ACCEPTED:
+                reply = replies[-1]
+                if ALREADY_STATES.get(reply.result) is target:
+                    states.on_already(serial, target)  # ends the state wait
+                elif reply.result is not LockResult.ACCEPTED:
                     raise CommandRejectedError(
                         cm2.P2P_COMMAND,
-                        replies[-1].code,
-                        f"{redact_serial(serial)}: {replies[-1].result.value}",
+                        reply.code,
+                        f"{redact_serial(serial)}: {reply.result.value}",
                         device_sn=serial,
                     )
+            if not state.done():
                 taken_at = states.begin_move(serial, action)
                 budget = phase_wait(LOCK_CONFIRM_TIMEOUT, deadline, loop.time())
-                await asyncio.wait({state}, timeout=budget)
-                if not state.done():
-                    raise DeviceTimeoutError(
-                        f"{redact_serial(serial)}: no {target.value} state within {budget:g} s",
-                        device_sn=serial,
-                    )
+                await self._confirm(state, budget, serial, states=states, target=target)
             result = state.result()
             keep = False
             if result in FAULT_STATES:
@@ -336,5 +334,39 @@ class MqttLocks:
             keep = False  # the lock refused it: it does not move
             raise
         finally:
+            if keep:
+                states.unconfirmed(serial, target)
             states.end_move(serial, taken_at=taken_at, keep=keep)
             unwatch()
+
+    async def _confirm(
+        self,
+        state: asyncio.Future[LockState],
+        budget: float,
+        serial: str,
+        *,
+        states: LockStates,
+        target: LockState,
+    ) -> None:
+        """Wait for the state of a lock that accepted the command, as the station path does:
+        silence confirms the last report only after the whole wait on a connection that
+        held."""
+        lost = False
+
+        def on_connection(connected: bool, device_sns: tuple[str, ...]) -> None:
+            nonlocal lost
+            lost = lost or (not connected and serial in device_sns)
+
+        unsubscribe = self._account.add_connection_listener(on_connection)
+        try:
+            await asyncio.wait({state}, timeout=budget)
+        finally:
+            unsubscribe()
+        if state.done():
+            return
+        if budget < LOCK_CONFIRM_TIMEOUT or lost or not states.stands(serial, target):
+            raise DeviceTimeoutError(
+                f"{redact_serial(serial)}: no {target.value} state within {budget:g} s",
+                device_sn=serial,
+            )
+        state.set_result(target)
