@@ -345,6 +345,17 @@ class DeviceTimeoutError(CommunicationError, TimeoutError):
     """A request was sent but no application-level answer arrived in time."""
 
 
+class DoorStateReadError(DeviceTimeoutError):
+    """The read of a garage door's state before an open or close failed; no door command
+    was sent.
+
+    The station did not answer the read, could not be reached, or the link went down during
+    it (``__cause__`` is that error). A plain :class:`DeviceTimeoutError` or
+    :class:`StationUnreachableError` from the same call does not say that: the command may
+    have gone out.
+    """
+
+
 class DeviceBusyError(CommunicationError):
     """The device is busy with another request of this client; nothing was sent.
 

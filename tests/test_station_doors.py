@@ -16,6 +16,7 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.garage import GarageDoor, GarageDoorSource, GarageDoorState
 from eufy_home_security.devices.locks import LockReading, LockState, LockStateSource
 from eufy_home_security.events import (
+    DisconnectCause,
     Event,
     EventSource,
     GarageDoorChanged,
@@ -24,10 +25,16 @@ from eufy_home_security.events import (
 )
 from eufy_home_security.exceptions import (
     CommandRejectedError,
+    CommunicationError,
     DeviceBusyError,
     DeviceTimeoutError,
     DoorNotMovedError,
+    DoorStateReadError,
     DoorStateUnknownError,
+    EufySecurityError,
+    KeyRejectedError,
+    SignalingError,
+    StationUnreachableError,
     UnsupportedError,
 )
 from eufy_home_security.p2p import session as session_module
@@ -581,11 +588,61 @@ async def test_a_door_that_cannot_be_read_gets_no_command(
     """The read is bounded by the call's ``timeout``, and the unit is free afterwards."""
     fake.answer_params = False
     async with asyncio.timeout(3):
-        with pytest.raises(DeviceTimeoutError, match="no reply from the station"):
+        with pytest.raises(DoorStateReadError, match="no command was sent: no reply") as err:
             await garage.async_open_garage_door(GARAGE_SN, 1, timeout=0.3)
+    assert isinstance(err.value, DeviceTimeoutError)
+    assert err.value.device_sn == GARAGE_SN
+    assert GARAGE_SN not in str(err.value)
     assert fake.doorbell_payloads == []
     fake.answer_params = True
     assert await garage.async_open_garage_door(GARAGE_SN, 1) is GarageDoorState.OPEN
+
+
+async def test_a_link_lost_during_the_read_sends_no_command(
+    garage: Station, fake: FakeStation
+) -> None:
+    fake.answer_params = False
+    task = asyncio.create_task(garage.async_open_garage_door(GARAGE_SN, 1))
+    await asyncio.sleep(0.05)
+    garage.session._teardown("lost", cause=DisconnectCause.LINK_SILENT)
+    async with asyncio.timeout(3):
+        with pytest.raises(DoorStateReadError) as err:
+            await task
+    assert isinstance(err.value.__cause__, StationUnreachableError)
+    assert fake.doorbell_payloads == []
+
+
+@pytest.mark.parametrize("failure", [KeyRejectedError("refused"), SignalingError("refused")])
+async def test_another_connect_failure_of_the_read_keeps_its_type(
+    garage: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: EufySecurityError,
+) -> None:
+    async def refuse(**_kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(garage.session, "async_get_params", refuse)
+    with pytest.raises(type(failure)) as err:
+        await garage.async_open_garage_door(GARAGE_SN, 1)
+    assert err.value is failure
+    assert fake.doorbell_payloads == []
+
+
+@pytest.mark.parametrize("error", [DeviceTimeoutError, StationUnreachableError])
+async def test_an_error_of_the_command_itself_is_not_a_read_error(
+    garage: Station, monkeypatch: pytest.MonkeyPatch, error: type[CommunicationError]
+) -> None:
+    """The command may have gone out, so the error must not say that none was sent."""
+    failure = error("no answer to the command")
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(garage.session, "async_run_recipe", fail)
+    with pytest.raises(error) as err:
+        await garage.async_open_garage_door(GARAGE_SN, 1)
+    assert err.value is failure
 
 
 async def test_the_read_has_its_own_bound(
@@ -595,7 +652,7 @@ async def test_the_read_has_its_own_bound(
     monkeypatch.setattr(garage_module, "PARAM_QUERY_TIMEOUT", 0.2)
     fake.answer_params = False
     async with asyncio.timeout(3):
-        with pytest.raises(DeviceTimeoutError, match="no reply from the station"):
+        with pytest.raises(DoorStateReadError, match="no reply from the station"):
             await garage.async_open_garage_door(GARAGE_SN, 1)
 
 
@@ -686,8 +743,9 @@ async def test_no_report_times_out_and_restores_the_state(
 ) -> None:
     fake.garage_moves = False
     events = _events(garage)
-    with pytest.raises(DeviceTimeoutError, match="door 1 reported no open"):
+    with pytest.raises(DeviceTimeoutError, match="door 1 reported no open") as err:
         await garage.async_open_garage_door(GARAGE_SN, 1, timeout=0.3)
+    assert not isinstance(err.value, DoorStateReadError)  # the command went out
     assert _doors(events) == [
         (1, GarageDoorState.OPENING, GarageDoorSource.COMMAND),
         (1, GarageDoorState.CLOSED, GarageDoorSource.P2P),

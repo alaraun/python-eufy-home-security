@@ -34,7 +34,9 @@ from ..exceptions import (
     DeviceBusyError,
     DeviceTimeoutError,
     DoorNotMovedError,
+    DoorStateReadError,
     DoorStateUnknownError,
+    StationUnreachableError,
     UnsupportedError,
 )
 from ..models import STATION_CHANNEL, FrameCipher, ValueSource
@@ -84,8 +86,8 @@ class StationGarage:
 
     A door's state is the last report: the state parameter (a dump, a parameter notify,
     the cloud's copy where it is dated after the device's own last report; a value is taken
-    when it differs from the previous one of that parameter) or the device's door-state notify, whose bits become the held state
-    parameter. While a command of this client waits, the door reads opening or closing
+    when it differs from the previous one of that parameter) or the device's door-state
+    notify, whose bits become the held state parameter. While a command of this client waits, the door reads opening or closing
     until its report; so does a door whose open or close the device took when its call was
     cancelled, until a report of that door or of a new state, at most
     :data:`GARAGE_CONFIRM_TIMEOUT` after the take.
@@ -319,9 +321,7 @@ class StationGarage:
             if key not in self._moving:
                 # The held state can be the cloud's copy or date from before a lost notify.
                 # A moving door is not read: it may report unknown, and a reversal must go out.
-                await self._station.session.async_get_params(
-                    timeout=min(PARAM_QUERY_TIMEOUT, budget), expect_channels=self._station.channels
-                )
+                await self._read_state(device_sn, door, min(PARAM_QUERY_TIMEOUT, budget))
             current = self._reported.get(key, GarageDoorState.UNKNOWN)
             if current is _TARGET[action] and key not in self._moving:
                 return current
@@ -345,6 +345,20 @@ class StationGarage:
             )
         finally:
             self._busy.discard(device_sn)
+
+    async def _read_state(self, device_sn: str, door: int, timeout: float) -> None:
+        """Read the station's parameters before a command to ``door``. The two errors a sent
+        command can also end in become :class:`DoorStateReadError`; any other keeps its type."""
+        try:
+            await self._station.session.async_get_params(
+                timeout=timeout, expect_channels=self._station.channels
+            )
+        except (DeviceTimeoutError, StationUnreachableError) as err:
+            raise DoorStateReadError(
+                f"{redact_serial(device_sn)}: door {door}'s state could not be read, "
+                f"no command was sent: {err}",
+                device_sn=device_sn,
+            ) from err
 
     async def _run(
         self,
