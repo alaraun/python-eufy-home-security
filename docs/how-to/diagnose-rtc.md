@@ -6,8 +6,8 @@ or the Video Doorbell S4 T8215, for example), and on some firmware it streams ca
 behind other stations the same way (a T8215, T8223 or T8224 behind a HomeBase 3, for
 example). The library serves a station reached only over WebRTC on request (`--rtc`, the
 `rtc` extra; not verified on hardware, no media), and opens the live view of a camera
-streamed over WebRTC behind a HomeBase 3 or T8025 on the same opt-in (declared, no media
-received from a device yet). `eufy-security diagnose rtc` checks, on your own station, how
+streamed over WebRTC behind a HomeBase 3 or T8025 on the same opt-in (declared, no picture
+decoded from a device yet). `eufy-security diagnose rtc` checks, on your own station, how
 far the library's WebRTC client gets and what the station answers, so that support can be
 built on facts rather than guesses. It changes nothing.
 
