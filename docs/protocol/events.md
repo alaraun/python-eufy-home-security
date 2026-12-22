@@ -723,17 +723,18 @@ Other lock pushes (low battery, a door left open, tamper) set no state. A lock's
 report (over its station after a lock command, or over the MQTT broker,
 [mqtt.md](mqtt.md#lock-commands)) sets it with `source` `lock`
 ([locks.md](locks.md#commands)). Between them the lock state comes from its lock-state
-parameter (1912 behind a station, 6000 for a lock that is its own station; the `lock`
-block of its settings file), from a dump, a parameter notify or the device list's copy. A
-lock no station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a
-station this client does not run) has the same reading, kept by the client from the
-device list's copy, its pushes and its MQTT status reports. The cached device list keeps
-its last reading taken as that copy (the eufy app writes each status into its record), and
-the client fetches the list once at start (beside the stations' start) when no list was
-fetched in this run, then on the cloud-state interval. Whether such a lock's broker
-connection is up arrives as `MqttConnectionChanged` ([mqtt.md](mqtt.md#the-client)).
-Every source feeds one reading per lock, and the newest report wins, with the guard mode's
-bounds:
+parameter (1912 behind a station, 6000 for a lock that is its own station; the `lock` block
+of its settings file), from a dump, a parameter notify or the device list's copy. A lock no
+station of the client serves (a Wi-Fi lock without a P2P id, a lock behind a station this
+client does not run) has the same reading, kept by the client from the device list's copy,
+its pushes and its MQTT status reports. The cached device list keeps its newest reading as
+that copy, by the reading's own time (a time ahead of the client's clock holds no later
+reading back; the eufy app writes each status into its record), as it keeps that of a lock
+that is its own station reached on demand, and the client fetches the list once at start
+(beside the stations' start) when no list was fetched in this run, then on the cloud-state
+interval. Whether such a lock's broker connection is up arrives as `MqttConnectionChanged`
+([mqtt.md](mqtt.md#the-client)). Every source feeds one reading per lock, and the newest
+report wins, with the guard mode's bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older

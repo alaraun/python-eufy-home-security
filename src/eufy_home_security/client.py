@@ -31,7 +31,7 @@ from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_ty
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha, PendingInvites
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.lock_routes import LockForm, lock_route
-from .devices.locks import STATE_CODES, LockReading, LockState
+from .devices.locks import STATE_CODES, LockReading, LockState, LockStateSource
 from .devices.model_settings import (
     Setting,
     bundled_codes,
@@ -339,8 +339,8 @@ def _on_demand_stations(devices: Iterable[CloudDevice]) -> Mapping[str, float]:
     WebRTC. Blocking: package data, a worker thread only."""
     out: dict[str, float] = {}
     for device in devices:
-        webrtc = device.is_station and app_webrtc_only(route_device(device))
-        if reached_on_demand(device.device_sn, device.product_code, webrtc_only=webrtc):
+        if reached_on_demand(device.device_sn, device.product_code):
+            webrtc = device.is_station and app_webrtc_only(route_device(device))
             window = keepalive_window(device.product_code) if webrtc else ON_DEMAND_IDLE_CLOSE
             out[device.device_sn] = window
     return MappingProxyType(out)
@@ -485,7 +485,7 @@ class EufySecurity:
         per end, and a change of guard mode to a disarmed mode ends an alarm.
 
         A station reached on demand (a battery device: on the eufy app's list, or a
-        camera or doorbell whose bundled settings declare it a battery device,
+        camera, doorbell or lock whose bundled settings declare it a battery device,
         :func:`~.devices.model_settings.reached_on_demand`) holds no session; the
         decision is taken when the station is built, and the setup probe of
         :meth:`async_station_choices` takes the same one. Its state comes from
@@ -514,8 +514,8 @@ class EufySecurity:
         ``rtc`` extra installed: its session runs over a :class:`~.rtc.link.RtcLink`
         (commands, settings, parameters, history, notifications; no media yet), its
         devices are built with it, and its P2P id is taken as given. It is held like a mains
-        station, or reached on demand by the rule of a P2P station (a battery camera or doorbell as
-        its own station) and as a lock: its link connects for an operation and closes after the
+        station, or reached on demand by the rule of a P2P station (a battery camera, doorbell or
+        lock as its own station): its link connects for an operation and closes after the
         model's keep-alive window idle (:func:`~.devices.model_settings.keepalive_window`: the
         window the eufy app keeps the link of a product on its keep-alive list alive after a
         command; for any other product, which the app lets drop, at the first idle check after the
@@ -606,7 +606,7 @@ class EufySecurity:
         self._mqtt_unwatch: Callable[[], None] | None = None
         # The lock state of listed locks no built station serves.
         self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
-        self._bus.subscribe(self._on_listed_lock_state)
+        self._bus.subscribe(self._on_kept_lock_state)
         self._kept_unsaved = False
         """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
         self._list_fetched = False
@@ -1930,30 +1930,42 @@ class EufySecurity:
             d for d in self._listed_lock_devices() if self._listed_locks.param_of(d) is not None
         ]
 
-    def _on_listed_lock_state(self, event: Event) -> None:
-        if isinstance(event, LockStateChanged) and event.station_sn is None:
+    def _on_kept_lock_state(self, event: Event) -> None:
+        if isinstance(event, LockStateChanged) and event.station_sn in (None, event.device_sn):
             self._keep_lock_states()
 
     def _keep_lock_states(self) -> None:
-        """Write the last reading taken of each lock of :meth:`_copy_locks` into the cached device
-        list as its lock-state parameter (its code and time), as the eufy app writes each status it
-        receives into the lock's record: a warm start reads it at once. Every fetched list keeps it,
-        the newer of it and the list's copy (:meth:`~.storage.SessionCache.set_devices`). A listed
-        device that is no longer such a lock (paired to a built station now, served by another
-        account, or left out by the inclusion, itself or with the station it is paired to) has its
-        kept state dropped. In the store with the next save (the next fetch,
-        :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
-        locks = self._copy_locks()
-        kept = {d.device_sn for d in locks}
+        """Write the last reading taken of each lock of :meth:`_copy_locks`, and of each lock that
+        is its own built station reached on demand (no session reads it at start) and that no other
+        account serves, into the cached device list as its lock-state parameter (its code and time),
+        as the eufy app writes each status it receives into the lock's record: a warm start reads it
+        at once. Every fetched list keeps it, the newer of it and the list's copy
+        (:meth:`~.storage.SessionCache.set_devices`), and a reading older than the cached copy is
+        not written. A station's reading that is the list's copy is in its cached entry already. A
+        listed device that is no longer such a lock (paired to a built station now, its own
+        station's session held, served by another account, or left out by the inclusion, itself or
+        with the station it is paired to) has its kept state dropped. In the store with the next
+        save (the next fetch, :meth:`_save_kept_lock_states`, :meth:`async_close`)."""
+        locks: list[tuple[CloudDevice, LockStates]] = [
+            (d, self._listed_locks) for d in self._copy_locks()
+        ]
+        locks += [
+            (s.device, s._locks)
+            for s in self.stations.values()
+            if s.connects_on_demand and not self._served_elsewhere(s.device)
+        ]
+        kept = {d.device_sn for d, _ in locks}
         for serial in self.listed_devices:
             if serial not in kept and self.cache.drop_device_params(serial):
                 self._kept_unsaved = True
-        for device in locks:
-            param = self._listed_locks.param_of(device)
-            reading = self._listed_locks.taken(device.device_sn)
+        for device, states in locks:
+            param = states.param_of(device)
+            reading = states.taken(device.device_sn)
             code = None if reading is None else STATE_CODES.get(reading.state)
             if param is None or code is None or reading is None:
                 continue
+            if states is not self._listed_locks and reading.source is LockStateSource.CLOUD:
+                continue  # an undated copy reads as dated when the session took it
             if self.cache.set_device_param(device.device_sn, param, str(code), reading.observed_at):
                 self._kept_unsaved = True
 

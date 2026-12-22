@@ -152,9 +152,10 @@ BATTERY_DEVICE_FLAG: Final = "device_is_battery_device"
 """The setting whose declared default marks a model as a battery device **[declared]**: a
 constant of the model's settings, read from no device. See :func:`reached_on_demand`.
 """
-BATTERY_KINDS: Final = frozenset({DeviceKind.CAMERA, DeviceKind.DOORBELL})
-"""The device kinds :func:`reached_on_demand` reads the battery-device flag of: a sensor,
-lock, safe or station declares that flag too, with another meaning.
+BATTERY_KINDS: Final = frozenset({DeviceKind.CAMERA, DeviceKind.DOORBELL, DeviceKind.LOCK})
+"""The device kinds :func:`reached_on_demand` reads the battery-device flag of. Others that
+declare it: a HomeBase with a backup battery, held for the devices paired to it; a sensor,
+which reports through its station; the smart safes, on the eufy app's list.
 """
 _PRODUCT_CODE: Final = re.compile(r"[A-Za-z0-9]{1,32}")
 _SN_SLOTS: Final = frozenset({"$device_sn", "$station_sn"})
@@ -1696,26 +1697,22 @@ def declares_battery(serial: str, settings: Iterable[Setting]) -> bool | None:
     return (BATTERY_PROPERTY in keys) if keys else None
 
 
-def reached_on_demand(serial: str, product_code: str | None, *, webrtc_only: bool = False) -> bool:
+def reached_on_demand(serial: str, product_code: str | None) -> bool:
     """Whether the client reaches the station ``serial`` (model ``product_code``) only on
-    demand, never over a held session: it is on the eufy app's on-demand list
-    (:func:`~.types.connects_on_demand`), it is a camera or doorbell
-    (:data:`BATTERY_KINDS`) whose bundled settings, as its own station, give
-    :data:`BATTERY_DEVICE_FLAG` the declared default True, or it is a lock and
-    ``webrtc_only`` (the eufy app reaches it only over WebRTC,
-    :func:`~.webrtc.app_webrtc_only`).
+    demand, never over a held session, whether its link is P2P or WebRTC: it is on the eufy
+    app's on-demand list (:func:`~.types.connects_on_demand`), or it is a camera, doorbell
+    or lock (:data:`BATTERY_KINDS`) whose bundled settings, as its own station, give
+    :data:`BATTERY_DEVICE_FLAG` the declared default True.
 
-    The flag and lock parts are the library's rule: the app holds no session while it is in
-    the background, and its list leaves out newer battery models. It goes by the model's
-    declared flag, not by how a unit is powered. A camera or doorbell model without a
-    bundled file, without the flag, or with a malformed file keeps a held session. Reads
-    package data on the first call per model: call it off the event loop.
+    The flag part is the library's rule: the app holds no session while it is in the
+    background, and its list leaves out newer battery models. It goes by the model's
+    declared flag, not by how a unit is powered. A model of these kinds without a bundled
+    file, without the flag, or with a malformed file keeps a held session. Reads package
+    data on the first call per model: call it off the event loop.
     """
     if connects_on_demand(serial):
         return True
     model = model_for_serial(serial)
-    if webrtc_only and model is not None and model.kind is DeviceKind.LOCK:
-        return True
     if product_code is None or model is None or model.kind not in BATTERY_KINDS:
         return False
     try:
