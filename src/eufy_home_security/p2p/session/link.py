@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from ipaddress import IPv4Network
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -62,10 +62,12 @@ from ..crypto import (
     frame_encryption,
     gcm_decrypt_broadcast,
     gcm_encrypt_command,
+    opens_conn_init,
     parse_conn_init,
     session_key_from_conn_init,
 )
 from ..did import Did, static_key
+from ..key_override import KeyOverride, KeyOverrideStore, StoredKeyOverride
 from ..messages import (
     conn_init_request,
     decode_command_receipt,
@@ -204,6 +206,7 @@ class LinkStats:
     cipher_id: int | None = None
     conn_init_reply: ConnInitShape | None = None
     key_probe: KeyProbe | None = None
+    key_override: KeyOverride | None = None
     rtc: Mapping[str, Any] | None = None
     """A WebRTC link's connect record (``RtcSessionStats`` as a dict, plus the link's
     ``commands_returned_unopened``); None on P2P."""
@@ -355,6 +358,7 @@ class P2PLink:
         lan_reply_blocked: bool,
         local_networks: Sequence[IPv4Network] | None,
         held_keys: HeldKeys | None = None,
+        key_override: KeyOverrideStore | None = None,
         health: HealthCounters,
         throttle: LogThrottle,
         log_name: str,
@@ -370,6 +374,7 @@ class P2PLink:
         self._credentials = credentials
         self._key_refresh = key_refresh
         self._held_keys = held_keys
+        self._key_override = key_override
         self._host = host
         self._search_host = host
         self._extra_hosts = tuple(extra_hosts)
@@ -395,7 +400,13 @@ class P2PLink:
         self._key_probe: KeyProbe | None = None
         """The last check of the other held keys against a rejected reply."""
         self._rejected_conn_init: ConnInit | None = None
-        """The last CONN_INIT reply the re-fetched key failed the tag check of."""
+        """The last CONN_INIT reply the re-fetched key failed the tag check of, or a key
+        override opened in the named key's place."""
+        self._rejection_open = False
+        """Whether no handshake succeeded without a key override since
+        :attr:`_rejected_conn_init` was kept."""
+        self._override_used: KeyOverride | None = None
+        """The key override that opened the last CONN_INIT reply; None when none did."""
         self._rsa_keyless_at: tuple[int, float] | None = None
         """(cipher id, monotonic time) of the last RSA handshake left without a key after
         a re-fetch: until ``FORCED_REFRESH_COOLDOWN`` passes, that cipher is not
@@ -434,9 +445,16 @@ class P2PLink:
 
     @property
     def rejected_conn_init(self) -> ConnInit | None:
-        """The last ECIES CONN_INIT reply the re-fetched key failed the tag check of (public
-        bytes, kept after a later success; not in :meth:`stats`), None before one."""
+        """The last ECIES CONN_INIT reply the re-fetched key failed the tag check of, or a key
+        override opened in the named key's place (public bytes, kept after a later success;
+        not in :meth:`stats`), None before one."""
         return self._rejected_conn_init
+
+    @property
+    def open_key_rejection(self) -> ConnInit | None:
+        """:attr:`rejected_conn_init` until a handshake succeeds without a key override;
+        then None."""
+        return self._rejected_conn_init if self._rejection_open else None
 
     def stats(self) -> LinkStats:
         """See :meth:`StationLink.stats`."""
@@ -448,6 +466,7 @@ class P2PLink:
             cipher_id=self._cipher_id,
             conn_init_reply=self._conn_init_reply,
             key_probe=self._key_probe,
+            key_override=self._override_used,
         )
 
     async def close(self) -> None:
@@ -706,6 +725,7 @@ class P2PLink:
             self._keys.aes_key = session_key
         else:
             self._keys.session_key = session_key
+        self._rejection_open = self._override_used is not None
         self._health.connects += 1
         self._health.connects_by_path[str(path)] += 1
         self._session._link_up(creds)
@@ -728,15 +748,16 @@ class P2PLink:
     async def _unwrap_conn_init(
         self, frame: Frame, static: bytes, creds: P2PCredentials | None
     ) -> tuple[P2PCredentials, ConnInit, bytes]:
-        """The credentials of the cipher CONN_INIT names, the parsed reply, and the
-        session key they unwrap: a 32-byte GCM key (version 8, ECIES) or a 16-byte
-        AES-128 key (any other version, RSA)."""
+        """The credentials of the cipher CONN_INIT names (of the key override's when that
+        one opens the reply), the parsed reply, and the session key they unwrap: a 32-byte
+        GCM key (version 8, ECIES) or a 16-byte AES-128 key (any other version, RSA)."""
         refetched = creds is not None
         conn_init = parse_conn_init(frame.payload, frame.subheader, static)
         named = conn_init.cipher_id
         self._cipher_id = named
         self._conn_init_version = conn_init.version
         self._keys.rsa_keyless = False
+        self._override_used = None
         _LOGGER.debug(
             "%s: CONN_INIT reply (%d bytes, version %d, encryption %s) names cipher %d",
             self._log_name,
@@ -753,6 +774,8 @@ class P2PLink:
                 version=conn_init.version,
                 encryption=frame.subheader[3],
             )
+        if (stored := self._stored_override()) and stored.override.named_cipher_id != named:
+            await self._drop_override(stored, f"the station names cipher {named}")
         # By the bytes received, not the decrypted body: an ECB reply's zero fill is no key.
         short = conn_init.rsa and len(frame.payload) - 4 < CONN_INIT_RSA_BLOB_LEN
         if conn_init.rsa and (named == CONN_INIT_NO_CIPHER or short):
@@ -811,10 +834,14 @@ class P2PLink:
                 key = session_key_from_conn_init(conn_init, creds.ecc_private_key)
             except HandshakeError as exc:
                 if self._tag_fails(conn_init, creds.ecc_private_key):
+                    if (opened := await self._open_with_override(conn_init, creds)) is not None:
+                        return opened
                     raise _TagMismatchError(
                         str(exc), conn_init=conn_init, key=creds.ecc_private_key
                     ) from exc
                 raise
+            if stored := self._stored_override():
+                await self._drop_override(stored, "the named cipher's key opens the session")
             return creds, conn_init, key
         rsa_key = cast(str, creds.rsa_private_key)  # held_by checked it
         try:
@@ -840,6 +867,52 @@ class P2PLink:
         except ProtocolError:
             return False
 
+    def _stored_override(self) -> StoredKeyOverride | None:
+        return None if self._key_override is None else self._key_override.current()
+
+    async def _drop_override(self, stored: StoredKeyOverride, reason: str) -> None:
+        if self._key_override is not None:
+            await self._key_override.async_drop(stored, reason)
+
+    async def _open_with_override(
+        self, conn_init: ConnInit, creds: P2PCredentials
+    ) -> tuple[P2PCredentials, ConnInit, bytes] | None:
+        """:meth:`_unwrap_conn_init`'s result under the station's key override, for an ECIES
+        reply the named key (``creds``) failed the tag check of; None without one for the
+        cipher it names. One that does not open the reply, or is another owner's, is dropped
+        (None too)."""
+        stored = self._stored_override()
+        if stored is None or stored.override.named_cipher_id != conn_init.cipher_id:
+            return None  # one stored while the credentials loaded may name another cipher
+        override = stored.override
+        if stored.account_id != creds.account_id:
+            await self._drop_override(stored, "the station has another owner")
+            return None
+        try:
+            key = session_key_from_conn_init(conn_init, stored.ecc_private_key)
+        except HandshakeError:
+            await self._drop_override(
+                stored, f"cipher {override.used_cipher_id}'s key does not open the reply either"
+            )
+            return None
+        _LOGGER.debug(
+            "%s: cipher %d's key fails the CONN_INIT tag check; the key override opens it "
+            "with cipher %d's",
+            self._log_name,
+            override.named_cipher_id,
+            override.used_cipher_id,
+        )
+        self._override_used = override
+        self._rejected_conn_init = conn_init
+        self._rejection_open = True
+        used = replace(
+            creds,
+            ecc_private_key=stored.ecc_private_key,
+            cipher_id=override.used_cipher_id,
+            rsa_private_key=None,
+        )
+        return used, conn_init, key
+
     def _key_rejected(self, message: str, err: HandshakeError) -> KeyRejectedError:
         """The :class:`KeyRejectedError` for ``err``; after a tag failure, with the other
         held keys checked against the same reply."""
@@ -859,6 +932,7 @@ class P2PLink:
         the named key failed; record and log the result by cipher id only."""
         named = err.conn_init.cipher_id
         self._rejected_conn_init = err.conn_init
+        self._rejection_open = True
         held = () if self._held_keys is None else self._held_keys()
         tried = 0
         match: int | None = None
@@ -868,11 +942,7 @@ class P2PLink:
             if _key_digest(key) == err.rejected:
                 continue
             tried += 1
-            try:
-                opens = conn_init_tag_matches(err.conn_init, key)
-            except ProtocolError:
-                continue
-            if opens:
+            if opens_conn_init(err.conn_init, key):
                 match = cipher_id
                 break
         probe = self._key_probe = KeyProbe(

@@ -167,6 +167,8 @@ if TYPE_CHECKING:
         HandshakeError,
         InviteCodeError,
         KeyExchangeRefusedError,
+        KeyOverrideError,
+        KeyOverrideRefusal,
         KeyRejectedCause,
         KeyRejectedError,
         LiveStreamLimitError,
@@ -246,6 +248,7 @@ if TYPE_CHECKING:
         SectionCallback,
     )
     from .p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
+    from .p2p.key_override import KeyOverride
     from .p2p.media import (
         LiveAudio,
         MediaKeyType,
@@ -505,6 +508,8 @@ _EXPORTS: dict[str, str] = {
             "HandshakeError",
             "InviteCodeError",
             "KeyExchangeRefusedError",
+            "KeyOverrideError",
+            "KeyOverrideRefusal",
             "KeyRejectedCause",
             "KeyRejectedError",
             "LiveStreamLimitError",
@@ -585,6 +590,7 @@ _EXPORTS: dict[str, str] = {
         ),
         "p2p.session",
     ),
+    "KeyOverride": "p2p.key_override",
     "LiveStream": "p2p.session.media_stream",
     "SessionStats": "p2p.session.stats",
     "ConnInitShape": "p2p.session.stats",
@@ -753,6 +759,9 @@ __all__ = [
     "InviteCodeError",
     "JsonFileStore",
     "KeyExchangeRefusedError",
+    "KeyOverride",
+    "KeyOverrideError",
+    "KeyOverrideRefusal",
     "KeyProbe",
     "KeyRejectedCause",
     "KeyRejectedError",

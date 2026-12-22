@@ -25,6 +25,7 @@ import secrets
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import asdict
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -43,6 +44,7 @@ from .cloud.models import CACHED_PARAM_FIELDS, REGION_KEY, CloudDevice, device_c
 from .devices.types import connects_on_demand
 from .exceptions import StorageError
 from .p2p._json import parse_json
+from .p2p.key_override import KeyOverride, StoredKeyOverride
 from .p2p.transport import ConnectPath
 
 CACHE_VERSION = 2
@@ -104,6 +106,8 @@ KEPT_PARAMS_KEY: Final = "kept_params"
 _LINK_PATH = "link_path"
 # Per-station flag beside it: that link needed a punch because the LAN reply was blocked.
 _LAN_REPLY_BLOCKED = "lan_reply_blocked"
+# Per-station key of the key override (SessionCache.set_key_override).
+_KEY_OVERRIDE = "key_override"
 # ``cloud.mqtt``: each login scope's MQTT certificate and the device set it was asked for.
 _MQTT = "mqtt"
 _CONNECT_PATHS: Final = tuple(str(path) for path in ConnectPath)
@@ -247,6 +251,8 @@ class SessionCache:
                                    "rsa_ciphers": {"40": "…"},
                                    "refresh_attempts": {"cipher": <epoch s>},
                                    "key_refresh": <epoch s>,
+                                   "key_override": {"named": 42, "used": 77, "key": "…",
+                                                    "account_id": "…"},
                                    "dsk": {"key": "…", "expiration": <epoch s>},
                                    "link_path": "lan" | "rendezvous",
                                    "lan_reply_blocked": true,
@@ -378,8 +384,9 @@ class SessionCache:
         The stored version, the sections present, which fields the cloud session and
         the push registration hold (names, never values), the number of cached devices,
         and per station (keyed by :func:`redact_serial`) whether the owner account id
-        and the P2P cipher key are cached and whether the station named the cipher id
-        (``cipher_id_named``), merged with ``station_details[serial]``. A
+        and the P2P cipher key are cached, whether the station named the cipher id
+        (``cipher_id_named``) and the key override's two cipher ids (``key_override``,
+        None without one), merged with ``station_details[serial]``. A
         section not in :data:`CACHE_SECTIONS` is listed by name only. Never a password,
         token, key, openudid, user id, push credential, full serial, DID or IP.
         """
@@ -394,11 +401,13 @@ class SessionCache:
             ciphers = entry.get("ciphers")
             ciphers = ciphers if isinstance(ciphers, dict) else {}
             cipher_id = self.station_cipher_id(serial)
+            stored = self.key_override(serial)
             stations[label] = {
                 "account_id_cached": _present(entry.get("account_id")),
                 "cipher_id": cipher_id,
                 "cipher_id_named": self.station_named_cipher_id(serial) is not None,
                 "cipher_cached": _present(ciphers.get(str(cipher_id))),
+                "key_override": None if stored is None else asdict(stored.override),
                 **details.get(serial, {}),
             }
         return {
@@ -516,8 +525,11 @@ class SessionCache:
     def ecc_cipher_keys(self) -> list[tuple[int, str]]:
         """Every cached ECC private key of the account, any station, as (cipher id, key)
         pairs sorted by cipher id, each pair once. Secrets: never log them."""
+        return self._ecc_keys_of(self.station_serials())
+
+    def _ecc_keys_of(self, serials: Iterable[str]) -> list[tuple[int, str]]:
         pairs: dict[tuple[int, str], None] = {}
-        for serial in self.station_serials():
+        for serial in serials:
             ciphers = self.station(serial).get("ciphers")
             if not isinstance(ciphers, dict):
                 continue
@@ -525,6 +537,15 @@ class SessionCache:
                 if isinstance(key, str) and key and str(cipher_id).isdigit():
                     pairs[int(cipher_id), key] = None
         return sorted(pairs)
+
+    def owner_ecc_cipher_keys(self, account_id: str) -> list[tuple[int, str]]:
+        """The cached ECC private keys (:meth:`ecc_cipher_keys`) of the stations whose
+        cached owner is ``account_id``. Secrets: never log them."""
+        return self._ecc_keys_of(
+            serial
+            for serial in self.station_serials()
+            if self.station_account_id(serial) == account_id
+        )
 
     def rsa_cipher_key(self, serial: str, cipher_id: int) -> str | None:
         """The cached RSA private key (the cloud's ``private_key``) of ``cipher_id`` for
@@ -777,6 +798,45 @@ class SessionCache:
         stations = self._doc.get("stations")
         entry = stations.get(serial) if isinstance(stations, dict) else None
         return isinstance(entry, dict) and entry.pop("key_refresh", None) is not None
+
+    # ── key override (per station) ───────────────────────────────────────────
+
+    def key_override(self, serial: str) -> StoredKeyOverride | None:
+        """The key override stored for ``serial`` (:meth:`set_key_override`); None without
+        one and for a malformed entry. Holds a key: never log it."""
+        stations = self._doc.get("stations")
+        entry = stations.get(serial) if isinstance(stations, dict) else None
+        stored = entry.get(_KEY_OVERRIDE) if isinstance(entry, dict) else None
+        if not isinstance(stored, dict):
+            return None
+        named, used = _param_id(stored.get("named")), _param_id(stored.get("used"))
+        key, account_id = stored.get("key"), stored.get("account_id")
+        if named is None or used is None:
+            return None
+        if not (isinstance(key, str) and key and isinstance(account_id, str) and account_id):
+            return None
+        return StoredKeyOverride(
+            override=KeyOverride(named_cipher_id=named, used_cipher_id=used),
+            account_id=account_id,
+            ecc_private_key=key,
+        )
+
+    def set_key_override(self, serial: str, stored: StoredKeyOverride) -> None:
+        """Keep ``stored`` for ``serial``. Its key stays in this entry, never among the
+        station's ``ciphers``: those are read as the cloud's whole answer for an id, the RSA
+        key a recording may need included."""
+        self.station(serial)[_KEY_OVERRIDE] = {
+            "named": stored.override.named_cipher_id,
+            "used": stored.override.used_cipher_id,
+            "key": stored.ecc_private_key,
+            "account_id": stored.account_id,
+        }
+
+    def drop_key_override(self, serial: str) -> bool:
+        """Forget ``serial``'s key override and its key; whether an entry was stored."""
+        stations = self._doc.get("stations")
+        entry = stations.get(serial) if isinstance(stations, dict) else None
+        return isinstance(entry, dict) and entry.pop(_KEY_OVERRIDE, None) is not None
 
     # ── cloud throttle ───────────────────────────────────────────────────────
 
