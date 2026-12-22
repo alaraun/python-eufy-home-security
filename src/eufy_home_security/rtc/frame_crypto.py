@@ -1,4 +1,4 @@
-"""The in-frame encryption of a live call's video, inside SRTP.
+"""The in-frame encryption of a live call's media, the only encryption its packets carry.
 
 AES-128-GCM under the call's key and IV (:attr:`~.session.CallAnswer.call_key` and ``call_iv``, read
 as C strings: the key's first 16 bytes, the IV's first 63, the same IV for every frame;
@@ -6,8 +6,9 @@ as C strings: the key's first 16 bytes, the IV's first 63, the same IV for every
 are the parameter sets, each in its own RTP payload (H.265 VPS, SPS, PPS; H.264 SPS, PPS; the first
 two bytes clear), and each keyframe from two bytes into its first IDR slice to the end of the access
 unit, as one message (later slices' start codes lie inside it). Other frames are clear, and so is a
-keyframe without such an IDR slice or shorter than :data:`MIN_SEALED_KEYFRAME`. Declared (eufy app);
-see docs/protocol/rtc-signaling.md § Media plane.
+keyframe without such an IDR slice or shorter than :data:`MIN_SEALED_KEYFRAME`. An audio payload is
+encrypted whole, with no clear bytes. Declared (eufy app); see docs/protocol/rtc-signaling.md
+§ Media plane.
 """
 
 from __future__ import annotations
@@ -100,6 +101,16 @@ class MediaCipher:
             return payload[:CLEAR_PREFIX] + self._open(payload[CLEAR_PREFIX:])
         except InvalidTag as err:
             raise ProtocolError("RTC parameter set failed authentication") from err
+
+    def audio(self, payload: bytes) -> bytes:
+        """An audio RTP ``payload`` opened. Raises :class:`~..exceptions.ProtocolError` when
+        it is too short for a tag or its tag does not verify."""
+        if len(payload) < TAG_LEN:
+            raise ProtocolError("RTC audio shorter than its tag")
+        try:
+            return self._open(payload)
+        except InvalidTag as err:
+            raise ProtocolError("RTC audio failed authentication") from err
 
     def keyframe(self, codec: VideoCodec, unit: bytes) -> bytes:
         """The Annex-B keyframe ``unit`` opened from its first IDR slice on (H.265 type 19,

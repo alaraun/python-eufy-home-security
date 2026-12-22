@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.rtc.media import PayloadType, RtpPacket
-from eufy_home_security.rtc.sdp import SDES_INLINE_KEY
-from eufy_home_security.rtc.srtp import SrtpContext
 from eufy_home_security.testing.rtc_media import (
+    DEVICE_AUDIO_SSRC,
     MEDIA_IV,
     MEDIA_KEY,
     VIDEO_SSRC,
@@ -24,8 +24,7 @@ from eufy_home_security.testing.rtc_media import (
 
 
 def opened(datagrams: list[bytes]) -> list[RtpPacket]:
-    srtp = SrtpContext.from_inline(SDES_INLINE_KEY)
-    return [RtpPacket.parse(srtp.unprotect(d)) for d in datagrams]
+    return [RtpPacket.parse(d) for d in datagrams]
 
 
 def test_an_h264_keyframe_on_the_wire() -> None:
@@ -73,6 +72,46 @@ def test_the_slices_after_the_first_idr_ride_inside_its_seal() -> None:
     assert len(payloads) == 3
     opened_idr = AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, payloads[2][2:], None)
     assert payloads[2][:2] + opened_idr == annex_b(nals[2:])[4:]
+
+
+def test_a_fec_packet_repeats_the_first_protected_sequence_number() -> None:
+    tx = FakeRtcMediaSender(VideoCodec.HEVC, sequence=0xFFFF)
+    unit = tx.access_unit(keyframe(VideoCodec.HEVC, size=100), 7)
+    fec = tx.fec_packet(len(unit), 7)
+    after = tx.packet(PayloadType.H265, b"\x02\x01x", 8, marker=True)
+    assert (len(unit), fec[:4]) == (4, b"\x80\x2f\xff\xff")
+    assert fec[4:12] == unit[0][4:12]  # the frame's timestamp and SSRC
+    assert fec[12:20] == b"\x00\x04\x00\x01\x00\x00\x00\x00"
+    assert RtpPacket.parse(after).sequence == 3
+
+
+def test_an_audio_frame_is_sealed_whole() -> None:
+    packet = RtpPacket.parse(FakeRtcMediaSender(VideoCodec.H264).audio_packet(b"aac frame", 960))
+    assert (packet.payload_type, packet.marker) == (PayloadType.AUDIO, True)
+    assert AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, packet.payload, None) == b"aac frame"
+
+
+def test_audio_has_its_own_ssrc_and_sequence() -> None:
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
+    video = [tx.access_unit([h264_nal(1, b"slice")], 0)[0]]
+    audio = [tx.audio_packet(b"aac", 0), tx.audio_packet(b"aac", 960)]
+    video += tx.access_unit([h264_nal(1, b"slice")], 3000)
+    assert [(p.ssrc, p.sequence) for p in opened([*video, *audio])] == [
+        (VIDEO_SSRC, 1000),
+        (VIDEO_SSRC, 1001),
+        (DEVICE_AUDIO_SSRC, 0),
+        (DEVICE_AUDIO_SSRC, 1),
+    ]
+
+
+def test_a_header_extension_goes_in_every_packet() -> None:
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=None, extension=b"\1\2\3\4\5\6\7\x08")
+    [wire] = tx.access_unit([h264_nal(1, b"slice")], 0)
+    assert wire[0] == 0x90
+    assert wire[12:24] == b"\xbe\xde\x00\x02\1\2\3\4\5\6\7\x08"
+    assert RtpPacket.parse(wire).payload == h264_nal(1, b"slice")
+    with pytest.raises(ValueError, match="32-bit"):
+        FakeRtcMediaSender(VideoCodec.H264, extension=b"abc")
 
 
 def test_h264_ids_are_exp_golomb_coded_by_hand() -> None:

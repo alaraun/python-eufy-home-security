@@ -27,8 +27,8 @@ Never imported by the package itself: import it from a test suite only.
   (:meth:`~.rtc.FakeRtcServer.ice_factory`) for
   :class:`~eufy_home_security.rtc.session.RtcSession`; needs no extra.
 - :mod:`.rtc_media` (import it directly): :class:`~.rtc_media.FakeRtcMediaSender`, the
-  datagrams a device sends on a live call (synthetic video in the in-frame encryption and
-  SRTP, or plain RTP), and :data:`~.rtc_media.STREAM_HEARTBEAT`, the station's heartbeat,
+  datagrams a device sends on a live call (synthetic video in the in-frame encryption, in
+  plain RTP), and :data:`~.rtc_media.STREAM_HEARTBEAT`, the station's heartbeat,
   for :class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`.
 """
 

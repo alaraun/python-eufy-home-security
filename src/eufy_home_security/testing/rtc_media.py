@@ -1,9 +1,9 @@
-"""The media half of an RTC live call, as a device sends it: synthetic video in SRTP.
+"""The media half of an RTC live call, as a device sends it: synthetic video in plain RTP.
 
 :class:`FakeRtcMediaSender` turns Annex-B access units into the datagrams a device sends on a
-live call: RTP packets (single NAL units, or fragmentation units past the MTU), the
-parameter sets and keyframes sealed with the call's in-frame key as the device seals them,
-and SRTP under the SDP template's constant key (or none, for plain RTP). Feed them to
+live call: plain RTP packets (single NAL units, or fragmentation units past the MTU), the
+parameter sets and keyframes sealed with the call's in-frame key as the device seals them.
+Feed them to
 :class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`. The packetizer here is written
 apart from the library's depacketizers. Synthetic content only.
 """
@@ -29,14 +29,14 @@ from ..rtc.data_channel import DataMsgType, KcpDataChannel
 from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
 from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
-from ..rtc.sdp import SDES_INLINE_KEY
-from ..rtc.srtp import SrtpContext
 
 MEDIA_KEY: Final = b"KKKKKKKKkkkkkkkk"
 """A synthetic in-frame content key (16 ASCII bytes, as in a device's answer)."""
 MEDIA_IV: Final = b"IIIIIIiiiiii"
 """A synthetic in-frame IV (12 ASCII bytes)."""
 VIDEO_SSRC: Final = 0x5EC0FFEE
+DEVICE_AUDIO_SSRC: Final = 0x0A0D10
+"""The device's audio SSRC, which its command-channel packets carry too."""
 START_CODE: Final = b"\x00\x00\x00\x01"
 START_LIVE: Final = 1003
 """The live open's command id (a 1350's ``cmd``)."""
@@ -54,6 +54,11 @@ FIRST_SLICE: Final = 0x88
 _PARAMETER_SETS: Final = {VideoCodec.HEVC: (32, 33, 34), VideoCodec.H264: (7, 8)}
 _IDR: Final = {VideoCodec.HEVC: 19, VideoCodec.H264: 5}
 _PAYLOAD_TYPE: Final = {VideoCodec.HEVC: PayloadType.H265, VideoCodec.H264: PayloadType.H264}
+_FEC_TYPE: Final = {
+    VideoCodec.HEVC: PayloadType.RS_FEC_47,
+    VideoCodec.H264: PayloadType.RS_FEC_45,
+}
+"""The forward error correction payload type a HomeBase 3 sends beside each codec."""
 
 
 def _kind(codec: VideoCodec, nal: bytes) -> int:
@@ -123,7 +128,8 @@ def annex_b(nals: Sequence[bytes]) -> bytes:
 
 
 class FakeRtcMediaSender:
-    """A device's video sender on one live call (one SSRC, one codec)."""
+    """A device's media sender on one live call: video of one codec, and audio, each on an
+    SSRC and a sequence of its own."""
 
     def __init__(
         self,
@@ -131,33 +137,78 @@ class FakeRtcMediaSender:
         *,
         key: bytes | None = MEDIA_KEY,
         iv: bytes = MEDIA_IV,
-        inline: str = SDES_INLINE_KEY,
         ssrc: int = VIDEO_SSRC,
         mtu: int = 1200,
         sequence: int = 1000,
-        srtp: bool = True,
+        extension: bytes = b"",
     ) -> None:
-        """``srtp`` False sends plain RTP (no SRTP layer)."""
+        """``extension``, whole 32-bit words, goes in every packet as its RTP header
+        extension; empty for none."""
+        if len(extension) % 4:
+            raise ValueError("an RTP header extension is whole 32-bit words")
         self.codec = codec
         self._aead = None if key is None else AESGCM(key)
         self._iv = iv
-        self._srtp = SrtpContext.from_inline(inline) if srtp else None
+        self._extension = (
+            struct.pack("!HH", 0xBEDE, len(extension) // 4) + extension if extension else b""
+        )
         self._ssrc = ssrc
         self._mtu = mtu
         self._seq = sequence & 0xFFFF
+        self._audio_seq = 0
 
     def packet(self, payload_type: int, payload: bytes, timestamp: int, *, marker: bool) -> bytes:
-        """One SRTP (or plain RTP) datagram of ``payload``; the sequence number advances."""
+        """One RTP datagram of ``payload`` on the video's SSRC; its sequence number
+        advances."""
+        datagram = self._datagram(payload_type, payload, self._seq, timestamp, marker=marker)
+        self._seq = (self._seq + 1) & 0xFFFF
+        return datagram
+
+    def fec_packet(
+        self,
+        protected: int,
+        timestamp: int,
+        *,
+        payload_type: int | None = None,
+        data: bytes = b"\xfe" * 100,
+    ) -> bytes:
+        """One forward error correction datagram (``payload_type``, the codec's when None)
+        for the last ``protected`` packets sent: on the video's SSRC, under the first
+        protected packet's sequence number (the sequence does not advance). Its payload is
+        the counts of protected and correction packets, an index and synthetic ``data``."""
+        first = (self._seq - protected) & 0xFFFF
+        payload = struct.pack("!HHHH", protected, 1, 0, 0) + data
+        kind = _FEC_TYPE[self.codec] if payload_type is None else payload_type
+        return self._datagram(kind, payload, first, timestamp, marker=False)
+
+    def audio_packet(self, frame: bytes, timestamp: int) -> bytes:
+        """One audio datagram of the AAC ``frame``, sealed whole on an encrypted call, on
+        :data:`DEVICE_AUDIO_SSRC` and the audio's own sequence."""
+        sealed = frame if self._aead is None else self._aead.encrypt(self._iv, frame, None)
+        sequence, self._audio_seq = self._audio_seq, (self._audio_seq + 1) & 0xFFFF
+        return self._datagram(
+            PayloadType.AUDIO, sealed, sequence, timestamp, marker=True, ssrc=DEVICE_AUDIO_SSRC
+        )
+
+    def _datagram(
+        self,
+        payload_type: int,
+        payload: bytes,
+        sequence: int,
+        timestamp: int,
+        *,
+        marker: bool,
+        ssrc: int | None = None,
+    ) -> bytes:
         header = struct.pack(
             "!BBHII",
-            0x80,
+            0x90 if self._extension else 0x80,
             payload_type | (0x80 if marker else 0),
-            self._seq,
+            sequence,
             timestamp & 0xFFFFFFFF,
-            self._ssrc,
+            self._ssrc if ssrc is None else ssrc,
         )
-        self._seq = (self._seq + 1) & 0xFFFF
-        return header + payload if self._srtp is None else self._srtp.protect(header + payload)
+        return header + self._extension + payload
 
     def wire_nals(self, nals: Sequence[bytes]) -> list[bytes]:
         """The NAL units as the device sends them: each parameter set sealed on its own,
@@ -206,8 +257,6 @@ class FakeRtcMediaSender:
         ]
 
 
-#: The device's audio SSRC its command-channel packets carry.
-DEVICE_AUDIO_SSRC: Final = 0x0A0D10
 #: Frames between two keyframes of the fake's video.
 KEYFRAME_EVERY: Final = 10
 #: The RTP clock step of one frame (90 kHz, 30 fps).
@@ -219,7 +268,9 @@ class FakeLiveDevice:
     """The device end of a live call, and of the station's data call: answers the live
     open and stop on the call's command route (``AZWC`` RTCP APP, the command channel,
     sealed XZYH commands) or as COMMAND messages on the data call's data channel
-    (:meth:`attach_data`), and streams synthetic video on the live call between them.
+    (:meth:`attach_data`), and streams synthetic video on the live call between them, each
+    frame followed by a forward error correction packet, every packet with an RTP header
+    extension.
 
     It takes a command only in the eufy app's form: an XZYH frame whose header byte 0x0b
     is 0, whose byte 0x0e is a stream number (10 to 251) on a 1700 live open and 0 on any
@@ -425,7 +476,7 @@ class FakeLiveDevice:
                 await self._channel.send_data(frame)
 
     async def _stream(self) -> None:
-        sender = FakeRtcMediaSender(self.codec, key=self.key, iv=self.iv)
+        sender = FakeRtcMediaSender(self.codec, key=self.key, iv=self.iv, extension=bytes(8))
         number = 0
         with contextlib.suppress(CommunicationError):
             while True:
@@ -434,7 +485,9 @@ class FakeLiveDevice:
                     if number % KEYFRAME_EVERY == 0
                     else delta_frame(self.codec, seed=number)
                 )
-                for datagram in sender.access_unit(nals, number * FRAME_TICKS):
+                unit = sender.access_unit(nals, number * FRAME_TICKS)
+                fec = sender.fec_packet(len(unit), number * FRAME_TICKS)
+                for datagram in [*unit, fec]:
                     await self._ice.send(datagram)
                 number += 1
                 self.frames_sent = number

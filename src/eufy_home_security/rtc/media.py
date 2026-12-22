@@ -1,12 +1,12 @@
 """The media plane's pure parts: RTP and RTCP framing, H.264 and H.265 depacketizing,
 the CALL's TURN relay and ICE candidate lines.
 
-A live view over RTC runs on one ICE connection carrying SRTP (keyed through the SDP's
-SDES line), RTP video (payload type 97 H.265, 99 H.264), FlexFEC (125) and audio (111,
-AAC in a slot the SDP labels Opus), and the station's stream heartbeat (44). Commands
-travel as RTCP APP packets on the same connection (:mod:`.rtcp_channel`) or over the
-data channel (:mod:`.data_channel`). Declared (eufy app); no media has been received
-from a device yet.
+A live view over RTC runs on one ICE connection carrying plain RTP and RTCP (the SDP names
+an SRTP key, but neither side applies SRTP): video (payload type 97 H.265, 99 H.264), its
+forward error correction (45, 47; FlexFEC 125), audio (111, AAC in a slot the SDP labels
+Opus), and the station's stream heartbeat (44). Commands travel as RTCP APP packets on the
+same connection (:mod:`.rtcp_channel`) or over the data channel (:mod:`.data_channel`).
+Declared (eufy app); see docs/protocol/rtc-signaling.md § Media plane.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import logging
 import struct
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from typing import Any, ClassVar, Final
 
 from .._logging import LogThrottle, redact
@@ -41,12 +41,21 @@ class PayloadType(IntEnum):
     H265 = 97
     H264 = 99
     FLEXFEC = 125
+    RS_FEC_45 = 45
+    RS_FEC_47 = 47
+    """Reed-Solomon forward error correction of the video, on the video's SSRC: the eufy
+    app's player takes both values alike. The packet's sequence number is the first one of
+    the media packets it protects, so it has no place of its own in the video's order."""
     STREAM_HEARTBEAT = 44
     """The station's stream heartbeat, not media (declared, eufy app: its player takes
     payload type 44 as the heartbeat; verified on a HomeBase 3: 20-byte plain RTP with the
     marker bit, sequence number, timestamp and SSRC 0, about 3 per second)."""
 
 
+FEC_PAYLOAD_TYPES: Final = frozenset(
+    {PayloadType.FLEXFEC, PayloadType.RS_FEC_45, PayloadType.RS_FEC_47}
+)
+"""The payload types that carry forward error correction (the client rebuilds nothing)."""
 MEDIA_PAYLOAD_TYPES: Final = frozenset(PayloadType) - {PayloadType.STREAM_HEARTBEAT}
 """The payload types that carry media."""
 
@@ -107,6 +116,35 @@ def candidate_body(line: str) -> str:
 # ── RTP ──────────────────────────────────────────────────────────────────────
 
 
+class RtpDrop(StrEnum):
+    """Why a datagram does not read as an RTP packet."""
+
+    SHORT = "short"
+    """Shorter than an RTP header."""
+    VERSION = "version"
+    """Another RTP version."""
+    EXTENSION = "extension"
+    """A header extension cut short."""
+    HEADER = "header"
+    """Shorter than its own header (CSRCs, extension)."""
+    PADDING = "padding"
+    """Its padding is longer than its payload."""
+
+
+_DROP_TEXT: Final = {
+    RtpDrop.SHORT: "RTP packet shorter than an RTP header",
+    RtpDrop.VERSION: "RTP packet of another version",
+    RtpDrop.EXTENSION: "RTP header extension truncated",
+    RtpDrop.HEADER: "RTP packet shorter than its header",
+    RtpDrop.PADDING: "RTP packet shorter than its padding",
+}
+
+
+def drop_text(reason: RtpDrop) -> str:
+    """The error text of a ``reason``."""
+    return _DROP_TEXT[reason]
+
+
 @dataclass(frozen=True, slots=True)
 class RtpPacket:
     """One RTP packet (header extension and padding removed)."""
@@ -122,22 +160,33 @@ class RtpPacket:
     def parse(cls, data: bytes) -> RtpPacket:
         """Parse one RTP packet. Raises :class:`~.exceptions.ProtocolError` for another
         version or a header (CSRCs, extension, padding) longer than the packet."""
+        packet = cls.read(data)
+        if isinstance(packet, RtpDrop):
+            raise ProtocolError(drop_text(packet))
+        return packet
+
+    @classmethod
+    def read(cls, data: bytes) -> RtpPacket | RtpDrop:
+        """:meth:`parse`, with the reason a packet does not read returned instead of
+        raised."""
         if len(data) < RTP_HEADER_LEN:
-            raise ProtocolError("RTP packet shorter than its header")
+            return RtpDrop.SHORT
         b0, b1, seq, ts, ssrc = struct.unpack_from("!BBHII", data, 0)
         if b0 >> 6 != RTP_VERSION:
-            raise ProtocolError(f"RTP version {b0 >> 6}")
+            return RtpDrop.VERSION
         offset = RTP_HEADER_LEN + 4 * (b0 & 0x0F)
         if b0 & 0x10:
             if len(data) < offset + 4:
-                raise ProtocolError("RTP header extension truncated")
+                return RtpDrop.EXTENSION
             words = struct.unpack_from("!H", data, offset + 2)[0]
             offset += 4 + 4 * words
         end = len(data)
+        if offset > end:
+            return RtpDrop.HEADER
         if b0 & 0x20:
             end -= data[-1]
-        if offset > end:
-            raise ProtocolError("RTP packet shorter than its header")
+            if offset > end:
+                return RtpDrop.PADDING
         return cls(b1 & 0x7F, bool(b1 & 0x80), seq, ts, ssrc, data[offset:end])
 
 
@@ -232,7 +281,12 @@ class _Depacketizer:
 
     def push(self, packet: RtpPacket) -> list[AccessUnit]:
         """Take one packet; returns the frames it completes (none, or one or two when a
-        new timestamp ends the previous frame)."""
+        new timestamp ends the previous frame). A packet without a payload (padding) only
+        takes its place in the sequence."""
+        if not packet.payload:
+            if packet.sequence == self._next_seq:
+                self._next_seq = (packet.sequence + 1) & 0xFFFF
+            return []
         if self._cut:
             self._cut = False
             if not self.begins_nal_unit(packet.payload):
@@ -302,6 +356,14 @@ class _Depacketizer:
         if kind is None or payload[0] & 0x80 or not cls._base_layer(payload):
             return False
         return kind in cls.SINGLE or kind in (cls._AGGREGATE, cls._FRAGMENT)
+
+    @classmethod
+    def begun_types(cls, payload: bytes) -> list[int]:
+        """The types of the NAL units an RTP payload begins (none for a fragment's middle or
+        end, and for a payload without a payload header of this format)."""
+        if not cls.reads_as_payload_header(payload) or not cls.begins_nal_unit(payload):
+            return []
+        return cls._types(payload)
 
     @classmethod
     def _base_layer(cls, _payload: bytes) -> bool:

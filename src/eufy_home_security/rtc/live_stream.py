@@ -15,8 +15,8 @@ frames already queued), or the error handed to :meth:`~RtcLiveStream.abort`. A r
 lets ``queue_frames`` pile up loses video up to the next keyframe (:attr:`dropped`).
 :meth:`~RtcLiveStream.keyframes` taps the video keyframes beside the reader (a live image of
 an open view). Closing the stream logs the call's receive counts at INFO
-(:meth:`~.live_media.ReceiverStats.summary`). Declared (eufy app); not run against a device
-yet.
+(:meth:`~.live_media.ReceiverStats.summary`). Declared (eufy app); no frame has been decoded
+from a device yet.
 """
 
 from __future__ import annotations

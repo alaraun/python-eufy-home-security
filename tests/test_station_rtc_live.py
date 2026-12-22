@@ -186,7 +186,7 @@ async def test_the_stations_stats_carry_the_last_live_calls_receive_counts(
     assert record is not None
     assert record["channel"] == DOORBELL.channel
     assert record["frames"] >= 3
-    assert record["groups"]["pt99 ssrc#1"]["authenticated"] > 0
+    assert record["groups"]["pt99 ssrc#1"]["nal_headers"] > 0
     text = json.dumps(record)
     secrets = (SYNTHETIC.station_sn, DOORBELL.device_sn, SYNTHETIC.did, SYNTHETIC.account_id)
     for value in (*secrets, MEDIA_KEY.decode(), str(VIDEO_SSRC)):

@@ -2601,20 +2601,24 @@ picks: the live call or the station's data call, opened beside it on the same lo
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
-the client's close ends it, no live stop sent). Its live image (`ImageSource.LIVE`,
-declared) is the next keyframe of the newest live view open on that camera (no second
-call), else a fresh keyframe of a live call opened for the image and ended after it, which
-wakes a battery camera as a P2P live image does; that image has no `width` or `height`. A
-live snapshot (`async_snapshot` without `recording`) is that keyframe too, as the eufy
-app's live player takes its snapshot from the call. A live image never places a call
-beside a live view of that camera: an image asked while a view opens takes its keyframe
-from that view, and a view asked while an image's own call runs opens after that call ends
-(a few seconds; `RTC_IMAGE_CALL_WAIT`, 290 s, at most, then `DeviceTimeoutError`). The
-image's own call ends at `RTC_IMAGE_CALL_TIMEOUT` (270 s) without a keyframe, and one live
-image takes `eufy_home_security.station.RTC_LIVE_IMAGE_TIMEOUT` (540 s) at most from the
-ask to its image or `DeviceTimeoutError`, its waits for views, taps and own call together
-(also where views keep ending before their keyframe): cap a live image job with that one
-name. Unlike a P2P live snapshot, a live snapshot of such a camera is a capture as the
+the client's close ends it, no live stop sent). A WebRTC live view is not authenticated:
+someone on the network path can watch parts of it and replace the picture. Do not base a
+security decision on it, and say so where the user turns the option on
+([rtc-signaling.md § Media plane](../protocol/rtc-signaling.md#media-plane)). Its live
+image (`ImageSource.LIVE`, declared) is the next keyframe of the newest live view open on
+that camera (no second call), else a fresh keyframe of a live call opened for the image
+and ended after it, which wakes a battery camera as a P2P live image does; that image has
+no `width` or `height`. A live snapshot (`async_snapshot` without `recording`) is that
+keyframe too, as the eufy app's live player takes its snapshot from the call. A live image
+never places a call beside a live view of that camera: an image asked while a view opens
+takes its keyframe from that view, and a view asked while an image's own call runs opens
+after that call ends (a few seconds; `RTC_IMAGE_CALL_WAIT`, 290 s, at most, then
+`DeviceTimeoutError`). The image's own call ends at `RTC_IMAGE_CALL_TIMEOUT` (270 s)
+without a keyframe, and one live image takes
+`eufy_home_security.station.RTC_LIVE_IMAGE_TIMEOUT` (540 s) at most from the ask to its
+image or `DeviceTimeoutError`, its waits for views, taps and own call together (also where
+views keep ending before their keyframe): cap a live image job with that one name. Unlike
+a P2P live snapshot, a live snapshot of such a camera is a capture as the
 `LIVE` image is: it joins a `LIVE` image running for that camera, emits
 `CameraBusyChanged`, makes PTZ commands and preset captures raise `DeviceBusyError` while
 it runs, and a caller's cancel does not stop it (a live view asked meanwhile waits for its
@@ -4661,13 +4665,16 @@ behind the station received, open or ended (a call whose live open failed after 
 up included), None before one: `channel` (the camera's; a call that fails before its connection, at
 the CALL or ICE step, leaves the record of the call before it, which may be another camera's),
 `media_packets`, `heartbeats` (the station's stream heartbeat, payload type 44, which is not media),
-`frames`, `dropped` by reason (`short`, `version`, `extension`, `header`, `auth`, `malformed`) and
-`groups` by payload type and SSRC arrival order (`"pt99 ssrc#1"`: `packets`, `authenticated`,
-`dropped`, `nal_headers`, `min_size`, `max_size`), the channel and counts only. For "the WebRTC live
-view decodes no keyframe", look there (the same counts are logged at INFO when each live view
-closes, with the station and the camera's channel): video packets that SRTP does not open (`auth`,
-`short`) with `nal_headers` close to their count are unprotected video; see [rtc-signaling.md §
-Receiving](../protocol/rtc-signaling.md#media-plane).
+`frames`, `sealed` (whether the client read the media as encrypted), `late`, `lost`,
+`order_restarts`, `audio` (counted, not delivered: a WebRTC live view has no sound),
+`audio_failed`, `fec`, `parameter_sets_failed`, `keyframes_failed`, `keyframes_incomplete`,
+`dropped` by reason (`short`, `version`, `extension`, `header`, `padding`) and `groups` by payload
+type and SSRC arrival order (`"pt99 ssrc#1"`: `packets`, `dropped`, `nal_headers`, `nal_types`,
+`min_size`, `max_size`), the channel and counts only. For "the WebRTC live view decodes no
+keyframe", look there (the same counts are logged at INFO when each live view closes, with the
+station and the camera's channel): [rtc-signaling.md §
+Receiving](../protocol/rtc-signaling.md#media-plane) has a table of which counts name which failing
+layer.
 
 ## Testing the integration
 
@@ -4782,7 +4789,9 @@ station's record. A setting whose write is a scalar (ECB-form) command, of the s
 a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
 guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
 data channel. The link is declared from the eufy app and not verified on hardware: offer
-it as an experimental option, off by default. Without the opt-in or the extra the station
+it as an experimental option, off by default. The same option opens the WebRTC live views
+of cameras behind a HomeBase 3 or T8025, which are not authenticated
+([Which cameras stream](#which-cameras-stream)). Without the opt-in or the extra the station
 is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed); a
 lock on its own (a T8532 or T85M1) is then still served over MQTT (`served_by` `mqtt`, a
 `lock` entity on its own device), and only its camera, settings and station events need

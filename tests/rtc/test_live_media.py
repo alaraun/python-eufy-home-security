@@ -1,4 +1,4 @@
-"""``rtc/live_media.py``: a live call's SRTP datagrams to the frames a P2P stream yields."""
+"""``rtc/live_media.py``: a live call's RTP datagrams to the frames a P2P stream yields."""
 
 from __future__ import annotations
 
@@ -17,10 +17,13 @@ from eufy_home_security.rtc.live_media import (
     PacketGroup,
     RtcMediaReceiver,
 )
-from eufy_home_security.rtc.media import PayloadType, RtcpApp
-from eufy_home_security.rtc.reorder import REORDER_WINDOW
-from eufy_home_security.rtc.sdp import SDES_INLINE_KEY
-from eufy_home_security.rtc.srtp import MAX_SSRCS, SrtpContext
+from eufy_home_security.rtc.media import PayloadType, RtcpApp, RtpPacket
+from eufy_home_security.rtc.reorder import (
+    MAX_DROPOUT,
+    MAX_MISORDER,
+    MAX_SSRCS,
+    REORDER_WINDOW,
+)
 from eufy_home_security.testing.rtc_media import (
     FIRST_SLICE,
     MEDIA_IV,
@@ -54,13 +57,16 @@ class Clock:
 
 def receiver(*, key: bytes | None = MEDIA_KEY, clock: Clock | None = None) -> RtcMediaReceiver:
     cipher = None if key is None else MediaCipher(key, MEDIA_IV)
-    return RtcMediaReceiver(
-        SrtpContext.from_inline(SDES_INLINE_KEY), cipher, clock=clock or Clock()
-    )
+    return RtcMediaReceiver(cipher, clock=clock or Clock())
 
 
 def feed(rx: RtcMediaReceiver, datagrams: list[bytes]) -> list[MediaFrame]:
     return [frame for d in datagrams for frame in rx.feed(d)]
+
+
+def flipped(datagram: bytes) -> bytes:
+    """``datagram`` with its last byte changed (a sealed unit's tag no longer verifies)."""
+    return datagram[:-1] + bytes([datagram[-1] ^ 1])
 
 
 def sei_nal(codec: VideoCodec, body: bytes = b"\x05\x01\x00\x80") -> bytes:
@@ -112,7 +118,7 @@ def test_a_keyframe_under_another_key_is_dropped_with_what_follows_until_the_nex
     first = feed(rx, good.access_unit(keyframe(codec, seed=1), 0))
     assert len(first) == 1
     # Parameter sets under the wrong key fail, so this keyframe is lost (the bad sender
-    # shares nothing with the good one but the SRTP key).
+    # shares nothing with the good one).
     lost = feed(rx, bad.access_unit(keyframe(codec, seed=2), 3000))
     assert lost == []
     assert rx.stats.parameter_sets_failed == 2
@@ -126,10 +132,7 @@ def test_a_keyframe_whose_tag_fails_drops_the_frames_until_the_next_keyframe() -
     tx, rx = FakeRtcMediaSender(codec), receiver()
     feed(rx, tx.access_unit(keyframe(codec, seed=1), 0))
     datagrams = tx.access_unit(keyframe(codec, seed=2), 3000)
-    # Flip the in-frame tag's last byte under a valid SRTP seal.
-    rtp = bytearray(SrtpContext.from_inline(SDES_INLINE_KEY).unprotect(datagrams[-1]))
-    rtp[-1] ^= 1
-    datagrams[-1] = SrtpContext.from_inline(SDES_INLINE_KEY).protect(bytes(rtp))
+    datagrams[-1] = flipped(datagrams[-1])
     assert feed(rx, datagrams) == []
     assert rx.stats.keyframes_failed == 1
     assert rx.stats.parameter_sets_failed == 0
@@ -144,9 +147,7 @@ def test_a_parameter_set_that_does_not_open_drops_its_keyframe(codec: VideoCodec
     tx, rx = FakeRtcMediaSender(codec), receiver()
     nals = keyframe(codec)
     datagrams = tx.access_unit(nals, 0)
-    rtp = bytearray(SrtpContext.from_inline(SDES_INLINE_KEY).unprotect(datagrams[0]))
-    rtp[-1] ^= 1
-    datagrams[0] = SrtpContext.from_inline(SDES_INLINE_KEY).protect(bytes(rtp))
+    datagrams[0] = flipped(datagrams[0])
     assert feed(rx, datagrams) == []
     assert (rx.stats.parameter_sets_failed, rx.stats.keyframes_incomplete) == (1, 1)
 
@@ -162,9 +163,7 @@ def test_a_frame_a_loss_cuts_is_counted_when_the_next_parameter_set_fails(
     first = tx.access_unit(keyframe(codec, seed=0), 0)
     cut = tx.access_unit(delta_frame(codec, size=3000, seed=1), 3000)[:-1]
     key = tx.access_unit(keyframe(codec, seed=2), 6000)
-    rtp = bytearray(SrtpContext.from_inline(SDES_INLINE_KEY).unprotect(key[0]))
-    rtp[-1] ^= 1
-    key[0] = SrtpContext.from_inline(SDES_INLINE_KEY).protect(bytes(rtp))
+    key[0] = flipped(key[0])
     assert len(feed(rx, first + cut + key)) == delivered
     stats = rx.stats
     assert (stats.lost, stats.parameter_sets_failed) == (1, 1)
@@ -589,18 +588,93 @@ def test_a_keyframe_whose_first_slice_is_lost_behind_a_gap_is_dropped(codec: Vid
     assert (rx.stats.lost, rx.stats.keyframes_incomplete) == (len(units[2]) - 1, 1)
 
 
-def test_packets_that_do_not_authenticate_or_are_not_video_are_counted_and_dropped() -> None:
+def test_packets_that_do_not_read_or_are_not_video_are_counted_and_dropped() -> None:
     codec = VideoCodec.HEVC
     tx, rx = FakeRtcMediaSender(codec), receiver()
-    forged = bytearray(tx.access_unit(delta_frame(codec), 0)[0])
-    forged[-1] ^= 1
-    audio = tx.packet(PayloadType.AUDIO, b"aac", 0, marker=True)
-    fec = tx.packet(PayloadType.FLEXFEC, b"fec", 0, marker=True)
+    audio = tx.audio_packet(b"aac", 0)
+    fec = [tx.packet(kind, b"fec", 0, marker=True) for kind in (45, 47, 125)]
     other = tx.packet(0, b"pcmu", 0, marker=True)
     rtcp = RtcpApp(0, 1, b"AZWC", b"data").encode()
-    assert feed(rx, [bytes(forged), audio, fec, other, rtcp, b""]) == []
+    assert feed(rx, [audio, *fec, other, rtcp, b""]) == []
     stats = rx.stats
-    assert (stats.unauthenticated, stats.audio, stats.other, stats.rtcp) == (2, 1, 2, 1)
+    assert (stats.audio, stats.fec, stats.other, stats.rtcp) == (1, 3, 1, 1)
+    assert stats.dropped == {"short": 1}
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_error_correction_takes_no_place_in_the_videos_order(codec: VideoCodec) -> None:
+    """The station's packets as they come: a header extension on each, and after a frame
+    correction packets under the sequence number of its first packet. None counts as late,
+    reordered or lost, also across a wrap of the number."""
+    tx = FakeRtcMediaSender(codec, sequence=0xFFFE, extension=bytes(8))
+    rx = receiver()
+    units = [keyframe(codec, seed=1), delta_frame(codec, size=3000), keyframe(codec, seed=2)]
+    wire: list[bytes] = []
+    for n, nals in enumerate(units):
+        unit = tx.access_unit(nals, 3000 * n)
+        fec = [tx.fec_packet(len(unit), 3000 * n, payload_type=kind) for kind in (45, 47)]
+        wire += [unit[0], fec[0], *unit[1:], fec[1]]
+    assert [f.data for f in feed(rx, wire)] == [annex_b(nals) for nals in units]
+    assert (rx.stats.late, rx.stats.reordered, rx.stats.lost, rx.stats.fec) == (0, 0, 0, 6)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_padding_packet_inside_a_frame_keeps_the_frame_whole(codec: VideoCodec) -> None:
+    """A video packet without a payload takes its sequence number and nothing else, also
+    when its timestamp and marker bit would end the frame."""
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    kind = PayloadType.H265 if codec is VideoCodec.HEVC else PayloadType.H264
+    key = tx.access_unit(keyframe(codec), 3000)
+    sent = FakeRtcMediaSender(codec, key=None, sequence=1000)
+    payloads = [RtpPacket.parse(d) for d in key]
+    wire = [sent.packet(kind, p.payload, 3000, marker=p.marker) for p in payloads[:-1]]
+    wire.append(sent.packet(kind, b"", 0, marker=True))
+    wire.append(sent.packet(kind, payloads[-1].payload, 3000, marker=True))
+    assert [f.data for f in feed(rx, wire)] == [annex_b(keyframe(codec))]
+    assert rx.stats.lost == 0
+
+
+@pytest.mark.parametrize(
+    ("frame", "adts"),
+    [
+        (b"\xff\xf1\x60\x40\x02\x1f\xfc", 1),
+        (b"\xff\xf0\x60\x40\x02\x1f\xfcaac", 1),
+        (b"\xff\xf1\x60\x40\x02\x1f", 0),  # shorter than an ADTS header
+        (b"\xff\xef\x60\x40\x02\x1f\xfc", 0),
+        (b"\xfe\xf1\x60\x40\x02\x1f\xfc", 0),
+        (b"", 0),
+    ],
+)
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+def test_audio_is_counted_by_its_framing(frame: bytes, adts: int, key: bytes | None) -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264, key=key), receiver(key=key)
+    assert rx.feed(tx.audio_packet(frame, 0)) == []
+    assert (rx.stats.audio, rx.stats.audio_failed, rx.stats.audio_adts) == (1, 0, adts)
+
+
+def test_audio_that_does_not_open_is_counted_and_logged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264, key=None), receiver()
+    adts = b"\xff\xf1" + bytes(40)
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
+        feed(rx, [tx.audio_packet(adts, 0), tx.audio_packet(adts, 960), tx.audio_packet(b"", 0)])
+    assert (rx.stats.audio, rx.stats.audio_failed, rx.stats.audio_adts) == (3, 3, 0)
+    assert [r.getMessage() for r in caplog.records] == [
+        "RTC audio not opened: RTC audio failed authentication"
+    ]
+
+
+def test_a_parameter_set_that_does_not_open_is_logged_with_its_type_and_size(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.HEVC, key=b"0123456789abcdef"), receiver()
+    nals = [hevc_nal(32, bytes(20))]
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
+        feed(rx, tx.access_unit(nals, 0))
+    assert [r.getMessage() for r in caplog.records] == [
+        "RTC parameter set dropped: RTC parameter set failed authentication (NAL type 32, 38 bytes)"
+    ]
 
 
 def test_the_timestamp_unwraps_past_32_bits() -> None:
@@ -949,13 +1023,86 @@ def test_the_order_is_kept_for_the_most_recent_ssrcs_only() -> None:
     assert VIDEO_SSRC + MAX_SSRCS + 1 in rx._order
 
 
+def view(
+    codec: VideoCodec,
+    *,
+    strays: tuple[int, ...] = (),
+    restart: tuple[int, int] | None = None,
+) -> tuple[RtcMediaReceiver, list[int]]:
+    """The numbers of the frames a view of 40 delivers, 1/16 s apart, a keyframe every tenth.
+    Before frame 15 one packet arrives for each of ``strays``, that far ahead of the next
+    number; at frame ``restart[0]`` the sender goes on from number ``restart[1]``."""
+    clock = Clock()
+    rx, first = receiver(clock=clock), 30_000
+    tx = FakeRtcMediaSender(codec, sequence=first)
+    sent, shown = 0, []
+    for n in range(40):
+        clock.now += 1 / 16
+        for ahead in strays if n == 15 else ():
+            stray = FakeRtcMediaSender(codec, sequence=first + sent + ahead)
+            feed(rx, stray.access_unit(delta_frame(codec, size=50), 4500 * n))
+        if restart is not None and n == restart[0]:
+            tx = FakeRtcMediaSender(codec, sequence=restart[1])
+        nals = keyframe(codec, seed=n) if n % 10 == 0 else delta_frame(codec, seed=n)
+        unit = tx.access_unit(nals, 4500 * n)
+        sent += len(unit)
+        shown += [n] * len(feed(rx, unit))
+    return rx, shown
+
+
+@pytest.mark.parametrize("ahead", [MAX_MISORDER + 50, 2900, 3100, 30_000, -2000])
+@pytest.mark.parametrize("codec", CODECS)
+def test_one_stray_packet_far_from_the_others_does_not_end_the_view(
+    codec: VideoCodec, ahead: int
+) -> None:
+    """One up to ``MAX_DROPOUT`` ahead is taken: once the gap before it is given up (at frame
+    17), the frames up to the next keyframe are lost. Any other costs nothing."""
+    rx, shown = view(codec, strays=(ahead,))
+    taken = 0 < ahead <= MAX_DROPOUT
+    assert shown == [n for n in range(40) if not (taken and 17 < n < 20)]
+    assert rx.stats.order_restarts == int(taken)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_two_stray_packets_in_a_row_cost_the_frames_up_to_the_next_keyframe(
+    codec: VideoCodec,
+) -> None:
+    """They restart the order, and the sender's next two packets restart it back."""
+    rx, shown = view(codec, strays=(30_000, 30_001))
+    assert shown == [*range(15), *range(20, 40)]
+    assert rx.stats.order_restarts == 2
+
+
+@pytest.mark.parametrize("number", [100, 25_000, 45_000])
+@pytest.mark.parametrize("at", [15, 20], ids=["at-delta", "at-keyframe"])
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_sender_that_restarts_its_numbering_resumes_at_the_next_keyframe(
+    codec: VideoCodec, at: int, number: int
+) -> None:
+    """Also when the restart begins with that keyframe: its first packet is not lost."""
+    rx, shown = view(codec, restart=(at, number))
+    assert shown == [n for n in range(40) if not at <= n < 20]
+    assert (rx.stats.order_restarts, rx.stats.late) == (1, 0)
+
+
 def test_audio_packets_are_counted_without_waiting_for_order() -> None:
     codec = VideoCodec.H264
     tx, rx = FakeRtcMediaSender(codec), receiver()
-    audio = [tx.packet(PayloadType.AUDIO, b"aac", 960 * i, marker=True) for i in range(4)]
+    audio = [tx.audio_packet(b"aac", 960 * i) for i in range(4)]
     assert feed(rx, [audio[0], audio[3], audio[2]]) == []
     assert rx.stats.audio == 3
     assert (rx.stats.late, rx.stats.reordered, rx.stats.lost) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_audio_between_the_video_packets_takes_no_place_in_their_order(codec: VideoCodec) -> None:
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    wire: list[bytes] = []
+    for n in range(4):
+        for d in tx.access_unit(keyframe(codec) if n == 0 else delta_frame(codec), 3000 * n):
+            wire += [d, tx.audio_packet(b"aac", 960 * len(wire))]
+    assert [f.timestamp_ms for f in feed(rx, wire)] == [0, 33, 66, 100]
+    assert (rx.stats.audio, rx.stats.late, rx.stats.lost) == (len(wire) // 2, 0, 0)
 
 
 @pytest.mark.parametrize("codec", CODECS)
@@ -1017,36 +1164,32 @@ def test_a_keyframe_whose_first_slice_is_only_its_header_is_dropped(codec: Video
     assert len(feed(rx, tx.access_unit(nals, 3000))) == 1
 
 
-def test_a_truncated_rtp_payload_after_srtp_is_malformed() -> None:
-    """An authenticated packet whose padding claims more than it holds."""
-    srtp = SrtpContext.from_inline(SDES_INLINE_KEY)
+def test_a_packet_shorter_than_its_padding_is_dropped() -> None:
     header = struct.pack("!BBHII", 0xA0, PayloadType.H264, 1, 0, 1)
     rx = receiver()
-    assert rx.feed(srtp.protect(header + b"\x01\x02\xff")) == []
-    assert rx.stats.malformed == 1
+    assert rx.feed(header + b"\x01\x02\xff") == []
+    assert rx.stats.dropped == {"padding": 1}
 
 
 def test_the_stations_stream_heartbeat_is_counted_and_not_dropped() -> None:
-    """Payload type 44, with or without the marker bit, before SRTP: no drop, no media."""
+    """Payload type 44, with or without the marker bit: no drop, no media."""
     rx = receiver()
     unmarked = STREAM_HEARTBEAT[:1] + b"\x2c" + STREAM_HEARTBEAT[2:]
     bare = STREAM_HEARTBEAT[:12]  # an RTP header alone
     assert feed(rx, [STREAM_HEARTBEAT, STREAM_HEARTBEAT, unmarked, bare]) == []
-    assert rx.stats.unauthenticated == 0
     assert rx.stats.dropped == {}
     assert (rx.stats.heartbeats, rx.stats.media_packets) == (4, 0)
 
 
-def test_media_packets_count_by_payload_type_whether_they_open_or_not() -> None:
+def test_media_packets_count_by_payload_type_whether_they_read_or_not() -> None:
     """Video, audio and FEC count as media; the heartbeat, RTCP and another type do not."""
     tx = FakeRtcMediaSender(VideoCodec.H264)
-    plain = FakeRtcMediaSender(VideoCodec.HEVC, srtp=False, ssrc=7)
     rx = receiver()
     media = [
         *tx.access_unit(keyframe(VideoCodec.H264), 0),
-        tx.packet(PayloadType.AUDIO, b"aac", 0, marker=True),
-        tx.packet(PayloadType.FLEXFEC, b"fec", 0, marker=True),
-        *plain.access_unit(delta_frame(VideoCodec.HEVC), 0),
+        tx.audio_packet(b"aac", 0),
+        *(tx.packet(kind, b"fec", 0, marker=True) for kind in (45, 47, 125)),
+        struct.pack("!BBHII", 0x90, PayloadType.H265, 1, 0, 1),  # its extension is missing
     ]
     rtcp = RtcpApp(0, 1, b"AZWC", b"data").encode()
     feed(rx, [*media, STREAM_HEARTBEAT, rtcp, tx.packet(0, b"pcmu", 0, marker=True)])
@@ -1054,63 +1197,67 @@ def test_media_packets_count_by_payload_type_whether_they_open_or_not() -> None:
 
 
 def test_each_drop_reason_is_logged_once_per_call(caplog: pytest.LogCaptureFixture) -> None:
-    plain = FakeRtcMediaSender(VideoCodec.H264, srtp=False)
-    srtp = SrtpContext.from_inline(SDES_INLINE_KEY)
-    malformed = srtp.protect(struct.pack("!BBHII", 0xA0, PayloadType.H264, 1, 0, 1) + b"\x01\xff")
-    version = struct.pack("!BBHII", 0x40, PayloadType.H264, 1, 0, 1) + b"\x00" * 20
+    def header(first: int) -> bytes:
+        return struct.pack("!BBHII", first, PayloadType.H264, 1, 0, 1)
+
     drops = [
         b"\x80" * 5,
-        version,
-        plain.packet(PayloadType.H264, b"\x65" + b"I" * 30, 0, marker=True),
+        header(0x40) + bytes(20),
+        header(0x90) + bytes(3),
+        header(0x8F) + bytes(4),
+        header(0xA0) + b"\x01\xff",
     ]
     rx = receiver()
     with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
-        feed(rx, [*drops, malformed] * 2)
-    lines = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
-    assert len(lines) == 4
-    assert rx.stats.dropped == {"short": 2, "version": 2, "auth": 2, "malformed": 2}
-    assert (rx.stats.unauthenticated, rx.stats.malformed) == (6, 2)
+        feed(rx, drops * 2)
+    assert [r.getMessage() for r in caplog.records] == [
+        "RTC media packet dropped: RTP packet shorter than an RTP header (payload type ?, 5 bytes)",
+        "RTC media packet dropped: RTP packet of another version (payload type ?, 32 bytes)",
+        "RTC media packet dropped: RTP header extension truncated (payload type 99, 15 bytes)",
+        "RTC media packet dropped: RTP packet shorter than its header (payload type 99, 16 bytes)",
+        "RTC media packet dropped: RTP packet shorter than its padding (payload type 99, 14 bytes)",
+    ]
+    assert rx.stats.dropped == {
+        "short": 2,
+        "version": 2,
+        "extension": 2,
+        "header": 2,
+        "padding": 2,
+    }
 
 
 def test_receive_counts_go_by_payload_type_and_ssrc_in_arrival_order() -> None:
-    """SRTP under the call's key opens; plain RTP does not, but its payload reads as a NAL
-    header of its codec (a packet too short for SRTP too); garbage reads as none; one SSRC
-    with two payload types keeps its place; the heartbeat is its own group."""
-    srtp = FakeRtcMediaSender(VideoCodec.H264, key=None)
-    h264 = FakeRtcMediaSender(VideoCodec.H264, key=None, srtp=False, ssrc=0x1001)
-    h265 = FakeRtcMediaSender(VideoCodec.HEVC, key=None, srtp=False, ssrc=0x1002)
-    garbage = FakeRtcMediaSender(VideoCodec.H264, srtp=False, ssrc=0x1003)
-    opened = srtp.access_unit(keyframe(VideoCodec.H264, size=3000), 0)
-    audio = [srtp.packet(PayloadType.AUDIO, b"aac", 0, marker=True)]
-    plain_264 = [
-        *h264.access_unit(keyframe(VideoCodec.H264, size=3000), 0),
-        h264.packet(PayloadType.H264, b"\x06\x05", 3000, marker=True),  # SEI, under 22 bytes
-    ]
-    plain_265 = h265.access_unit(keyframe(VideoCodec.HEVC, size=3000), 0)
+    """A video payload that reads as a NAL header of its codec is counted, with the NAL
+    units begun by type (a fragmented one once); garbage reads as none; one SSRC with
+    two payload types keeps its place; the heartbeat is its own group."""
+    h264 = FakeRtcMediaSender(VideoCodec.H264, key=None)
+    h265 = FakeRtcMediaSender(VideoCodec.HEVC, key=None, ssrc=0x1002)
+    garbage = FakeRtcMediaSender(VideoCodec.H264, ssrc=0x1003)
+    video_264 = h264.access_unit(keyframe(VideoCodec.H264, size=3000), 0)
+    fec = [h264.fec_packet(len(video_264), 0)]
+    audio = [h264.audio_packet(b"aac", 0)]
+    video_265 = h265.access_unit(keyframe(VideoCodec.HEVC, size=3000), 3000)
     junk = [garbage.packet(PayloadType.H264, b"\xff" * n, 0, marker=False) for n in (40, 90)]
     rx = receiver(key=None)
-    datagrams = [*opened, *audio, *plain_264, *plain_265, *junk, STREAM_HEARTBEAT]
-    assert len(feed(rx, datagrams)) == 1
-
-    def sizes(datagrams: list[bytes]) -> tuple[int, int]:
-        return min(map(len, datagrams)), max(map(len, datagrams))
+    datagrams = [*video_264, *fec, *audio, *video_265, *junk, STREAM_HEARTBEAT]
+    assert len(feed(rx, datagrams)) == 2
 
     def group(datagrams: list[bytes], **kwargs: Any) -> PacketGroup:
-        low, high = sizes(datagrams)
+        low, high = min(map(len, datagrams)), max(map(len, datagrams))
         return PacketGroup(packets=len(datagrams), min_size=low, max_size=high, **kwargs)
 
     assert rx.stats.groups == {
-        "pt99 ssrc#1": group(opened, authenticated=len(opened)),
-        "pt111 ssrc#1": group(audio, authenticated=1),
-        "pt99 ssrc#2": group(
-            plain_264,
-            dropped={"auth": len(plain_264) - 1, "short": 1},
-            nal_headers=len(plain_264),
+        "pt99 ssrc#1": group(
+            video_264, nal_headers=len(video_264), nal_types={"7": 1, "8": 1, "5": 1}
         ),
+        "pt45 ssrc#1": group(fec),
+        "pt111 ssrc#2": group(audio),
         "pt97 ssrc#3": group(
-            plain_265, dropped={"auth": len(plain_265)}, nal_headers=len(plain_265)
+            video_265,
+            nal_headers=len(video_265),
+            nal_types={"32": 1, "33": 1, "34": 1, "19": 1},
         ),
-        "pt99 ssrc#4": group(junk, dropped={"auth": 2}),
+        "pt99 ssrc#4": group(junk),
         "pt44 ssrc#5": group([STREAM_HEARTBEAT]),
     }
 
@@ -1134,24 +1281,51 @@ def test_groups_past_the_bound_count_together() -> None:
         )
     assert len(rx.stats.groups) == MAX_GROUPS + 1
     assert rx.stats.groups["other"].packets == 3
-    assert rx.stats.groups["other"].authenticated == 3
+    assert rx.stats.groups["other"].nal_headers == 3
 
 
 def test_the_summary_names_counts_and_groups_but_no_ssrc() -> None:
-    tx = FakeRtcMediaSender(VideoCodec.H264, srtp=False)
-    rx = receiver()
-    feed(rx, [*tx.access_unit(delta_frame(VideoCodec.H264), 0), STREAM_HEARTBEAT])
-    n = rx.stats.groups["pt99 ssrc#1"].packets
-    low = rx.stats.groups["pt99 ssrc#1"].min_size
-    high = rx.stats.groups["pt99 ssrc#1"].max_size
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
+    rx = receiver(key=None)
+    unit = tx.access_unit(keyframe(VideoCodec.H264, size=20), 0)
+    truncated = struct.pack("!BBHII", 0x90, PayloadType.H264, 1, 0, VIDEO_SSRC)
+    feed(rx, [*unit, tx.fec_packet(3, 0), truncated, STREAM_HEARTBEAT])
+    high = max(map(len, unit))
     assert rx.stats.summary() == (
-        f"{n + 1} packets, {n} media, 1 heartbeats, 0 frames; dropped auth {n}; "
-        f"pt99 ssrc#1: {n} packets, 0 authenticated, dropped auth {n}, "
-        f"{n} with a NAL header, {low}-{high} bytes; "
-        "pt44 ssrc#2: 1 packets, 0 authenticated, 20-20 bytes"
+        "read as clear, 6 packets, 5 media, 1 heartbeats, 1 frames, fec 1; dropped extension 1; "
+        f"pt99 ssrc#1: 4 packets, dropped extension 1, 3 with a NAL header, "
+        f"NAL types 5:1 7:1 8:1, 12-{high} bytes; "
+        "pt45 ssrc#1: 1 packets, 120-120 bytes; "
+        "pt44 ssrc#2: 1 packets, 20-20 bytes"
     )
     assert str(VIDEO_SSRC) not in rx.stats.summary()
     assert f"{VIDEO_SSRC:x}" not in rx.stats.summary()
+
+
+@pytest.mark.parametrize(
+    ("sent", "read", "expected"),
+    [
+        (MEDIA_KEY, None, "read as clear, 5 packets, 5 media, 0 heartbeats, 0 frames, "),
+        (None, MEDIA_KEY, "read as sealed, 5 packets, 5 media, 0 heartbeats, 0 frames, "),
+    ],
+    ids=["sealed-read-as-clear", "clear-read-as-sealed"],
+)
+def test_the_counts_say_how_the_call_was_read(
+    sent: bytes | None, read: bytes | None, expected: str
+) -> None:
+    """A call sealed otherwise than it is read shows in the counts: a sealed one read as clear
+    loses its keyframes as incomplete with no packet lost, a clear one read as sealed fails
+    its parameter sets (long enough to hold a tag) and audio."""
+    codec = VideoCodec.HEVC
+    tx, rx = FakeRtcMediaSender(codec, key=sent), receiver(key=read)
+    feed(rx, [*tx.access_unit(keyframe(codec, size=500), 0), tx.audio_packet(b"aac", 0)])
+    stats = rx.stats
+    assert stats.summary().startswith(expected)
+    assert stats.summary().count("sealed") == int(read is not None)
+    assert stats.as_dict()["sealed"] is (read is not None)
+    failed = 0 if read is None else 1
+    assert (stats.parameter_sets_failed, stats.audio_failed) == (2 * failed, failed)
+    assert (stats.keyframes_incomplete, stats.lost) == (1, 0)
 
 
 def test_the_stats_are_json_safe_and_hold_no_payload_or_ssrc() -> None:
@@ -1161,6 +1335,5 @@ def test_the_stats_are_json_safe_and_hold_no_payload_or_ssrc() -> None:
     record = rx.stats.as_dict()
     text = json.dumps(record)
     assert record["frames"] == 1
-    assert record["groups"]["pt99 ssrc#1"]["authenticated"] > 0
+    assert record["groups"]["pt99 ssrc#1"]["nal_types"] == {"7": 1, "8": 1, "5": 1}
     assert str(VIDEO_SSRC) not in text
-    assert "unauthenticated" not in record

@@ -1,4 +1,5 @@
-"""``rtc/frame_crypto.py``: the in-frame AES-GCM of a live call's parameter sets and keyframes.
+"""``rtc/frame_crypto.py``: the in-frame AES-GCM of a live call's parameter sets,
+keyframes and audio.
 
 Vectors are built here with AES-GCM directly, independent of the module under test.
 """
@@ -171,6 +172,16 @@ def test_a_keyframe_under_17_bytes_passes_as_received() -> None:
     assert MediaCipher(KEY, IV).keyframe(VideoCodec.H264, unit) == unit
     with pytest.raises(ProtocolError, match="shorter than its tag"):
         MediaCipher(KEY, IV).keyframe(VideoCodec.H264, unit + b"t")
+
+
+def test_an_audio_payload_opens_whole() -> None:
+    cipher = MediaCipher(KEY, IV)
+    assert cipher.audio(seal(b"\xff\xf1aac")) == b"\xff\xf1aac"
+    assert cipher.audio(seal(b"")) == b""
+    with pytest.raises(ProtocolError, match="authentication"):
+        cipher.audio(seal(b"aac")[:-1] + b"\0")
+    with pytest.raises(ProtocolError, match="shorter than its tag"):
+        cipher.audio(bytes(15))
 
 
 def test_from_text_takes_the_answer_strings() -> None:
