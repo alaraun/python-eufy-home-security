@@ -85,6 +85,8 @@ class _Move:
     reading: LockReading
     """Locking or unlocking, from :attr:`~..devices.locks.LockStateSource.COMMAND`."""
     target: LockState
+    sent_ms: int
+    """Epoch ms the command was sent (:meth:`LockStates.watch`)."""
     waiting: bool = True
     """The command's call still waits; False: it failed or was cancelled (held)."""
 
@@ -121,6 +123,9 @@ class LockStates:
       another state than that last report, dated no later than it, may be older or newer
       than it: the reading is unsettled (:meth:`unsettled`) until a report taken settles
       it; it does not end a command's wait;
+    * while a command is out (from its send to the end of its wait or hold), a device list's
+      copy undated or dated before the send cannot tell what the command did: it never ends
+      the wait or the hold, and leaves the reading unsettled when it names another state;
     * the lock's own status report is always taken.
 
     No reading keeps a command from being sent: any of them can be old. What a lock that
@@ -153,6 +158,8 @@ class LockStates:
         (:meth:`unconfirmed`)."""
         self._unsettled_log = LogThrottle()
         self._watchers: dict[str, list[Callable[[LockReading], None]]] = {}
+        self._sent_ms: dict[str, int] = {}
+        """Per lock a command waits for, the epoch ms it was sent."""
         self._moving: dict[str, _Move] = {}
         """Per lock, locking or unlocking: a command of this client the lock took, while it
         waits and, after its call failed or was cancelled, until the lock's next report or
@@ -220,13 +227,16 @@ class LockStates:
 
     def watch(self, device_sn: str, callback: Callable[[LockReading], None]) -> Callable[[], None]:
         """Call ``callback`` with every reading taken for ``device_sn`` (a repeated state
-        included) until the returned unsubscribe is called."""
+        included) until the returned unsubscribe is called. For a command sent now, one per
+        lock at a time."""
         watchers = self._watchers.setdefault(device_sn, [])
         watchers.append(callback)
+        self._sent_ms[device_sn] = self._now_ms()
 
         def unsubscribe() -> None:
             if callback in watchers:
                 watchers.remove(callback)
+                self._sent_ms.pop(device_sn, None)
 
         return unsubscribe
 
@@ -251,6 +261,9 @@ class LockStates:
                     continue
             elif report.source is ValueSource.CLOUD and self._older_copy(device_sn, at):
                 continue
+            early = report.source is ValueSource.CLOUD and self._before_command(device_sn, at)
+            if early and self.stands(device_sn, state_of_code(report.value)):
+                continue
             self._raw[device_sn] = report.value
             self._set(
                 device_sn,
@@ -260,6 +273,8 @@ class LockStates:
                     raw=report.value,
                     observed_at=report.at,
                 ),
+                unsettled=early,
+                early=early,
             )
 
     def _dated(self, device_sn: str, report: _Report) -> None:
@@ -284,6 +299,13 @@ class LockStates:
         if reading is None or held is None:
             return False
         return at is None or at < held - LOCK_REPORT_SLACK_SECONDS * 1000
+
+    def _before_command(self, device_sn: str, at: int | None) -> bool:
+        """Whether a command is out and a cloud copy dated ``at`` (None: undated) is not
+        known to date from after its send."""
+        move = self._moving.get(device_sn)
+        sent = self._sent_ms.get(device_sn, None if move is None else move.sent_ms)
+        return sent is not None and (at is None or at < sent)
 
     def on_param(self, event: ParamChanged) -> None:
         if any(self.param_of(d) == event.param_id for d in self._lock_devices()):
@@ -372,7 +394,14 @@ class LockStates:
         if reading is not None and reading.state is not target:
             self._unsettled.add(device_sn)
 
-    def _set(self, device_sn: str, reading: LockReading, *, unsettled: bool = False) -> None:
+    def _set(
+        self,
+        device_sn: str,
+        reading: LockReading,
+        *,
+        unsettled: bool = False,
+        early: bool = False,
+    ) -> None:
         old = self.reading(device_sn)
         self._readings[device_sn] = reading
         if unsettled:
@@ -382,9 +411,11 @@ class LockStates:
         move = self._moving.get(device_sn)
         # A command's own wait goes on past a report that does not end it (a stale dump, a
         # push that may predate the last report); a failed or cancelled command's hold ends
-        # at the lock's next report.
-        if move is not None and (
-            not move.waiting or (not unsettled and ends_wait(reading.state, move.target))
+        # at the lock's next report. A copy from before the command ends neither.
+        if (
+            move is not None
+            and not early
+            and (not move.waiting or (not unsettled and ends_wait(reading.state, move.target)))
         ):
             del self._moving[device_sn]
             self._end_hold(device_sn)
@@ -425,6 +456,7 @@ class LockStates:
                 observed_at=self._now_ms() / 1000,
             ),
             target=TARGET_STATES[action],
+            sent_ms=self._sent_ms.get(device_sn, self._now_ms()),
         )
         self._emit(device_sn, old)
         return asyncio.get_running_loop().time()

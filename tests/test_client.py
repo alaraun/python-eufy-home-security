@@ -71,6 +71,7 @@ from eufy_home_security.exceptions import (
     CloudApiError,
     CloudError,
     CommunicationError,
+    DeviceTimeoutError,
     EmptyResponseError,
     EufySecurityError,
     GuestAccessError,
@@ -141,6 +142,7 @@ from eufy_home_security.testing.cloud import (
     station_device,
     thing_description,
 )
+from eufy_home_security.testing.locks import FakeLock
 from tests.p2p.test_transport import _PunchToServer
 
 OTHER_STATION_SN = "T8030P2000054321"
@@ -7186,4 +7188,47 @@ async def test_paired_motion_activity_from_device_list(refresh: str) -> None:
         assert fake.history_queries == []
     finally:
         await eufy.async_close()
+        fake.stop()
+
+
+async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> None:
+    """A device list fetched while a taken command waits for the lock carries the asked state
+    from before the command: it does not confirm it, and the command times out."""
+    sn = "T8530P2000000001"
+    member = {
+        "admin_user_id": SYNTHETIC.account_id,
+        "member_type": 2,
+        "member_user_id": SYNTHETIC.account_id,
+        "short_user_id": "0001",
+    }
+    battery = {"param_type": 1101, "param_value": "80", "update_time": 1600000000.0}
+    locked = {"param_type": 6000, "param_value": "4", "update_time": 1600000000.0}
+    device = standalone_device(sn, params=[battery], member=member)
+    fake = FakeStation(serial=sn, receipt_len=STANDALONE_RECEIPT_LEN, params={0: {1101: "80"}})
+    fake.locks[0] = FakeLock(serial=sn, channel=0, state_param=6000, report=False)
+    cloud = FakeCloud(
+        devices=[device],
+        owner_ids={sn: fake.account_id},
+        cipher_keys={sn: fake.ecc_private_key_hex},
+    )
+    await fake.start()
+    try:
+        async with aiohttp.ClientSession() as http:
+            eufy = account(http, cloud)
+            eufy._discovery_port = fake.discovery_port
+            eufy._station_hosts = {sn: "127.0.0.1"}
+            await eufy.async_discover()
+            try:
+                command = asyncio.create_task(eufy.async_lock(sn, timeout=1.5))
+                async with asyncio.timeout(1):
+                    while (reading := eufy.lock_state(sn)) is None:
+                        await asyncio.sleep(0.01)
+                assert reading.state is LockState.LOCKING
+                device["params"] = [battery, locked]
+                await eufy.async_refresh_cloud_state()
+                with pytest.raises(DeviceTimeoutError, match="locked state"):
+                    await command
+            finally:
+                await eufy.async_close()
+    finally:
         fake.stop()

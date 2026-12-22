@@ -458,6 +458,22 @@ async def test_an_unconfirmed_unlock_leaves_the_locked_reading_in_doubt(
         await station.async_close()
 
 
+async def test_a_refused_unlock_puts_nothing_in_doubt(
+    fake: FakeStation, locked_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock refused the unlock, so it did not move: its locked report still stands."""
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.2)
+    locked_1940.answer_code = 1
+    station = await _hub(fake, _lock(LOCK_1940), locked_1940)
+    try:
+        with pytest.raises(CommandRejectedError):
+            await station.async_unlock(LOCK_1940)
+        locked_1940.answer_code = 0
+        assert await station.async_lock(LOCK_1940) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
 async def test_an_unconfirmed_lock_keeps_the_locked_reading_standing(
     fake: FakeStation, locked_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

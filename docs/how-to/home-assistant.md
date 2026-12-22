@@ -2326,7 +2326,8 @@ only a push reports, lasts until the lock's next report
 ([events.md](../protocol/events.md#lock-pushes-declared-app)). A changed value from the
 device list's copy is taken unless the cloud dates it more than 30 s
 (`LOCK_REPORT_SLACK_SECONDS`) before the reading; a copy without an upload time never
-replaces a dated reading. Keep `state` (and `raw`) as attributes when the entity maps
+replaces a dated reading, and one undated or dated before a lock command still out does not
+end that command. Keep `state` (and `raw`) as attributes when the entity maps
 passage and privacy mode to unlocked and locked. A lock that no station of this client
 serves has no `station.lock_state`; the client keeps its reading (`eufy.lock_state`) from
 the device list's copy, pushes about it and, served through `use_mqtt`, its MQTT status

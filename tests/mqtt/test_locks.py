@@ -37,6 +37,7 @@ from eufy_home_security.lock_commands import cm2, control, frames
 from eufy_home_security.lock_commands.actions import LockAction
 from eufy_home_security.lock_commands.control import NOT_SELECTED_FOR_MQTT, LockPath
 from eufy_home_security.lock_commands.mqtt_trans import encode_trans
+from eufy_home_security.models import ValueSource
 from eufy_home_security.mqtt import locks as mqtt_locks_module
 from eufy_home_security.mqtt.account import EufyMqttAccount
 from eufy_home_security.mqtt.envelope import MqttMessage, parse_message
@@ -44,6 +45,7 @@ from eufy_home_security.mqtt.locks import MqttLocks, mqtt_lock_control
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.station import Station
+from eufy_home_security.station.base import ParamReport
 from eufy_home_security.station.locks import LOCK_REPORT_SLACK_SECONDS, ListedLocks
 from eufy_home_security.testing import (
     SYNTHETIC,
@@ -692,6 +694,31 @@ async def test_an_accepted_mqtt_command_without_a_report_ends_as_the_standing_re
         await account.async_stop()
 
 
+async def test_a_refused_unlock_and_another_locks_connection_leave_the_reading_standing(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock refused an unlock (it did not move), and only another lock's connection
+    dropped during the next command's wait: the locked reading stands."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.5)
+    account = await _served(rig)
+    try:
+        await _reads(rig, wifi_lock, 4)
+        wifi_lock.report = False
+        wifi_lock.answer_code = 1
+        with pytest.raises(CommandRejectedError):
+            await rig.eufy.async_unlock(LOCK_SN)
+        wifi_lock.answer_code = 0
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN))
+        await until(
+            lambda: rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKING  # type: ignore[union-attr]
+        )
+        account._connection_changed(False, (LOCK2_SN,))
+        account._connection_changed(True, (LOCK_SN,))
+        assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
 async def test_silence_on_a_lost_mqtt_connection_confirms_nothing(
     rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -711,6 +738,158 @@ async def test_silence_on_a_lost_mqtt_connection_confirms_nothing(
         with pytest.raises(DeviceTimeoutError, match="locked state"):
             await locking
         assert len(account._connection_listeners) == listeners
+    finally:
+        await account.async_stop()
+
+
+def _list_copy(rig: Rig, value: str, at: float | None) -> None:
+    """A fetched device list whose copy of the lock's state is ``value``, uploaded ``at``."""
+    copy = {"param_type": 6000, "param_value": value} | ({} if at is None else {"update_time": at})
+    device = rig.eufy.listed_devices[LOCK_SN]
+    device = dataclasses.replace(device, raw={**device.raw, "params": [copy]})
+    rig.eufy.listed_devices = MappingProxyType({LOCK_SN: device})
+    rig.eufy._listed_locks.refresh()
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["taken", "unanswered"])
+@pytest.mark.parametrize("dated", [True, False], ids=["older", "undated"])
+@pytest.mark.parametrize("value", ["4", "5"], ids=["asked", "fault"])
+async def test_a_list_copy_from_before_an_mqtt_command_does_not_end_it(
+    rig: Rig,
+    wifi_lock: FakeMqttLock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    answers: bool,
+    dated: bool,
+    value: str,
+) -> None:
+    """A device list fetched while the command waits, for the lock's answer or its state,
+    holds a state from before the command (or of no known time): it neither confirms nor
+    fails it, nor stands for the report that never came."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_ANSWER_TIMEOUT", 0.5)
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.5)
+    wifi_lock.report = False
+    wifi_lock.answer = answers
+    account = await _served(rig)
+    try:
+        before = time.time() - 1
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN))
+        await until(lambda: bool(wifi_lock.received))
+        if answers:
+            await until(lambda: rig.eufy.lock_state(LOCK_SN) is not None)
+        _list_copy(rig, value, before if dated else None)
+        if answers:
+            assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKING  # type: ignore[union-attr]
+        with pytest.raises(
+            DeviceTimeoutError, match="locked state" if answers else "no MQTT answer"
+        ):
+            await locking
+    finally:
+        await account.async_stop()
+
+
+async def test_a_list_copy_from_after_an_mqtt_command_confirms_it(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    wifi_lock.report = False
+    account = await _served(rig)
+    try:
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN))
+        await until(lambda: rig.eufy.lock_state(LOCK_SN) is not None)
+        _list_copy(rig, "4", time.time() + 1)
+        async with asyncio.timeout(5):
+            assert await locking is LockState.LOCKED
+    finally:
+        await account.async_stop()
+
+
+async def test_a_repeated_list_copy_newer_than_a_push_does_not_end_a_later_command(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    """The copy repeats the last parameter value (locked) from after an unlocked push, both
+    from before the command."""
+    account = await _served(rig)
+    wifi_lock.report = False
+    try:
+        now = time.time()
+        _list_copy(rig, "4", now - 60)
+        rig.eufy._deliver(_push(258, int((now - 40) * 1000)))
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN, timeout=0.8))
+        await until(
+            lambda: rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKING  # type: ignore[union-attr]
+        )
+        _list_copy(rig, "4", now - 20)
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await locking
+        # The failed command still holds the lock's move: an old copy does not end that either.
+        _list_copy(rig, "3", now - 10)
+        assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKING  # type: ignore[union-attr]
+        _list_copy(rig, "4", time.time() + 1)
+        assert rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKED  # type: ignore[union-attr]
+    finally:
+        await account.async_stop()
+
+
+def _copied(at: float) -> CloudDevice:
+    copy = {"param_type": 6000, "param_value": "4", "update_time": at}
+    return dataclasses.replace(lock(), raw={**lock().raw, "params": [copy]})
+
+
+def test_a_list_copy_after_a_finished_command_is_an_ordinary_report() -> None:
+    now = 1_700_000_000
+    devices = [lock()]
+    states = ListedLocks(EventBus(), lambda: devices, now_ms=lambda: now * 1000)
+    states.watch(LOCK_SN, lambda _reading: None)()  # sent, and ended
+    devices[:] = [_copied(now - 10)]
+    states.refresh()
+    assert states.stands(LOCK_SN, LockState.LOCKED)
+
+
+def test_a_stations_own_report_ends_a_command_whatever_its_date() -> None:
+    """Only the device list's copy is judged by its date: a parameter the station reports
+    while the command is out may be dated by a device clock that runs behind."""
+    now = 1_700_000_000
+
+    class Reported(ListedLocks):
+        def _report(self, device: CloudDevice, param_id: int) -> ParamReport | None:
+            return ParamReport("4", ValueSource.NOTIFY, now - 10)
+
+    states = Reported(EventBus(), lambda: [lock()], now_ms=lambda: now * 1000)
+    seen: list[LockState] = []
+    states.watch(LOCK_SN, lambda reading: seen.append(reading.state))
+    states.refresh()
+    assert seen == [LockState.LOCKED]
+    assert not states.unsettled(LOCK_SN)
+
+
+@pytest.mark.parametrize(("value", "stands"), [("4", True), ("3", False)])
+async def test_an_old_list_copy_only_unsettles_a_reading_it_contradicts(
+    rig: Rig,
+    wifi_lock: FakeMqttLock,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+    *,
+    stands: bool,
+) -> None:
+    """The lock read locked and accepts without a report. A copy fetched meanwhile, newer
+    than that reading and older than the command: locked leaves the reading standing,
+    unlocked puts it in doubt."""
+    monkeypatch.setattr(mqtt_locks_module, "LOCK_CONFIRM_TIMEOUT", 0.5)
+    account = await _served(rig)
+    wifi_lock.report = False
+    try:
+        now = time.time()
+        rig.eufy._deliver(_push(262, int((now - 40) * 1000)))
+        locking = asyncio.create_task(rig.eufy.async_lock(LOCK_SN))
+        await until(
+            lambda: rig.eufy.lock_state(LOCK_SN).state is LockState.LOCKING  # type: ignore[union-attr]
+        )
+        _list_copy(rig, value, now - 20)
+        if stands:
+            assert await locking is LockState.LOCKED
+        else:
+            with pytest.raises(DeviceTimeoutError, match="locked state"):
+                await locking
     finally:
         await account.async_stop()
 

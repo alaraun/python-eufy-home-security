@@ -751,7 +751,8 @@ bounds:
   until the next such report. A changed value from the device list's copy dated more than
   30 s before the lock's reading is about an earlier state and is dropped; a copy without
   an upload time never replaces a dated reading (it is taken only while every reading the
-  lock has is undated).
+  lock has is undated). While a lock command is out, a copy undated or dated before its send
+  does not end its wait, nor the `locking` or `unlocking` it left.
 
 ## De-duplication across channels
 
