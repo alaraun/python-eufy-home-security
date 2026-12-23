@@ -236,7 +236,8 @@ uv run python scripts/gen_device_alarm.py --check   # compare, write nothing
 The station configuration table (`devices/_station_config_data.py`: per station model,
 which configuration features the app offers and the library sends as its handler does,
 where the model keeps its per-mode tables, the cross-camera tracking times, firmware
-gates and the restart request) comes from the same cache plus two app inputs: the
+gates and the restart request; and, per camera and doorbell, whether the app sends a
+mode table to it as its own station) comes from the same cache plus two app inputs: the
 app's HomeBase capability table (`hb_capability_config.json`, in the directory
 `--data` names) and a Remote Config fetch (`--remote-config`). The defaults point
 into `.work/`, since the inputs are private:

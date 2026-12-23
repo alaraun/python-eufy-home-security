@@ -24,13 +24,14 @@ from ..devices.station_config_support import (
     ModeTableStorage,
     StationFeature,
     cross_camera_eligible,
+    is_station_model,
     mode_table_storage,
 )
 from ..devices.support import Evidence, Support
 from ..devices.types import DeviceKind, model_for_serial
 from ..events import EventBus, StationConfigChanged
 from ..exceptions import CommandNotAppliedError, ModeInUseError, ProtocolError, UnsupportedError
-from ..models import STATION_CHANNEL, GuardMode, ValueSource
+from ..models import SIREN_ACTION_PARAMS, STATION_CHANNEL, GuardMode, ValueSource
 from ..p2p.mode_actions import (
     CMD_SET_ALL_ACTION,
     FIELD_PARAMS,
@@ -77,6 +78,7 @@ from ..station_config import (
     check_revision,
     stored_mode_table,
 )
+from .base import own_channel
 
 if TYPE_CHECKING:
     from . import StationState
@@ -108,6 +110,7 @@ class ConfigRules:
 class ConfigurationOwner(Protocol):
     """The station members a :class:`StationConfiguration` uses."""
 
+    device: CloudDevice
     sub_devices: tuple[CloudDevice, ...]
     session: StationSession
     _bus: EventBus
@@ -207,6 +210,7 @@ class StationConfiguration:
         edits: dict[int, tuple[SettingDef, dict[str, bool]]] = {}
         for device_sn, flags in changes.items():
             channel = self._station.channel_for(device_sn)
+            self._require_own_entry(channel)
             spec = self._mode_action_spec(guard, channel)
             for flag, on in flags.items():
                 if not isinstance(on, bool):
@@ -503,6 +507,37 @@ class StationConfiguration:
         if evidence.support is Support.UNKNOWN:
             raise UnsupportedError(f"{feature.value} is not supported here: {evidence.source}")
 
+    @property
+    def _is_hub(self) -> bool:
+        """Whether the station is a station model, whose tables list its paired devices; a
+        camera that is its own station has its own entry."""
+        return is_station_model(self._station._product_code(self._station.serial))
+
+    def _require_own_entry(self, channel: int) -> None:
+        """On a station that is no hub: ``UnsupportedError`` when ``channel`` is not its
+        own, or when the cloud lists a second device on it. The grade of its mode tables
+        covers the camera's own entry."""
+        if self._is_hub:
+            return
+        own = own_channel(self._station.device)
+        if channel != own or self._station._cloud_by_channel().get(channel) is None:
+            raise UnsupportedError(
+                "a device that is its own station takes per-mode actions for its own entry only",
+                device_sn=self._station.serial,
+            )
+
+    def _require_no_siren_trigger(self, params: Mapping[int, str | None], mode: GuardMode) -> None:
+        """On a station that is no hub: ``UnsupportedError`` when a device's block (``params``)
+        reports a siren-accessory trigger for ``mode``: a mode table carries it as 0."""
+        if self._is_hub:
+            return
+        if params.get(SIREN_ACTION_PARAMS[mode]) not in (None, "0"):
+            raise UnsupportedError(
+                f"the {mode.name.lower()} mode sounds a siren accessory on a trigger; a "
+                "library mode table clears that trigger, so it is not written",
+                device_sn=self._station.serial,
+            )
+
     async def _config_for_write(
         self, expect_revision: int | None
     ) -> tuple[StationState, StationConfig]:
@@ -632,7 +667,11 @@ class StationConfiguration:
         cloud = self._station._cloud_by_channel().get(channel)
         if cloud is None:
             return mode_table_setting(key).for_device_type(None)
-        return mode_table_setting(key).for_device_type(cloud.device_type, serial=cloud.device_sn)
+        return mode_table_setting(key).for_device_type(
+            cloud.device_type,
+            serial=cloud.device_sn,
+            own_station=cloud.device_sn == self._station.serial,
+        )
 
     async def _async_edit_mode_table(
         self,
@@ -702,6 +741,8 @@ class StationConfiguration:
                     "triggers, so it is not written",
                     device_sns=self._serials_on(unknown),
                 )
+            for channel in new.actions:
+                self._require_no_siren_trigger(dump.devices[channel], mode)
             new.request("")  # refuses a delay the table cannot carry, before any traffic
             if stored_param is not None:
                 await self._async_write_stored_mode_table(new, stored_param)
@@ -810,6 +851,7 @@ class StationConfiguration:
                     scope_for_kind(self._kind_on(channel)),
                     entry.device_type if entry else None,
                     serial=entry.device_sn if entry else None,
+                    own_station=entry is not None and entry.device_sn == self._station.serial,
                 )
                 for flag, bit in flags.items():
                     if (want ^ got) & bit:
@@ -843,6 +885,7 @@ class StationConfiguration:
         target = (
             self._station.channel_for(device_sn) if device_sn is not None else cast(int, channel)
         )
+        self._require_own_entry(target)
         guard = GuardMode.parse(mode)
         spec = self._mode_action_spec(guard, target)
         spec.with_flag(0, flag, on)  # refuses an unknown flag before any traffic
@@ -926,6 +969,7 @@ class StationConfiguration:
             if table_field is ModeTableField.ACTION
             else StationFeature.MODE_DELAYS
         )
+        self._require_own_entry(target)
 
         def edit(table: ModeTable) -> ModeTable:
             if table_field is ModeTableField.ACTION:

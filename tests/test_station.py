@@ -156,6 +156,7 @@ from eufy_home_security.station import (
     station_channels,
 )
 from eufy_home_security.station.base import MISSING_CHANNEL, command_channel
+from eufy_home_security.station_config import build_station_config
 from eufy_home_security.storage import MemoryStore, SessionCache
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.station import (
@@ -2499,6 +2500,25 @@ async def test_a_signed_home_action_keeps_bit_128_on_a_notification_write(
     state = await lit_hb2.async_update()
     assert state.setting("camera_action_home", device_sn=camera) == 137
     assert len(fake.mode_tables_received) == 2
+
+
+async def test_a_paired_camera_keeps_every_flag_name_and_its_write(
+    lit_hb2: Station, fake: FakeStation
+) -> None:
+    """What a camera that is its own station refuses or leaves unnamed does not reach a
+    camera behind a HomeBase: a reported siren trigger, its log text, an unlisted device."""
+    fake.params[1].update({1225: "137", 1510: "1"})
+    assert (
+        await lit_hb2.async_set_mode_action("home", "camera_siren", True, device_sn=_EUFYCAM_2C_SN)
+        == 139
+    )
+    assert lit_hb2.session._param(1225, 1).value("7") == "camera_siren, record, station_alarm"
+    lit_hb2.sub_devices = ()
+    dump = ParamDump()
+    dump.devices = {255: {1224: "1"}, 1: {1225: "7"}}
+    home = build_station_config(lit_hb2._state(dump)).mode_tables[GuardMode.HOME]
+    assert home is not None
+    assert home.devices[0].flags == {"record", "camera_siren", "station_alarm"}
 
 
 async def test_a_signed_action_the_station_keeps_names_only_the_flag_not_applied(

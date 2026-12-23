@@ -2759,6 +2759,11 @@ class Station:
         / ``exit_devices`` turn it on or off per serial; see
         :meth:`~..p2p.mode_actions.ModeTable.with_count_down`.
 
+        A camera or doorbell that is its own station (no HomeBase) takes its own serial
+        with ``record`` and ``notification`` only, and no delay. Its other bits are kept as
+        read; a device paired to it, a mode it does not report and a mode with a siren
+        accessory set are refused. Declared: not seen accepted by such a camera.
+
         The whole mode is read fresh once, every change is applied to it with every other
         bit and value kept, the table is sent once (``SET_ALL_ACTION``) and every value
         confirmed by read-back. On a pro-alarm station (T8020, T8023, T8024, T8026) whose

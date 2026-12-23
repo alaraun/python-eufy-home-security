@@ -752,3 +752,440 @@ RESTART_COMMAND: Final[dict[str, tuple[int, int | None]]] = {
     "T8026": (1034, None),
     "T8030": (1034, None),
 }
+
+#: Per camera and doorbell product code: the grade and source of the mode-table write
+#: (1255) on a device that is its own station (no HomeBase).
+OWN_STATION_MODE_TABLES: Final[dict[str, tuple[str, str]]] = {
+    "T7100": (
+        "unknown",
+        "the T7100 thing description declares no arming_config",
+    ),
+    "T7200": (
+        "unknown",
+        "no thing description or handler of the T7200 is on record",
+    ),
+    "T7203": (
+        "unknown",
+        "no thing description or handler of the T7203 is on record",
+    ),
+    "T8101": (
+        "unknown",
+        "no thing description or handler of the T8101 is on record",
+    ),
+    "T8102": (
+        "unknown",
+        "no thing description or handler of the T8102 is on record",
+    ),
+    "T8110": (
+        "declared",
+        "the T8110 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8110E": (
+        "declared",
+        "the T8110E handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8111": (
+        "declared",
+        "the T8111 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8112": (
+        "declared",
+        "the T8112 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8113": (
+        "declared",
+        "the T8113 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8114": (
+        "declared",
+        "the T8114 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8115": (
+        "declared",
+        "the T8115 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8119": (
+        "declared",
+        "the T8119 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8122": (
+        "declared",
+        "the T8122 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8123": (
+        "declared",
+        "the T8123 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8124": (
+        "declared",
+        "the T8124 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8124R": (
+        "declared",
+        "the T8124R handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8126": (
+        "unknown",
+        "no thing description or handler of the T8126 is on record",
+    ),
+    "T8127": (
+        "unknown",
+        "no thing description or handler of the T8127 is on record",
+    ),
+    "T8130": (
+        "declared",
+        "the T8130 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8131": (
+        "declared",
+        "the T8131 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8134": (
+        "declared",
+        "the T8134 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8140": (
+        "declared",
+        "the T8140 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8142": (
+        "declared",
+        "the T8142 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8144": (
+        "declared",
+        "the T8144 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T814X": (
+        "declared",
+        "the T814X handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T814XS": (
+        "declared",
+        "the T814XS handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8150": (
+        "declared",
+        "the T8150 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8151": (
+        "declared",
+        "the T8151 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8152": (
+        "declared",
+        "the T8152 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8153": (
+        "unknown",
+        "no thing description or handler of the T8153 is on record",
+    ),
+    "T8160": (
+        "declared",
+        "the T8160 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8160C": (
+        "declared",
+        "the T8160C handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8161": (
+        "declared",
+        "the T8161 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8162": (
+        "declared",
+        "the T8162 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8165": (
+        "unknown",
+        "no thing description or handler of the T8165 is on record",
+    ),
+    "T8170": (
+        "declared",
+        "the T8170 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8170E": (
+        "declared",
+        "the T8170E handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8171": (
+        "declared",
+        "the T8171 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8172": (
+        "unknown",
+        "the eufy app sends arming_config to a T8172 over WebRTC, which this library does not implement",
+    ),
+    "T8172E": (
+        "unknown",
+        "the eufy app sends arming_config to a T8172E over WebRTC, which this library does not implement",
+    ),
+    "T8173": (
+        "declared",
+        "the T8173 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8174": (
+        "declared",
+        "the T8174 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T817L": (
+        "declared",
+        "the T817L handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8180": (
+        "declared",
+        "the T8180 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8191": (
+        "unknown",
+        "no thing description or handler of the T8191 is on record",
+    ),
+    "T81A0": (
+        "declared",
+        "the T81A0 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8200": (
+        "declared",
+        "the T8200 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8200X": (
+        "declared",
+        "the T8200X handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8201": (
+        "declared",
+        "the T8201 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8201X": (
+        "declared",
+        "the T8201X handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8202": (
+        "declared",
+        "the T8202 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8203": (
+        "declared",
+        "the T8203 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8210": (
+        "unknown",
+        "the T8210 thing description declares no arming_config",
+    ),
+    "T8210C": (
+        "unknown",
+        "the T8210C thing description declares no arming_config",
+    ),
+    "T8212": (
+        "unknown",
+        "no thing description or handler of the T8212 is on record",
+    ),
+    "T8213": (
+        "unknown",
+        "the T8213 thing description declares no arming_config",
+    ),
+    "T8214": (
+        "declared",
+        "the T8214 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8214C": (
+        "declared",
+        "the T8214C handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8215": (
+        "unknown",
+        "the T8215 thing description declares no arming_config",
+    ),
+    "T8217": (
+        "unknown",
+        "the T8217 thing description declares no arming_config",
+    ),
+    "T8220": (
+        "unknown",
+        "the T8220 thing description declares no arming_config",
+    ),
+    "T8221": (
+        "unknown",
+        "the T8221 thing description declares no arming_config",
+    ),
+    "T8222": (
+        "unknown",
+        "the T8222 thing description declares no arming_config",
+    ),
+    "T8223": (
+        "unknown",
+        "the T8223 thing description declares no arming_config",
+    ),
+    "T8224": (
+        "unknown",
+        "the T8224 thing description declares no arming_config",
+    ),
+    "T8352": (
+        "declared",
+        "the T8352 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8354": (
+        "declared",
+        "the T8354 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8360": (
+        "unknown",
+        "no thing description or handler of the T8360 is on record",
+    ),
+    "T8400": (
+        "declared",
+        "the T8400 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8401": (
+        "declared",
+        "the T8401 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8404": (
+        "declared",
+        "the T8404 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8410": (
+        "declared",
+        "the T8410 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8410C": (
+        "declared",
+        "the T8410C handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8411": (
+        "declared",
+        "the T8411 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8414": (
+        "declared",
+        "the T8414 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8416": (
+        "declared",
+        "the T8416 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8417": (
+        "declared",
+        "the T8417 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8419": (
+        "declared",
+        "the T8419 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8420": (
+        "declared",
+        "the T8420 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8420X": (
+        "declared",
+        "the T8420X handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8422": (
+        "declared",
+        "the T8422 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8423": (
+        "declared",
+        "the T8423 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8424": (
+        "declared",
+        "the T8424 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8425": (
+        "declared",
+        "the T8425 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8426": (
+        "declared",
+        "the T8426 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8440": (
+        "declared",
+        "the T8440 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8441": (
+        "declared",
+        "the T8441 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8442": (
+        "declared",
+        "the T8442 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8450": (
+        "unknown",
+        "no thing description or handler of the T8450 is on record",
+    ),
+    "T8452": (
+        "declared",
+        "the T8452 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8453": (
+        "declared",
+        "the T8453 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8480": (
+        "unknown",
+        "no thing description or handler of the T8480 is on record",
+    ),
+    "T84A1": (
+        "unknown",
+        "the T84A1 handler builds arming_config as None, not 1255",
+    ),
+    "T8600": (
+        "declared",
+        "the T8600 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8602": (
+        "unknown",
+        "no thing description or handler of the T8602 is on record",
+    ),
+    "T86C1": (
+        "declared",
+        "the T86C1 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T86P2": (
+        "unknown",
+        "the T86P2 thing description declares no arming_config",
+    ),
+    "T8790": (
+        "unknown",
+        "the T8790 thing description declares no arming_config",
+    ),
+    "T8B00": (
+        "declared",
+        "the T8B00 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8E00": (
+        "unknown",
+        "the T8E00 thing description declares no arming_config",
+    ),
+    "T8E00E": (
+        "unknown",
+        "the T8E00E thing description declares no arming_config",
+    ),
+    "T8L60": (
+        "unknown",
+        "the eufy app sends arming_config to a T8L60 over WebRTC, which this library does not implement",
+    ),
+    "T8P00": (
+        "unknown",
+        "the T8P00 thing description declares no arming_config",
+    ),
+    "T8P10": (
+        "unknown",
+        "the T8P10 thing description declares no arming_config",
+    ),
+    "T8W11": (
+        "declared",
+        "the T8W11 handler builds arming_config as 1255 for a device that is its own station (eufy app)",
+    ),
+    "T8W11C": (
+        "unknown",
+        "the T8W11C thing description declares no arming_config",
+    ),
+    "T8W11P": (
+        "unknown",
+        "the T8W11P thing description declares no arming_config",
+    ),
+}

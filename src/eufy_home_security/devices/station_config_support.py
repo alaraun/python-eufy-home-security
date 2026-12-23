@@ -6,7 +6,8 @@ Remote Config snapshot. Per station model and :class:`StationFeature` it holds a
 (*declared* when the app offers the feature on the model and its handler builds the
 request the library sends, else *unknown* with the reason) and the data a consumer
 needs: where the model keeps its per-mode tables (:class:`ModeTableStorage`), the
-cross-camera tracking times, the app's firmware gates and the restart command.
+cross-camera tracking times, the app's firmware gates and the restart command. A second
+table grades the mode tables of each camera and doorbell as its own station (no HomeBase).
 *Verified* entries are hardware facts, kept here and traced in
 ``docs/reference/hardware-verification.md``. Pure lookups: no I/O.
 """
@@ -19,6 +20,7 @@ from types import MappingProxyType
 from typing import Final
 
 from ..models import GuardMode
+from ..p2p.mode_actions import FIELD_PARAMS, ModeTableField
 from ..p2p.station_config_codecs import (
     CUSTOM_MODES,
     PRO_ALARM_MODE_TABLE_PARAMS,
@@ -31,6 +33,7 @@ from ._station_config_data import (
     MIN_FIRMWARE,
     MODE_TABLE_PARAMS,
     MODE_TABLE_STORAGE,
+    OWN_STATION_MODE_TABLES,
     REMOTE_CONFIG_TEMPLATE,
     RESTART_COMMAND,
 )
@@ -51,7 +54,8 @@ class StationFeature(StrEnum):
     SCHEDULE = "schedule"
     """The weekly mode schedule (1254) and the mode outside every slot (1257)."""
     MODE_TABLES = "mode_tables"
-    """Per mode, what each paired device does on a trigger (1255 action flags)."""
+    """Per mode, what each paired device, or a camera that is its own station, does on a
+    trigger (1255 action flags)."""
     MODE_DELAYS = "mode_delays"
     """Per mode, the entry (alarm) and exit (leaving) delays (1255 count-downs)."""
     CROSS_CAMERA = "cross_camera"
@@ -206,6 +210,12 @@ def station_config_models() -> tuple[str, ...]:
     return tuple(FEATURES)
 
 
+def own_station_models() -> tuple[str, ...]:
+    """Every camera and doorbell product code whose mode tables have a grade for the
+    device as its own station (:func:`config_support`), sorted."""
+    return tuple(OWN_STATION_MODE_TABLES)
+
+
 def _key(product_code: str | None) -> str | None:
     return None if product_code is None else product_code.upper()
 
@@ -215,6 +225,26 @@ def is_station_model(product_code: str | None) -> bool:
     A station of any other model is a device that is its own station (a camera without a
     HomeBase), whose mode tables hold its own entry."""
     return _key(product_code) in FEATURES
+
+
+_NO_OWN_DELAYS: Final = (
+    "the eufy app offers no entry or exit delay on a device that is its own station"
+)
+_OWN_STATION_NOTE: Final = "not seen accepted by a device that is its own station"
+
+
+def _own_station_support(code: str | None, feature: StationFeature) -> Evidence:
+    """The grade of ``feature`` on a station that is no station model: the generated one
+    for the mode tables of a camera or doorbell, else *unknown*."""
+    if code is not None and code in OWN_STATION_MODE_TABLES:
+        if feature is StationFeature.MODE_DELAYS:
+            return Evidence(Support.UNKNOWN, _NO_OWN_DELAYS)
+        if feature is StationFeature.MODE_TABLES:
+            grade, source = OWN_STATION_MODE_TABLES[code]
+            support = Support(grade)
+            note = _OWN_STATION_NOTE if support is Support.DECLARED else ""
+            return Evidence(support, source, note)
+    return Evidence(Support.UNKNOWN, f"{code or 'this model'} is not a station model on record")
 
 
 def _version(text: str) -> tuple[int, ...] | None:
@@ -239,10 +269,14 @@ def config_support(
     the request the library sends, *unknown* with the reason otherwise. With
     ``firmware``, a station below the app's gate (:func:`min_firmware`) is *unknown*, a
     verified feature too; a firmware string that is not dotted numbers is not compared.
+
+    The ``product_code`` of a camera or doorbell asks for that device as its own station
+    (no HomeBase): :attr:`~StationFeature.MODE_TABLES` has a generated grade there, which
+    covers the device's own entry, and every other feature is *unknown*.
     """
     code = _key(product_code)
     if code is None or code not in FEATURES:
-        return Evidence(Support.UNKNOWN, f"{code or 'this model'} is not a station model on record")
+        return _own_station_support(code, feature)
     verified = _VERIFIED.get((code, feature))
     grade, source = FEATURES[code][feature.value]
     support = Support(grade)
@@ -266,14 +300,23 @@ def config_support(
 
 
 def mode_table_storage(product_code: str | None) -> ModeTableStorage | None:
-    """Where the model keeps its per-mode tables; None when not on record."""
+    """Where the model keeps its per-mode tables; None when not on record. A camera or
+    doorbell whose mode tables are supported on its own (:func:`config_support`) keeps
+    them in its own action params."""
     code = _key(product_code)
-    return None if code is None else _STORAGE.get(code)
+    if code is None:
+        return None
+    if OWN_STATION_MODE_TABLES.get(code, ("",))[0] == Support.DECLARED:
+        return ModeTableStorage.ACTION_PARAMS
+    return _STORAGE.get(code)
 
 
 def mode_table_params(product_code: str | None) -> Mapping[GuardMode, int]:
     """The param holding each mode's table (Away, Home, Custom 1-3, Disarmed) on the
-    model, as its handler updates it after a 1255 write; empty when not on record."""
+    model, as its handler updates it after a 1255 write; on a camera or doorbell that is
+    its own station, the device's action params (no Disarmed). Empty when not on record."""
+    if not is_station_model(product_code) and mode_table_storage(product_code) is not None:
+        return FIELD_PARAMS[ModeTableField.ACTION]
     code = _key(product_code)
     return MappingProxyType({}) if code is None else _MODE_PARAMS.get(code, MappingProxyType({}))
 
