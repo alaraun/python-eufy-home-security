@@ -159,3 +159,17 @@ class MediaCipher:
             return unit[:start] + self._open(unit[start:])
         except InvalidTag as err:
             raise ProtocolError("RTC keyframe failed authentication") from err
+
+    def bytes_after_tag(self, codec: VideoCodec, unit: bytes) -> int | None:
+        """How many bytes follow the tag of keyframe ``unit`` as received: the first of
+        :data:`TRAILER_LEN`, 1 and 0 with which it opens, None for none of them. For
+        diagnostics only: three decryptions, no content."""
+        for extra in (TRAILER_LEN, 1, 0):
+            sealed = unit[: len(unit) - extra]
+            try:
+                opened = self.keyframe(codec, sealed)
+            except ProtocolError:
+                continue
+            if len(opened) < len(sealed):  # opened, not passed as received
+                return extra
+        return None

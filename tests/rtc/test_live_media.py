@@ -816,6 +816,7 @@ def test_a_call_that_asked_for_no_trailer_takes_its_frames_whole(codec: VideoCod
     assert [f.data for f in feed(rx, sent)] == [annex_b(nals) for nals in units]
     feed(rx, [tx.audio_packet(b"\xff\xf1" + bytes(5), 0)])
     assert (rx.stats.audio_adts, rx.stats.audio_failed) == (1, 0)
+    assert (rx.stats.trailers_timed, rx.stats.trailers_plain) == (0, 0)
 
 
 def test_the_trailers_time_is_judged_by_the_wall_clock() -> None:
@@ -1483,7 +1484,8 @@ def test_the_summary_names_counts_and_groups_but_no_ssrc() -> None:
     feed(rx, [*unit, tx.fec_packet(3, 0), truncated, STREAM_HEARTBEAT])
     high = max(map(len, unit))
     assert rx.stats.summary() == (
-        "read as clear, 6 packets, 5 media, 1 heartbeats, 1 frames, fec 1; dropped extension 1; "
+        "read as clear, 6 packets, 5 media, 1 heartbeats, 1 frames, fec 1, trailers_timed 1; "
+        "dropped extension 1; "
         f"pt99 ssrc#1: 4 packets, dropped extension 1, 3 with a NAL header, "
         f"NAL types 5:1 7:1 8:1, 12-{high} bytes; "
         "pt45 ssrc#1: 1 packets, 120-120 bytes; "
@@ -1519,6 +1521,140 @@ def test_the_counts_say_how_the_call_was_read(
     assert (stats.keyframes_incomplete, stats.lost) == (1, 0)
 
 
+def test_trailers_are_counted_by_form_with_the_last_unexpected_channel() -> None:
+    """Video frames and audio payloads together, audio also on its own when refused."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, trailer_channel=2), receiver(trailer_channel=2)
+    timed, stats = tx.trailer, rx.stats
+    feed(rx, [*tx.access_unit(keyframe(codec), 0), tx.audio_packet(b"aac", 0)])
+    assert (stats.trailers_timed, stats.trailers_plain) == (2, 0)
+    tx.trailer = b"\x02"
+    feed(rx, [*tx.access_unit(delta_frame(codec), 3000), tx.audio_packet(b"aac", 960)])
+    assert (stats.trailers_timed, stats.trailers_plain) == (2, 2)
+    assert (stats.trailer_channel, stats.trailer_channel_seen) == (2, None)
+    assert "trailers_timed 2, trailers_plain 2; " in stats.summary()
+    assert "trailer channel" not in stats.summary()
+    tx.trailer = timed[:-1] + b"\x07"
+    feed(rx, tx.access_unit(delta_frame(codec), 6000))
+    tx.trailer = timed[:-1] + b"\x00"
+    feed(rx, [tx.audio_packet(b"aac", 1920)])
+    assert (stats.trailers_mismatched, stats.audio_mismatched) == (2, 1)
+    assert (stats.trailers_timed, stats.trailers_plain) == (2, 2)
+    assert (stats.trailer_channel, stats.trailer_channel_seen) == (2, 0)
+    assert "audio_mismatched 1, " in stats.summary()
+    assert "trailers_mismatched 2, " in stats.summary()
+    assert "last trailer channel 0, not 2" in stats.summary()
+
+
+def test_a_frame_dropped_while_waiting_counts_no_trailer() -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264, key=None), receiver(key=None)
+    feed(rx, tx.access_unit([aud(VideoCodec.H264), *delta_frame(VideoCodec.H264)], 0))
+    assert (rx.stats.trailers_timed, rx.stats.dropped_before_keyframe) == (0, 1)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+@pytest.mark.parametrize("expected", ["9", "1", "0", "none"])
+def test_the_first_keyframe_that_does_not_open_says_where_its_tag_verifies(
+    codec: VideoCodec, expected: str
+) -> None:
+    """The bytes behind the tag, measured once per call: a trailer whose time is not
+    plausible (only the channel byte comes off), a channel byte behind bytes that read as a
+    time (a far-off wall clock takes all for one), no trailer on a frame that ends with the
+    channel by chance, a broken tag. The frame stays dropped."""
+    shapes: dict[str, dict[str, int | None]] = {
+        "9": {"trailer_time": 1 << 63},
+        "1": {"trailer_time": None},
+        "0": {"trailer_channel": None},
+        "none": {},
+    }
+    tx = FakeRtcMediaSender(codec, **shapes[expected])  # type: ignore[arg-type]
+    unit = tx.access_unit(keyframe(codec), 0)
+    if expected == "none":
+        unit[-1] = flipped(unit[-1], trailer=tx.trailer)
+    rx = RtcMediaReceiver(
+        MediaCipher(MEDIA_KEY, MEDIA_IV),
+        trailer_channel=unit[-1][-1],
+        clock=Clock(),
+        wall_clock=lambda: 1e18 if expected == "1" else 0.0,
+    )
+    assert feed(rx, unit) == []
+    stats = rx.stats
+    assert (stats.keyframes_failed, stats.bytes_after_tag) == (1, expected)
+    assert f"bytes_after_tag {expected}" in stats.summary()
+    tx.trailer = unit[-1][-1:]
+    broken = tx.access_unit(keyframe(codec, seed=1), 3000)
+    broken[-1] = flipped(broken[-1], trailer=tx.trailer)
+    assert feed(rx, broken) == []
+    assert (stats.keyframes_failed, stats.bytes_after_tag) == (2, expected)
+
+
+@pytest.mark.parametrize(
+    ("key", "channel", "expected"),
+    [(MEDIA_KEY, 5, "9"), (MEDIA_KEY, None, "0"), (None, 5, None)],
+    ids=["another-channel", "no-trailer", "clear"],
+)
+def test_a_keyframe_refused_for_its_trailer_says_where_its_tag_verifies(
+    key: bytes | None, channel: int | None, expected: str | None
+) -> None:
+    """A trailer of another channel and a frame without one read apart; a delta frame
+    refused before it is not measured."""
+    codec = VideoCodec.H264
+    tx = FakeRtcMediaSender(codec, key=key)
+    unit = keyframe(codec)
+    expects = 0
+    if channel is None:
+        tx.trailer = b""
+        expects = tx.access_unit(unit, 0)[-1][-1] ^ 1
+    rx = receiver(key=key, trailer_channel=expects)
+    if channel is not None:
+        assert len(feed(rx, tx.access_unit(unit, 0))) == 1
+        tx.trailer = tx.trailer[:-1] + bytes([channel])
+        assert feed(rx, tx.access_unit(delta_frame(codec), 3000)) == []
+        assert rx.stats.bytes_after_tag is None
+    assert feed(rx, tx.access_unit(unit, 6000)) == []
+    assert (rx.stats.keyframes_failed, rx.stats.bytes_after_tag) == (0, expected)
+
+
+def test_a_call_whose_keyframes_open_measures_no_tag() -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264), receiver()
+    assert len(feed(rx, tx.access_unit(keyframe(VideoCodec.H264), 0))) == 1
+    assert rx.stats.bytes_after_tag is None
+    assert "bytes_after_tag" not in rx.stats.summary()
+
+
+def test_parameter_sets_count_as_opened_or_as_too_short_to_be_sealed() -> None:
+    """On a sealed call only: a clear one opens none. A slice is neither."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    feed(rx, tx.access_unit(keyframe(codec), 0))
+    short = [h264_sps(0, b""), h264_pps(0, 0, b""), *delta_frame(codec)]
+    tx._aead = None
+    feed(rx, tx.access_unit(short, 3000))
+    stats = rx.stats
+    assert (stats.parameter_sets_opened, stats.parameter_sets_short) == (2, 2)
+    assert stats.parameter_sets_failed == 0
+    clear = receiver(key=None)
+    feed(clear, FakeRtcMediaSender(codec, key=None).access_unit(short, 0))
+    assert (clear.stats.parameter_sets_opened, clear.stats.parameter_sets_short) == (0, 0)
+
+
+def test_the_time_from_the_first_to_the_last_video_packet_is_counted() -> None:
+    """Audio, error correction and heartbeats do not count."""
+    codec, clock = VideoCodec.H264, Clock()
+    tx, rx = FakeRtcMediaSender(codec), receiver(clock=clock)
+    feed(rx, [tx.audio_packet(b"aac", 0)])
+    clock.now += 2.0
+    feed(rx, tx.access_unit(keyframe(codec), 0))
+    assert rx.stats.video_span_ms == 0
+    for n in (1, 2):
+        clock.now += 0.75
+        feed(rx, tx.access_unit(delta_frame(codec, seed=n), 3000 * n))
+    clock.now += 5.0
+    feed(rx, [tx.audio_packet(b"aac", 960), tx.fec_packet(1, 6000), STREAM_HEARTBEAT])
+    assert rx.stats.video_span_ms == 1500
+    assert "video_span_ms 1500" in rx.stats.summary()
+
+
 def test_the_stats_are_json_safe_and_hold_no_payload_or_ssrc() -> None:
     tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
     rx = receiver(key=None)
@@ -1527,4 +1663,6 @@ def test_the_stats_are_json_safe_and_hold_no_payload_or_ssrc() -> None:
     text = json.dumps(record)
     assert record["frames"] == 1
     assert record["groups"]["pt99 ssrc#1"]["nal_types"] == {"7": 1, "8": 1, "5": 1}
+    assert (record["trailers_timed"], record["trailer_channel"]) == (1, 0)
+    assert (record["trailer_channel_seen"], record["bytes_after_tag"]) == (None, None)
     assert str(VIDEO_SSRC) not in text

@@ -197,6 +197,21 @@ def test_a_keyframe_under_17_bytes_passes_as_received() -> None:
         MediaCipher(KEY, IV).keyframe(VideoCodec.H264, unit + b"t")
 
 
+@pytest.mark.parametrize("extra", [9, 1, 0])
+def test_bytes_after_the_tag_are_measured(extra: int) -> None:
+    clear = SC + SPS_264 + SC + IDR_264
+    wire = sealed_unit(clear, clear.index(SC + IDR_264) + 4) + b"t" * extra
+    assert MediaCipher(KEY, IV).bytes_after_tag(VideoCodec.H264, wire) == extra
+    assert MediaCipher(b"0123456789abcdef", IV).bytes_after_tag(VideoCodec.H264, wire) is None
+
+
+def test_a_keyframe_that_is_passed_and_not_opened_has_no_measured_tag() -> None:
+    """Too short to be opened, or without an IDR slice the cipher opens."""
+    cipher = MediaCipher(KEY, IV)
+    assert cipher.bytes_after_tag(VideoCodec.H264, SC + b"\x65\x88" + b"t" * 12) is None
+    assert cipher.bytes_after_tag(VideoCodec.HEVC, SC + bytes([42, 1]) + b"c" * 40) is None
+
+
 def test_an_audio_payload_opens_whole() -> None:
     cipher = MediaCipher(KEY, IV)
     assert cipher.audio(seal(b"\xff\xf1aac")) == b"\xff\xf1aac"
