@@ -4974,7 +4974,8 @@ the session knows, logged in to and marked failed (it fails over between them as
 app does), how the newest CALL answer carried `crypto_key` and `crypto_iv`
 (`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as the `sdp_info`
 value, `differs`; a non-empty one is the call's key or IV), which answer fields a device
-INFO on the call carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names
-only) and `commands_returned_unopened` (acknowledgements that were a sealed command handed
-back unopened: the station does not take the client's command key); no address, serial,
+INFO on that call carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names
+only; these three stay when a later CALL gets no answer) and
+`commands_returned_unopened` (acknowledgements that were a sealed command handed back
+unopened: the station does not take the client's command key); no address, serial,
 contact id or key. Dump it as it is.

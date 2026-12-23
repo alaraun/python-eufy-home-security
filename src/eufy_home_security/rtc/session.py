@@ -184,7 +184,9 @@ class RtcSessionStats:
     JSON-safe (``dataclasses.asdict``) and free of addresses, identifiers and keys:
     candidates by type, errors by class name and code. The counters run from the
     session's creation; the ``last_*`` fields, the candidate types and the selected pair
-    describe the newest connect (the one up, or the last that failed).
+    describe the newest connect (the one up, or the last that failed), and
+    ``answer_crypto_key``, ``answer_crypto_iv`` and ``device_info_fields`` the newest call
+    the device answered: a later connect without an answer leaves them.
     """
 
     connect_attempts: int = 0
@@ -225,7 +227,7 @@ class RtcSessionStats:
     """The same for ``crypto_iv`` against the ``sdp_info`` IV."""
     device_info_fields: tuple[str, ...] = ()
     """Which of ``sdp``, ``crypto_key`` and ``crypto_iv`` a device INFO on the newest
-    connect's call carried as a text (sorted; no values). Such an INFO changes no key, as
+    answered call carried as a text (sorted; no values). Such an INFO changes no key, as
     in the eufy app."""
 
 
@@ -555,6 +557,7 @@ async def connect_data_call(
     on_step(ConnectStep.ANSWER, call)
     answer = CallAnswer.parse(payload)
     parts.answer = answer
+    _LOGGER.debug("%s: RTC answer: crypto_key %s, crypto_iv %s", log_name, *answer.secret_states)
     if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
         raise UnsupportedError("the station chose QUIC for the RTC data channel")
     on_step(ConnectStep.ICE, call)
@@ -596,6 +599,16 @@ class _Attempt(DataCallParts):
     def lose(self, exc: Exception) -> None:
         if not self.lost.done():
             self.lost.set_result(exc)
+
+
+@dataclass(frozen=True, slots=True)
+class _AnswerRecord:
+    """How a device's answer carried its key and IV (:attr:`CallAnswer.secret_states`) and
+    the answer fields its INFOs carried; holds no secret."""
+
+    crypto_key: str | None = None
+    crypto_iv: str | None = None
+    info_fields: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)
@@ -660,6 +673,7 @@ class RtcSession:
         self._attempts = 0
         self._codes: Counter[str] = Counter()
         self._newest: _Attempt | None = None
+        self._answered = _AnswerRecord()
         self._seconds_to_connect: float | None = None
         self._log_name = redact_serial(config.station_sn)
         self._failover = CallFailover(config.signaling_host, log_name=self._log_name)
@@ -706,8 +720,7 @@ class RtcSession:
             _count_codes(codes, newest.call)
         error, code = error_fields(self._last_error) if self._last_error else (None, None)
         call = newest.call if newest is not None else None
-        answer = newest.answer if newest is not None else None
-        states = answer.secret_states if answer is not None else (None, None)
+        answered = self._answer_record()
         return RtcSessionStats(
             connect_attempts=self._attempts,
             connects=self._link_generation,
@@ -722,15 +735,22 @@ class RtcSession:
             seconds_to_connect=self._seconds_to_connect,
             last_error=error,
             last_error_code=code,
-            answer_crypto_key=states[0],
-            answer_crypto_iv=states[1],
-            device_info_fields=(
-                tuple(sorted(newest.exchange.info_fields)) if newest is not None else ()
-            ),
+            answer_crypto_key=answered.crypto_key,
+            answer_crypto_iv=answered.crypto_iv,
+            device_info_fields=answered.info_fields,
             servers_known=len(self._servers),
             servers_tried=self._servers.tried,
             servers_failed=self._servers.failed,
         )
+
+    def _answer_record(self) -> _AnswerRecord:
+        """The newest connect's answer, or the one kept from an earlier connect while the
+        newest has none."""
+        newest = self._newest
+        if newest is None or newest.answer is None:
+            return self._answered
+        key, iv = newest.answer.secret_states
+        return _AnswerRecord(key, iv, tuple(sorted(newest.exchange.info_fields)))
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -952,6 +972,7 @@ class RtcSession:
         client = self._new_client(login) if login.client is None else login.client
         attempt = _Attempt(client, lost, login, sign_in=sign_in, began=loop.time())
         self._attempts += 1
+        self._answered = self._answer_record()
         self._newest = attempt
         login.current = attempt
         try:
