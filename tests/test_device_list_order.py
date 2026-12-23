@@ -455,3 +455,39 @@ async def test_the_models_are_reported_after_a_first_discovery_that_was_cancelle
     await home.eufy.async_discover()
     assert {m.product_code for m in home.eufy.model_status()} == {"T8030", "T8160"}
     await home.eufy.async_close()
+
+
+@pytest.mark.parametrize("older", CALLS)
+async def test_a_whole_list_tells_a_lock_is_online_although_a_later_fetch_failed(
+    waits: Waits, older: str
+) -> None:
+    """How a call's own list was obtained counts, not how the last one was."""
+    home = Home(station_device(), camera_device(), wifi_lock())
+    await home.eufy.async_discover()
+    held = waits.hold()
+    first = home.start(older)
+    await reached(held.reached)
+    home.cloud.call_errors.append(CommunicationError("no answer"))
+    await home.call("discover")
+    assert home.eufy.device_list_source == "fallback"
+    assert home.eufy.device_online(LOCK) is None
+    held.release()
+    await within(first)
+    reading = home.eufy.device_online(LOCK)
+    assert reading is not None
+    assert reading.online is True
+    await home.eufy.async_close()
+
+
+async def test_a_discovery_reports_the_devices_before_the_stations() -> None:
+    """The change of a listed device comes before the new station of the same list."""
+    home = Home(station_device(), camera_device(), wifi_lock())
+    await home.eufy.async_discover()
+    home.cloud.devices[2] = wifi_lock(firmware="2.0.0.0")
+    home.cloud.devices.append(station_device(GARAGE, name="Garage"))
+    await home.call("discover")
+    assert home.changes() == [
+        DevicesChanged(station_sn=LOCK, firmware=(LOCK,)),
+        StationsChanged(added=(GARAGE,), source="fetched"),
+    ]
+    await home.eufy.async_close()
