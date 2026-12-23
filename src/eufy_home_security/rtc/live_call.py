@@ -87,13 +87,15 @@ class LiveCommand:
     """One command of a live view: its XZYH frame type, plaintext body, the call it rides
     and its header byte 0x0e (``flag``). A ``numbered`` command takes the signaling
     client's next stream number there (:func:`next_stream_number`; the opener fills
-    ``flag`` as it sends the open)."""
+    ``flag`` as it sends the open). ``trailer_channel``, of an open: the channel the
+    trailers of its frames name; None: the open's header channel."""
 
     frame_type: int
     body: bytes
     route: RtcCommandRoute = RtcCommandRoute.LIVE_CALL
     flag: int = 0
     numbered: bool = False
+    trailer_channel: int | None = None
 
 
 STREAM_NUMBER_FIRST: Final = 10
@@ -131,12 +133,15 @@ def rtc_open_command(
     msg_id: int,
     *,
     route_of: RouteOf = _live_call,
+    solo: bool = False,
 ) -> LiveCommand:
     """The live open ``mode`` for the camera on ``channel``, as the handlers build it for
     the WebRTC live player: a multi-camera open (the command object built from the
     player's input, :func:`~..devices.live_view.rtc_player_input`) as a 1350 frame, or
     the 1700/1000 open of :attr:`~..devices.live_open.LiveOpen.SINGLE_RTC` (``numbered``:
-    its header byte 0x0e names the stream); on the call ``route_of`` picks. Raises
+    its header byte 0x0e names the stream); on the call ``route_of`` picks. ``solo``: the
+    station is its own camera (:func:`~..devices.rtc_routes.is_solo`), and the frames of a
+    1350 open end with channel 0 there whatever ``channel`` the open names. Raises
     :class:`~..exceptions.UnsupportedError` for another open."""
     if mode is LiveOpen.SINGLE_RTC:
         single = open_live_stream_single(
@@ -154,7 +159,9 @@ def rtc_open_command(
         player=rtc_player_input(account_id=account_id, view=view, msg_id=msg_id),
     )
     body = json.dumps(dict(recipe.params or {}), separators=(",", ":")).encode()
-    return LiveCommand(FrameType.CMD_TRANSFER, body, route_of(recipe))
+    return LiveCommand(
+        FrameType.CMD_TRANSFER, body, route_of(recipe), trailer_channel=0 if solo else None
+    )
 
 
 def rtc_stop_command(
@@ -209,11 +216,12 @@ async def start_live(
     stop on the data call goes on the one ``data_call_up`` returns, and none is sent (a
     DEBUG line) when it returns None: the close never places a data call. ``sealed``:
     whether a command with a body is sealed on the call's command route
-    (:func:`~..devices.rtc_routes.seals_commands`). ``on_stream`` gets the stream before the
-    open goes out (a failed open, or an ``on_stream`` that raises, closes it). Raises what the
-    route's ``request`` raises for the open (and ``data_call`` for its call),
-    :class:`~..exceptions.UnsupportedError` for an open on the data call without
-    ``data_call`` or a stop there without ``data_call_up``, and
+    (:func:`~..devices.rtc_routes.seals_commands`). The frames' trailers are checked against
+    ``channel``, or the open's own :attr:`LiveCommand.trailer_channel`. ``on_stream`` gets
+    the stream before the open goes out (a failed open, or an ``on_stream`` that raises,
+    closes it). Raises what the route's ``request`` raises for the open (and ``data_call``
+    for its call), :class:`~..exceptions.UnsupportedError` for an open on the data call
+    without ``data_call`` or a stop there without ``data_call_up``, and
     :class:`~..exceptions.ProtocolError` for a media key the command route cannot take;
     the call is then hung up (no stop is sent) and ``on_closed`` runs.
     """
@@ -271,7 +279,13 @@ async def start_live(
             if on_closed is not None:
                 on_closed()
 
-    stream = call.stream(stop=stop, on_rtcp=commands.feed, first_frame_timeout=first_frame_timeout)
+    named = open_command.trailer_channel
+    stream = call.stream(
+        trailer_channel=channel if named is None else named,
+        stop=stop,
+        on_rtcp=commands.feed,
+        first_frame_timeout=first_frame_timeout,
+    )
     try:
         if on_stream is not None:
             on_stream(stream)

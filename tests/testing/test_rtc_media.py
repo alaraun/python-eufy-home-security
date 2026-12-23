@@ -22,6 +22,9 @@ from eufy_home_security.testing.rtc_media import (
     keyframe,
 )
 
+TRAILER = bytes.fromhex("00505c18a3010000") + b"\x00"
+"""The default trailer: 1 800 000 000 000 ms little-endian, channel 0."""
+
 
 def opened(datagrams: list[bytes]) -> list[RtpPacket]:
     return [RtpPacket.parse(d) for d in datagrams]
@@ -46,7 +49,8 @@ def test_an_h264_keyframe_on_the_wire() -> None:
     assert [f[1] for f in fus] == [0x80 | 5] + [5] * (len(fus) - 2) + [0x40 | 5]
     sealed = bytes([nals[2][0]]) + b"".join(f[2:] for f in fus)
     assert sealed[:2] == nals[2][:2]
-    assert aead.decrypt(MEDIA_IV, sealed[2:], None) == nals[2][2:]
+    assert sealed[-9:] == TRAILER  # behind the tag
+    assert aead.decrypt(MEDIA_IV, sealed[2:-9], None) == nals[2][2:]
 
 
 def test_an_hevc_fragment_header() -> None:
@@ -55,13 +59,32 @@ def test_an_hevc_fragment_header() -> None:
     fus = [p.payload for p in opened(tx.access_unit([nal], 0))]
     assert all(f[:2] == bytes([49 << 1, 0x01]) for f in fus)
     assert [f[2] for f in fus] == [0x80 | 19] + [19] * (len(fus) - 2) + [0x40 | 19]
-    assert nal[:2] + b"".join(f[3:] for f in fus) == nal
+    assert nal[:2] + b"".join(f[3:] for f in fus) == nal + TRAILER
 
 
 def test_a_clear_call_sends_the_units_as_they_are() -> None:
     tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
     nals = [h264_nal(7, b"sps"), h264_nal(1, b"slice")]
-    assert [p.payload for p in opened(tx.access_unit(nals, 0))] == nals
+    assert [p.payload for p in opened(tx.access_unit(nals, 0))] == [nals[0], nals[1] + TRAILER]
+
+
+@pytest.mark.parametrize(
+    ("options", "trailer"),
+    [
+        ({"trailer_channel": 7}, TRAILER[:-1] + b"\x07"),
+        ({"trailer_channel": 7, "trailer_time": None}, b"\x07"),
+        ({"trailer_time": 1}, b"\x01" + bytes(8)),
+        ({"trailer_channel": None}, b""),
+    ],
+    ids=["channel", "one-byte", "time", "none"],
+)
+def test_the_trailer_ends_each_frame_and_audio_payload(
+    options: dict[str, int | None], trailer: bytes
+) -> None:
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=None, **options)  # type: ignore[arg-type]
+    unit = [h264_nal(9, b"\xf0"), h264_nal(1, b"slice")]
+    wire = [*tx.access_unit(unit, 0), tx.audio_packet(b"aac", 0)]
+    assert [p.payload for p in opened(wire)] == [unit[0], unit[1] + trailer, b"aac" + trailer]
 
 
 def test_the_slices_after_the_first_idr_ride_inside_its_seal() -> None:
@@ -70,7 +93,7 @@ def test_the_slices_after_the_first_idr_ride_inside_its_seal() -> None:
     nals = [*keyframe(VideoCodec.H264, size=100), second]
     payloads = [p.payload for p in opened(tx.access_unit(nals, 0))]
     assert len(payloads) == 3
-    opened_idr = AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, payloads[2][2:], None)
+    opened_idr = AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, payloads[2][2:-9], None)
     assert payloads[2][:2] + opened_idr == annex_b(nals[2:])[4:]
 
 
@@ -88,7 +111,8 @@ def test_a_fec_packet_repeats_the_first_protected_sequence_number() -> None:
 def test_an_audio_frame_is_sealed_whole() -> None:
     packet = RtpPacket.parse(FakeRtcMediaSender(VideoCodec.H264).audio_packet(b"aac frame", 960))
     assert (packet.payload_type, packet.marker) == (PayloadType.AUDIO, True)
-    assert AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, packet.payload, None) == b"aac frame"
+    assert packet.payload[-9:] == TRAILER
+    assert AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, packet.payload[:-9], None) == b"aac frame"
 
 
 def test_audio_has_its_own_ssrc_and_sequence() -> None:
@@ -109,7 +133,7 @@ def test_a_header_extension_goes_in_every_packet() -> None:
     [wire] = tx.access_unit([h264_nal(1, b"slice")], 0)
     assert wire[0] == 0x90
     assert wire[12:24] == b"\xbe\xde\x00\x02\1\2\3\4\5\6\7\x08"
-    assert RtpPacket.parse(wire).payload == h264_nal(1, b"slice")
+    assert RtpPacket.parse(wire).payload == h264_nal(1, b"slice") + TRAILER
     with pytest.raises(ValueError, match="32-bit"):
         FakeRtcMediaSender(VideoCodec.H264, extension=b"abc")
 

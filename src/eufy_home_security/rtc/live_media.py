@@ -8,9 +8,11 @@ skipped, every other packet read as plain RTP. The eufy app's player does so on 
 call: the SDP names an SRTP key, but the player neither decrypts a packet nor checks a tag,
 so nothing below the in-frame layer is authenticated, and that layer hides content without
 proving who sent it (parameter sets and keyframes not in the sealed form are taken as they
-are). The codec is named by the RTP payload
-type (97 H.265, 99 H.264), parameter sets are opened before depacketizing and keyframes
-after (:mod:`.frame_crypto`), and nothing is delivered before the first keyframe.
+are). The codec is named by the RTP payload type (97 H.265, 99 H.264), parameter sets are
+opened before depacketizing and keyframes after (:mod:`.frame_crypto`), and nothing is
+delivered before the first keyframe. The trailer the client asked for comes off every frame
+(:func:`~.frame_crypto.strip_trailer`) before a keyframe is opened; a frame whose trailer
+names another channel is dropped with every frame after it until the next keyframe.
 A video SSRC's packets are put back in sequence order first (:mod:`.reorder`: duplicates and
 packets behind the last one taken dropped, a packet far from the others followed only when
 the next one follows it); a gap given up drops the packets before it of
@@ -27,10 +29,10 @@ names and that PPS's SPS are put in front of a keyframe that does not carry them
 consumer can start at any keyframe (library rule); sets sent only out of band are not used
 (library rule). Timestamps come from the 90 kHz RTP clock in milliseconds from the first
 frame. Forward error correction is counted and dropped (nothing is rebuilt; it takes no place
-in the video's order). Audio is opened, counted by its framing and dropped. Every packet but
-RTCP is also counted by payload type and SSRC (:attr:`ReceiverStats.groups`), and each drop
-reason is logged once per call. Declared (eufy app); no frame has been decoded from a device
-yet.
+in the video's order). Audio loses its trailer (a payload that names another channel is
+refused), is opened, counted by its framing and dropped. Every packet but RTCP is also
+counted by payload type and SSRC (:attr:`ReceiverStats.groups`), and each drop reason is
+logged once per call. Declared (eufy app); no frame has been decoded from a device yet.
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ from typing import Any, Final
 from .._logging import LogThrottle
 from ..exceptions import ProtocolError
 from ..p2p.media import MediaFrame, MediaKind, VideoCodec
-from .frame_crypto import MediaCipher, nal_type
+from .frame_crypto import MediaCipher, nal_type, strip_trailer
 from .media import (
     FEC_PAYLOAD_TYPES,
     MEDIA_PAYLOAD_TYPES,
@@ -192,6 +194,8 @@ class ReceiverStats(ReorderStats):
     """Frames other than keyframes whose RTP time is not after the last delivered frame's."""
     clock_restarts: int = 0
     """Keyframes delivered behind the last frame's RTP time (the sender's clock restarted)."""
+    trailers_mismatched: int = 0
+    """Video frames and audio payloads refused because their trailer names another channel."""
     dropped_before_keyframe: int = 0
     """Frames dropped while waiting for a keyframe (the first, or the next after a loss
     or a keyframe that did not open), the frames a loss cut included."""
@@ -386,12 +390,18 @@ class RtcMediaReceiver:
         self,
         cipher: MediaCipher | None,
         *,
+        trailer_channel: int | None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         """``cipher`` opens the in-frame encryption; None for a call that sends it clear.
-        ``clock`` times the reorder window."""
+        ``trailer_channel`` is the channel every frame's trailer must name; None for a call
+        whose client asked for no trailer (:attr:`~.sdp.SdpInfo.frame_trailer`). ``clock``
+        times the reorder window, ``wall_clock`` judges a trailer's time."""
         self._cipher = cipher
+        self._trailer_channel = trailer_channel
         self._now = clock
+        self._wall_clock = wall_clock
         self._order: OrderedDict[int, RtpReorderBuffer[RtpPacket]] = OrderedDict()
         self._depacketizers = {codec: kind() for codec, kind in _FORMATS.items()}
         self._h264_sets = _H264Sets()
@@ -439,9 +449,14 @@ class RtcMediaReceiver:
         return frames
 
     def _audio(self, payload: bytes) -> None:
-        """Count an audio packet: whether it opens, and its framing as the eufy app tells it
-        (an ADTS syncword in a payload of at least :data:`_MIN_AUDIO` bytes)."""
+        """Count an audio packet: whether its trailer names the call's channel, whether it
+        opens, and its framing as the eufy app tells it (an ADTS syncword in a payload of at
+        least :data:`_MIN_AUDIO` bytes)."""
         self.stats.audio += 1
+        if (stripped := self._stripped(payload)) is None:
+            self._mismatch("audio payload", payload)
+            return
+        payload = stripped
         if self._cipher is not None:
             try:
                 payload = self._cipher.audio(payload)
@@ -528,21 +543,51 @@ class RtcMediaReceiver:
             return None
         return replace(packet, payload=payload)
 
+    def _stripped(self, data: bytes) -> bytes | None:
+        """``data`` (a frame or an audio payload) without the trailer the call asked for;
+        None when that names another channel."""
+        if self._trailer_channel is None:
+            return data
+        return strip_trailer(data, self._trailer_channel, self._wall_clock())
+
+    def _mismatch(self, what: str, data: bytes) -> None:
+        """Count ``data``, refused for its trailer's channel."""
+        self.stats.trailers_mismatched += 1
+        self._log(
+            f"trailer:{what}",
+            "RTC %s dropped: its trailer names channel %s, not %s",
+            what,
+            data[-1] if data else None,
+            self._trailer_channel,
+        )
+
     def _frame(self, codec: VideoCodec, unit: AccessUnit) -> MediaFrame | None:
-        data = unit.data
+        stripped = self._stripped(unit.data)
+        data = unit.data if stripped is None else stripped
         head = list(_head(codec, data))
         remembered = self._h264_sets if codec is VideoCodec.H264 else None
         if remembered is not None:
             self._remember(codec, data, head, remembered)
         behind = self._last_ts is not None and _ticks(self._last_ts, unit.timestamp) <= 0
+        if self._waiting and not unit.keyframe:
+            if behind:
+                self.stats.frames_behind += 1
+            else:
+                self.stats.dropped_before_keyframe += 1
+            return None
+        own_sets = remembered is None and unit.keyframe
+        if own_sets and _parameter_sets(codec, data) != set(_PARAMETER_SETS[codec]):
+            self.stats.keyframes_incomplete += 1
+            self._lose_keyframe("without its parameter sets")
+            return None
+        if stripped is None:
+            self._waiting = True
+            self._mismatch("video frame", unit.data)
+            return None
         if behind and not unit.keyframe:
             self.stats.frames_behind += 1
             return None
         if unit.keyframe:
-            if remembered is None and _parameter_sets(codec, data) != set(_PARAMETER_SETS[codec]):
-                self.stats.keyframes_incomplete += 1
-                self._lose_keyframe("without its parameter sets")
-                return None
             if self._cipher is not None:
                 try:
                     data = self._cipher.keyframe(codec, data)
@@ -568,9 +613,6 @@ class RtcMediaReceiver:
                 self._log(
                     "restart", "RTC video clock restarted at a keyframe behind the last frame"
                 )
-        elif self._waiting:
-            self.stats.dropped_before_keyframe += 1
-            return None
         self.stats.frames += 1
         return MediaFrame(
             MediaKind.VIDEO,

@@ -1,19 +1,23 @@
-"""The in-frame encryption of a live call's media, the only encryption its packets carry.
+"""The in-frame layer of a live call's media: its encryption and its frame trailer.
 
-AES-128-GCM under the call's key and IV (:attr:`~.session.CallAnswer.call_key` and ``call_iv``, read
-as C strings: the key's first 16 bytes, the IV's first 63, the same IV for every frame;
-:meth:`MediaCipher.from_text`), no additional data, the 16-byte tag after the ciphertext. Encrypted
-are the parameter sets, each in its own RTP payload (H.265 VPS, SPS, PPS; H.264 SPS, PPS; the first
-two bytes clear), and each keyframe from two bytes into its first IDR slice to the end of the access
-unit, as one message (later slices' start codes lie inside it). Other frames are clear, and so is a
-keyframe without such an IDR slice or shorter than :data:`MIN_SEALED_KEYFRAME`. An audio payload is
-encrypted whole, with no clear bytes. Declared (eufy app); see docs/protocol/rtc-signaling.md
-§ Media plane.
+The encryption, the only one the packets carry, is AES-128-GCM under the call's key and IV
+(:attr:`~.session.CallAnswer.call_key` and ``call_iv``, read as C strings: the key's first 16 bytes,
+the IV's first 63, the same IV for every frame; :meth:`MediaCipher.from_text`), no additional data,
+the 16-byte tag after the ciphertext. Encrypted are the parameter sets, each in its own RTP payload
+(H.265 VPS, SPS, PPS; H.264 SPS, PPS; the first two bytes clear), and each keyframe from two bytes
+into its first IDR slice to the end of the access unit, as one message (later slices' start codes
+lie inside it). Other frames are clear, and so is a keyframe without such an IDR slice or shorter
+than :data:`MIN_SEALED_KEYFRAME`. An audio payload is encrypted whole, with no clear bytes.
+
+A device asked for it (:attr:`~.sdp.SdpInfo.frame_trailer`) ends every video frame and every audio
+payload, encrypted or clear, with a trailer behind the tag: a time and the channel of the live
+view, or the channel alone (:func:`strip_trailer`). It comes off before a keyframe or an audio
+payload is opened. Declared (eufy app); see docs/protocol/rtc-signaling.md § Media plane.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -34,9 +38,15 @@ CLEAR_PREFIX: Final = 2
 """Bytes left clear at the start of an encrypted parameter set or IDR slice."""
 
 IDR_SEARCH_LIMIT_H264: Final = 0x3FF
-"""An H.264 keyframe's IDR slice is looked for only at header offsets below this."""
+"""The search for an H.264 keyframe's IDR slice ends at the first NAL header at or past this
+offset (an IDR slice there still counts)."""
 MIN_SEALED_KEYFRAME: Final = 17
 """The shortest keyframe that is opened; a shorter one passes as received."""
+
+TRAILER_LEN: Final = 9
+"""A trailer with its time: 8 bytes little-endian, then the channel byte."""
+_TRAILER_MAX_AHEAD: Final = 100 * 365 * 86_400
+"""Seconds a trailer's time may lie ahead of the client's clock."""
 
 _PARAMETER_SETS: Final[Mapping[VideoCodec, frozenset[int]]] = MappingProxyType(
     {VideoCodec.HEVC: frozenset({32, 33, 34}), VideoCodec.H264: frozenset({7, 8})}
@@ -57,15 +67,35 @@ def nal_type(codec: VideoCodec, header: bytes) -> int:
     return header[0] & 0x1F
 
 
-def _nal_headers(unit: bytes, limit: int | None) -> Iterator[int]:
-    """Offsets of the NAL headers after each 3-byte start code, below ``limit``."""
+def _idr_header(codec: VideoCodec, unit: bytes) -> int | None:
+    """The offset of the first IDR slice's NAL header in ``unit``; None without one, and in
+    H.264 for one behind another NAL header at or past :data:`IDR_SEARCH_LIMIT_H264`."""
     offset = 0
     while (found := unit.find(b"\x00\x00\x01", offset)) >= 0:
         header = found + 3
-        if header >= len(unit) or (limit is not None and header >= limit):
-            return
-        yield header
+        if nal_type(codec, unit[header : header + 1]) == _IDR[codec]:
+            return header
+        if codec is VideoCodec.H264 and header >= IDR_SEARCH_LIMIT_H264:
+            return None
         offset = header
+    return None
+
+
+def strip_trailer(data: bytes, channel: int, now: float) -> bytes | None:
+    """``data`` (a video frame or an audio payload as received) without its trailer; None
+    when its last byte is not ``channel`` (it is of another view, and refused).
+
+    The 8 bytes before the channel byte belong to the trailer when they are a time: read as
+    unsigned milliseconds, at most 100 years after ``now`` (the client's clock, seconds). A
+    time in seconds always passes that test too. Otherwise the trailer is the channel byte
+    alone."""
+    if not data or data[-1] != channel:
+        return None
+    if len(data) >= TRAILER_LEN:
+        time = int.from_bytes(data[-TRAILER_LEN:-1], "little")
+        if time <= (int(now) + _TRAILER_MAX_AHEAD) * 1000:
+            return data[:-TRAILER_LEN]
+    return data[:-1]
 
 
 class MediaCipher:
@@ -114,22 +144,13 @@ class MediaCipher:
 
     def keyframe(self, codec: VideoCodec, unit: bytes) -> bytes:
         """The Annex-B keyframe ``unit`` opened from its first IDR slice on (H.265 type 19,
-        H.264 type 5; in H.264 only below :data:`IDR_SEARCH_LIMIT_H264`); a unit without
-        one, or shorter than :data:`MIN_SEALED_KEYFRAME`, as it is. Raises
+        H.264 type 5, found as :data:`IDR_SEARCH_LIMIT_H264` says); a unit without one, or
+        shorter than :data:`MIN_SEALED_KEYFRAME`, as it is. Raises
         :class:`~..exceptions.ProtocolError` when the sealed part is too short for a tag
         or its tag does not verify."""
         if len(unit) < MIN_SEALED_KEYFRAME:
             return unit
-        limit = IDR_SEARCH_LIMIT_H264 if codec is VideoCodec.H264 else None
-        idr = next(
-            (
-                at
-                for at in _nal_headers(unit, limit)
-                if nal_type(codec, unit[at : at + 1]) == _IDR[codec]
-            ),
-            None,
-        )
-        if idr is None:
+        if (idr := _idr_header(codec, unit)) is None:
             return unit
         start = idr + CLEAR_PREFIX
         if len(unit) - start < TAG_LEN:

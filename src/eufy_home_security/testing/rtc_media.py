@@ -2,10 +2,10 @@
 
 :class:`FakeRtcMediaSender` turns Annex-B access units into the datagrams a device sends on a
 live call: plain RTP packets (single NAL units, or fragmentation units past the MTU), the
-parameter sets and keyframes sealed with the call's in-frame key as the device seals them.
-Feed them to
-:class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`. The packetizer here is written
-apart from the library's depacketizers. Synthetic content only.
+parameter sets and keyframes sealed with the call's in-frame key as the device seals them, and
+every video frame and audio payload ended with the trailer the client asks for in its CALL.
+Feed them to :class:`~eufy_home_security.rtc.live_media.RtcMediaReceiver`. The packetizer here
+is written apart from the library's depacketizers. Synthetic content only.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from ..rtc.data_channel import DataMsgType, KcpDataChannel
 from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
 from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
+from ..rtc.sdp import SdpInfo
 
 MEDIA_KEY: Final = b"KKKKKKKKkkkkkkkk"
 """A synthetic in-frame content key (16 ASCII bytes, as in a device's answer)."""
@@ -47,6 +48,8 @@ STOP_LIVE: Final = 1004
 STREAM_HEARTBEAT: Final = bytes.fromhex("80ac0000" + "00" * 8) + b"\x02" * 8
 """The stream heartbeat a HomeBase 3 sends on a live call: plain RTP of payload type 44
 with the marker bit, sequence number, timestamp and SSRC 0, eight 0x02 bytes."""
+TRAILER_TIME: Final = 1_800_000_000_000
+"""The time in a frame's trailer (milliseconds)."""
 FIRST_SLICE: Final = 0x88
 """A slice's first byte after its NAL header when the slice begins the picture (H.264
 ``first_mb_in_slice`` 0, H.265 ``first_slice_segment_in_pic_flag`` 1)."""
@@ -141,9 +144,14 @@ class FakeRtcMediaSender:
         mtu: int = 1200,
         sequence: int = 1000,
         extension: bytes = b"",
+        trailer_channel: int | None = 0,
+        trailer_time: int | None = TRAILER_TIME,
     ) -> None:
         """``extension``, whole 32-bit words, goes in every packet as its RTP header
-        extension; empty for none."""
+        extension; empty for none. Every access unit and audio payload ends with the
+        trailer ``trailer_time`` (8 bytes little-endian; None leaves it out) and
+        ``trailer_channel`` (one byte), added after sealing; no trailer when the channel is
+        None (a client that does not ask for one)."""
         if len(extension) % 4:
             raise ValueError("an RTP header extension is whole 32-bit words")
         self.codec = codec
@@ -156,6 +164,9 @@ class FakeRtcMediaSender:
         self._mtu = mtu
         self._seq = sequence & 0xFFFF
         self._audio_seq = 0
+        time = b"" if trailer_time is None else struct.pack("<Q", trailer_time)
+        self.trailer = b"" if trailer_channel is None else time + bytes([trailer_channel])
+        """What ends every access unit and audio payload."""
 
     def packet(self, payload_type: int, payload: bytes, timestamp: int, *, marker: bool) -> bytes:
         """One RTP datagram of ``payload`` on the video's SSRC; its sequence number
@@ -182,12 +193,17 @@ class FakeRtcMediaSender:
         return self._datagram(kind, payload, first, timestamp, marker=False)
 
     def audio_packet(self, frame: bytes, timestamp: int) -> bytes:
-        """One audio datagram of the AAC ``frame``, sealed whole on an encrypted call, on
-        :data:`DEVICE_AUDIO_SSRC` and the audio's own sequence."""
+        """One audio datagram of the AAC ``frame``, sealed whole on an encrypted call, then
+        :attr:`trailer`, on :data:`DEVICE_AUDIO_SSRC` and the audio's own sequence."""
         sealed = frame if self._aead is None else self._aead.encrypt(self._iv, frame, None)
         sequence, self._audio_seq = self._audio_seq, (self._audio_seq + 1) & 0xFFFF
         return self._datagram(
-            PayloadType.AUDIO, sealed, sequence, timestamp, marker=True, ssrc=DEVICE_AUDIO_SSRC
+            PayloadType.AUDIO,
+            sealed + self.trailer,
+            sequence,
+            timestamp,
+            marker=True,
+            ssrc=DEVICE_AUDIO_SSRC,
         )
 
     def _datagram(
@@ -247,9 +263,11 @@ class FakeRtcMediaSender:
         return out
 
     def access_unit(self, nals: Sequence[bytes], timestamp: int) -> list[bytes]:
-        """The datagrams of one access unit at the 90 kHz ``timestamp``; the marker bit on
-        the last."""
-        payloads = [p for nal in self.wire_nals(nals) for p in self._fragments(nal)]
+        """The datagrams of one access unit at the 90 kHz ``timestamp``, :attr:`trailer`
+        behind its last NAL unit; the marker bit on the last."""
+        wire = self.wire_nals(nals)
+        wire[-1] += self.trailer
+        payloads = [p for nal in wire for p in self._fragments(nal)]
         pt = _PAYLOAD_TYPE[self.codec]
         return [
             self.packet(pt, p, timestamp, marker=i == len(payloads) - 1)
@@ -270,7 +288,10 @@ class FakeLiveDevice:
     sealed XZYH commands) or as COMMAND messages on the data call's data channel
     (:meth:`attach_data`), and streams synthetic video on the live call between them, each
     frame followed by a forward error correction packet, every packet with an RTP header
-    extension.
+    extension. Each frame ends with the trailer when the client's ``sdp_info`` asks for it
+    (:meth:`attach`): a time (none with ``trailer_timed`` False) and the open's header channel
+    (0 for a 1350 open with ``solo``, a station that is its own camera; ``trailer_channel``
+    puts another there). ``trailer`` False leaves it out whatever the client asks.
 
     It takes a command only in the eufy app's form: an XZYH frame whose header byte 0x0b
     is 0, whose byte 0x0e is a stream number (10 to 251) on a 1700 live open and 0 on any
@@ -297,6 +318,10 @@ class FakeLiveDevice:
     frame_interval: float = 0.02
     routes: dict[int, RtcCommandRoute] | None = None
     sealed: bool = True
+    trailer: bool = True
+    trailer_timed: bool = True
+    trailer_channel: int | None = None
+    solo: bool = False
     commands: list[tuple[int, int, bytes]] = field(default_factory=list)
     """Every command taken: (frame type, header channel, plaintext)."""
     flags: list[int] = field(default_factory=list)
@@ -317,11 +342,14 @@ class FakeLiveDevice:
         self._data_channels: list[KcpDataChannel] = []
         self._tasks: set[asyncio.Task[None]] = set()
         self._video: asyncio.Task[None] | None = None
+        self._trailer_asked = True
 
-    def attach(self, ice: Any) -> None:
+    def attach(self, ice: Any, client: SdpInfo | None = None) -> None:
         """Serve the device end ``ice`` of a connected live call (an
-        :class:`~eufy_home_security.rtc.ice.IceAgent`)."""
+        :class:`~eufy_home_security.rtc.ice.IceAgent`). ``client`` is the client's
+        ``sdp_info`` of the CALL; None: one that asks for frame trailers."""
         self._ice = ice
+        self._trailer_asked = client is None or client.frame_trailer
         self._channel = RtcpChannel(self._send_frame, heartbeat_interval=0)
         self._spawn(self._read())
         self._spawn(self._commands())
@@ -446,7 +474,7 @@ class FakeLiveDevice:
             if self.answer_open:
                 self._answer(frame.type, channel, self.open_code, route)
             if self.open_code == 0 and self._video is None:
-                self._video = self._spawn(self._stream())
+                self._video = self._spawn(self._stream(self._frame_channel(frame.type, channel)))
         elif sub == STOP_LIVE:
             if self._video is not None:
                 self._video.cancel()
@@ -475,8 +503,24 @@ class FakeLiveDevice:
             with contextlib.suppress(CommunicationError):
                 await self._channel.send_data(frame)
 
-    async def _stream(self) -> None:
-        sender = FakeRtcMediaSender(self.codec, key=self.key, iv=self.iv, extension=bytes(8))
+    def _frame_channel(self, frame_type: int, channel: int) -> int | None:
+        """The channel byte that ends the frames of an open ``frame_type`` with header
+        channel ``channel``; None for no trailer."""
+        if not (self.trailer and self._trailer_asked):
+            return None
+        if self.trailer_channel is not None:
+            return self.trailer_channel
+        return 0 if self.solo and frame_type == FrameType.CMD_TRANSFER else channel
+
+    async def _stream(self, frame_channel: int | None) -> None:
+        sender = FakeRtcMediaSender(
+            self.codec,
+            key=self.key,
+            iv=self.iv,
+            extension=bytes(8),
+            trailer_channel=frame_channel,
+            trailer_time=TRAILER_TIME if self.trailer_timed else None,
+        )
         number = 0
         with contextlib.suppress(CommunicationError):
             while True:

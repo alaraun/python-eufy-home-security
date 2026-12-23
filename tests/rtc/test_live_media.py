@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from eufy_home_security.p2p.media import MediaFrame, MediaKind, VideoCodec
-from eufy_home_security.rtc.frame_crypto import MediaCipher
+from eufy_home_security.rtc.frame_crypto import TRAILER_LEN, MediaCipher
 from eufy_home_security.rtc.live_media import (
     MAX_GROUPS,
     PARAMETER_SET_SCAN,
@@ -29,6 +29,7 @@ from eufy_home_security.testing.rtc_media import (
     MEDIA_IV,
     MEDIA_KEY,
     STREAM_HEARTBEAT,
+    TRAILER_TIME,
     VIDEO_SSRC,
     FakeRtcMediaSender,
     annex_b,
@@ -55,18 +56,25 @@ class Clock:
         return self.now
 
 
-def receiver(*, key: bytes | None = MEDIA_KEY, clock: Clock | None = None) -> RtcMediaReceiver:
+def receiver(
+    *,
+    key: bytes | None = MEDIA_KEY,
+    clock: Clock | None = None,
+    trailer_channel: int | None = 0,
+) -> RtcMediaReceiver:
     cipher = None if key is None else MediaCipher(key, MEDIA_IV)
-    return RtcMediaReceiver(cipher, clock=clock or Clock())
+    return RtcMediaReceiver(cipher, trailer_channel=trailer_channel, clock=clock or Clock())
 
 
 def feed(rx: RtcMediaReceiver, datagrams: list[bytes]) -> list[MediaFrame]:
     return [frame for d in datagrams for frame in rx.feed(d)]
 
 
-def flipped(datagram: bytes) -> bytes:
-    """``datagram`` with its last byte changed (a sealed unit's tag no longer verifies)."""
-    return datagram[:-1] + bytes([datagram[-1] ^ 1])
+def flipped(datagram: bytes, *, trailer: bytes = b"") -> bytes:
+    """``datagram`` with the last byte in front of its ``trailer`` changed (a sealed unit's
+    tag no longer verifies)."""
+    body = datagram.removesuffix(trailer)
+    return body[:-1] + bytes([body[-1] ^ 1]) + trailer
 
 
 def sei_nal(codec: VideoCodec, body: bytes = b"\x05\x01\x00\x80") -> bytes:
@@ -132,7 +140,7 @@ def test_a_keyframe_whose_tag_fails_drops_the_frames_until_the_next_keyframe() -
     tx, rx = FakeRtcMediaSender(codec), receiver()
     feed(rx, tx.access_unit(keyframe(codec, seed=1), 0))
     datagrams = tx.access_unit(keyframe(codec, seed=2), 3000)
-    datagrams[-1] = flipped(datagrams[-1])
+    datagrams[-1] = flipped(datagrams[-1], trailer=tx.trailer)
     assert feed(rx, datagrams) == []
     assert rx.stats.keyframes_failed == 1
     assert rx.stats.parameter_sets_failed == 0
@@ -308,12 +316,12 @@ def test_remembered_h264_parameter_sets_go_before_the_first_slice(
 
 def test_h264_parameter_sets_outside_a_keyframe_are_remembered() -> None:
     """Sets carried by a frame of their own, or in front of a delta frame, serve the next
-    keyframe; the last one of an id wins."""
+    keyframe, without the frame's trailer; the last one of an id wins."""
     codec = VideoCodec.H264
     first = keyframe(codec, size=500, seed=1)
     sps2 = h264_sps(0, b"sps2" + bytes(range(1, 30)))
     pps2 = h264_pps(0, 0, b"pps2" + bytes(range(30, 45)))
-    tx, rx = FakeRtcMediaSender(codec), receiver()
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
     sent = [
         tx.access_unit(first, 0),
         tx.access_unit([sps2, *delta_frame(codec)], 3000),
@@ -330,7 +338,7 @@ def test_h264_sets_remembered_behind_the_last_frame_serve_the_restarted_stream()
     restart) are remembered although the frame is dropped: the keyframe that restarts the
     clock gets them, not the sets of before."""
     codec = VideoCodec.H264
-    tx, rx = FakeRtcMediaSender(codec), receiver()
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
     before = [tx.access_unit(keyframe(codec, size=500), 0)] + [
         tx.access_unit(delta_frame(codec, seed=n), 3000 * n) for n in range(1, 4)
     ]
@@ -411,7 +419,7 @@ def test_h264_set_ids_are_bounded(sps_id: int, pps_id: int, kept: bool) -> None:
     sps, pps = h264_sps(sps_id), h264_pps(pps_id, sps_id)
     idr = h264_idr(pps_id, size=500, seed=1)
     first = keyframe(codec, size=500)
-    tx, rx = FakeRtcMediaSender(codec), receiver()
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
     sent = [
         tx.access_unit(first, 0),
         tx.access_unit([sps, pps], 1500),
@@ -673,8 +681,190 @@ def test_a_parameter_set_that_does_not_open_is_logged_with_its_type_and_size(
     with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
         feed(rx, tx.access_unit(nals, 0))
     assert [r.getMessage() for r in caplog.records] == [
-        "RTC parameter set dropped: RTC parameter set failed authentication (NAL type 32, 38 bytes)"
+        "RTC parameter set dropped: RTC parameter set failed authentication (NAL type 32, 47 bytes)"
     ]
+
+
+# ── the frame trailer ────────────────────────────────────────────────────────
+
+TIMES = pytest.mark.parametrize(
+    "time", [TRAILER_TIME, TRAILER_TIME // 1000, None], ids=["ms", "s", "channel-only"]
+)
+
+
+@pytest.mark.parametrize("channel", [0, 1, 2, 255])
+@TIMES
+@pytest.mark.parametrize("codec", CODECS)
+def test_every_frame_is_delivered_without_its_trailer(
+    codec: VideoCodec, time: int | None, channel: int
+) -> None:
+    """Key and delta frames byte for byte as the encoder made them, whatever the trailer's
+    form and channel; the byte 1 behind the time's two zero bytes begins no NAL unit."""
+    tx = FakeRtcMediaSender(codec, trailer_channel=channel, trailer_time=time)
+    rx = receiver(trailer_channel=channel)
+    units = [keyframe(codec), delta_frame(codec, seed=1), delta_frame(codec, size=3000, seed=2)]
+    sent = [d for n, nals in enumerate(units) for d in tx.access_unit(nals, 3000 * n)]
+    assert [f.data for f in feed(rx, sent)] == [annex_b(nals) for nals in units]
+    assert rx.stats.trailers_mismatched == 0
+
+
+@pytest.mark.parametrize("last", [1, 5, 8, 9, 10], ids=lambda n: f"{n}-in-the-last")
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_trailer_split_over_two_fragments_or_alone_in_the_last_is_taken_off(
+    codec: VideoCodec, last: int
+) -> None:
+    """The last fragment of a keyframe and of a delta frame carries ``last`` bytes: a part
+    of the trailer, the trailer alone, or a byte of the frame too."""
+    tx, rx = FakeRtcMediaSender(codec, mtu=300), receiver()
+    room = 300 - 3
+    size = 4 * room - len(tx.trailer) + last  # payload bytes in front of the trailer
+    header = 2 if codec is VideoCodec.HEVC else 1
+    tag = 16
+    # A slice of n bytes behind its NAL header; H.264's size counts its header bytes in.
+    units = [keyframe(codec, size=size - tag), delta_frame(codec, size=size)]
+    frames = []
+    for n, nals in enumerate(units):
+        datagrams = tx.access_unit(nals, 3000 * n)
+        assert len(datagrams[-1]) == 12 + header + 1 + last
+        frames += feed(rx, datagrams)
+    assert [f.data for f in frames] == [annex_b(nals) for nals in units]
+
+
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+@pytest.mark.parametrize("wrong", ["keyframe", "delta"])
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_frame_of_another_channel_is_dropped_with_what_follows_until_the_next_keyframe(
+    codec: VideoCodec, wrong: str, key: bytes | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    tx = FakeRtcMediaSender(codec, key=key, trailer_channel=2)
+    rx = receiver(key=key, trailer_channel=2)
+    own = tx.trailer
+
+    def frame(nals: list[bytes], n: int, channel: int = 2) -> list[MediaFrame]:
+        tx.trailer = own[:-1] + bytes([channel])
+        return feed(rx, tx.access_unit(nals, 3000 * n))
+
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
+        assert len(frame(keyframe(codec), 0)) == 1
+        nals = keyframe(codec, seed=1) if wrong == "keyframe" else delta_frame(codec, seed=1)
+        assert frame(nals, 1, channel=5) == []
+        assert frame(delta_frame(codec, seed=2), 2) == []
+    assert (rx.stats.trailers_mismatched, rx.stats.dropped_before_keyframe) == (1, 1)
+    assert rx.stats.keyframes_failed == 0
+    assert [r.getMessage() for r in caplog.records] == [
+        "RTC video frame dropped: its trailer names channel 5, not 2"
+    ]
+    assert [f.data for f in frame(keyframe(codec, seed=3), 3)] == [annex_b(keyframe(codec, seed=3))]
+
+
+def test_the_trailer_of_a_frame_dropped_while_waiting_is_not_judged() -> None:
+    """A delta frame before the first keyframe is dropped for that reason alone."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, trailer_channel=5), receiver()
+    assert feed(rx, tx.access_unit([aud(codec), *delta_frame(codec)], 0)) == []
+    assert (rx.stats.trailers_mismatched, rx.stats.dropped_before_keyframe) == (0, 1)
+
+
+def test_an_hevc_keyframe_without_its_sets_is_dropped_before_its_trailer_is_judged() -> None:
+    codec = VideoCodec.HEVC
+    tx, rx = FakeRtcMediaSender(codec, trailer_channel=5), receiver()
+    vps, *_, idr = keyframe(codec)
+    assert feed(rx, tx.access_unit([vps, idr], 0)) == []
+    assert (rx.stats.keyframes_incomplete, rx.stats.trailers_mismatched) == (1, 0)
+
+
+def test_a_late_frame_of_another_channel_still_makes_the_view_wait() -> None:
+    """The trailer is judged before the frame's time."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec), receiver()
+    assert len(feed(rx, tx.access_unit(keyframe(codec), 9000))) == 1
+    own, tx.trailer = tx.trailer, b"\x05"
+    assert feed(rx, tx.access_unit(delta_frame(codec), 3000)) == []
+    tx.trailer = own
+    assert feed(rx, tx.access_unit(delta_frame(codec), 12000)) == []
+    stats = rx.stats
+    assert (stats.trailers_mismatched, stats.frames_behind) == (1, 0)
+    assert stats.dropped_before_keyframe == 1
+
+
+def test_h264_sets_of_a_frame_of_another_channel_are_remembered() -> None:
+    """The eufy app takes parameter sets from their packets, before a frame's trailer."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, trailer_channel=5), receiver()
+    nals = keyframe(codec, size=500)
+    assert feed(rx, tx.access_unit(nals, 0)) == []
+    tx.trailer = b"\x00"
+    assert [f.data for f in feed(rx, tx.access_unit(nals[2:], 3000))] == [annex_b(nals)]
+
+
+def test_a_frame_shorter_than_a_timed_trailer_loses_its_channel_byte() -> None:
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, trailer_time=None), receiver()
+    feed(rx, tx.access_unit(keyframe(codec), 0))
+    small = [h264_nal(1, b"\x9a")]
+    assert len(annex_b(small)) + 1 < TRAILER_LEN
+    assert [f.data for f in feed(rx, tx.access_unit(small, 3000))] == [annex_b(small)]
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_a_call_that_asked_for_no_trailer_takes_its_frames_whole(codec: VideoCodec) -> None:
+    """Also a frame that happens to end like a trailer."""
+    tx, rx = FakeRtcMediaSender(codec, trailer_channel=None), receiver(trailer_channel=None)
+    delta = delta_frame(codec)
+    units = [keyframe(codec), [delta[0] + struct.pack("<Q", TRAILER_TIME) + b"\x00"]]
+    sent = [d for n, nals in enumerate(units) for d in tx.access_unit(nals, 3000 * n)]
+    assert [f.data for f in feed(rx, sent)] == [annex_b(nals) for nals in units]
+    feed(rx, [tx.audio_packet(b"\xff\xf1" + bytes(5), 0)])
+    assert (rx.stats.audio_adts, rx.stats.audio_failed) == (1, 0)
+
+
+def test_the_trailers_time_is_judged_by_the_wall_clock() -> None:
+    """At a wall clock of 0 a time 100 years on is the last one taken for a time."""
+    codec = VideoCodec.H264
+    century = 100 * 365 * 86_400 * 1000
+    for time, extra in ((century, b""), (century + 1, struct.pack("<Q", century + 1))):
+        tx = FakeRtcMediaSender(codec, key=None, trailer_time=time)
+        rx = RtcMediaReceiver(None, trailer_channel=0, wall_clock=lambda: 0.0)
+        nals = keyframe(codec)
+        assert [f.data for f in feed(rx, tx.access_unit(nals, 0))] == [annex_b(nals) + extra]
+
+
+@TIMES
+@pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])
+def test_audio_is_opened_and_judged_without_its_trailer(
+    key: bytes | None, time: int | None
+) -> None:
+    """Six bytes that begin like an ADTS header are none, whatever the trailer adds; a
+    payload of another channel, or without a byte, is refused before it is opened."""
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=key, trailer_channel=2, trailer_time=time)
+    rx = receiver(key=key, trailer_channel=2)
+    feed(rx, [tx.audio_packet(b"\xff\xf1\x60\x40\x02\x1f\xfc", 0)])
+    feed(rx, [tx.audio_packet(b"\xff\xf1\x60\x40\x02\x1f", 960)])
+    stats = rx.stats
+    assert (stats.audio, stats.audio_failed, stats.audio_adts) == (2, 0, 1)
+    tx.trailer = tx.trailer[:-1] + b"\x05"
+    feed(rx, [tx.audio_packet(b"\xff\xf1\x60\x40\x02\x1f\xfc", 1920)])
+    empty = FakeRtcMediaSender(VideoCodec.H264, key=None, trailer_channel=None)
+    feed(rx, [empty.audio_packet(b"", 2880)])
+    assert (stats.audio, stats.audio_failed, stats.audio_adts) == (4, 0, 1)
+    assert stats.trailers_mismatched == 2
+
+
+def test_a_doorbells_call_of_one_keyframe_and_ten_delta_frames_decodes_whole() -> None:
+    """A user's call by its receive counts: H.264, an SEI in front of the IDR slice and of
+    six of ten delta frames, a header extension on every packet."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, mtu=1100, extension=bytes(8)), receiver()
+    sps, pps, idr = keyframe(codec, size=5000)
+    units = [[sps, pps, sei_nal(codec), idr]]
+    for n in range(10):
+        lead = [sei_nal(codec)] if n < 6 else []
+        units.append([*lead, *delta_frame(codec, size=900, seed=n)])
+    sent = [d for n, nals in enumerate(units) for d in tx.access_unit(nals, 6000 * n)]
+    assert [f.data for f in feed(rx, sent)] == [annex_b(nals) for nals in units]
+    stats = rx.stats
+    assert stats.groups["pt99 ssrc#1"].nal_types == {"7": 1, "8": 1, "6": 7, "5": 1, "1": 10}
+    assert (stats.keyframes_failed, stats.dropped_before_keyframe) == (0, 0)
 
 
 def test_the_timestamp_unwraps_past_32_bits() -> None:
@@ -1122,7 +1312,8 @@ def test_a_keyframe_without_an_idr_w_radl_passes_clear_and_ends_the_wait() -> No
     tx, rx = FakeRtcMediaSender(codec), receiver()
     nals = [*keyframe(codec)[:3], hevc_nal(21, bytes([FIRST_SLICE]) + b"cra" * 300)]
     clear = FakeRtcMediaSender(codec, key=None)
-    payloads = [*tx.wire_nals(nals[:3]), nals[3]]  # parameter sets sealed, the CRA clear
+    # Parameter sets sealed, the CRA clear.
+    payloads = [*tx.wire_nals(nals[:3]), nals[3] + tx.trailer]
     datagrams = [
         clear.packet(PayloadType.H265, p, 0, marker=i == len(payloads) - 1)
         for i, p in enumerate(payloads)

@@ -6,6 +6,8 @@ Vectors are built here with AES-GCM directly, independent of the module under te
 
 from __future__ import annotations
 
+import struct
+
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -15,6 +17,7 @@ from eufy_home_security.rtc.frame_crypto import (
     IDR_SEARCH_LIMIT_H264,
     MIN_SEALED_KEYFRAME,
     MediaCipher,
+    strip_trailer,
 )
 
 KEY = b"KKKKKKKKkkkkkkkk"
@@ -130,18 +133,38 @@ def test_an_h264_keyframe_keeps_two_bytes_of_its_idr_clear() -> None:
     assert MediaCipher(KEY, IV).keyframe(VideoCodec.H264, wire) == clear
 
 
-def test_an_h264_idr_past_the_search_limit_is_not_found() -> None:
-    """A keyframe without an IDR the cipher finds passes as it was received."""
-    filler = bytes([0x06]) + b"s" * (IDR_SEARCH_LIMIT_H264 - 9)
-    clear = SC + filler + SC + IDR_264
+@pytest.mark.parametrize(
+    ("before", "found"),
+    [
+        ([IDR_SEARCH_LIMIT_H264 - 1], True),
+        ([IDR_SEARCH_LIMIT_H264], False),
+        ([IDR_SEARCH_LIMIT_H264 + 400], False),
+        ([], True),
+    ],
+    ids=["below", "at", "past", "none"],
+)
+def test_an_h264_idr_is_found_behind_a_nal_unit_that_starts_below_the_search_limit(
+    before: list[int], found: bool
+) -> None:
+    """The search ends at the first NAL header at or past the limit, and an IDR there still
+    counts: only one behind another NAL unit that starts there is not found, and its keyframe
+    passes as received."""
+    clear = SC + SPS_264
+    for header in before:  # an SEI whose header is at this offset
+        clear = SC + b"\x06" + b"s" * (header - 9) + SC + b"\x06\x05\x01"
+        assert clear.index(SC + b"\x06\x05") + 4 == header
+    clear += b"s" * (IDR_SEARCH_LIMIT_H264 + 500 - len(clear)) + SC + IDR_264
     idr_at = clear.index(SC + IDR_264) + 4
-    assert idr_at == IDR_SEARCH_LIMIT_H264
+    assert idr_at > IDR_SEARCH_LIMIT_H264
     wire = sealed_unit(clear, idr_at)
-    assert MediaCipher(KEY, IV).keyframe(VideoCodec.H264, wire) == wire  # passed as received
-    near = SC + filler[:-1] + SC + IDR_264
-    near_at = near.index(SC + IDR_264) + 4
-    assert near_at == IDR_SEARCH_LIMIT_H264 - 1
-    assert MediaCipher(KEY, IV).keyframe(VideoCodec.H264, sealed_unit(near, near_at)) == near
+    assert MediaCipher(KEY, IV).keyframe(VideoCodec.H264, wire) == (clear if found else wire)
+
+
+def test_an_hevc_idr_is_found_anywhere() -> None:
+    sei = SC + bytes([39 << 1, 1]) + b"s" * IDR_SEARCH_LIMIT_H264
+    clear = SC + VPS + sei + sei + SC + IDR_265
+    wire = sealed_unit(clear, clear.index(SC + IDR_265) + 4)
+    assert MediaCipher(KEY, IV).keyframe(VideoCodec.HEVC, wire) == clear
 
 
 def test_only_idr_w_radl_is_an_hevc_idr() -> None:
@@ -233,3 +256,55 @@ def test_the_cipher_takes_a_16_byte_key_and_an_iv_of_8_to_63_bytes(key: bytes, i
         MediaCipher(key, iv)
     assert _opens(MediaCipher(KEY, b"v" * 8), KEY, b"v" * 8)
     assert _opens(MediaCipher(KEY, b"v" * 63), KEY, b"v" * 63)
+
+
+NOW = 1_800_000_000.75
+"""A client clock (seconds); the trailer's time is judged on whole seconds."""
+CENTURY = 100 * 365 * 86_400
+
+
+def timed(value: int, channel: int) -> bytes:
+    return struct.pack("<Q", value) + bytes([channel])
+
+
+@pytest.mark.parametrize("channel", [0, 1, 2, 255])
+@pytest.mark.parametrize(
+    ("value", "stripped"),
+    [
+        (int(NOW * 1000), 9),
+        (int(NOW), 9),
+        (0, 9),
+        ((int(NOW) + CENTURY) * 1000, 9),
+        ((int(NOW) + CENTURY) * 1000 + 1, 1),
+        ((1 << 64) - 1, 1),
+    ],
+    ids=["ms", "s", "zero", "last-ms", "past-the-last-ms", "top-bit"],
+)
+def test_a_trailer_is_a_plausible_time_and_the_channel_or_the_channel_alone(
+    channel: int, value: int, stripped: int
+) -> None:
+    """The time counts when it is at most 100 years ahead in milliseconds, which every time
+    in seconds is; else the 8 bytes belong to the frame."""
+    frame = b"frame" + timed(value, channel)
+    assert strip_trailer(frame, channel, NOW) == frame[:-stripped]
+
+
+def test_the_time_is_judged_on_whole_seconds() -> None:
+    frame = b"frame" + timed(int((NOW + CENTURY) * 1000), 0)
+    assert strip_trailer(frame, 0, NOW) == frame[:-1]
+
+
+@pytest.mark.parametrize("seen", [0, 2, 255])
+def test_a_trailer_of_another_channel_is_refused(seen: int) -> None:
+    assert strip_trailer(b"frame" + timed(int(NOW * 1000), seen), 1, NOW) is None
+
+
+@pytest.mark.parametrize(
+    ("data", "stripped"),
+    [(b"", None), (b"\0", b""), (bytes(8), bytes(7)), (bytes(9), b"")],
+    ids=["empty", "channel-only", "one-short-of-a-time", "trailer-only"],
+)
+def test_data_shorter_than_a_timed_trailer_loses_the_channel_byte(
+    data: bytes, stripped: bytes | None
+) -> None:
+    assert strip_trailer(data, 0, NOW) == stripped

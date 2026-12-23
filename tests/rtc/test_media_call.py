@@ -37,6 +37,8 @@ from eufy_home_security.testing.rtc_media import (
     keyframe,
 )
 
+CHANNEL = 3
+"""The camera's channel of the calls placed here."""
 DEVICE = SdpInfo(
     audio_ssrc=1,
     video_ssrc=2,
@@ -126,7 +128,7 @@ async def open_call(signaling: StubSignaling, ice: DeviceIce, **kwargs: Any) -> 
     return await open_media_call(
         signaling,
         CallFailover("127.0.0.1", log_name=kwargs.pop("log_name", "station")),
-        channel=3,
+        channel=CHANNEL,
         ice=ice,
         content_key="C" * 16,
         content_iv="V" * 12,
@@ -151,8 +153,8 @@ async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
         assert (info.content_key, info.content_iv, info.data_channel) == ("C" * 16, "V" * 12, False)
         assert client.credentials == (info.ice_ufrag, info.ice_pwd)
         assert signaling.infos == [{"candidate": line} for line in client.lines]
-        live = call.stream(stop=stop)
-        tx = FakeRtcMediaSender(VideoCodec.HEVC)
+        live = call.stream(trailer_channel=CHANNEL, stop=stop)
+        tx = FakeRtcMediaSender(VideoCodec.HEVC, trailer_channel=CHANNEL)
         nals = keyframe(VideoCodec.HEVC)
         for datagram in tx.access_unit(nals, 0):
             await device.send(datagram)
@@ -165,6 +167,26 @@ async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
     assert client.closed
 
 
+@pytest.mark.parametrize("asked", [True, False])
+async def test_the_frames_trailers_go_by_the_clients_own_request(asked: bool) -> None:
+    """The client's own ``sdp_info`` decides; the answer's flag, set to the opposite here, is
+    not read."""
+    signaling = StubSignaling(offer(dataclasses.replace(DEVICE, frame_trailer=not asked)))
+    client, device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        assert call.offer.frame_trailer
+        call.offer = dataclasses.replace(call.offer, frame_trailer=asked)
+        live = call.stream(trailer_channel=CHANNEL)
+        tx = FakeRtcMediaSender(VideoCodec.HEVC, trailer_channel=CHANNEL if asked else None)
+        nals = keyframe(VideoCodec.HEVC)
+        for datagram in tx.access_unit(nals, 0):
+            await device.send(datagram)
+        frame = await anext(live)
+        await live.aclose()
+    assert frame.data == annex_b(nals)
+
+
 async def test_the_live_view_logs_its_end_under_the_stations_log_name_and_channel(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -173,7 +195,7 @@ async def test_the_live_view_logs_its_end_under_the_stations_log_name_and_channe
     with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
         async with asyncio.timeout(5):
             call = await open_call(signaling, client, log_name="T8030***0001")
-            await call.stream().aclose()
+            await call.stream(trailer_channel=CHANNEL).aclose()
     (line,) = [r.getMessage() for r in caplog.records if "RTC live call" in r.getMessage()]
     assert line.startswith("T8030***0001: RTC live call on channel 3 ended: ")
 
@@ -184,8 +206,8 @@ async def test_a_clear_call_needs_no_key() -> None:
     async with asyncio.timeout(5):
         call = await open_call(signaling, client, encrypted=False)
         assert call.cipher is None
-        live = call.stream()
-        tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
+        live = call.stream(trailer_channel=CHANNEL)
+        tx = FakeRtcMediaSender(VideoCodec.H264, key=None, trailer_channel=CHANNEL)
         nals = keyframe(VideoCodec.H264)
         for datagram in tx.access_unit(nals, 0):
             await device.send(datagram)
@@ -230,9 +252,11 @@ async def test_the_frames_open_under_the_answers_crypto_key_and_iv(
     client, device = pair()
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
-        live = call.stream()
+        live = call.stream(trailer_channel=CHANNEL)
         nals = keyframe(VideoCodec.HEVC)
-        for datagram in FakeRtcMediaSender(VideoCodec.HEVC).access_unit(nals, 0):
+        for datagram in FakeRtcMediaSender(VideoCodec.HEVC, trailer_channel=CHANNEL).access_unit(
+            nals, 0
+        ):
             await device.send(datagram)
         frame = await anext(live)
         await live.aclose()
@@ -281,9 +305,11 @@ async def test_a_device_info_never_changes_the_calls_key(infos: list[dict[str, A
     client, device = slow_pair()
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
-        live = call.stream()
+        live = call.stream(trailer_channel=CHANNEL)
         nals = keyframe(VideoCodec.HEVC)
-        for datagram in FakeRtcMediaSender(VideoCodec.HEVC).access_unit(nals, 0):
+        for datagram in FakeRtcMediaSender(VideoCodec.HEVC, trailer_channel=CHANNEL).access_unit(
+            nals, 0
+        ):
             await device.send(datagram)
         frame = await anext(live)
         await live.aclose()
@@ -374,9 +400,11 @@ async def test_the_frames_open_under_a_longer_key_and_an_iv_of_another_length(
     client, device = pair()
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
-        live = call.stream()
+        live = call.stream(trailer_channel=CHANNEL)
         nals = keyframe(VideoCodec.HEVC)
-        for datagram in FakeRtcMediaSender(VideoCodec.HEVC, iv=iv).access_unit(nals, 0):
+        for datagram in FakeRtcMediaSender(
+            VideoCodec.HEVC, iv=iv, trailer_channel=CHANNEL
+        ).access_unit(nals, 0):
             await device.send(datagram)
         frame = await anext(live)
         await live.aclose()
@@ -408,7 +436,7 @@ async def test_device_candidates_reach_ice_and_a_hang_up_ends_the_stream() -> No
     client, _device = pair()
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
-        live = call.stream()
+        live = call.stream(trailer_channel=CHANNEL)
         assert signaling.call_obj is not None
         for n in range(MAX_DEVICE_CANDIDATES + 2):
             line = f"a=candidate:{n} 1 udp 1 10.0.0.9 {n + 1} typ host"

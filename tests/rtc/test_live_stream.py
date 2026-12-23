@@ -54,7 +54,7 @@ def stream(
     log_name: str = "station",
     channel: int | None = None,
 ) -> RtcLiveStream:
-    receiver = RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV))
+    receiver = RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV), trailer_channel=0)
     return RtcLiveStream(
         ice,
         receiver,
@@ -343,7 +343,7 @@ async def test_rtcp_reaches_its_handler() -> None:
         seen.append(packet)
         got.set()
 
-    receiver = RtcMediaReceiver(None)
+    receiver = RtcMediaReceiver(None, trailer_channel=0)
     live = RtcLiveStream(client, receiver, stop=Stops(), on_rtcp=on_rtcp)
     packet = RtcpApp(0, 7, b"AZWC", b"body").encode()
     async with asyncio.timeout(5):
@@ -371,7 +371,7 @@ async def test_a_stream_whose_stop_closes_the_connection_ends_cleanly() -> None:
         await client.close()
         await asyncio.sleep(0.01)  # the pump sees the closed connection
 
-    s = RtcLiveStream(client, RtcMediaReceiver(None), stop=stop)
+    s = RtcLiveStream(client, RtcMediaReceiver(None, trailer_channel=0), stop=stop)
     await asyncio.sleep(0)
     await s.aclose()
     with pytest.raises(StopAsyncIteration):
@@ -386,7 +386,7 @@ async def test_a_cancel_of_the_closer_during_aclose_reaches_it() -> None:
         assert closer is not None
         asyncio.get_running_loop().call_soon(closer.cancel)  # lands while the pump ends
 
-    s = RtcLiveStream(client, RtcMediaReceiver(None), stop=stop)
+    s = RtcLiveStream(client, RtcMediaReceiver(None, trailer_channel=0), stop=stop)
     await asyncio.sleep(0)
     closer = asyncio.get_running_loop().create_task(s.aclose())
     await asyncio.wait({closer})
@@ -482,7 +482,7 @@ async def test_a_keyframe_tap_gets_no_keyframe_arriving_after_the_close() -> Non
 
     live = RtcLiveStream(
         client,
-        RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV)),
+        RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV), trailer_channel=0),
         stop=stop,
     )
     async with asyncio.timeout(5):

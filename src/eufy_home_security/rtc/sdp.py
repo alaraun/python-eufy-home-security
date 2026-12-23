@@ -157,8 +157,9 @@ class SdpInfo:
     """The crypto type of the content key (byte 3)."""
     frame_trailer: bool = True
     """In the client's own ``sdp_info``: the device is to end every media frame of the call
-    with a trailer (byte 4, 1 when set). The eufy app always asks for it and goes by its own
-    request, not by the answer's byte (declared, eufy app)."""
+    with a trailer (:func:`~.frame_crypto.strip_trailer`; byte 4, 1 when set). The eufy app
+    always asks for it and goes by its own request, not by the answer's byte (declared, eufy
+    app)."""
 
     @classmethod
     def generate(
