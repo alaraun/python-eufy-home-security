@@ -446,10 +446,14 @@ def test_a_non_empty_crypto_key_and_iv_each_replace_the_sdp_infos(
 async def test_the_stats_say_how_the_answer_carried_crypto_key_and_iv(
     fake: FakeRtcServer,
     make_session: Callable[..., RtcSession],
+    caplog: pytest.LogCaptureFixture,
+    *,
     key: str | None,
     iv: str | None,
     states: tuple[str, str],
 ) -> None:
+    """The debug log names the same states; neither holds a key."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
     fake.crypto_key, fake.crypto_iv = key, iv
     session = make_session()
     assert (session.stats().answer_crypto_key, session.stats().answer_crypto_iv) == (None, None)
@@ -457,6 +461,10 @@ async def test_the_stats_say_how_the_answer_carried_crypto_key_and_iv(
     stats = session.stats()
     assert (stats.answer_crypto_key, stats.answer_crypto_iv) == states
     assert CRYPTO_KEY not in json.dumps(dataclasses.asdict(stats))  # no key bytes
+    assert f"RTC answer: crypto_key {states[0]}, crypto_iv {states[1]}" in caplog.text
+    assert not [
+        secret for secret in (CRYPTO_KEY, CRYPTO_IV, SDP_KEY, SDP_IV) if secret in caplog.text
+    ]
 
 
 async def test_a_crypto_key_shorter_than_16_bytes_is_the_calls_key(
@@ -535,6 +543,43 @@ async def test_the_stats_name_the_answer_fields_a_device_info_carried(
     assert session._attempt is not None
     assert session._attempt.answer is not None
     assert session._attempt.answer.call_key == SDP_KEY  # no key from an INFO on this call
+
+
+@pytest.mark.parametrize("reply", ["unavailable", "silent"])
+async def test_the_stats_keep_the_newest_answers_key_states_over_connects_without_one(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    quick: None,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: str,
+) -> None:
+    """Reconnects the station refuses or leaves unanswered do not clear what its last
+    answer carried; the next answer replaces all of it."""
+    monkeypatch.setattr(failover_mod, "RELOGIN_INTERVAL", 0.05)
+    monkeypatch.setattr(failover_mod, "RELOGIN_WAIT", 0.05)
+    fake.crypto_key, fake.crypto_iv = CRYPTO_KEY, CRYPTO_IV
+    session = make_session()
+
+    def carried() -> tuple[str | None, str | None, tuple[str, ...]]:
+        stats = session.stats()
+        return stats.answer_crypto_key, stats.answer_crypto_iv, stats.device_info_fields
+
+    await session.start()
+    fake.send_info({"sdp": "v=0"})
+    await until(lambda: carried() == ("differs", "differs", ("sdp",)))
+
+    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.1)
+    fake.call_reply = reply
+    fake.hang_up()
+    await until(lambda: session.stats().connect_attempts >= 4, 10)  # two had no answer
+    assert session.stats().last_steps[-1:] != ("data_channel",)
+    assert carried() == ("differs", "differs", ("sdp",))
+
+    fake.crypto_key, fake.crypto_iv = None, ""
+    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 5.0)
+    fake.call_reply = "answer"
+    await until(lambda: session.connected, 10)
+    assert carried() == ("absent", "empty", ())
 
 
 async def test_a_crypto_key_that_is_no_text_reads_as_absent_in_the_stats(
