@@ -4857,6 +4857,15 @@ async def test_a_hubs_device_zone_is_its_cloud_entrys_before_and_after_the_first
     assert await station.async_device_zone() == ZoneInfo("Europe/Berlin")
 
 
+async def test_the_device_zone_follows_a_cloud_refresh_before_the_first_connect(
+    station: Station,
+) -> None:
+    for zone_id in ("Asia/Tokyo", "Europe/Berlin"):
+        station.apply_cloud_device(_station_entry({}, time_zone=encode_zone(zone_id)))
+        assert station.state is None
+        assert await station.async_device_zone() == ZoneInfo(zone_id)
+
+
 async def test_the_device_zone_of_a_station_reached_on_demand_wakes_nothing(
     on_demand_pair: tuple[Station, FakeStation],
 ) -> None:

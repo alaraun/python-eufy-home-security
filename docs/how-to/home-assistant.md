@@ -3368,6 +3368,9 @@ that does not keeps the cut.
   rows = await station.async_list_recordings(days=days, since=mark, zone=zone)
   ```
 
+  `days` must reach back to the mark's day (the default is 2). A larger value costs
+  nothing: no day before `since` is asked.
+
   By another zone's days it can lose recordings for good, also when the rows carry their
   UTC offset. With the station ahead of `zone`, its new day is not asked before midnight in
   `zone`, and a mark moved on meanwhile (to the time of the pass, say) passes those
@@ -3376,7 +3379,8 @@ that does not keeps the cut.
   another zone than Home Assistant, that loss remains.
   `days` counts back from today at each call: a pass that asks day by day with `until` and
   runs past midnight finds its older days outside a `days` counted before it, and gets
-  empty lists. Give `days` room for the days a pass can last, and bound the rows by `since`.
+  empty lists. Count `days` again before each call (today in `zone` minus the day, plus 1),
+  and drop rows older than the mark by their `started_at`.
 - **The station's zone:** `await station.async_device_zone()` is the time zone the station's
   clock follows (a `tzinfo`): the `timezone_set` it reported, else its cloud entry's
   `time_zone`; None when it names none, or one the host does not know. A HomeBase reports
@@ -3653,10 +3657,10 @@ success; on a failure keep nothing.
   `<stamp>_<camera>_<kind>.mp4|.jpg`, served by a `media_source` platform, with the
   detection's still beside its video. Retention prunes by age.
 - **Recordings sync:** on each detection, and on a slow periodic catch-up (missed
-  pushes, a restart), `async_list_recordings(since=<newest stored>, zone=<the station's
-  zone>)` (*A sync asks by the station's days*, above), then download each settled row not
-  yet stored, idempotent by `record_id`. A clip that is not `complete` is retried on the
-  next pass.
+  pushes, a restart), `async_list_recordings(since=<newest stored>, days=<back to its
+  day>, zone=<the station's zone>)` (*A sync asks by the station's days*, above), then
+  download each settled row not yet stored, idempotent by `record_id`. A clip that is not
+  `complete` is retried on the next pass.
 - **A `record` entity service** on the camera: `duration` in seconds (a "Recording
   length" option gives the default; HA's own `camera.record` uses 30 s), returning
   the stored media id (`supports_response`) for an automation's next step. A capture
