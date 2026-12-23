@@ -2191,6 +2191,46 @@ async def test_a_not_listed_nearest_rows_end_is_read_in_the_stations_zone(
     assert _match_line(caplog).endswith(": not_listed, row None, offset -100.0s, ended -80.0s")
 
 
+@pytest.mark.parametrize(
+    ("zone_id", "lost"),
+    [pytest.param("Asia/Tokyo", 10, id="ahead"), pytest.param("America/New_York", 12, id="behind")],
+)
+@pytest.mark.usefixtures("host_utc")
+async def test_a_sync_by_the_stations_days_loses_no_recording(
+    station: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    zone_id: str,
+    lost: int,
+) -> None:
+    """The host keeps UTC, the consumer Tallinn's time, the station its own, and its rows
+    carry their offset. A sync passes every hour for two days, lists since its mark and
+    moves the mark on to half an hour before the pass: by the station's days it gets every
+    recording, by the consumer's it never sees those of the hours between the midnights."""
+    clock = ZoneInfo(zone_id)
+    _in_zone(station, zone_id)
+    rows: dict[datetime, dict[str, object]] = {}
+    for hour in range(48):
+        start = NOW + timedelta(hours=hour, minutes=20)
+        local = start.astimezone(clock)
+        record_id = int(local.strftime("%Y%m%d")) * HISTORY_RECORD_COUNTER + hour
+        rows[start] = {**_zoneless(start, clock, record_id), "time_zone": local.strftime("%z")}
+
+    async def never_listed(zone: tzinfo | None) -> list[datetime]:
+        mark, listed = NOW, set()
+        for hour in range(1, 49):
+            now = NOW + timedelta(hours=hour)
+            _freeze(monkeypatch, now)
+            fake.rows = [row for start, row in rows.items() if start < now]
+            found = await station.async_list_recordings(days=3, since=mark, zone=zone)
+            listed |= {row.started_at for row in found}
+            mark = now - timedelta(minutes=30)
+        return [start for start in rows if start not in listed]
+
+    assert await never_listed(await station.async_device_zone()) == []
+    assert len(await never_listed(ZoneInfo("Europe/Tallinn"))) == lost
+
+
 def _match_line(caplog: pytest.LogCaptureFixture) -> str:
     """The one log line of a look for a detection's recording."""
     [line] = [

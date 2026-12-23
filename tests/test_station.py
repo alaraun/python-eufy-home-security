@@ -18,6 +18,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -4841,6 +4842,85 @@ async def test_the_time_zone_comes_from_the_station_entry_when_the_dump_lacks_it
         other,
         ValueSource.P2P,
     )
+
+
+async def test_a_hubs_device_zone_is_its_cloud_entrys_before_and_after_the_first_connect(
+    station: Station, fake: FakeStation
+) -> None:
+    station.apply_cloud_device(_station_entry({}, time_zone=encode_zone("Asia/Tokyo")))
+    assert station.state is None
+    assert await station.async_device_zone() == ZoneInfo("Asia/Tokyo")
+    assert fake.conn_inits == 0
+
+    await station.async_update()
+    station.apply_cloud_device(_station_entry({}, time_zone=encode_zone("Europe/Berlin")))
+    assert await station.async_device_zone() == ZoneInfo("Europe/Berlin")
+
+
+async def test_the_device_zone_follows_a_cloud_refresh_before_the_first_connect(
+    station: Station,
+) -> None:
+    for zone_id in ("Asia/Tokyo", "Europe/Berlin"):
+        station.apply_cloud_device(_station_entry({}, time_zone=encode_zone(zone_id)))
+        assert station.state is None
+        assert await station.async_device_zone() == ZoneInfo(zone_id)
+
+
+async def test_the_device_zone_of_a_station_reached_on_demand_wakes_nothing(
+    on_demand_pair: tuple[Station, FakeStation],
+) -> None:
+    """Its cloud entry's zone before any connect; once it was reached, the zone it reported,
+    asleep again too."""
+    station, fake = on_demand_pair
+    entry = dataclasses.replace(station.device, raw={"time_zone": encode_zone("Asia/Tokyo")})
+    station.apply_cloud_device(entry)
+    assert await station.async_device_zone() == ZoneInfo("Asia/Tokyo")
+    assert fake.conn_inits == 0
+
+    fake.params[48][1215] = encode_zone("Europe/Berlin")
+    await station.async_update(wake=True)
+    await station.session.async_close()
+    assert await station.async_device_zone() == ZoneInfo("Europe/Berlin")
+    assert fake.conn_inits == 1
+
+
+async def test_the_device_zone_of_a_model_without_a_time_zone_setting_is_its_cloud_entrys(
+    fake: FakeStation,
+) -> None:
+    raw = {"time_zone": encode_zone("Asia/Tokyo")}
+    station = await _standalone(fake, "T9Z99P2000054321", raw=raw)
+    try:
+        assert station.state is not None
+        assert "timezone_set" not in station.state.settings
+        assert await station.async_device_zone() == ZoneInfo("Asia/Tokyo")
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("raw", [None, "", "CET-1CEST", "CET-1CEST|1.99999"])
+async def test_no_device_zone_where_the_station_names_none(
+    station: Station, raw: str | None
+) -> None:
+    """No zone, a rule alone (many zones share one) and a zone number not in the table."""
+    station.apply_cloud_device(_station_entry({}, time_zone=raw))
+    assert await station.async_device_zone() is None
+    await station.async_update()
+    assert await station.async_device_zone() is None
+
+
+@pytest.mark.parametrize("error", [ZoneInfoNotFoundError, ValueError])
+async def test_no_device_zone_where_the_host_does_not_know_it(
+    station: Station, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    """The zone file is looked up in a worker thread."""
+
+    def unknown(key: str) -> ZoneInfo:
+        assert threading.current_thread() is not threading.main_thread()
+        raise error(key)
+
+    station.apply_cloud_device(_station_entry({}, time_zone=encode_zone("Asia/Tokyo")))
+    monkeypatch.setattr(station_mod, "ZoneInfo", unknown)
+    assert await station.async_device_zone() is None
 
 
 async def test_a_cloud_change_emits_the_new_state(station: Station) -> None:
