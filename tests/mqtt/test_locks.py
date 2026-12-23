@@ -1883,6 +1883,24 @@ async def test_a_lock_is_heard_after_the_state_and_battery_its_report_names(
     assert held == [(LockState.LOCKED, 20), (LockState.UNLOCKED, 90)]
 
 
+async def test_a_lock_is_heard_also_when_taking_its_report_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("report")
+
+    monkeypatch.setattr(cm2, "parse_status_report", fail)
+    account = _Recording()
+    heard: list[str] = []
+    _listed_lock_commands(account, heard=heard.append)
+    assert account.listener is not None
+    trans = encode_trans(1940, {"dev_sn": LOCK_SN})
+    message = parse_message(f"cmd/eufy_security/T85D0/{LOCK_SN}/res", answer({}, trans))
+    with pytest.raises(RuntimeError, match="report"):
+        account.listener(message)
+    assert heard == [LOCK_SN]
+
+
 @pytest.mark.parametrize(("command", "read"), [(1940, True), (1919, False)])
 async def test_only_a_1940_message_is_read_as_a_status_report(
     caplog: pytest.LogCaptureFixture, command: int, read: bool

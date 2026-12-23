@@ -1568,3 +1568,27 @@ def test_a_dropped_duplicate_does_not_end_an_outage(monkeypatch: pytest.MonkeyPa
         await account.eufy.async_close()
 
     run_virtual(main())
+
+
+def test_a_lock_push_too_old_for_the_state_still_ends_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sent after the last list was asked for, delivered over 300 s later: the state stays."""
+
+    async def main() -> None:
+        account = Account(monkeypatch, entry(p6000="4"))
+        await account.start()
+        clock = asyncio.get_running_loop().time
+        states = account.eufy._listed_locks
+        monkeypatch.setattr(states, "_now_ms", lambda: int((T0 + clock()) * 1000))
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 11 * MINUTE)
+        assert account.is_online() is False
+        account.eufy._on_push(push(UNLOCK_PUSH, at=T0 + clock() - 320))
+        assert account.is_online() is True
+        reading = account.eufy.lock_state(LOCK_SN)
+        assert reading is not None
+        assert reading.state is LockState.LOCKED
+        await account.eufy.async_close()
+
+    run_virtual(main())
