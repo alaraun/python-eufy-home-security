@@ -5,6 +5,7 @@ device list is fetched for it."""
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +14,7 @@ import pytest
 
 from eufy_home_security import client as client_module
 from eufy_home_security import lock_online
+from eufy_home_security._logging import redact_serial
 from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices.online import OnlineReading, OnlineSource
@@ -853,3 +855,65 @@ def test_a_lock_on_its_own_with_a_held_session_has_no_reading(
         await account.eufy.async_close()
 
     run_virtual(main())
+
+
+def _reported(report: dict[str, Any], serial: str) -> dict[str, Any]:
+    (device,) = (d for d in report["devices"] if d["device_sn"] == redact_serial(serial))
+    found: dict[str, Any] = device
+    return found
+
+
+def test_the_account_report_carries_the_readings_and_their_values_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """For the locks in scope, and the two statuses for a battery camera or doorbell on its
+    own; no other parameter's value."""
+
+    async def main() -> None:
+        lock = entry(p1131="0", p6001="62", p1101="61", p1176="private-1", p6000="private-2")
+        lock["params"][0] |= {"update_time": 1_700_000_100}
+        camera = own_station("T8170P2000000001", "0", p1131="1", p1176="private-3")
+        wired = own_station("T8410P2000000001", "1", p1131="1")
+        paired = entry("T8160P2000000001", None, HUB_SN, p1131="1") | {"device_type": 19}
+        hub = entry(HUB_SN, "1", p1224="1") | {"parent_sn": None, "p2p_did": SYNTHETIC.did}
+        safe = own_station("T7400P2000000001", "1", p1131="1")
+        account = Account(monkeypatch, lock, camera, wired, paired, hub, safe)
+        await account.eufy.async_discover(refresh=True)
+        account.cloud.set_online_status(LOCK_SN, hub_status="0", device_status="0")
+        await account.eufy.async_refresh_cloud_state()
+        await asyncio.sleep(MINUTE)
+        await account.eufy.async_refresh_cloud_state()
+        report = (await account.eufy.async_account_report(ciphers=False)).as_dict()
+        assert (report["offline_confirmed"], report["offline_fetches"]) == (1, 0)
+        found = _reported(report, LOCK_SN)
+        assert found["online"] == {
+            "online": False,
+            "source": "cloud",
+            "observed_at": T0 + 1000 + MINUTE,
+            "code": None,
+        }
+        listed = {p["param_id"]: p["value"] for p in found["status_params"]}
+        assert listed == {1140: "0", 1131: "0", 6001: "62", 1101: "61"}
+        found = _reported(report, "T8170P2000000001")
+        assert found["online"] is None
+        assert {p["param_id"]: p["value"] for p in found["status_params"]} == {1140: "0", 1131: "1"}
+        for serial in ("T8410P2000000001", "T8160P2000000001", HUB_SN, safe["device_sn"]):
+            assert _reported(report, serial)["status_params"] == []
+        assert "private" not in json.dumps(report)
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+async def test_the_account_report_dates_each_status_value() -> None:
+    lock = entry(p6001="62" + "9" * 40)
+    lock["params"][0] |= {"update_time": 1_700_000_100}
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=MemoryStore(), cloud=FakeCloud(devices=[lock])
+    )
+    await eufy.async_discover(refresh=True)
+    report = (await eufy.async_account_report(ciphers=False)).as_dict()
+    status, level = _reported(report, LOCK_SN)["status_params"]
+    assert status == {"param_id": 1140, "value": "1", "updated_at": 0}
+    assert level == {"param_id": 6001, "value": "62" + "9" * 14, "updated_at": 1_700_000_100}
+    await eufy.async_close()

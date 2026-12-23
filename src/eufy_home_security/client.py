@@ -793,6 +793,7 @@ class EufySecurity:
             ciphers=ciphers,
             served_stations=served,
             rejected_replies=rejected,
+            lock_online=self._lock_online,
         )
 
     async def async_pending_invites(self) -> list[CloudInvite]:
