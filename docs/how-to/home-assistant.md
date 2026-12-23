@@ -3374,6 +3374,9 @@ that does not keeps the cut.
   recordings. With the station behind, `since` falls on a later day than the station's, so
   the rest of the station's day is not asked. While the zone is None and the station is in
   another zone than Home Assistant, that loss remains.
+  `days` counts back from today at each call: a pass that asks day by day with `until` and
+  runs past midnight finds its older days outside a `days` counted before it, and gets
+  empty lists. Give `days` room for the days a pass can last, and bound the rows by `since`.
 - **The station's zone:** `await station.async_device_zone()` is the time zone the station's
   clock follows (a `tzinfo`): the `timezone_set` it reported, else its cloud entry's
   `time_zone`; None when it names none, or one the host does not know. A HomeBase reports
