@@ -1098,6 +1098,10 @@ A T8170 exposes the same setting with its own labels (`0:Auto, 1:3K HD, 2:Full H
 6:HD(720P)`). Recording quality is a separate parameter (**1286**,
 `APP_CMD_SET_RECORD_QUALITY`).
 
+On seven doorbell models the same number also holds the video encoding format, so 5-8 are
+not a table of their own there: see
+[commands.md § Doorbell video quality](commands.md#doorbell-video-quality).
+
 Whatever the setting, a stream still starts at full sensor resolution and steps down; see
 [resolution changes mid-stream](#resolution-changes-mid-stream-verified).
 

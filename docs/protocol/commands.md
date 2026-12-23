@@ -378,11 +378,31 @@ a command with none) must hold one value, perhaps under several names, and that 
 sent; otherwise the write is refused. Sending the user's value there is the library's
 choice: the eufy app sends 0 for a body that lacks the field. A template that goes to the
 cloud, stays in the app or uses another transport is not sent: such a setting is not
-writable and says why. A rejection raises the typed error; nothing is read back. After a
+writable and says why. A rejection raises the typed error; nothing is read back, except
+for a number two settings share ([below](#doorbell-video-quality)). After a
 send, the parameter values the template's `update` names are merged into the cached dump,
 as the app does, until the next real dump replaces them. The mode-table settings are the
 exception: they go through the 1255 table write
 ([below](#mode-actions-delays-and-schedule-app-writes-verified)).
+
+### Doorbell video quality
+
+**[declared]** (eufy app; not tested on such a doorbell). On the doorbells T8203, T8210,
+T8210C, T8213, T8220, T8221 and T8222 parameter 1705 holds two settings in one number,
+`quality + 5 × high`:
+
+| part | values | settings |
+|---|---|---|
+| quality | 0 Auto, 1 Low, 2 Medium, 3 High | `live_streaming_resolution` |
+| high | 1: video encoding High, smartphone first; 0: encoding Low, smart display first | `video_quality_encode_format`, `video_quality_streaming_smart_displays` |
+
+So 0-3 and 5-8 are the stored values (6 is Low quality with High encoding) and any other
+reads unknown. A write is the ECB scalar 1705 on the doorbell's own channel with the whole
+number: `Station.async_set_setting` reads it fresh, changes the one part and keeps the
+other, as the app does, whatever station the doorbell is paired to. A number nobody
+reports counts as 0; one that does not hold the two parts is refused. The number is read
+back after the write, and writes of these settings to one doorbell run one after the
+other.
 
 ### Radar zone
 

@@ -18,7 +18,12 @@ from typing import Any
 import pytest
 
 from eufy_home_security.devices import model_settings
-from eufy_home_security.devices.model_settings import BINARY_MEANINGS, ZONE_FORM, SettingMeaning
+from eufy_home_security.devices.model_settings import (
+    BINARY_MEANINGS,
+    SPLIT_FORM,
+    ZONE_FORM,
+    SettingMeaning,
+)
 from eufy_home_security.devices.radar_zones import ANGLES, DEFAULT_ZONE, DISTANCES, MODES
 from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.sections import SETTING_SECTIONS
@@ -273,6 +278,21 @@ def _check_setting(ident: str, s: dict[str, Any], settings: dict[str, Any]) -> N
                 assert kind == "enum", (ident, name)
                 assert set(arg) == {"param", "angle"}, (ident, arg)
                 continue
+            if name == SPLIT_FORM:
+                assert kind == "enum", (ident, name)
+                own = {
+                    str(part): v for v, part in zip(s["values"], arg["map"].values(), strict=True)
+                }
+                assert list(arg["map"]) == [_key(v) for v in s["values"]], (ident, arg)
+                assert {k: v for k, v in s["read"]["map"].items() if k} == own, (ident, arg)
+                assert s["read"]["split"] == {
+                    k: v for k, v in arg.items() if k not in ("param", "map")
+                }
+                assert s["read"]["param"] == arg["param"], (ident, arg)
+                continue
+            if name == "$jsontext" and set(arg) == {SPLIT_FORM}:
+                assert s["write"]["params"] == {"quality": arg}, (ident, arg)  # the number sent
+                continue
             if name == "$jsontext" and set(arg) == {ZONE_FORM}:
                 assert kind == "enum", (ident, name)  # the update: the zone sent, as text
                 continue
@@ -300,8 +320,12 @@ def _check_setting(ident: str, s: dict[str, Any], settings: dict[str, Any]) -> N
     read = s.get("read")
     if read is not None:
         assert {"param", "map"} <= set(read) <= {
-            "param", "map", "view", "no_default", "fallback", "members", "span", "member", "zone"
+            "param", "map", "view", "no_default", "fallback", "members", "span", "member", "zone",
+            "split",
         }  # fmt: skip
+        if "split" in read:
+            assert set(read) == {"param", "map", "split"}, ident
+            assert SPLIT_FORM in json.dumps(s.get("write")) or s["access"] == "ro", ident
         if "member" in read:
             assert kind == "enum", ident
             assert isinstance(read["member"], str), ident
@@ -400,6 +424,27 @@ def _check_variant(primary: str, rule: dict[str, Any], settings: dict[str, Any])
                 assert isinstance(cond["default"], str)
             assert isinstance(cond.get("param", 0), int)
             assert all(isinstance(v, str) for v in cond.get("map", {}).values())
+
+
+def test_the_settings_of_one_split_number_agree_on_how_it_is_built() -> None:
+    """In each file and context, every setting read from a split parameter reads its part of
+    the same number: a plain read or write of it would drop the others' part."""
+    found = 0
+    for code in CODES:
+        doc = json.loads((MODELS / f"{code}.json").read_text(encoding="utf-8"))
+        entries = [e for s in doc["settings"].values() for e in _entry_forms(s)]
+        reads = [e["read"] for e in entries if e.get("read")]
+        for param in {r["param"] for r in reads if "split" in r}:
+            splits = [r.get("split") for r in reads if r["param"] == param]
+            assert all(splits), (code, param)
+            assert len({(s["by"], tuple(s["sizes"])) for s in splits}) == 1, (code, param)
+            found += 1
+    assert found
+
+
+def _entry_forms(setting: dict[str, Any]) -> list[dict[str, Any]]:
+    """A setting's entry and what its contexts change."""
+    return [setting, *(item["entry"] for item in setting.get("contexts", ()))]
 
 
 @pytest.mark.parametrize("code", CODES)

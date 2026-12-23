@@ -936,7 +936,15 @@
      "2": 9,
      "3": 10
     },
-    "param": 1705
+    "param": 1705,
+    "split": {
+     "by": 5,
+     "part": "low",
+     "sizes": [
+      4,
+      2
+     ]
+    }
    },
    "role": "setting",
    "section": "recording",
@@ -951,11 +959,20 @@
     "cmd": 1705,
     "params": {
      "quality": {
-      "$map": {
-       "0": 0,
-       "8": 1,
-       "9": 2,
-       "10": 3
+      "$split": {
+       "param": 1705,
+       "by": 5,
+       "part": "low",
+       "sizes": [
+        4,
+        2
+       ],
+       "map": {
+        "0": 0,
+        "8": 1,
+        "9": 2,
+        "10": 3
+       }
       }
      }
     },
@@ -963,11 +980,22 @@
      "needUpdate": true,
      "cmd": 1705,
      "paramValue": {
-      "$map": {
-       "0": "0",
-       "8": "1",
-       "9": "2",
-       "10": "3"
+      "$jsontext": {
+       "$split": {
+        "param": 1705,
+        "by": 5,
+        "part": "low",
+        "sizes": [
+         4,
+         2
+        ],
+        "map": {
+         "0": 0,
+         "8": 1,
+         "9": 2,
+         "10": 3
+        }
+       }
       }
      }
     }
@@ -1522,44 +1550,6 @@
   },
   "video_quality_encode_format": {
    "access": "rw",
-   "contexts": [
-    {
-     "entry": {
-      "read": {
-       "map": {
-        "": 0,
-        "1": 1,
-        "6": 0
-       },
-       "param": 1705
-      },
-      "write": {
-       "cmd": 1705,
-       "params": {
-        "quality": {
-         "$map": {
-          "0": 6,
-          "1": 1
-         }
-        }
-       },
-       "update": {
-        "needUpdate": true,
-        "cmd": 1705,
-        "paramValue": {
-         "$map": {
-          "0": "6",
-          "1": "1"
-         }
-        }
-       }
-      }
-     },
-     "names": [
-      "HB3"
-     ]
-    }
-   ],
    "control": "select",
    "default": 0,
    "kind": "enum",
@@ -1571,9 +1561,17 @@
     "map": {
      "": 0,
      "0": 1,
-     "5": 0
+     "1": 0
     },
-    "param": 1705
+    "param": 1705,
+    "split": {
+     "by": 5,
+     "part": "high",
+     "sizes": [
+      4,
+      2
+     ]
+    }
    },
    "role": "setting",
    "section": "recording",
@@ -1586,9 +1584,18 @@
     "cmd": 1705,
     "params": {
      "quality": {
-      "$map": {
-       "0": 5,
-       "1": 0
+      "$split": {
+       "param": 1705,
+       "by": 5,
+       "part": "high",
+       "sizes": [
+        4,
+        2
+       ],
+       "map": {
+        "0": 1,
+        "1": 0
+       }
       }
      }
     },
@@ -1596,9 +1603,20 @@
      "needUpdate": true,
      "cmd": 1705,
      "paramValue": {
-      "$map": {
-       "0": "5",
-       "1": "0"
+      "$jsontext": {
+       "$split": {
+        "param": 1705,
+        "by": 5,
+        "part": "high",
+        "sizes": [
+         4,
+         2
+        ],
+        "map": {
+         "0": 1,
+         "1": 0
+        }
+       }
       }
      }
     }

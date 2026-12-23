@@ -479,6 +479,249 @@ async def test_a_radar_mode_write_waits_for_a_distance_write_in_flight(
     assert mode.decode(fake.params[1][2705]) == 0
 
 
+_QUALITY = "live_streaming_resolution"
+_ENCODING = "video_quality_encode_format"
+_DISPLAYS = "video_quality_streaming_smart_displays"
+
+
+def _ecb_1705(fake: FakeStation) -> list[tuple[int, int]]:
+    """``(channel, value)`` of each write of the parameter the video settings share."""
+    return [(channel, value) for cmd, channel, value in fake.ecb_received if cmd == 1705]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "stored", "sent"),
+    [
+        (_QUALITY, 9, "6", 7),  # High encoding kept
+        (_QUALITY, 9, "1", 2),  # Low encoding kept
+        (_ENCODING, 0, "2", 7),  # Medium quality kept
+        (_ENCODING, 1, "8", 3),
+        (_DISPLAYS, 1, "6", 1),
+        (_QUALITY, 8, None, 1),  # nobody reported it: counts as 0
+        (_ENCODING, 0, None, 5),
+    ],
+)
+async def test_a_split_write_changes_its_own_part_of_the_value_the_device_holds_now(  # noqa: PLR0917
+    paired_t8213: Station, fake: FakeStation, key: str, value: int, stored: str | None, sent: int
+) -> None:
+    """The other setting's part comes from a fresh read, not from what the session holds
+    from before; the read-back shows every setting of the number as the device holds it."""
+    if stored is not None:
+        fake.params[1][1705] = "0"
+        await paired_t8213.async_update()
+        fake.params[1][1705] = stored
+    outcome = await paired_t8213.async_set_setting(key, value, device_sn=_T8213_SN)
+    assert outcome is CommandOutcome.APPLIED
+    assert _ecb_1705(fake) == [(1, sent)]
+    state = paired_t8213.state
+    assert state is not None
+    quality, high = sent % 5, sent >= 5
+    assert {k: state.devices[1].setting(k) for k in (_QUALITY, _ENCODING, _DISPLAYS)} == {
+        _QUALITY: (0, 8, 9, 10)[quality],
+        _ENCODING: 0 if high else 1,
+        _DISPLAYS: 0 if high else 1,
+    }
+
+
+async def test_a_split_write_on_a_doorbell_that_is_its_own_station(fake: FakeStation) -> None:
+    """Its one block is read under its own channel, which the write names too."""
+    serial, label = "T8213P2000054321", 93
+    device = CloudDevice(
+        device_sn=serial,
+        device_type=label,
+        name="Bell",
+        p2p_did=SYNTHETIC.did,
+        station_sn=serial,
+        channel=0,
+    )
+    fake.serial, fake.static_key = serial, static_key(serial, fake.did)
+    fake.params = {label: {1224: "1", 1705: "6"}}
+    fake.apply_settings = False
+    fake.scalar_prelude = lambda _cmd, _channel: fake.params[label].update(
+        {1705: str(fake.ecb_received[-1][2])}
+    )
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        serial,
+        credentials,
+        host="127.0.0.1",
+        port=fake.discovery_port,
+        block_aliases=station_block_aliases(device),
+        expect_channels=station_channels(device, ()),
+    )
+    station = Station(device, session)
+    try:
+        await station.async_set_setting(_QUALITY, 10)
+        assert _ecb_1705(fake) == [(0, 8)]
+        state = station.state
+        assert state is not None
+        assert (state.setting(_QUALITY), state.setting(_ENCODING)) == (10, 0)
+    finally:
+        await station.async_close()
+
+
+async def test_a_split_write_of_the_part_in_effect_sends_nothing(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    fake.params[1][1705] = "7"
+    outcome = await paired_t8213.async_set_setting(_ENCODING, 0, device_sn=_T8213_SN)
+    assert (outcome, _ecb_1705(fake)) == (CommandOutcome.APPLIED, [])
+
+
+@pytest.mark.parametrize("stored", ["4", "9", "10", "-1", "x", "", "eyJ9"])
+async def test_a_split_write_into_a_value_without_the_two_parts_is_refused(
+    paired_t8213: Station, fake: FakeStation, stored: str
+) -> None:
+    fake.params[1][1705] = stored
+    with pytest.raises(CommandNotAppliedError, match="1705") as err:
+        await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    assert (err.value.command, _ecb_1705(fake)) == (1705, [])
+
+
+@pytest.mark.parametrize("held", ["device", "parameter", "cloud"])
+async def test_a_split_write_is_refused_when_the_fresh_read_is_incomplete(
+    fake: FakeStation, held: str
+) -> None:
+    """The fresh read lacks the device, or a value known from an earlier read or the
+    cloud's copy: nothing is sent, so a value the read missed is not overwritten as 0."""
+    raw = {"params": [{"param_type": 1705, "param_value": "6"}]} if held == "cloud" else {}
+    camera = dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN, raw=raw)
+    station = await _child_station(fake, camera)
+    try:
+        if held != "cloud":
+            fake.params[1][1705] = "6"
+            await station.async_update()
+            del fake.params[1][1705]
+        if held == "device":
+            del fake.params[1]
+        with pytest.raises(CommandNotAppliedError, match="does not report") as err:
+            await station.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+        assert (err.value.command, _ecb_1705(fake)) == (1705, [])
+    finally:
+        await station.async_close()
+
+
+async def test_a_split_write_reads_again_when_the_first_read_is_incomplete(
+    paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.params[1][1705] = "6"
+    await paired_t8213.async_update()
+    read = paired_t8213.session.async_get_params
+    reads = 0
+
+    async def partial(**kwargs: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        dump = await read(**kwargs)
+        if reads == 1:
+            del dump.devices[1][1705]
+        return dump
+
+    monkeypatch.setattr(paired_t8213.session, "async_get_params", partial)
+    await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    assert _ecb_1705(fake) == [(1, 7)]
+
+
+async def test_a_split_write_sends_nothing_when_the_fresh_read_fails(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    fake.answer_params = False
+    with pytest.raises(DeviceTimeoutError):
+        await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    assert _ecb_1705(fake) == []
+
+
+@pytest.mark.parametrize(
+    ("after", "text"),
+    [
+        (None, r"holds '6' \(High\), not '1' \(Low\)"),  # the write did not land
+        ("0", r"holds '0' \(Low\), not '1' \(Low\)"),  # own part right, the other one moved
+        ("4", r"holds '4' \(unknown\), not '1' \(Low\)"),
+    ],
+)
+async def test_a_split_write_is_confirmed_by_the_whole_value(
+    paired_t8213: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    after: str | None,
+    text: str,
+) -> None:
+    """The error names this setting's part of the value read back; the state shows what the
+    device holds, never the value that was not confirmed."""
+    fake.apply_settings = False
+    fake.params[1][1705] = "6"
+    await paired_t8213.async_update()
+    send = paired_t8213.session.async_send_ecb_scalar
+
+    async def sending(*args: Any, **kwargs: Any) -> None:
+        await send(*args, **kwargs)
+        if after is not None:
+            fake.params[1][1705] = after
+
+    monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", sending)
+    with pytest.raises(CommandNotAppliedError, match=text) as err:
+        await paired_t8213.async_set_setting(_ENCODING, 1, device_sn=_T8213_SN)
+    assert (err.value.command, _ecb_1705(fake)) == (1705, [(1, 1)])
+    assert _cached(paired_t8213, 1, 1705) == (after or "6")
+
+
+async def test_a_split_write_that_takes_a_moment_is_confirmed(
+    paired_t8213: Station, fake: FakeStation
+) -> None:
+    """The first read-back still brings the old value: read again. The value is not shown
+    before the doorbell reports it, so it changes once."""
+    fake.apply_settings = False
+    fake.params[1][1705] = "6"
+    await paired_t8213.async_update()
+    shown: list[Event] = []
+    paired_t8213.session.subscribe(shown.append)
+    polls = 0
+    read = paired_t8213.session.async_get_params
+
+    async def late(**kwargs: Any) -> Any:
+        nonlocal polls
+        polls += 1
+        if polls == 3:
+            fake.params[1][1705] = "1"
+        return await read(**kwargs)
+
+    paired_t8213.session.async_get_params = late  # type: ignore[method-assign]
+    outcome = await paired_t8213.async_set_setting(_ENCODING, 1, device_sn=_T8213_SN)
+    assert (outcome, polls) == (CommandOutcome.APPLIED, 3)
+    changes = [e for e in shown if isinstance(e, ParamChanged) and e.param_id == 1705]
+    assert [(e.old, e.new) for e in changes] == [("6", "1")]
+
+
+@pytest.mark.parametrize("order", [(_QUALITY, _ENCODING), (_ENCODING, _QUALITY)])
+async def test_two_split_writes_of_one_device_at_once_both_land(
+    paired_t8213: Station,
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    order: tuple[str, str],
+) -> None:
+    """Quality and encoding written together, the frames held back after the fresh read:
+    the second write starts from the value the first one left."""
+    fake.params[1][1705] = "1"
+    wanted = {_QUALITY: 10, _ENCODING: 0}
+    send = paired_t8213.session.async_send_ecb_scalar
+
+    async def delayed(*args: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(0.1)
+        await send(*args, **kwargs)
+
+    monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", delayed)
+    async with asyncio.timeout(5):
+        await asyncio.gather(
+            *(paired_t8213.async_set_setting(k, wanted[k], device_sn=_T8213_SN) for k in order)
+        )
+    first = 3 if order[0] == _QUALITY else 6
+    assert _ecb_1705(fake) == [(1, first), (1, 8)]
+    assert fake.params[1][1705] == "8"
+
+
 async def test_an_unreported_radar_zone_reads_standard_where_the_distance_applies(
     fake: FakeStation,
 ) -> None:

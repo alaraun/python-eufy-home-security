@@ -8,12 +8,15 @@ from typing import Any
 import pytest
 
 from eufy_home_security.devices import model_settings
-from eufy_home_security.devices.model_settings import Setting, WriteContext, WritePath
+from eufy_home_security.devices.model_settings import Setting, WriteContext, WritePath, settings_of
+from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.split_params import SplitPart, split_part
 
 PARAM = 1705
 SPLIT = {"by": 5, "part": "low", "sizes": [4, 2]}
 QUALITY = "live_streaming_resolution"
+ENCODING = "video_quality_encode_format"
+DISPLAYS = "video_quality_streaming_smart_displays"
 VALID = ("0", "1", "2", "3", "5", "6", "7", "8")
 #: Texts that hold no pair of parts: the gap, past the end, no whole number.
 OTHER = ("4", "9", "10", "-1", "06", "1.0", " 1", "x", "", "1000000000000000000000")
@@ -133,3 +136,52 @@ def test_a_read_only_split_setting_needs_no_write() -> None:
     entry = _entry(access="ro")
     del entry["write"], entry["control"]
     assert _build(entry).decode("7") == 9
+
+
+# ── the bundled products ────────────────────────────────────────────────────
+
+QUALITIES = {"0": 0, "1": 8, "2": 9, "3": 10, "5": 0, "6": 8, "7": 9, "8": 10}
+HIGH = {raw: 0 if int(raw) >= 5 else 1 for raw in VALID}  # 0 High / Smartphone first
+SPLIT_PRODUCTS = {
+    "T8203": (QUALITY, ENCODING),
+    "T8210": (QUALITY, ENCODING, DISPLAYS),
+    "T8210C": (QUALITY, DISPLAYS),
+    "T8213": (QUALITY, ENCODING, DISPLAYS),
+    "T8220": (QUALITY,),
+    "T8221": (QUALITY,),
+    "T8222": (QUALITY,),
+}
+KINDS = (None, *ConnectType)
+
+
+def _bundled(code: str, connect: Any, standalone: bool) -> dict[str, Setting]:
+    return {
+        k: s
+        for k, s in settings_of(code, standalone=standalone, connect=connect).items()
+        if s.read_param == PARAM
+    }
+
+
+@pytest.mark.parametrize("code", SPLIT_PRODUCTS)
+def test_every_stored_value_of_a_split_product_is_read_and_kept(code: str) -> None:
+    """In every context: 0-3 and 5-8 read as a value of each setting, the others as
+    unknown, and a write of each choice changes its own part only."""
+    contexts = [(kind, False) for kind in KINDS] + [(None, True)]
+    for connect, standalone in contexts:
+        settings = _bundled(code, connect, standalone)
+        assert tuple(sorted(settings)) == tuple(sorted(SPLIT_PRODUCTS[code]))
+        for key, setting in settings.items():
+            reads = QUALITIES if key == QUALITY else HIGH
+            assert {raw: setting.decode(raw) for raw in VALID} == reads
+            assert [setting.decode(raw) for raw in ("4", "9", "10")] == [None] * 3
+            assert setting.decode("") == 0
+            for raw in VALID:
+                ctx = WriteContext(**{**_fields(CHILD), "params": {PARAM: raw}})
+                low, high = int(raw) % 5, int(raw) // 5 * 5
+                for value in setting.values:
+                    wanted = (
+                        [0, 8, 9, 10].index(value) + high  # type: ignore[arg-type]
+                        if key == QUALITY
+                        else low + (5 if value == 0 else 0)
+                    )
+                    assert setting.encode(value, ctx).value == wanted, (key, raw, value)
