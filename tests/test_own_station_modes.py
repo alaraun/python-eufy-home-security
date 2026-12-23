@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -9,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from eufy_home_security import station as station_module
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.detection_delivery import DetectionDelivery
 from eufy_home_security.devices.station_config_support import StationFeature
@@ -19,14 +21,22 @@ from eufy_home_security.exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     DeviceTimeoutError,
+    StationUnreachableError,
     UnsupportedError,
 )
-from eufy_home_security.models import GuardMode
+from eufy_home_security.models import SIREN_ACTION_PARAMS, GuardMode
 from eufy_home_security.p2p import session as session_module
-from eufy_home_security.p2p.mode_actions import mode_table_from_params
+from eufy_home_security.p2p.mode_actions import (
+    FIELD_PARAMS,
+    MODE_TABLE_MODES,
+    ModeTable,
+    ModeTableField,
+    mode_table_from_params,
+)
 from eufy_home_security.p2p.params import ParamDump
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.p2p.station_config_codecs import encode_stored_mode_table
+from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station, station_block_aliases, station_channels
 from eufy_home_security.station_config import build_station_config
 from eufy_home_security.testing import SYNTHETIC
@@ -38,6 +48,12 @@ CAM_TYPE = 30
 MODES = {1224: "1", 1225: "5", 1239: "9", 1148: "1"}
 
 type Build = Callable[..., Awaitable[tuple[Station, FakeStation]]]
+
+
+@pytest.fixture(autouse=True)
+def _short_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read that lacks a mode's delays or siren trigger waits this long for them."""
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
 
 
 @pytest.fixture
@@ -248,7 +264,7 @@ async def test_a_mode_the_camera_does_not_report_is_refused(build: Build, mode: 
     station, fake = await build(params={**MODES, 1149: "9", 1150: "9"})
     await station.async_update()
     del fake.params[CAM_TYPE][1149], fake.params[CAM_TYPE][1150]
-    with pytest.raises(UnsupportedError, match=f"stores no {mode} mode table"):
+    with pytest.raises(UnsupportedError, match=f"does not report its {mode} actions"):
         await station.async_set_mode_actions(mode, {CAM_SN: {"notification": True}})
     assert fake.mode_tables_received == []
 
@@ -441,6 +457,326 @@ async def test_a_written_notification_reads_back_everywhere(build: Build) -> Non
     assert home.devices[0].flags == {"record", "notification"}
     report = station.detection_delivery(CAM_SN, mode=GuardMode.HOME)
     assert (report.delivery, report.action) == (DetectionDelivery.SENT, 13)
+
+
+# ── a fresh read that lacks a field of the mode ──────────────────────────────
+
+#: Home's entry delay, exit delay and siren trigger, with a value that is not off.
+HOME_FIELDS = [(1166, "30"), (1171, "45"), (1510, "2")]
+
+
+def _frames(monkeypatch: pytest.MonkeyPatch, fake: FakeStation, *splits: set[int] | None) -> None:
+    """The fake answers a parameter query with one frame per split: the parameters it
+    names, or for None those no other frame names."""
+    named = {p for split in splits if split is not None for p in split}
+
+    def dump(**kwargs: Any) -> None:
+        for split in splits:
+            rows = [
+                {"dev_type": CAM_TYPE, "param_type": p, "param_value": v}
+                for p, v in fake.params[CAM_TYPE].items()
+                if (p not in named if split is None else p in split)
+            ]
+            fake.send_json(FrameType.PARAM_NOTIFY, {"params": rows}, **kwargs)
+
+    monkeypatch.setattr(fake, "send_param_dump", dump)
+
+
+def _cloud_copy(station: Station, params: dict[int, str]) -> None:
+    rows = [{"param_type": p, "param_value": v, "update_time": 1} for p, v in params.items()]
+    raw = {**station.device.raw, "device_sn": station.serial, "params": rows}
+    station.apply_cloud_device(dataclasses.replace(station.device, raw=raw))
+
+
+async def _notify_on(station: Station) -> None:
+    await station.async_set_mode_actions("home", {CAM_SN: {"notification": True}})
+
+
+@pytest.mark.parametrize(("param", "value"), [*HOME_FIELDS, (1166, "on"), (1510, "?")])
+@pytest.mark.parametrize("read_before", [True, False])
+async def test_a_field_only_the_cloud_has_is_not_cleared(
+    build: Build, param: int, value: str, read_before: bool
+) -> None:
+    """Also a value that is no number: it is not known to be off."""
+    station, fake = await build()
+    _cloud_copy(station, {param: value})
+    if read_before:
+        await station.async_update()
+    with pytest.raises(UnsupportedError, match=str(param)):
+        await _notify_on(station)
+    assert fake.mode_tables_received == []
+    await station.async_set_mode_actions("away", {CAM_SN: {"notification": False}})
+    assert fake.mode_tables_received == [_entry(0, 1)]  # another mode's field
+
+
+@pytest.mark.parametrize("raw", ["0", ""])
+async def test_a_field_the_cloud_has_off_does_not_block_the_write(build: Build, raw: str) -> None:
+    station, fake = await build()
+    _cloud_copy(station, dict.fromkeys((1166, 1171, 1510), raw))
+    await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13)]
+
+
+async def test_a_reported_field_wins_over_the_clouds_copy(build: Build) -> None:
+    station, fake = await build(params={**MODES, 1166: "0", 1171: "0", 1510: "0"})
+    _cloud_copy(station, dict(HOME_FIELDS))
+    await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13)]
+
+
+@pytest.mark.parametrize(("param", "value"), HOME_FIELDS)
+async def test_a_field_an_earlier_read_had_is_not_cleared(
+    build: Build, monkeypatch: pytest.MonkeyPatch, param: int, value: str
+) -> None:
+    station, fake = await build(params={**MODES, param: value})
+    await station.async_update()
+    _frames(monkeypatch, fake, set(MODES))
+    fake.param_queries = 0
+    with pytest.raises(UnsupportedError, match=str(param)):
+        await _notify_on(station)
+    assert fake.mode_tables_received == []
+    assert fake.param_queries == station_module.READBACK_ATTEMPTS  # read again, bounded
+
+
+async def test_a_field_that_has_been_seen_off_everywhere_is_written_off(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station, fake = await build(params={**MODES, 1166: "0"})
+    await station.async_update()
+    _frames(monkeypatch, fake, set(MODES))
+    fake.param_queries = 0
+    await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13)]
+    assert fake.param_queries == 2  # one read, one read-back
+
+
+async def test_an_earlier_value_is_not_hidden_by_the_clouds(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """And the other way round: neither copy says which is current."""
+    station, fake = await build(params={**MODES, 1166: "0", 1171: "45"})
+    await station.async_update()
+    _cloud_copy(station, {1166: "30", 1171: "0"})
+    _frames(monkeypatch, fake, set(MODES))
+    with pytest.raises(UnsupportedError, match=r"entry delay \(param 1166\), exit delay") as err:
+        await _notify_on(station)
+    assert "1510" not in str(err.value)
+    assert fake.mode_tables_received == []
+
+
+async def test_a_field_held_under_the_station_block_alone_is_not_cleared(build: Build) -> None:
+    """The camera's block is filed under 255 and its own channel; a value seen under 255
+    only is the camera's too."""
+    station, fake = await build()
+    await station.async_update()
+    station.session._param_state._params[255, 1166] = "30"
+    with pytest.raises(UnsupportedError, match="1166"):
+        await _notify_on(station)
+    assert fake.mode_tables_received == []
+
+
+async def test_the_refusal_says_what_is_missing_and_what_to_do(build: Build) -> None:
+    station, _ = await build()
+    _cloud_copy(station, dict(HOME_FIELDS))
+    with pytest.raises(UnsupportedError) as err:
+        await _notify_on(station)
+    assert str(err.value) == (
+        "the device did not report its home entry delay (param 1166), exit delay (param "
+        "1171), siren trigger (param 1510), which an earlier read or the cloud's copy has "
+        "on; the write would turn it off, so nothing was sent. Try again, or change the "
+        "action in the eufy app"
+    )
+    assert err.value.device_sns == (CAM_SN,)
+
+
+@pytest.mark.parametrize(
+    "splits",
+    [
+        (set(MODES), None),
+        (None, set(MODES)),
+        ({1225}, {1166}, None),
+    ],
+)
+async def test_a_dump_in_several_frames_is_read_whole(
+    build: Build, monkeypatch: pytest.MonkeyPatch, splits: tuple[set[int] | None, ...]
+) -> None:
+    """Any frame of the camera's one block completes a read, so the write waits for the
+    rest: the first read of the station, with no cloud copy. The read-back too."""
+    station, fake = await build(params={**MODES, 1166: "30", 1171: "0", 1510: "0"})
+    _frames(monkeypatch, fake, *splits)
+    await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13, ([0], 30))]
+    assert fake.params[CAM_TYPE][1166] == "30"
+    assert fake.param_queries == 2
+
+
+async def test_a_link_lost_while_the_rest_is_awaited_ends_the_write(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station, fake = await build()
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 5.0)
+    await station.session.async_connect()
+    write = asyncio.create_task(_notify_on(station))
+    async with asyncio.timeout(2):
+        while (255, 1225) not in station.session.params:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        assert not write.done()
+        station.session._teardown("link lost")
+        with pytest.raises(StationUnreachableError):
+            await write
+    assert fake.mode_tables_received == []
+
+
+async def test_a_whole_answer_ends_the_read_at_once(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station, fake = await build(params={**MODES, 1166: "0", 1171: "0", 1510: "0"})
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 5.0)
+    async with asyncio.timeout(2):
+        await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13)]
+    assert station.session._waiters == []
+
+
+async def test_a_siren_trigger_in_a_later_frame_blocks_the_write(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station, fake = await build(params={**MODES, 1510: "2"})
+    _frames(monkeypatch, fake, set(MODES), None)
+    with pytest.raises(UnsupportedError, match="siren accessory"):
+        await _notify_on(station)
+    assert fake.mode_tables_received == []
+
+
+async def test_a_push_of_the_mask_does_not_stand_in_for_the_answer(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The camera reports its mask on its own just before it answers the query."""
+    station, fake = await build(params={**MODES, 1166: "30"})
+    answer = fake.send_param_dump
+
+    def push_first(**kwargs: Any) -> None:
+        rows = [{"dev_type": CAM_TYPE, "param_type": 1225, "param_value": "5"}]
+        fake.send_json(FrameType.PARAM_NOTIFY, {"params": rows}, **kwargs)
+        asyncio.get_running_loop().call_later(0.01, lambda: answer(**kwargs))
+
+    monkeypatch.setattr(fake, "send_param_dump", push_first)
+    await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13, ([0], 30))]
+
+
+async def test_a_whole_second_read_is_written_from(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station, fake = await build(params={**MODES, 1166: "30"})
+    await station.async_update()
+    whole = fake.send_param_dump
+    _frames(monkeypatch, fake, set(MODES))
+    part, answers = fake.send_param_dump, []
+
+    def first_in_part(**kwargs: Any) -> None:
+        answers.append(1)
+        (part if len(answers) == 1 else whole)(**kwargs)
+
+    monkeypatch.setattr(fake, "send_param_dump", first_in_part)
+    await _notify_on(station)
+    assert fake.mode_tables_received == [_entry(1, 13, ([0], 30))]
+
+
+def _read_as(
+    monkeypatch: pytest.MonkeyPatch, station: Station, devices: dict[int, dict[int, str]]
+) -> None:
+    dump = ParamDump()
+    dump.devices = devices
+
+    async def read(**_: object) -> ParamDump:
+        return dump
+
+    monkeypatch.setattr(station.session, "async_get_params", read)
+
+
+@pytest.mark.parametrize("source", ["cloud", "held"])
+async def test_a_paired_devices_missing_field_blocks_the_write(
+    build: Build, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """The table carries every device that reports the mode, so each needs its fields."""
+    rows = [{"param_type": 1166, "param_value": "30"}] if source == "cloud" else []
+    paired = dataclasses.replace(PAIRED, raw={"params": rows})
+    station, fake = await build(subs=(paired,))
+    if source == "held":
+        station.session._param_state._params[3, 1166] = "30"
+    _read_as(monkeypatch, station, {255: {1224: "1"}, 0: {1225: "1"}, 3: {1225: "7"}})
+    with pytest.raises(UnsupportedError, match="1166") as err:
+        await _notify_on(station)
+    assert err.value.device_sns == (paired.device_sn,)
+    assert fake.mode_tables_received == []
+
+
+async def test_the_cameras_own_delay_is_not_taken_for_its_paired_devices(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station, _ = await build(params={**MODES, 1166: "30"}, subs=(PAIRED,))
+    station.session._param_state._params[255, 1166] = "30"
+    _read_as(monkeypatch, station, {255: {1224: "1"}, 0: {1225: "1", 1166: "30"}, 3: {1225: "7"}})
+    sent: list[ModeTable] = []
+
+    async def write(table: ModeTable, **_: object) -> None:
+        sent.append(table)
+
+    monkeypatch.setattr(station.session, "async_set_mode_table", write)
+    await _notify_on(station)
+    assert [(t.actions, t.alarm_delays) for t in sent] == [({0: 9, 3: 7}, {0: 30, 3: 0})]
+
+
+async def test_a_paired_mask_does_not_stand_in_for_the_cameras(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The camera's own mask is missing while its paired device reports one."""
+    station, fake = await build(subs=(PAIRED,))
+    _read_as(monkeypatch, station, {255: {1224: "1"}, 0: {1224: "1"}, 3: {1225: "7"}})
+    with pytest.raises(CommandNotAppliedError, match="refusing to write a whole mask blind"):
+        await _notify_on(station)
+    assert fake.mode_tables_received == []
+
+
+@pytest.mark.parametrize("mode", MODE_TABLE_MODES)
+async def test_every_mode_checks_its_own_fields(build: Build, mode: GuardMode) -> None:
+    fields = (
+        FIELD_PARAMS[ModeTableField.ALARM_DELAY][mode],
+        FIELD_PARAMS[ModeTableField.LEAVING_DELAY][mode],
+        SIREN_ACTION_PARAMS[mode],
+    )
+    masks = {FIELD_PARAMS[ModeTableField.ACTION][m]: "1" for m in MODE_TABLE_MODES}
+    station, fake = await build(params={1224: "1", **masks})
+    _cloud_copy(station, dict.fromkeys(fields, "15"))
+    with pytest.raises(UnsupportedError) as err:
+        await station.async_set_mode_action(mode, "notification", True, device_sn=CAM_SN)
+    assert all(f"param {p})" in str(err.value) for p in fields)
+    assert fake.mode_tables_received == []
+
+
+@pytest.mark.parametrize("raw", ["1", "0"])
+async def test_masks_only_the_cloud_has_are_refused_in_plain_words(build: Build, raw: str) -> None:
+    station, fake = await build(params={1224: "1"})
+    _cloud_copy(station, {1225: raw})
+    await station.async_update()
+    assert station.config_support(StationFeature.MODE_TABLES).support is Support.DECLARED
+    with pytest.raises(UnsupportedError) as err:
+        await _notify_on(station)
+    assert str(err.value) == (
+        "the device does not report its home actions (param 1225) over the local "
+        "connection, only an earlier read or the cloud's copy has them; a write starts from "
+        "the current actions, so nothing was sent. Change them in the eufy app"
+    )
+    assert fake.mode_tables_received == []
+
+
+async def test_a_mode_no_copy_has_is_no_mode_of_the_camera(build: Build) -> None:
+    station, fake = await build()
+    with pytest.raises(UnsupportedError, match="stores no custom_2 mode table"):
+        await station.async_set_mode_actions("custom_2", {CAM_SN: {"notification": True}})
+    assert fake.mode_tables_received == []
 
 
 # ── a camera the app reaches only over WebRTC ────────────────────────────────

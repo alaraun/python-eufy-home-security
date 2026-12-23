@@ -32,6 +32,7 @@ from ..devices.types import DeviceKind, model_for_serial
 from ..events import EventBus, StationConfigChanged
 from ..exceptions import CommandNotAppliedError, ModeInUseError, ProtocolError, UnsupportedError
 from ..models import SIREN_ACTION_PARAMS, STATION_CHANNEL, GuardMode, ValueSource
+from ..p2p._json import json_int
 from ..p2p.mode_actions import (
     CMD_SET_ALL_ACTION,
     FIELD_PARAMS,
@@ -85,6 +86,14 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+
+_CLEARED_FIELDS: Final[tuple[tuple[str, Mapping[GuardMode, int]], ...]] = (
+    ("entry delay", FIELD_PARAMS[ModeTableField.ALARM_DELAY]),
+    ("exit delay", FIELD_PARAMS[ModeTableField.LEAVING_DELAY]),
+    ("siren trigger", SIREN_ACTION_PARAMS),
+)
+"""What a mode table sets beside the actions, with the param per mode: one the fresh read
+lacks goes out as 0."""
 
 MODE_TABLES_LOCK: Final = "mode_tables"
 """The shared parameter group of the per-mode action tables
@@ -538,6 +547,84 @@ class StationConfiguration:
                 device_sn=self._station.serial,
             )
 
+    async def _async_read_for_table(self, mode: GuardMode, wanted: frozenset[int]) -> ParamDump:
+        """The fresh read a write of ``mode``'s table starts from; ``wanted`` are the
+        channels it waits for.
+
+        A station that is no hub reports one block, so any frame of it, a push too,
+        completes those: there the read also waits (bounded) for every param the table
+        sets, and is repeated, ``readback_attempts`` reads in all, while it lacks one
+        that another copy has set (:meth:`_lost_params`)."""
+        session = self._station.session
+        own = None if self._is_hub else own_channel(self._station.device)
+        if own is None:
+            return await session.async_get_params(expect_channels=wanted)
+        action = FIELD_PARAMS[ModeTableField.ACTION][mode]
+        needed = {own: {action, *(params[mode] for _, params in _CLEARED_FIELDS)}}
+        for _ in range(self._station._config_rules().readback_attempts):
+            dump = await session.async_get_params(expect_channels=wanted, expect_params=needed)
+            if not self._lost_params(dump, own, needed[own]):
+                break
+        return dump
+
+    def _copies(self, channel: int, param: int) -> list[str]:
+        """Every value but an empty one that the library has of ``param`` on ``channel``:
+        the held one (an earlier read, a push; the station's own block too for its own
+        channel) and the cloud's."""
+        held = self._station.session.merged_params().devices
+        blocks = [held.get(channel, {})]
+        if channel == own_channel(self._station.device):
+            blocks.append(held.get(STATION_CHANNEL, {}))
+        cloud = self._station._cloud_by_channel().get(channel)
+        if cloud is not None:
+            blocks.append({p.param_id: p.value for p in cloud.cloud_params})
+        return [value for block in blocks if (value := block.get(param))]
+
+    def _lost_params(self, dump: ParamDump, channel: int, params: Iterable[int]) -> set[int]:
+        """Those of ``params`` that ``dump`` lacks on ``channel`` and a copy has as
+        anything but 0 (:meth:`_copies`)."""
+        reported = dump.devices.get(channel, {})
+        return {
+            param
+            for param in params
+            if param not in reported
+            and any(json_int(value) != 0 for value in self._copies(channel, param))
+        }
+
+    def _require_whole_entry(self, dump: ParamDump, channel: int, mode: GuardMode) -> None:
+        """On a station that is no hub: ``UnsupportedError`` when the fresh read ``dump``
+        lacks a delay or the siren trigger of ``mode`` on ``channel`` that another copy has
+        set: the table would turn it off."""
+        if self._is_hub:
+            return
+        lost = self._lost_params(dump, channel, (params[mode] for _, params in _CLEARED_FIELDS))
+        if lost:
+            names = ", ".join(
+                f"{name} (param {params[mode]})"
+                for name, params in _CLEARED_FIELDS
+                if params[mode] in lost
+            )
+            raise UnsupportedError(
+                f"the device did not report its {mode.name.lower()} {names}, which an earlier "
+                "read or the cloud's copy has on; the write would turn it off, so nothing was "
+                "sent. Try again, or change the action in the eufy app",
+                device_sns=self._serials_on((channel,)),
+            )
+
+    def _require_reported_actions(self, mode: GuardMode) -> None:
+        """On a station that is no hub, whose fresh read holds no mask of ``mode``:
+        ``UnsupportedError`` when another copy has one, which a write never starts from."""
+        own = None if self._is_hub else own_channel(self._station.device)
+        param = FIELD_PARAMS[ModeTableField.ACTION][mode]
+        if own is not None and self._copies(own, param):
+            raise UnsupportedError(
+                f"the device does not report its {mode.name.lower()} actions (param {param}) "
+                "over the local connection, only an earlier read or the cloud's copy has them; "
+                "a write starts from the current actions, so nothing was sent. Change them in "
+                "the eufy app",
+                device_sn=self._station.serial,
+            )
+
     async def _config_for_write(
         self, expect_revision: int | None
     ) -> tuple[StationState, StationConfig]:
@@ -691,7 +778,7 @@ class StationConfiguration:
         """
         async with self._shared_lock(MODE_TABLES_LOCK):
             wanted = self._station.channels | targets.keys()
-            dump = await self._station.session.async_get_params(expect_channels=wanted)
+            dump = await self._async_read_for_table(mode, wanted)
             missing = sorted(wanted - dump.devices.keys())
             if missing:
                 raise CommandNotAppliedError(
@@ -719,6 +806,7 @@ class StationConfiguration:
             table = mode_table_from_params(dump.devices, mode)
             stored_param: int | None = None
             if not table.actions:
+                self._require_reported_actions(mode)
                 # The merged state: the fresh dump, else a write of this library's own
                 # that the cloud has not replaced, else the cloud's copy.
                 merged = self._station.state or state
@@ -743,12 +831,13 @@ class StationConfiguration:
                 )
             for channel in new.actions:
                 self._require_no_siren_trigger(dump.devices[channel], mode)
+                self._require_whole_entry(dump, channel, mode)
             new.request("")  # refuses a delay the table cannot carry, before any traffic
             if stored_param is not None:
                 await self._async_write_stored_mode_table(new, stored_param)
                 return table, new
             try:
-                await self._station.session.async_set_mode_table(new)
+                await self._station.session.async_set_mode_table(new, one_block=not self._is_hub)
             except CommandNotAppliedError as err:
                 detail, serials = self._mode_table_mismatch(new)
                 raise CommandNotAppliedError(

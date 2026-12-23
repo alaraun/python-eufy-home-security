@@ -2521,6 +2521,74 @@ async def test_a_paired_camera_keeps_every_flag_name_and_its_write(
     assert home.devices[0].flags == {"record", "camera_siren", "station_alarm"}
 
 
+@pytest.mark.parametrize("parent", ["", "itself"])
+async def test_a_hubs_mode_table_read_and_write_ask_for_channels_only(
+    lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch, parent: str
+) -> None:
+    """The checks of a camera that is its own station do not reach a hub, also one that
+    names itself as its parent: a delay its dump lacks is no reason to wait, read again or
+    refuse, and a missing table keeps its text."""
+    rows = [{"param_type": p, "param_value": "30"} for p in (1166, 1171, 1510, 1149)]
+    if parent:
+        lit_hb2.device = dataclasses.replace(
+            lit_hb2.device, station_sn=lit_hb2.serial, raw={"params": rows}
+        )
+    second = lit_hb2.sub_devices[-1]
+    assert second.device_sn == _EUFYCAM_2C_SN
+    lit_hb2.sub_devices = (dataclasses.replace(second, raw={"params": rows}),)
+    del fake.params[0][1225], fake.params[1][1166], fake.params[1][1171]
+    read, asked = lit_hb2.session.async_get_params, []
+
+    async def recorded(**kwargs: Any) -> ParamDump:
+        asked.append(kwargs)
+        return await read(**kwargs)
+
+    monkeypatch.setattr(lit_hb2.session, "async_get_params", recorded)
+    await lit_hb2.async_set_mode_action("home", "notification", False, device_sn=_EUFYCAM_2C_SN)
+    assert len(asked) == 2  # one read, one read-back
+    assert all(kwargs.get("expect_params") is None for kwargs in asked)
+    assert fake.mode_tables_received[-1]["count_down_alarm"] == {
+        "channel_list": [],
+        "delay_time": 0,
+    }
+    with pytest.raises(UnsupportedError) as err:
+        await lit_hb2.async_set_mode_action("custom_2", "record", True, device_sn=_EUFYCAM_2C_SN)
+    assert str(err.value) == (
+        "the station stores no custom_2 mode table (no device reports param 1149)"
+    )
+    assert len(asked) == 3
+
+
+@pytest.mark.parametrize("code", [None, "T8010X"])
+async def test_a_hub_that_names_itself_as_its_parent_logs_every_flag_name(
+    lit_hb2: Station, code: str | None
+) -> None:
+    """Its paired camera on channel 0 is no camera of its own, also behind a hub whose
+    product code is not on record."""
+    camera = dataclasses.replace(lit_hb2.sub_devices[0], channel=0)
+    lit_hb2.sub_devices = (camera,)
+    lit_hb2.device = dataclasses.replace(
+        lit_hb2.device, station_sn=lit_hb2.serial, raw={"device_new_pn": code}
+    )
+    assert lit_hb2.is_standalone
+    dump = ParamDump()
+    dump.devices = {255: {1224: "1"}, 0: {1225: "7"}}
+    lit_hb2._state(dump)
+    assert lit_hb2.session._param(1225, 0).value("7") == "camera_siren, record, station_alarm"
+
+
+async def test_a_hub_that_names_itself_as_its_parent_has_no_own_device_channel(
+    lit_hb2: Station,
+) -> None:
+    lit_hb2.device = dataclasses.replace(lit_hb2.device, station_sn=lit_hb2.serial)
+    lit_hb2.sub_devices = ()
+    dump = ParamDump()
+    dump.devices = {255: {1224: "1"}}
+    lit_hb2._state(dump)
+    assert lit_hb2.is_standalone
+    assert lit_hb2.session.own_device_channel is None
+
+
 async def test_a_signed_action_the_station_keeps_names_only_the_flag_not_applied(
     lit_hb2: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

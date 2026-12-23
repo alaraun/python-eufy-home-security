@@ -119,6 +119,7 @@ from ..devices.settings import (
 from ..devices.station_config_support import (
     StationFeature,
     adds_off_mode,
+    is_station_model,
     restart_command,
     station_config_models,
 )
@@ -2453,7 +2454,11 @@ class Station:
             {ch: scope_for_kind(d.kind) for ch, d in devices.items() if d.kind is not None}
         )
         self.session.channel_battery_reads.update(reads)
-        self.session.own_device_channel = own_channel(self.device)
+        own = own_channel(self.device)
+        alone = own is not None and cloud_by_channel.get(own) is self.device
+        self.session.own_device_channel = (
+            own if alone and not is_station_model(product_code) else None
+        )
         guard_mode, active_mode = _station_modes(
             dump, setting_params, {pid: c.value for pid, c in self._cloud.items()}
         )
@@ -2760,9 +2765,12 @@ class Station:
         :meth:`~..p2p.mode_actions.ModeTable.with_count_down`.
 
         A camera or doorbell that is its own station (no HomeBase) takes its own serial
-        with ``record`` and ``notification`` only, and no delay. Its other bits are kept as
-        read; a device paired to it, a mode it does not report and a mode with a siren
-        accessory set are refused. Declared: not seen accepted by such a camera.
+        with ``record`` and ``notification`` only, and no delay. Its other bits and the
+        mode's delays are written back as read; a device paired to it, a mode it does not
+        report and a mode with a siren accessory set are refused, and so is a mode whose
+        delay or siren trigger the fresh read lacks while an earlier read or the cloud's
+        copy has it on (the table would turn it off; one no copy has on goes out as 0).
+        Declared: not seen accepted by such a camera.
 
         The whole mode is read fresh once, every change is applied to it with every other
         bit and value kept, the table is sent once (``SET_ALL_ACTION``) and every value
