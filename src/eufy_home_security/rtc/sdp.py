@@ -1,10 +1,11 @@
 """SDP pieces of an RTC call that the signaling carries.
 
 A private CALL (:data:`~.codec.PRIVATE_CALL_KINDS`) carries an ``sdp_info`` the client
-generates: both its SSRCs, its ICE username and password, a content key and IV, and
-whether a data channel is wanted. The device answers the CALL 200 with its own
-``sdp_info`` of the same 86-byte shape (its ICE credentials, content key and IV, and
-SSRCs), not an SDP text offer; :meth:`SdpInfo.decode` reads it. Verified on a HomeBase 3.
+generates: both its SSRCs, its ICE username and password, a content key and IV, whether a
+data channel is wanted and whether the device is to end every media frame with a trailer.
+The device answers the CALL 200 with its own ``sdp_info`` of the same 86-byte shape (its ICE
+credentials, content key and IV, and SSRCs), not an SDP text offer; :meth:`SdpInfo.decode`
+reads it. Verified on a HomeBase 3.
 
 :class:`CompactOffer` / :func:`expand_offer` build a full SDP from a device's compact
 offer (``ice-u``, ``asc``, ...) and the fixed media template. That is the event path,
@@ -59,6 +60,8 @@ ICE_PWD_LEN: Final = 23
 CONTENT_KEY_LEN: Final = 16
 #: Content IV length, in characters.
 CONTENT_IV_LEN: Final = 12
+#: The crypto type of a call whose client names a content key (byte 3).
+CRYPTO_TYPE: Final = 1
 #: Digits of a u32 SSRC.
 _SSRC_DIGITS: Final = 10
 #: Answer lines kept: the ICE credentials and the SSRC attributes.
@@ -150,6 +153,12 @@ class SdpInfo:
     content_key: str
     content_iv: str
     data_channel: bool = False
+    crypto_type: int = CRYPTO_TYPE
+    """The crypto type of the content key (byte 3)."""
+    frame_trailer: bool = True
+    """In the client's own ``sdp_info``: the device is to end every media frame of the call
+    with a trailer (byte 4, 1 when set). The eufy app always asks for it and goes by its own
+    request, not by the answer's byte (declared, eufy app)."""
 
     @classmethod
     def generate(
@@ -176,17 +185,17 @@ class SdpInfo:
     def encode(self) -> bytes:
         """The packed 86-byte structure a private CALL carries (base64).
 
-        Layout: 2 reserved, a data-channel flag, two bytes set to 1, a device-config
-        byte (left 0), ICE ufrag[8], ICE pwd[24], content key[20], content IV[20],
-        then the audio and video SSRCs as little-endian u32.
+        Layout: 2 reserved, a data-channel flag, the crypto type, the frame-trailer flag, a
+        device-config byte (left 0), ICE ufrag[8], ICE pwd[24], content key[20], content
+        IV[20], then the audio and video SSRCs as little-endian u32.
 
         Verified on a HomeBase 3: it answers a kind-6 CALL with its own ``sdp_info`` of
         this shape (content key 16 bytes, content IV 12 bytes).
         """
         buf = bytearray(SDP_INFO_LEN)
         buf[0x02] = 1 if self.data_channel else 0
-        buf[0x03] = 1
-        buf[0x04] = 1
+        buf[0x03] = self.crypto_type
+        buf[0x04] = 1 if self.frame_trailer else 0
         buf[0x06:0x0E] = _slot(self.ice_ufrag, 8)
         buf[0x0E:0x26] = _slot(self.ice_pwd, 24)
         buf[0x26:0x3A] = _slot(self.content_key, 20)
@@ -199,9 +208,10 @@ class SdpInfo:
     @classmethod
     def decode(cls, raw: bytes) -> SdpInfo:
         """The device's answer ``sdp_info`` (the CALL 200 carries the same 86-byte
-        structure): its ICE credentials, content key and IV, both SSRCs, and the
-        data-channel flag from byte 2. Raises :class:`~.exceptions.ProtocolError` on a
-        buffer that is too short.
+        structure): its ICE credentials, content key and IV, both SSRCs, the data-channel
+        flag from byte 2, the crypto type from byte 3 and the frame-trailer flag from byte 4
+        (set only at 1). Raises :class:`~.exceptions.ProtocolError` on a buffer that is too
+        short.
         """
         if len(raw) < SDP_INFO_LEN:
             raise ProtocolError(f"RTC sdp_info is {len(raw)} bytes, need {SDP_INFO_LEN}")
@@ -218,6 +228,8 @@ class SdpInfo:
             content_key=field(0x26, 20),
             content_iv=field(0x3A, 20),
             data_channel=bool(raw[0x02]),
+            crypto_type=raw[0x03],
+            frame_trailer=raw[0x04] == 1,
         )
 
     def __repr__(self) -> str:

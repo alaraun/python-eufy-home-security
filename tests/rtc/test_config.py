@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import random
 import string
@@ -133,7 +134,7 @@ def test_sdp_info_encodes_the_86_byte_layout() -> None:
         content_iv="i" * 12,
         data_channel=True,
     )
-    # reserved(2), data-channel flag + two 1s, device byte, ufrag[8], pwd[24],
+    # reserved(2), data-channel flag, crypto type, trailer flag, device byte, ufrag[8], pwd[24],
     # content key[20], content IV[20], audio SSRC and video SSRC (little-endian u32).
     assert info.encode().hex() == (
         "00000101010041624364450000007070707070707070707070707070707070"
@@ -175,6 +176,26 @@ def test_sdp_info_round_trips_through_encode_decode() -> None:
         data_channel=True,
     )
     assert SdpInfo.decode(info.encode()) == info
+
+
+@pytest.mark.parametrize(
+    ("crypto_type", "frame_trailer"), [(1, True), (0, True), (1, False), (2, False)]
+)
+def test_sdp_info_bytes_3_and_4_are_the_crypto_type_and_the_frame_trailer(
+    crypto_type: int, frame_trailer: bool
+) -> None:
+    info = dataclasses.replace(
+        SdpInfo.generate("k" * 16, "i" * 12), crypto_type=crypto_type, frame_trailer=frame_trailer
+    )
+    raw = info.encode()
+    assert raw[0x02:0x06] == bytes([0, crypto_type, frame_trailer, 0])
+    assert SdpInfo.decode(raw) == info
+
+
+def test_sdp_info_asks_for_the_trailer_only_with_byte_4_at_1() -> None:
+    raw = bytearray(SdpInfo.generate("k" * 16, "i" * 12).encode())
+    raw[0x04] = 2
+    assert SdpInfo.decode(bytes(raw)).frame_trailer is False
 
 
 def test_sdp_info_decode_reads_the_device_answer() -> None:
