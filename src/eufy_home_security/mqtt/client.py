@@ -433,7 +433,7 @@ class EufyMqttClient:
                 )
                 try:
                     async for message in client.messages:
-                        self._dispatch(str(message.topic), message.payload)
+                        self._dispatch(str(message.topic), message.payload, message.retain)
                 finally:
                     subscriber.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -477,10 +477,10 @@ class EufyMqttClient:
                 _LOGGER.debug("MQTT subscription not answered: %s", err)
             await asyncio.sleep(SUBSCRIBE_RETRY_SECONDS)
 
-    def _dispatch(self, topic: str, payload: Any) -> None:
+    def _dispatch(self, topic: str, payload: Any, retained: bool) -> None:
         data = payload if isinstance(payload, bytes) else str(payload or "").encode()
         try:
-            message = parse_message(topic, data)
+            message = parse_message(topic, data, retained=retained)
         except EufySecurityError as err:
             if self._throttle.should_log(("dropped", topic)):
                 _LOGGER.debug("MQTT message dropped (%s): %s", _topic_device(topic), err)

@@ -276,14 +276,15 @@ class FakeMqttBroker:
         async with asyncio.timeout(timeout), self._changed:
             await self._changed.wait_for(predicate)
 
-    async def send(self, topic: str, payload: bytes, *, qos: int = 0) -> int:
-        """PUBLISH ``payload`` to every client subscribed to ``topic``; returns how many."""
+    async def send(self, topic: str, payload: bytes, *, qos: int = 0, retain: bool = False) -> int:
+        """PUBLISH ``payload`` to every client subscribed to ``topic``, ``retain`` as a message
+        kept from earlier; returns how many."""
         sent = 0
         for connection in list(self._connections):
             if topic not in connection.topics:
                 continue
             variable = _string(topic)
-            flags = qos << 1
+            flags = qos << 1 | retain
             if qos:
                 connection.packet_id = connection.packet_id % 0xFFFF + 1
                 variable += struct.pack(">H", connection.packet_id)
