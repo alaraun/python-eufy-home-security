@@ -1027,6 +1027,16 @@ def test_the_devices_listing_shows_the_battery_level_of_a_lock() -> None:
     assert header.split()[-1] == "BATTERY"
     assert door.split()[-1] == "62%"
     assert front.split()[-1] == "eu"
+    text = render.render_devices(
+        devices,
+        show_serials=False,
+        batteries={devices[0].device_sn: 62},
+        online={devices[0].device_sn: "no (3)"},
+    )
+    header, door, front = text.splitlines()
+    assert header.split()[-2:] == ["BATTERY", "ONLINE"]
+    assert door.split()[-3:] == ["62%", "no", "(3)"]
+    assert front.split()[-1] == "eu"
 
 
 def test_alarm_delay_changed_renders_and_serialises() -> None:

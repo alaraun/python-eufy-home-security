@@ -56,13 +56,13 @@ class StubCloud:
     invites: ClassVar[list[CloudInvite]] = []
     accepted: ClassVar[list[tuple[CloudInvite, str | None]]] = []
     paired: ClassVar[list[CloudDevice]] = []
+    device_list_source: ClassVar[str] = "fetched"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.user_name = "user"
         self.logins: list[dict[str, Any]] = []
         self.scanned_codes: list[list[str]] = []
         self.session_replaced = StubCloud.replaced
-        self.device_list_source = "fetched"
         self.login_country: str | None = None
         StubCloud.emails.append(args[2])
 
@@ -538,6 +538,7 @@ async def test_devices_lists_a_locks_battery_level(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """And whether that list has it online, when it was fetched just now."""
     serial = "T85D0P2000000001"
     params = [{"param_type": 6001, "param_value": "62"}]
     record = {"device_sn": serial, "parent_sn": serial, "device_type": 202, "params": params}
@@ -549,6 +550,25 @@ async def test_devices_lists_a_locks_battery_level(
     monkeypatch.setattr(StubCloud, "async_get_devices", devices)
     assert await run(["devices"], tmp_path) == 0
     assert capsys.readouterr().out.splitlines()[-1].split()[-1] == "62%"
+    for source, statuses, shown in (
+        ("fetched", {1140: "1"}, ["62%", "yes"]),
+        ("fetched", {1140: "0"}, ["62%", "no"]),
+        ("fetched", {1140: "0", 1131: "3"}, ["no", "(3)"]),
+        ("fallback", {1140: "1"}, ["eu", "62%"]),  # an earlier list
+    ):
+        monkeypatch.setattr(StubCloud, "device_list_source", source)
+        listed = [{"param_type": k, "param_value": v} for k, v in statuses.items()]
+        camera = {"device_sn": "T8170P2000000001", "parent_sn": "T8170P2000000001"}
+        assert not commands._locks_online(
+            [CloudDevice.from_api(camera | {"params": [{"param_type": 1140, "param_value": "1"}]})]
+        )
+        lock = CloudDevice.from_api(
+            record
+            | {"device_name": "Door", "device_new_pn": "T85D0", "cloud_region": "eu"}
+            | {"params": params + listed}
+        )
+        assert await run(["devices"], tmp_path) == 0
+        assert capsys.readouterr().out.splitlines()[-1].split()[-2:] == shown
 
 
 async def test_invites_lists_then_accepts_one_asking_for_its_code(

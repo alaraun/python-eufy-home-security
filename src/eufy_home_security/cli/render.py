@@ -125,9 +125,11 @@ def render_devices(
     *,
     show_serials: bool,
     batteries: Mapping[str, int] = MappingProxyType({}),
+    online: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     """The account's devices under their stations. ``batteries`` gives the level of each lock
-    the list names one for; without any the table has no such column."""
+    the list names one for, ``online`` whether the list has it online; without any the table
+    has no such column."""
     if not devices:
         return "The account has no devices."
     stations = [d for d in devices if d.is_station]
@@ -154,6 +156,7 @@ def render_devices(
             str(model.evidence.support) if model else "unknown",
             device.region or "",
             *battery(device),
+            *((online.get(device.device_sn, ""),) if online else ()),
         )
 
     def battery(device: CloudDevice) -> tuple[str, ...]:
@@ -161,7 +164,8 @@ def render_devices(
         return () if not batteries else ("",) if level is None else (f"{level}%",)
 
     header = ("NAME", "CHANNEL", "SERIAL", "MODEL", "KIND", "SUPPORT", "REGION")
-    rows: list[tuple[str, ...]] = [(*header, "BATTERY") if batteries else header]
+    columns = (*(("BATTERY",) if batteries else ()), *(("ONLINE",) if online else ()))
+    rows: list[tuple[str, ...]] = [(*header, *columns)]
     for station in stations:
         rows.append(row(station, ""))
         rows.extend(row(child, "└ ") for child in children.get(station.device_sn, []))
