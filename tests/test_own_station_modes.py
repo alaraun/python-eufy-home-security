@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -128,3 +129,17 @@ async def test_a_log_line_names_no_paired_flag_for_the_own_entry(build: Build) -
     station, _ = await build()
     await station.async_update()
     assert station.session._param(1225, 0).value("5") == "record (+0x4)"
+
+
+async def test_the_fake_files_a_mode_table_in_its_one_block(build: Build) -> None:
+    """A device that is its own station labels everything it reports with its type."""
+    station, fake = await build()
+    await station.async_update()
+    body = {
+        "account_id": SYNTHETIC.account_id,
+        "mode_id": 1,
+        "devices": [{"device_channel": 0, "action": 13}],
+    }
+    await station.session.async_send_json_frame(1255, lambda _account: json.dumps(body).encode())
+    assert fake.params.keys() == {CAM_TYPE}
+    assert {p: fake.params[CAM_TYPE][p] for p in (1225, 1239)} == {1225: "13", 1239: "9"}
