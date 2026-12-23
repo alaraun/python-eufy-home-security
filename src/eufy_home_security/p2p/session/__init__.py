@@ -1035,6 +1035,12 @@ class StationSession:
         None when the key is not held."""
         return self._param_state.param_time(key)
 
+    def dump_has_carried(self, channel: int, param_id: int) -> bool:
+        """Whether a parameter dump of this session, over all its links, has carried
+        ``param_id`` for ``channel``, whatever replaced the value since; forgotten when a
+        full read shows the device gone."""
+        return self._param_state.dump_has_carried((channel, param_id))
+
     @property
     def expect_channels(self) -> frozenset[int]:
         """The paired sub-devices' channels every read without its own list waits for."""

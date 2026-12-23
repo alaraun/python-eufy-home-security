@@ -468,12 +468,17 @@ in the eufy app. When the fresh read does not report the device at all, it raise
 `Setting.encode` without them starts from the default zone, or from the number 0.
 
 A `$split` write is stricter, since what it would overwrite is another setting: a fresh
-read that lacks a value known from an earlier read or the cloud is repeated, then refused,
-and so is a stored value that does not hold the two parts; nothing is sent when the part is
-already as asked. After the write the number is read back until the device reports it as
-written, `CommandNotAppliedError` (naming this setting's part of what it holds) when it
-never does. No value is filed before that, so all settings of the number change together,
-to what the device holds.
+read that lacks a number an earlier dump carried is repeated, then refused, and so is a
+number that does not hold the two parts; nothing is sent when the part is already as
+asked. After the write the number is read back until the device reports it as written, for
+up to 5 s; then `CommandNotAppliedError` says that the station accepted the change and
+names this setting's part of what the device holds. No value is filed before that, so all
+settings of the number change together, to what the device holds.
+
+Where no dump ever carried the number, the write starts from the last known one: the
+cloud's copy, a notify or the library's own last write, and 0 when there is none. That
+number may be old, so the write is always sent; the station's result confirms it, and the
+new number is filed as for every other setting, for all settings of the number at once.
 
 `Station.async_set_setting` and `Station.async_set_flag` run writes of one parameter on
 one device one after the other (from the fresh read to the reply, or to the read-back), so

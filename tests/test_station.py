@@ -523,8 +523,18 @@ async def test_a_split_write_changes_its_own_part_of_the_value_the_device_holds_
     }
 
 
-async def test_a_split_write_on_a_doorbell_that_is_its_own_station(fake: FakeStation) -> None:
-    """Its one block is read under its own channel, which the write names too."""
+def _cloud_1705(value: object, updated_at: float | None = None) -> dict[str, Any]:
+    """A device-list entry's ``raw`` whose parameter copy holds 1705."""
+    row = {"param_type": 1705, "param_value": value}
+    return {"params": [row if updated_at is None else {**row, "update_time": updated_at}]}
+
+
+@contextlib.asynccontextmanager
+async def _own_doorbell(
+    fake: FakeStation, params: dict[int, str], raw: dict[str, Any] | None = None
+) -> AsyncIterator[Station]:
+    """A T8213 that is its own station, its one block (``params``) labelled with its device
+    type; ``raw``: its device-list entry, applied after a first read."""
     serial, label = "T8213P2000054321", 93
     device = CloudDevice(
         device_sn=serial,
@@ -533,13 +543,11 @@ async def test_a_split_write_on_a_doorbell_that_is_its_own_station(fake: FakeSta
         p2p_did=SYNTHETIC.did,
         station_sn=serial,
         channel=0,
+        raw=raw or {},
     )
     fake.serial, fake.static_key = serial, static_key(serial, fake.did)
-    fake.params = {label: {1224: "1", 1705: "6"}}
+    fake.params = {label: {1224: "1", **params}}
     fake.apply_settings = False
-    fake.scalar_prelude = lambda _cmd, _channel: fake.params[label].update(
-        {1705: str(fake.ecb_received[-1][2])}
-    )
 
     async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
         return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
@@ -554,13 +562,173 @@ async def test_a_split_write_on_a_doorbell_that_is_its_own_station(fake: FakeSta
     )
     station = Station(device, session)
     try:
-        await station.async_set_setting(_QUALITY, 10)
-        assert _ecb_1705(fake) == [(0, 8)]
-        state = station.state
-        assert state is not None
-        assert (state.setting(_QUALITY), state.setting(_ENCODING)) == (10, 0)
+        if raw is not None:
+            await station.async_update()
+            station.apply_cloud_device(device)
+        yield station
     finally:
         await station.async_close()
+
+
+def _split_state(station: Station) -> tuple[Any, Any, Any]:
+    """The settings of 1705 as the state of an own-station doorbell shows them."""
+    state = station.state
+    assert state is not None
+    return state.setting(_QUALITY), state.setting(_ENCODING), state.setting(_DISPLAYS)
+
+
+async def test_a_split_write_on_a_doorbell_that_is_its_own_station(fake: FakeStation) -> None:
+    """Its one block is read under its own channel, which the write names too."""
+    async with _own_doorbell(fake, {1705: "6"}) as station:
+        fake.scalar_prelude = lambda _cmd, _channel: fake.params[93].update(
+            {1705: str(fake.ecb_received[-1][2])}
+        )
+        await station.async_set_setting(_QUALITY, 10)
+        assert _ecb_1705(fake) == [(0, 8)]
+        assert _split_state(station) == (10, 0, 0)
+
+
+@pytest.mark.usefixtures("short_param_settle")
+@pytest.mark.parametrize("stored", [None, "7"])
+async def test_a_split_write_waits_for_the_number_in_a_later_frame(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, stored: str | None
+) -> None:
+    """An own-station doorbell's dump in two frames, the number in the second, a moment
+    after the first: the write and the read-back take it, not the cloud's older copy."""
+    async with _own_doorbell(fake, {}, _cloud_1705("1", 1.0)) as station:
+        fake.scalar_prelude = lambda _cmd, _channel: fake.params[93].update(
+            {1705: str(fake.ecb_received[-1][2])}
+        )
+        if stored is not None:
+            fake.params[93][1705] = stored
+
+        def dump(**kwargs: Any) -> None:
+            for param, delay in ((1224, 0.0), (1705, 0.05)):
+                rows = [
+                    {"dev_type": 93, "param_type": p, "param_value": v}
+                    for p, v in fake.params[93].items()
+                    if p == param
+                ]
+                send = functools.partial(
+                    fake.send_json, FrameType.PARAM_NOTIFY, {"params": rows}, **kwargs
+                )
+                asyncio.get_running_loop().call_later(delay, send)
+
+        monkeypatch.setattr(fake, "send_param_dump", dump)
+        await station.async_set_setting(_QUALITY, 10)
+        assert _ecb_1705(fake) == [(0, 3 if stored is None else 8)]
+        assert _split_state(station)[:2] == ((10, 1) if stored is None else (10, 0))
+
+
+# ── a doorbell whose dump never carries the number ──
+
+
+@pytest.mark.usefixtures("short_param_settle")
+@pytest.mark.parametrize("cloud", ["6", None])
+async def test_a_split_write_on_a_doorbell_whose_dump_lacks_the_number(
+    fake: FakeStation, cloud: str | None
+) -> None:
+    """It starts from the last known value, the cloud's copy, then this library's own write;
+    nobody's counts as 0. The station's result confirms it and every setting follows."""
+    raw = {} if cloud is None else _cloud_1705(cloud)
+    async with _own_doorbell(fake, {}, raw) as station:
+        high = 0 if cloud is None else 5
+        assert await station.async_set_setting(_QUALITY, 9) is CommandOutcome.APPLIED
+        assert _split_state(station) == (9, 0 if high else 1, 0 if high else 1)
+        flipped = 1 if high else 0
+        assert await station.async_set_setting(_ENCODING, flipped) is CommandOutcome.APPLIED
+        assert _ecb_1705(fake) == [(0, 2 + high), (0, 7 - high)]
+        assert _split_state(station) == (9, flipped, flipped)
+
+
+async def test_a_split_write_on_a_paired_doorbell_starts_from_the_clouds_number(
+    fake: FakeStation,
+) -> None:
+    """The known value may be old, so the write is sent also when it is as asked."""
+    camera = dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN, raw=_cloud_1705("6"))
+    station = await _child_station(fake, camera)
+    try:
+        fake.apply_settings = False
+        await station.async_set_setting(_QUALITY, 8, device_sn=_T8213_SN)
+        await station.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+        assert _ecb_1705(fake) == [(1, 6), (1, 7)]
+        assert _cached(station, 1, 1705) == "7"
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("short_param_settle")
+@pytest.mark.parametrize(
+    ("refreshed", "age", "sent"),
+    [
+        ("6", None, 2),  # the same undated copy again
+        ("6", -60.0, 2),  # the value from before the write, dated before it
+        ("8", 60.0, 3),  # changed in the eufy app after the write
+    ],
+)
+async def test_a_split_write_after_a_device_list_refresh(
+    fake: FakeStation, refreshed: str, age: float | None, sent: int
+) -> None:
+    """The cloud's copy replaces this library's own write only when it changed after it, as
+    for every setting: the next write starts from what the state shows."""
+    async with _own_doorbell(fake, {}, _cloud_1705("6")) as station:
+        await station.async_set_setting(_QUALITY, 9)
+        raw = _cloud_1705(refreshed, None if age is None else time.time() + age)
+        station.apply_cloud_device(dataclasses.replace(station.device, raw=raw))
+        assert _split_state(station)[0] == {2: 9, 3: 10}[sent]
+        await station.async_set_setting(_ENCODING, 1)
+        assert _ecb_1705(fake) == [(0, 7), (0, sent)]
+
+
+@pytest.mark.usefixtures("short_param_settle")
+async def test_a_split_write_takes_a_device_list_that_arrives_during_its_read(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _own_doorbell(fake, {}, _cloud_1705("6")) as station:
+        read = station.session.async_get_params
+
+        async def refreshed(**kwargs: Any) -> Any:
+            dump = await read(**kwargs)
+            station.apply_cloud_device(dataclasses.replace(station.device, raw=_cloud_1705("3")))
+            return dump
+
+        monkeypatch.setattr(station.session, "async_get_params", refreshed)
+        await station.async_set_setting(_ENCODING, 0)
+        assert _ecb_1705(fake) == [(0, 8)]
+
+
+async def test_a_split_write_starts_from_a_notified_number(fake: FakeStation) -> None:
+    """The doorbell's own report between dumps is newer than the cloud's copy."""
+    camera = dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN, raw=_cloud_1705("1"))
+    station = await _child_station(fake, camera)
+    try:
+        fake.apply_settings = False
+        station.session.apply_reported_params(1, {1705: "7"})
+        await station.async_set_setting(_QUALITY, 10, device_sn=_T8213_SN)
+        assert _ecb_1705(fake) == [(1, 8)]
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.usefixtures("short_param_settle")
+@pytest.mark.parametrize("cloud", ["4", "9", "06", "", "x", -1])
+async def test_a_split_write_over_a_cloud_value_without_the_two_parts_is_refused(
+    fake: FakeStation, cloud: object
+) -> None:
+    async with _own_doorbell(fake, {}, _cloud_1705(cloud)) as station:
+        with pytest.raises(CommandNotAppliedError, match="not a number of the two") as err:
+            await station.async_set_setting(_QUALITY, 9)
+        assert (err.value.command, _ecb_1705(fake)) == (1705, [])
+
+
+@pytest.mark.usefixtures("short_param_settle")
+async def test_a_refused_split_write_keeps_the_known_number(fake: FakeStation) -> None:
+    async with _own_doorbell(fake, {}, _cloud_1705("6")) as station:
+        fake.refused_scalars = {1705: -1}
+        with pytest.raises(CommandRejectedError):
+            await station.async_set_setting(_QUALITY, 9)
+        assert _ecb_1705(fake) == [(0, 7)]
+        assert _split_state(station) == (8, 0, 0)
 
 
 async def test_a_split_write_of_the_part_in_effect_sends_nothing(
@@ -581,25 +749,42 @@ async def test_a_split_write_into_a_value_without_the_two_parts_is_refused(
     assert (err.value.command, _ecb_1705(fake)) == (1705, [])
 
 
-@pytest.mark.parametrize("held", ["device", "parameter", "cloud"])
+@pytest.mark.usefixtures("short_param_settle")
+@pytest.mark.parametrize("held", ["device", "parameter", "notified", "reconnected", "returned"])
 async def test_a_split_write_is_refused_when_the_fresh_read_is_incomplete(
-    fake: FakeStation, held: str
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, held: str
 ) -> None:
-    """The fresh read lacks the device, or a value known from an earlier read or the
-    cloud's copy: nothing is sent, so a value the read missed is not overwritten as 0."""
-    raw = {"params": [{"param_type": 1705, "param_value": "6"}]} if held == "cloud" else {}
-    camera = dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN, raw=raw)
+    """The fresh read lacks the device, or the number an earlier dump carried (also when a
+    notify replaced it since, the link was lost, or the first read lacked the device):
+    nothing is sent, whatever other copy there is."""
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.05)
+    camera = dataclasses.replace(CAMERA_CH1, device_sn=_T8213_SN, raw=_cloud_1705("1"))
     station = await _child_station(fake, camera)
     try:
-        if held != "cloud":
+        if held != "device":
             fake.params[1][1705] = "6"
             await station.async_update()
             del fake.params[1][1705]
         if held == "device":
             del fake.params[1]
+        elif held == "notified":
+            station.session.apply_reported_params(1, {1705: "7"})
+        elif held == "reconnected":
+            station.session._teardown("link lost")
+        elif held == "returned":
+            block, read = fake.params.pop(1), station.session.async_get_params
+
+            async def back_after_one(**kwargs: Any) -> Any:
+                dump = await read(**kwargs)
+                fake.params[1] = block
+                return dump
+
+            monkeypatch.setattr(station.session, "async_get_params", back_after_one)
+        fake.param_queries = 0
         with pytest.raises(CommandNotAppliedError, match="does not report") as err:
             await station.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
         assert (err.value.command, _ecb_1705(fake)) == (1705, [])
+        assert fake.param_queries == station_mod.READBACK_ATTEMPTS
     finally:
         await station.async_close()
 
@@ -626,8 +811,9 @@ async def test_a_split_write_reads_again_when_the_first_read_is_incomplete(
 
 
 async def test_a_split_write_sends_nothing_when_the_fresh_read_fails(
-    paired_t8213: Station, fake: FakeStation
+    paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(session_module, "PARAM_QUERY_TIMEOUT", 0.3)
     fake.answer_params = False
     with pytest.raises(DeviceTimeoutError):
         await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
@@ -640,6 +826,7 @@ async def test_a_split_write_sends_nothing_when_the_fresh_read_fails(
         (None, r"holds '6' \(High\), not '1' \(Low\)"),  # the write did not land
         ("0", r"holds '0' \(Low\), not '1' \(Low\)"),  # own part right, the other one moved
         ("4", r"holds '4' \(unknown\), not '1' \(Low\)"),
+        ("", r"is not reported, not '1' \(Low\)"),
     ],
 )
 async def test_a_split_write_is_confirmed_by_the_whole_value(
@@ -649,8 +836,10 @@ async def test_a_split_write_is_confirmed_by_the_whole_value(
     after: str | None,
     text: str,
 ) -> None:
-    """The error names this setting's part of the value read back; the state shows what the
-    device holds, never the value that was not confirmed."""
+    """The error says the station accepted the change and names this setting's part of the
+    value read back; the state shows what the device holds, never the unconfirmed value."""
+    monkeypatch.setattr(station_mod, "SPLIT_READBACK_WINDOW", 0.2)
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.05)
     fake.apply_settings = False
     fake.params[1][1705] = "6"
     await paired_t8213.async_update()
@@ -658,10 +847,13 @@ async def test_a_split_write_is_confirmed_by_the_whole_value(
 
     async def sending(*args: Any, **kwargs: Any) -> None:
         await send(*args, **kwargs)
-        if after is not None:
+        if after:
             fake.params[1][1705] = after
+        elif after == "":
+            del fake.params[1][1705]
 
     monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", sending)
+    text = "the station accepted the change, but parameter 1705 on channel 1 " + text
     with pytest.raises(CommandNotAppliedError, match=text) as err:
         await paired_t8213.async_set_setting(_ENCODING, 1, device_sn=_T8213_SN)
     assert (err.value.command, _ecb_1705(fake)) == (1705, [(1, 1)])
@@ -693,6 +885,66 @@ async def test_a_split_write_that_takes_a_moment_is_confirmed(
     assert (outcome, polls) == (CommandOutcome.APPLIED, 3)
     changes = [e for e in shown if isinstance(e, ParamChanged) and e.param_id == 1705]
     assert [(e.old, e.new) for e in changes] == [("6", "1")]
+
+
+async def test_a_split_write_that_lands_after_seconds_is_confirmed(
+    paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the real waits: the doorbell shows the value 3.2 s after the station's result."""
+    fake.apply_settings = False
+    fake.params[1][1705] = "6"
+    await paired_t8213.async_update()
+    loop = asyncio.get_running_loop()
+    send = paired_t8213.session.async_send_ecb_scalar
+
+    async def sending(*args: Any, **kwargs: Any) -> None:
+        await send(*args, **kwargs)
+        loop.call_later(3.2, fake.params[1].update, {1705: "7"})
+
+    monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", sending)
+    started = loop.time()
+    outcome = await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    assert outcome is CommandOutcome.APPLIED
+    assert loop.time() - started < 3.2 + 2 * station_mod.READBACK_DELAY
+    assert _cached(paired_t8213, 1, 1705) == "7"
+
+
+async def test_a_split_write_looks_again_after_a_read_that_outlasts_its_window(
+    paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last read is one that started after the window."""
+    monkeypatch.setattr(station_mod, "SPLIT_READBACK_WINDOW", 0.3)
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.05)
+    fake.apply_settings = False
+    fake.params[1][1705] = "6"
+    read, reads = paired_t8213.session.async_get_params, 0
+
+    async def slow(**kwargs: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        dump = await read(**kwargs)
+        if reads == 2:  # the first read-back
+            await asyncio.sleep(0.4)
+            fake.params[1][1705] = "7"
+        return dump
+
+    monkeypatch.setattr(paired_t8213.session, "async_get_params", slow)
+    outcome = await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    assert (outcome, reads) == (CommandOutcome.APPLIED, 3)
+
+
+async def test_a_split_write_stops_looking_after_its_window(
+    paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(station_mod, "SPLIT_READBACK_WINDOW", 0.3)
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.2)
+    fake.apply_settings = False
+    fake.params[1][1705] = "6"
+    fake.param_queries = 0
+    with pytest.raises(CommandNotAppliedError):
+        await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    # the fresh read, then at 0, 0.2 and 0.4 s (one fewer when a read is slow)
+    assert 1 + 2 <= fake.param_queries <= 1 + 3
 
 
 @pytest.mark.parametrize("order", [(_QUALITY, _ENCODING), (_ENCODING, _QUALITY)])
