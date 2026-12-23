@@ -191,7 +191,7 @@ renders but does not name. Only sub-device blocks carry it — the station's doe
 because a dump is itself proof the station answered."""
 PARAM_HUB_STATUS = 1140
 """A station's own online status as the cloud reports it (``device_status`` on a station; cloud
-only, never in a P2P block, and without an update time). The client reports a station's
+only, never in a P2P block; its update time can be 0). The client reports a station's
 reachability as its session state (:attr:`Station.connected`, ``ConnectionChanged``) instead; a
 lock it holds no session to reads this one (``EufySecurity.device_online``)."""
 PARAM_OUTDOOR_MODE = 6271

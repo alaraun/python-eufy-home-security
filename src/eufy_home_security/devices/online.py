@@ -1,7 +1,7 @@
 """Whether eufy lists a device as online, by the eufy app's rule (declared, eufy app).
 
 Read from device-list records, never from a station's merged parameters: the cloud's own status
-(:data:`~..models.PARAM_HUB_STATUS`) carries no update time, which those are ordered by.
+(:data:`~..models.PARAM_HUB_STATUS`) can have an update time of 0, and those are ordered by it.
 See docs/protocol/cloud.md § Online status.
 """
 
@@ -38,7 +38,7 @@ class OnlineSource(StrEnum):
     CLOUD = "cloud"
     """The status in a device list fetched in this run."""
     MQTT = "mqtt"
-    """A message the device sent over the MQTT broker."""
+    """A message the device sent over the MQTT broker (:data:`~..mqtt.locks.SIGNS_OF_LIFE`)."""
     PUSH = "push"
     """A cloud push the device caused."""
     SESSION = "session"

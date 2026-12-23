@@ -513,8 +513,8 @@ class FakeCloud:
     ) -> None:
         """List ``serial`` (a station or a device) with these online statuses from the next
         device-list fetch on: ``hub_status`` its status as its own station (param 1140),
-        ``device_status`` the one its station reports for it (param 1131), each without an
-        update time as the cloud lists its own; None lists none. ``"1"`` is online, any other
+        ``device_status`` the one its station reports for it (param 1131), each with update
+        time 0, as the cloud can list its own; None lists none. ``"1"`` is online, any other
         value offline. Its other parameters stay. Raises ``KeyError`` for an unlisted serial."""
         entry = next((d for d in self.devices if d.get("device_sn") == serial), None)
         if entry is None:

@@ -437,6 +437,10 @@ them", including devices the library does not serve:
   app's included).
 - `offline_confirmed` and `offline_fetches`: how often in this run a second list confirmed a
   lock offline, and how many fetches beyond the regular ones the online readings took.
+  `offline_ended_by_lock`: how often a lock that read offline was then heard itself (a
+  message, a push it caused, a session). A real outage counts there once when the lock is
+  back; many of them, about as many as `offline_confirmed`, mean that eufy lists a working
+  lock as offline.
 - `ciphers`: per station owner (`"own"`, `"owner 1"` …), the whole cipher table read in
   one `get_ciphers` request: per cipher id whether the ECC key and the RSA key are
   usable, the RSA key's letter case and size, which stations named it, and
@@ -2392,11 +2396,15 @@ reached on demand. It gives an `OnlineReading(online, source, observed_at, code)
   lock was not heard since. `code` is the reason its own status names (a value above 1 the app
   gives no text for; show it as an attribute at most).
 - `online` True: the newest list has it online (`source` `cloud`), or the lock itself was
-  heard after that list was asked for: a message over the broker (`mqtt`), a push it caused
-  (`push`) or a session with it (`session`). That reads online at once and needs no second
-  list.
-- None: nothing tells. That is so until the first list fetched in this run (the cached list is
-  not read for it), when the list names no status, for a lock in outdoor mode, and for every
+  heard after that list was asked for: a message over the broker (`mqtt`;
+  [which ones](../protocol/mqtt.md#lock-commands)), a push it caused (`push`) or a session
+  with it (`session`): a lock on its own that answered the handshake, whether a command, a
+  live view, a setting write or a parameter read connected it, also where no
+  `ConnectionChanged` comes. That reads online at once and needs no second list, and a list
+  fetched while the link is up does not call the lock offline.
+- None: nothing tells. That is so until the first list fetched in this run or the lock is
+  heard (the cached list is not read for it, and a client opened again after `async_close()`
+  starts anew), when the list names no status, for a lock in outdoor mode, and for every
   device outside those three cases: a paired device's or camera's reachability is
   `SubDeviceState.online`, a station's `station.connected`. Treat None as available.
 
@@ -2427,7 +2435,8 @@ The reading costs no request while every such lock is online. Beyond the refresh
 `cloud_state_refresh` seconds the client fetches the list once 60 s after a first offline
 status, every 15 minutes while a lock reads offline (for 6 hours per outage), and once on a
 push that calls such a lock offline (event 516, at most one fetch per 10 minutes). Each of
-these starts the regular interval again, one timer serves every lock of the client, and such a
+these that brings a list starts the regular interval again; one that fails or is left out
+leaves the regular refresh at its time. One timer serves every lock of the client, and such a
 fetch is left out while no usable session is held or a hold-off runs (a session the cloud
 ended early is renewed once, as by the regular refresh). So a day with one long outage has 25
 extra fetches (42 in all instead of 24), each two requests plus one per house and login
