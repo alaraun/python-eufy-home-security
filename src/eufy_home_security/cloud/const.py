@@ -269,6 +269,15 @@ KEY_REFRESH_SLOW_RETRY: Final = 24 * 3600.0
 #: Home Assistant's Reolink integration wakes a battery camera at most every 6 h and
 #: otherwise updates when the camera wakes on its own, at most hourly.
 CLOUD_STATE_REFRESH: Final = 3600.0
+#: After a device list first gives a lock as offline, the seconds until the one fetch that
+#: confirms it; only an offline status repeated from then on makes the lock read offline.
+OFFLINE_CONFIRM_SECONDS: Final = 60.0
+#: Seconds between device-list fetches while a lock reads offline, for at most
+#: :data:`OFFLINE_REFRESH_WINDOW` seconds per outage; then :data:`CLOUD_STATE_REFRESH` again.
+OFFLINE_REFRESH_SECONDS: Final = 900.0
+OFFLINE_REFRESH_WINDOW: Final = 6 * 3600.0
+#: At most one device-list fetch per this many seconds for the pushes that call a lock offline.
+OFFLINE_PUSH_REFRESH_SECONDS: Final = 600.0
 #: Reuse a cached DSK while at least this many seconds remain before it expires; a
 #: wake close to the edge fetches a fresh one so the key is still valid on arrival.
 DSK_REFRESH_MARGIN: Final = 300.0

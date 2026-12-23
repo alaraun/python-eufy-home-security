@@ -212,6 +212,9 @@ class StubCloud:
         self.scanned_codes: list[list[str]] = []
         self.device_list_source: DeviceListSource | None = "fetched"
 
+    def refused_regions(self) -> list[str]:
+        return []
+
     async def async_login(self, **kwargs: Any) -> None:
         self.logins.append(kwargs)
 

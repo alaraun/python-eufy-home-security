@@ -104,7 +104,9 @@ class MqttLocks:
     a command names), read at each command and report. ``states`` gives the merged state
     of a lock (:class:`~..station.locks.LockStates`: its station's, or the client's for a
     lock no station serves; None for none) and ``devices`` its device-list entry: each
-    status report goes into that state, and a command reads and waits on it. Call
+    status report goes into that state, and a command reads and waits on it. ``heard`` is
+    told the serial of each lock message as it arrives, readable or not (one the broker
+    kept from earlier apart): the lock is up. Call
     :meth:`close` to stop listening.
     """
 
@@ -115,12 +117,14 @@ class MqttLocks:
         user: LockAccount,
         states: Callable[[str], LockStates | None],
         devices: Callable[[str], CloudDevice | None],
+        heard: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._account = account
         self._user = user
         self._states_of = states
         self._device_of = devices
+        self._heard = heard
         self._clock = clock
         self._sequences = LockSequences(clock=clock)
         self._states: dict[str, asyncio.Future[LockState]] = {}
@@ -148,6 +152,8 @@ class MqttLocks:
         device = self._device_of(serial)
         states = self._states_of(serial)
         owner = None if device is None else self._key_user(device)
+        if self._heard is not None and not message.retained:
+            self._heard(serial)
         if owner is None or states is None:
             return
         try:

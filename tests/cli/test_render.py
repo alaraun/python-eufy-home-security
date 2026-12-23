@@ -14,6 +14,7 @@ from eufy_home_security.cloud.models import CloudDevice, CloudInvite
 from eufy_home_security.devices.device_alarm import DeviceAlarm
 from eufy_home_security.devices.garage import GarageDoorSource, GarageDoorState
 from eufy_home_security.devices.locks import LockState, LockStateSource
+from eufy_home_security.devices.online import OnlineSource
 from eufy_home_security.devices.recipes import PresetPosition
 from eufy_home_security.events import (
     AccountMismatch,
@@ -26,6 +27,7 @@ from eufy_home_security.events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
+    DeviceOnlineChanged,
     DevicesChanged,
     Event,
     EventSource,
@@ -993,6 +995,26 @@ def test_a_lock_battery_change_renders_and_serialises() -> None:
     assert line.endswith("lock battery: 62% (lock)")
     data = json.loads(json.dumps(render.event_json(event)))
     assert (data["type"], data["level"], data["source"]) == ("LockBatteryChanged", 62, "lock")
+
+
+@pytest.mark.parametrize(
+    ("online", "source", "code", "expected"),
+    [
+        (True, OnlineSource.MQTT, None, "online (mqtt)"),
+        (False, OnlineSource.CLOUD, None, "offline (cloud)"),
+        (False, OnlineSource.CLOUD, 3, "offline, reason 3 (cloud)"),
+        (None, None, None, "online: unknown"),
+    ],
+)
+def test_a_device_online_change_renders_and_serialises(
+    online: bool | None, source: OnlineSource | None, code: int | None, expected: str
+) -> None:
+    event = DeviceOnlineChanged(
+        device_sn=SYNTHETIC.camera_sn, online=online, source=source, code=code
+    )
+    assert render.render_event(event, now=NOW, show_serials=False).endswith(expected)
+    data = json.loads(json.dumps(render.event_json(event)))
+    assert (data["type"], data["online"], data["code"]) == ("DeviceOnlineChanged", online, code)
 
 
 def test_the_devices_listing_shows_the_battery_level_of_a_lock() -> None:

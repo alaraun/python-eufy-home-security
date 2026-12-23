@@ -28,6 +28,7 @@ from ..events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
+    DeviceOnlineChanged,
     DevicesChanged,
     Event,
     GarageDoorChanged,
@@ -1297,6 +1298,15 @@ def _lock_line(event: LockStateChanged, show: bool) -> str:
 def _lock_battery_line(event: LockBatteryChanged, show: bool) -> str:
     text = f"lock battery: {event.level}% ({event.source.value})"
     return _on_serial(event.device_sn, show, text)
+
+
+@_renders(DeviceOnlineChanged)
+def _device_online_line(event: DeviceOnlineChanged, show: bool) -> str:
+    if event.online is None or event.source is None:
+        return _on_serial(event.device_sn, show, "online: unknown")
+    text = "online" if event.online else "offline"
+    reason = "" if event.code is None else f", reason {event.code}"
+    return _on_serial(event.device_sn, show, f"{text}{reason} ({event.source.value})")
 
 
 @_renders(GarageDoorChanged)
