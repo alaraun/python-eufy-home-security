@@ -1231,6 +1231,12 @@ by a receipt (code 0) and no `0x0547`.
   `notification` there (`mode_action_flags(..., own_station=True)`), keeps every other bit
   as read and refuses the other flags and the delays; the products it writes to are in
   [devices.md](../reference/devices.md#per-mode-actions-of-a-camera-that-is-its-own-station).
+  Those the app reaches only over WebRTC are not among them. A camera on its own reports
+  one block, so any frame of its dump, or a push, looks like a whole answer: before a
+  write the library waits up to a second for the mode's four parameters (action, both
+  delays, siren trigger). It refuses the write when the action does not come, or when a
+  delay or the siren trigger does not come that an earlier read or the cloud's copy has
+  on. The delays go back as reported; one that no copy has on goes out as 0.
 - The delay ids run Home first: alarm 1166 Home, 1167 Away, 1168–1170 Custom 1–3;
   leaving 1171 Home, 1172 Away, 1173–1175 Custom 1–3 **[app]**.
   The app reads a count-down back from the dump as "the channels whose delay for this

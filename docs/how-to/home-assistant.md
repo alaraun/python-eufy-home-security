@@ -1467,6 +1467,23 @@ A closed session (`async_close`) never reconnects on its own — build a new
   been seen accepting it, so one that ignores it ends in `CommandNotAppliedError` from the
   read-back, and one that refuses it in `CommandRejectedError`.
 
+  *Declared* does not say that the camera reports its actions over the local connection.
+  Some do not (users' reports show a T8414 and a T8420): `station.config` then has no
+  table for the mode (or the cloud's copy, on a camera reached on demand), and a write is
+  refused with a text that says so, since it starts from a fresh read only. The write also
+  replaces the mode's entry delay, exit delay and siren trigger. It sends the delays as
+  the camera reports them. When the fresh read lacks one of the three (it waits a second
+  for it) and an earlier read or the cloud's copy has it on, the camera is read again,
+  three reads in all, and the write then refused, naming the parameters. One that no copy
+  has on goes out as 0. Show the message of either refusal as it is: it tells the user to
+  change the action in the eufy app, or to try again first.
+
+  The grade follows the route the app takes to the camera: a product it reaches only over
+  WebRTC is `UNKNOWN` (T8174, T8180 and T8404 always; a T8170 from its firmware 3.4.0.0,
+  unless the 7th character of its serial is `2`; one whose firmware the device list lacks
+  counts as below that). Ask `config_support` again after a `DevicesChanged` that names
+  the station in `firmware`.
+
   What to know before offering them:
   - Each write replaces the mode's whole table on the station (`SET_ALL_ACTION`): the
     library reads every device's current values fresh and writes them back unchanged,
@@ -4465,7 +4482,9 @@ await station.async_set_mode_actions("away", {cam_sn: {"camera_siren": True}})
 - **Never blind.** A mode table write replaces the whole mode, so it is refused before
   sending (`UnsupportedError`) when neither the devices' parameters nor the stored copy
   give the current table, when the stored copy does not decode, or when it makes a
-  trigger sound a siren accessory (the library's table would clear that).
+  trigger sound a siren accessory (the library's table would clear that). On a camera that
+  is its own station the camera's own fresh parameters are the only source, and a delay or
+  siren trigger they lack while another copy has it on is a refusal too.
 - **Ask first.** `StationFeature.alarm_affecting` names the writes that change how the
   station alarms (schedule, mode tables and delays, guard mode): confirm those with the
   user. Within a mode table, `MODE_ACTION_ALARM_AFFECTING` names the flags that make a
@@ -4500,14 +4519,16 @@ shown = [f for f, e in support.items() if e.support is not Support.UNKNOWN]
   guard mode, mode tables and delays). `note` carries caveats, such as what was only read.
 - **A camera or doorbell that is its own station** has a grade of its own for
   `MODE_TABLES`, per product: `DECLARED` where the app sends that camera a mode table the
-  library can send, else `UNKNOWN` with the reason. Every other feature is `UNKNOWN`
-  there, the delays because the app offers none.
+  library can send, else `UNKNOWN` with the reason. It is `UNKNOWN` as well where the app
+  reaches the camera only over WebRTC, which for a T8170 depends on its firmware and
+  serial. Every other feature is `UNKNOWN` there, the delays because the app offers none.
 - **Confirm alarm-affecting writes.** `feature.alarm_affecting` is true for the guard
   mode, schedule, mode tables, delays, arming groups, restart and sound alarm: ask the
   user before sending, naming the effect. The library does not prompt.
 
 Without a `Station` (a config flow, a diagnostics dump), the same answers come from
-`eufy_home_security.devices.config_support(product_code, feature, firmware=...)`, with
+`eufy_home_security.devices.config_support(product_code, feature, firmware=...,
+serial=...)` (the serial matters for a camera that is its own station), with
 `mode_table_storage`, `mode_table_params`, `max_custom_modes` and
 `cross_camera_intervals` for the per-model data. The grades per model are in
 [devices.md § Station configuration](../reference/devices.md#station-configuration), for
