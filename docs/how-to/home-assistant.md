@@ -350,6 +350,9 @@ the integration is the device list:
   after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
+- `async_discover()` and `async_refresh_cloud_state()` may overlap (a "refresh" button during
+  the hourly refresh); the integration needs no lock. The list obtained last stands: a call
+  that finds a newer one taken before it applied its own applies the newer one.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh

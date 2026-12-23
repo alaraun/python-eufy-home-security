@@ -625,6 +625,9 @@ class EufySecurity:
         )
         self._kept_unsaved = False
         """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
+        self._taken: tuple[int, list[CloudDevice]] = (0, [])
+        """The newest device list a call has begun to apply, after its order
+        (:attr:`~.cloud.api.EufyCloudApi.device_list_order`)."""
         self._list_fetched = False
         """A device list was fetched whole in this run (a discovery's, a cloud-state
         refresh's), so the listed locks' copies are not only the cached ones."""
@@ -1062,20 +1065,43 @@ class EufySecurity:
         :class:`~.events.StationsChanged` when it built a station or the list no longer
         names a built one, and :class:`~.events.DevicesChanged` for a built station whose
         paired devices or firmware changed and for a listed device no built station serves
-        whose firmware changed (:meth:`_apply_listed`).
+        whose firmware changed (:meth:`_apply_listed`). When another call applies a newer
+        list meanwhile, that one is applied here too, not this discovery's own.
         """
         await self._ensure_cache_loaded()
         asked = time.monotonic()
         devices = await self.cloud.async_get_devices(refresh=refresh, rescan_regions=rescan_regions)
-        fetched = self.cloud.device_list_source == "fetched"
+        fetched, order = self.cloud.device_list_source == "fetched", self.cloud.device_list_order
         first = not self._discovered
-        built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
         self._list_fetched = self._list_fetched or fetched
         before = self.listed_devices
-        self._set_listed_devices({d.device_sn: d for d in devices})
         self._closed = False
+        newest, scan = devices, refresh or rescan_regions
+        while (done := await self._async_build_listed(order, newest, scan=scan)) is None:
+            if self._closed:
+                return []
+            order, newest = self._taken
+        candidates, built = done
+        self._apply_listed(before)
+        if fetched:
+            self._apply_online(devices, asked)
+        self._report_stations_changed(first, built, candidates)
+        await self._forget_link_paths({d.device_sn for d in candidates})
+        await self._save_kept_lock_states()
+        return list(self.stations.values())
+
+    async def _async_build_listed(
+        self, order: int, devices: list[CloudDevice], *, scan: bool
+    ) -> tuple[list[CloudDevice], frozenset[str]] | None:
+        """Apply a discovery's list to the listed devices, the claims and the stations, and
+        build the new ones. Returns the list's stations and the serials built before; None,
+        with the rest of the list not applied, once a newer list was taken or the client
+        closed."""
         mqtt_locks = await _mqtt_locks(devices)
+        if self._overtaken(order) or self._closed:
+            return None
+        self._set_listed_devices({d.device_sn: d for d in devices}, order, devices)
         candidates, children, self.skipped_devices, skipped = _group(
             devices, self._rtc_skip, mqtt_locks
         )
@@ -1122,13 +1148,15 @@ class EufySecurity:
             d.device_sn for d in candidates if d.device_sn not in served
         ) | (left_out - stations)
         on_demand_stations = await asyncio.to_thread(_load_settings, devices)
-        await self._async_scan_models(devices, refresh=refresh or rescan_regions)
-        built_now = frozenset(self.stations)
+        await self._async_scan_models(devices, refresh=scan)
+        if self._overtaken(order) or self._closed:
+            return None
+        built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._apply_to_built_stations(candidates, children)
         for device in candidates:
             serial = device.device_sn
             sub_devices = tuple(children.get(serial, ()))
-            if serial in built_now or serial not in served or serial in self.remote_stations:
+            if serial in built or serial not in served:
                 continue
             if self._reach(device) is Reach.REMOTE:
                 self.remote_stations[serial] = RemoteStation(device=device, sub_devices=sub_devices)
@@ -1155,19 +1183,21 @@ class EufySecurity:
             station.apply_cloud_device(device)  # the cached snapshot, until a fresh one
             self.stations[serial] = station
             self._unsubs.append(station.subscribe(self._on_station_event))
-        await self._forget_link_paths({d.device_sn for d in candidates})
-        self._apply_listed(before)
-        if fetched:
-            self._apply_online(devices, asked)
-        await self._save_kept_lock_states()
-        self._report_stations_changed(first, built, candidates)
-        return list(self.stations.values())
+        return candidates, built
 
-    def _set_listed_devices(self, devices: Mapping[str, CloudDevice]) -> None:
-        """Take ``devices`` as :attr:`listed_devices`: the one place a device list (a
-        discovery's, a cloud-state refresh's) replaces the listed records, before the built
-        stations take theirs."""
-        self.listed_devices = MappingProxyType(dict(devices))
+    def _overtaken(self, order: int) -> bool:
+        """Whether a newer device list than that of ``order`` was taken; asked right before
+        a list is applied, with no await in between."""
+        return self._taken[0] > order
+
+    def _set_listed_devices(
+        self, records: Mapping[str, CloudDevice], order: int, devices: list[CloudDevice]
+    ) -> None:
+        """Take ``records`` as :attr:`listed_devices`: the one place a device list
+        (``devices``, of ``order``; a discovery's, a cloud-state refresh's) replaces the
+        listed records, before the built stations take theirs."""
+        self._taken = order, devices
+        self.listed_devices = MappingProxyType(dict(records))
 
     def _apply_to_built_stations(
         self, candidates: Iterable[CloudDevice], children: Mapping[str, Sequence[CloudDevice]]
@@ -2468,7 +2498,8 @@ class EufySecurity:
         Then a device no built station serves whose firmware changed emits
         :class:`~.events.DevicesChanged` (:meth:`_apply_listed`). Returns how many station
         values were news; wakes no station and fetches nothing without a station or such a lock
-        (:meth:`_copy_locks`).
+        (:meth:`_copy_locks`). When another call took a newer list meanwhile, that one is
+        applied, not this call's own.
 
         :meth:`async_start` runs it every ``cloud_state_refresh`` seconds while there is a station
         or such a lock, and once at start when a station has no cloud copy yet or no list was
@@ -2490,9 +2521,13 @@ class EufySecurity:
         except CloudError as err:
             self._cloud_failed(err, None)
             raise
-        whole = self.cloud.device_list_source == "fetched"
+        whole, order = self.cloud.device_list_source == "fetched", self.cloud.device_list_order
+        answered = devices
         self._cloud_succeeded()
         await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
+        while self._overtaken(order):
+            order, devices = self._taken
+            await asyncio.to_thread(_load_settings, devices)
         self._list_fetched = self._list_fetched or whole
         candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
         listed = self.listed_devices
@@ -2506,11 +2541,12 @@ class EufySecurity:
         }
         fresh = {d.device_sn: d for d in devices if d.device_sn in listed}
         paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
-        self._set_listed_devices({**kept, **fresh, **paired})  # before any DevicesChanged
+        records = {**kept, **fresh, **paired}
+        self._set_listed_devices(records, order, devices)  # before any DevicesChanged
         news = self._apply_to_built_stations(candidates, children)
         self._apply_listed(listed)  # after the stations' DevicesChanged
         if whole:
-            self._apply_online(devices, asked)
+            self._apply_online(answered, asked)
         await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news
