@@ -4832,14 +4832,19 @@ the CALL or ICE step, leaves the record of the call before it, which may be anot
 `media_packets`, `heartbeats` (the station's stream heartbeat, payload type 44, which is not media),
 `frames`, `sealed` (whether the client read the media as encrypted), `late`, `lost`,
 `order_restarts`, `audio` (counted, not delivered: a WebRTC live view has no sound),
-`audio_failed`, `fec`, `parameter_sets_failed`, `keyframes_failed`, `keyframes_incomplete`,
-`dropped` by reason (`short`, `version`, `extension`, `header`, `padding`) and `groups` by payload
-type and SSRC arrival order (`"pt99 ssrc#1"`: `packets`, `dropped`, `nal_headers`, `nal_types`,
-`min_size`, `max_size`), the channel and counts only. For "the WebRTC live view decodes no
-keyframe", look there (the same counts are logged at INFO when each live view closes, with the
-station and the camera's channel): [rtc-signaling.md §
-Receiving](../protocol/rtc-signaling.md#media-plane) has a table of which counts name which failing
-layer.
+`audio_failed`, `audio_mismatched`, `fec`, `video_span_ms` (first to last video packet),
+`parameter_sets_opened`, `parameter_sets_short`, `parameter_sets_failed`, `keyframes_failed`,
+`bytes_after_tag` (of the first keyframe that did not open or was refused for its trailer: `"9"`,
+`"1"`, `"0"` or `"none"`, else None), `keyframes_incomplete`, `trailers_timed`, `trailers_plain` and
+`trailers_mismatched` (the bytes the station puts behind each frame), `trailer_channel` and
+`trailer_channel_seen` (the channel they must name and the last other one seen), `dropped` by reason
+(`short`, `version`, `extension`, `header`, `padding`) and `groups` by payload type and SSRC arrival
+order (`"pt99 ssrc#1"`: `packets`, `dropped`, `nal_headers`, `nal_types`, `min_size`, `max_size`):
+channel numbers, counts and that one label only (from a station that sends no trailer,
+`trailer_channel_seen` is the last byte of a frame). For "the WebRTC live view decodes no keyframe",
+look there (the same counts are logged at INFO when each live view closes, with the station and the
+camera's channel): [rtc-signaling.md § Receiving](../protocol/rtc-signaling.md#media-plane) has a
+table of which counts name which failing layer.
 
 ## Testing the integration
 
