@@ -211,6 +211,7 @@ class StubCloud:
         self.logins: list[dict[str, Any]] = []
         self.scanned_codes: list[list[str]] = []
         self.device_list_source: DeviceListSource | None = "fetched"
+        self.device_list_order = 0
 
     def refused_regions(self) -> list[str]:
         return []

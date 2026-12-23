@@ -57,6 +57,7 @@ class StubCloud:
     accepted: ClassVar[list[tuple[CloudInvite, str | None]]] = []
     paired: ClassVar[list[CloudDevice]] = []
     device_list_source: ClassVar[str] = "fetched"
+    device_list_order: ClassVar[int] = 0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.user_name = "user"

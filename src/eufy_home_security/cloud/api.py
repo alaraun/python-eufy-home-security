@@ -512,6 +512,10 @@ class EufyCloudApi:
         self.device_list_source: DeviceListSource | None = None
         """How the last device list was obtained (:data:`~.status.DeviceListSource`);
         None before the first."""
+        self.device_list_order = 0
+        """The number the last device list was stored under, read like
+        :attr:`device_list_source`: a higher one is a newer list, 0 one of an earlier run."""
+        self._lists_stored = 0
         self._scopes_dropped_logged: set[str] = set()
         self._login_country: LoginCountry | None = None
         self._country_resolved = False
@@ -2416,6 +2420,7 @@ class EufyCloudApi:
             if cached is not None and self._cache_covers_scopes(cached):
                 _LOGGER.debug("device list from the cache (%d devices)", len(cached))
                 self.device_list_source = "cache"
+                self.device_list_order = self._lists_stored
                 return [CloudDevice.from_api(d) for d in cached]
         try:
             return await self.async_fetch_devices(rescan_regions=rescan_regions)
@@ -2425,6 +2430,7 @@ class EufyCloudApi:
                 raise
             _LOGGER.warning("device list refresh failed (%s); using the cached list", err)
             self.device_list_source = "fallback"
+            self.device_list_order = self._lists_stored
             return [CloudDevice.from_api(d) for d in self._in_scope(cached)]
 
     def _in_scope(self, cached: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -2469,7 +2475,7 @@ class EufyCloudApi:
         name no device is suspended. With every scope suspended nothing is sent and the cached
         (empty) list is returned. Nothing is cached unless every scope asked answered.
         Sets :attr:`device_list_source` (``"fetched"``, or ``"unsent"`` when nothing
-        was sent).
+        was sent) and :attr:`device_list_order`.
         """
         async with self._login_lock:
             if not self.session_replaced and self._login_possible():
@@ -2487,6 +2493,7 @@ class EufyCloudApi:
                 ", ".join(self.login_scopes()),
             )
             self.device_list_source = "unsent"
+            self.device_list_order = self._lists_stored
             return [
                 CloudDevice.from_api(d) for d in self._in_scope(self._cache.cached_devices() or ())
             ]
@@ -2521,6 +2528,7 @@ class EufyCloudApi:
             if entry.get(REGION_KEY) in refused and entry.get("device_sn") not in listed_by
         )
         self._cache.set_devices(entries)
+        self._lists_stored = order = self._lists_stored + 1
         listed = self._cache.section("cloud").setdefault("listed", {})
         now = time.time()
         for region, count in counts.items():
@@ -2539,7 +2547,7 @@ class EufyCloudApi:
         devices = [CloudDevice.from_api(d) for d in entries]
         for device in devices:
             _LOGGER.debug("  %r", device)
-        self.device_list_source = "fetched"
+        self.device_list_source, self.device_list_order = "fetched", order
         return devices
 
     async def _account_entries(self, region: str) -> list[Mapping[str, Any]]:
