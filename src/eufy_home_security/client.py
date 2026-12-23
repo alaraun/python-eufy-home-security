@@ -2400,6 +2400,7 @@ class EufySecurity:
             self._closed = True
             self.use_mqtt(None)
             self._listed_locks.close()
+            self._lock_online.clear()
             if self._cloud_state_task is not None:
                 task, self._cloud_state_task = self._cloud_state_task, None
                 task.cancel()
@@ -2547,8 +2548,8 @@ class EufySecurity:
 
     async def _refresh_cloud_state_every(self, *, first: bool = False) -> None:
         """Fetch the list every ``cloud_state_refresh`` seconds, and in between when a lock's
-        online reading wants it (:meth:`.LockOnline.next_fetch`); each fetch starts the interval
-        again."""
+        online reading wants it (:meth:`.LockOnline.next_fetch`). Such an extra fetch starts the
+        interval again when it brought a list, else the regular one keeps its time."""
         online = self._lock_online
         if first:
             await self._refresh_cloud_state_logged()
@@ -2568,8 +2569,9 @@ class EufySecurity:
                 if not self._extra_fetch_allowed():
                     continue
                 online.extra_fetches += 1
-            await self._refresh_cloud_state_logged()
-            due = time.monotonic() + self._cloud_state_refresh
+            fetched = await self._refresh_cloud_state_logged()
+            if fetched or not extra:
+                due = time.monotonic() + self._cloud_state_refresh
 
     def _extra_fetch_allowed(self) -> bool:
         """Whether a device-list fetch beyond the interval may go out now: no hold-off runs, and
@@ -2582,11 +2584,14 @@ class EufySecurity:
             and set(cloud.regions_to_list()) <= set(cloud.regions_with_session())
         )
 
-    async def _refresh_cloud_state_logged(self) -> None:
+    async def _refresh_cloud_state_logged(self) -> bool:
+        """Refresh the cloud state; whether the cloud answered the device list."""
         try:
             await self.async_refresh_cloud_state()
         except EufySecurityError as err:
             _LOGGER.warning("cloud state refresh failed: %s", err)
+            return False
+        return self.cloud.device_list_source == "fetched"
 
     def _admit(self, event: SecurityEvent) -> SecurityEvent | None:
         """``event`` (or its enrichment copy) when it is news; None for a duplicate."""

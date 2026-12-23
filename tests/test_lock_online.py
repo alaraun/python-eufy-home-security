@@ -431,7 +431,7 @@ def test_a_push_the_lock_caused_counts_from_its_own_time(rig: Rig) -> None:
     rig.go_offline()
     now = T0 + rig.now - 1000
     rig.now += 100
-    rig.online.on_push(push(UNLOCK_PUSH, at=now))  # as old as the fetch that confirmed
+    rig.online.on_push(push(UNLOCK_PUSH, at=now - 30))  # before the fetch that confirmed
     assert rig.is_online() is False
     rig.online.on_push(push(UNLOCK_PUSH, at=now + 1))
     reading = rig.online.reading(LOCK_SN)
@@ -441,6 +441,89 @@ def test_a_push_the_lock_caused_counts_from_its_own_time(rig: Rig) -> None:
     reading = rig.online.reading(LOCK_SN)
     assert reading is not None
     assert reading.observed_at == now + 100
+
+
+@pytest.mark.parametrize(("before", "counts"), [(10, True), (29, True), (30, False), (45, False)])
+def test_a_push_dated_a_little_before_the_list_still_counts(
+    rig: Rig, before: float, counts: bool
+) -> None:
+    """Its time is another clock's: under 30 s before the request it may be the newer one."""
+    rig.go_offline()
+    asked = T0 + rig.now - 1000
+    rig.now += 5
+    rig.online.on_push(push(UNLOCK_PUSH, at=asked - before))
+    assert rig.is_online() is counts
+    if counts:
+        reading = rig.online.reading(LOCK_SN)
+        assert reading is not None
+        assert reading.observed_at == asked - before  # shown as dated
+
+
+def test_a_push_that_arrived_before_the_list_was_asked_for_does_not_outweigh_it(rig: Rig) -> None:
+    """Whatever its date: it was sent before it arrived."""
+    rig.now += HOUR
+    rig.online.on_push(push(UNLOCK_PUSH, at=T0 + rig.now - 1000 - 10))
+    assert rig.is_online() is True
+    rig.now += 1
+    rig.fetched("0")
+    assert rig.online.next_fetch() == rig.now + MINUTE
+
+
+def test_a_push_dated_before_a_list_on_its_way_outweighs_its_answer(rig: Rig) -> None:
+    asked = rig.now
+    rig.now += 5
+    rig.online.on_push(push(UNLOCK_PUSH, at=T0 - 10))
+    rig.now += 1
+    rig.fetched("0", asked=asked)
+    assert rig.is_online() is True
+    assert rig.online.next_fetch() is None
+
+
+def test_an_old_push_does_not_undo_a_message_newer_than_the_list(rig: Rig) -> None:
+    rig.now += HOUR
+    asked = rig.now
+    rig.now += 1
+    rig.online.heard(LOCK_SN, MQTT)
+    rig.now += 1
+    rig.online.on_push(push(UNLOCK_PUSH, at=T0 + rig.now - 1000 - 50))
+    rig.fetched("0", asked=asked)
+    assert rig.online.next_fetch() is None
+
+
+def test_a_late_push_counts_beside_a_message_heard_before_the_list(rig: Rig) -> None:
+    rig.now += HOUR
+    rig.online.heard(LOCK_SN, MQTT)
+    rig.now += 1
+    rig.fetched("0")
+    rig.now += 2
+    rig.online.on_push(push(UNLOCK_PUSH, at=T0 + rig.now - 1000 - 6))
+    assert rig.online.next_fetch() is None  # the pending confirmation is dropped
+    reading = rig.online.reading(LOCK_SN)
+    assert reading is not None
+    assert reading.source is MQTT  # dated later
+
+
+def test_a_reading_dates_from_the_request_of_its_list(rig: Rig) -> None:
+    rig.now += 5
+    rig.fetched("1", asked=rig.now - 5)
+    reading = rig.online.reading(LOCK_SN)
+    assert reading is not None
+    assert reading.observed_at == T0
+
+
+@pytest.mark.parametrize("source", [MQTT, PUSH, SESSION])
+def test_an_offline_reading_the_lock_ends_itself_is_counted(rig: Rig, source: OnlineSource) -> None:
+    rig.go_offline()
+    assert rig.online.offline_ended_by_lock == 0
+    rig.now += 1
+    rig.online.heard(LOCK_SN, source)
+    rig.online.heard(LOCK_SN, source)  # online already
+    assert rig.online.offline_ended_by_lock == 1
+    rig.now += 1
+    rig.go_offline()
+    rig.now += HOUR
+    rig.fetched("1")  # ended by the list
+    assert (rig.online.offline_confirmed, rig.online.offline_ended_by_lock) == (2, 1)
 
 
 def test_a_lock_this_client_no_longer_serves_has_no_reading(rig: Rig) -> None:
@@ -602,8 +685,59 @@ def test_a_failed_confirming_fetch_changes_nothing(monkeypatch: pytest.MonkeyPat
         assert account.eufy.device_list_source == "fallback"
         assert account.said == [(LOCK_SN, True)]
         await asyncio.sleep(HOUR)
-        assert account.fetches == [0, HOUR, HOUR + MINUTE, 2 * HOUR + MINUTE]
+        assert account.fetches == [0, HOUR, HOUR + MINUTE, 2 * HOUR]  # the hourly one stays put
         assert account.said == [(LOCK_SN, True), (LOCK_SN, False)]
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("error", [CommunicationError("no answer"), None], ids=["raised", "cache"])
+def test_a_fetch_for_a_push_that_fails_leaves_the_hourly_one_in_place(
+    monkeypatch: pytest.MonkeyPatch, error: CommunicationError | None
+) -> None:
+    """Whether the refresh raises or falls back to the cached list."""
+
+    async def main() -> None:
+        account = Account(monkeypatch, entry())
+        await account.start()
+        await asyncio.sleep(55 * MINUTE)
+        if error is None:
+            account.cloud.call_errors.append(CommunicationError("no answer"))
+        else:
+            fail = account.eufy.cloud.async_get_devices
+
+            async def failing(**options: bool) -> list[CloudDevice]:
+                monkeypatch.setattr(account.eufy.cloud, "async_get_devices", fail)
+                account.fetches.append(account.now)
+                raise error
+
+            monkeypatch.setattr(account.eufy.cloud, "async_get_devices", failing)
+        account.eufy._on_push(push(OFFLINE_PUSH))
+        await asyncio.sleep(HOUR + 6 * MINUTE)
+        assert account.fetches == [0, 55 * MINUTE, HOUR, 2 * HOUR]
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+def test_a_day_of_failing_fetches_keeps_the_pace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hourly ones on their hours, and one per 15 minutes for 6 hours in between."""
+
+    async def main() -> None:
+        account = Account(monkeypatch, entry())
+        await account.start()
+        account.set_status("0")
+        await asyncio.sleep(HOUR + MINUTE + 1)
+        assert account.is_online() is False
+        began = account.now - 1  # the fetch that confirmed it: the hour starts here
+        account.fetches.clear()
+        account.cloud.call_errors.extend(CommunicationError("no answer") for _ in range(100))
+        await asyncio.sleep(24 * HOUR)
+        quarters = {began + 15 * MINUTE * n for n in range(1, 25)}
+        hours = {began + HOUR * n for n in range(1, 25)}
+        assert account.fetches == sorted(quarters | hours)
+        assert account.is_online() is False
         await account.eufy.async_close()
 
     run_virtual(main())
@@ -640,6 +774,81 @@ def test_an_extra_fetch_is_not_sent_when_it_would_cost_a_login_or_is_held_off(
     run_virtual(main())
 
 
+@pytest.mark.parametrize("how", ["loop", "discovery"])
+def test_a_message_while_a_list_is_on_its_way_outweighs_it(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The client dates a list by its request, not by its answer."""
+
+    async def main() -> None:
+        account = Account(monkeypatch, entry())
+        await account.start()
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 1)
+        fetch = account.eufy.cloud.async_fetch_devices
+
+        async def slow(**options: bool) -> list[CloudDevice]:
+            devices = await fetch(**options)
+            monkeypatch.setattr(account.eufy.cloud, "async_fetch_devices", fetch)
+            await asyncio.sleep(2)
+            account.eufy._lock_online.heard(LOCK_SN, MQTT)
+            await asyncio.sleep(2)
+            return devices
+
+        monkeypatch.setattr(account.eufy.cloud, "async_fetch_devices", slow)
+        if how == "discovery":
+            await account.eufy.async_discover(refresh=True)
+        else:
+            await asyncio.sleep(MINUTE + 5)
+        assert account.eufy._lock_online.next_fetch() is None  # no first offline status again
+        assert account.said == [(LOCK_SN, True)]
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+def test_a_consumers_refresh_wakes_the_loop_for_the_confirming_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def main() -> None:
+        account = Account(monkeypatch, entry())
+        await account.start()
+        account.set_status("0")
+        await asyncio.sleep(10 * MINUTE)
+        await account.eufy.async_refresh_cloud_state()
+        await asyncio.sleep(MINUTE + 1)
+        assert account.fetches == [0, 10 * MINUTE, 11 * MINUTE]
+        assert account.said == [(LOCK_SN, True), (LOCK_SN, False)]
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+def test_a_reopened_client_starts_without_a_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def main() -> None:
+        account = Account(monkeypatch, entry())
+        await account.start()
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 2 * MINUTE)
+        assert account.is_online() is False
+        account.eufy._on_push(push(OFFLINE_PUSH))
+        await account.eufy.async_close()
+        online = account.eufy._lock_online
+        await account.eufy.async_discover()
+        assert account.eufy.device_list_source == "cache"
+        assert account.is_online() is None
+        assert online.next_fetch() is None
+        assert (online.offline_confirmed, online.extra_fetches) == (0, 0)  # of this run
+        account.said.clear()
+        await account.eufy.async_refresh_cloud_state()
+        assert account.said == []  # a first offline status again
+        account.eufy._on_push(push(OFFLINE_PUSH))  # its own 10 minutes too
+        assert online.next_fetch() == asyncio.get_running_loop().time()
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
 def test_a_close_while_a_fetch_is_awaited_leaves_no_task(monkeypatch: pytest.MonkeyPatch) -> None:
     async def main() -> None:
         account = Account(monkeypatch, entry())
@@ -651,6 +860,34 @@ def test_a_close_while_a_fetch_is_awaited_leaves_no_task(monkeypatch: pytest.Mon
         await asyncio.sleep(HOUR)
         assert account.fetches == [0, HOUR]
         assert account.said == [(LOCK_SN, True)]
+
+    run_virtual(main())
+
+
+def test_a_closed_client_takes_nothing_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A list still on its way when it closes, a push after that."""
+
+    async def main() -> None:
+        account = Account(monkeypatch, entry())
+        await account.start()
+        fetch = account.eufy.cloud.async_fetch_devices
+
+        async def slow(**options: bool) -> list[CloudDevice]:
+            devices = await fetch(**options)
+            await asyncio.sleep(2)
+            return devices
+
+        monkeypatch.setattr(account.eufy.cloud, "async_fetch_devices", slow)
+        refresh = asyncio.ensure_future(account.eufy.async_refresh_cloud_state())
+        await asyncio.sleep(1)
+        await account.eufy.async_close()
+        account.said.clear()
+        await refresh
+        account.eufy._on_push(push(UNLOCK_PUSH))
+        assert account.said == []
+        await account.eufy.async_discover()
+        assert account.is_online() is None
+        await account.eufy.async_close()
 
     run_virtual(main())
 
@@ -832,6 +1069,23 @@ def test_a_video_lock_on_its_own_reports_the_same_in_its_stations_state(
     run_virtual(main())
 
 
+def test_a_device_paired_to_a_lock_keeps_its_own_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def main() -> None:
+        account = Account(monkeypatch, own_station(VIDEO_LOCK_SN))
+        await account.eufy.async_discover(refresh=True)
+        station = account.eufy.stations[VIDEO_LOCK_SN]
+        child = entry("T8020P2000000001", None, VIDEO_LOCK_SN) | {"device_channel": 3}
+        station.update_sub_devices([CloudDevice.from_api(child)])
+        dump = station.session.merged_params()
+        dump.devices[3] = {1131: "2"}
+        states = station._state(dump).devices
+        assert (states[0].online, states[0].offline_code) == (True, None)
+        assert (states[3].online, states[3].offline_code) == (False, 2)
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
 # ── a lock reached over its own session ──────────────────────────────────────
 
 BATTERY_LOCK_SN = "T8506P2000000001"
@@ -920,6 +1174,7 @@ async def test_a_lock_reached_over_its_session_reads_online(
         )
         await _connect(eufy)  # the next link
         assert eufy.device_online(BATTERY_LOCK_SN) == session
+        assert eufy._lock_online.offline_ended_by_lock == 2
 
 
 async def test_a_lock_that_does_not_answer_the_handshake_stays_offline(
@@ -939,6 +1194,7 @@ async def test_a_lock_that_does_not_answer_the_handshake_stays_offline(
             await connects
         reading = eufy.device_online(BATTERY_LOCK_SN)
         assert reading == OnlineReading(online=False, source=CLOUD, observed_at=0)
+        assert eufy._lock_online.offline_ended_by_lock == 0
 
 
 @pytest.mark.parametrize(("own", "expected"), [("1", (True, None)), ("2", (False, 2))])
@@ -1001,7 +1257,8 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
         await asyncio.sleep(MINUTE)
         await account.eufy.async_refresh_cloud_state()
         report = (await account.eufy.async_account_report(ciphers=False)).as_dict()
-        assert (report["offline_confirmed"], report["offline_fetches"]) == (1, 0)
+        counts = [v for k, v in report.items() if k.startswith("offline_")]
+        assert counts == [1, 0, 0]
         found = _reported(report, LOCK_SN)
         assert found["online"] == {
             "online": False,
@@ -1017,6 +1274,10 @@ def test_the_account_report_carries_the_readings_and_their_values_only(
         for serial in ("T8410P2000000001", "T8160P2000000001", HUB_SN, safe["device_sn"]):
             assert _reported(report, serial)["status_params"] == []
         assert "private" not in json.dumps(report)
+        await asyncio.sleep(1)
+        account.eufy._on_push(push(UNLOCK_PUSH))
+        report = (await account.eufy.async_account_report(ciphers=False)).as_dict()
+        assert (report["offline_confirmed"], report["offline_ended_by_lock"]) == (1, 1)
         await account.eufy.async_close()
 
     run_virtual(main())

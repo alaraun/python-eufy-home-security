@@ -264,7 +264,10 @@ class AccountReport:
 
     ``offline_confirmed`` is how often in this run a repeated offline status made a lock read
     offline (``EufySecurity.device_online``), ``offline_fetches`` how many device-list fetches
-    beyond the hourly ones that took.
+    beyond the hourly ones that took, and ``offline_ended_by_lock`` how often a lock that read
+    offline was then heard itself (a message, a push it caused, a session). A real outage counts
+    there once when the lock is back; many beside ``offline_confirmed`` mean that eufy lists a
+    working lock as offline.
     """
 
     regions: tuple[str, ...]
@@ -282,6 +285,7 @@ class AccountReport:
     stopped: str | None = None
     offline_confirmed: int = 0
     offline_fetches: int = 0
+    offline_ended_by_lock: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         """The report as plain dicts, lists and scalars."""
@@ -386,6 +390,7 @@ async def async_account_report(
         stopped=builder.stopped,
         offline_confirmed=0 if lock_online is None else lock_online.offline_confirmed,
         offline_fetches=0 if lock_online is None else lock_online.extra_fetches,
+        offline_ended_by_lock=0 if lock_online is None else lock_online.offline_ended_by_lock,
     )
 
 

@@ -24,7 +24,7 @@ from .cloud.const import (
 from .devices.locks import LOCK_OFFLINE_EVENT, PUSH_STATES
 from .devices.online import OnlineReading, OnlineSource, listed_online
 from .events import DeviceOnlineChanged, EventBus, SecurityEvent
-from .station.locks import LOCK_PUSH_MAX_AGE_SECONDS
+from .station.locks import LOCK_PUSH_MAX_AGE_SECONDS, LOCK_REPORT_SLACK_SECONDS
 
 if TYPE_CHECKING:
     from .cloud.models import CloudDevice
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 class _Lock:
     reading: OnlineReading | None = None
     heard_at: float = -math.inf
-    """When the lock itself was last heard."""
+    """The latest time the lock itself can have sent what was last heard from it."""
     repeat_from: float | None = None
     """An offline status waits for its repeat: a fetch asked from this time on."""
     asked: bool = False
@@ -66,6 +66,10 @@ class LockOnline:
         self._live = live
         self._changed = changed
         self._wake = wake
+        self.clear()
+
+    def clear(self) -> None:
+        """Forget every reading, count and wanted fetch: the client closed."""
         self._locks: dict[str, _Lock] = {}
         self._asked_at = -math.inf
         """When the newest list taken was asked for."""
@@ -75,6 +79,9 @@ class LockOnline:
         self._push_taken = -math.inf
         self.offline_confirmed = 0
         """How often a repeated offline status made a lock read offline."""
+        self.offline_ended_by_lock = 0
+        """How often a lock that read offline was heard itself (a message, a push it caused, a
+        session): counted beside most confirmed ones, the list's status is wrong."""
         self.extra_fetches = 0
         """The device-list fetches the client made for these locks beyond its interval."""
 
@@ -143,21 +150,31 @@ class LockOnline:
             )
         self._set(serial, lock, reading)
 
-    def heard(self, device_sn: str, source: OnlineSource, *, age: float = 0.0) -> None:
-        """The lock itself sent something ``age`` seconds ago: newer than the last fetch's
-        request, it reads online at once, and a pending confirmation is dropped."""
+    def heard(
+        self, device_sn: str, source: OnlineSource, *, age: float = 0.0, slack: float = 0.0
+    ) -> None:
+        """The lock itself sent something ``age`` seconds ago, or up to ``slack`` seconds
+        later when another clock dated it: when that can be after the last fetch's request, the
+        lock reads online at once, and a pending confirmation is dropped."""
         if device_sn in self._scope():
             lock = self._locks.setdefault(device_sn, _Lock())
-            self._hear(device_sn, lock, source, time.monotonic() - age)
+            self._hear(device_sn, lock, source, time.monotonic() - age, slack)
 
-    def _hear(self, serial: str, lock: _Lock, source: OnlineSource, at: float) -> None:
-        if at < lock.heard_at:
-            return
-        lock.heard_at = at
-        if at <= self._asked_at and source is not OnlineSource.SESSION:
+    def _hear(
+        self, serial: str, lock: _Lock, source: OnlineSource, at: float, slack: float = 0.0
+    ) -> None:
+        now = time.monotonic()
+        latest = min(now, at + slack)  # it was sent before it arrived
+        lock.heard_at = max(lock.heard_at, latest)
+        if latest <= self._asked_at and source is not OnlineSource.SESSION:
             return
         lock.repeat_from = lock.offline_since = None
-        observed_at = time.time() - (time.monotonic() - at)
+        observed_at = time.time() - (now - at)
+        held = lock.reading
+        if held is not None and held.online and held.observed_at > observed_at:
+            return
+        if held is not None and not held.online:
+            self.offline_ended_by_lock += 1
         self._set(serial, lock, OnlineReading(online=True, source=source, observed_at=observed_at))
 
     def on_push(self, event: SecurityEvent) -> None:
@@ -169,7 +186,8 @@ class LockOnline:
         at = now if event.event_time_ms is None else event.event_time_ms / 1000
         age = max(0.0, now - at)
         if event.event_type != LOCK_OFFLINE_EVENT:
-            self.heard(event.device_sn, OnlineSource.PUSH, age=age)
+            slack = LOCK_REPORT_SLACK_SECONDS  # dated by another clock than the list's request
+            self.heard(event.device_sn, OnlineSource.PUSH, age=age, slack=slack)
         elif age <= LOCK_PUSH_MAX_AGE_SECONDS and event.device_sn in self._scope():
             self._ask_for_push(time.monotonic())
 
