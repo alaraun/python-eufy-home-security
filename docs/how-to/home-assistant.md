@@ -2451,11 +2451,16 @@ reached on demand. It gives an `OnlineReading(online, source, observed_at, code)
   gives no text for; show it as an attribute at most).
 - `online` True: the newest list has it online (`source` `cloud`), or the lock itself was
   heard after that list was asked for: a message over the broker (`mqtt`;
-  [which ones](../protocol/mqtt.md#lock-commands)), a push it caused (`push`) or a session
+  [which ones](../protocol/mqtt.md#lock-commands)), a push it caused (`push`: an unlock,
+  lock or jam, a ring, a person, motion or other detection;
+  [which ones](../protocol/events.md#pushes-that-say-a-lock-is-online)) or a session
   with it (`session`): a lock on its own that answered the handshake, whether a command, a
   live view, a setting write or a parameter read connected it, also where no
   `ConnectionChanged` comes. That reads online at once and needs no second list, and a list
-  fetched while the link is up does not call the lock offline.
+  fetched while the link is up does not call the lock offline. A push that ends an offline
+  reading wakes nothing. A ring or detection is delivered after the `DeviceOnlineChanged`, so
+  it finds the lock online. A push or status report that names the lock's state sets that
+  state first, then the lock reads online.
 - None: nothing tells. That is so until the first list fetched in this run or the lock is
   heard (the cached list is not read for it, and a client opened again after `async_close()`
   starts anew), when the list names no status, for a lock in outdoor mode, and for every

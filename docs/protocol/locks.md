@@ -319,9 +319,10 @@ behind a station by its own 1131 and the station's 1140 ([cloud.md](cloud.md#onl
 The app shows an offline lock's card as offline and takes no lock command from it; the library
 reports the status (`EufySecurity.device_online`, `DeviceOnlineChanged`) for a lock it holds no
 session to and still sends a command. A lock's own message over the broker ([which
-ones](mqtt.md#lock-commands)), a push it caused and a session with it (its handshake answered,
-whatever used it) each say that it is online. The push that calls a lock offline (516) only
-makes the library fetch the list.
+ones](mqtt.md#lock-commands)), a push it caused ([which
+ones](events.md#pushes-that-say-a-lock-is-online)) and a session with it (its handshake
+answered, whatever used it) each say that it is online. The push that calls a lock offline
+(516) only makes the library fetch the list.
 
 ## Not covered
 

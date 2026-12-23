@@ -116,8 +116,8 @@ class MqttLocks:
     lock no station serves; None for none) and ``devices`` its device-list entry: each
     status report goes into that state, and a command reads and waits on it. ``heard`` is
     told the serial of each device message of :data:`SIGNS_OF_LIFE` as it arrives, whatever
-    it says (one the broker kept from earlier apart): the lock is up. Call :meth:`close` to
-    stop listening.
+    it says (one the broker kept from earlier apart): the lock is up. A status report goes
+    into the state first. Call :meth:`close` to stop listening.
     """
 
     def __init__(
@@ -160,10 +160,14 @@ class MqttLocks:
         serial = payload["dev_sn"]
         if not isinstance(serial, str):
             return
-        if self._heard is not None and command in SIGNS_OF_LIFE and not message.retained:
-            self._heard(serial)
-        if command != cm2.P2P_COMMAND:
-            return
+        try:
+            if command == cm2.P2P_COMMAND:
+                self._on_status_report(serial, payload)
+        finally:
+            if self._heard is not None and command in SIGNS_OF_LIFE and not message.retained:
+                self._heard(serial)
+
+    def _on_status_report(self, serial: str, payload: Mapping[str, Any]) -> None:
         device = self._device_of(serial)
         states = self._states_of(serial)
         owner = None if device is None else self._key_user(device)
