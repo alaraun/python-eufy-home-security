@@ -751,6 +751,9 @@ class FakeStation:
     signed_actions: bool = False
     """Report an action mask a 1255 write sets as a signed byte where it has bit 128 and
     fits a byte (137 as -119), as a HomeBase 2 reports one."""
+    own_channel: int = 0
+    """The ``device_channel`` of a device that is its own station: a 1255 entry for it lands
+    in the fake's one block, labelled with the cloud device type (:meth:`_own_label`)."""
     mode_table_store: dict[int, int] | None = None
     """``mode_id`` → the station param a pro-alarm station keeps that mode's table in
     (61301 Away, 61300 Home, …). With it a 1255 is stored as the base64 of its body in
@@ -1583,6 +1586,15 @@ class FakeStation:
             value = data.get("value", next(iter(data.values())))
             self.params.setdefault(subheader[2], {})[command] = str(value)
 
+    def _own_label(self) -> int | None:
+        """The label of a standalone device's one dump block (its cloud device type), when
+        the fake holds it; None for a hub."""
+        model = model_for_serial(self.serial)
+        if model is None or connect_type(self.serial, self.serial) is not ConnectType.SINGLE:
+            return None
+        label = model.cloud_device_type
+        return label if label in self.params else None
+
     def _own_blocks(self) -> list[int]:
         """The dump blocks that carry the station's own parameters (its guard mode).
 
@@ -1590,14 +1602,8 @@ class FakeStation:
         with its cloud device type (48 for a T8170), so an arm lands there too; 255 is
         written only when the fake holds it, or when there is no other block.
         """
-        blocks: list[int] = []
-        model = model_for_serial(self.serial)
-        if (
-            connect_type(self.serial, self.serial) is ConnectType.SINGLE
-            and model is not None
-            and model.cloud_device_type in self.params
-        ):
-            blocks.append(model.cloud_device_type)
+        own = self._own_label()
+        blocks: list[int] = [] if own is None else [own]
         if STATION_CHANNEL in self.params or not blocks:
             blocks.append(STATION_CHANNEL)
         for block in blocks:
@@ -2014,7 +2020,8 @@ class FakeStation:
         """As the live station: a receipt of the request's own type on channel 0 (no
         0x0547), and the table applied — each listed device's action, each count-down's
         delay into the channels it lists, every other value left as it was; or, with
-        :attr:`mode_table_store`, the body stored in the mode's param."""
+        :attr:`mode_table_store`, the body stored in the mode's param. A device that is its
+        own station is taken to do the same with its own entry (not seen on hardware)."""
         if obj.get("account_id") != self.account_id:
             return  # the real station drops these without a word
         code = self.mode_table_receipt_code
@@ -2027,8 +2034,11 @@ class FakeStation:
                 if param in own:
                     own[param] = stored
         elif code == 0 and self.apply_settings:
+            own_label = self._own_label()
+            relabel = {} if own_label is None else {self.own_channel: own_label}
             for channel, values in applied_params(obj).items():
-                block = self.params.setdefault(channel, {})
+                label = relabel.get(channel, channel)
+                block = self.params.setdefault(label, {})
                 block.update(
                     {param: self._reported(param, value) for param, value in values.items()}
                 )

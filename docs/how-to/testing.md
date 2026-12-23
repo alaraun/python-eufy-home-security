@@ -113,6 +113,13 @@ async def test_warm_start_needs_no_cloud() -> None:
   answers the 1700 recipes: `preset_points` (the 6034 answer), `preset_gotos`,
   `doorbell_payloads`, `bare_stops` and `pings` record what arrived, and
   `live_ends_unpinged_after` ends a live stream that gets no ping, as the camera does.
+  Its one block in `params` is labelled with the cloud device type
+  (`params={30: {1224: "1", 1225: "1", 1239: "9"}}` for a T8400 with its own Home and Away
+  actions); a mode table (1255) that names its `own_channel` (0) lands there.
+  Give the block the mode's delays and siren trigger too (1166, 1171 and 1510 `"0"` for
+  Home): a write waits a second for those a camera does not report.
+  `mode_table_receipt_code` makes a fake refuse a mode table and `apply_settings=False`
+  answer it without applying it; `mode_tables_received` lists every table sent.
   `device_ping_every` has the fake ping each session with 1152 that often, as a T8420 does,
   and close one that leaves `device_ping_close_after` (3) pings in a row unanswered;
   `device_ping_reply_code` is the result it sends for the client's answer (None: none), and

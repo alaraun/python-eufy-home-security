@@ -47,7 +47,7 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import StrEnum
@@ -690,6 +690,10 @@ class StationSession:
         self.channel_battery_reads: dict[int, tuple[BatteryRead, ...]] = {}
         """The parameters each channel's device gives its battery level in, set by the
         owning station; only log lines use it, to show such a value in %."""
+        self.own_device_channel: int | None = None
+        """The channel of the station's own device when it is one (a camera without a
+        HomeBase; None for a hub), set by the owning station; only log lines use it, to
+        name its action bits."""
         self._storage: StorageInfo | None = None
         self._last_probe = 0.0
         """When a parameter read last succeeded (the probe schedule's only clock)."""
@@ -1326,7 +1330,11 @@ class StationSession:
     # ── requests ─────────────────────────────────────────────────────────────
 
     async def async_get_params(
-        self, *, timeout: float | None = None, expect_channels: Iterable[int] | None = None
+        self,
+        *,
+        timeout: float | None = None,
+        expect_channels: Iterable[int] | None = None,
+        expect_params: Mapping[int, Collection[int]] | None = None,
     ) -> ParamDump:
         """Read every parameter of the station and its sub-devices (pure read).
 
@@ -1336,16 +1344,28 @@ class StationSession:
         follow. Pass the paired devices' channels (here or to the constructor, the
         default) to skip the settle wait: on a HomeBase 3 they all ride in the
         station's own frame. With no channels expected, the settle always runs.
+
+        ``expect_params`` (channel → parameter ids) also gives those parameters
+        :data:`PARAM_SETTLE` seconds to follow: a device that is its own station has one
+        block, so any frame of a dump in several, or a push, completes the channels.
         """
         timeout = _or(timeout, PARAM_QUERY_TIMEOUT)
         await self.async_connect()
         dump = ParamDump()
         channels = self._param_state.expect_channels if expect_channels is None else expect_channels
         expected = {STATION_CHANNEL, *channels}
+        whole: _Waiter | None = None  # collects every frame of the read, for expect_params
 
         def complete() -> bool:
             # Only the station itself expected: nothing tells the last block, so settle.
-            return len(expected) > 1 and expected <= dump.devices.keys()
+            return (
+                len(expected) > 1
+                and expected <= dump.devices.keys()
+                and all(
+                    set(params) <= dump.devices.get(ch, {}).keys()
+                    for ch, params in (expect_params or {}).items()
+                )
+            )
 
         def collect(inbound: Inbound) -> None:
             if inbound.type == FrameType.PARAM_NOTIFY and (obj := inbound.json()) is not None:
@@ -1354,6 +1374,10 @@ class StationSession:
         def done(inbound: Inbound) -> ParamDump | None:
             collect(inbound)
             return dump if STATION_CHANNEL in dump.devices else None
+
+        def rest(inbound: Inbound) -> bool | None:
+            collect(inbound)
+            return True if complete() else None
 
         def send() -> None:
             self._send_secure(
@@ -1365,6 +1389,8 @@ class StationSession:
         async with self._op("parameter read"):
             self._probing = True
             try:
+                if expect_params:
+                    whole = self._add_waiter(rest)
                 await self._request(
                     send,
                     done,
@@ -1375,11 +1401,16 @@ class StationSession:
                 self._last_probe = time.monotonic()
                 self._last_error = None
                 self._announce_connected()
-                if not complete():
+                if whole is not None:
+                    await asyncio.wait({whole.future}, timeout=PARAM_SETTLE)
+                    _raise_waiter_error(whole)
+                elif not complete():
                     await self._listen(collect, PARAM_SETTLE, until=complete)
                 full = self._param_state.expect_channels <= expected
                 self._param_state.complete_dump(dump.devices.keys() if full else None)
             finally:
+                if whole is not None:
+                    self._remove_waiter(whole)
                 self._probing = False
                 self._probe_ended_at = time.monotonic()
         return dump
@@ -1849,7 +1880,12 @@ class StationSession:
         raise DeviceTimeoutError(f"no reply from the station within {waited:.0f}s")
 
     async def async_set_mode_table(
-        self, table: ModeTable, *, verify: bool = True, timeout: float | None = None
+        self,
+        table: ModeTable,
+        *,
+        verify: bool = True,
+        timeout: float | None = None,
+        one_block: bool = False,
     ) -> None:
         """Write one guard mode's whole action table (``SET_ALL_ACTION``, 1255) and
         confirm it by reading the parameters back.
@@ -1863,7 +1899,10 @@ class StationSession:
         queues channel-0 frames, so a resend would only queue a second table. Raises
         :class:`DeviceTimeoutError` when not even the datagram was acknowledged, and
         ``UnsupportedError`` for a table whose delays cannot be expressed (before
-        anything is sent). ``verify=False`` skips the read-back.
+        anything is sent). ``verify=False`` skips the read-back. ``one_block``: the
+        station is a device of its own, whose dump may come in several frames of one
+        block, so the read-back waits for the parameters it checks (``expect_params`` of
+        :meth:`async_get_params`).
         """
         _LOGGER.info(
             "%s: writing the %s mode table (%d devices)",
@@ -1874,7 +1913,7 @@ class StationSession:
         # Acknowledged without a receipt: the read-back decides.
         await self.async_send_json_frame(CMD_SET_ALL_ACTION, table.encode, timeout=timeout)
         if verify:
-            await self._confirm_params(CMD_SET_ALL_ACTION, table.params())
+            await self._confirm_params(CMD_SET_ALL_ACTION, table.params(), one_block=one_block)
 
     async def async_send_json_frame(
         self,
@@ -1942,12 +1981,16 @@ class StationSession:
             return await resend_busy(attempt, started=started, log_name=self._log_name)
 
     async def _confirm_params(
-        self, command: int, expected: Mapping[int, Mapping[int, int]]
+        self, command: int, expected: Mapping[int, Mapping[int, int]], *, one_block: bool = False
     ) -> None:
-        """Read parameters until every ``channel → {param: value}`` in ``expected`` holds."""
+        """Read parameters until every ``channel → {param: value}`` in ``expected`` holds;
+        ``one_block`` as in :meth:`async_set_mode_table`."""
+        needed = {ch: values.keys() for ch, values in expected.items()} if one_block else None
         problem = ""
         for attempt in range(MODE_TABLE_READBACK_ATTEMPTS):
-            dump = await self.async_get_params(expect_channels=expected.keys())
+            dump = await self.async_get_params(
+                expect_channels=expected.keys(), expect_params=needed
+            )
             problem = ""
             for channel, values in sorted(expected.items()):
                 block = dump.devices.get(channel, {})
@@ -3024,6 +3067,7 @@ class StationSession:
             channel,
             self.channel_scopes.get(channel),
             battery=self.channel_battery_reads.get(channel, ()),
+            own_station=channel == self.own_device_channel,
         )
 
     @contextlib.asynccontextmanager

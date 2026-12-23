@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 
 from eufy_home_security.devices import station_config_support as scs
-from eufy_home_security.devices._station_config_data import FEATURES
+from eufy_home_security.devices._station_config_data import FEATURES, OWN_STATION_MODE_TABLES
+from eufy_home_security.devices._webrtc_routing_data import ROUTE_PROPERTIES
 from eufy_home_security.devices.app_models import APP_NO_OFF_MODE, APP_OFF_MODE_FIRMWARE
 from eufy_home_security.devices.model_settings import settings_of
 from eufy_home_security.devices.station_config_support import (
@@ -25,12 +29,14 @@ from eufy_home_security.devices.station_config_support import (
     min_firmware,
     mode_table_params,
     mode_table_storage,
+    own_station_models,
     restart_command,
     station_config_models,
     stored_mode_table_params,
 )
-from eufy_home_security.devices.support import Support
+from eufy_home_security.devices.support import Evidence, Support
 from eufy_home_security.devices.types import MODELS, DeviceKind
+from eufy_home_security.devices.webrtc import RouteDevice, app_webrtc_only
 from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p.station_config_codecs import (
     PRO_ALARM_MODE_TABLE_PARAMS,
@@ -40,6 +46,20 @@ from eufy_home_security.p2p.station_config_codecs import (
 from .verification_log import VERIFIED_MARK, log_rows
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _generator() -> ModuleType:
+    """The generator script as a module."""
+    path = ROOT / "scripts" / "gen_station_config.py"
+    spec = importlib.util.spec_from_file_location("gen_station_config", path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look their module up
+    spec.loader.exec_module(module)
+    return module
+
+
 CACHE = ROOT / ".work" / "cache" / "things_all"
 DATA = ROOT / ".work" / "notes" / "hb-config" / "data"
 
@@ -263,8 +283,151 @@ def test_unknown_carries_the_reason(code: str, feature: StationFeature, reason: 
     assert reason in evidence.source
 
 
+@pytest.mark.parametrize("code", ["T8400", "t8170", "T8200", "T8410C"])
+def test_a_camera_that_is_its_own_station_declares_its_mode_tables(code: str) -> None:
+    evidence = config_support(code, StationFeature.MODE_TABLES)
+    assert evidence.support is Support.DECLARED
+    assert evidence.source.startswith(f"the {code.upper()} handler builds arming_config as 1255")
+    assert "not seen" in evidence.note
+    assert mode_table_storage(code) is ModeTableStorage.ACTION_PARAMS
+    assert mode_table_params(code) == {
+        GuardMode.AWAY: 1239,
+        GuardMode.HOME: 1225,
+        GuardMode.CUSTOM_1: 1148,
+        GuardMode.CUSTOM_2: 1149,
+        GuardMode.CUSTOM_3: 1150,
+    }
+    assert stored_mode_table_params(code) == STORED_MODE_TABLE_PARAMS
+
+
+def test_a_camera_that_is_its_own_station_has_no_other_feature() -> None:
+    for feature in StationFeature:
+        evidence = config_support("T8400", feature)
+        if feature is StationFeature.MODE_DELAYS:
+            assert evidence.support is Support.UNKNOWN
+            assert "no entry or exit delay" in evidence.source
+        elif feature is not StationFeature.MODE_TABLES:
+            assert evidence == Evidence(Support.UNKNOWN, "T8400 is not a station model on record")
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("T8210", "the T8210 thing description declares no arming_config"),
+        ("T8172", "over WebRTC"),
+        ("T8174", "over WebRTC"),
+        ("T8180", "over WebRTC"),
+        ("T8404", "over WebRTC"),
+        ("T8215", "the T8215 thing description declares no arming_config"),
+        ("T84A1", "the T84A1 handler builds arming_config as None, not 1255"),
+        ("T8450", "no thing description or handler of the T8450 is on record"),
+        ("T8530", "T8530 is not a station model on record"),
+    ],
+)
+def test_a_camera_without_the_action_carries_the_reason(code: str, reason: str) -> None:
+    evidence = config_support(code, StationFeature.MODE_TABLES)
+    assert evidence.support is Support.UNKNOWN
+    assert reason in evidence.source
+    assert evidence.note == ""
+    assert mode_table_storage(code) is None
+    assert mode_table_params(code) == {}
+
+
+def _below(bound: str) -> str:
+    """The version just below ``bound``, with 999 in each part after the lowered one."""
+    parts = [int(p) for p in bound.split(".")]
+    last = max(i for i, part in enumerate(parts) if part)
+    lowered = [*parts[:last], parts[last] - 1, *[999] * (len(parts) - last - 1)]
+    return ".".join(map(str, lowered))
+
+
+def test_every_catalogued_camera_and_doorbell_has_an_own_station_grade() -> None:
+    assert own_station_models() == tuple(sorted(OWN_STATION_MODE_TABLES))
+    assert not OWN_STATION_MODE_TABLES.keys() & FEATURES.keys()
+    video = {DeviceKind.CAMERA, DeviceKind.DOORBELL}
+    assert {c for c, m in MODELS.items() if m.kind in video} <= OWN_STATION_MODE_TABLES.keys()
+    for code, (grade, source) in OWN_STATION_MODE_TABLES.items():
+        assert MODELS[code[:5]].kind in video, code
+        assert grade in {"declared", "unknown"}
+        assert code in source
+
+
+#: The bounds of the route rule's firmware conditions, one below each, and the extremes.
+_ROUTE_FIRMWARE = (
+    None,
+    "",
+    "0.0.0.1",
+    *sorted(
+        {
+            text
+            for properties in ROUTE_PROPERTIES.values()
+            for _, _, available, read in properties
+            for group in (*available, *read)
+            for kind, _, bound in group
+            if kind == "device_version"
+            for text in (bound, bound + ".1", _below(bound))
+        }
+    ),
+    "99.9.9.9",
+)
+
+
+@pytest.mark.parametrize("tail", ["P1000000001", "P2000000001"])
+def test_a_camera_is_declared_only_where_the_app_reaches_it_over_p2p(tail: str) -> None:
+    """Every product against the route rule, around each firmware bound."""
+    moved = set()
+    for code, (grade, source) in OWN_STATION_MODE_TABLES.items():
+        serial = code[:5] + tail
+        for firmware in _ROUTE_FIRMWARE:
+            route = RouteDevice(serial=serial, product_code=code, firmware=firmware)
+            evidence = config_support(
+                code, StationFeature.MODE_TABLES, firmware=firmware, serial=serial
+            )
+            if grade == "declared" and app_webrtc_only(route):
+                moved.add(code)
+                assert evidence.support is Support.UNKNOWN, (code, firmware)
+                assert "over WebRTC" in evidence.source
+                assert evidence.note == ""
+            else:
+                assert (evidence.support, evidence.source) == (grade, source), (code, firmware)
+    assert moved == {"T8174", "T8180", "T8404"} | ({"T8170"} if tail[1] != "2" else set())
+
+
+def test_without_a_serial_the_route_rule_reads_an_empty_one() -> None:
+    def support(firmware: str | None) -> Support:
+        return config_support("t8170", StationFeature.MODE_TABLES, firmware=firmware).support
+
+    assert [support(f) for f in (None, "3.3.9.9", "3.4.0.0")] == [
+        Support.DECLARED,
+        Support.DECLARED,
+        Support.UNKNOWN,
+    ]
+
+
+_BODY = {"mode_id": 1, "devices": [{"device_channel": 0, "action": 9}]}
+
+
+@pytest.mark.parametrize(
+    ("declares", "recipe", "grade"),
+    [
+        (True, {"cmd": 1255, "params": _BODY}, "declared"),
+        (True, {"cmd": 1255, "params": _BODY, "webRtc": True}, "unknown"),
+        (True, {"cmd": 1350, "subCmd": 1254, "params": _BODY}, "unknown"),
+        (True, {"cmd": 1255, "params": {**_BODY, "devices": []}}, "unknown"),
+        (True, {}, "unknown"),
+        (False, {"cmd": 1255, "params": _BODY}, "unknown"),
+    ],
+)
+def test_the_generator_declares_only_the_librarys_own_request(
+    declares: bool, recipe: dict[str, Any], grade: str
+) -> None:
+    found, source = _generator().own_station_grade("T8400", declares, _BODY, recipe)
+    assert found == grade
+    assert "T8400" in source
+
+
 def test_lookups_for_a_model_not_on_record() -> None:
-    for code in (None, "T8170"):
+    for code in (None, "T8530"):
         assert config_support(code, StationFeature.SCHEDULE).support is Support.UNKNOWN
         assert mode_table_storage(code) is None
         assert mode_table_params(code) == {}

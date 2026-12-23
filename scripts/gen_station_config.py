@@ -13,6 +13,11 @@ tracking times, firmware gates and the restart request. Hardware grades are not
 generated (``station_config_support._VERIFIED``). Runs on a maintainer host only;
 nothing at runtime executes vendor code.
 
+A second table grades the mode-table write (1255) of every catalogued camera and
+doorbell, and of their cached product variants, as its own station (no HomeBase): the
+handler runs with the device as its own parent and must hand the library's body on
+unchanged.
+
     gen_station_config.py [--data DIR] [--cache DIR] [--remote-config FILE] [--out FILE] [--check]
 
 ``--data`` holds ``hb_capability_config.json`` (the app's asset); ``--cache`` the thing
@@ -34,7 +39,9 @@ from types import ModuleType
 from typing import Any
 
 from eufy_home_security.devices.station_config_support import ModeTableStorage, StationFeature
+from eufy_home_security.devices.types import MODELS, SERIAL_PREFIX_LEN, DeviceKind
 from eufy_home_security.models import GuardMode
+from eufy_home_security.p2p.mode_actions import ModeTable
 from eufy_home_security.p2p.station_config_codecs import STORED_MODE_TABLE_PARAMS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +85,12 @@ TABLE_MODES = (
     GuardMode.DISARMED,
 )
 PRO_ALARM_PARAMS = range(61300, 61310)
+
+#: The kinds with an own-station grade, by the prefix of the product code.
+OWN_STATION_KINDS = frozenset({DeviceKind.CAMERA, DeviceKind.DOORBELL})
+#: The mode table the library writes for a device on its own (channel 0; record and
+#: notification on in Home).
+OWN_STATION_BODY: Mapping[str, Any] = ModeTable(mode=GuardMode.HOME, actions={0: 9}).request("0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,8 +250,12 @@ class Model:
     restart: tuple[int, int | None] | None
 
 
+def _not_on_record(code: str) -> str:
+    return f"no thing description or handler of the {code} is on record"
+
+
 def _unknown_model(code: str) -> Model:
-    reason = f"no thing description or handler of the {code} is on record"
+    reason = _not_on_record(code)
     return Model({f.value: ("unknown", reason) for f in StationFeature}, None, {}, (), None)
 
 
@@ -253,14 +270,19 @@ def _storage(params: Mapping[int, int]) -> str | None:
     return ModeTableStorage.ACTION_PARAMS.value
 
 
+def _description(tm: ModuleType, cache: Path, code: str) -> Mapping[str, Any]:
+    """The cached thing description of ``code``."""
+    td: Mapping[str, Any] = tm.load_td(cache, code)
+    return td["things_list"][0] if "things_list" in td else td
+
+
 def _model(
     tm: ModuleType,
     cache: Path,
     code: str,
     professional: frozenset[str],
 ) -> Model:
-    td = tm.load_td(cache, code)
-    td = td["things_list"][0] if "things_list" in td else td
+    td = _description(tm, cache, code)
     properties = {p["identifier"]: p for p in td.get("properties", [])}
     actions = {a["identifier"] for a in td.get("actions", [])}
     device = _device(code)
@@ -408,6 +430,59 @@ def _grade(
     return ("declared", f"the {code} handler builds {names} as {wires} ({app}){route}")
 
 
+def own_station_grade(
+    code: str, declares: bool, body: Mapping[str, Any], recipe: Mapping[str, Any]
+) -> tuple[str, str]:
+    """``(grade, source)`` of the mode tables of a ``code`` that is its own station: whether
+    its thing description ``declares`` the action, and the ``recipe`` its handler builds
+    for ``body`` with the device as its own parent."""
+    feature = StationFeature.MODE_TABLES
+    (request,) = REQUESTS[feature]
+    grade = _grade(
+        code,
+        feature,
+        declared=lambda _: declares,
+        built={(feature.value, request.identifier): recipe},
+        properties={},
+        flags={},
+        professional=frozenset(),
+    )
+    if grade[0] != "declared":
+        return grade
+    if recipe.get("params") != body:
+        return ("unknown", f"the {code} handler changes the body of {request.identifier}")
+    return (
+        "declared",
+        f"the {code} handler builds {request.identifier} as {request.wire} for a device "
+        "that is its own station (eufy app)",
+    )
+
+
+def own_stations(tm: ModuleType, cache: Path) -> dict[str, tuple[str, str]]:
+    """The own-station grade of every camera and doorbell, catalogued or cached, by code."""
+    cached = set(tm.cached_product_codes(cache))
+    (request,) = REQUESTS[StationFeature.MODE_TABLES]
+    out: dict[str, tuple[str, str]] = {}
+    for code in sorted(cached | MODELS.keys()):
+        model = MODELS.get(code[:SERIAL_PREFIX_LEN])
+        if model is None or model.kind not in OWN_STATION_KINDS:
+            continue
+        if code not in cached:
+            out[code] = ("unknown", _not_on_record(code))
+            continue
+        actions = {a["identifier"] for a in _description(tm, cache, code).get("actions", [])}
+        job = {
+            "kind": request.kind,
+            "identifier": request.identifier,
+            "payload": OWN_STATION_BODY,
+            "device": _device(code),
+        }
+        (recipe,) = _run(tm, tm.handler_file(cache, code), [job])
+        declares = request.identifier in actions
+        out[code] = own_station_grade(code, declares, OWN_STATION_BODY, recipe)
+    return out
+
+
 def generate(data: Path, cache: Path, remote_config: Path) -> dict[str, Any]:
     tm = _harness()
     capabilities = json.loads((data / CAPABILITY_FILE).read_text(encoding="utf-8"))
@@ -428,6 +503,7 @@ def generate(data: Path, cache: Path, remote_config: Path) -> dict[str, Any]:
         "template": int(remote["template_version"]),
         "models": models,
         "min_firmware": min_firmware,
+        "own_stations": own_stations(tm, cache),
     }
 
 
@@ -484,6 +560,18 @@ def render(result: Mapping[str, Any]) -> str:
         if m.restart is not None:
             cmd, sub = m.restart
             lines.append(f"    {json.dumps(code)}: ({cmd}, {'None' if sub is None else sub}),")
+    lines += [
+        "}",
+        "",
+        "#: Per camera and doorbell product code: the grade and source of the mode-table write",
+        "#: (1255) on a device that is its own station (no HomeBase).",
+        "OWN_STATION_MODE_TABLES: Final[dict[str, tuple[str, str]]] = {",
+    ]
+    for code, (grade, source) in result["own_stations"].items():
+        lines.append(f"    {json.dumps(code)}: (")
+        lines.append(f"        {json.dumps(grade)},")
+        lines.append(f"        {json.dumps(source)},")
+        lines.append("    ),")
     lines.append("}")
     return "\n".join(lines) + "\n"
 

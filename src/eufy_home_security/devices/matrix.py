@@ -24,6 +24,7 @@ from .station_config_support import (
     min_firmware,
     mode_table_params,
     mode_table_storage,
+    own_station_models,
     restart_command,
     station_config_models,
 )
@@ -167,6 +168,37 @@ def _station_config_section() -> list[str]:
                 for feature in StationFeature
             ),
         )
+    return out
+
+
+def _own_station_section() -> list[str]:
+    """The mode-table grades of cameras and doorbells that are their own station, with
+    the products of each."""
+    out = [
+        "",
+        "### Per-mode actions of a camera that is its own station",
+        "",
+        "The `mode_tables` grade of a camera or doorbell without a HomeBase. Where it is "
+        "*declared*, the library writes the camera's `record` and `notification` actions "
+        "per mode, provided the camera reports them over the local connection (one whose "
+        "actions only the cloud has is refused); no camera has been seen accepting the "
+        "write. Every other station configuration feature is *unknown* there.",
+        "",
+        "The table reads an unknown firmware. A product whose route depends on its firmware "
+        "is *unknown* where the app reaches it only over WebRTC "
+        "([WebRTC or P2P](../protocol/media.md#webrtc-or-p2p-declared-eufy-app)): "
+        "the T8170 from 3.4.0.0, except the serials the rule leaves on P2P.",
+        "",
+    ]
+    groups: dict[tuple[Support, str], list[str]] = {}
+    for code in own_station_models():
+        evidence = config_support(code, StationFeature.MODE_TABLES)
+        key = (evidence.support, evidence.source.replace(code, "product"))
+        groups.setdefault(key, []).append(code)
+    out += _table(
+        ("support", "source", "products"),
+        ((support, source, " ".join(codes)) for (support, source), codes in sorted(groups.items())),
+    )
     return out
 
 
@@ -342,6 +374,7 @@ def render_support_matrix() -> str:
     out += _doors_section()
     out += _battery_voltage_section()
     out += _station_config_section()
+    out += _own_station_section()
     out += [
         "",
         "## Settings",

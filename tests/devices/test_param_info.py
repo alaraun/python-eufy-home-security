@@ -227,6 +227,14 @@ def test_a_base64_json_value_is_shown_with_its_location_masked() -> None:
     assert value in info.raw(value)
 
 
+def test_an_own_stations_action_mask_names_only_the_bits_it_offers() -> None:
+    """The other bits mean something else than on a paired camera: shown raw."""
+    own = param_info(1225, 0, Scope.CAMERA, own_station=True)
+    assert own.value("13") == "notification, record (+0x4)"
+    assert own.change("9", "7").endswith(": -notification (9 → 7)")
+    assert param_info(1225, 0, Scope.CAMERA).value("13") == "notification, record, station_alarm"
+
+
 def test_sub_device_settings_never_match_the_station_channel() -> None:
     assert param_info(1167, 0).label == "alarm_delay_away"
     assert param_info(1167, STATION_CHANNEL).label == "ALARM_DELAY_AWAY?"
