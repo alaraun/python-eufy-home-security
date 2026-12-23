@@ -1207,6 +1207,7 @@ class EufySecurity:
             "cloud_problems_reported": True,
             "max_sessions": self._max_sessions,
             "e2e_keys": self._e2e_key_provider(serial),
+            "on_link_up": partial(self._lock_online.heard, serial, OnlineSource.SESSION),
         }
         if app_webrtc_only(route_device(device)):
             return StationSession(
@@ -1956,8 +1957,10 @@ class EufySecurity:
         return {d.device_sn: d for d in (*self._listed_lock_devices(), *own) if is_graded_lock(d)}
 
     def _has_live_session(self, device_sn: str) -> bool:
+        """Whether a link to the lock stands, its handshake answered
+        (:attr:`.StationSession.connected`), announced or not."""
         station = self.stations.get(device_sn)
-        return station is not None and station.connected
+        return station is not None and station.session.connected
 
     def _online_changed(self, device_sn: str) -> None:
         if (station := self.stations.get(device_sn)) is not None:
@@ -2613,7 +2616,6 @@ class EufySecurity:
     def _on_station_event(self, event: Event) -> None:
         if isinstance(event, ConnectionChanged) and event.connected:
             self._note_link_path(event.station_sn)
-            self._lock_online.heard(event.station_sn, OnlineSource.SESSION)
         if isinstance(event, SecurityEvent):
             self._deliver(event)
             return

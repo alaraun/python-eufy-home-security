@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,10 +18,10 @@ from eufy_home_security import lock_online
 from eufy_home_security._logging import redact_serial
 from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud.models import CloudDevice
+from eufy_home_security.devices.locks import LockState
 from eufy_home_security.devices.online import OnlineReading, OnlineSource
 from eufy_home_security.devices.types import MODELS
 from eufy_home_security.events import (
-    ConnectionChanged,
     DeviceOnlineChanged,
     Event,
     EventBus,
@@ -28,13 +29,20 @@ from eufy_home_security.events import (
     SecurityEvent,
     StationStateChanged,
 )
-from eufy_home_security.exceptions import CommunicationError
+from eufy_home_security.exceptions import CommunicationError, StationUnreachableError
 from eufy_home_security.identity import StationClaims
 from eufy_home_security.inclusion import Reach
 from eufy_home_security.lock_online import LockOnline
-from eufy_home_security.station import Station
+from eufy_home_security.p2p.session import StationSession
 from eufy_home_security.storage import MemoryStore
-from eufy_home_security.testing import SYNTHETIC, FakeCloud, build_eufy_security, warm_store
+from eufy_home_security.testing import (
+    SYNTHETIC,
+    FakeCloud,
+    FakeLock,
+    FakeStation,
+    build_eufy_security,
+    warm_store,
+)
 from tests.virtual_time import run_virtual
 
 LOCK_SN = "T85D0P2000000001"
@@ -804,10 +812,10 @@ def test_a_video_lock_on_its_own_reports_the_same_in_its_stations_state(
         assert reading == OnlineReading(online=False, source=CLOUD, observed_at=0, code=3)
         assert _sub_state(account, VIDEO_LOCK_SN) == (False, 3)
         assert states[-1] is False
-        account.eufy._on_station_event(ConnectionChanged(station_sn=VIDEO_LOCK_SN, connected=True))
+        account.eufy._lock_online.heard(VIDEO_LOCK_SN, SESSION)
         assert _sub_state(account, VIDEO_LOCK_SN) == (True, None)
         with monkeypatch.context() as patch:
-            patch.setattr(Station, "connected", property(lambda _station: True))
+            patch.setattr(StationSession, "connected", property(lambda _session: True))
             await account.eufy.async_refresh_cloud_state()
             await asyncio.sleep(1)
             assert account.eufy._lock_online.next_fetch() is None  # its session is up
@@ -822,6 +830,115 @@ def test_a_video_lock_on_its_own_reports_the_same_in_its_stations_state(
         await account.eufy.async_close()
 
     run_virtual(main())
+
+
+# ── a lock reached over its own session ──────────────────────────────────────
+
+BATTERY_LOCK_SN = "T8506P2000000001"
+
+
+@asynccontextmanager
+async def offline_own_lock(
+    monkeypatch: pytest.MonkeyPatch, serial: str = BATTERY_LOCK_SN
+) -> AsyncIterator[tuple[EufySecurity, FakeStation]]:
+    """A client whose lock on its own, behind a :class:`FakeStation`, eufy lists as offline:
+    every list repeats that, and each is taken as the confirming one."""
+    monkeypatch.setattr(lock_online, "OFFLINE_CONFIRM_SECONDS", 0.0)
+    fake = FakeStation(serial=serial)
+    await fake.start()
+    lock = FakeLock(serial=serial, channel=1, user_id=SYNTHETIC.account_id)
+    fake.locks[1] = lock
+    member = {
+        "admin_user_id": SYNTHETIC.account_id,
+        "action_user_id": SYNTHETIC.account_id,
+        "member_type": 2,
+        "short_user_id": "0001",
+    }
+    cloud = FakeCloud(
+        devices=[own_station(serial, "0") | {"device_channel": 1, "member": member}],
+        cipher_keys={serial: fake.ecc_private_key_hex},
+        lock_public_keys=lock.public_keys(),
+    )
+    eufy = build_eufy_security(
+        email=SYNTHETIC.email, store=MemoryStore(), cloud=cloud, stations={serial: fake}
+    )
+    try:
+        await eufy.async_discover(refresh=True)
+        await eufy.async_refresh_cloud_state()
+        assert eufy.device_online(serial) == OnlineReading(
+            online=False, source=CLOUD, observed_at=0
+        )
+        yield eufy, fake
+    finally:
+        await eufy.async_close()
+        fake.stop()
+
+
+async def _command(eufy: EufySecurity) -> None:
+    assert await eufy.async_lock(BATTERY_LOCK_SN) is LockState.LOCKED
+
+
+async def _parameter_read(eufy: EufySecurity) -> None:
+    await eufy.stations[BATTERY_LOCK_SN].session.async_get_params()
+
+
+async def _setting_write(eufy: EufySecurity) -> None:
+    await eufy.stations[BATTERY_LOCK_SN].session.async_send_command(
+        1035, payload={"a": 1}, timeout=0.1
+    )
+
+
+async def _live_view(eufy: EufySecurity) -> None:
+    await eufy.stations[BATTERY_LOCK_SN].session.async_open_live(1)
+
+
+async def _connect(eufy: EufySecurity) -> None:
+    await eufy.stations[BATTERY_LOCK_SN].session.async_connect()
+
+
+@pytest.mark.parametrize(
+    "use",
+    [_command, _parameter_read, _setting_write, _live_view, _connect],
+    ids=lambda f: f.__name__,
+)
+async def test_a_lock_reached_over_its_session_reads_online(
+    monkeypatch: pytest.MonkeyPatch, use: Callable[[EufySecurity], Awaitable[None]]
+) -> None:
+    """Whatever used the session, and for every list fetched while the link is up."""
+    async with offline_own_lock(monkeypatch) as (eufy, _fake):
+        session = OnlineReading(online=True, source=SESSION, observed_at=0)
+        await use(eufy)
+        for _ in range(3):
+            assert eufy.stations[BATTERY_LOCK_SN].session.connected
+            assert eufy.device_online(BATTERY_LOCK_SN) == session
+            await eufy.async_refresh_cloud_state()
+        eufy.stations[BATTERY_LOCK_SN].session._teardown("idle")
+        await eufy.async_refresh_cloud_state()
+        await eufy.async_refresh_cloud_state()
+        assert eufy.device_online(BATTERY_LOCK_SN) == OnlineReading(
+            online=False, source=CLOUD, observed_at=0
+        )
+        await _connect(eufy)  # the next link
+        assert eufy.device_online(BATTERY_LOCK_SN) == session
+
+
+async def test_a_lock_that_does_not_answer_the_handshake_stays_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An open socket to it is no answer."""
+    monkeypatch.setattr("eufy_home_security.p2p.session.HANDSHAKE_TIMEOUT", 0.1)
+    async with offline_own_lock(monkeypatch) as (eufy, fake):
+        fake.answer_conn_init = False
+        connects = asyncio.ensure_future(_connect(eufy))
+        session = eufy.stations[BATTERY_LOCK_SN].session
+        while not session.link_generation:
+            await asyncio.sleep(0.005)
+        assert not session.connected  # the socket is open, the handshake not answered yet
+        await eufy.async_refresh_cloud_state()
+        with pytest.raises(StationUnreachableError, match="handshake"):
+            await connects
+        reading = eufy.device_online(BATTERY_LOCK_SN)
+        assert reading == OnlineReading(online=False, source=CLOUD, observed_at=0)
 
 
 @pytest.mark.parametrize(("own", "expected"), [("1", (True, None)), ("2", (False, 2))])

@@ -613,6 +613,7 @@ class StationSession:
         key_override: KeyOverrideStore | None = None,
         command_channel: int = STATION_CHANNEL,
         link_factory: Callable[[LinkHost], StationLink] | None = None,
+        on_link_up: Callable[[], None] | None = None,
     ) -> None:
         # command_channel: see the command_channel property.
         # max_sessions: see the max_sessions property.
@@ -638,6 +639,9 @@ class StationSession:
         # key_override: the station's opt-in key override (none: the named key only).
         # link_factory: builds the link to the station from the session (None: P2P, from
         # the P2P arguments above; another link leaves them unused).
+        # on_link_up: called each time a link to the station stands, its handshake answered
+        # (a short-lived session's too), whatever connected it; ConnectionChanged waits for
+        # an answered parameter read.
         self.serial = serial.strip()
         self._command_channel = _checked_command_channel(command_channel)
         self._e2e_keys = e2e_keys
@@ -647,6 +651,7 @@ class StationSession:
         self._e2e_key_fetches: dict[int, _CipherKeyFetch] = {}
         """The cipher key fetches in flight, by key id (shared as :attr:`_e2e_cipher_keys`)."""
         max_sessions = _session_budget(max_sessions)
+        self._on_link_up = on_link_up
         self.on_demand = on_demand
         self._idle_close = idle_close
         self._last_used = time.monotonic()
@@ -1255,6 +1260,7 @@ class StationSession:
                 self._raise_if_closed()
             if not self._link.connected:  # lost after the handshake (the key's record)
                 raise StationUnreachableError("the link went down during the connect")
+            self._report_link_up()
             if isinstance(self._last_error, _KEY_FAILURES):
                 self._last_error = None  # the station took the key
                 if self.on_demand:
@@ -3184,6 +3190,7 @@ class StationSession:
             held_keys=p2p._held_keys,
             key_override=p2p._key_override,
             command_channel=self._command_channel,
+            on_link_up=self._on_link_up,
         )
         short._e2e_cipher_keys = self._e2e_cipher_keys
         short._e2e_key_fetches = self._e2e_key_fetches
@@ -3684,6 +3691,15 @@ class StationSession:
         stream._download_finished(MEDIA_DRAIN_GAP)
 
     # ── connection internals ─────────────────────────────────────────────────
+
+    def _report_link_up(self) -> None:
+        """Call ``on_link_up``; a failing one is logged and leaves the connect as it is."""
+        if self._on_link_up is None:
+            return
+        try:
+            self._on_link_up()
+        except Exception:
+            _LOGGER.exception("%s: link listener failed", self._log_name)
 
     def _announce_connected(self) -> None:
         """Emit ConnectionChanged(True) once per connection, after an application reply."""

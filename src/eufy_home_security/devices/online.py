@@ -42,7 +42,7 @@ class OnlineSource(StrEnum):
     PUSH = "push"
     """A cloud push the device caused."""
     SESSION = "session"
-    """A P2P or WebRTC session with the device."""
+    """A P2P or WebRTC session with the device, its handshake answered, whatever used it."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

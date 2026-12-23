@@ -49,6 +49,7 @@ from eufy_home_security.p2p.session.link import (
 from eufy_home_security.p2p.transport import SilentLinkError, Wake
 from eufy_home_security.p2p.xzyh import Frame, FrameCipher, FrameType
 from eufy_home_security.testing import SYNTHETIC, FakeStation
+from tests.p2p.test_session import Provider
 from tests.p2p.test_session_device_ping import HELD_SESSIONS, _connect_held, _HeldProvider
 
 IDENTITY = CommandIdentity(SYNTHETIC.account_id, "user")
@@ -638,3 +639,82 @@ async def test_a_link_lost_while_the_key_is_recorded_fails_the_connect_typed(
     finally:
         latch.hold.set()
         await session.async_close()
+
+
+async def _no_credentials(**_: object) -> P2PCredentials:
+    raise AssertionError("the fake link loads no credentials")
+
+
+async def test_every_link_that_stands_is_told_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first connect, the supervisor's reconnect and a short-lived session's link; a
+    request on a link that is up tells nothing."""
+    monkeypatch.setattr(session_module, "RECONNECT_BACKOFF", (0.05,))
+    station = FakeStation()
+    await station.start()
+    up: list[int] = []
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        Provider(station),
+        host="127.0.0.1",
+        port=station.discovery_port,
+        expect_channels=(0,),
+        on_link_up=lambda: up.append(station.conn_inits),
+    )
+    try:
+        await session.async_start()
+        await session.async_get_params()
+        assert up == [1]
+        station.send_close()
+        async with asyncio.timeout(5):
+            while len(up) < 2:
+                await asyncio.sleep(0.01)
+        await session.async_trigger_frame("/zx/clip.zxvideo", 1)
+        assert up == [1, 2, 3]
+    finally:
+        await session.async_close()
+        station.stop()
+
+
+@pytest.mark.parametrize("ended", ["unanswered", "lost", "closed"])
+async def test_a_link_that_does_not_stand_is_not_told(
+    monkeypatch: pytest.MonkeyPatch, ended: str
+) -> None:
+    """No handshake reply, a link lost before the connect ended, a close meanwhile."""
+    up: list[bool] = []
+
+    class Ending(FakeLink):
+        async def connect(self) -> CommandIdentity:
+            identity = await super().connect()
+            if ended == "unanswered":
+                self.up = False
+                raise StationUnreachableError("no handshake reply")
+            if ended == "lost":
+                self.up = False
+            else:
+                session._closed = True
+            return identity
+
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        _no_credentials,
+        link_factory=Ending,
+        on_link_up=lambda: up.append(True),
+    )
+    with pytest.raises(StationUnreachableError):
+        await session.async_connect()
+    assert up == []
+
+
+async def test_a_failing_link_listener_does_not_fail_the_connect(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def failing() -> None:
+        raise ValueError("listener bug")
+
+    session = StationSession(
+        SYNTHETIC.station_sn, _no_credentials, link_factory=FakeLink, on_link_up=failing
+    )
+    await session.async_connect()
+    assert session.connected
+    assert "link listener failed" in caplog.text
+    await session.async_close()
