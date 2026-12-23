@@ -23,7 +23,7 @@ from .cloud.const import (
 )
 from .devices.locks import LOCK_OFFLINE_EVENT, PUSH_STATES
 from .devices.online import OnlineReading, OnlineSource, listed_online
-from .events import DeviceOnlineChanged, EventBus, SecurityEvent
+from .events import DetectionType, DeviceOnlineChanged, EventBus, SecurityEvent
 from .station.locks import LOCK_PUSH_MAX_AGE_SECONDS, LOCK_REPORT_SLACK_SECONDS
 
 if TYPE_CHECKING:
@@ -178,17 +178,23 @@ class LockOnline:
         self._set(serial, lock, OnlineReading(online=True, source=source, observed_at=observed_at))
 
     def on_push(self, event: SecurityEvent) -> None:
-        """Take a cloud push: one about a state of the lock was caused by the lock, one that
-        calls it offline asks for a fetch."""
-        if event.device_sn is None or event.event_type not in PUSH_STATES:
-            return
+        """Take a push. One only the lock can have caused (:func:`_from_the_lock`) says it was
+        online when it sent that: by the push's own time, else on arrival, which says nothing
+        of a further copy (:attr:`~.events.SecurityEvent.enriches`). One that names no device
+        is about its station. The push that calls the lock offline asks for a fetch."""
         now = time.time()
         at = now if event.event_time_ms is None else event.event_time_ms / 1000
         age = max(0.0, now - at)
-        if event.event_type != LOCK_OFFLINE_EVENT:
-            slack = LOCK_REPORT_SLACK_SECONDS  # dated by another clock than the list's request
-            self.heard(event.device_sn, OnlineSource.PUSH, age=age, slack=slack)
-        elif age <= LOCK_PUSH_MAX_AGE_SECONDS and event.device_sn in self._scope():
+        if _from_the_lock(event):
+            serial = event.device_sn or event.station_sn
+            if serial is not None and not (event.enriches and event.event_time_ms is None):
+                slack = LOCK_REPORT_SLACK_SECONDS  # dated by another clock than the list's request
+                self.heard(serial, OnlineSource.PUSH, age=age, slack=slack)
+        elif (
+            event.event_type == LOCK_OFFLINE_EVENT
+            and age <= LOCK_PUSH_MAX_AGE_SECONDS
+            and event.device_sn in self._scope()
+        ):
             self._ask_for_push(time.monotonic())
 
     def _ask_for_push(self, now: float) -> None:
@@ -242,6 +248,20 @@ class LockOnline:
                 due = self._last_fetch + OFFLINE_REFRESH_SECONDS
                 if due <= lock.offline_since + OFFLINE_REFRESH_WINDOW:
                     yield due
+
+
+def _from_the_lock(event: SecurityEvent) -> bool:
+    """Whether only the device itself can have caused ``event`` (the library's rule, the eufy app
+    has none): the bolt moved or jammed, or something was detected or rang.
+
+    An ``event_type`` the library does not name never counts, also where
+    :attr:`~.events.SecurityEvent.detection` takes the kind from other fields: eufy's servers may
+    have sent it, as they send :data:`LOCK_OFFLINE_EVENT`.
+    """
+    code = event.event_type
+    if code in PUSH_STATES:
+        return code != LOCK_OFFLINE_EVENT
+    return event.detection is not None and (code is None or code in DetectionType)
 
 
 def _state(reading: OnlineReading | None) -> tuple[bool, int | None] | None:

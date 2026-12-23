@@ -33,7 +33,14 @@ from .cloud.const import CLOUD_STATE_REFRESH, FACES_BY_IDS_PATH, firmware_ota_ty
 from .cloud.models import CloudDevice, CloudInvite, FirmwareUpdate, LoginCaptcha, PendingInvites
 from .cloud.status import CloudStatus, DeviceListSource
 from .devices.lock_routes import LockForm, lock_route
-from .devices.locks import STATE_CODES, LockBattery, LockReading, LockState, LockStateSource
+from .devices.locks import (
+    PUSH_STATES,
+    STATE_CODES,
+    LockBattery,
+    LockReading,
+    LockState,
+    LockStateSource,
+)
 from .devices.model_settings import (
     Setting,
     bundled_codes,
@@ -2713,6 +2720,9 @@ class EufySecurity:
     def _deliver(self, event: SecurityEvent) -> None:
         """Emit a security event from either channel, then the guard-mode change it carries.
 
+        A lock it says is online reads so before a ring or detection is emitted, but after the
+        lock state a lock push carries, so that push shows no older state as online.
+
         An arming push's ``arming`` (``guard_mode``) is the selected mode and its ``mode``
         the effective one (see :class:`~.events.GuardModeChanged`).
         """
@@ -2725,10 +2735,14 @@ class EufySecurity:
         admitted = self._admit(event)
         if admitted is None:
             return
+        names_state = admitted.event_type in PUSH_STATES
+        if not names_state:
+            self._lock_online.on_push(admitted)
         self._bus.emit(admitted)
         if not any(hub.note_lock_push(admitted) for hub in self.stations.values()):
             self._listed_locks.on_push(admitted)
-        self._lock_online.on_push(admitted)
+        if names_state:
+            self._lock_online.on_push(admitted)
         if (alarm := self._alarms.push(admitted)) is not None:
             self._emit_alarm(alarm)
         if admitted.guard_mode is None or not admitted.station_sn:

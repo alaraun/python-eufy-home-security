@@ -387,10 +387,12 @@ Bluetooth connection makes a device of some models online.
 `EufySecurity.device_online` builds on it for locks without a held session: an offline
 status counts once a second list, asked for 60 s or more later, repeats it, and what the
 lock itself sends after a list was asked for outweighs that list ([the
-guide](../how-to/home-assistant.md#locks)). A push is dated by another clock than the
-list's request, so one dated less than 30 s before the request counts too when it arrives
-after it. For every other device the library reads its station's report of 1131, or its
-own session with the station.
+guide](../how-to/home-assistant.md#locks)). Both are the library's rules, not the app's.
+Of its pushes, those only the lock can have caused count: a lock or unlock, a ring, a
+detection ([which ones](events.md#pushes-that-say-a-lock-is-online)). A push is dated by
+another clock than the list's request, so one dated less than 30 s before the request
+counts too when it arrives after it. For every other device the library reads its
+station's report of 1131, or its own session with the station.
 
 ## Houses and the security realm's lists
 

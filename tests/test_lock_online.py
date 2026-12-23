@@ -22,10 +22,14 @@ from eufy_home_security.devices.locks import LockState
 from eufy_home_security.devices.online import OnlineReading, OnlineSource
 from eufy_home_security.devices.types import MODELS
 from eufy_home_security.events import (
+    DetectionType,
     DeviceOnlineChanged,
     Event,
     EventBus,
     EventSource,
+    LockStateChanged,
+    ProductLine,
+    PushMessageType,
     SecurityEvent,
     StationStateChanged,
 )
@@ -34,6 +38,7 @@ from eufy_home_security.identity import StationClaims
 from eufy_home_security.inclusion import Reach
 from eufy_home_security.lock_online import LockOnline
 from eufy_home_security.p2p.session import StationSession
+from eufy_home_security.push.decode import decode_push
 from eufy_home_security.storage import MemoryStore
 from eufy_home_security.testing import (
     SYNTHETIC,
@@ -47,6 +52,7 @@ from tests.virtual_time import run_virtual
 
 LOCK_SN = "T85D0P2000000001"
 LOCK2_SN = "T85L0P2000000002"
+HUB_SN = "T8030P2000000009"
 T0 = 1_700_000_000.0
 CLOUD, MQTT, PUSH, SESSION = (
     OnlineSource.CLOUD,
@@ -55,7 +61,8 @@ CLOUD, MQTT, PUSH, SESSION = (
     OnlineSource.SESSION,
 )
 MINUTE, HOUR = 60.0, 3600.0
-OFFLINE_PUSH, UNLOCK_PUSH = 516, 257
+OFFLINE_PUSH, UNLOCK_PUSH, LOW_BATTERY_PUSH = 516, 257, 513
+RING, PERSON = DetectionType.DOORBELL_PRESS, DetectionType.PERSON
 
 
 def entry(
@@ -78,13 +85,15 @@ def entry(
     }
 
 
-def push(event_type: int, *, at: float | None = None, serial: str = LOCK_SN) -> SecurityEvent:
+def push(
+    event_type: int | None, *, at: float | None = None, serial: str = LOCK_SN, **fields: Any
+) -> SecurityEvent:
+    named = {"device_sn": serial, "station_sn": serial} | fields
     return SecurityEvent(
         source=EventSource.CLOUD,
-        device_sn=serial,
-        station_sn=serial,
         event_type=event_type,
         event_time_ms=None if at is None else int(at * 1000),
+        **named,
     )
 
 
@@ -415,10 +424,11 @@ def test_a_fetch_for_a_push_is_made_once(rig: Rig, answered: bool) -> None:
     [
         push(OFFLINE_PUSH, serial=LOCK2_SN),
         push(OFFLINE_PUSH, at=T0 - 301),
-        push(3101),  # no lock state
+        push(LOW_BATTERY_PUSH),
+        push(OFFLINE_PUSH, device_sn=None),
         SecurityEvent(source=EventSource.CLOUD, event_type=OFFLINE_PUSH),
     ],
-    ids=["another-lock", "old", "no-lock-push", "no-device"],
+    ids=["another-lock", "old", "no-lock-push", "no-device", "no-serial"],
 )
 def test_other_pushes_ask_for_nothing(rig: Rig, event: SecurityEvent) -> None:
     rig.online.on_push(event)
@@ -503,6 +513,134 @@ def test_a_late_push_counts_beside_a_message_heard_before_the_list(rig: Rig) -> 
     assert reading.source is MQTT  # dated later
 
 
+SECURITY = PushMessageType.SECURITY
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        *(push(kind) for kind in DetectionType),
+        push(None, msg_type=SECURITY, short_form=True),
+        push(None, msg_type=SECURITY, fetch_id="1a"),
+        push(UNLOCK_PUSH, msg_type=SECURITY, short_form=True),
+        push(262),
+        push(517),
+    ],
+    ids=[
+        *(kind.name.lower() for kind in DetectionType),
+        "motion-without-a-code",
+        "face-without-a-code",
+        "unlock",
+        "lock",
+        "jam",
+    ],
+)
+def test_a_push_only_the_lock_can_cause_ends_its_offline_reading(
+    rig: Rig, event: SecurityEvent
+) -> None:
+    rig.go_offline()
+    rig.now += 1
+    woken = rig.woken
+    rig.online.on_push(event)
+    assert rig.online.reading(LOCK_SN) == OnlineReading(online=True, source=PUSH, observed_at=0)
+    assert rig.said == [False, True]
+    assert rig.online.next_fetch() is None
+    assert rig.woken == woken
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        push(OFFLINE_PUSH),
+        push(OFFLINE_PUSH, msg_type=SECURITY, short_form=True),
+        push(LOW_BATTERY_PUSH),
+        push(None, msg_type=PushMessageType.BATTERY_LOW),
+        push(518),  # an alert the library does not name
+        push(9999),
+        push(9999, msg_type=SECURITY, short_form=True),  # shown as motion
+        push(9999, msg_type=SECURITY, fetch_id="1a"),  # shown as a person
+        push(9999, msg_type=PushMessageType.MOTION_SENSOR),
+        push(None),
+        push(None, msg_type=PushMessageType.SMARTLOCK),
+        push(None, msg_type=PushMessageType.UPGRADE_STATUS),
+        push(None, msg_type=PushMessageType.ARMING, guard_mode=0),
+        push(None, msg_type=PushMessageType.ALARM, alarm_type=3),
+        push(3107, product_line=ProductLine.BABY_CARE),
+        decode_push({"type": "10100", "device_sn": LOCK_SN, "event_type": "3103"}),
+    ],
+    ids=[
+        "offline",
+        "offline-in-short-form",
+        "low-battery",
+        "low-battery-message",
+        "forced",
+        "unknown-code",
+        "unknown-code-in-short-form",
+        "unknown-code-with-a-face",
+        "unknown-code-of-a-motion-sensor",
+        "nothing-named",
+        "lock-message",
+        "firmware",
+        "arming",
+        "alarm",
+        "another-product-line",
+        "account",
+    ],
+)
+def test_a_push_that_may_not_come_from_the_lock_leaves_it_offline(
+    rig: Rig, event: SecurityEvent
+) -> None:
+    rig.go_offline()
+    rig.now += 1
+    rig.online.on_push(event)
+    assert rig.said == [False]
+
+
+@pytest.mark.parametrize(("before", "counts"), [(29, True), (30, False), (HOUR, False)])
+def test_a_ring_counts_from_its_own_time(rig: Rig, before: float, counts: bool) -> None:
+    """One delivered late, or once more, does not bring back a lock listed offline after it."""
+    rig.now += 2 * HOUR
+    rig.go_offline()
+    asked = T0 + rig.now - 1000
+    rig.now += 5
+    rig.online.on_push(push(RING, at=asked - before))
+    assert rig.is_online() is counts
+
+
+def test_a_further_copy_of_a_push_counts_from_its_own_time_only(rig: Rig) -> None:
+    rig.now += HOUR
+    rang = T0 + rig.now - 1000
+    rig.go_offline()
+    rig.now += 5
+    rig.online.on_push(push(PERSON, at=rang, enriches=True))
+    rig.online.on_push(push(PERSON, enriches=True))  # undated: later than its first copy
+    assert rig.is_online() is False
+    rig.online.on_push(push(PERSON, at=T0 + rig.now - 1000, enriches=True))
+    assert rig.is_online() is True
+
+
+@pytest.mark.parametrize(
+    ("named", "counts"),
+    [
+        ({"device_sn": None}, True),
+        ({"device_sn": LOCK_SN, "station_sn": HUB_SN}, True),
+        ({"device_sn": None, "station_sn": HUB_SN}, False),
+        ({"device_sn": "T8020P2000000001"}, False),
+        ({"device_sn": LOCK2_SN, "station_sn": LOCK2_SN}, False),
+        ({"device_sn": None, "station_sn": None}, False),
+    ],
+    ids=["its-station-only", "behind-a-hub", "the-hub-only", "paired-to-it", "another", "nothing"],
+)
+def test_a_push_counts_for_the_device_it_is_about(
+    rig: Rig, named: dict[str, Any], counts: bool
+) -> None:
+    """One that names no device is about its station: a lock on its own, never a paired one."""
+    rig.go_offline()
+    rig.now += 1
+    rig.online.on_push(push(RING, **named))
+    assert rig.is_online() is counts
+
+
 def test_a_reading_dates_from_the_request_of_its_list(rig: Rig) -> None:
     rig.now += 5
     rig.fetched("1", asked=rig.now - 5)
@@ -545,8 +683,6 @@ def test_a_lock_this_client_no_longer_serves_has_no_reading(rig: Rig) -> None:
 
 
 # ── the client: on a loop whose clock jumps from timer to timer ──────────────
-
-HUB_SN = "T8030P2000000009"
 
 
 class Account:
@@ -1069,6 +1205,77 @@ def test_a_video_lock_on_its_own_reports_the_same_in_its_stations_state(
     run_virtual(main())
 
 
+@pytest.mark.parametrize("device_sn", [VIDEO_LOCK_SN, None], ids=["named", "its-station-only"])
+def test_a_ring_ends_the_offline_reading_of_a_video_lock_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, device_sn: str | None
+) -> None:
+    """Before the consumer gets the ring, with one event; the lock is not woken, the list not
+    fetched and the lock's state not touched. A second delivery later changes nothing."""
+
+    async def main() -> None:
+        account = Account(monkeypatch, own_station(VIDEO_LOCK_SN))
+        await account.start()
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 2 * MINUTE)
+        assert account.is_online(VIDEO_LOCK_SN) is False
+        fetches = len(account.fetches)
+        events: list[Event] = []
+        online: list[bool | None] = []
+
+        def on_event(event: Event) -> None:
+            events.append(event)
+            if isinstance(event, SecurityEvent):
+                online.append(account.is_online(VIDEO_LOCK_SN))
+
+        account.eufy.subscribe(on_event)
+        ring = push(
+            RING,
+            at=T0 + asyncio.get_running_loop().time(),
+            station_sn=VIDEO_LOCK_SN,
+            device_sn=device_sn,
+        )
+        account.eufy._on_push(ring)
+        reading = account.eufy.device_online(VIDEO_LOCK_SN)
+        assert reading == OnlineReading(online=True, source=PUSH, observed_at=0)
+        assert _sub_state(account, VIDEO_LOCK_SN) == (True, None)
+        assert online == [True]
+        assert [e for e in events if isinstance(e, SecurityEvent)] == [ring]
+        assert sum(isinstance(e, DeviceOnlineChanged) for e in events) == 1
+        assert not any(isinstance(e, LockStateChanged) for e in events)
+        await asyncio.sleep(10 * MINUTE)
+        assert len(account.fetches) == fetches
+        assert not account.eufy.stations[VIDEO_LOCK_SN].session.connected
+        assert account.eufy._lock_online.offline_ended_by_lock == 1
+        await account.eufy.async_refresh_cloud_state()
+        await asyncio.sleep(2 * MINUTE)
+        assert account.is_online(VIDEO_LOCK_SN) is False
+        account.eufy.deduplicator = None  # delivered again as if forgotten
+        account.eufy._on_push(ring)
+        assert account.is_online(VIDEO_LOCK_SN) is False
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+def test_an_undated_copy_of_a_push_delivered_before_does_not_end_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def main() -> None:
+        account = Account(monkeypatch, own_station(VIDEO_LOCK_SN))
+        await account.start()
+        account.eufy._on_push(push(PERSON, serial=VIDEO_LOCK_SN, unique_id="u1"))
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 2 * MINUTE)
+        picture = "https://example.invalid/a.jpg"
+        account.eufy._on_push(push(PERSON, serial=VIDEO_LOCK_SN, unique_id="u1", pic_url=picture))
+        assert account.is_online(VIDEO_LOCK_SN) is False
+        account.eufy._on_push(push(PERSON, serial=VIDEO_LOCK_SN, unique_id="u2"))
+        assert account.is_online(VIDEO_LOCK_SN) is True
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
 def test_a_device_paired_to_a_lock_keeps_its_own_status(monkeypatch: pytest.MonkeyPatch) -> None:
     async def main() -> None:
         account = Account(monkeypatch, own_station(VIDEO_LOCK_SN))
@@ -1295,3 +1502,69 @@ async def test_the_account_report_dates_each_status_value() -> None:
     assert status == {"param_id": 1140, "value": "1", "updated_at": 0}
     assert level == {"param_id": 6001, "value": "62" + "9" * 14, "updated_at": 1_700_000_100}
     await eufy.async_close()
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["on-its-own", "without-a-station"])
+@pytest.mark.parametrize(
+    ("held", "code", "state"),
+    [
+        ("3", 262, LockState.LOCKED),
+        ("4", UNLOCK_PUSH, LockState.UNLOCKED),
+        ("4", 517, LockState.JAMMED),
+    ],
+    ids=["lock", "unlock", "jam"],
+)
+def test_a_lock_push_never_shows_the_state_from_before_the_outage(
+    monkeypatch: pytest.MonkeyPatch, own: bool, held: str, code: int, state: LockState
+) -> None:
+    """Whenever a consumer looks, the lock is offline or in the state the push names."""
+
+    async def main() -> None:
+        serial = VIDEO_LOCK_SN if own else LOCK_SN
+        account = Account(monkeypatch, (own_station if own else entry)(serial, p6000=held))
+        await account.start()
+        clock = asyncio.get_running_loop().time
+        for states in (
+            account.eufy._listed_locks,
+            *(s._locks for s in account.eufy.stations.values()),
+        ):
+            monkeypatch.setattr(states, "_now_ms", lambda: int((T0 + clock()) * 1000))
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 2 * MINUTE)
+        assert account.is_online(serial) is False
+        shown: list[LockState | None] = []
+
+        def on_event(_event: Event) -> None:
+            if account.is_online(serial):
+                reading = account.eufy.lock_state(serial)
+                shown.append(None if reading is None else reading.state)
+
+        account.eufy.subscribe(on_event)
+        account.eufy._on_push(push(code, serial=serial, at=T0 + clock()))
+        assert set(shown) == {state}
+        await account.eufy.async_close()
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("msg_type", [SECURITY, PushMessageType.INDOOR, PushMessageType.SMARTLOCK])
+def test_a_ring_counts_whatever_its_message_type(rig: Rig, msg_type: PushMessageType) -> None:
+    rig.go_offline()
+    rig.now += 1
+    rig.online.on_push(push(RING, msg_type=msg_type))
+    assert rig.is_online() is True
+
+
+def test_a_dropped_duplicate_does_not_end_an_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def main() -> None:
+        account = Account(monkeypatch, own_station(VIDEO_LOCK_SN))
+        await account.start()
+        ring = push(RING, serial=VIDEO_LOCK_SN, unique_id="u1")
+        account.eufy._on_push(ring)
+        account.set_status("0")
+        await asyncio.sleep(HOUR + 2 * MINUTE)
+        account.eufy._on_push(ring)
+        assert account.is_online(VIDEO_LOCK_SN) is False
+        await account.eufy.async_close()
+
+    run_virtual(main())

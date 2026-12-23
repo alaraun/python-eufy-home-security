@@ -1859,6 +1859,30 @@ async def test_each_message_a_lock_sends_is_a_sign_of_life(
     assert heard == ([LOCK_SN] if expected else [])
 
 
+async def test_a_lock_is_heard_after_the_state_and_battery_its_report_names(
+    rig: Rig, wifi_lock: FakeMqttLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report ends an outage with its own values, not those from before it."""
+    account = await _served(rig)
+    held: list[tuple[LockState | None, int | None]] = []
+
+    def heard(serial: str, _source: OnlineSource) -> None:
+        state, battery = rig.eufy.lock_state(serial), rig.eufy.lock_battery(serial)
+        held.append((state.state if state else None, battery.level if battery else None))
+
+    monkeypatch.setattr(rig.eufy._lock_online, "heard", heard)
+    try:
+        wifi_lock.battery = 20
+        await wifi_lock.async_report(4)
+        await until(lambda: len(held) == 1)
+        wifi_lock.battery = 90
+        await wifi_lock.async_report(3)
+        await until(lambda: len(held) == 2)
+    finally:
+        await account.async_stop()
+    assert held == [(LockState.LOCKED, 20), (LockState.UNLOCKED, 90)]
+
+
 @pytest.mark.parametrize(("command", "read"), [(1940, True), (1919, False)])
 async def test_only_a_1940_message_is_read_as_a_status_report(
     caplog: pytest.LogCaptureFixture, command: int, read: bool

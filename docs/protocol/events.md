@@ -734,10 +734,9 @@ that is its own station reached on demand, and the client fetches the list once 
 (beside the stations' start) when no list was fetched in this run, then on the cloud-state
 interval. Whether such a lock's broker connection is up arrives as `MqttConnectionChanged`
 ([mqtt.md](mqtt.md#the-client)), and whether eufy lists the lock as online as
-`DeviceOnlineChanged` (`EufySecurity.device_online`, [cloud.md](cloud.md#online-status)): a
-push of the first three rows says the lock is up, 516 only makes the client fetch the
-list. Every source feeds one reading per lock, and the newest report wins, with the guard
-mode's bounds:
+`DeviceOnlineChanged` (`EufySecurity.device_online`, [cloud.md](cloud.md#online-status);
+[which pushes](#pushes-that-say-a-lock-is-online) say so). Every source feeds one reading
+per lock, and the newest report wins, with the guard mode's bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older
@@ -761,6 +760,28 @@ mode's bounds:
   command is out, a copy undated or dated before its send, a dump or notify that came in
   before the send, or a dump that repeats the value the station had reported on the current
   connection by then, does not end its wait, nor the `locking` or `unlocking` it left.
+
+### Pushes that say a lock is online
+
+A push only the lock itself can have caused ends its offline reading
+(`EufySecurity.device_online`). This is the library's rule: the eufy app has none, and it has
+not been seen on a device.
+
+| push | says the lock is online |
+|---|---|
+| unlock, lock, mechanical fault (the first three rows [above](#lock-pushes-declared-app)) | yes |
+| a kind of `SecurityEvent.detection`: a ring, motion, a person, a pet, a vehicle, crying, a sound | yes |
+| an `event_type` the library does not name, also where `detection` takes a kind from the other fields | no: eufy's servers may have sent it |
+| low battery | no: eufy's servers hold a copy of the level, so it may not come from the lock |
+| tamper and other lock alerts | no: the library does not name their codes |
+| 516 (the lock went offline) | no: it only makes the client fetch the device list |
+| arming, alarm, account, invitation and firmware messages | no |
+
+The push counts from its event time, taken up to 30 s later as the two clocks differ, so one
+delivered late or once more does not bring back a lock that a later list has offline. Without
+an event time it counts from its arrival, except a further copy (`enriches`), which then does
+not count. It counts for the device it names; one that names none is about its station, so it
+counts for a lock that is its own station and never for a lock paired to one.
 
 ## De-duplication across channels
 
