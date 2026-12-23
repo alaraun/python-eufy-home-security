@@ -830,3 +830,27 @@ async def test_a_firmware_update_during_a_run_moves_the_grade(build: Build) -> N
     with pytest.raises(UnsupportedError, match="over WebRTC"):
         await station.async_set_mode_actions("home", change)
     assert len(fake.mode_tables_received) == 1
+
+
+@pytest.mark.parametrize("end", ["cancelled", "unanswered"])
+async def test_a_read_that_ends_early_leaves_no_waiter(
+    build: Build, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    """The collector of a read's frames goes with the read, however it ends."""
+    station, fake = await build()
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 5.0)
+    session = station.session
+    await session.async_connect()
+    fake.answer_params = end == "cancelled"
+    read = asyncio.create_task(
+        session.async_get_params(timeout=0.1, expect_channels=(0,), expect_params={0: {1166}})
+    )
+    async with asyncio.timeout(2):
+        if end == "cancelled":
+            while (0, 1225) not in session.params:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
+            read.cancel()
+        with pytest.raises(asyncio.CancelledError if end == "cancelled" else DeviceTimeoutError):
+            await read
+    assert session._waiters == []

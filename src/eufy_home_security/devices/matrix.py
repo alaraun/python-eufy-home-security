@@ -186,8 +186,8 @@ def _own_station_section() -> list[str]:
         "",
         "The table reads an unknown firmware. A product whose route depends on its firmware "
         "is *unknown* where the app reaches it only over WebRTC "
-        "([WebRTC or P2P](../protocol/media.md#webrtc-or-p2p-declared-eufy-app)): the T8170 from 3.4.0.0, "
-        "except the serials the rule leaves on P2P.",
+        "([WebRTC or P2P](../protocol/media.md#webrtc-or-p2p-declared-eufy-app)): "
+        "the T8170 from 3.4.0.0, except the serials the rule leaves on P2P.",
         "",
     ]
     groups: dict[tuple[Support, str], list[str]] = {}
