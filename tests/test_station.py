@@ -9595,3 +9595,24 @@ async def test_motion_test_mode_send_and_confirm_share_deadline(
     finally:
         if delayed is not None:
             delayed.cancel()
+
+
+async def test_a_split_write_looks_for_its_window_after_the_station_s_result(
+    paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow result takes nothing from the time the doorbell has to show the value."""
+    monkeypatch.setattr(station_mod, "SPLIT_READBACK_WINDOW", 0.3)
+    monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.05)
+    fake.apply_settings = False
+    fake.params[1][1705] = "6"
+    loop = asyncio.get_running_loop()
+    send = paired_t8213.session.async_send_ecb_scalar
+
+    async def sending(*args: Any, **kwargs: Any) -> None:
+        await send(*args, **kwargs)
+        await asyncio.sleep(0.4)
+        loop.call_later(0.1, fake.params[1].update, {1705: "7"})
+
+    monkeypatch.setattr(paired_t8213.session, "async_send_ecb_scalar", sending)
+    outcome = await paired_t8213.async_set_setting(_QUALITY, 9, device_sn=_T8213_SN)
+    assert outcome is CommandOutcome.APPLIED

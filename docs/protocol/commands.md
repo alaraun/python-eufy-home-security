@@ -406,9 +406,11 @@ doorbell run one after the other.
 Some doorbells never carry 1705 in the parameter dump, only the cloud's device list has
 it. There the write starts from the last known number (the cloud's copy, a notify, the
 library's own last write), as in the app, is sent also when it changes nothing, and the
-station's result alone confirms it. A number nobody has reported counts as 0. The write is
-refused, with nothing sent, when an earlier dump carried the number and three fresh reads
-do not, and when the number does not hold the two parts.
+station's result alone confirms it. A number nobody has reported counts as 0. On such a
+doorbell that is paired to a station, the library's own last write stays the starting number
+even when the cloud's copy changed later, so a write can undo a change made in the app since.
+The write is refused, with nothing sent, when an earlier dump carried the number and three
+fresh reads do not, and when the number does not hold the two parts.
 
 ### Radar zone
 

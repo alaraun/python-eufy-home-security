@@ -1397,8 +1397,9 @@ A closed session (`async_close`) never reconnects on its own — build a new
   not be read or is not one of theirs (nothing sent), or that the station accepted the
   change but the doorbell does not show it. A doorbell that never reports the number
   locally is written from the last known one (the cloud's copy, a notify or the library's
-  own last write) and confirmed by the station's result, without a read-back. Declared, not
-  tried on such a doorbell.
+  own last write) and confirmed by the station's result, without a read-back; when it is
+  paired to a station, a change made in the app after such a write is not seen and the next
+  write can undo it. Declared, not tried on such a doorbell.
 
   A write that merges into a value the device stores (a radar doorbell's zone: the T8213
   `detection_radar_sensitivity_standard` and `detection_radar_sensitivity_advanced_angle_a`
