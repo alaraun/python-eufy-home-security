@@ -167,6 +167,7 @@ variants = _load("gen_models_variants")
 roles = _load("gen_models_roles")
 answers = _load("gen_models_answers")
 routing = _load("gen_models_routing")
+split_params = _load("gen_models_split")
 GeneratorError = codec.GeneratorError
 DRIVERS = node.DriverPool()  # one Node worker per generating thread
 # Replays stored driver replies; the command line sets its root (--answers).
@@ -3081,6 +3082,52 @@ def apply_param_values(  # noqa: C901
                     difference.pop("note")
 
 
+def apply_split_params(
+    product_code: str,
+    handler: Path,
+    per_context: dict[str, dict[str, Any]],
+    contexts: Mapping[str, codec.Context],
+    *,
+    titles: Mapping[str, Any] | None,
+    tree: Mapping[str, Any] | None,
+    wire: codec.WireValues | None,
+    counts: dict[str, int],
+) -> None:
+    """The settings that share one parameter's number (title file ``split_params``), each
+    rewritten in every context as its part of it once the rule is checked against the
+    handler (:mod:`gen_models_split`)."""
+
+    def read(context: codec.Context, param: int, ident: str, raws: Sequence[str]) -> list[Any]:
+        requests = [_get_request(product_code, context, ident, [(param, raw)]) for raw in raws]
+        replies = run_driver(product_code, handler, requests, wire)
+        return [_property_values(reply).get(ident) for reply in replies]
+
+    def write(
+        context: codec.Context, param: int, ident: str, asked: Sequence[tuple[str | None, Any]]
+    ) -> list[dict[str, Any] | None]:
+        requests = []
+        for raw, value in asked:
+            device = context.device(product_code)
+            if raw is not None:
+                device["params"] = [{"param_type": param, "param_value": raw}]
+            requests.append(
+                {"kind": "set", "identifier": ident, "payload": value, "device": device}
+            )
+        return [p2p(reply) for reply in run_driver(product_code, handler, requests, wire)]
+
+    done = split_params.apply(
+        product_code,
+        per_context,
+        contexts,
+        (titles or {}).get("split_params") or {},
+        page_rules=tree is None or tree.get("settings_ui") != joiner.RN_SETTINGS,
+        read=read,
+        write=write,
+    )
+    if done:
+        _count(counts, "split parameter", done)
+
+
 def generate(
     product_code: str,
     cache: Path,
@@ -3222,6 +3269,16 @@ def generate(
         _raise_unaccepted(product_code, contexts[name], shaped, "shaped settings differ")
     if skipped:
         counts["skipped"] = skipped
+    apply_split_params(
+        product_code,
+        handler,
+        per_context,
+        contexts,
+        titles=titles,
+        tree=tree,
+        wire=wire,
+        counts=counts,
+    )
     merged = merge_contexts(per_context)
     apply_param_values(product_code, merged, props, tree, titles)
     variants.add_variants(
