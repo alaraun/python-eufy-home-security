@@ -1222,6 +1222,15 @@ by a receipt (code 0) and no `0x0547`.
   (eufyCam 3 is type 19) gets record, notification, camera siren, HomeBase alarm and
   light; a motion sensor (type 10) notification, HomeBase alarm and respond (32); every
   device the monitoring-centre report (64). The privacy bits belong to indoor cameras.
+- **A camera or doorbell that is its own station** (no HomeBase) takes the same body with
+  its own entry alone, on its own channel (0) **[declared: app; not seen accepted by a
+  camera]**. It stores the masks in its own 1239/1225/1148–1150. Record (1) and
+  notification (8) mean the same there; the other bits do not: there is no HomeBase alarm,
+  the camera's own alarm is bit 4 (bit 2 on some indoor cameras) and the light alarm bit
+  32. The app offers no entry or exit delay on it. The library names `record` and
+  `notification` there (`mode_action_flags(..., own_station=True)`), keeps every other bit
+  as read and refuses the other flags and the delays; the products it writes to are in
+  [devices.md](../reference/devices.md#per-mode-actions-of-a-camera-that-is-its-own-station).
 - The delay ids run Home first: alarm 1166 Home, 1167 Away, 1168–1170 Custom 1–3;
   leaving 1171 Home, 1172 Away, 1173–1175 Custom 1–3 **[app]**.
   The app reads a count-down back from the dump as "the channels whose delay for this
@@ -1241,7 +1250,7 @@ by a receipt (code 0) and no `0x0547`.
 
   | layout | models | the mode's table after a 1255 |
   |---|---|---|
-  | `ACTION_PARAMS` | T8001, T8002, T8010, T8025 | each device's per-mode params (actions 1239/1225/1148–1150, delays 1166–1175) |
+  | `ACTION_PARAMS` | T8001, T8002, T8010, T8025, a camera or doorbell that is its own station | each device's per-mode params (actions 1239/1225/1148–1150, delays 1166–1175) |
   | `HB3_TABLES` | T8030 | the devices' params, and the whole table in 1158 Away, 1157 Home, 1159–1161 Custom 1–3, 1177 Disarmed |
   | `PRO_ALARM` | T8020, T8023, T8024, T8026 (and the T8N00/T9000, not supported) | the devices' params, and the whole table in 61301 Away, 61300 Home, 61307–61309 Custom 1–3, 61306 Disarmed |
 
