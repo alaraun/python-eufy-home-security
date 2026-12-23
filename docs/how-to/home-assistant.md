@@ -424,7 +424,10 @@ them", including devices the library does not serve:
   snapshot, the camera-info parameter (a version-8 hint), the cipher its station named
   in its last CONN_INIT, the cipher its key override uses instead (`override_cipher_id`,
   None without one), and `served` (whether this client built a station for it; None before
-  a discovery).
+  a discovery). A lock `eufy.device_online` answers for has its reading (`online`) and, in
+  `status_params`, the value and update time of its online statuses (1140, 1131) and
+  battery levels (6001, 1101); a battery camera or doorbell that is its own station has
+  1140 and 1131 there.
   A device listed by the security realm but not by `house` is one the library does not
   serve.
 - `login_country`, `country_source` (`option`, `ip`), `home_region`: the country the
@@ -432,6 +435,8 @@ them", including devices the library does not serve:
   the host's IP address in; `logins`: per region, the `ab` its session was made with and
   `last_login_code`, the `ab` of the account's last login there by any client (the eufy
   app's included).
+- `offline_confirmed` and `offline_fetches`: how often in this run a second list confirmed a
+  lock offline, and how many fetches beyond the regular ones the online readings took.
 - `ciphers`: per station owner (`"own"`, `"owner 1"` …), the whole cipher table read in
   one `get_ciphers` request: per cipher id whether the ECC key and the RSA key are
   usable, the RSA key's letter case and size, which stations named it, and
@@ -442,8 +447,9 @@ them", including devices the library does not serve:
   session key to when it is not the one it names (ids only; no request beyond the sweep;
   the session uses that key only with a
   [key override](#a-key-filed-under-another-cipher)).
-- Serials redacted; no user id, house id, DID, IP, name, key or parameter value (but
-  the camera-info one). Error texts have serials, account ids and e-mail addresses
+- Serials redacted; no user id, house id, DID, IP, name, key or parameter value (but the
+  camera-info one and `status_params`). Error texts have serials, account ids and e-mail
+  addresses
   redacted.
 
 It never logs in: it asks only regions whose session is held or cached
@@ -860,9 +866,9 @@ A `DataUpdateCoordinator[StationState]` per station:
     `ConnectionChanged(connected=False, cause=DisconnectCause.IDLE)`: **not an outage**,
     so do not mark anything unavailable on it. Other commands (an arm, a setting write)
     may emit neither.
-  - Availability: `SubDeviceState.online` (param 1131, from the snapshot), never
-    `ConnectionChanged`. A live snapshot or stream wakes the camera: offer it on demand
-    only, never on a timer.
+  - Availability: `SubDeviceState.online` (param 1131, from the snapshot; a lock's follows
+    `eufy.device_online`, see [§ Locks](#locks)), never `ConnectionChanged`. A live
+    snapshot or stream wakes the camera: offer it on demand only, never on a timer.
   - Key repairs: a command whose connect fails on the camera's key (a `HandshakeError`
     such as `KeyRejectedError`, `CipherUnusableError` or `UnsupportedConnInitError`, or
     `CipherUnavailableError` / `CipherKeyMissingError`) is reported as for a held
@@ -2225,8 +2231,9 @@ account's connections are reported after `eufy.use_mqtt(account)` as
 connection, naming exactly the locks whose connection changed (up: those the scope serves
 now; down: those its last up named); a lock of another scope is not named. None is emitted
 for the state the account already has when handed over, so read
-`account.client_for(sn).connected` then. Availability of an MQTT lock can follow it: set
-the serials in `device_sns` to `connected`, and leave the other locks as they are. Adding
+`account.client_for(sn).connected` then. It is one half of an MQTT lock's availability (the
+other is `eufy.device_online`, [below](#locks)): set the serials in `device_sns` to
+`connected`, and leave the other locks as they are. Adding
 or removing a lock of a scope reconnects that scope with a new certificate (its locks
 `False`, then `True` within seconds), and a drop that reconnects within seconds also emits
 `False` then `True`; a short grace before marking a lock unavailable is the integration's
@@ -2374,11 +2381,65 @@ listed device, whichever station serves it. `lock_battery` is None for a lock a 
 serves (read `SubDeviceState.battery` there) and for one another account serves;
 `UnsupportedError` for a device not listed.
 
+**Whether a lock is online** (declared, eufy app; the value an offline lock gets has not been
+seen from a device). `eufy.device_online(device_sn)` says whether eufy lists the lock as
+online, by the eufy app's rule ([protocol/cloud.md](../protocol/cloud.md#online-status)), for
+a lock this client holds no session to: an `mqtt` row of `eufy.unserved_devices` (below), a
+lock paired to a station this client does not build, and a lock that is its own station
+reached on demand. It gives an `OnlineReading(online, source, observed_at, code)` or None:
+
+- `online` False: two device lists fetched at least 60 s apart had the lock offline, and the
+  lock was not heard since. `code` is the reason its own status names (a value above 1 the app
+  gives no text for; show it as an attribute at most).
+- `online` True: the newest list has it online (`source` `cloud`), or the lock itself was
+  heard after that list was asked for: a message over the broker (`mqtt`), a push it caused
+  (`push`) or a session with it (`session`). That reads online at once and needs no second
+  list.
+- None: nothing tells. That is so until the first list fetched in this run (the cached list is
+  not read for it), when the list names no status, for a lock in outdoor mode, and for every
+  device outside those three cases: a paired device's or camera's reachability is
+  `SubDeviceState.online`, a station's `station.connected`. Treat None as available.
+
+Each change emits `DeviceOnlineChanged(device_sn, online, source, observed_at, code)`, the
+first reading and a change back to None (`online` None) included. A failed or throttled fetch
+changes nothing.
+
+A lock over MQTT is available when both signals say so, the reading and the broker connection
+(`MqttConnectionChanged`, above), which stay separate: a lock with empty batteries leaves the
+broker connection up, and a lost broker connection says nothing about the lock.
+
+```python
+@property
+def available(self) -> bool:
+    reading = self._eufy.device_online(self._device_sn)  # sync, no I/O
+    listed_offline = reading is not None and not reading.online
+    return self._broker_connected and not listed_offline
+```
+
+Write the state on `DeviceOnlineChanged` for the lock's serial and on `MqttConnectionChanged`.
+A lock that needs no broker (its `lock_control` path is `station`) follows the reading alone.
+**Home Assistant skips service calls to unavailable entities**: an automation's `lock.lock`
+then does nothing and raises no error, so say so in the integration's documentation. The
+library itself never refuses or delays a command because of the reading: `async_lock` is still
+sent.
+
+The reading costs no request while every such lock is online. Beyond the refresh every
+`cloud_state_refresh` seconds the client fetches the list once 60 s after a first offline
+status, every 15 minutes while a lock reads offline (for 6 hours per outage), and once on a
+push that calls such a lock offline (event 516, at most one fetch per 10 minutes). Each of
+these starts the regular interval again, one timer serves every lock of the client, and such a
+fetch is left out while no usable session is held or a hold-off runs (a session the cloud
+ended early is renewed once, as by the regular refresh). So a day with one long outage has 25
+extra fetches (42 in all instead of 24), each two requests plus one per house and login
+region. Only a lock that keeps going offline costs more: at most 144 fetches a day for its
+pushes, each with one confirming fetch. An account without such a lock makes none.
+
 A lock that is its own station (a T8530, T8531, T8532, T85M0, T85M1 or T85V0 without a
 HomeBase, for example) is reached on demand (`station.connects_on_demand`), as a battery
 camera is: no session is held, `station.async_update()` does not wake it once it has a
 state (a lock whose list entry carries no parameters at all has none, so each poll tries to
-connect until one read succeeds), and its availability is `SubDeviceState.online`. Its lock
+connect until one read succeeds), and its availability is `eufy.device_online` (above), which
+its `SubDeviceState.online` and `offline_code` repeat, with a `StationStateChanged`. Its lock
 state comes from pushes, its MQTT status reports where MQTT serves it, and the device
 list's copy (at start and every `cloud_state_refresh` seconds); when the list has no lock
 state for it, `lock_state` is None until one of the others gives one. The cached device
@@ -4870,7 +4931,8 @@ can prove what a boundary mock cannot:
 - **Modes and schedule:** `fake.set_mode_list({GuardMode.CUSTOM_1: "Night watch"})` and
   `fake.set_schedule([ScheduleSlot(...)], default=...)` seed what `StationConfig` reads;
   `mode_list_params` / `schedule_params` give the same values for the cloud's copy
-  (`FakeCloud.set_station_params`). See [testing.md](testing.md#controlling-the-fakes).
+  (`FakeCloud.set_station_params`), its online status with `FakeCloud.set_online_status`.
+  See [testing.md](testing.md#controlling-the-fakes).
 - **A standalone battery camera:** a device-list entry whose `parent_sn` is its own serial
   (build it as `"T8170" + SYNTHETIC.station_sn[5:]`), `device_type` 48, `device_channel` 0,
   a `p2p_did`, and a `params` list (`param_type`, `param_value`, `update_time`) for its

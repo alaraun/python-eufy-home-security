@@ -311,8 +311,20 @@ above 0 is none. For a lock no station of the client serves, `EufySecurity.lock_
 the newer of that report and the device list's copy (`LockBatteryChanged`). For a lock a
 station serves the library reads the parameters above only.
 
+## Online status
+
+**[declared: app]**; the value an offline lock gets has not been seen from a device. A Wi-Fi
+lock and a video lock on its own are online by the 1140 of their own device-list record, a
+lock behind a station by its own 1131 and the station's 1140
+([cloud.md](cloud.md#online-status)). The app shows an offline lock's card as offline and
+takes no lock command from it; the library reports the status (`EufySecurity.device_online`,
+`DeviceOnlineChanged`) for a lock it holds no session to and still sends a command. A lock's
+own message over the broker, a push it caused and a session with it each say that it is
+online. The push that calls a lock offline (516) only makes the library fetch the list.
+
 ## Not covered
 
+- The app's status query over MQTT: the library sends none.
 - The 1911 form (T8500, T8510): the BLE frame through the station is not built;
   `lock_control()` says so.
 - Multi-packet frames: a lock command and its answer fit one packet; a multi-packet answer

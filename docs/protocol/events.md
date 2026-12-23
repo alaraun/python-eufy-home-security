@@ -733,8 +733,11 @@ reading back; the eufy app writes each status into its record), as it keeps that
 that is its own station reached on demand, and the client fetches the list once at start
 (beside the stations' start) when no list was fetched in this run, then on the cloud-state
 interval. Whether such a lock's broker connection is up arrives as `MqttConnectionChanged`
-([mqtt.md](mqtt.md#the-client)). Every source feeds one reading per lock, and the newest
-report wins, with the guard mode's bounds:
+([mqtt.md](mqtt.md#the-client)), and whether eufy lists the lock as online as
+`DeviceOnlineChanged` (`EufySecurity.device_online`, [cloud.md](cloud.md#online-status)): a
+push of the first three rows says the lock is up, 516 only makes the client fetch the
+list. Every source feeds one reading per lock, and the newest report wins, with the guard
+mode's bounds:
 
 - a push (dated by its event time, by its arrival without one) is dropped when it is more
   than 300 s old, older than the last push taken for that lock, or more than 30 s older
