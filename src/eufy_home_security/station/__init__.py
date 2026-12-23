@@ -2453,6 +2453,7 @@ class Station:
             {ch: scope_for_kind(d.kind) for ch, d in devices.items() if d.kind is not None}
         )
         self.session.channel_battery_reads.update(reads)
+        self.session.own_device_channel = own_channel(self.device)
         guard_mode, active_mode = _station_modes(
             dump, setting_params, {pid: c.value for pid, c in self._cloud.items()}
         )

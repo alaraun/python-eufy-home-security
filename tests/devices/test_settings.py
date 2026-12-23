@@ -187,6 +187,40 @@ def test_only_a_motion_sensor_s_actions_name_respond(
     assert dict(mode_action_flags(Scope.SUB_DEVICE)) == {}
 
 
+@pytest.mark.parametrize("scope", [Scope.CAMERA, Scope.DOORBELL])
+@pytest.mark.parametrize("device_type", [None, 1, 5, 19, 30, 48, 91])
+def test_a_device_that_is_its_own_station_names_record_and_notification_only(
+    scope: Scope, device_type: int | None
+) -> None:
+    serial = "T8400P2000067890"
+    flags = mode_action_flags(scope, device_type, serial=serial, own_station=True)
+    assert dict(flags) == {"record": 1, "notification": 8}
+    action = mode_table_setting(f"{scope}_action_home").for_device_type(
+        device_type, serial=serial, own_station=True
+    )
+    assert action.flags == flags
+    assert action.decode_flags(0b1_1111_1111) == (
+        frozenset({"record", "notification"}),
+        0b1_1111_0110,
+    )
+    for paired_only in ("camera_siren", "station_alarm", "light_alarm", "report_monitor_center"):
+        with pytest.raises(UnsupportedError, match=r"known flags: record, notification$"):
+            action.with_flag(0, paired_only, True)
+
+
+def test_no_other_kind_has_actions_as_its_own_station() -> None:
+    for scope in set(Scope) - {Scope.CAMERA, Scope.DOORBELL}:
+        assert dict(mode_action_flags(scope, own_station=True)) == {}
+
+
+def test_the_own_station_input_is_off_by_default() -> None:
+    for scope in Scope:
+        for device_type in (None, 2, 5, 10, 30):
+            assert mode_action_flags(scope, device_type, own_station=False) == mode_action_flags(
+                scope, device_type
+            )
+
+
 _FULL_CAMERA = [
     "record",
     "camera_siren",

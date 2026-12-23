@@ -27,6 +27,7 @@ from ..p2p.mode_actions import (
     MODE_ACTION_CLEARS,
     MODE_DELAY_CHOICES,
     MODE_TABLE_MODES,
+    OWN_STATION_ACTIONS,
     ModeTableField,
     action_mask,
     mode_action_bits,
@@ -139,13 +140,15 @@ class SettingDef:
             return scope is not Scope.STATION
         return self.scope is scope
 
-    def for_device_type(self, device_type: int | None, *, serial: str | None = None) -> SettingDef:
+    def for_device_type(
+        self, device_type: int | None, *, serial: str | None = None, own_station: bool = False
+    ) -> SettingDef:
         """This setting as a device of cloud ``device_type`` (and ``serial``) carries it:
-        an action mask names :func:`mode_action_flags` of its scope, type and serial;
-        anything else is ``self``."""
+        an action mask names :func:`mode_action_flags` of its scope, type and serial (and
+        of a device that is its ``own_station``); anything else is ``self``."""
         if self.flags is None:
             return self
-        flags = mode_action_flags(self.scope, device_type, serial=serial)
+        flags = mode_action_flags(self.scope, device_type, serial=serial, own_station=own_station)
         return self if flags == self.flags else replace(self, flags=flags)
 
     def decode_flags(self, raw: str | int) -> tuple[frozenset[str], int]:
@@ -501,11 +504,25 @@ _DEVICE_ALARM_DOORBELL_TYPES: Final = frozenset(
 )
 
 
+_OWN_STATION_FLAGS: Final[Mapping[str, int]] = MappingProxyType(
+    {name: ACTION_FLAGS[name] for name in OWN_STATION_ACTIONS}
+)
+
+
 def mode_action_flags(
-    scope: Scope, device_type: int | None = None, *, serial: str | None = None
+    scope: Scope,
+    device_type: int | None = None,
+    *,
+    serial: str | None = None,
+    own_station: bool = False,
 ) -> Mapping[str, int]:
     """The named action bits of a device of ``scope`` with the cloud ``device_type`` and
     the serial ``serial``.
+
+    Pass ``own_station=True`` for a device that is its own station (its serial is the
+    station's: no HomeBase). A camera or doorbell then has ``record`` and
+    ``notification`` only (:data:`~..p2p.mode_actions.OWN_STATION_ACTIONS`), whatever its
+    type, and any other scope none. The rest describes a device paired to a station.
 
     :data:`MODE_ACTION_FLAGS` of the scope; for a camera of a type
     :data:`CAMERA_TYPE_ACTIONS` lists, those of its type; for another camera with a
@@ -518,6 +535,8 @@ def mode_action_flags(
     catalogued doorbells have an alarm of their own, else (an unknown or unlisted type)
     :data:`DOORBELL_DEFAULT_ACTIONS`. Empty for a scope without per-mode actions.
     """
+    if own_station:
+        return _OWN_STATION_FLAGS if scope in (Scope.CAMERA, Scope.DOORBELL) else _NO_FLAGS
     if scope is Scope.DOORBELL:
         if device_type is not None and device_type in _DOORBELL_TYPE_FLAGS:
             return _DOORBELL_TYPE_FLAGS[device_type]

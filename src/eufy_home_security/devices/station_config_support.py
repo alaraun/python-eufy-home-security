@@ -210,6 +210,13 @@ def _key(product_code: str | None) -> str | None:
     return None if product_code is None else product_code.upper()
 
 
+def is_station_model(product_code: str | None) -> bool:
+    """Whether the table lists ``product_code`` as a station model (a HomeBase, an NVR).
+    A station of any other model is a device that is its own station (a camera without a
+    HomeBase), whose mode tables hold its own entry."""
+    return _key(product_code) in FEATURES
+
+
 def _version(text: str) -> tuple[int, ...] | None:
     parts = text.strip().split(".")
     return tuple(int(p) for p in parts) if all(p.isdigit() for p in parts) else None

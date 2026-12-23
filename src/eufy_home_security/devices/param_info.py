@@ -272,6 +272,8 @@ def param_info(
     channel: int,
     scope: Scope | None = None,
     battery: Iterable[BatteryRead] = (),
+    *,
+    own_station: bool = False,
 ) -> ParamInfo:
     """Describe ``param_id`` (a parameter or the command of the same number) on ``channel``.
 
@@ -280,7 +282,9 @@ def param_info(
     parameters the device on ``channel`` gives its battery level in (its model's
     :func:`~.model_settings.battery_reads`): such a parameter reads as a ``battery level``
     in %, while the battery parameter (1101) of any other device is a ``battery value``
-    without a unit (a raw value on a model that declares no level).
+    without a unit (a raw value on a model that declares no level). ``own_station``: the
+    device on ``channel`` is the station itself (no HomeBase), whose action masks name
+    fewer bits (:func:`~.settings.mode_action_flags`).
     """
 
     def applies(spec: SettingDef) -> bool:
@@ -289,7 +293,7 @@ def param_info(
         return (spec.scope is Scope.STATION) == (channel == STATION_CHANNEL)
 
     specs = tuple(
-        spec
+        spec.for_device_type(None, own_station=True) if own_station else spec
         for spec in MODE_TABLE_SETTINGS
         if param_id in (spec.read_param, spec.command_id) and applies(spec)
     )

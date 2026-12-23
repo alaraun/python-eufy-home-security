@@ -24,6 +24,7 @@ from .devices.station_config_support import (
     ModeTableStorage,
     cross_camera_eligible,
     cross_camera_intervals,
+    is_station_model,
     mode_table_storage,
     stored_mode_table_params,
 )
@@ -36,6 +37,7 @@ from .p2p.mode_actions import (
     FIELD_PARAMS,
     MODE_ACTION_INVERTED,
     MODE_TABLE_MODES,
+    OWN_STATION_ACTIONS,
     ModeTableField,
     mode_action_on,
     mode_table_from_params,
@@ -146,12 +148,19 @@ class ModeDeviceAction:
     """Seconds between a trigger and the alarm (entry delay); 0 is off."""
     leaving_delay: int
     """Seconds between arming and the mode taking effect (exit delay); 0 is off."""
+    own_station: bool = field(default=False, compare=False)
+    """Whether the device is the station itself (a camera without a HomeBase)."""
 
     @property
     def flags(self) -> frozenset[str]:
         """The names of the actions on in :attr:`action` (:func:`~.p2p.mode_actions.mode_action_on`):
         a bit set, or, for a catalogued motion sensor only, ``motion_sensor_respond``
-        while its bit is clear (:data:`~.p2p.mode_actions.MODE_ACTION_INVERTED`)."""
+        while its bit is clear (:data:`~.p2p.mode_actions.MODE_ACTION_INVERTED`). For a
+        device that is its :attr:`own_station`, only the flags it has
+        (:data:`~.p2p.mode_actions.OWN_STATION_ACTIONS`): its other bits show in
+        :attr:`action` alone."""
+        if self.own_station:
+            return frozenset(n for n in OWN_STATION_ACTIONS if mode_action_on(n, self.action))
         model = model_for_serial(self.device_sn) if self.device_sn else None
         motion = model is not None and model.cloud_device_type in MOTION_SENSOR_DEVICE_TYPES
         return frozenset(
@@ -430,6 +439,7 @@ def _mode_table(
     # The cloud's channel map names the entries: a stored table also lists devices whose
     # block the dump lacks (an offline battery camera, a sensor).
     serials = state.serials_by_channel
+    own = None if is_station_model(state.product_code) else state.serial
     # The devices' own per-mode parameters first: a write's read-back updates them at
     # once, while the stored copy in the cloud list lags until the next list fetch.
     if mode in MODE_TABLE_MODES:
@@ -441,7 +451,14 @@ def _mode_table(
         else:
             if table.actions:
                 sources[name] = ValueSource.P2P
-                return _view(mode, table.actions, table.alarm_delays, table.leaving_delays, serials)
+                return _view(
+                    mode,
+                    table.actions,
+                    table.alarm_delays,
+                    table.leaving_delays,
+                    serials,
+                    own_serial=own,
+                )
     pid = stored_mode_table_params(state.product_code).get(mode)
     raw, source = _param(state, pid) if pid is not None else (None, None)
     if raw is None:
@@ -454,7 +471,14 @@ def _mode_table(
     if stored is None or source is None:
         return None
     sources[name] = source
-    return _view(mode, stored.actions, stored.alarm_delays(), stored.leaving_delays(), serials)
+    return _view(
+        mode,
+        stored.actions,
+        stored.alarm_delays(),
+        stored.leaving_delays(),
+        serials,
+        own_serial=own,
+    )
 
 
 def stored_mode_table(
@@ -509,7 +533,11 @@ def _view(
     alarm: Mapping[int, int],
     leaving: Mapping[int, int],
     serials: Mapping[int, str | None],
+    *,
+    own_serial: str | None,
 ) -> ModeTableView:
+    """The view of a table; ``own_serial`` is the station's serial when the station is a
+    device of its own table (a camera without a HomeBase), else None."""
     return ModeTableView(
         mode=mode,
         devices=tuple(
@@ -519,6 +547,7 @@ def _view(
                 action=actions[channel],
                 alarm_delay=alarm.get(channel, 0),
                 leaving_delay=leaving.get(channel, 0),
+                own_station=own_serial is not None and serials.get(channel) == own_serial,
             )
             for channel in sorted(actions)
         ),
@@ -554,13 +583,18 @@ def _setting_keys(state: StationState) -> dict[str, str]:
 
 
 def _canonical(value: object) -> object:
-    """``value`` as nested tuples whose ``repr`` is the same in every process."""
+    """``value`` as nested tuples whose ``repr`` is the same in every process; a dataclass
+    field left out of its equality is left out here too."""
     if isinstance(value, Enum):
         return (type(value).__name__, value.value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return (
             type(value).__name__,
-            tuple((f.name, _canonical(getattr(value, f.name))) for f in dataclasses.fields(value)),
+            tuple(
+                (f.name, _canonical(getattr(value, f.name)))
+                for f in dataclasses.fields(value)
+                if f.compare
+            ),
         )
     if isinstance(value, Mapping):
         items = ((_canonical(k), _canonical(v)) for k, v in value.items())

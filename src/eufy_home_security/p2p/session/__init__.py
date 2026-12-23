@@ -690,6 +690,9 @@ class StationSession:
         self.channel_battery_reads: dict[int, tuple[BatteryRead, ...]] = {}
         """The parameters each channel's device gives its battery level in, set by the
         owning station; only log lines use it, to show such a value in %."""
+        self.own_device_channel: int | None = None
+        """The channel of the station's own device when it is one (a standalone camera),
+        set by the owning station; only log lines use it, to name its action bits."""
         self._storage: StorageInfo | None = None
         self._last_probe = 0.0
         """When a parameter read last succeeded (the probe schedule's only clock)."""
@@ -3024,6 +3027,7 @@ class StationSession:
             channel,
             self.channel_scopes.get(channel),
             battery=self.channel_battery_reads.get(channel, ()),
+            own_station=channel == self.own_device_channel,
         )
 
     @contextlib.asynccontextmanager

@@ -149,6 +149,12 @@ to a device depends on its type, as in the eufy app;
 :data:`~..devices.settings.MODE_ACTION_FLAGS` names those per device scope. A flag of
 :data:`MODE_ACTION_INVERTED` is on while its bit is clear (:func:`mode_action_on`)."""
 
+OWN_STATION_ACTIONS: Final[tuple[str, ...]] = ("record", "notification")
+"""The flags of a camera or doorbell that is its own station (no HomeBase): the bits that
+mean the same there as on a paired device. Its siren and light sit on other bits than a
+paired camera's (its own alarm on 4, or 2 on some indoor cameras; the light on 32), which
+have no name here: they are kept as read on every write (declared, eufy app)."""
+
 MODE_ACTION_INVERTED: Final[frozenset[str]] = frozenset({"motion_sensor_respond"})
 """The flags that are on while their bit is *clear*. ``motion_sensor_respond``: a motion
 sensor reacts to motion (the app's "React to motion" ticked) while bit 32 is clear, and

@@ -22,6 +22,7 @@ from eufy_home_security.station_config import (
     MODE_ORDER,
     ModeDeviceAction,
     StationConfig,
+    _canonical,
     build_station_config,
     changed_fields,
     check_revision,
@@ -350,6 +351,14 @@ def test_a_mode_entry_lists_react_to_motion_while_bit_32_is_clear(
         channel=16, device_sn=serial, action=action, alarm_delay=0, leaving_delay=0
     )
     assert entry.flags == flags
+
+
+def test_a_revision_leaves_out_what_equality_leaves_out() -> None:
+    entry = ModeDeviceAction(channel=0, device_sn=None, action=9, alarm_delay=0, leaving_delay=0)
+    own = dataclasses.replace(entry, own_station=True)
+    assert own == entry
+    assert _canonical(own) == _canonical(entry)
+    assert _canonical(dataclasses.replace(entry, action=8)) != _canonical(entry)
 
 
 def test_mode_tables_come_from_the_dump_else_the_stored_table() -> None:
