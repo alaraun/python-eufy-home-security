@@ -571,6 +571,50 @@ async def test_devices_lists_a_locks_battery_level(
         assert capsys.readouterr().out.splitlines()[-1].split()[-2:] == shown
 
 
+async def test_devices_shows_no_online_status_a_refused_region_listed_earlier(
+    fake: FakeStation,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its cached records stay in a fetched list: neither they nor a lock paired to one tell."""
+
+    def record(serial: str, region: str, parent: str | None, params: dict[int, str]) -> CloudDevice:
+        return CloudDevice.from_api(
+            {
+                "device_sn": serial,
+                "device_new_pn": serial[:5],
+                "device_name": serial[:5],
+                "parent_sn": parent,
+                "cloud_region": region,
+                "params": [{"param_type": k, "param_value": v} for k, v in params.items()],
+            }
+        )
+
+    hub = "T8030P2000000009"
+    listed = [
+        record("T85D0P2000000001", "eu", "T85D0P2000000001", {1140: "1"}),
+        record("T85L0P2000000002", "us", "T85L0P2000000002", {1140: "1"}),
+        record(hub, "us", None, {1140: "0"}),
+        record("T8506P2000000003", "eu", hub, {1131: "1"}),
+    ]
+
+    async def devices(self: StubCloud, **_kwargs: bool) -> list[CloudDevice]:
+        return listed
+
+    monkeypatch.setattr(StubCloud, "async_get_devices", devices)
+    monkeypatch.setattr(StubCloud, "device_list_source", "fetched")
+
+    async def shown() -> dict[str, str]:
+        assert await run(["devices"], tmp_path) == 0
+        rows = [line.replace("└", " ").split() for line in capsys.readouterr().out.splitlines()]
+        return {row[0]: row[-1] for row in rows if row and row[-1] in ("yes", "no")}
+
+    assert await shown() == {"T85D0": "yes", "T85L0": "yes", "T8506": "no"}
+    monkeypatch.setattr(StubCloud, "refused_regions", lambda _self: ["us"])
+    assert await shown() == {"T85D0": "yes"}
+
+
 async def test_invites_lists_then_accepts_one_asking_for_its_code(
     fake: FakeStation, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:

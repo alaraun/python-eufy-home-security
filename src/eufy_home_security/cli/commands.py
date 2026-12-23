@@ -342,9 +342,12 @@ async def cmd_devices(ctx: Context) -> int:
             refresh=True, rescan_regions=ctx.args.rescan_regions
         )
         fetched = eufy.cloud.device_list_source == "fetched"
+        refused = eufy.cloud.refused_regions()
     # Both read package data.
     batteries = await asyncio.to_thread(_lock_batteries, devices)
-    online = await asyncio.to_thread(_locks_online, devices) if fetched else {}
+    # A refused region's records are from an earlier list, as all are in one not fetched.
+    listed = [d for d in devices if fetched and d.region not in refused]
+    online = await asyncio.to_thread(_locks_online, listed)
     print(
         render.render_devices(
             devices, show_serials=ctx.show_serials, batteries=batteries, online=online
