@@ -266,8 +266,8 @@ class AccountReport:
     offline (``EufySecurity.device_online``), ``offline_fetches`` how many device-list fetches
     beyond the hourly ones that took, and ``offline_ended_by_lock`` how often a lock that read
     offline was then heard itself (a message, a push it caused, a session). A real outage counts
-    there once when the lock is back; many beside ``offline_confirmed`` mean that eufy lists a
-    working lock as offline.
+    there at most once, when the lock is heard before a list shows it online. Many within a day
+    mean that eufy lists a working lock as offline.
     """
 
     regions: tuple[str, ...]

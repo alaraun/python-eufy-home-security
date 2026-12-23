@@ -438,9 +438,9 @@ them", including devices the library does not serve:
 - `offline_confirmed` and `offline_fetches`: how often in this run a second list confirmed a
   lock offline, and how many fetches beyond the regular ones the online readings took.
   `offline_ended_by_lock`: how often a lock that read offline was then heard itself (a
-  message, a push it caused, a session). A real outage counts there once when the lock is
-  back; many of them, about as many as `offline_confirmed`, mean that eufy lists a working
-  lock as offline.
+  message, a push it caused, a session). A real outage counts there at most once, when the
+  lock is heard before a list shows it online. Many within a day mean that eufy lists a
+  working lock as offline.
 - `ciphers`: per station owner (`"own"`, `"owner 1"` …), the whole cipher table read in
   one `get_ciphers` request: per cipher id whether the ECC key and the RSA key are
   usable, the RSA key's letter case and size, which stations named it, and

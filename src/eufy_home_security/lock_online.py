@@ -81,7 +81,7 @@ class LockOnline:
         """How often a repeated offline status made a lock read offline."""
         self.offline_ended_by_lock = 0
         """How often a lock that read offline was heard itself (a message, a push it caused, a
-        session): counted beside most confirmed ones, the list's status is wrong."""
+        session): at most once per outage; many within a day, and the list's status is wrong."""
         self.extra_fetches = 0
         """The device-list fetches the client made for these locks beyond its interval."""
 
