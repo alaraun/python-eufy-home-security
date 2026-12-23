@@ -179,9 +179,15 @@ def _own_station_section() -> list[str]:
         "### Per-mode actions of a camera that is its own station",
         "",
         "The `mode_tables` grade of a camera or doorbell without a HomeBase. Where it is "
-        "*declared*, the camera's `record` and `notification` actions can be read and "
-        "written per mode; no camera has been seen accepting the write. Every other "
-        "station configuration feature is *unknown* there.",
+        "*declared*, the library writes the camera's `record` and `notification` actions "
+        "per mode, provided the camera reports them over the local connection (one whose "
+        "actions only the cloud has is refused); no camera has been seen accepting the "
+        "write. Every other station configuration feature is *unknown* there.",
+        "",
+        "The table reads an unknown firmware. A product whose route depends on its firmware "
+        "is *unknown* where the app reaches it only over WebRTC "
+        "([WebRTC or P2P](../protocol/media.md#webrtc-or-p2p-declared-eufy-app)): the T8170 from 3.4.0.0, "
+        "except the serials the rule leaves on P2P.",
         "",
     ]
     groups: dict[tuple[Support, str], list[str]] = {}

@@ -3801,12 +3801,17 @@ class Station:
 
     def config_support(self, feature: StationFeature) -> Evidence:
         """How well the station configuration ``feature`` is supported on this station:
-        :func:`~..devices.station_config_support.config_support` for its product code and
-        firmware (a station below the app's firmware gate is ``UNKNOWN``).
+        :func:`~..devices.station_config_support.config_support` for its product code,
+        serial and the firmware of its device-list record (a station below the app's
+        firmware gate is ``UNKNOWN``, and so are the mode tables of a camera on its own
+        that the app reaches only over WebRTC).
         ``feature.alarm_affecting`` says whether a write needs the user's confirmation.
         """
         return station_config_support(
-            self._product_code(self.serial), feature, firmware=self.device.main_sw_version
+            self._product_code(self.serial),
+            feature,
+            firmware=self.device.main_sw_version,
+            serial=self.serial,
         )
 
     @property

@@ -782,13 +782,15 @@ Mode tables: pro_alarm (away 61301, home 61300, custom_1 61307, custom_2 61308, 
 
 ### Per-mode actions of a camera that is its own station
 
-The `mode_tables` grade of a camera or doorbell without a HomeBase. Where it is *declared*, the camera's `record` and `notification` actions can be read and written per mode; no camera has been seen accepting the write. Every other station configuration feature is *unknown* there.
+The `mode_tables` grade of a camera or doorbell without a HomeBase. Where it is *declared*, the library writes the camera's `record` and `notification` actions per mode, provided the camera reports them over the local connection (one whose actions only the cloud has is refused); no camera has been seen accepting the write. Every other station configuration feature is *unknown* there.
+
+The table reads an unknown firmware. A product whose route depends on its firmware is *unknown* where the app reaches it only over WebRTC ([WebRTC or P2P](../protocol/media.md#webrtc-or-p2p-declared-eufy-app)): the T8170 from 3.4.0.0, except the serials the rule leaves on P2P.
 
 | support | source | products |
 |---|---|---|
-| declared | the product handler builds arming_config as 1255 for a device that is its own station (eufy app) | T8110 T8110E T8111 T8112 T8113 T8114 T8115 T8119 T8122 T8123 T8124 T8124R T8130 T8131 T8134 T8140 T8142 T8144 T814X T814XS T8150 T8151 T8152 T8160 T8160C T8161 T8162 T8170 T8170E T8171 T8173 T8174 T817L T8180 T81A0 T8200 T8200X T8201 T8201X T8202 T8203 T8214 T8214C T8352 T8354 T8400 T8401 T8404 T8410 T8410C T8411 T8414 T8416 T8417 T8419 T8420 T8420X T8422 T8423 T8424 T8425 T8426 T8440 T8441 T8442 T8452 T8453 T8600 T86C1 T8B00 T8W11 |
+| declared | the product handler builds arming_config as 1255 for a device that is its own station (eufy app) | T8110 T8110E T8111 T8112 T8113 T8114 T8115 T8119 T8122 T8123 T8124 T8124R T8130 T8131 T8134 T8140 T8142 T8144 T814X T814XS T8150 T8151 T8152 T8160 T8160C T8161 T8162 T8170 T8170E T8171 T8173 T817L T81A0 T8200 T8200X T8201 T8201X T8202 T8203 T8214 T8214C T8352 T8354 T8400 T8401 T8410 T8410C T8411 T8414 T8416 T8417 T8419 T8420 T8420X T8422 T8423 T8424 T8425 T8426 T8440 T8441 T8442 T8452 T8453 T8600 T86C1 T8B00 T8W11 |
 | unknown | no thing description or handler of the product is on record | T7200 T7203 T8101 T8102 T8126 T8127 T8153 T8165 T8191 T8212 T8360 T8450 T8480 T8602 |
-| unknown | the eufy app sends arming_config to a product over WebRTC, which this library does not implement | T8172 T8172E T8L60 |
+| unknown | the eufy app sends arming_config to a product over WebRTC, which this library does not implement | T8172 T8172E T8174 T8180 T8404 T8L60 |
 | unknown | the product handler builds arming_config as None, not 1255 | T84A1 |
 | unknown | the product thing description declares no arming_config | T7100 T8210 T8210C T8213 T8215 T8217 T8220 T8221 T8222 T8223 T8224 T86P2 T8790 T8E00 T8E00E T8P00 T8P10 T8W11C T8W11P |
 

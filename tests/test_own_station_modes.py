@@ -12,6 +12,9 @@ import pytest
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.detection_delivery import DetectionDelivery
 from eufy_home_security.devices.station_config_support import StationFeature
+from eufy_home_security.devices.support import Support
+from eufy_home_security.devices.types import MODELS
+from eufy_home_security.devices.webrtc import app_webrtc_only, route_device
 from eufy_home_security.exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
@@ -438,3 +441,56 @@ async def test_a_written_notification_reads_back_everywhere(build: Build) -> Non
     assert home.devices[0].flags == {"record", "notification"}
     report = station.detection_delivery(CAM_SN, mode=GuardMode.HOME)
     assert (report.delivery, report.action) == (DetectionDelivery.SENT, 13)
+
+
+# ── a camera the app reaches only over WebRTC ────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("serial", "firmware", "webrtc"),
+    [
+        ("T8170P1000000001", "3.3.9.999", False),
+        ("T8170P1000000001", "3.4.0.0", True),
+        ("T8170P2000000001", "3.4.0.0", False),  # the rule leaves these serials on P2P
+        ("T8170P1000000001", None, False),  # reads as below every version
+        ("T8174P2000000001", None, True),
+        ("T8180P2000000001", None, True),
+        ("T8404P2000000001", None, True),
+    ],
+)
+async def test_the_grade_and_the_write_follow_the_route(
+    build: Build, serial: str, firmware: str | None, webrtc: bool
+) -> None:
+    device_type = MODELS[serial[:5]].cloud_device_type
+    station, fake = await build(serial, device_type)
+    station.apply_cloud_device(dataclasses.replace(station.device, main_sw_version=firmware))
+    assert app_webrtc_only(route_device(station.device)) is webrtc
+    evidence = station.config_support(StationFeature.MODE_TABLES)
+    assert evidence.support is (Support.UNKNOWN if webrtc else Support.DECLARED)
+    change = {serial: {"notification": True}}
+    if not webrtc:
+        assert (await station.async_set_mode_actions("home", change)).actions == {0: 13}
+        return
+    assert evidence.source == (
+        f"the eufy app sends arming_config to a {serial[:5]} over WebRTC, which this library "
+        "does not implement"
+    )
+    with pytest.raises(UnsupportedError, match="over WebRTC"):
+        await station.async_set_mode_actions("home", change)
+    with pytest.raises(UnsupportedError, match="over WebRTC"):
+        await station.async_set_mode_action("home", "notification", True, device_sn=serial)
+    assert (fake.param_queries, fake.mode_tables_received) == (0, [])
+
+
+async def test_a_firmware_update_during_a_run_moves_the_grade(build: Build) -> None:
+    serial = "T8170P1000000001"
+    station, fake = await build(serial, 48)
+    change = {serial: {"notification": True}}
+    for firmware, support in (("3.3.5.4", Support.DECLARED), ("3.4.0.0", Support.UNKNOWN)):
+        station.apply_cloud_device(dataclasses.replace(station.device, main_sw_version=firmware))
+        assert station.config_support(StationFeature.MODE_TABLES).support is support
+        if support is Support.DECLARED:
+            await station.async_set_mode_actions("home", change)
+    with pytest.raises(UnsupportedError, match="over WebRTC"):
+        await station.async_set_mode_actions("home", change)
+    assert len(fake.mode_tables_received) == 1
