@@ -1830,14 +1830,26 @@ async def test_a_lock_whose_own_station_is_skipped_is_locked_over_mqtt(rig: Rig)
     [
         (encode_trans(1940, {"dev_sn": LOCK_SN, "lock_payload": "ff", "time": "00"}), False, True),
         (encode_trans(1940, {"dev_sn": LOCK_SN, "lock_payload": "ff", "time": "00"}), True, False),
+        (encode_trans(1919, {"result": 0}), False, True),
+        (encode_trans(1919, {"result": 0}), True, False),
+        (encode_trans(2705, {"dev_sn": LOCK_SN, "result": -1}), False, True),
+        (encode_trans(2706, {"result": 0}), False, False),
         ("no lock message", False, False),
     ],
-    ids=["unreadable-report", "retained", "no-lock-message"],
+    ids=[
+        "unreadable-report",
+        "retained",
+        "notification-setting",
+        "retained-setting",
+        "radar-setting",
+        "another-command",
+        "no-lock-message",
+    ],
 )
 async def test_each_message_a_lock_sends_is_a_sign_of_life(
     trans: str, retained: bool, expected: bool
 ) -> None:
-    """Whatever it says; one the broker kept from earlier is none."""
+    """An answer to a setting too, whatever it says; one the broker kept from earlier is none."""
     account = _Recording()
     heard: list[str] = []
     _listed_lock_commands(account, heard=heard.append)
@@ -1845,6 +1857,19 @@ async def test_each_message_a_lock_sends_is_a_sign_of_life(
     topic = f"cmd/eufy_security/T85D0/{LOCK_SN}/res"
     account.listener(parse_message(topic, answer({}, trans), retained=retained))
     assert heard == ([LOCK_SN] if expected else [])
+
+
+@pytest.mark.parametrize(("command", "read"), [(1940, True), (1919, False)])
+async def test_only_a_1940_message_is_read_as_a_status_report(
+    caplog: pytest.LogCaptureFixture, command: int, read: bool
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.mqtt.locks")
+    account = _Recording()
+    _listed_lock_commands(account)
+    trans = encode_trans(command, {"dev_sn": LOCK_SN, "lock_payload": "ff", "time": "00"})
+    assert account.listener is not None
+    account.listener(parse_message(f"cmd/eufy_security/T85D0/{LOCK_SN}/res", answer({}, trans)))
+    assert ("unreadable status report" in caplog.text) is read
 
 
 async def test_a_command_the_lock_answers_makes_it_read_online(
