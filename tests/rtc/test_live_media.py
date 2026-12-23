@@ -1666,3 +1666,31 @@ def test_the_stats_are_json_safe_and_hold_no_payload_or_ssrc() -> None:
     assert (record["trailers_timed"], record["trailer_channel"]) == (1, 0)
     assert (record["trailer_channel_seen"], record["bytes_after_tag"]) == (None, None)
     assert str(VIDEO_SSRC) not in text
+
+
+def test_a_refused_frame_and_a_refused_audio_payload_are_each_logged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, trailer_channel=5), receiver()
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc.live_media"):
+        for n in range(3):
+            video = tx.access_unit(keyframe(codec, seed=n), 3000 * n)
+            feed(rx, [*video, tx.audio_packet(b"aac", n)])
+    assert [r.getMessage() for r in caplog.records] == [
+        "RTC video frame dropped: its trailer names channel 5, not 0",
+        "RTC audio payload dropped: its trailer names channel 5, not 0",
+    ]
+
+
+@pytest.mark.parametrize("sets", [True, False], ids=["with-sets", "slice-alone"])
+def test_a_keyframe_whose_slice_header_goes_with_the_trailer_is_dropped(sets: bool) -> None:
+    """A clear keyframe so short that its last 9 bytes, read as a time and the channel, hold
+    its slice's NAL header."""
+    codec = VideoCodec.H264
+    tx, rx = FakeRtcMediaSender(codec, key=None), receiver(key=None)
+    assert len(feed(rx, tx.access_unit(keyframe(codec), 0))) == 1
+    tx.trailer = b""
+    nals = [*(keyframe(codec)[:2] if sets else []), h264_nal(5, bytes(4))]
+    assert feed(rx, tx.access_unit(nals, 3000)) == []
+    assert rx.stats.keyframes_incomplete == 1

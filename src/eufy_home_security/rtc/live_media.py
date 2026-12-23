@@ -263,9 +263,11 @@ def _head(codec: VideoCodec, unit: bytes) -> Iterator[tuple[int, int, int]]:
 
 
 def _begins_picture(codec: VideoCodec, unit: bytes, head: list[tuple[int, int, int]]) -> bool:
-    """Whether keyframe ``unit``'s first slice (the last of its ``head``) begins the picture:
-    the first bit after its NAL header is set (H.264 ``first_mb_in_slice`` 0, H.265
-    ``first_slice_segment_in_pic_flag``)."""
+    """Whether keyframe ``unit`` has a slice and its first (the last of its ``head``) begins the
+    picture: the first bit after its NAL header is set (H.264 ``first_mb_in_slice`` 0, H.265
+    ``first_slice_segment_in_pic_flag``). A malformed one can lose its slice to the trailer."""
+    if not head or head[-1][1] not in _SLICES[codec]:
+        return False
     at = head[-1][2] + _NAL_HEADER[codec]
     return at < len(unit) and bool(unit[at] & 0x80)
 

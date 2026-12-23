@@ -1561,3 +1561,17 @@ async def test_dropping_a_client_hangs_its_data_call_up_at_once() -> None:
     async with asyncio.timeout(5):
         await asyncio.wait(opener._closing)
     assert sorted(hung_up) == ["client", "data"]
+
+
+@pytest.mark.parametrize("timed", [True, False])
+async def test_the_fake_device_sends_the_trailer_form_asked_for(timed: bool) -> None:
+    device = FakeLiveDevice(trailer_timed=timed)
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device)
+            await anext(stream)
+            await stream.aclose()
+    finally:
+        await device.close()
+    stats = stream.receive_stats
+    assert (stats.trailers_timed > 0, stats.trailers_plain > 0) == (timed, not timed)
