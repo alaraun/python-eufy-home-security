@@ -21,7 +21,7 @@ from eufy_home_security.devices import webrtc
 from eufy_home_security.devices.conditions import Condition
 from eufy_home_security.devices.live_open import LiveRoute
 from eufy_home_security.devices.live_view import LensView
-from eufy_home_security.devices.recipes import LIVE_OPEN_TIMEOUT
+from eufy_home_security.devices.recipes import LIVE_OPEN_TIMEOUT, ConnectType
 from eufy_home_security.devices.rtc_routes import RtcCommandRoute
 from eufy_home_security.devices.support import Support
 from eufy_home_security.exceptions import (
@@ -168,6 +168,24 @@ async def test_a_camera_behind_a_homebase_3_streams_over_its_live_call(
     assert "key" not in payload
     assert stop == struct.pack("<I", 3)
     assert device.refused == []
+
+
+async def test_the_frames_of_a_station_that_is_its_own_camera_end_with_channel_0(
+    server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A station of the kind the command rule names so, with the camera taken as one behind a
+    HomeBase 3 (no live call is opened to a camera on its own)."""
+    monkeypatch.setattr(Station, "_connect_type_of", lambda *_: ConnectType.HB3)
+    monkeypatch.setattr(Station, "app_uses_webrtc", lambda *_: True)
+    device.solo = True
+    base = dataclasses.replace(HUB, device_sn="T8223P2000012345")
+    child = dataclasses.replace(DOORBELL, station_sn=base.device_sn)
+    station = hub(server, child, base=base, firmware="3.4.0.8")
+    async with asyncio.timeout(10):
+        async with await station.async_open_live(DOORBELL.device_sn) as stream:
+            frame = await anext(stream)
+    assert frame.is_keyframe
+    assert device.commands[0][:2] == (1350, 3)
 
 
 async def test_the_stations_stats_carry_the_last_live_calls_receive_counts(

@@ -7,7 +7,9 @@ exchanged as INFO ``{"candidate": ...}``, and returns a :class:`MediaCall` whose
 :meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): plain RTP,
 the in-frame layer under the answer's call key and IV
 (:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device INFO
-changes neither) when the station encrypts. Closing the stream runs the caller's stop and
+changes neither) when the station encrypts, each frame's trailer checked and taken off
+because the client's own ``sdp_info`` asks for it (:attr:`~.sdp.SdpInfo.frame_trailer`; the
+answer's flag is not read). Closing the stream runs the caller's stop and
 hangs the call up. A failure before the call is up hangs it up and closes the connection.
 Declared (eufy app); no frame has been decoded from a device yet.
 """
@@ -64,7 +66,8 @@ class MediaCall:
     cipher: MediaCipher | None
     relay: asyncio.Task[None]
     offer: SdpInfo
-    """The client's own ``sdp_info`` of the CALL (its audio SSRC sends the commands)."""
+    """The client's own ``sdp_info`` of the CALL (its audio SSRC sends the commands, its
+    ``frame_trailer`` says whether the frames end with a trailer)."""
     channel: int
     """The channel of the camera the call serves."""
     log_name: str = "RTC"
@@ -74,13 +77,15 @@ class MediaCall:
     def stream(
         self,
         *,
+        trailer_channel: int,
         stop: Callable[[], Awaitable[None]] | None = None,
         on_rtcp: Callable[[bytes], None] | None = None,
         first_frame_timeout: float = FIRST_FRAME_TIMEOUT,
         idle_timeout: float = IDLE_TIMEOUT,
     ) -> RtcLiveStream:
         """The live view on this call; closing it runs ``stop`` (the live stop command),
-        then :meth:`close`."""
+        then :meth:`close`. ``trailer_channel`` is the channel the trailers of the live
+        open's frames name."""
 
         async def stop_and_hang_up() -> None:
             try:
@@ -89,7 +94,9 @@ class MediaCall:
             finally:
                 await self.close()
 
-        receiver = RtcMediaReceiver(self.cipher)
+        receiver = RtcMediaReceiver(
+            self.cipher, trailer_channel=trailer_channel if self.offer.frame_trailer else None
+        )
         return RtcLiveStream(
             self.ice,
             receiver,

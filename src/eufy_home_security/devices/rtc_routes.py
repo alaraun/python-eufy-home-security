@@ -88,8 +88,9 @@ def seals_commands(station_sn: str, firmware: str | None) -> bool:
 
 
 def is_solo(station_sn: str, firmware: str | None) -> bool:
-    """Whether the RTC client ``station_sn`` sends a bare live stop on the live call at
-    ``firmware``."""
+    """Whether the RTC client ``station_sn`` is its own camera at ``firmware``: it takes a
+    bare live stop on the live call, and ends the frames of a 1350 live open with channel 0
+    (:func:`~..rtc.live_call.rtc_open_command`)."""
     code = _client(station_sn)
     return code in SOLO_STATIONS or (
         code in KEYED_SOLO_STATIONS and seals_commands(station_sn, firmware)

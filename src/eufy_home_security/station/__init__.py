@@ -108,7 +108,7 @@ from ..devices.recipes import (
     connect_type,
     goto_preset,
 )
-from ..devices.rtc_routes import RtcCommandRoute, command_route, seals_commands
+from ..devices.rtc_routes import RtcCommandRoute, command_route, is_solo, seals_commands
 from ..devices.settings import (
     VIEW_MODE_PARAM,
     Scope,
@@ -3404,7 +3404,13 @@ class Station:
 
         def open_command(msg_id: int) -> LiveCommand:
             return rtc_open_command(
-                mode, channel, account_id, view, msg_id, route_of=route_of(marks[0])
+                mode,
+                channel,
+                account_id,
+                view,
+                msg_id,
+                route_of=route_of(marks[0]),
+                solo=is_solo(self.serial, firmware),
             )
 
         order = next(self._open_order)

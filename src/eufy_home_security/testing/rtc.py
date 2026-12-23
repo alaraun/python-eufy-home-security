@@ -368,7 +368,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             return True
         if self.live_device is None or self.last_call_kind != LIVE_CALL_KIND:
             return False
-        self.live_device.attach(device)
+        self.live_device.attach(device, self.call_info)
         return True
 
     async def _echo(self, channel: KcpDataChannel) -> None:

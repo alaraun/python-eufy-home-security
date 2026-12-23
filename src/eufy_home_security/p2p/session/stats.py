@@ -269,8 +269,9 @@ class SessionStats:
     call whose live open failed after its connection came up included: ``channel``, the camera's
     channel (a call that failed before its connection leaves the record of an earlier one, perhaps
     of another camera), and the counts (``rtc.live_media.ReceiverStats`` as a dict: packets by
-    payload type and SSRC arrival order, drops by reason, heartbeats, frames); None before one, and
-    on a station without such calls. Filled by ``Station.stats()``; None from the session alone."""
+    payload type and SSRC arrival order, drops by reason, heartbeats, frames, frame trailers);
+    None before one, and on a station without such calls. Filled by ``Station.stats()``; None from
+    the session alone."""
 
 
 class MediaCounters:

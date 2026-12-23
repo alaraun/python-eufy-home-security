@@ -4,6 +4,7 @@ command route, against the fake device end."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import json
 import logging
@@ -54,13 +55,21 @@ from eufy_home_security.rtc.rtcp_channel import encode_frame as encode_cc
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
-from eufy_home_security.testing.rtc_media import MEDIA_IV, MEDIA_KEY, FakeLiveDevice
+from eufy_home_security.testing.rtc_media import (
+    MEDIA_IV,
+    MEDIA_KEY,
+    FakeLiveDevice,
+    annex_b,
+    delta_frame,
+    keyframe,
+)
 
 from .test__tasks import converts_its_cancel
 from .test_media_call import DEVICE, OTHER_SDP, StubSignaling, offer, open_call, pair
 
 OPEN_BODY = json.dumps({"cmd": 1003, "mChannel": 3, "payload": {"streamtype": 2}}).encode()
 OPEN = LiveCommand(1350, OPEN_BODY)
+SINGLE_BODY = json.dumps({"commandType": 1000, "data": {"mChannel": 3}}).encode()
 STOP = LiveCommand(1004, struct.pack("<I", 3))
 
 
@@ -70,7 +79,7 @@ async def live(
     signaling = signaling or StubSignaling(offer())
     client, end = pair()
     call = await open_call(signaling, client)
-    device.attach(end)
+    device.attach(end, call.offer)
     kwargs = {"open_command": OPEN, "stop_command": STOP, **kwargs}
     stream = await start_live(call, channel=3, heartbeat_interval=0, **kwargs)
     return stream, signaling, client
@@ -115,6 +124,56 @@ async def test_the_commands_and_frames_take_the_answers_crypto_key_and_iv() -> N
     assert first.is_keyframe
     assert [(t, ch) for t, ch, _ in device.commands] == [(1350, 3), (1004, 3)]
     assert device.refused == []
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["timed", "channel-only"])
+@pytest.mark.parametrize(
+    ("command", "solo"),
+    [
+        (OPEN, False),
+        (dataclasses.replace(OPEN, trailer_channel=0), True),
+        (LiveCommand(1700, SINGLE_BODY, numbered=True, flag=10), True),
+    ],
+    ids=["the-opens-channel", "its-own-camera", "its-own-camera-1700"],
+)
+async def test_the_frames_trailer_names_the_channel_of_the_open_sent(
+    command: LiveCommand, solo: bool, timed: bool
+) -> None:
+    """The open's header channel; 0 for a 1350 open to a station that is its own camera,
+    whose header and body still name the camera's channel."""
+    device = FakeLiveDevice(solo=solo, trailer_timed=timed)
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device, open_command=command)
+            frames = [await anext(stream) for _ in range(3)]
+            await stream.aclose()
+    finally:
+        await device.close()
+    assert device.refused == []
+    assert device.commands[0][:2] == (command.frame_type, 3)
+    assert [f.data for f in frames] == [
+        annex_b(keyframe(VideoCodec.H264, seed=0)),
+        *(annex_b(delta_frame(VideoCodec.H264, seed=n)) for n in (1, 2)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"trailer_channel": 4}, {"solo": True}, {"trailer": False}],
+    ids=["another-channel", "channel-0", "none"],
+)
+async def test_frames_that_do_not_end_with_the_opens_channel_are_never_shown(
+    options: dict[str, Any],
+) -> None:
+    device = FakeLiveDevice(**options)
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device, first_frame_timeout=0.3)
+            with pytest.raises(ProtocolError, match="no keyframe decoded"):
+                await anext(stream)
+    finally:
+        await device.close()
+    assert stream.receive_stats.trailers_mismatched > 0
 
 
 async def test_an_acknowledgement_alone_is_no_open() -> None:
@@ -492,6 +551,25 @@ def test_only_the_webrtc_players_opens_go_over_webrtc() -> None:
     assert nvr.route is RtcCommandRoute.LIVE_CALL  # without a rule: the live call
     with pytest.raises(UnsupportedError):
         rtc_open_command(LiveOpen.STATION, 3, "a" * 40, view, 7)
+
+
+@pytest.mark.parametrize(
+    ("mode", "solo", "expected"),
+    [
+        (LiveOpen.NVR, True, 0),
+        (LiveOpen.NVR, False, None),
+        (LiveOpen.SINGLE_RTC, True, None),
+    ],
+)
+def test_only_a_1350_open_to_its_own_camera_names_another_trailer_channel(
+    mode: LiveOpen, solo: bool, expected: int | None
+) -> None:
+    view = live_view(3, (), LensView.MAIN)
+    command = rtc_open_command(mode, 3, "a" * 40, view, 7, solo=solo)
+    assert command.trailer_channel == expected
+    assert command == dataclasses.replace(
+        rtc_open_command(mode, 3, "a" * 40, view, 7), trailer_channel=expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -1483,3 +1561,17 @@ async def test_dropping_a_client_hangs_its_data_call_up_at_once() -> None:
     async with asyncio.timeout(5):
         await asyncio.wait(opener._closing)
     assert sorted(hung_up) == ["client", "data"]
+
+
+@pytest.mark.parametrize("timed", [True, False])
+async def test_the_fake_device_sends_the_trailer_form_asked_for(timed: bool) -> None:
+    device = FakeLiveDevice(trailer_timed=timed)
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device)
+            await anext(stream)
+            await stream.aclose()
+    finally:
+        await device.close()
+    stats = stream.receive_stats
+    assert (stats.trailers_timed > 0, stats.trailers_plain > 0) == (timed, not timed)

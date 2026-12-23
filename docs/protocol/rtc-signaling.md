@@ -162,11 +162,13 @@ A private call (kind 5, 6) has a uuid `"FF00<kind>"` plus 31 hex digits
 (`private_call_uuid`), a `token` (the station identity sealed with the session key) and
 an `sdp_info`, and travels on a UDP socket of its own **[app]**. `sdp_info` is an
 86-byte little-endian struct (`rtc/sdp.py` `SdpInfo`): 2 reserved, a data-channel flag
-(set for kcp_type 2), two bytes set to 1, a device-config byte, the ICE username (an
-8-byte field) and password (24), a content key (20) and IV (20), then the audio and
-video SSRCs as u32; base64 in the encrypted attachment. The device answers kind 5 and
-kind 6 with an `sdp_info` of the same shape, content key 16 bytes and IV 12
-**[verified]**.
+(byte 2, set for kcp_type 2), the crypto type (byte 3, 1), the frame-trailer flag (byte
+4, 1: the device is to end every media frame of the call with a [trailer](#media-plane);
+the client always asks for it, the eufy app on every live call that names a content key),
+a device-config byte, the ICE username (an 8-byte field) and password (24), a content key
+(20) and IV (20), then the audio and video SSRCs as u32; base64 in the encrypted
+attachment. The device answers kind 5 and kind 6 with an `sdp_info` of the same shape,
+content key 16 bytes and IV 12 **[verified]**.
 
 ## Client
 
@@ -467,45 +469,71 @@ with `ProtocolError` (library rules):
 | what | scope |
 |---|---|
 | parameter set (H.265 VPS, SPS, PPS; H.264 SPS, PPS), one per RTP payload | the payload from byte 2 to the end; opened only when it can hold a tag (H.265 at least 18 bytes, H.264 more than 18), else taken as it is |
-| keyframe | from two bytes into its first IDR slice (H.265 type 19, H.264 type 5, the latter only at a header offset below 0x3ff) to the end of the access unit, as one message: later slices' start codes lie inside it; a keyframe without such a slice (an H.265 CRA, for example) or shorter than 17 bytes is taken as it is |
+| keyframe | from two bytes into its first IDR slice (H.265 type 19, H.264 type 5, the latter looked for up to the first NAL header at offset 0x3ff or later, that one included) to the end of the access unit, as one message: later slices' start codes lie inside it; a keyframe without such a slice (an H.265 CRA, for example) or shorter than 17 bytes is taken as it is |
 | audio | the whole RTP payload, no clear bytes |
 | other video frames | clear |
+
+**Frame trailer** (`strip_trailer`, same module) **[app]**: a device asked for it by the
+client's own `sdp_info` (byte 4; the answer's byte is not read) ends every video frame, key
+or delta, and every audio payload, sealed or clear, with a trailer, behind the tag of a
+sealed one. The rule is the same for every product:
+
+| form | bytes at the end |
+|---|---|
+| with a time | the time (u64 little-endian), then the channel (1 byte): 9 bytes come off |
+| the channel alone | the channel (1 byte): 1 byte comes off |
+
+- **Channel**: the last byte has to be the header channel of the live open that was sent
+  (the camera's), or 0 for a 1350 open to a station that is its own camera (a solo station
+  of the [live view's table](#live-view-app)). A video frame that names another channel is
+  dropped, and every frame after it until the next keyframe; an audio payload that does is
+  refused.
+- **Time**: the 8 bytes in front of the channel are a time when, read as unsigned
+  milliseconds, they are at most 100 years (36500 days) after the client's clock in whole
+  seconds; a time in seconds always passes too. Otherwise, and in a frame shorter than 9
+  bytes, the channel byte alone comes off.
+- **Order**: a delta frame that arrives while the client waits for a keyframe is dropped
+  first, its trailer not judged, and an H.265 keyframe without its parameter sets too.
+  Then the trailer comes off, then a keyframe or an audio payload is opened. Parameter
+  sets are opened from their packets, before all this.
 
 **Receiving** (`rtc/live_media.py` `RtcMediaReceiver`) **[app]**: per datagram, RTCP is
 ignored, the station's stream heartbeat is counted and skipped (payload type 44, marker
 bit ignored, as the eufy app's player takes it; a HomeBase 3 sends it as 20-byte plain
 RTP, sequence number, timestamp and SSRC 0, about 3 a second **[verified]**), any other
 packet read as plain RTP, the codec taken from the payload type (97 HEVC, 99 H.264), the
-packets put in order (above), a parameter set opened before depacketizing and a keyframe
-after; the result is the `MediaFrame` a P2P live stream yields. Nothing is delivered
-before the first keyframe. A keyframe is dropped with every frame after it until the
-next keyframe when its tag does not verify, when it lacks parameter sets, or when its
-first slice does not begin the picture. Parameter sets: an H.265 keyframe needs its VPS,
-SPS and PPS in its first 1 KiB, as the eufy app's receiver checks (sets from an earlier
-keyframe do not count: a stream that sends them only with its first keyframe stops after
-that keyframe's frames, as in the eufy app); an H.264 keyframe needs the PPS its first
-slice names (the slice header's third ue(v) value, read on the opened keyframe) and the
-SPS that PPS names, received by then, in it or in an earlier frame of the call: the
-receiver keeps the sets the call sent (once opened) by id, SPS ids 0-31 and PPS ids
-0-255, the last of an id winning (a set over 1 KiB is not kept), and a keyframe whose
-PPS or SPS id was not received (or does not parse) is dropped, as the eufy app's
-receiver checks. The receiver puts the named sets a keyframe does not carry in front of
-it (before its first slice, an SPS also before any PPS; a set of another id does not
-count), so a consumer can start at any keyframe and a stream that sends them with its
-first keyframe only plays on (library rule); sets sent only out of band are not used
-(library rule). First slice: the first bit after the slice's NAL header is set (H.264
-`first_mb_in_slice` 0, H.265 `first_slice_segment_in_pic_flag`), read on the opened
-keyframe; a keyframe whose first slice was lost behind a gap fails it (library rule). A
-parameter set that does not open is dropped (its keyframe then lacks it, as above), and
-so is a frame whose RTP time is not after the last one delivered, unless it is a
-keyframe: that one is delivered 1 ms after the last frame and the clock goes on from it,
-so a sender whose RTP time jumps back (a restart, a new SSRC with a lower base) resumes
-at its next keyframe. Timestamps are the 90 kHz RTP clock, unwrapped past 32 bits, in
-milliseconds from the first frame.
+packets put in order (above), a parameter set opened before depacketizing, the frame's
+trailer checked and taken off (above) and a keyframe opened after; the result is the
+`MediaFrame` a P2P live stream yields. Nothing is delivered before the first keyframe. A
+keyframe is dropped with every frame after it until the next keyframe when its trailer
+names another channel, when its tag does not verify, when it lacks parameter sets, or
+when its first slice does not begin the picture. Parameter sets: an H.265 keyframe needs
+its VPS, SPS and PPS in its first 1 KiB, as the eufy app's receiver checks (sets from an
+earlier keyframe do not count: a stream that sends them only with its first keyframe
+stops after that keyframe's frames, as in the eufy app); an H.264 keyframe needs the PPS
+its first slice names (the slice header's third ue(v) value, read on the opened
+keyframe) and the SPS that PPS names, received by then, in it or in an earlier frame of
+the call: the receiver keeps the sets the call sent (once opened) by id, SPS ids 0-31
+and PPS ids 0-255, the last of an id winning (a set over 1 KiB is not kept), and a
+keyframe whose PPS or SPS id was not received (or does not parse) is dropped, as the
+eufy app's receiver checks. The receiver puts the named sets a keyframe does not carry
+in front of it (before its first slice, an SPS also before any PPS; a set of another id
+does not count), so a consumer can start at any keyframe and a stream that sends them
+with its first keyframe only plays on (library rule); sets sent only out of band are not
+used (library rule). First slice: the first bit after the slice's NAL header is set
+(H.264 `first_mb_in_slice` 0, H.265 `first_slice_segment_in_pic_flag`), read on the
+opened keyframe; a keyframe whose first slice was lost behind a gap fails it (library
+rule). A parameter set that does not open is dropped (its keyframe then lacks it, as
+above), and so is a frame whose RTP time is not after the last one delivered, unless it
+is a keyframe: that one is delivered 1 ms after the last frame and the clock goes on
+from it, so a sender whose RTP time jumps back (a restart, a new SSRC with a lower base)
+resumes at its next keyframe. Timestamps are the 90 kHz RTP clock, unwrapped past 32
+bits, in milliseconds from the first frame.
 
-Audio is opened, counted and dropped: the eufy app takes a payload of at least 7 bytes that
-begins with an ADTS syncword as AAC-LC and any other as raw AAC-ELD **[app]**, but which of
-them a station sends, with which clock and decoder settings, is not known.
+Audio loses its trailer, is opened, counted and dropped: the eufy app takes a payload of
+at least 7 bytes that begins with an ADTS syncword as AAC-LC and any other as raw
+AAC-ELD **[app]**, but which of them a station sends, with which clock and decoder
+settings, is not known.
 
 Each kind of drop is counted (`ReceiverStats`; `dropped_before_keyframe` includes the
 frames a loss cuts), and so is every packet but RTCP by payload type and SSRC (`groups`, an
@@ -513,8 +541,17 @@ SSRC named by its arrival order, `pt99 ssrc#1`, never by value): packets, drops 
 (`short`, `version`, `extension`, `header`, `padding`), size range, `nal_headers` (video
 packets that begin with a payload header of their codec: forbidden bit clear, a single NAL
 unit, aggregation or fragmentation type; H.265 layer 0 with a temporal id) and `nal_types`
-(the NAL units those packets begin, by type). For a view that decodes no keyframe, the
-first of these that applies names the layer that fails:
+(the NAL units those packets begin, by type). The trailers are counted as `trailers_timed`,
+`trailers_plain` (the channel alone) and `trailers_mismatched` (video and audio
+together, audio also as `audio_mismatched`), with `trailer_channel`, the channel they
+must name, and `trailer_channel_seen`, the last byte of the last one refused; parameter
+sets as `parameter_sets_opened`, `parameter_sets_short` (taken as they are) and
+`parameter_sets_failed`; `video_span_ms` is the time from the first to the last video
+packet. For the first keyframe that does not open or is refused for its trailer,
+`bytes_after_tag` says whether its tag verifies in front of the last `9`, `1` or `0`
+bytes of the frame as received, or `none`: measured once per call, no frame is read by
+it (library diagnostic). For a view that decodes no keyframe, the first of these that
+applies names the layer that fails:
 
 | counts | layer |
 |---|---|
@@ -524,7 +561,8 @@ first of these that applies names the layer that fails:
 | `nal_types` without a keyframe slice (H.265 16-21, H.264 5) | no keyframe was sent |
 | `parameter_sets_failed`, with `audio_failed` close to `audio` | the in-frame key or IV, or the call is not sealed although the client reads it as sealed |
 | `parameter_sets_failed` alone | how the parameter sets are packed or sealed |
-| `keyframes_failed` alone | which part of a keyframe is sealed (bytes after its tag, for example) |
+| `trailers_mismatched` | the trailers: `bytes_after_tag` 9 or 1 means they name another channel (`trailer_channel_seen` against `trailer_channel`), 0 that nothing follows the tag, `none` that the tag verifies at none of them; no label: the call is read as clear, or no keyframe was refused |
+| `keyframes_failed` alone | what follows a keyframe's tag: `bytes_after_tag` 9, 1 or 0 is the length that opens it; `none`: which part of a keyframe is sealed |
 | `keyframes_incomplete` with `lost` 0, read as clear | the call may be sealed although the client reads it as clear, or a keyframe without its parameter sets |
 | `lost`, `keyframes_incomplete` | packet loss, or a keyframe without its parameter sets |
 
@@ -903,13 +941,13 @@ station link is declared from the eufy app and not verified on hardware.
 
 - the live call's media against a device: users' calls behind a HomeBase 3 connected and
   received video as plain RTP, but no frame has been decoded from one, so the in-frame
-  layer (key, sealed parts), H.264 and H.265 depacketizing and the stream are not proven;
+  layer (key, sealed parts, trailer), H.264 and H.265 depacketizing and the stream are not
+  proven;
 - the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
   time maps to the video's; it is not delivered;
 - rebuilding lost video packets from the forward error correction;
-- the few bytes a call can put behind each frame (a time and a channel number), which the
-  eufy app strips when the call names them; the client does not, and which answer field says
-  so is not known;
+- the frame trailer against a device: its form and channel are the eufy app's rule, and no
+  trailer of a device's frame has been read yet;
 - which channel number the kind-6 CALL names for a camera behind a station, and whether
   it carries a `boot_action`;
 - the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
