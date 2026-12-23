@@ -21,7 +21,7 @@ import logging
 import secrets
 import time
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from .._logging import redact_serial
 from ..devices.lock_routes import lock_route
@@ -81,9 +81,15 @@ def mqtt_lock_control(device: CloudDevice) -> LockControl:
     return lock_control(form, device)
 
 
-def _through_data(message: MqttMessage) -> Mapping[str, Any] | None:
-    """The 1940 through-data object of a lock's device message (``cmd`` 8), as the eufy app
-    reads it: the lock its ``dev_sn`` names, the topic's lock when it names none."""
+SIGNS_OF_LIFE: Final = frozenset({cm2.P2P_COMMAND, 1919, 2705})
+"""The commands whose device messages say that the lock is up, the ones the eufy app reads from a
+lock (declared, eufy app): 1940 (its answers and status reports) and its answers to a
+notification setting (1919) and a radar setting (2705)."""
+
+
+def _device_data(message: MqttMessage) -> tuple[int, Mapping[str, Any]] | None:
+    """The command and payload object of a lock's device message (``cmd`` 8), as the eufy app
+    reads it: for the lock its ``dev_sn`` names, the topic's lock when it names none."""
     trans = message.trans
     if trans is None or message.head.cmd_code != CMD_UPLINK_TRANS:
         return None
@@ -91,9 +97,13 @@ def _through_data(message: MqttMessage) -> Mapping[str, Any] | None:
         command, payload = decode_trans(trans)
     except ProtocolError:
         return None
-    if command != cm2.P2P_COMMAND:
-        return None
-    return {"dev_sn": message.device_sn, **payload}
+    return command, {"dev_sn": message.device_sn, **payload}
+
+
+def _through_data(message: MqttMessage) -> Mapping[str, Any] | None:
+    """The 1940 through-data object of a lock's device message."""
+    data = _device_data(message)
+    return data[1] if data is not None and data[0] == cm2.P2P_COMMAND else None
 
 
 class MqttLocks:
@@ -104,8 +114,10 @@ class MqttLocks:
     a command names), read at each command and report. ``states`` gives the merged state
     of a lock (:class:`~..station.locks.LockStates`: its station's, or the client's for a
     lock no station serves; None for none) and ``devices`` its device-list entry: each
-    status report goes into that state, and a command reads and waits on it. Call
-    :meth:`close` to stop listening.
+    status report goes into that state, and a command reads and waits on it. ``heard`` is
+    told the serial of each device message of :data:`SIGNS_OF_LIFE` as it arrives, whatever
+    it says (one the broker kept from earlier apart): the lock is up. Call :meth:`close` to
+    stop listening.
     """
 
     def __init__(
@@ -115,12 +127,14 @@ class MqttLocks:
         user: LockAccount,
         states: Callable[[str], LockStates | None],
         devices: Callable[[str], CloudDevice | None],
+        heard: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._account = account
         self._user = user
         self._states_of = states
         self._device_of = devices
+        self._heard = heard
         self._clock = clock
         self._sequences = LockSequences(clock=clock)
         self._states: dict[str, asyncio.Future[LockState]] = {}
@@ -139,11 +153,16 @@ class MqttLocks:
         return device.station_user_id(account_user_id)
 
     def _on_message(self, message: MqttMessage) -> None:
-        payload = _through_data(message)
-        if payload is None:
+        data = _device_data(message)
+        if data is None:
             return
+        command, payload = data
         serial = payload["dev_sn"]
         if not isinstance(serial, str):
+            return
+        if self._heard is not None and command in SIGNS_OF_LIFE and not message.retained:
+            self._heard(serial)
+        if command != cm2.P2P_COMMAND:
             return
         device = self._device_of(serial)
         states = self._states_of(serial)

@@ -493,11 +493,14 @@ async def test_listeners_get_every_message_until_removed(rig: Rig) -> None:
     await rig.broker.send(topic, b"not json")  # dropped, the client stays up
     await rig.broker.send(topic, answer({"msg_seq": 3}, "report"))
     await until(lambda: len(seen) == 1)
-    assert seen[0].trans == "report"
+    assert (seen[0].trans, seen[0].retained) == ("report", False)
+    await rig.broker.send(topic, answer({"msg_seq": 3}, "kept"), retain=True)
+    await until(lambda: len(seen) == 2)
+    assert (seen[1].trans, seen[1].retained) == ("kept", True)
     remove()
     await rig.broker.send(topic, answer({"msg_seq": 4}, "later"))
     await asyncio.sleep(0.1)
-    assert len(seen) == 1
+    assert len(seen) == 2
     assert rig.client.connected
 
 

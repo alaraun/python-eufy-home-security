@@ -190,9 +190,12 @@ online, ``0`` offline, and anything above ``1`` offline with a reason code the a
 renders but does not name. Only sub-device blocks carry it — the station's does not,
 because a dump is itself proof the station answered."""
 PARAM_HUB_STATUS = 1140
-"""A station's own status as the cloud reports it (``device_status`` on a station; cloud only,
-never in a P2P block). The client reports a station's reachability as its session state
-(:attr:`Station.connected`, ``ConnectionChanged``) instead."""
+"""A station's own online status as the cloud reports it (``device_status`` on a station; cloud
+only, never in a P2P block; its update time can be 0). The client reports a station's
+reachability as its session state (:attr:`Station.connected`, ``ConnectionChanged``) instead; a
+lock it holds no session to reads this one (``EufySecurity.device_online``)."""
+PARAM_OUTDOOR_MODE = 6271
+"""``1`` for a device in outdoor mode, reached directly instead of through its station."""
 DEV_STATUS_ONLINE = 1
 """The one :data:`PARAM_DEV_STATUS` value that means online, as the eufy app reads it."""
 PARAM_SUB1G_RSSI = 1141

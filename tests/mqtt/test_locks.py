@@ -26,6 +26,7 @@ from eufy_home_security.devices.locks import (
     LockState,
     LockStateSource,
 )
+from eufy_home_security.devices.online import OnlineReading, OnlineSource
 from eufy_home_security.devices.types import MODELS
 from eufy_home_security.events import (
     Event,
@@ -101,6 +102,7 @@ def _listed_lock_commands(
     device: CloudDevice | None = None,
     bus: EventBus | None = None,
     states: ListedLocks | None = None,
+    heard: Callable[[str], None] = lambda _serial: None,
 ) -> MqttLocks:
     """Lock commands over a stand-in ``account`` for ``device`` (default :func:`lock`),
     a lock no station serves, its state kept by ``states`` (default a
@@ -112,6 +114,7 @@ def _listed_lock_commands(
         user=AccountUser(),
         states=lambda serial: states if states.serves(serial) else None,
         devices=lambda serial: device if serial == device.device_sn else None,
+        heard=heard,
     )
 
 
@@ -1820,3 +1823,63 @@ async def test_a_lock_whose_own_station_is_skipped_is_locked_over_mqtt(rig: Rig)
         await account.async_stop()
     assert fake.refused == []
     assert [a for a, _ in fake.received] == [LockAction.LOCK]
+
+
+@pytest.mark.parametrize(
+    ("trans", "retained", "expected"),
+    [
+        (encode_trans(1940, {"dev_sn": LOCK_SN, "lock_payload": "ff", "time": "00"}), False, True),
+        (encode_trans(1940, {"dev_sn": LOCK_SN, "lock_payload": "ff", "time": "00"}), True, False),
+        (encode_trans(1919, {"result": 0}), False, True),
+        (encode_trans(1919, {"result": 0}), True, False),
+        (encode_trans(2705, {"dev_sn": LOCK_SN, "result": -1}), False, True),
+        (encode_trans(2706, {"result": 0}), False, False),
+        ("no lock message", False, False),
+    ],
+    ids=[
+        "unreadable-report",
+        "retained",
+        "notification-setting",
+        "retained-setting",
+        "radar-setting",
+        "another-command",
+        "no-lock-message",
+    ],
+)
+async def test_each_message_a_lock_sends_is_a_sign_of_life(
+    trans: str, retained: bool, expected: bool
+) -> None:
+    """An answer to a setting too, whatever it says; one the broker kept from earlier is none."""
+    account = _Recording()
+    heard: list[str] = []
+    _listed_lock_commands(account, heard=heard.append)
+    assert account.listener is not None
+    topic = f"cmd/eufy_security/T85D0/{LOCK_SN}/res"
+    account.listener(parse_message(topic, answer({}, trans), retained=retained))
+    assert heard == ([LOCK_SN] if expected else [])
+
+
+@pytest.mark.parametrize(("command", "read"), [(1940, True), (1919, False)])
+async def test_only_a_1940_message_is_read_as_a_status_report(
+    caplog: pytest.LogCaptureFixture, command: int, read: bool
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.mqtt.locks")
+    account = _Recording()
+    _listed_lock_commands(account)
+    trans = encode_trans(command, {"dev_sn": LOCK_SN, "lock_payload": "ff", "time": "00"})
+    assert account.listener is not None
+    account.listener(parse_message(f"cmd/eufy_security/T85D0/{LOCK_SN}/res", answer({}, trans)))
+    assert ("unreadable status report" in caplog.text) is read
+
+
+async def test_a_command_the_lock_answers_makes_it_read_online(
+    rig: Rig, wifi_lock: FakeMqttLock
+) -> None:
+    account = await _served(rig)
+    try:
+        assert rig.eufy.device_online(LOCK_SN) is None
+        await rig.eufy.async_lock(LOCK_SN)
+    finally:
+        await account.async_stop()
+    reading = rig.eufy.device_online(LOCK_SN)
+    assert reading == OnlineReading(online=True, source=OnlineSource.MQTT, observed_at=0)

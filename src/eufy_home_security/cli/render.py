@@ -28,6 +28,7 @@ from ..events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
+    DeviceOnlineChanged,
     DevicesChanged,
     Event,
     GarageDoorChanged,
@@ -124,9 +125,11 @@ def render_devices(
     *,
     show_serials: bool,
     batteries: Mapping[str, int] = MappingProxyType({}),
+    online: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     """The account's devices under their stations. ``batteries`` gives the level of each lock
-    the list names one for; without any the table has no such column."""
+    the list names one for, ``online`` whether the list has it online; without any the table
+    has no such column."""
     if not devices:
         return "The account has no devices."
     stations = [d for d in devices if d.is_station]
@@ -153,6 +156,7 @@ def render_devices(
             str(model.evidence.support) if model else "unknown",
             device.region or "",
             *battery(device),
+            *((online.get(device.device_sn, ""),) if online else ()),
         )
 
     def battery(device: CloudDevice) -> tuple[str, ...]:
@@ -160,7 +164,8 @@ def render_devices(
         return () if not batteries else ("",) if level is None else (f"{level}%",)
 
     header = ("NAME", "CHANNEL", "SERIAL", "MODEL", "KIND", "SUPPORT", "REGION")
-    rows: list[tuple[str, ...]] = [(*header, "BATTERY") if batteries else header]
+    columns = (*(("BATTERY",) if batteries else ()), *(("ONLINE",) if online else ()))
+    rows: list[tuple[str, ...]] = [(*header, *columns)]
     for station in stations:
         rows.append(row(station, ""))
         rows.extend(row(child, "└ ") for child in children.get(station.device_sn, []))
@@ -1297,6 +1302,15 @@ def _lock_line(event: LockStateChanged, show: bool) -> str:
 def _lock_battery_line(event: LockBatteryChanged, show: bool) -> str:
     text = f"lock battery: {event.level}% ({event.source.value})"
     return _on_serial(event.device_sn, show, text)
+
+
+@_renders(DeviceOnlineChanged)
+def _device_online_line(event: DeviceOnlineChanged, show: bool) -> str:
+    if event.online is None or event.source is None:
+        return _on_serial(event.device_sn, show, "online: unknown")
+    text = "online" if event.online else "offline"
+    reason = "" if event.code is None else f", reason {event.code}"
+    return _on_serial(event.device_sn, show, f"{text}{reason} ({event.source.value})")
 
 
 @_renders(GarageDoorChanged)

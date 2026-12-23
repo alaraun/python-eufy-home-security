@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from .devices.device_alarm import DeviceAlarm
     from .devices.garage import GarageDoorSource, GarageDoorState
     from .devices.locks import LockState, LockStateSource
+    from .devices.online import OnlineSource
     from .p2p.storage_info import StorageInfo
     from .station import StationState
 
@@ -1856,6 +1857,27 @@ class LockBatteryChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceOnlineChanged:
+    """Whether a lock the client holds no session to is online differs from the last reading
+    (``EufySecurity.device_online``), the first one included.
+
+    Emitted by :class:`~.client.EufySecurity`; the reading is already set when a subscriber
+    receives it. ``online`` False: eufy lists the lock as offline, in two device lists fetched
+    at least 60 s apart, and nothing was heard from it since; ``code`` is the reason its own
+    status names, if any (another reason emits again). None: the newest list does not tell any
+    more (``source`` and ``observed_at`` are None too); treat it as no known problem. The other
+    fields are the reading's (:class:`~.devices.online.OnlineReading`). The broker connection of
+    a lock served over MQTT is apart from this: :class:`MqttConnectionChanged`.
+    """
+
+    device_sn: str
+    online: bool | None
+    source: OnlineSource | None = None
+    observed_at: float | None = None
+    code: int | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class GarageDoorChanged:
     """A garage door's state differs from the one the station last knew.
 
@@ -2266,6 +2288,7 @@ type Event = (
     | ZoomChanged
     | LockStateChanged
     | LockBatteryChanged
+    | DeviceOnlineChanged
     | GarageDoorChanged
 )
 type EventCallback = Callable[[Event], None]

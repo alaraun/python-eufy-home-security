@@ -33,7 +33,7 @@ from ..exceptions import (
     RefreshCooldownError,
 )
 from ..inclusion import Reach
-from ..models import PARAM_HUB_STATUS
+from ..models import PARAM_DEV_STATUS, PARAM_HUB_STATUS
 from ..storage import MemoryStore, SessionCache, Store
 from .station import FakeStation
 from .synthetic import SYNTHETIC
@@ -180,8 +180,9 @@ def station_device(
         "p2p_did": did,
         "local_ip": SYNTHETIC.station_ip,
         "main_sw_version": "3.8.7.4",
-        # A station's cloud entry always carries a parameter snapshot, its own status included.
-        "params": _param_list({PARAM_HUB_STATUS: "0", **(params or {})}),
+        # A station's cloud entry always carries a parameter snapshot, its own status included
+        # ("1", online: FakeCloud.set_online_status changes it).
+        "params": _param_list({PARAM_HUB_STATUS: "1", **(params or {})}),
     }
 
 
@@ -506,6 +507,27 @@ class FakeCloud:
             raise KeyError("no station with that serial in the device list")
         merged = {p["param_type"]: p["param_value"] for p in entry.get("params", [])}
         entry["params"] = _param_list({**merged, **params})
+
+    def set_online_status(
+        self, serial: str, *, hub_status: str | None = None, device_status: str | None = None
+    ) -> None:
+        """List ``serial`` (a station or a device) with these online statuses from the next
+        device-list fetch on: ``hub_status`` its status as its own station (param 1140),
+        ``device_status`` the one its station reports for it (param 1131), each with update
+        time 0, as the cloud can list its own; None lists none. ``"1"`` is online, any other
+        value offline. Its other parameters stay. Raises ``KeyError`` for an unlisted serial."""
+        entry = next((d for d in self.devices if d.get("device_sn") == serial), None)
+        if entry is None:
+            raise KeyError("no device with that serial in the device list")
+        statuses = {PARAM_HUB_STATUS: hub_status, PARAM_DEV_STATUS: device_status}
+        entry["params"] = [
+            *(p for p in entry.get("params", []) if p["param_type"] not in statuses),
+            *(
+                {"param_type": param, "param_value": value, "update_time": 0}
+                for param, value in statuses.items()
+                if value is not None
+            ),
+        ]
 
     def misfile_key(self, station: FakeStation, cipher_id: int) -> None:
         """Have the cloud hold ``station``'s own ECC key under ``cipher_id`` only and another

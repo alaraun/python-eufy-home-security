@@ -18,8 +18,10 @@ import importlib.util
 import inspect
 import logging
 import math
+import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
+from functools import partial
 from ipaddress import IPv4Network
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast
@@ -43,6 +45,7 @@ from .devices.model_settings import (
     reached_on_demand,
     settings_of,
 )
+from .devices.online import OnlineReading, OnlineSource
 from .devices.quick_response import QuickResponse
 from .devices.support import Evidence, Support
 from .devices.td import parse_thing_description, td_version
@@ -99,6 +102,7 @@ from .images import PushImage, picture_content_type
 from .inclusion import Reach, StationChoice
 from .lock_commands.actions import LockAction
 from .lock_commands.control import LockControl, LockPath, refuse
+from .lock_online import LockOnline
 from .models import GuardMode
 from .mqtt.selection import mqtt_devices
 from .network import (
@@ -610,6 +614,15 @@ class EufySecurity:
         # The lock state of listed locks no built station serves.
         self._listed_locks = ListedLocks(self._bus, self._listed_lock_devices)
         self._bus.subscribe(self._on_kept_lock_state)
+        # Whether each lock without a held session is online, and the fetches that takes.
+        self._cloud_state_wake = asyncio.Event()
+        self._lock_online = LockOnline(
+            self._bus,
+            self._online_scope,
+            live=self._has_live_session,
+            changed=self._online_changed,
+            wake=self._cloud_state_wake.set,
+        )
         self._kept_unsaved = False
         """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
         self._list_fetched = False
@@ -780,6 +793,7 @@ class EufySecurity:
             ciphers=ciphers,
             served_stations=served,
             rejected_replies=rejected,
+            lock_online=self._lock_online,
         )
 
     async def async_pending_invites(self) -> list[CloudInvite]:
@@ -1051,11 +1065,13 @@ class EufySecurity:
         whose firmware changed (:meth:`_apply_listed`).
         """
         await self._ensure_cache_loaded()
+        asked = time.monotonic()
         devices = await self.cloud.async_get_devices(refresh=refresh, rescan_regions=rescan_regions)
+        fetched = self.cloud.device_list_source == "fetched"
         first = not self._discovered
         built = frozenset(self.stations) | frozenset(self.remote_stations)
         self._discovered = True
-        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        self._list_fetched = self._list_fetched or fetched
         before = self.listed_devices
         self._set_listed_devices({d.device_sn: d for d in devices})
         self._closed = False
@@ -1132,12 +1148,17 @@ class EufySecurity:
                 # listed_devices is replaced on each discovery: read it at call time
                 account_devices=lambda: self.listed_devices.values(),  # noqa: PLW0108
                 rtc_live=self._rtc_live_opener(device),
+                online_reading=partial(self.device_online, serial)
+                if serial in on_demand_stations and is_graded_lock(device)
+                else None,
             )
             station.apply_cloud_device(device)  # the cached snapshot, until a fresh one
             self.stations[serial] = station
             self._unsubs.append(station.subscribe(self._on_station_event))
         await self._forget_link_paths({d.device_sn for d in candidates})
         self._apply_listed(before)
+        if fetched:
+            self._apply_online(devices, asked)
         await self._save_kept_lock_states()
         self._report_stations_changed(first, built, candidates)
         return list(self.stations.values())
@@ -1186,6 +1207,7 @@ class EufySecurity:
             "cloud_problems_reported": True,
             "max_sessions": self._max_sessions,
             "e2e_keys": self._e2e_key_provider(serial),
+            "on_link_up": partial(self._lock_online.heard, serial, OnlineSource.SESSION),
         }
         if app_webrtc_only(route_device(device)):
             return StationSession(
@@ -1878,6 +1900,7 @@ class EufySecurity:
                 user=self.cloud,
                 states=self._lock_states,
                 devices=self._listed_device,
+                heard=lambda serial: self._lock_online.heard(serial, OnlineSource.MQTT),
             )
 
     def _on_mqtt_cloud_error(self, error: CloudError) -> None:
@@ -1911,6 +1934,37 @@ class EufySecurity:
             if old is not None and old.firmware_versions != device.firmware_versions:
                 serial = device.device_sn
                 self._bus.emit(DevicesChanged(station_sn=serial, firmware=(serial,)))
+
+    def _apply_online(self, devices: Iterable[CloudDevice], asked: float) -> None:
+        """Read whether each lock of :meth:`_online_scope` is online from ``devices``, a list
+        the cloud answered whole, asked for at ``asked``. The records a refused login scope
+        keeps in it are from an earlier list and say nothing."""
+        refused = self.cloud.refused_regions()
+        listed = {d.device_sn: d for d in devices if d.region not in refused}
+        self._lock_online.apply(listed, asked=asked)
+
+    def _online_scope(self) -> dict[str, CloudDevice]:
+        """The locks :meth:`device_online` answers for, by serial: those whose state the client
+        keeps itself (:meth:`_listed_lock_devices`) and those that are their own built station,
+        reached on demand."""
+        if self._closed:
+            return {}
+        own = (
+            s.device
+            for s in self.stations.values()
+            if s.connects_on_demand and not self._served_elsewhere(s.device)
+        )
+        return {d.device_sn: d for d in (*self._listed_lock_devices(), *own) if is_graded_lock(d)}
+
+    def _has_live_session(self, device_sn: str) -> bool:
+        """Whether a link to the lock stands, its handshake answered
+        (:attr:`.StationSession.connected`), announced or not."""
+        station = self.stations.get(device_sn)
+        return station is not None and station.session.connected
+
+    def _online_changed(self, device_sn: str) -> None:
+        if (station := self.stations.get(device_sn)) is not None:
+            station.refresh_state()
 
     def _unserved_devices(self) -> list[CloudDevice]:
         """The listed devices no built station serves (:meth:`station_for` finds none)."""
@@ -2102,6 +2156,27 @@ class EufySecurity:
             return self._listed_locks.battery(device_sn)
         self._require_listed(device_sn)
         return None
+
+    def device_online(self, device_sn: str) -> OnlineReading | None:
+        """Whether eufy lists the lock ``device_sn`` as online, by the eufy app's rule: a lock
+        that is its own station by its own status, a paired one by its status and its station's
+        (:func:`~.devices.online.listed_online`). For a lock this client holds no session to:
+        one no built station serves (:attr:`unserved_devices` ``"mqtt"``, or paired to a station
+        this client does not build) and one that is its own station reached on demand.
+
+        Safer than the app's reading: ``online`` False needs a second device list that repeats
+        the offline status, fetched 60 s later, and a message from the lock, a push it caused or
+        a session with it reads online at once. None while no list was fetched in this run and
+        when the list does not tell. Each change emits :class:`~.events.DeviceOnlineChanged`.
+        The reading never holds a command back.
+
+        None for every other device, whose reachability is
+        :attr:`SubDeviceState.online <eufy_home_security.station.SubDeviceState.online>` (a
+        paired device, a battery camera or doorbell on its own) or :attr:`Station.connected`
+        (a station), for a lock another account serves and after :meth:`async_close`. The broker
+        connection of a lock served over MQTT is a separate signal
+        (:class:`~.events.MqttConnectionChanged`). Sync, no I/O."""
+        return self._lock_online.reading(device_sn)
 
     def has_battery(self, device_sn: str) -> bool | None:
         """Whether the device ``device_sn`` has a battery level, by the rule of
@@ -2325,6 +2400,7 @@ class EufySecurity:
             self._closed = True
             self.use_mqtt(None)
             self._listed_locks.close()
+            self._lock_online.clear()
             if self._cloud_state_task is not None:
                 task, self._cloud_state_task = self._cloud_state_task, None
                 task.cancel()
@@ -2408,14 +2484,16 @@ class EufySecurity:
             if not self._copy_locks():
                 return 0
         await self._ensure_cache_loaded()
+        asked = time.monotonic()
         try:
             devices = await self.cloud.async_get_devices(refresh=True)
         except CloudError as err:
             self._cloud_failed(err, None)
             raise
+        whole = self.cloud.device_list_source == "fetched"
         self._cloud_succeeded()
         await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
-        self._list_fetched = self._list_fetched or self.cloud.device_list_source == "fetched"
+        self._list_fetched = self._list_fetched or whole
         candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
         listed = self.listed_devices
         fetched = {d.device_sn for d in devices}
@@ -2431,6 +2509,8 @@ class EufySecurity:
         self._set_listed_devices({**kept, **fresh, **paired})  # before any DevicesChanged
         news = self._apply_to_built_stations(candidates, children)
         self._apply_listed(listed)  # after the stations' DevicesChanged
+        if whole:
+            self._apply_online(devices, asked)
         await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
         return news
@@ -2467,17 +2547,51 @@ class EufySecurity:
         )
 
     async def _refresh_cloud_state_every(self, *, first: bool = False) -> None:
+        """Fetch the list every ``cloud_state_refresh`` seconds, and in between when a lock's
+        online reading wants it (:meth:`.LockOnline.next_fetch`). Such an extra fetch starts the
+        interval again when it brought a list, else the regular one keeps its time."""
+        online = self._lock_online
         if first:
             await self._refresh_cloud_state_logged()
+        due = time.monotonic() + self._cloud_state_refresh
         while True:
-            await asyncio.sleep(self._cloud_state_refresh)
-            await self._refresh_cloud_state_logged()
+            self._cloud_state_wake.clear()
+            wanted = online.next_fetch()
+            left = (due if wanted is None else min(due, wanted)) - time.monotonic()
+            if left > 0:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(left):
+                        await self._cloud_state_wake.wait()
+                continue
+            extra = time.monotonic() < due
+            online.begin_fetch()
+            if extra:
+                if not self._extra_fetch_allowed():
+                    continue
+                online.extra_fetches += 1
+            fetched = await self._refresh_cloud_state_logged()
+            if fetched or not extra:
+                due = time.monotonic() + self._cloud_state_refresh
 
-    async def _refresh_cloud_state_logged(self) -> None:
+    def _extra_fetch_allowed(self) -> bool:
+        """Whether a device-list fetch beyond the interval may go out now: no hold-off runs, and
+        every scope it asks holds a usable session (one the cloud ended early is renewed, as by
+        the regular refresh)."""
+        cloud = self.cloud
+        return (
+            not cloud.session_replaced
+            and cloud.cloud_status().request_hold_off is None
+            and set(cloud.regions_to_list()) <= set(cloud.regions_with_session())
+        )
+
+    async def _refresh_cloud_state_logged(self) -> bool:
+        """Refresh the cloud state; whether the cloud answered the device list."""
         try:
             await self.async_refresh_cloud_state()
         except EufySecurityError as err:
             _LOGGER.warning("cloud state refresh failed: %s", err)
+            return False
+        return self.cloud.device_list_source == "fetched"
 
     def _admit(self, event: SecurityEvent) -> SecurityEvent | None:
         """``event`` (or its enrichment copy) when it is news; None for a duplicate."""
@@ -2578,6 +2692,7 @@ class EufySecurity:
         self._bus.emit(admitted)
         if not any(hub.note_lock_push(admitted) for hub in self.stations.values()):
             self._listed_locks.on_push(admitted)
+        self._lock_online.on_push(admitted)
         if (alarm := self._alarms.push(admitted)) is not None:
             self._emit_alarm(alarm)
         if admitted.guard_mode is None or not admitted.station_sn:

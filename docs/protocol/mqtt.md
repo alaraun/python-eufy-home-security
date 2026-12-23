@@ -322,3 +322,9 @@ station (`station_sn` its serial), the client's for a lock no station of the cli
 (`station_sn` None). A status report with a non-zero code ends a waiting command with
 `CommandRejectedError(code)`, as on the station path. Declared from the eufy app, not tested
 against the broker.
+
+A device message (`cmd` 8) on a lock's response topic is also a sign that the lock is online
+(`EufySecurity.device_online`), whatever it says, when its `trans` names one of the commands
+the eufy app reads from a lock there: 1940 (its answers and status reports), 1919 (its answer
+to a notification setting) or 2705 (to a radar setting). A message with another command or
+without a payload object, and one the broker retained from earlier, is none.

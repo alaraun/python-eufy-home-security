@@ -276,6 +276,7 @@ from .ptz import PtzWaits, StationPtz
 from .quick_response import StationQuickResponse
 
 if TYPE_CHECKING:
+    from ..devices.online import OnlineReading
     from ..rtc.live_call import LiveCommand, RtcLiveOpener
     from ..storage import SessionCache
 
@@ -548,7 +549,10 @@ class SubDeviceState:
     field that separates "reporting" from "remembered" — the rest stay frozen at
     their last values. The station's own reachability is not part of it: a state
     exists because a dump arrived, and a closed session is signalled by
-    :class:`~..events.ConnectionChanged`."""
+    :class:`~..events.ConnectionChanged`.
+
+    A lock that is its own station reached on demand follows
+    :meth:`EufySecurity.device_online` instead, ``offline_code`` included."""
     offline_code: int | None = None
     """The raw 1131 value when it is above 1 — an offline reason the app shows but
     whose codes it never names, so it is passed through unmapped. None when the
@@ -1246,6 +1250,7 @@ class Station:
         lock_cloud: LockCloud | None = None,
         account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
         rtc_live: RtcLiveOpener | None = None,
+        online_reading: Callable[[], OnlineReading | None] | None = None,
     ) -> None:
         """``listed_settings`` gives the read-only settings listed for a product code
         without a bundled file (the client's model scan); None lists nothing.
@@ -1260,6 +1265,9 @@ class Station:
         station's own records.
         ``rtc_live`` opens the WebRTC live call of a device the eufy app streams that way
         (:meth:`async_open_live`); None opens none.
+        ``online_reading`` gives the online reading of a lock that is its own station reached
+        on demand (``EufySecurity.device_online``), which its :attr:`SubDeviceState.online`
+        follows; None reads the station's own report (param 1131), as every other device's.
 
         The session's :attr:`~..p2p.session.StationSession.command_channel` follows
         ``device`` (:func:`~.base.command_channel`), as on each :meth:`apply_cloud_device`.
@@ -1274,6 +1282,7 @@ class Station:
         self._login_country = login_country
         self._account_list = account_devices
         self._rtc_live = rtc_live
+        self._online_reading = online_reading
         self._log_name = redact_serial(device.device_sn)
         self._bus = EventBus()
         self._activity = StationActivity(self, self._bus.emit)
@@ -2043,11 +2052,20 @@ class Station:
             and (stamp := self.session.param_time((channel, PARAM_PIR_EVENT_MS))) is not None
         }
         self._activity.observe(state, pir_report_times=pir_report_times)
+        self._emit_state(state)
+
+    def _emit_state(self, state: StationState) -> None:
         if state == self._emitted_state:
             return
         self._emitted_state = state
         self._bus.emit(StationStateChanged(station_sn=self.serial, state=state))
         self._configuration.emit_config_change(state)
+
+    def refresh_state(self) -> None:
+        """Emit :class:`~..events.StationStateChanged` when something other than a parameter
+        changed the station's state: the ``online_reading`` it was built with."""
+        if (state := self.state) is not None:
+            self._emit_state(state)
 
     async def async_start(self) -> None:
         """Load the model settings, connect, take a baseline parameter dump, and keep the
@@ -2388,6 +2406,12 @@ class Station:
             wifi_rssi = _int_or_none(params.get(PARAM_WIFI_RSSI))
             sub1g_rssi = _int_or_none(params.get(PARAM_SUB1G_RSSI))
             status = _int_or_none(params.get(PARAM_DEV_STATUS))
+            online = None if status is None else status == DEV_STATUS_ONLINE
+            offline_code = status if status is not None and status > DEV_STATUS_ONLINE else None
+            if serial == self.serial and self._online_reading is not None:
+                reading = self._online_reading()
+                online = None if reading is None else reading.online
+                offline_code = None if reading is None else reading.code
             devices[channel] = SubDeviceState(
                 channel=channel,
                 serial=serial,
@@ -2401,8 +2425,8 @@ class Station:
                 or _text_or_none(params.get(PARAM_FIRMWARE))
                 or (cloud.main_sw_version if cloud else None),
                 pir_event_ms=_epoch_ms_or_none(params.get(PARAM_PIR_EVENT_MS)),
-                online=None if status is None else status == DEV_STATUS_ONLINE,
-                offline_code=status if status is not None and status > DEV_STATUS_ONLINE else None,
+                online=online,
+                offline_code=offline_code,
                 battery_temperature=_int_or_none(params.get(PARAM_BATTERY_TEMPERATURE)),
                 working_days=_count_or_none(params.get(PARAM_WORKING_DAYS)),
                 detected_events=_count_or_none(params.get(PARAM_DETECTED_EVENTS)),

@@ -64,6 +64,7 @@ if TYPE_CHECKING:
         SettingRole,
         SettingShown,
     )
+    from .devices.online import OnlineReading, OnlineSource
     from .devices.quick_response import QuickResponse
     from .devices.recipes import (
         MAX_PRESET_SLOTS,
@@ -108,6 +109,7 @@ if TYPE_CHECKING:
         DetectedEventsCounted,
         DetectionType,
         DeviceAlarmChanged,
+        DeviceOnlineChanged,
         DevicesChanged,
         DisconnectCause,
         Event,
@@ -363,6 +365,7 @@ _EXPORTS: dict[str, str] = {
     **dict.fromkeys(
         ("LockBattery", "LockReading", "LockState", "LockStateSource"), "devices.locks"
     ),
+    **dict.fromkeys(("OnlineReading", "OnlineSource"), "devices.online"),
     **dict.fromkeys(
         (
             "Setting",
@@ -451,6 +454,7 @@ _EXPORTS: dict[str, str] = {
             "DetectedEventsCounted",
             "DetectionType",
             "DeviceAlarmChanged",
+            "DeviceOnlineChanged",
             "DevicesChanged",
             "StationsChanged",
             "DisconnectCause",
@@ -729,6 +733,7 @@ __all__ = [
     "DeviceBusyError",
     "DeviceEventSummary",
     "DeviceListSource",
+    "DeviceOnlineChanged",
     "DeviceTimeoutError",
     "DevicesChanged",
     "DisconnectCause",
@@ -823,6 +828,8 @@ __all__ = [
     "MqttAccountRequiredError",
     "MqttConnectionChanged",
     "NoCachedSessionError",
+    "OnlineReading",
+    "OnlineSource",
     "PanTilt",
     "ParamChanged",
     "PathWarning",

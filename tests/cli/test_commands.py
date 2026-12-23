@@ -56,13 +56,13 @@ class StubCloud:
     invites: ClassVar[list[CloudInvite]] = []
     accepted: ClassVar[list[tuple[CloudInvite, str | None]]] = []
     paired: ClassVar[list[CloudDevice]] = []
+    device_list_source: ClassVar[str] = "fetched"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.user_name = "user"
         self.logins: list[dict[str, Any]] = []
         self.scanned_codes: list[list[str]] = []
         self.session_replaced = StubCloud.replaced
-        self.device_list_source = "fetched"
         self.login_country: str | None = None
         StubCloud.emails.append(args[2])
 
@@ -538,6 +538,7 @@ async def test_devices_lists_a_locks_battery_level(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """And whether that list has it online, when it was fetched just now."""
     serial = "T85D0P2000000001"
     params = [{"param_type": 6001, "param_value": "62"}]
     record = {"device_sn": serial, "parent_sn": serial, "device_type": 202, "params": params}
@@ -549,6 +550,69 @@ async def test_devices_lists_a_locks_battery_level(
     monkeypatch.setattr(StubCloud, "async_get_devices", devices)
     assert await run(["devices"], tmp_path) == 0
     assert capsys.readouterr().out.splitlines()[-1].split()[-1] == "62%"
+    for source, statuses, shown in (
+        ("fetched", {1140: "1"}, ["62%", "yes"]),
+        ("fetched", {1140: "0"}, ["62%", "no"]),
+        ("fetched", {1140: "0", 1131: "3"}, ["no", "(3)"]),
+        ("fallback", {1140: "1"}, ["eu", "62%"]),  # an earlier list
+    ):
+        monkeypatch.setattr(StubCloud, "device_list_source", source)
+        listed = [{"param_type": k, "param_value": v} for k, v in statuses.items()]
+        camera = {"device_sn": "T8170P2000000001", "parent_sn": "T8170P2000000001"}
+        assert not commands._locks_online(
+            [CloudDevice.from_api(camera | {"params": [{"param_type": 1140, "param_value": "1"}]})]
+        )
+        lock = CloudDevice.from_api(
+            record
+            | {"device_name": "Door", "device_new_pn": "T85D0", "cloud_region": "eu"}
+            | {"params": params + listed}
+        )
+        assert await run(["devices"], tmp_path) == 0
+        assert capsys.readouterr().out.splitlines()[-1].split()[-2:] == shown
+
+
+async def test_devices_shows_no_online_status_a_refused_region_listed_earlier(
+    fake: FakeStation,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its cached records stay in a fetched list: neither they nor a lock paired to one tell."""
+
+    def record(serial: str, region: str, parent: str | None, params: dict[int, str]) -> CloudDevice:
+        return CloudDevice.from_api(
+            {
+                "device_sn": serial,
+                "device_new_pn": serial[:5],
+                "device_name": serial[:5],
+                "parent_sn": parent,
+                "cloud_region": region,
+                "params": [{"param_type": k, "param_value": v} for k, v in params.items()],
+            }
+        )
+
+    hub = "T8030P2000000009"
+    listed = [
+        record("T85D0P2000000001", "eu", "T85D0P2000000001", {1140: "1"}),
+        record("T85L0P2000000002", "us", "T85L0P2000000002", {1140: "1"}),
+        record(hub, "us", None, {1140: "0"}),
+        record("T8506P2000000003", "eu", hub, {1131: "1"}),
+    ]
+
+    async def devices(self: StubCloud, **_kwargs: bool) -> list[CloudDevice]:
+        return listed
+
+    monkeypatch.setattr(StubCloud, "async_get_devices", devices)
+    monkeypatch.setattr(StubCloud, "device_list_source", "fetched")
+
+    async def shown() -> dict[str, str]:
+        assert await run(["devices"], tmp_path) == 0
+        rows = [line.replace("└", " ").split() for line in capsys.readouterr().out.splitlines()]
+        return {row[0]: row[-1] for row in rows if row and row[-1] in ("yes", "no")}
+
+    assert await shown() == {"T85D0": "yes", "T85L0": "yes", "T8506": "no"}
+    monkeypatch.setattr(StubCloud, "refused_regions", lambda _self: ["us"])
+    assert await shown() == {"T85D0": "yes"}
 
 
 async def test_invites_lists_then_accepts_one_asking_for_its_code(

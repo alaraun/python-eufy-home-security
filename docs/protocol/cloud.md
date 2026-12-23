@@ -355,6 +355,43 @@ The device entries:
 `app/devicerelation/get_device_list` returns a station → sub-devices tree but
 carries no P2P material.
 
+### Online status
+
+Two parameters of a device-list record say whether eufy reaches the device **[declared:
+app]**. The value 1140 takes for a lock that is offline has not been seen from a device.
+
+| parameter | on | value |
+|---|---|---|
+| 1140 | a device that is its own station (a HomeBase, a Wi-Fi lock, a camera on its own) | `1`, `true` or `TRUE` online, anything else offline. The cloud's own status: its `update_time` can be 0, so it is not ordered against another copy by time |
+| 1131 | a device, as its station reports it | the same. A value above 1 is offline with a reason: 2 to 5 occur, the app shows no text for them |
+| 6271 | a device | `1`: outdoor mode, reached directly; the two above do not decide |
+
+The app's rule, for a device that is its own station (`parent_sn` empty or its own serial):
+1140 of its record. For a paired device: its own 1131 and the 1140 of its station's record
+together; its own 1131 alone when the model reaches the station over a link of its own
+(`device_to_hb_connect_type` other than 0).
+
+`devices.online.listed_online` applies it to the records of one list. It answers unknown in
+these cases, where the app decides:
+
+| case | the app | the library |
+|---|---|---|
+| a status missing or empty, or a station that is not in the list | offline (a missing 1131 behind an NVR counts as online) | unknown |
+| `device_to_hb_connect_type` that cannot be read | the device's own 1131 alone | unknown |
+| outdoor mode (6271 `1`) | online while it holds a P2P session with the device | unknown |
+
+Two more signs the app counts are left out: its live P2P session with a paired device's
+station stands in for the station's 1140 (not where it reaches the station over WebRTC), and a
+Bluetooth connection makes a device of some models online.
+
+`EufySecurity.device_online` builds on it for locks without a held session: an offline
+status counts once a second list, asked for 60 s or more later, repeats it, and what the
+lock itself sends after a list was asked for outweighs that list ([the
+guide](../how-to/home-assistant.md#locks)). A push is dated by another clock than the
+list's request, so one dated less than 30 s before the request counts too when it arrives
+after it. For every other device the library reads its station's report of 1131, or its
+own session with the station.
+
 ## Houses and the security realm's lists
 
 Read by `EufyCloudApi.async_list_houses`, `async_list_house_devices(region, house_id)`
@@ -711,7 +748,9 @@ blocks automatic logins until a forced one; concurrent calls share one login; a 
 behind an owner-id refresh (inside it the cached owner id is used); no retries on
 throttle or credential codes; no cloud call on a timer except the device-list refresh
 (`cloud_state_refresh`, 1 h) while the client runs a station or keeps the state of a
-lock no station serves. The cipher fetch (security-realm key exchange plus
+lock no station serves, and, for a lock without a held session that the list has offline,
+one confirming fetch after 60 s and one every 15 min for at most 6 h per outage (none while
+no usable session is held or a hold-off runs). The cipher fetch (security-realm key exchange plus
 `get_ciphers`) sits inside the same one-re-login retry as every other authenticated
 call. Every session change is saved to the store immediately.
 

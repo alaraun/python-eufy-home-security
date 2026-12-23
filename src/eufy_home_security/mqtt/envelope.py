@@ -188,6 +188,8 @@ class MqttMessage:
     """The ``payload`` text as received."""
     payload: Mapping[str, Any] | None
     """``raw_payload`` decoded, when it is a JSON object."""
+    retained: bool = False
+    """Whether the broker kept the message from earlier: no sign that the device is up now."""
 
     @property
     def trans(self) -> str | None:
@@ -196,7 +198,7 @@ class MqttMessage:
         return value if isinstance(value, str) else None
 
 
-def parse_message(topic: str, data: bytes) -> MqttMessage:
+def parse_message(topic: str, data: bytes, *, retained: bool = False) -> MqttMessage:
     """The message ``data`` received on ``topic``; :class:`ProtocolError` for a topic that
     names no serial, a body that is no ``{head, payload}`` object, or a malformed head."""
     serial = serial_of_topic(topic)
@@ -220,4 +222,5 @@ def parse_message(topic: str, data: bytes) -> MqttMessage:
         head=MqttHead.from_json(body["head"]),
         raw_payload=raw_payload,
         payload=decoded if isinstance(decoded, Mapping) else None,
+        retained=retained,
     )

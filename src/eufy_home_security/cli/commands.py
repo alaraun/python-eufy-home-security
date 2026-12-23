@@ -341,8 +341,18 @@ async def cmd_devices(ctx: Context) -> int:
         devices = await eufy.cloud.async_get_devices(
             refresh=True, rescan_regions=ctx.args.rescan_regions
         )
-    batteries = await asyncio.to_thread(_lock_batteries, devices)  # reads package data
-    print(render.render_devices(devices, show_serials=ctx.show_serials, batteries=batteries))
+        fetched = eufy.cloud.device_list_source == "fetched"
+        refused = eufy.cloud.refused_regions()
+    # Both read package data.
+    batteries = await asyncio.to_thread(_lock_batteries, devices)
+    # A refused region's records are from an earlier list, as all are in one not fetched.
+    listed = [d for d in devices if fetched and d.region not in refused]
+    online = await asyncio.to_thread(_locks_online, listed)
+    print(
+        render.render_devices(
+            devices, show_serials=ctx.show_serials, batteries=batteries, online=online
+        )
+    )
     return 0
 
 
@@ -352,6 +362,21 @@ def _lock_batteries(devices: Sequence[CloudDevice]) -> dict[str, int]:
 
     levels = {d.device_sn: listed_battery(d) for d in devices}
     return {serial: battery.level for serial, battery in levels.items() if battery is not None}
+
+
+def _locks_online(devices: Sequence[CloudDevice]) -> dict[str, str]:
+    """Whether the device list has each lock online, by serial: ``yes``, ``no`` or
+    ``no (REASON)``; none for a lock the list does not tell about."""
+    from ..devices.online import listed_online  # noqa: PLC0415 - loads the model settings
+    from ..station.locks import is_graded_lock  # noqa: PLC0415 - loads the lock ciphers
+
+    listed = {d.device_sn: d for d in devices}
+    found = {}
+    for device in filter(is_graded_lock, devices):
+        if (status := listed_online(device, listed)) is not None:
+            reason = "" if status.code is None else f" ({status.code})"
+            found[device.device_sn] = "yes" if status.online else f"no{reason}"
+    return found
 
 
 def mqtt_account(cloud: EufyCloudApi) -> EufyMqttAccount:

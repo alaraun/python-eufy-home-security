@@ -163,6 +163,10 @@ async def test_warm_start_needs_no_cloud() -> None:
   same `{param: value}` to `station_device(params=...)` or
   `FakeCloud.set_station_params(serial, params)`, which the client reads at its next
   device-list fetch (`async_discover(refresh=True)`).
+- **Online status.** `station_device` lists its station online (parameter 1140 `"1"`).
+  `FakeCloud.set_online_status(serial, hub_status=, device_status=)` changes 1140 and 1131
+  of any listed device from the next fetch on (`"0"` offline, None leaves the status out);
+  `EufySecurity.device_online` reads offline after a second fetch 60 s later.
 - **Sessions.** Like the real station, the fake holds several client sessions at once
   (a trigger frame opens a short-lived second one): replies go to the session that
   asked, and what a test sends directly (`push_camera_event`, `send_close`) goes to

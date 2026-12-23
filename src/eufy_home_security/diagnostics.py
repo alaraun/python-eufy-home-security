@@ -7,18 +7,19 @@ code, the host's IP country and each owner's whole cipher table, and returns an
 :class:`AccountReport`: JSON-safe and secret-free, so a consumer can put it in a
 diagnostics download as it is. Serials go through :func:`~._logging.redact_serial`;
 no user id, house id, DID, IP, name, key or parameter value (but the camera-info
-parameter's) leaves it. Each swept ECC key is also checked against the CONN_INIT reply a
-served station's re-fetched key failed (:attr:`CipherReport.opens_rejected_reply_of`), by
-cipher id only.
+parameter's and :data:`LOCK_STATUS_PARAMS`') leaves it. Each swept ECC key is also checked
+against the CONN_INIT reply a served station's re-fetched key failed
+(:attr:`CipherReport.opens_rejected_reply_of`), by cipher id only.
 """
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 from collections.abc import Awaitable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ._logging import _hidden_text, redact_serial
 from .cloud.api import EufyCloudApi
@@ -27,20 +28,27 @@ from .cloud.models import (
     CipherRecord,
     CloudDevice,
     CloudInvite,
+    CloudParam,
     InviteKind,
     KeyCase,
     KeyState,
 )
-from .devices.model_settings import product_code_of
+from .devices.model_settings import product_code_of, reached_on_demand
 from .devices.recipes import connect_type
+from .devices.types import DeviceKind
 from .exceptions import (
     AuthenticationError,
     EufySecurityError,
     RateLimitedError,
     SessionReplacedError,
 )
+from .models import PARAM_BATTERY, PARAM_DEV_STATUS, PARAM_HUB_STATUS, PARAM_LOCK_BATTERY
 from .p2p.crypto import ConnInit, opens_conn_init
 from .storage import SessionCache
+
+if TYPE_CHECKING:
+    from .devices.online import OnlineReading
+    from .lock_online import LockOnline
 
 __all__ = [
     "AccountReport",
@@ -51,6 +59,7 @@ __all__ = [
     "ListingReport",
     "LoginReport",
     "OwnerCiphersReport",
+    "StatusParamReport",
     "async_account_report",
 ]
 
@@ -67,6 +76,15 @@ SECURITY_STATIONS: Final = "security_stations"
 SECURITY_DEVICES: Final = "security_devices"
 INVITES: Final = "invites"
 """The pending invitations (homes and single devices) sent to the account."""
+
+
+OWN_STATUS_PARAMS: Final = (PARAM_DEV_STATUS, PARAM_HUB_STATUS)
+"""The online statuses the report gives for a battery camera or doorbell that is its own
+station."""
+LOCK_STATUS_PARAMS: Final = (PARAM_BATTERY, PARAM_DEV_STATUS, PARAM_HUB_STATUS, PARAM_LOCK_BATTERY)
+"""The parameters whose values the report gives for a lock ``EufySecurity.device_online``
+answers for: its online statuses and its battery level."""
+_STATUS_LEN: Final = 16
 
 
 def house_source(index: int) -> str:
@@ -133,6 +151,16 @@ class InviteReport:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class StatusParamReport:
+    """One status parameter of the cloud's snapshot: its value as listed (cut to 16
+    characters) and its update time in epoch seconds, None without one."""
+
+    param_id: int
+    value: str
+    updated_at: float | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DeviceEntryReport:
     """One device, merged over every list that named it.
 
@@ -148,7 +176,10 @@ class DeviceEntryReport:
     station named in its last CONN_INIT to this library, ``override_cipher_id`` the cipher
     its stored key override uses instead (:class:`~.p2p.key_override.KeyOverride`; None
     without one). ``served`` tells whether this client built a station for it (None before a
-    discovery).
+    discovery). ``status_params`` are the values of :data:`LOCK_STATUS_PARAMS` for a lock
+    ``EufySecurity.device_online`` answers for and of :data:`OWN_STATUS_PARAMS` for a battery
+    camera or doorbell that is its own station, by id; empty for every other device.
+    ``online`` is that lock's reading, None without one.
     """
 
     device_sn: str
@@ -177,6 +208,8 @@ class DeviceEntryReport:
     named_cipher_id: int | None
     served: bool | None
     override_cipher_id: int | None = None
+    status_params: tuple[StatusParamReport, ...] = ()
+    online: OnlineReading | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -228,6 +261,13 @@ class AccountReport:
     (``"option"``, ``"ip"``) and ``home_region``, all None while unknown;
     ``client_country`` the country eufy places the host's IP address in (asked on the
     first region's session), and ``logins`` each asked region's :class:`LoginReport`.
+
+    ``offline_confirmed`` is how often in this run a repeated offline status made a lock read
+    offline (``EufySecurity.device_online``), ``offline_fetches`` how many device-list fetches
+    beyond the hourly ones that took, and ``offline_ended_by_lock`` how often a lock that read
+    offline was then heard itself (a message, a push it caused, a session). A real outage counts
+    there at most once, when the lock is heard before a list shows it online. Many within a day
+    mean that eufy lists a working lock as offline.
     """
 
     regions: tuple[str, ...]
@@ -243,6 +283,9 @@ class AccountReport:
     client_country: str | None = None
     logins: tuple[LoginReport, ...] = ()
     stopped: str | None = None
+    offline_confirmed: int = 0
+    offline_fetches: int = 0
+    offline_ended_by_lock: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         """The report as plain dicts, lists and scalars."""
@@ -283,6 +326,7 @@ async def async_account_report(
     ciphers: bool = True,
     served_stations: Collection[str] | None = None,
     rejected_replies: Mapping[str, ConnInit] | None = None,
+    lock_online: LockOnline | None = None,
 ) -> AccountReport:
     """Ask every list and cipher table the account reaches without a login.
 
@@ -297,7 +341,8 @@ async def async_account_report(
     ``rejected_replies`` each served station's last CONN_INIT reply its re-fetched key
     failed the tag check of (kept after a later successful handshake, until the session is
     rebuilt), which every swept ECC key of the station's owner is checked against
-    (:attr:`CipherReport.opens_rejected_reply_of`; no request beyond the sweep).
+    (:attr:`CipherReport.opens_rejected_reply_of`; no request beyond the sweep);
+    ``lock_online`` the client's online readings (:attr:`DeviceEntryReport.online`).
     """
     builder = _ReportBuilder(cloud, cache, rejected_replies or {})
     regions = cloud.regions_with_session()
@@ -311,9 +356,22 @@ async def async_account_report(
     if ciphers:
         for owner_id, station in stations.items():
             cipher_reports.append(await builder.ask_ciphers(owner_id, labels[owner_id], station))
+    readings = {} if lock_online is None else lock_online.readings()
+    battery = await asyncio.to_thread(_battery_cameras, list(builder.seen.values()))
     devices = tuple(
-        _device_report(entry, cloud.user_id, labels, cache, served_stations)
-        for entry in builder.seen.values()
+        dataclasses.replace(
+            _device_report(entry, cloud.user_id, labels, cache, served_stations),
+            status_params=_status_params(
+                entry,
+                LOCK_STATUS_PARAMS
+                if serial in readings
+                else OWN_STATUS_PARAMS
+                if serial in battery
+                else (),
+            ),
+            online=readings.get(serial),
+        )
+        for serial, entry in builder.seen.items()
     )
     country = cloud.login_country
     return AccountReport(
@@ -330,6 +388,9 @@ async def async_account_report(
         client_country=client_country,
         logins=tuple(builder.logins),
         stopped=builder.stopped,
+        offline_confirmed=0 if lock_online is None else lock_online.offline_confirmed,
+        offline_fetches=0 if lock_online is None else lock_online.extra_fetches,
+        offline_ended_by_lock=0 if lock_online is None else lock_online.offline_ended_by_lock,
     )
 
 
@@ -525,6 +586,32 @@ def _raw_text(device: CloudDevice, key: str) -> str | None:
     return str(value).strip() or None
 
 
+def _battery_cameras(seen: Iterable[_Seen]) -> frozenset[str]:
+    """The battery cameras and doorbells that are their own station. Blocking: package data."""
+    return frozenset(
+        device.device_sn
+        for entry in seen
+        for device in entry.devices
+        if device.is_standalone
+        and device.model is not None
+        and device.model.kind in {DeviceKind.CAMERA, DeviceKind.DOORBELL}
+        and reached_on_demand(device.device_sn, device.product_code)
+    )
+
+
+def _params_of(devices: Iterable[CloudDevice]) -> tuple[CloudParam, ...]:
+    """The first parameter snapshot any list gave."""
+    return next((d.cloud_params for d in devices if d.cloud_params), ())
+
+
+def _status_params(entry: _Seen, param_ids: Collection[int]) -> tuple[StatusParamReport, ...]:
+    return tuple(
+        StatusParamReport(param_id=p.param_id, value=p.value[:_STATUS_LEN], updated_at=p.updated_at)
+        for p in sorted(_params_of(entry.devices), key=lambda p: p.param_id)
+        if p.param_id in param_ids
+    )
+
+
 def _device_report(
     entry: _Seen,
     user_id: str | None,
@@ -538,7 +625,7 @@ def _device_report(
     serial = first.device_sn
     station_sn = _first(d.station_sn for d in devices)
     is_station = any(d.is_station for d in devices)
-    params = next((d.cloud_params for d in devices if d.cloud_params), ())
+    params = _params_of(devices)
     camera_info = next((p.value for p in params if p.param_id == CAMERA_INFO_PARAM), None)
     model = first.model
     owner = _owner_id(devices, user_id)
