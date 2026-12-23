@@ -757,6 +757,28 @@ async def test_a_notified_value_is_not_replaced_by_an_older_cloud_value(
     assert session.param_origins[(0, 1550)] is ParamOrigin.CLOUD
 
 
+async def test_a_session_knows_which_parameters_a_dump_has_carried(
+    station: FakeStation, short_settle: None
+) -> None:
+    """A later notify, write or cloud value does not change it; only a dump's own values
+    count, until a full read shows the device gone."""
+    station.params[16] = {1550: "0"}
+    session = make_session(station, Provider(station), expect_channels={16})
+    try:
+        assert not session.dump_has_carried(16, 1550)
+        await session.async_get_params()
+        session.apply_reported_params(16, {1550: "1", 1551: "1"})
+        session.apply_local_params(16, {1550: "0", 1552: "1"})
+        session.ingest_cloud_params(16, [(1550, "1", time.time() + 60), (1553, "1", None)])
+        carried = [p for p in range(1550, 1554) if session.dump_has_carried(16, p)]
+        assert (carried, session.dump_has_carried(0, 1550)) == ([1550], False)
+        del station.params[16]
+        await session.async_get_params()
+        assert not session.dump_has_carried(16, 1550)
+    finally:
+        await session.async_close()
+
+
 async def test_unusable_parameter_notifies_are_ignored_with_one_debug_line(
     station: FakeStation, caplog: pytest.LogCaptureFixture
 ) -> None:

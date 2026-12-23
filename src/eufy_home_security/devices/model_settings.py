@@ -61,6 +61,7 @@ from .settings import (
     SettingDef,
     SettingUnit,
 )
+from .split_params import SplitPart, split_part
 from .timezones import TIMEZONE_DOMAIN, decode_zone, encode_zone, time_zones, zone_ids
 from .types import (
     SMART_LOCK_CATEGORY,
@@ -173,9 +174,12 @@ OBJECT_SLOT: Final = re.compile(r"\$v((?:\.[A-Za-z0-9_]+)*):(json|b64json|str|fl
 JSON object (``json``), as base64 of its compact JSON text (``b64json``), a scalar member
 as text (``str``) or as a switch, 1 or 0 (``flag``)."""
 ACCOUNT_SLOT: Final = "$account_id"
+"""A template leaf the session fills with the owner's account id when it sends the frame."""
 #: The write form of a radar zone distance: the stored zone with the value set (.radar_zones).
 ZONE_FORM: Final = "$zone"
-"""A template leaf the session fills with the owner's account id when it sends the frame."""
+#: The write form of one part of a parameter that holds two settings: the stored number with
+#: that part set (.split_params).
+SPLIT_FORM: Final = "$split"
 _BASE64_TEXT: Final = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 _WHOLE_TEXT: Final = re.compile(r"-?[0-9]+")
 """A whole number's text: ASCII digits, maybe after a minus."""
@@ -512,6 +516,9 @@ class Setting:
     Standard distance (:mod:`.radar_zones`)."""
     _zone_mode: bool = field(default=False, repr=False)
     """A radar zone read of the zone's mode instead (:func:`.radar_zones.zone_mode`)."""
+    _split: SplitPart | None = field(default=None, repr=False)
+    """The part of its parameter's number this setting is (``read.split``): the read map
+    takes the part, and a write keeps the other one (:mod:`.split_params`)."""
     _stored_params: frozenset[int] = field(default=frozenset(), repr=False)
     _no_default: bool = field(default=False, repr=False)
     """A status only the device reports: unreported, it reads None, never ``default``."""
@@ -551,9 +558,9 @@ class Setting:
     @property
     def stored_params(self) -> frozenset[int]:
         """The device parameters a write merges into when they are reported (a ``$zone``
-        write's stored radar zone): pass their current values in
-        :attr:`WriteContext.params` where the device reports them; one it does not report
-        stands for its default, as in the eufy app."""
+        write's stored radar zone, a ``$split`` write's number that holds another setting
+        too): pass their current values in :attr:`WriteContext.params` where the device
+        reports them; one it does not report stands for its default, as in the eufy app."""
         return self._stored_params
 
     def validate(self, value: object) -> Value:
@@ -659,6 +666,11 @@ class Setting:
                 return None
             return bool(mask & self.bit) if self.bit is not None else mask
         if self._read_map is not None:
+            if self._split is not None and raw:
+                part = self._split.own(raw)
+                if part is None:
+                    return None
+                raw = str(part)
             mapped = self._read_map.get(raw)
             if mapped is None or (self.kind is SettingKind.ENUM and not self._in_values(mapped)):
                 return None
@@ -1205,6 +1217,12 @@ def _render(  # noqa: C901
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"$zone of a distance that is no int: {value!r}")
             return parse_zone(params.get(param)).with_distance(value, angle).body()
+        if name == SPLIT_FORM:
+            param, split, parts = _split_form(arg)
+            key = _value_key(value)
+            if key not in parts:
+                raise ValueError(f"value {key} not in $split")
+            return split.merge(params.get(param), parts[key])
         return derived_form(name, arg, fill)
 
     rendered: dict[str, Any] = fill(template)
@@ -1272,15 +1290,27 @@ def _zone_form(arg: Any) -> tuple[int, int | None]:
     return param, angle
 
 
-def _template_zones(templates: list[Recipe | None]) -> frozenset[int]:
-    """The parameter ids of every well-formed ``$zone`` form in ``templates``."""
-    found: set[int] = set()
+def _split_form(arg: Any) -> tuple[int, SplitPart, Mapping[str, int]]:
+    """A ``$split`` form's ``(parameter, part, value key -> part value)``; ValueError for
+    another shape."""
+    if not isinstance(arg, Mapping) or not {"param", "map"} <= set(arg):
+        raise ValueError(f"$split is not {{param, by, part, sizes, map}}: {arg!r}")
+    param, parts = arg["param"], arg["map"]
+    if type(param) is not int:
+        raise ValueError(f"$split parameter {param!r} is no id")
+    if not isinstance(parts, Mapping) or any(type(v) is not int for v in parts.values()):
+        raise ValueError(f"$split map {parts!r} is not value -> part")
+    return param, split_part({k: v for k, v in arg.items() if k not in ("param", "map")}), parts
+
+
+def _template_forms(template: Recipe | None, form: str) -> list[Any]:
+    """The argument of every ``form`` object (``$zone``, ``$split``) in ``template``."""
+    found: list[Any] = []
 
     def walk(x: Any) -> None:
         if isinstance(x, Mapping):
-            if set(x) == {ZONE_FORM}:
-                with contextlib.suppress(ValueError):  # refused when rendered
-                    found.add(_zone_form(x[ZONE_FORM])[0])
+            if set(x) == {form}:
+                found.append(x[form])
                 return
             for v in x.values():
                 walk(v)
@@ -1288,9 +1318,38 @@ def _template_zones(templates: list[Recipe | None]) -> frozenset[int]:
             for v in x:
                 walk(v)
 
+    walk(template)
+    return found
+
+
+def _template_zones(templates: list[Recipe | None]) -> frozenset[int]:
+    """The parameter ids of every well-formed ``$zone`` form in ``templates``."""
+    found: set[int] = set()
     for template in templates:
-        walk(template)
+        for arg in _template_forms(template, ZONE_FORM):
+            with contextlib.suppress(ValueError):  # refused when rendered
+                found.add(_zone_form(arg)[0])
     return frozenset(found)
+
+
+def _checked_split(
+    read: Mapping[str, Any] | None, templates: list[Recipe | None]
+) -> SplitPart | None:
+    """The part a setting is of its parameter's number (``read.split``), or None. ValueError
+    unless each of its writes sets the same part of the same parameter: a write of the
+    whole number would drop the other setting."""
+    raw = None if read is None else read.get("split")
+    split = None if raw is None else split_part(raw)
+    wanted: set[tuple[int, SplitPart]] = set()
+    if read is not None and split is not None:
+        if not isinstance(read.get("map"), Mapping):
+            raise ValueError("read.split without a map of its part")
+        wanted.add((read["param"], split))
+    for template in templates:
+        written = {_split_form(arg)[:2] for arg in _template_forms(template, SPLIT_FORM)}
+        if template is not None and written != wanted:
+            raise ValueError(f"the write's $split {written} is not read.split {wanted}")
+    return split
 
 
 def _template_params(templates: list[Recipe | None]) -> frozenset[int]:
@@ -2589,6 +2648,7 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
     structured = _structured(entry, kind)
     write = _recipe(entry, "write")
     table = _table(entry, "write_table")
+    split = _checked_split(read, [write, *(table or {}).values()])
     writable = access == "rw"
     note = _optional_str(entry, "note")
     refusal = None
@@ -2660,7 +2720,12 @@ def _build(code: str, key: str, entry: dict[str, Any]) -> Setting:
         _zone_angle=zone[1],
         _zone_mode=zone[2],
         _write_params=_template_params([write, *(table or {}).values()]),
-        _stored_params=_template_zones([write, *(table or {}).values()]),
+        _split=split,
+        _stored_params=(
+            _template_zones([write, *(table or {}).values()])
+            if split is None or read_param is None
+            else frozenset({read_param})
+        ),
         _variants=_variant_rules(entry.get("variants")),
         _owner_members=frozenset(_account_members(write)) if write is not None else frozenset(),
     )

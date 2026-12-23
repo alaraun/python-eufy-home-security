@@ -38,7 +38,7 @@ are 1-space-indented JSON with a trailing newline, and a re-run gives the same b
 | `access` | `rw`: the handler has a value-dependent write. `ro`: it has none, or the setting is a status the eufy app only reads (`hb_keypad_is_password_set`, `device_back_screen_connect_status`). The handler's write is probed for every property, whatever the TD's `access_mode` declares (the app does not check it before writing); a property the TD does not declare writable (no `W`) is `rw` only in a context where its write also gives a `read`: getProperty returns the written value (the motion light switch `motion_actived_light_switch` of a T8420), or the setting is an enum read by the inverse of its write (`read` below), or an `object` setting the handler reads from the value its write stores (*Object writes*). A handler write the eufy app does not send is `ro` (*Write routing*) |
 | `write` | Recipe template (base context, below) |
 | `write_table` | `{"<value>": recipe}` when the recipe's shape depends on the value. It replaces `write` |
-| `read` | `{"param": <id>, "map": null}`: the parameter's value is the public value's string form. An `object` read may carry `members` instead (*Object writes*). `{"param": <id>, "map": {"<param value>": <public value>}}`: decode through the map. Either may carry `view` or `span` (below). `fallback` (an enum's value): any reported value outside the values reads as it, as the eufy app's screen shows it (the recording type `device_recording_type` reads `3`, Continuous); writing a value outside the values is still refused. `null`: not readable. The generator takes it from the handler's getProperty of each written value; for a setting without a write, from the one parameter the handler fills it from (located once, in the base context: the parameter ids the handler's code names are held at two values, in ascending and in descending order, and the property is read back by name, else by command id), held at each value's string form. Such a read carries `"no_default": true`: unreported, the setting reads None, never its `default`. It stays `null` when several parameters decide the value (in either order, or together), when a bool does not read as a boolean for every value held (`"2"` too), or when an open kind (`string`, `other`) does not read a multi-digit number and a JSON object back unchanged; an `other` is also read as a number when each integer text reads back as that integer, the JSON object does not read as another structure, no other property reads its parameter and its own write, if any, stores the number as is (a property that reads one field of a JSON value stays `null`; such a field is read only by `member` below). An enum whose getProperty does not return the written value, but whose write stores every value as its own parameter value (no failed conversion such as `NaN`), is read by the inverse of the write unless a per-view read decodes it: the value read is the one the client wrote. When the write stores every value inside a JSON object (its text or base64) instead, and exactly one member of each stored object holds the value's text form, which the handler's getProperty of that stored object also answers in the same member, the read is that member: `read.member` (*Member and zone reads*). A setting without a write that getProperty fills from its located parameter as an object of booleans (or its JSON text, each member named once) is read as that parameter's mask, `kind` `flags`: held at 0 every member is off, held at each single bit below 2^32 at most one member is on, each member is on for exactly one bit, and held at the OR of those bits every member is on (a status compared with each bit's value fails this); `flags` maps each member to its bit, the TD's domain (`default`, `values`, a `bool` kind) is dropped. A smoke sensor's status reads so (e.g. the Smoke Sensor E10 `sensor_smoke_status`, from 1823). The eufy app's own display of the watermark setting (T8414, T8440, T8442) differs from it |
+| `read` | `{"param": <id>, "map": null}`: the parameter's value is the public value's string form. An `object` read may carry `members` instead (*Object writes*). `{"param": <id>, "map": {"<param value>": <public value>}}`: decode through the map. Either may carry `view` or `span`, and a `map` read `split` (below). `fallback` (an enum's value): any reported value outside the values reads as it, as the eufy app's screen shows it (the recording type `device_recording_type` reads `3`, Continuous); writing a value outside the values is still refused. `null`: not readable. The generator takes it from the handler's getProperty of each written value; for a setting without a write, from the one parameter the handler fills it from (located once, in the base context: the parameter ids the handler's code names are held at two values, in ascending and in descending order, and the property is read back by name, else by command id), held at each value's string form. Such a read carries `"no_default": true`: unreported, the setting reads None, never its `default`. It stays `null` when several parameters decide the value (in either order, or together), when a bool does not read as a boolean for every value held (`"2"` too), or when an open kind (`string`, `other`) does not read a multi-digit number and a JSON object back unchanged; an `other` is also read as a number when each integer text reads back as that integer, the JSON object does not read as another structure, no other property reads its parameter and its own write, if any, stores the number as is (a property that reads one field of a JSON value stays `null`; such a field is read only by `member` below). An enum whose getProperty does not return the written value, but whose write stores every value as its own parameter value (no failed conversion such as `NaN`), is read by the inverse of the write unless a per-view read decodes it: the value read is the one the client wrote. When the write stores every value inside a JSON object (its text or base64) instead, and exactly one member of each stored object holds the value's text form, which the handler's getProperty of that stored object also answers in the same member, the read is that member: `read.member` (*Member and zone reads*). A setting without a write that getProperty fills from its located parameter as an object of booleans (or its JSON text, each member named once) is read as that parameter's mask, `kind` `flags`: held at 0 every member is off, held at each single bit below 2^32 at most one member is on, each member is on for exactly one bit, and held at the OR of those bits every member is on (a status compared with each bit's value fails this); `flags` maps each member to its bit, the TD's domain (`default`, `values`, a `bool` kind) is dropped. A smoke sensor's status reads so (e.g. the Smoke Sensor E10 `sensor_smoke_status`, from 1823). The eufy app's own display of the watermark setting (T8414, T8440, T8442) differs from it |
 | `contexts` | What other contexts change (below); absent when every context sees the base entry |
 | `labels` | `{"<value>": "<title>"}` from the app's titles, else the cleaned TD description. The app's option titles of `working_mode_value`: `Standard` (EU), `Performance (beta)` (US) |
 | `section` | Always present: the UI section id, one of `devices/sections.py`'s `SETTING_SECTIONS`. Assigned by `scripts/gen_models_sections.py` from the app page the setting lives on, else the station rules (station models), else the identifier rules, else `other`; a variant has its primary's. Every context has the same section |
@@ -195,6 +195,37 @@ zone's (Standard), so an unreported zone reads Standard and the Standard distanc
 (the T8213 radar mode, 2705). Any other shape of the rule or the mode's write, or a mode
 read from another parameter or with other values, fails the model.
 
+### Split reads
+
+`read.split` (`{"param": <id>, "map": {"<part>": <public value>}, "split": {"by": 5, "part":
+"low", "sizes": [4, 2]}}`) reads one of two settings a parameter holds in one number,
+`low + by * high`: `part` says which of the two this setting is, `sizes` counts the values
+of the low and of the high part, and `map` takes the part's value. A stored value that
+holds no such pair (a part past its size, no whole number) reads unknown; an empty one
+reads what `map` gives for `""`. Its write sends the stored number with only this part
+changed (`$split`, below). The settings of one parameter carry the same `by` and `sizes`.
+
+Parameter 1705 of the doorbells T8203, T8210, T8210C, T8213, T8220, T8221 and T8222 is such
+a number ([commands.md § Doorbell video quality](../protocol/commands.md#doorbell-video-quality)):
+the low part is `live_streaming_resolution` (Auto, Low, Medium, High), the high part
+`video_quality_encode_format` and `video_quality_streaming_smart_displays`, two settings
+that show the same part. Each is generated where the thing description declares it.
+
+The generator takes the rule from its title file's `split_params` input: `{"<param>": {by,
+settings: {identifier: {part, map}}, models: {PN: {identifier: "handler" | "page"}},
+source}}`. A listed model names every one of those settings it declares. In every context
+the handler is read at each number the two parts make, and written over each and over
+none: `handler` says it follows the rule, so any difference fails the model; `page` says
+the model's own settings page follows the rule and its handler does not (it writes a fixed
+number, or does not know the high part), so a handler without a difference fails it too.
+What the handler writes for a choice must hold that choice's part in both cases, and a
+model whose settings the app draws from the handler alone cannot take a `page` rule.
+
+`player_hide_live_streaming_resolution`, a constant some thing descriptions carry, is no
+rule about these settings: it hides only the quality button over the live picture, and the
+eufy app's settings page shows the streaming quality whatever it says. The library reads it
+for nothing.
+
 ### Object writes
 
 A property whose app screens write a JSON object (the combined light settings
@@ -339,6 +370,7 @@ Recipe templates are the handler's recipe with the value positions replaced:
 | `"$account_id"` | The owner's account id, filled when the frame is sent (a JSON-text frame's or a 1350 sub-command's body) |
 | `"$v:b64json"`, `"$v.<member>:b64json"` | Base64 of the value's (or member's) compact JSON text: no blanks, members in order, non-ASCII kept, an integral number without a fraction. That is `JSON.stringify`'s text when no key is an integer (JavaScript lists such keys first), every integer lies within ±2^53 and every fraction between 1e-4 and 1e16 in magnitude; other values give the same JSON value spelled differently. In the bundled files this form is only a parameter-cache `update`, so such a difference changes the local copy until the next dump, never what is sent |
 | `{"$zone": {"param": <id>, "angle": <1-8 or null>}}` | The radar zone the device stores in `<id>` (the default zone when it is not reported) with the value as the distance at `angle`, or at every angle for `null`, its mode kept: `{"block_list": [...], "model": m}`. Only as the whole `params`, or inside `$jsontext` for the parameter-cache `update`. The value is 1-5 |
+| `{"$split": {"param": <id>, "by": n, "part": "low" or "high", "sizes": [a, b], "map": {"<value>": <part>}}}` | The number the device stores in `<id>` (0 when it is not reported) with this setting's part set to the value's and the other part kept (*Split reads*). A stored value that holds no such pair is refused |
 | `"$param:<id>:int"`, `"$param:<id>:str"` | The device's current value of parameter `<id>`, as an int or as the string. A leaf the handler fills from the device's parameters: null in every sweep (the parameter absent) and that value with the parameter set to two values the file's writes give it. A T8170's 2731 write sends `"mode": "$param:6243:int"` |
 
 `write_table` uses the same forms. Volatile keys (`transaction`,
@@ -428,14 +460,29 @@ product code and turns each entry into a `Setting`:
 | `flag_meanings` | `flag_meanings` (member → `SettingMeaning`), empty when absent |
 
 A setting whose write merges into a stored value (`Setting.stored_params`: a `$zone`
-write's radar zone) is written through `Station.async_set_setting`, which reads those
-parameters fresh and passes the ones the device reports in `WriteContext.params`; one it
-does not report stands for its default, as in the eufy app. When the fresh read does not
-report the device at all, it raises `CommandNotAppliedError` and sends nothing.
-`Setting.encode` without them starts from the default zone. `Station.async_set_setting`
-and `Station.async_set_flag` run writes of one parameter on one device one after the
-other (from the fresh read to the reply), so two in flight never start from the same
-read.
+write's radar zone, a `$split` write's number) is written through
+`Station.async_set_setting`, which reads those parameters fresh and passes the ones the
+device reports in `WriteContext.params`; one it does not report stands for its default, as
+in the eufy app. When the fresh read does not report the device at all, it raises
+`CommandNotAppliedError` and sends nothing.
+`Setting.encode` without them starts from the default zone, or from the number 0.
+
+A `$split` write is stricter, since what it would overwrite is another setting: a fresh
+read that lacks a number an earlier dump carried is repeated, then refused, and so is a
+number that does not hold the two parts; nothing is sent when the part is already as
+asked. After the write the number is read back until the device reports it as written, for
+up to 5 s; then `CommandNotAppliedError` says that the station accepted the change and
+names this setting's part of what the device holds. No value is filed before that, so all
+settings of the number change together, to what the device holds.
+
+Where no dump ever carried the number, the write starts from the last known one: the
+cloud's copy, a notify or the library's own last write, and 0 when there is none. That
+number may be old, so the write is always sent; the station's result confirms it, and the
+new number is filed as for every other setting, for all settings of the number at once.
+
+`Station.async_set_setting` and `Station.async_set_flag` run writes of one parameter on
+one device one after the other (from the fresh read to the reply, or to the read-back), so
+two in flight never start from the same read.
 
 A `bit` setting's `encode` refuses: write it through `Station.async_set_setting`, which
 reads the current mask fresh, moves the one bit (`Setting.mask_with`) and sends the

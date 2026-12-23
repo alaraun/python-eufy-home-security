@@ -94,6 +94,8 @@ class ParamState:
         cloud snapshot's ``update_time`` (an older snapshot never overwrites it)."""
         self._param_origin: dict[tuple[int, int], ParamOrigin] = {}
         """Where each parameter's value came from when not a dump (:attr:`param_origins`)."""
+        self._dumped: set[tuple[int, int]] = set()
+        """The parameters a dump has carried (:meth:`dump_has_carried`)."""
         self._meta: dict[str, Any] = {}
         """The dump's frame-level fields (firmware versions), latest value of each."""
         self._unread_dump_keys: set[str] = set()
@@ -125,6 +127,9 @@ class ParamState:
 
     def param_time(self, key: tuple[int, int]) -> float | None:
         return self._param_at.get(key)
+
+    def dump_has_carried(self, key: tuple[int, int]) -> bool:
+        return key in self._dumped
 
     @property
     def unread_dump_keys(self) -> frozenset[str]:
@@ -269,6 +274,8 @@ class ParamState:
                 type(dump.unread[unread]).__name__,
             )
         flat = dump.flatten()
+        if origin_kind is None:
+            self._dumped.update(flat)
         value_source = ValueSource.P2P if origin_kind is None else origin_kind.value_source
         first_is_change = origin_kind is ParamOrigin.NOTIFY
         changed = sum(
@@ -367,6 +374,7 @@ class ParamState:
         self.cancel_push_timer()
         self._push_channels.clear()
         if carried is not None:
+            self._dumped = {key for key in self._dumped if key[0] in carried}
             for key in [key for key in self._params if key[0] not in carried]:
                 del self._params[key]
                 self._param_origin.pop(key, None)

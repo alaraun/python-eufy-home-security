@@ -1389,6 +1389,18 @@ A closed session (`async_close`) never reconnects on its own — build a new
   address a setting with `device_sn=station.serial` (or no target): the library renders
   it for the camera's own channel.
 
+  A doorbell's streaming quality, video encoding format and smart display setting share
+  one number (T8203, T8210, T8210C, T8213, T8220, T8221, T8222). Write each like any other
+  setting: the library keeps the others' part and, for these only, reads the value back for
+  up to 5 s, so the call returns when the doorbell reports the change and the state then
+  holds it for all of them. `CommandNotAppliedError` also says that the current number could
+  not be read or is not one of theirs (nothing sent), or that the station accepted the
+  change but the doorbell does not show it. A doorbell that never reports the number
+  locally is written from the last known one (the cloud's copy, a notify or the library's
+  own last write) and confirmed by the station's result, without a read-back; when it is
+  paired to a station, a change made in the app after such a write is not seen and the next
+  write can undo it. Declared, not tried on such a doorbell.
+
   A write that merges into a value the device stores (a radar doorbell's zone: the T8213
   `detection_radar_sensitivity_standard` and `detection_radar_sensitivity_advanced_angle_a`
   … `_h`, enums 1-5 applying in the mode `detection_radar_mode` names) reads that value

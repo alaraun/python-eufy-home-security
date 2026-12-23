@@ -116,6 +116,7 @@ from ..devices.settings import (
     report_value,
     scope_for_kind,
 )
+from ..devices.split_params import SplitPart
 from ..devices.station_config_support import (
     StationFeature,
     adds_off_mode,
@@ -285,6 +286,9 @@ _LOGGER = logging.getLogger(__name__)
 
 READBACK_ATTEMPTS = 3
 READBACK_DELAY = 0.8
+SPLIT_READBACK_WINDOW: Final = 5.0
+"""Seconds after the station's result in which :meth:`Station._async_write_split` looks for
+the new number in the parameter dump: a HomeBase 3 shows a camera's setting after 1-3 s."""
 LENS_READ_TIMEOUT = 3.0
 """Seconds the parameter read before a multi-camera open waits for the station's reply
 (:meth:`Station._read_lens_params`); the open goes ahead without it after that."""
@@ -1906,9 +1910,17 @@ class Station:
     async def _async_send_write(
         self, setting: Setting, wire: WireCommand, ctx: WriteContext
     ) -> CommandOutcome:
-        """Send a rendered write on its path, then merge the values it sets. A 1350 or
-        1700 write to the station itself goes to :meth:`_command_target`; the values are
+        """Send a rendered write (:meth:`_async_send_wire`), then merge the values it sets,
         filed under ``ctx.channel``."""
+        outcome = await self._async_send_wire(setting, wire, ctx)
+        self.session.apply_local_params(ctx.channel, dict(wire.updates))
+        return outcome
+
+    async def _async_send_wire(
+        self, setting: Setting, wire: WireCommand, ctx: WriteContext
+    ) -> CommandOutcome:
+        """Send a rendered write on its path. A 1350 or 1700 write to the station itself
+        goes to :meth:`_command_target`."""
         params = dict(wire.params) if wire.params is not None else {}
         target = self._command_target(ctx.device_sn, ctx.channel)
         match wire.path:
@@ -1949,7 +1961,6 @@ class Station:
                     header_channel=header,
                 )
                 outcome = CommandOutcome.APPLIED if written else CommandOutcome.DELIVERED
-        self.session.apply_local_params(ctx.channel, dict(wire.updates))
         return outcome
 
     def channel_for(self, device_sn: str) -> int:
@@ -2591,6 +2602,18 @@ class Station:
         sets are merged into the session's parameters, so :attr:`state` shows them
         until the next dump. Nothing is read back.
 
+        A setting that shares its parameter's number with another one (a doorbell's
+        streaming quality and video encoding format) changes its own part only: the number
+        is read fresh, and after the write read back until the device reports it as
+        written, so :attr:`state` shows what the device holds. Nothing is sent when the
+        part is already as asked. Some doorbells never report the number locally: there the
+        write starts from the last known value (the cloud's copy, a notify or this
+        library's own write; 0 when there is none), is always sent, and the station's
+        result confirms it. :class:`CommandNotAppliedError` when the fresh read lacks the
+        device or a number an earlier dump carried, or the number is not one of the two
+        settings (nothing sent), and when the read-back does not show the write within
+        :data:`SPLIT_READBACK_WINDOW` seconds.
+
         A per-mode delay or action (:func:`~..devices.model_settings.mode_table_settings`)
         is written as that guard mode's whole table and confirmed by reading every value
         back; see :meth:`~.configuration.StationConfiguration.async_set_mode_table_value`
@@ -2612,6 +2635,8 @@ class Station:
             )
             return CommandOutcome.APPLIED
         async with self._merging(setting, ctx.channel):
+            if setting._split is not None:
+                return await self._async_write_split(setting, setting._split, public, ctx)
             ctx = await self._with_write_params(setting, ctx)
             if setting.bit is not None:
                 current = await self._current_mask(setting, ctx.channel)
@@ -2709,6 +2734,94 @@ class Station:
         params = {p: block[p] for p in needed}
         params.update({p: fresh[p] for p in stored if p in fresh})
         return replace(ctx, params=params)
+
+    async def _async_write_split(
+        self, setting: Setting, split: SplitPart, value: Value, ctx: WriteContext
+    ) -> CommandOutcome:
+        """Write ``value`` as ``setting``'s part of its parameter's number, the other part as
+        :meth:`_split_number` gives it (see :meth:`async_set_setting`).
+
+        Where the dump carries the number, the write is confirmed by reading it back and
+        nothing is filed before: the read-back brings the value for every setting of the
+        number at once. Where it does not, the known number may be old: the write is always
+        sent, confirmed by the station's result and filed as every other setting's."""
+        param = cast(int, setting.read_param)
+        stored, dumped = await self._split_number(setting, param, ctx)
+        if stored is not None and split.own(stored) is None:
+            raise CommandNotAppliedError(
+                param,
+                f"{setting.key}: parameter {param} on channel {ctx.channel} holds {stored!r}, "
+                "not a number of the two settings it stands for; refusing to write over it",
+            )
+        held = {} if stored is None else {param: stored}
+        wire = setting.encode(value, replace(ctx, params=held))
+        if not dumped:
+            return await self._async_send_write(setting, wire, ctx)
+        wanted = dict(wire.updates)[param]
+        if wanted == stored:
+            return CommandOutcome.APPLIED
+        await self._async_send_wire(setting, wire, ctx)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SPLIT_READBACK_WINDOW
+        while True:
+            last = loop.time() >= deadline
+            raw = (await self._split_block(param, ctx) or {}).get(param)
+            if raw == wanted:
+                return CommandOutcome.APPLIED
+            if last:
+                break
+            await asyncio.sleep(READBACK_DELAY)
+
+        def shown(number: str) -> str:
+            own = setting.decode(number)
+            return f"{number!r} ({'unknown' if own is None else setting.label(own) or own})"
+
+        now = "is not reported" if raw is None else f"holds {shown(raw)}"
+        raise CommandNotAppliedError(
+            param,
+            f"{setting.key}: the station accepted the change, but parameter {param} on "
+            f"channel {ctx.channel} {now}, not {shown(wanted)}",
+        )
+
+    async def _split_number(
+        self, setting: Setting, param: int, ctx: WriteContext
+    ) -> tuple[str | None, bool]:
+        """The number ``setting`` shares with another one, and whether the device's dump
+        carries it, from a fresh read.
+
+        Where no dump ever carried it, it is the last known value (:meth:`_param_report`:
+        the cloud's copy, a notify, this library's own write), or None when there is none,
+        which counts as 0 as in the eufy app. A read without the device, or without a number
+        an earlier dump carried, is incomplete: it is repeated, then
+        :class:`CommandNotAppliedError`."""
+        carried = self.session.dump_has_carried(ctx.channel, param)
+        for attempt in range(READBACK_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(READBACK_DELAY)
+            block = await self._split_block(param, ctx)
+            if block is not None and param in block:
+                return block[param], True
+            if block is not None and not carried:
+                own = ctx.device_sn == self.serial
+                device = self.device if own else self.sub_device(ctx.device_sn)
+                known = self._param_report(device, param)
+                return None if known is None else known.value, False
+        raise CommandNotAppliedError(
+            param,
+            f"{setting.key}: the device on channel {ctx.channel} does not report parameter "
+            f"{param}, which holds another setting too; refusing to write it blind",
+        )
+
+    async def _split_block(self, param: int, ctx: WriteContext) -> Mapping[int, str] | None:
+        """The device's parameters from a fresh read; None when it lacks the device. A device
+        that is its own station has one block, so any frame of it completes the channel:
+        there the read also waits (bounded) for ``param``."""
+        own = ctx.device_sn == self.serial
+        dump = await self.session.async_get_params(
+            expect_channels=(ctx.channel,),
+            expect_params={ctx.channel: (param,)} if own else None,
+        )
+        return dump.devices.get(ctx.channel)
 
     async def _current_mask(self, setting: Setting, channel: int) -> int:
         """The mask ``setting``'s parameter holds now, from a fresh read; raises
