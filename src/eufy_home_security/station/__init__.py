@@ -4464,7 +4464,7 @@ class Station:
             raise RecordNotFoundError(
                 f"{redact_serial(device_sn)} has no dated event still", device_sn=device_sn
             )
-        zone = await self._device_zone()
+        zone = await self.async_device_zone()
         taken = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=zone)
         offset = taken.timestamp() - event.event_time_ms / 1000
         early, late = STANDALONE_STILL_WINDOW
@@ -4480,11 +4480,21 @@ class Station:
             raise RecordNotFoundError("a later event's still replaced the event's")
         return await self.async_fetch_still(path, timeout=timeout)
 
-    async def _device_zone(self) -> tzinfo | None:
-        """The zone the device's clock follows (a standalone device's still names, the
-        history rows written without an offset): its ``timezone_set`` (a standalone
-        device's own block, a hub's station block), else its cloud entry's
-        ``time_zone``, else the host's (None)."""
+    async def async_device_zone(self) -> tzinfo | None:
+        """The time zone this station's clock follows; None when the station names none, or
+        one this host does not know.
+
+        It is the ``timezone_set`` the station reported (a standalone device's own block, a
+        hub's station block), else its cloud entry's ``time_zone``. A HomeBase reports none,
+        so its zone is the cloud entry's: it may be wrong, and a change shows up to an hour
+        late (:data:`~..cloud.const.CLOUD_STATE_REFRESH`), later while the cloud gives no
+        device list. Nothing is sent and nothing is woken: it answers before the first
+        connect too, and for a station asleep or reached on demand.
+
+        A station lists its history by the days of this zone, so a sync of its recordings
+        passes it as ``zone`` (:meth:`async_list_recordings`). A standalone device's still
+        names and the times of a history row without an offset are local to it.
+        """
         state = self.state
         zone_id: object = None
         if state is not None:
@@ -4533,7 +4543,7 @@ class Station:
             scan = _HistoryScan(device_sn, "thumb_path")
         else:
             scan = _HistoryScan(device_sn, "storage_path")
-        today = datetime.now(await self._device_zone()).date()  # the station's own day
+        today = datetime.now(await self.async_device_zone()).date()  # the station's own day
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
             row = await self.session.async_scan_camera_history(day, device_sn, keep=scan.usable)
@@ -5440,13 +5450,19 @@ class Station:
 
         Covers today and ``days - 1`` days back, one history query per day and page;
         with ``since``, only rows that started at or after it, and days before its day
-        are not asked. ``zone`` (None: the host's) says which day is today and which day
-        a ``datetime`` given as ``since`` or ``until`` falls on; each day asked is the
-        station's local day of that date. Pass the consumer's zone where the host's can
-        differ, as in a container on UTC: no day after today is listed. With a ``zone``
-        ahead of the station's, ``since`` can leave out rows of the station's day before
-        its own. The camera is not woken. A standalone device lists no recordings: an
-        empty list.
+        are not asked. The camera is not woken. A standalone device lists no recordings:
+        an empty list.
+
+        ``zone`` (None: the host's) says which day is today and which day a ``datetime``
+        given as ``since`` or ``until`` falls on; each day asked is the station's local day
+        of that date, and no day after today is listed. A list view may pass the consumer's
+        zone (the host's can differ, as in a container on UTC). A sync that keeps a mark
+        passes the station's (:meth:`async_device_zone`) on every call, the consumer's only
+        when that is None, or it can lose recordings for good, whether or not the rows carry
+        an offset: with a ``zone`` behind the station's, the station's new day is not asked
+        before midnight in ``zone``, and a mark moved on meanwhile passes its rows; with a
+        ``zone`` ahead, ``since`` falls on a later day than the station's, and the rest of
+        the station's day is not asked.
 
         Pages (for a list view, prefer :meth:`async_list_recordings_page`, whose cursor
         works on every station): ``limit`` stops the walk as soon as that many rows are
@@ -5501,8 +5517,9 @@ class Station:
         day it names when the last page ended on a day boundary; ``cursor`` wins over
         ``until`` (the day the first page starts at, as in :meth:`async_list_recordings`).
         ``page_days`` bounds the days one page asks (None: the rest of the window).
-        ``zone`` is read as in :meth:`async_list_recordings`: pass the same one for every
-        page, since the window counts back from its today.
+        ``zone`` is read as in :meth:`async_list_recordings` (the consumer's for a list
+        view, the station's for a sync): pass the same one for every page, since the window
+        counts back from its today.
 
         ``next_cursor`` is None when the window holds no more: a full page names its
         last row (the next page may be empty), or its last row with a ``record_id``
@@ -5620,7 +5637,7 @@ class Station:
             give_up=RECORDING_MATCH_GIVE_UP,
             fresh=min(RECORDING_MATCH_FRESH, RECORDING_MATCH_RETRY / 2, quiet / 2),
             quiet=quiet,
-            zone=await self._device_zone(),
+            zone=await self.async_device_zone(),
             timeout=timeout,
         )
         # a NOT_LISTED answer naming the nearest row also gives that row's end ("?": none)

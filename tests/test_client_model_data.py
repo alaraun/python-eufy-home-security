@@ -120,7 +120,7 @@ async def _use(eufy: EufySecurity) -> None:
             station.live_support(sn)
             station.ptz_support(sn, Capability.PTZ_ZOOM)
         station.session.apply_local_params(STATION_CHANNEL, {1: "1"})  # a ParamChanged
-        await station._device_zone()  # the zone of still names and history rows
+        await station.async_device_zone()  # the zone of still names and history rows
 
 
 def _assert_none_on_loop(reads: ModelDataReads, step: str) -> None:

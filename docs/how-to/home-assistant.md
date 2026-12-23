@@ -3349,13 +3349,38 @@ that does not keeps the cut.
 - `await station.async_list_recordings(device_sn=None, *, days=2, since=None,
   limit=None, before=None, until=None, zone=None, timeout=None)`: the history rows with a
   recording, newest first, of one camera or of every camera paired here; one history
-  query per day and page, the camera asleep. Pass `since` (the newest `started_at`
-  already stored) for an incremental sync. A standalone camera lists none.
+  query per day and page, the camera asleep. For an incremental sync pass `since` (the
+  newest `started_at` already stored) and the station's zone (*A sync asks by the
+  station's days*, below). A standalone camera lists none.
 - **Which day is today:** `zone` (a `tzinfo`) on both list calls sets it, and the day a
-  `datetime` in `since` or `until` falls on; None takes the host's zone. Pass Home
-  Assistant's (`dt_util.get_default_time_zone()`): in a container on UTC the host's day
-  is another one for the hours between the two midnights, and no day after today is
-  listed. Count `days` and `until` in the same zone, and pass it for every page.
+  `datetime` in `since` or `until` falls on; None takes the host's zone. Each day asked is
+  the station's own day of that date, and no day after today is listed. Count `days` and
+  `until` in the same zone, and pass it for every page. A list view may pass Home
+  Assistant's (`dt_util.get_default_time_zone()`): in a container on UTC the host's day is
+  another one for the hours between the two midnights. A station ahead of `zone` then
+  shows the recordings of its new day only after midnight in `zone`.
+- **A sync asks by the station's days:** a sync that keeps a mark (a `since`, or the day it
+  lists from) passes the station's zone on every call, Home Assistant's only when that is
+  None:
+
+  ```python
+  zone = await station.async_device_zone() or dt_util.get_default_time_zone()
+  rows = await station.async_list_recordings(days=days, since=mark, zone=zone)
+  ```
+
+  By another zone's days it can lose recordings for good, also when the rows carry their
+  UTC offset. With the station ahead of `zone`, its new day is not asked before midnight in
+  `zone`, and a mark moved on meanwhile (to the time of the pass, say) passes those
+  recordings. With the station behind, `since` falls on a later day than the station's, so
+  the rest of the station's day is not asked. While the zone is None and the station is in
+  another zone than Home Assistant, that loss remains.
+- **The station's zone:** `await station.async_device_zone()` is the time zone the station's
+  clock follows (a `tzinfo`): the `timezone_set` it reported, else its cloud entry's
+  `time_zone`; None when it names none, or one the host does not know. A HomeBase reports
+  none, so its zone is the cloud entry's: it may be wrong, and a change shows up to an hour
+  late, later while the cloud gives no device list. The call sends nothing and wakes
+  nothing, and answers before the first connect: ask for it at the start of each pass
+  instead of keeping it.
 - **A page for a list view:** `await station.async_list_recordings_page(device_sn=None,
   *, limit, days=2, cursor=None, until=None, page_days=None, zone=None, timeout=None)`
   returns a
@@ -3476,14 +3501,13 @@ its trigger frame. The library finds it:
   `record_id`; else the camera's row that holds the event's time (it began earlier and
   had not ended by then, or still runs), the latest start first. A row of another camera
   never matches. So a second detection of the same camera inside one clip gets that
-  clip's row: key the copy and the frame by its `ref` and do it once. A row time written
-  without an offset (a HomeBase 2's) is read in the station's zone (its cloud entry's
-  `time_zone`), not the host's; in the hour a clock set back repeats, as the reading
-  nearer the event. An event that names a `record_id` with a day is looked up by it
-  instead. The window is inferred, not measured on a HomeBase 2: on a HomeBase 3 a
-  recording started in the second of its detection's time (one sample), and a cloud push
-  without the station's own time carries one about 3 s later. The eufy app itself opens a
-  push's clip only from the push's own recording fields.
+  clip's row: key the copy and the frame by its `ref` and do it once. A row without an
+  offset is read in the station's zone (`async_device_zone`), not the host's; in the hour
+  a clock set back repeats, as the reading nearer the event. An event that names a
+  `record_id` with a day is looked up by it instead. The window is inferred, not measured
+  on a HomeBase 2: on a HomeBase 3 a recording started in the second of its detection's
+  time (one sample), and a cloud push without the station's own time carries one about 3 s
+  later. The eufy app itself opens a push's clip only from the push's own recording fields.
 - `station.event_with_recording(event, record)` is the event naming that row (its
   `video_path`, its `record_id`, its `thumb_path` when that is a valid still path,
   `events.is_station_still_path`: a HomeBase 3's `/zx/` still or a HomeBase 2's `.jpg`
@@ -3626,9 +3650,10 @@ success; on a failure keep nothing.
   `<stamp>_<camera>_<kind>.mp4|.jpg`, served by a `media_source` platform, with the
   detection's still beside its video. Retention prunes by age.
 - **Recordings sync:** on each detection, and on a slow periodic catch-up (missed
-  pushes, a restart), `async_list_recordings(since=<newest stored>)`, then download each
-  settled row not yet stored, idempotent by `record_id`. A clip that is not `complete`
-  is retried on the next pass.
+  pushes, a restart), `async_list_recordings(since=<newest stored>, zone=<the station's
+  zone>)` (*A sync asks by the station's days*, above), then download each settled row not
+  yet stored, idempotent by `record_id`. A clip that is not `complete` is retried on the
+  next pass.
 - **A `record` entity service** on the camera: `duration` in seconds (a "Recording
   length" option gives the default; HA's own `camera.record` uses 30 s), returning
   the stored media id (`supports_response`) for an automation's next step. A capture
