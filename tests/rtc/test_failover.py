@@ -115,6 +115,20 @@ async def test_the_answers_of_each_call_are_logged_with_their_times(
     assert lines == [f"station: RTC CALL (kind 6) answered: {said}"]
 
 
+async def test_a_server_the_client_heard_of_on_its_own_is_tried_without_a_100(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client's DISCOVER on the server's request named it while a call was open."""
+    monkeypatch.setattr(servers_mod, "NOREPLY_WAITS", (0.05, 0.1, 0.1))
+    failover = CallFailover("198.51.100.1", log_name="station")
+    failover.servers.add(FIRST)
+    signaling = TwoServers()
+    info = SdpInfo.generate(content_key="C" * 16, content_iv="V" * 12, data_channel=True)
+    deadline = asyncio.get_running_loop().time() + 2
+    await failover.call(signaling, CallKind.PRIV1, channel=0, sdp_info=info, deadline=deadline)
+    assert signaling.server == SECOND
+
+
 # ── re-login after a 480 ─────────────────────────────────────────────────────
 
 

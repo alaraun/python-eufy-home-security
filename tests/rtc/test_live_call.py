@@ -849,6 +849,18 @@ async def test_a_live_call_after_the_last_one_closed_logs_in_with_the_key_exchan
     assert sent(station, MessageType.DISCOVER) == []
 
 
+async def test_a_signed_in_live_client_pings(station: FakeRtcServer) -> None:
+    opener = fake_opener(station)
+    try:
+        stream = await open_live(opener)
+        async with asyncio.timeout(3):
+            while not sent(station, MessageType.MESSAGE):
+                await asyncio.sleep(0.01)
+        await stream.aclose()
+    finally:
+        await opener.close()
+
+
 async def test_a_480_ends_the_other_streams_and_the_next_open_logs_in_again_first(
     station: FakeRtcServer, device: FakeLiveDevice
 ) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import gc
 import json
 import logging
@@ -286,6 +287,170 @@ async def test_the_rediscover_flag_runs_discover_and_a_login_that_can_call(
     ]
     call = await client.call(CallKind.PRIV1, sdp_info=INFO)
     assert (await call.wait_answer(3))["call_type"] == "scall"
+
+
+@pytest.mark.parametrize("kept", [True, False])
+async def test_a_new_login_leaves_the_call_under_way_readable(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], kept: bool
+) -> None:
+    """The station's packets open under the key of the login the CALL was placed on
+    (``kept``) and under the client's current one."""
+    client = await logged_in(make_client)
+    fake.call_reply = "trying"
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await until(call.answered.is_set)
+    key = fake.sessions[CONTACT]
+    await client.login()
+    assert fake.sessions[CONTACT] != key
+    if kept:
+        fake.sessions[CONTACT] = key
+    fake.send_info({"file_candidate": "a=candidate:1", "file_candidate_num": 0})
+    await until(lambda: any(e.kind is CallEventKind.INFO for e in drain(call)))
+
+
+def drain(call: Call) -> list[CallEvent]:
+    return [call.events.get_nowait() for _ in range(call.events.qsize())]
+
+
+async def test_a_calls_infos_keep_the_login_it_was_placed_on(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    fake.call_reply = "trying"
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    key = fake.sessions[CONTACT]
+    await client.login()
+    fake.sessions[CONTACT] = key
+    client._contact_id = "f" * 32
+    client.send_info(call, {"file_candidate_ack": 7})
+    await until(lambda: 7 in fake.device_acks)
+
+
+@pytest.fixture
+async def other(fake: FakeRtcServer) -> AsyncIterator[FakeRtcServer]:
+    """A second signaling server, the one DISCOVER names from now on."""
+    server = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
+    yield server
+    await server.close()
+
+
+async def rediscover(fake: FakeRtcServer, client: SignalingClient) -> None:
+    """The server asks for a new DISCOVER, which names ``other``."""
+    fake.server_addr = "127.0.0.2"
+    asked = len(fake.of_type(MessageType.DISCOVER))
+    fake.device_message(fake.of_type(MessageType.LOGIN)[-1].addr, flags=codec.FLAG_REDISCOVER)
+    await until(lambda: len(fake.of_type(MessageType.DISCOVER)) > asked)
+
+
+async def test_a_rediscover_moves_an_idle_client_once_it_is_logged_in_there(
+    fake: FakeRtcServer, other: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    client.hangup(await client.call(CallKind.PRIV1, sdp_info=INFO))  # an ended call is none
+    await until(lambda: fake.of_type(MessageType.CALL))
+    await rediscover(fake, client)
+    await until(lambda: client._rediscover_task is None)
+    assert client.server == "127.0.0.2"
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert (await call.wait_answer(3))["call_type"] == "scall"
+    assert len(fake.of_type(MessageType.CALL)) == 1
+
+
+async def test_a_rediscover_whose_login_fails_leaves_the_client_where_it_is(
+    fake: FakeRtcServer, other: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    other.refuse_login = True
+    records: list[ServerInfo] = []
+    client = await logged_in(make_client, on_server_info=records.append)
+    await rediscover(fake, client)
+    await until(lambda: client._rediscover_task is None)
+    assert (records[-1].ip, records[-1].last_fail_timestamp > 0) == ("127.0.0.2", True)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert (await call.wait_answer(3))["call_type"] == "scall"
+    assert other.of_type(MessageType.CALL) == []
+
+
+async def test_a_rediscover_during_a_call_logs_in_again_on_its_server(
+    fake: FakeRtcServer, other: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    fake.call_reply = "trying"
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await until(call.answered.is_set)
+    key = client._session_key
+    await rediscover(fake, client)
+    await until(lambda: client._rediscover_task is None)
+    assert client.server == "127.0.0.1"
+    assert client.discovered == ("127.0.0.2",)
+    assert client._session_key != key
+    assert other.received == []
+    drain(call)
+    fake.send_info({"file_candidate": "a=candidate:1", "file_candidate_num": 0})
+    await until(lambda: any(e.kind is CallEventKind.INFO for e in drain(call)))
+
+
+@pytest.fixture
+def slow_other(other: FakeRtcServer, monkeypatch: pytest.MonkeyPatch) -> FakeRtcServer:
+    """``other`` answering each LOGIN 0.2 s late."""
+    login = other._login
+
+    def later(*args: Any) -> None:
+        asyncio.get_running_loop().call_later(0.2, login, *args)
+
+    monkeypatch.setattr(other, "_login", later)
+    return other
+
+
+async def test_a_call_placed_during_a_rediscovers_login_stays_on_its_server(
+    fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    await rediscover(fake, client)
+    await until(lambda: slow_other.of_type(MessageType.LOGIN))
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert (await call.wait_answer(3))["call_type"] == "scall"
+    await until(lambda: client._rediscover_task is None)
+    assert client.server == "127.0.0.1"
+    drain(call)
+    fake.send_info({"file_candidate": "a=candidate:2", "file_candidate_num": 1})
+    await until(lambda: any(e.kind is CallEventKind.INFO for e in drain(call)))
+
+
+async def test_a_login_made_meanwhile_wins_over_a_rediscovers(
+    fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    await rediscover(fake, client)
+    await until(lambda: slow_other.of_type(MessageType.LOGIN))
+    await client.switch_server("127.0.0.1")
+    await until(lambda: client._rediscover_task is None)
+    assert client.server == "127.0.0.1"
+    assert client._session_key == fake.sessions[CONTACT]
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "127.0.0.2"])
+async def test_a_call_whose_login_is_gone_once_its_socket_is_open_is_not_sent(
+    fake: FakeRtcServer,
+    other: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+    address: str,
+) -> None:
+    """The client moved to another server, or a new login on its own one was refused."""
+    client = await logged_in(make_client)
+    opened = client._open_endpoint
+
+    async def slow(name: str) -> Any:
+        with contextlib.suppress(SignalingError):
+            await client.switch_server(address)
+        return await opened(name)
+
+    fake.refuse_login = True
+    monkeypatch.setattr(client, "_open_endpoint", slow)
+    with pytest.raises(SignalingError):
+        await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert (client.calls, client._private) == ((), {})
+    assert fake.of_type(MessageType.CALL) == other.of_type(MessageType.CALL) == []
 
 
 async def test_discover_keeps_the_login_server_and_its_ipv4_backups(

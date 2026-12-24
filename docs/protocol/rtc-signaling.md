@@ -198,7 +198,13 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   it names an IPv4 address (a name would need a DNS lookup on the event loop); the login
   server and the answer's IPv4 backups are kept as `discovered`;
 - logs in to another server on the session's request (`switch_server`);
-- answers a packet with the re-discover flag with DISCOVER and a new login;
+- answers a packet with the re-discover flag with DISCOVER and a new login at once. An idle
+  client moves to the server DISCOVER names once it is logged in there; while a call is
+  open it logs in again where it is and keeps the named servers for the
+  [failover](#server-failover), as the eufy app does **[app]**. The app keeps its session
+  key in that login; the client's is a key exchange as any other, so a call keeps the key
+  and contact id of the login it was placed on for its INFOs, and a packet of the call that
+  does not open with that key is tried with the current one;
 - sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
   sleeping device; the connection stays open until the next resend, the end of the
   private call it answers for, or `close`;

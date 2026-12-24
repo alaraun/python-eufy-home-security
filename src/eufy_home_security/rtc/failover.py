@@ -163,6 +163,7 @@ class CallFailover:
                 return call
             except TimeoutError:
                 pass
+            self.add_discovered(signaling)  # a DISCOVER the server asked for since
             failed = signaling.server
             decision = self.servers.no_trying(failed, self._host, loop.time())
             _LOGGER.debug(
