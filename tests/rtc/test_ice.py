@@ -717,3 +717,13 @@ def test_the_pair_of_an_agents_counts_names_ice_types_only() -> None:
     odd = IceLinkCounts(checks_sent=1, pair=("host",))  # type: ignore[arg-type]
     read = link_counts_of(SimpleNamespace(link_counts=lambda: odd))
     assert read == IceLinkCounts(checks_sent=1)
+
+
+@needs_aioice
+async def test_the_answers_to_the_connects_own_checks_are_no_consent_answers(aioice: Any) -> None:
+    """Two of the three answers came before the first consent check: one of two is answered."""
+    client, _connection, pair = await scripted(aioice, candidate(aioice, "192.0.2.9", 1))
+    pair.consent_requests_sent, pair.responses_received = 2, 3
+    counts = counts_of(client)
+    assert (counts.checks_sent, counts.checks_answered) == (2, 1)
+    await client.close()
