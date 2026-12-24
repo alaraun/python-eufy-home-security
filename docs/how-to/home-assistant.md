@@ -2326,8 +2326,8 @@ the kept state after a restart), or from an earlier connection (a lock woken for
 command), confirms nothing: on a lock that stays silent each such command ends in
 `DeviceTimeoutError`, repeated ones too, until the lock is heard again. A caller's
 `timeout` that leaves less than 30 s for the state wait turns the second case into the
-third, so give it at least 75 s (95 s with room for a connect). Which of these a lock
-takes is not known: none was tested.
+third, so give it at least 75 s (95 s with room for a connect). Which of these a lock takes
+is not known.
 
 Each wait is the app's: on the station path the connect, the lock's public key (a cloud
 call, on the 1961 and 1930 forms) and the station's result come first, with no bound of

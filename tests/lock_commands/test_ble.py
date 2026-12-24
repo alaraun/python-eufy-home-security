@@ -7,8 +7,16 @@ import json
 
 import pytest
 
+from eufy_home_security.exceptions import LockReplyMismatchError, ProtocolError
 from eufy_home_security.lock_commands import ble
-from eufy_home_security.lock_commands.actions import LockAction, cbc_decrypt, serial_iv
+from eufy_home_security.lock_commands.actions import (
+    LockAction,
+    LockReply,
+    LockResult,
+    cbc_decrypt,
+    cbc_encrypt,
+    serial_iv,
+)
 
 ADMIN = "0" * 40
 STATION_SN = "T8000P0000000000"
@@ -37,24 +45,29 @@ def test_the_on_off_body_is_the_short_id_the_direction_the_time_and_the_nickname
 @pytest.mark.parametrize(
     ("action", "expected"),
     [
-        # The blobs another implementation seals for the same synthetic input (eufy-sdk's
-        # doorlock-pass-through spec): the two agree byte for byte.
+        # Built outside the library from docs/protocol/locks.md § 1911.
         (
             LockAction.LOCK,
-            "W1cTgnL98bNA+cucZYuLgy3LbvtEwDuw15PWz+N7axlVaZ2o0IruZRKYnNIiaiWIKJyOqUrm56z7"
-            "ZNKE4qO2UU4UlwcIoKTm+DuYs9VhiL7NEr9Hz5MkqNFtfwbTR2ISPWzchnrLCLANtRP6rxmw2Fv2"
-            "a8sAYEeQTxo4lXZYPBk=",
+            "T0xLpPfOfF51lb1NNdhhXLW+Rs5IXp/i196jbdlHaz4yQpbx1XwwsWtI4YO+IH7Jrcojn/OKu7jj"
+            "XsOHY5w2cUpO/qPGtos6Ctsv/v5rRSAl2l9d/OWWn/mUnfHH2GwXl4SgUfoNHKEXTCNdsrejFg==",
         ),
         (
             LockAction.UNLOCK,
-            "W1cTgnL98bNA+cucZYuLgy3LbvtEwDuw15PWz+N7axlVaZ2o0IruZRKYnNIiaiWIBN3OIfXqUEFz"
-            "1f2K1JAtkfH0Lea5xUXb6frXt19qVkBm6pTafOWZV1F2BC/UvK667oXx8dJSG6dbUkYWL/jQgkAs"
-            "6fAFhpW4dFIwIrxz+Eo=",
+            "T0xLpPfOfF51lb1NNdhhXLW+Rs5IXp/i196jbdlHaz4yQpbx1XwwsWtI4YO+IH7J9IDf78lhW/oV"
+            "jZJukvFfltHi45IFwkmR/FHNGmeVmeGoorxkYVkng3PdjyTo/l4mA+Hh71Tdre/4ZfnSRQnnTA==",
         ),
     ],
 )
-def test_the_blob_is_sealed_as_the_app_seals_it(action: LockAction, expected: str) -> None:
-    request = _request(action)
+def test_the_blob_of_a_fixed_input(action: LockAction, expected: str) -> None:
+    request = _request(
+        action,
+        admin_user_id="0123456789abcdef0123456789abcdeffedcba98",
+        station_sn="T8021P0123456789",
+        short_user_id="01a2",
+        nickname="Mäe",
+        seq_num=1_700_000_001,
+        timestamp=1_700_000_000,
+    )
     assert request.blob == expected
     assert request.command == ble.COMMAND_1911
     assert request.payload == {"payload": expected}
@@ -72,10 +85,17 @@ def test_the_blob_opens_under_the_station_key_to_the_plain_object() -> None:
     assert obj["lock_cmd"] == ble.LOCK_CMD_ON_OFF
 
 
+def test_only_a_partial_block_is_zero_padded() -> None:
+    assert ble.zero_pad(b"x" * 16) == b"x" * 16
+    assert ble.zero_pad(b"x" * 17) == b"x" * 17 + bytes(15)
+
+
 def test_a_long_nickname_is_cut_at_the_length_field() -> None:
     body = ble.on_off_body(LockAction.LOCK, "0004", "x" * 300, timestamp=NOW)
     assert body[14] == 0xFF
     assert len(body) == 15 + 0xFF
+    cut = ble.on_off_body(LockAction.LOCK, "0004", "x" * 254 + "é", timestamp=NOW)
+    assert cut[14:] == bytes([254]) + b"x" * 254  # never half a character
 
 
 @pytest.mark.parametrize(
@@ -90,3 +110,30 @@ def test_a_wrong_length_admin_id_or_station_serial_gives_no_key(admin: str, stat
 def test_a_short_user_id_that_is_not_two_hex_bytes_is_refused(short: str) -> None:
     with pytest.raises(ValueError, match="short user id"):
         ble.on_off_body(LockAction.LOCK, short, "someone", timestamp=NOW)
+
+
+def _answer(plain: bytes, **changes: object) -> dict[str, object]:
+    sealed = cbc_encrypt(plain, ble.station_lock_key(ADMIN, STATION_SN), serial_iv(STATION_SN))
+    return {"lock_cmd": 8, "lock_payload": base64.b64encode(sealed).decode()} | changes
+
+
+def test_the_locks_answer_is_its_first_byte() -> None:
+    request = _request(LockAction.LOCK)
+    read = ble.parse_1911_reply
+    assert read(_answer(b"\x00\x01"), request) == LockReply(0, LockResult.ACCEPTED)
+    assert read(_answer(b"\x50"), request) == LockReply(0x50, LockResult.ALREADY_UNLOCKED)
+    assert read(_answer(b"\x51"), request) == LockReply(0x51, LockResult.ALREADY_LOCKED)
+    assert read(_answer(b"\x01"), request) == LockReply(1, LockResult.REFUSED)
+    with pytest.raises(LockReplyMismatchError):
+        read(_answer(b"\x00", lock_cmd=17), request)
+
+
+@pytest.mark.parametrize("payload", [None, "", "%%", "AAAA", 5])
+def test_an_unreadable_answer_is_a_protocol_error(payload: object) -> None:
+    with pytest.raises(ProtocolError):
+        ble.parse_1911_reply(_answer(b"", lock_payload=payload), _request(LockAction.LOCK))
+
+
+def test_an_empty_answer_is_a_protocol_error() -> None:
+    with pytest.raises(ProtocolError):
+        ble.parse_1911_reply(_answer(b""), _request(LockAction.LOCK))

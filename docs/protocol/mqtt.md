@@ -51,15 +51,15 @@ a Wi-Fi lock (`served_by` `mqtt`, its state kept, its commands over the broker):
 app locks it the same way, without a station link. A lock of the always-MQTT rule takes
 MQTT anywhere; any other lock on its own takes its P2P form over its own station (the
 T8501, T8502, T8503, T8520, T8530 and the T8506 unless its 7th serial character is `8`),
-and the T8500 and T8510 their Bluetooth frame through it (1911): with its station skipped
-it is served by nothing. `EufySecurity.unserved_devices` names with `served_by` `mqtt`
-every selected lock that no built station of the client serves and that is not skipped, or
-is skipped as a lock of the MQTT row on its own as above: those, a lock paired to a
-station included as remote and a lock that is itself a station included as remote (MQTT is
-checked before remote), unless its station is one another account serves or the inclusion
-left out. A lock paired to a station the inclusion leaves out reads `none`: the client
-keeps no state for it and refuses its commands with `UnsupportedError`. A selected device
-that is no lock (a chime) is skipped like any other device without a station.
+and with its station skipped it is served by nothing. The T8500 and T8510 take commands only
+through another station they are paired to (1911). `EufySecurity.unserved_devices` names with
+`served_by` `mqtt` every selected lock that no built station of the client serves and that is
+not skipped, or is skipped as a lock of the MQTT row on its own as above: those, a lock
+paired to a station included as remote and a lock that is itself a station included as remote
+(MQTT is checked before remote), unless its station is one another account serves or the
+inclusion left out. A lock paired to a station the inclusion leaves out reads `none`: the
+client keeps no state for it and refuses its commands with `UnsupportedError`. A selected
+device that is no lock (a chime) is skipped like any other device without a station.
 
 Several accounts in one process (one `StationClaims` shared by their clients) serve each
 such lock from one account only. A lock paired to a station goes with that station's claim

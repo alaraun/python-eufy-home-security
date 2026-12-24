@@ -33,6 +33,7 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.lock_commands import control
 from eufy_home_security.lock_commands.actions import LockAction, LockReply, LockResult
 from eufy_home_security.lock_commands.control import LockPath
+from eufy_home_security.models import FrameCipher
 from eufy_home_security.mqtt.locks import MqttLocks
 from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.crypto import FRAME_PLAIN
@@ -1720,57 +1721,46 @@ async def test_a_route_this_path_cannot_send_is_refused(
 # ── 1911 (a Bluetooth lock's frame, through its station) ─────────────────────
 
 LOCK_1911 = "T8510P2000000001"
-STATION_ADMIN = "f" * 40
+OWNER = "f" * 40
 
 
 def _ble_lock(**changes: object) -> CloudDevice:
-    """A Bluetooth lock (device type 50) paired to the station."""
-    return _lock(LOCK_1911, 1, device_type=50, **changes)
+    """A Bluetooth lock paired to the station, shared by ``OWNER``."""
+    record: dict[str, object] = {
+        "device_type": 50,
+        "owner_user_id": OWNER,
+        "member_type": 1,
+        "short_user_id": "000a",
+        "raw": {
+            "member": {
+                "admin_user_id": OWNER,
+                "member_type": 1,
+                "member_user_id": SYNTHETIC.account_id,
+            }
+        },
+    }
+    return _lock(LOCK_1911, **(record | changes))  # type: ignore[arg-type]
 
 
-async def _ble_hub(
-    fake: FakeStation,
-    lock: FakeLock,
-    *,
-    member: dict[str, str] | None = None,
-    **changes: object,
-) -> Station:
-    """The station of a 1911 lock; ``member`` is the station's own member record."""
-    fake.locks[lock.channel] = lock
-    fake.params.setdefault(lock.channel, {})[1912] = str(lock.state_code)
-    station_device = STATION
-    if member is not None:
-        station_device = dataclasses.replace(
-            STATION,
-            owner_user_id=member.get("admin_user_id"),
-            short_user_id=member.get("short_user_id"),
-            raw={"member": member},
-        )
-    station = Station(
-        station_device,
-        _session(fake),
-        sub_devices=[_ble_lock(**changes)],
-        lock_cloud=_Cloud(lock),
+def _fake_1911(**changes: Any) -> FakeLock:
+    lock = FakeLock(
+        serial=LOCK_1911, channel=1, station_sn=SYNTHETIC.station_sn, admin_user_id=OWNER
     )
-    await station.async_update()
-    return station
+    return dataclasses.replace(lock, **changes)
 
 
 @pytest.mark.parametrize("action", [LockAction.LOCK, LockAction.UNLOCK])
-async def test_a_bluetooth_lock_takes_its_1911_frame_keyed_to_the_station_member(
-    fake: FakeStation, action: LockAction
-) -> None:
-    """The blob is sealed with the station's member record and the station serial; the
-    station's result is the lock's answer, and its state report confirms the command."""
-    lock = FakeLock(
-        serial=LOCK_1911,
-        channel=1,
-        station_sn=SYNTHETIC.station_sn,
-        admin_user_id=STATION_ADMIN,
-        state_code=4 if action is LockAction.UNLOCK else 3,
+async def test_a_bluetooth_lock_takes_its_1911_frame(fake: FakeStation, action: LockAction) -> None:
+    """Named for the lock's member record and the account's nickname, whatever the station's
+    own record says, and confirmed by the lock's state."""
+    lock = _fake_1911(state_code=4 if action is LockAction.UNLOCK else 3)
+    station = await _hub(fake, _ble_lock(), lock)
+    station.device = dataclasses.replace(
+        station.device,
+        owner_user_id="e" * 40,
+        short_user_id="000b",
+        raw={"member": {"nick_name": "Station Nick"}},
     )
-    member = {"admin_user_id": STATION_ADMIN, "short_user_id": "000a", "nick_name": "Station Nick"}
-    station = await _ble_hub(fake, lock, member=member)
     try:
         control_ = station.lock_control(LOCK_1911)
         assert (control_.form, control_.path) == (LockForm.P2P_1911, LockPath.STATION)
@@ -1779,49 +1769,75 @@ async def test_a_bluetooth_lock_takes_its_1911_frame_keyed_to_the_station_member
         assert await run(LOCK_1911) is expected
     finally:
         await station.async_close()
-    assert [(c, a) for c, a, _ in lock.received] == [(1911, action)]
-    assert lock.names == ["Station Nick"]
+    assert lock.received == [(1911, action, int(NOW) + 1)]
+    assert lock.names == ["Synthetic Nick"]
     assert lock.user_ids == ["000a"]
 
 
-async def test_a_bluetooth_lock_falls_back_to_its_own_member_record(fake: FakeStation) -> None:
-    """A station entry without a member record: the lock's own admin and short ids key the
-    blob, and the account's display name is the sender."""
-    lock = FakeLock(
-        serial=LOCK_1911, channel=1, station_sn=SYNTHETIC.station_sn, admin_user_id="0" * 40
-    )
-    station = await _ble_hub(fake, lock)
+@pytest.mark.parametrize(
+    ("changes", "error", "words"),
+    [
+        ({"result_code": -1}, CommandRejectedError, "1911"),  # the station refuses
+        ({"answer_code": 1}, CommandRejectedError, "refused"),  # the lock refuses
+        (
+            {"pass_error": True},
+            DeviceTimeoutError,
+            "the station got no answer",
+        ),  # the frame did not reach the lock
+        (
+            {"admin_user_id": "e" * 40},
+            DeviceTimeoutError,
+            "no answer within",
+        ),  # the lock ignores the frame
+        ({"answer": False}, DeviceTimeoutError, "no answer within"),
+    ],
+)
+async def test_a_1911_command_the_lock_did_not_take_fails_in_the_asked_state_too(
+    fake: FakeStation,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, Any],
+    error: type[Exception],
+    words: str,
+) -> None:
+    """The station's result is no word of the lock: a lock that already reads locked does
+    not turn a command it never took into a success."""
+    monkeypatch.setattr(lock_control_module, "LOCK_ANSWER_TIMEOUT", 0.4)
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    station = await _hub(fake, _ble_lock(), _fake_1911(state_code=4, **changes))
     try:
-        assert await station.async_lock(LOCK_1911) is LockState.LOCKED
-    finally:
-        await station.async_close()
-    assert lock.names == ["Synthetic Nick"]
-    assert lock.user_ids == ["0001"]
-
-
-async def test_a_bluetooth_lock_refused_by_its_station_raises(fake: FakeStation) -> None:
-    lock = FakeLock(
-        serial=LOCK_1911,
-        channel=1,
-        station_sn=SYNTHETIC.station_sn,
-        admin_user_id="0" * 40,
-        result_code=-1,
-    )
-    station = await _ble_hub(fake, lock)
-    try:
-        with pytest.raises(CommandRejectedError):
+        with pytest.raises(error, match=words):
             await station.async_lock(LOCK_1911)
     finally:
         await station.async_close()
 
 
-async def test_a_bluetooth_lock_without_member_ids_is_refused_before_sending(
-    fake: FakeStation,
-) -> None:
-    lock = FakeLock(serial=LOCK_1911, channel=1, station_sn=SYNTHETIC.station_sn)
-    station = await _ble_hub(fake, lock, owner_user_id=None, short_user_id=None, member_type=1)
+async def test_a_1911_sequence_report_resends_with_the_next_number(fake: FakeStation) -> None:
+    """The number is the station's: a report R puts R + 1 on the wire, then R + 2."""
+    lock = _fake_1911(seq_report=5000)
+    station = await _hub(fake, _ble_lock(), lock)
     try:
-        with pytest.raises(UnsupportedError, match="short user id"):
+        assert await station.async_lock(LOCK_1911) is LockState.LOCKED
+        assert await station.async_unlock(LOCK_1911) is LockState.UNLOCKED
+    finally:
+        await station.async_close()
+    assert [seq for _, _, seq in lock.received] == [int(NOW) + 1, 5001, 5002]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"short_user_id": None}, UnsupportedError),
+        ({"short_user_id": "00000a"}, UnsupportedError),
+        ({"member_type": 0}, GuestAccessError),
+    ],
+)
+async def test_a_1911_command_without_a_usable_member_record_is_not_sent(
+    fake: FakeStation, changes: dict[str, object], error: type
+) -> None:
+    lock = _fake_1911()
+    station = await _hub(fake, _ble_lock(**changes), lock)
+    try:
+        with pytest.raises(error):
             await station.async_lock(LOCK_1911)
     finally:
         await station.async_close()
@@ -2199,3 +2215,287 @@ class _NoBroker:
 
 async def _no_credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
     raise AssertionError("no session is opened")
+
+
+@pytest.mark.parametrize(
+    ("action", "code", "state"),
+    [
+        (LockAction.LOCK, 0x51, LockState.LOCKED),
+        (LockAction.UNLOCK, 0x50, LockState.UNLOCKED),
+    ],
+)
+async def test_a_1911_locks_already_there_answer_is_its_state(
+    fake: FakeStation, action: LockAction, code: int, state: LockState
+) -> None:
+    """Also over a reading of the other state: the answer is the lock's own report."""
+    held = 3 if action is LockAction.LOCK else 4
+    station = await _hub(fake, _ble_lock(), _fake_1911(answer_code=code, state_code=held))
+    run = station.async_lock if action is LockAction.LOCK else station.async_unlock
+    try:
+        async with asyncio.timeout(5):
+            assert await run(LOCK_1911) is state
+        reading = station.lock_state(LOCK_1911)
+    finally:
+        await station.async_close()
+    assert reading is not None
+    assert (reading.state, reading.source) == (state, LockStateSource.LOCK)
+
+
+async def test_a_1911_already_answer_of_the_other_state_is_a_refusal(fake: FakeStation) -> None:
+    station = await _hub(fake, _ble_lock(), _fake_1911(answer_code=0x50, state_code=4))
+    try:
+        with pytest.raises(CommandRejectedError) as raised:
+            await station.async_lock(LOCK_1911)
+    finally:
+        await station.async_close()
+    assert raised.value.code == 0x50
+
+
+SECOND_1911 = "T8510P2000000002"
+
+
+async def _waiting_1911(
+    fake: FakeStation, *waiting: str
+) -> tuple[Station, dict[str, asyncio.Task[LockState]]]:
+    """Two silent Bluetooth locks that read locked, with a lock command out to ``waiting``."""
+    first, second = (
+        _fake_1911(answer=False, state_code=4),
+        _fake_1911(serial=SECOND_1911, channel=2, answer=False, state_code=4),
+    )
+    fake.locks |= {1: first, 2: second}
+    fake.params |= {1: {1912: "4"}, 2: {1912: "4"}}
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_ble_lock(), _ble_lock(device_sn=SECOND_1911, channel=2)],
+        lock_cloud=_Cloud(),
+    )
+    await station.async_update()
+    tasks = {sn: asyncio.create_task(station.async_lock(sn)) for sn in waiting}
+    await _until(lambda: len(first.received) + len(second.received) == len(waiting))
+    return station, tasks
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both-wait", "one-waits"])
+@pytest.mark.parametrize("named", ["mChannel", "dev_sn"])
+async def test_a_1911_notify_of_one_lock_decides_no_other_locks_command(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, named: str, both: bool
+) -> None:
+    """The station got no answer from the second lock: the first one's command waits on."""
+    monkeypatch.setattr(lock_control_module, "LOCK_ANSWER_TIMEOUT", 0.6)
+    station, tasks = await _waiting_1911(fake, LOCK_1911, *([SECOND_1911] if both else []))
+    payload: dict[str, Any] = {"err": 1, "lock_cmd": 8}
+    notify: dict[str, Any] = {"cmd": 1918, "payload": payload}
+    (notify if named == "mChannel" else payload)[named] = 2 if named == "mChannel" else SECOND_1911
+    try:
+        station._lock_control.on_notify(notify, FrameCipher.GCM)
+        with pytest.raises(DeviceTimeoutError, match="no answer within"):
+            await tasks[LOCK_1911]
+        if both:
+            with pytest.raises(DeviceTimeoutError, match="the station got no answer"):
+                await tasks[SECOND_1911]
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"seq_num": 5000, "lock_cmd": 17},  # another command's sequence report
+        {"seq_num": 5000},
+        {"err": 2, "lock_cmd": 8},
+        {"err": 1, "lock_cmd": 17},
+    ],
+)
+async def test_a_1911_notify_of_another_command_neither_resends_nor_fails_it(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, payload: dict[str, int]
+) -> None:
+    monkeypatch.setattr(lock_control_module, "LOCK_ANSWER_TIMEOUT", 0.4)
+    lock = _fake_1911(answer=False)
+    station = await _hub(fake, _ble_lock(), lock)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: len(lock.received) == 1)
+        command = 1916 if "seq_num" in payload else 1918
+        station._lock_control.on_notify({"cmd": command, "payload": payload}, FrameCipher.GCM)
+        with pytest.raises(DeviceTimeoutError, match="no answer within"):
+            await locking
+    finally:
+        await station.async_close()
+    assert len(lock.received) == 1
+
+
+async def test_a_1911_sequence_report_after_the_answer_sends_no_second_command(
+    fake: FakeStation,
+) -> None:
+    lock = _fake_1911(report=False)
+    station = await _hub(fake, _ble_lock(), lock)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(
+            lambda: (
+                (reading := station.lock_state(LOCK_1911)) is not None
+                and reading.state is LockState.LOCKING
+            )
+        )
+        notify = {"cmd": 1916, "payload": {"seq_num": 5000, "lock_cmd": 8}}
+        station._lock_control.on_notify(notify, FrameCipher.GCM)
+        await asyncio.sleep(0.05)
+        assert len(lock.received) == 1
+        fake.send_param_dump()
+        assert await locking is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+async def test_a_waiting_1911_command_takes_no_other_forms_sequence_report(
+    fake: FakeStation, lock_1940: FakeLock
+) -> None:
+    ble_lock = _fake_1911(answer=False, channel=2)
+    lock_1940.seq_report = 70
+    fake.locks |= {1: lock_1940, 2: ble_lock}
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_lock(LOCK_1940), _ble_lock(channel=2)],
+        lock_cloud=_Cloud(lock_1940),
+    )
+    try:
+        await station.async_update()
+        waiting = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: len(ble_lock.received) == 1)
+        assert await station.async_lock(LOCK_1940) is LockState.LOCKED
+        waiting.cancel()
+    finally:
+        await station.async_close()
+    assert [seq for _, _, seq in lock_1940.received] == [int(NOW) + 1, 72]
+    assert len(ble_lock.received) == 1
+
+
+async def test_a_1911_owner_seals_under_its_own_user_id(fake: FakeStation) -> None:
+    """``member_type`` 2: the account's own id, whatever ``admin_user_id`` says."""
+    device = _ble_lock(
+        member_type=2,
+        raw={
+            "member": {
+                "admin_user_id": OWNER,
+                "member_type": 2,
+                "member_user_id": SYNTHETIC.account_id,
+            }
+        },
+    )
+    lock = _fake_1911(admin_user_id=SYNTHETIC.account_id)
+    station = await _hub(fake, device, lock)
+    try:
+        assert await station.async_lock(LOCK_1911) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+async def test_a_1911_lock_out_of_reach_after_a_sequence_refusal_is_a_timeout(
+    fake: FakeStation,
+) -> None:
+    """The station's word that the lock gave no answer wins over its earlier -151."""
+    lock = _fake_1911(answer=False)
+    lock.result_code = -151
+    station = await _hub(fake, _ble_lock(), lock)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        commands = station._lock_control._pending
+        await _until(lambda: LOCK_1911 in commands and commands[LOCK_1911].refused)
+        notify = {"cmd": 1918, "payload": {"err": 1, "lock_cmd": 8}}
+        station._lock_control.on_notify(notify, FrameCipher.GCM)
+        with pytest.raises(DeviceTimeoutError, match="the station got no answer"):
+            await locking
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("named", ["station", "other-forms-channel"])
+async def test_a_1911_notify_naming_no_bluetooth_lock_is_the_waiting_locks(
+    fake: FakeStation, lock_1940: FakeLock, named: str
+) -> None:
+    """Its ``dev_sn`` is the station's, or its channel that of a lock of another form."""
+    lock = _fake_1911(answer=False, channel=2)
+    fake.locks |= {1: lock_1940, 2: lock}
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_lock(LOCK_1940), _ble_lock(channel=2)],
+        lock_cloud=_Cloud(lock_1940),
+    )
+    payload: dict[str, Any] = {"err": 1, "lock_cmd": 8}
+    notify: dict[str, Any] = {"cmd": 1918, "payload": payload}
+    if named == "station":
+        payload["dev_sn"] = SYNTHETIC.station_sn
+    else:
+        notify["mChannel"] = 1
+    try:
+        await station.async_update()
+        locking = asyncio.create_task(station.async_lock(LOCK_1911))
+        await _until(lambda: len(lock.received) == 1)
+        station._lock_control.on_notify(notify, FrameCipher.GCM)
+        with pytest.raises(DeviceTimeoutError, match="the station got no answer"):
+            await locking
+    finally:
+        await station.async_close()
+
+
+async def test_a_1911_answer_is_logged_by_its_code(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    station = await _hub(fake, _ble_lock(), _fake_1911(answer_code=0x51, state_code=4))
+    with caplog.at_level("DEBUG", logger=lock_control_module.__name__):
+        try:
+            await station.async_lock(LOCK_1911)
+        finally:
+            await station.async_close()
+    assert "the lock answered already_locked (code 81)" in caplog.text
+    assert "notify 1911, lock_cmd 8" in caplog.text
+    for private in (LOCK_1911, SYNTHETIC.station_sn, OWNER):
+        assert private not in caplog.text
+
+
+async def test_a_1911_answer_reaches_its_lock_beside_a_device_without_a_channel(
+    fake: FakeStation,
+) -> None:
+    """The cloud gives a paired device no channel: "already locked", which no state report
+    follows, still ends the call."""
+    lock = _fake_1911(answer_code=0x51, state_code=4)
+    fake.locks[1] = lock
+    station = Station(
+        STATION,
+        _session(fake),
+        sub_devices=[_ble_lock(), _lock("T8160P2000000001", device_type=100, channel=None)],  # type: ignore[arg-type]
+        lock_cloud=_Cloud(),
+    )
+    try:
+        await station.async_update()
+        async with asyncio.timeout(5):
+            assert await station.async_lock(LOCK_1911) is LockState.LOCKED
+    finally:
+        await station.async_close()
+
+
+@pytest.mark.parametrize("command", [1911, 1916, 1918])
+async def test_a_1911_notifys_dev_sn_wins_over_its_channel_and_is_not_logged(
+    fake: FakeStation, caplog: pytest.LogCaptureFixture, command: int
+) -> None:
+    """Two locks wait: a serial decides against the channel, neither named decides nothing."""
+    station, tasks = await _waiting_1911(fake, LOCK_1911, SECOND_1911)
+    pending = station._lock_control._pending_1911
+    payload = {"err": 1, "lock_cmd": 8, "seq_num": 5000}
+    try:
+        first = station._lock_control._pending[LOCK_1911]
+        assert pending({"cmd": command, "mChannel": 2}, payload | {"dev_sn": LOCK_1911}) is first
+        assert pending({"cmd": command}, payload) is None
+        with caplog.at_level("DEBUG", logger=lock_control_module.__name__):
+            notify = {"cmd": command, "payload": payload | {"dev_sn": LOCK_1911}}
+            station._lock_control.on_notify(notify, FrameCipher.GCM)
+        assert f"notify {command}, lock_cmd 8" in caplog.text
+        assert LOCK_1911 not in caplog.text
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await station.async_close()
