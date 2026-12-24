@@ -3421,3 +3421,20 @@ async def test_a_socket_lost_during_a_pause_leads_to_a_new_login(
     await until(lambda: session.link_generation == 2 and session.connected)
     assert pauses[:2] == [4, 1]
     assert session._attempt.signaling is not client  # type: ignore[union-attr]
+
+
+async def test_the_first_of_two_causes_names_the_end_of_a_link(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The signaling socket fails after ICE did, before the session saw either."""
+    monkeypatch.setattr(session_mod, "LOSS_DELAY", 5.0)
+    session = make_session()
+    await session.start()
+    attempt = session._attempt
+    assert attempt is not None
+    attempt.lose(CommunicationError("RTC ICE connection closed"))
+    attempt.signaling._on_lost(SignalingError("socket"))  # type: ignore[misc]
+    await until(lambda: not session.connected)
+    link = session.stats().last_attempts[-1].link
+    assert link is not None
+    assert link.ended_by is LinkEnd.ICE

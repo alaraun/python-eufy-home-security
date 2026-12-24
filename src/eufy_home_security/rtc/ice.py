@@ -27,7 +27,7 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
@@ -70,6 +70,14 @@ def _type_word(kind: str) -> str:
     return word if word in CANDIDATE_TYPES else "other"
 
 
+def _type_words(pair: object) -> tuple[str, str] | None:
+    """An agent's ``pair`` (local, remote) as :func:`_type_word` says them; None for anything
+    that is no pair."""
+    if isinstance(pair, tuple) and len(pair) == len(("local", "remote")):
+        return _type_word(str(pair[0])), _type_word(str(pair[1]))
+    return None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class IceLinkCounts:
     """What an ICE connection counted since it connected; holds no address."""
@@ -104,7 +112,9 @@ def link_counts_of(agent: object) -> IceLinkCounts | None:
     except Exception as exc:  # an injected agent's: diagnostics end no link
         _LOGGER.debug("RTC ICE counts not read: %s", type(exc).__name__)
         return None
-    return counts if isinstance(counts, IceLinkCounts) else None
+    if not isinstance(counts, IceLinkCounts):
+        return None
+    return counts if counts.pair is None else replace(counts, pair=_type_words(counts.pair))
 
 
 def selected_pair_of(agent: object) -> tuple[str, str] | None:
@@ -113,10 +123,7 @@ def selected_pair_of(agent: object) -> tuple[str, str] | None:
     selected = getattr(agent, "selected_pair", None)
     if not callable(selected):
         return None
-    pair = selected()
-    if isinstance(pair, tuple) and len(pair) == len(("local", "remote")):
-        return _type_word(str(pair[0])), _type_word(str(pair[1]))
-    return None
+    return _type_words(selected())
 
 
 def require_aioice() -> Any:
@@ -205,7 +212,9 @@ class _LinkCounter:
             if not stats.consent_requests_sent:
                 self._answers_before[local, remote] = stats.responses_received
             sent += stats.consent_requests_sent
-            answered += stats.responses_received - self._answers_before.get((local, remote), 0)
+            answers = stats.responses_received - self._answers_before.get((local, remote), 0)
+            # A pair first read after its first consent check has no count from before it.
+            answered += min(answers, stats.consent_requests_sent)
             if stats.selected:
                 selected = True
                 pair = _type_word(local.type), _type_word(remote.type)

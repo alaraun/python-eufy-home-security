@@ -680,3 +680,40 @@ def test_an_agent_without_counts_or_with_failing_ones_has_none() -> None:
 def test_a_selected_pair_names_ice_types_only() -> None:
     agent = SimpleNamespace(selected_pair=lambda: ("host", "192.0.2.1"))
     assert selected_pair_of(agent) == ("host", "other")
+
+
+@needs_aioice
+async def test_the_close_takes_the_counts_once_more(aioice: Any) -> None:
+    client, _connection, pair = await scripted(aioice, candidate(aioice, "192.0.2.9", 1))
+    pair.consent_requests_sent, pair.responses_received = 1, 3
+    await client.close()
+    kept = counts_of(client)
+    assert (kept.checks_sent, kept.checks_answered, kept.consent_lost) == (1, 1, False)
+
+
+@needs_aioice
+async def test_a_pair_first_seen_after_its_first_check_counts_no_more_answers_than_checks(
+    aioice: Any,
+) -> None:
+    """The answers to the checks that chose the pair cannot be told from the others then."""
+    client, connection, first = await scripted(aioice, candidate(aioice, "192.0.2.9", 1))
+    connection.pairs.append(
+        aioice.ice.CandidatePairStats(
+            local_candidate=first.local_candidate,
+            remote_candidate=candidate(aioice, "203.0.113.9", 3478, "relay"),
+            consent_requests_sent=1,
+            responses_received=4,
+        )
+    )
+    counts = counts_of(client)
+    assert (counts.checks_sent, counts.checks_answered) == (1, 1)
+    await client.close()
+
+
+def test_the_pair_of_an_agents_counts_names_ice_types_only() -> None:
+    counts = IceLinkCounts(checks_sent=1, pair=("host", "192.0.2.1 5000"))
+    read = link_counts_of(SimpleNamespace(link_counts=lambda: counts))
+    assert read == IceLinkCounts(checks_sent=1, pair=("host", "other"))
+    odd = IceLinkCounts(checks_sent=1, pair=("host",))  # type: ignore[arg-type]
+    read = link_counts_of(SimpleNamespace(link_counts=lambda: odd))
+    assert read == IceLinkCounts(checks_sent=1)

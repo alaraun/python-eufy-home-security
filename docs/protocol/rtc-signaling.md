@@ -393,9 +393,10 @@ while it is up, then as it ended (None for a connect that did not get that far):
 
 - `up_s`: whole seconds the data channel was up.
 - `ended_by`, for `lost` only: `consent` (the station left the client's ICE consent checks
-  unanswered), `hung_up` (it ended the call over the signaling), `kcp` (it acknowledged a
-  KCP segment in none of its transmissions), `signaling` (the signaling socket failed) or
-  `ice` (another failure of the ICE connection or the channel, such as a lost socket).
+  unanswered), `hung_up` (the call was ended over the signaling: a hang-up, or a 480),
+  `kcp` (the station acknowledged a KCP segment in none of its transmissions), `signaling`
+  (the signaling socket failed) or `ice` (another failure of the ICE connection or the
+  channel, such as a lost socket).
 - `checks_sent`, `checks_answered`: the client's ICE consent checks and those answered.
   `aioice` sends one every 4 to 6 s and waits 0.5 s; a later answer or a refusal counts as
   none, and six in a row end the link. Data does not count as an answer.
@@ -408,13 +409,14 @@ while it is up, then as it ended (None for a connect that did not get that far):
   candidates: the client is connected to itself. An own address seen through a NAT is not
   recognised.
 
-A link that ended by `consent` reads as follows: with no answer and no packet, nothing came
-back from the station; with answers and a `since_answer_s` and `since_packet_s` of about
-30 s, the station answered and then went away; with packets up to the end and no answer, it
-sent data while the consent checks ended the link; with `own_address` true, it never was the
-station's link. The checks come from `aioice`'s public statistics
-(`IceTransport.link_counts`), read once a second; an injected ICE connection without that
-method leaves its numbers None. A DEBUG line gives the same numbers when a link ends.
+A link that ended by `consent` reads as follows: with no answer and no packet, nothing
+came back from the station; with answers and a `since_answer_s` and `since_packet_s` of
+about 30 s, the station answered and then went away; with packets up to the end and no
+answer, or none for the last 30 s, it sent data while the consent checks ended the link;
+with `own_address` true, it never was the station's link. The checks come from `aioice`'s
+public statistics (`IceTransport.link_counts`), read once a second; an injected ICE
+connection without that method leaves its numbers None. A DEBUG line gives the same
+numbers when a link ends.
 
 A 480 may have other causes than the login before the CALL. Which side sent a refusal is
 inferred from the 100 ([Sequence](#sequence) step 4). The CALL step logs the same answers of

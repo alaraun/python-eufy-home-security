@@ -241,7 +241,7 @@ class LinkEnd(StrEnum):
     CONSENT = "consent"
     """The station left the client's ICE consent checks unanswered."""
     HUNG_UP = "hung_up"
-    """The station ended the call over the signaling."""
+    """The call was ended over the signaling: a hang-up, or a 480."""
     KCP = "kcp"
     """The station acknowledged a KCP segment in none of its transmissions."""
     SIGNALING = "signaling"
