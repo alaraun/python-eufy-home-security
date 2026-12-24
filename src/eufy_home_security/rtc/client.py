@@ -166,8 +166,10 @@ class Call:
         return [code for code, _ in self.answers]
 
     def push(self, event: CallEvent) -> None:
-        """Queue ``event``, dropping the oldest when :data:`MAX_CALL_EVENTS` wait. One of
-        :data:`SETTLING_EVENTS` settles the call."""
+        """Queue ``event``, dropping the oldest when :data:`MAX_CALL_EVENTS` wait; nothing
+        once the call ended. One of :data:`SETTLING_EVENTS` settles the call."""
+        if self.ended:
+            return
         if self.events.full():
             self.events.get_nowait()
             self.dropped += 1
@@ -176,22 +178,34 @@ class Call:
             self._settle()
 
     def end(self) -> None:
-        """Mark the call ended."""
+        """End the call: what it queued can still be read (:meth:`next_event`), nothing is
+        added."""
         self.ended = True
+        self.events.shutdown()
         self._settle()
 
     def _settle(self) -> None:
         self.answered.set()
         self.settled.set()
 
+    async def next_event(self) -> CallEvent | None:
+        """The next event, waited for; None once the call ended and none is left."""
+        try:
+            return await self.events.get()
+        except asyncio.QueueShutDown:
+            return None
+
     async def wait_answer(self, timeout: float = ANSWER_TIMEOUT) -> Mapping[str, Any]:
         """The device's answer (the CALL 200 attachment). Raises
         :class:`~.exceptions.CallRefusedError` on an error code or a hang-up before it,
+        :class:`~.exceptions.SignalingError` when the call ends locally before it and
         :class:`~.exceptions.DeviceTimeoutError` after ``timeout``."""
         try:
             async with asyncio.timeout(timeout):
                 while True:
-                    event = await self.events.get()
+                    event = await self.next_event()
+                    if event is None:
+                        raise SignalingError("the RTC call ended before the device's answer")
                     if event.kind is CallEventKind.OFFER:
                         return event.payload
                     if event.kind is CallEventKind.REFUSED:
@@ -887,8 +901,8 @@ class SignalingClient:
 
     async def _send_tcp(self, call: Call, packet: bytes) -> None:
         """A fresh TCP connection to the server on a random TCP port, ``packet`` on it
-        (nothing when ``call`` was answered or ended meanwhile); its answers are handled like datagrams,
-        replies to them go out on the call's socket."""
+        (nothing when ``call`` was answered or ended meanwhile); its answers are handled
+        like datagrams, replies to them go out on the call's socket."""
         endpoint = self._private.get(call.uuid) or self._main
         self._close_tcp()
         port = self._rng.choice(self._tcp_ports)
@@ -943,9 +957,7 @@ class SignalingClient:
             if len(call.answers) < MAX_CALL_EVENTS:
                 after = asyncio.get_running_loop().time() - call.placed_at
                 call.answers.append((header.code, round(after * 1000)))
-        if kind is CallEventKind.HANGUP:
-            call.end()
-        elif kind is CallEventKind.INFO and not header.is_response:
+        if kind is CallEventKind.INFO and not header.is_response:
             # A private call's INFO is answered by echoing its attachment.
             echo = body if call.private else body.without_attachment()
             self._send(header.response(ResponseCode.OK), echo.encode(), endpoint=endpoint)
@@ -964,8 +976,9 @@ class SignalingClient:
         elif kind is CallEventKind.REFUSED:
             if call.answer is not None and header.code != ResponseCode.UNAVAILABLE:
                 return  # it refuses a late copy; the call itself was answered
-            call.end()
         call.push(CallEvent(kind, header, payload))
+        if kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
+            call.end()
 
     def send_info(self, call: Call, payload: Mapping[str, Any]) -> None:
         """INFO on ``call``: a candidate or an acknowledgement; the device's request id

@@ -135,11 +135,14 @@ def media_cipher(answer: CallAnswer, *, encrypted: bool) -> MediaCipher | None:
 
 async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent, log_name: str) -> None:
     """Feed the device's candidates to ICE (an INFO's answer fields are only noted:
-    :func:`~.session.note_info_fields`); a hang-up or error code closes the connection."""
+    :func:`~.session.note_info_fields`); the station's hang-up or error code closes the
+    connection. A call that ends locally leaves it as it is: the media needs no signaling."""
     seen = 0
     fields: set[str] = set()
-    while not (call.ended and call.events.empty()):
-        event = await call.events.get()
+    while (event := await call.next_event()) is not None:
+        if event.kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
+            await ice.close()
+            return
         if event.kind is not CallEventKind.INFO or event.header.is_response:
             continue  # a response repeats the client's own INFO
         note_info_fields(fields, event.payload, log_name=log_name, call="live call")
@@ -151,7 +154,6 @@ async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent, log_name:
             ice.add_remote_candidate(line)
         except ProtocolError as err:
             _LOGGER.debug("RTC media candidate ignored: %s", err)
-    await ice.close()
 
 
 async def open_media_call(

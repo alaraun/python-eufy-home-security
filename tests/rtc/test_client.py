@@ -12,7 +12,7 @@ import logging
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -30,6 +30,7 @@ from eufy_home_security.rtc.client import MAX_CALL_EVENTS, Call, CallEvent, Sign
 from eufy_home_security.rtc.codec import CallBody, CallKind, Header, MessageBody, MessageType
 from eufy_home_security.rtc.config import ServerInfo
 from eufy_home_security.rtc.sdp import SdpInfo
+from eufy_home_security.rtc.session import FileCandidates
 from eufy_home_security.rtc.signaling import CallEventKind
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import (
@@ -1352,3 +1353,79 @@ async def test_a_held_event_loop_makes_up_for_no_copy(
     time.sleep(0.4)  # noqa: ASYNC251 - holds the loop on purpose
     await asyncio.sleep(0.02)
     assert call.copies <= 3  # nine were due
+
+
+async def test_a_copy_that_finds_its_socket_gone_ends_the_copies_quietly(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
+) -> None:
+    """A private socket lost between two copies: no further copy and no unread task error."""
+    fake.ignore_calls = 1
+    unhandled: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        client = await logged_in(make_client)
+        call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+        await until(lambda: call.copies >= 2)
+        transport = client._private[call.uuid].transport
+        assert transport is not None
+        transport.abort()
+        await asyncio.sleep(0.1)
+        copies = call.copies
+        await asyncio.sleep(0.1)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert call.copies == copies
+    assert not call.settled.is_set()
+    assert unhandled == []
+
+
+# ── a call that ends locally ─────────────────────────────────────────────────
+
+
+def bare_call() -> Call:
+    return Call(CallKind.PRIV1, 0, "", 1, 1, True)
+
+
+def call_packet(kind: CallEventKind, code: int = 200) -> CallEvent:
+    header = Header(message_type=MessageType.CALL, packet_id=1, serial="", code=code)
+    return CallEvent(kind, header, {"n": 1})
+
+
+@pytest.mark.parametrize("ended", ["before", "meanwhile"])
+async def test_a_call_ended_locally_ends_the_wait_for_its_answer_at_once(ended: str) -> None:
+    call = bare_call()
+    if ended == "before":
+        call.end()
+    answer = asyncio.create_task(call.wait_answer(5))
+    await asyncio.sleep(0)
+    call.end()
+    async with asyncio.timeout(1):
+        with pytest.raises(SignalingError, match="ended before") as caught:
+            await answer
+    assert not isinstance(caught.value, CallRefusedError)
+
+
+async def test_what_arrived_before_the_local_end_is_read_first() -> None:
+    answered, refused = bare_call(), bare_call()
+    answered.push(call_packet(CallEventKind.OFFER))
+    refused.push(call_packet(CallEventKind.REFUSED, 486))
+    for call in (answered, refused):
+        call.end()
+        call.push(call_packet(CallEventKind.HANGUP))  # too late: not kept
+    assert await answered.wait_answer(1) == {"n": 1}
+    with pytest.raises(CallRefusedError) as caught:
+        await refused.wait_answer(1)
+    assert caught.value.code == 486
+    assert await answered.next_event() is None
+
+
+async def test_the_candidate_exchange_of_a_data_call_ends_with_its_local_end() -> None:
+    call, unused = bare_call(), cast("Any", None)
+    exchange = asyncio.create_task(FileCandidates().relay(unused, call, unused, "station"))
+    await asyncio.sleep(0)
+    call.end()
+    async with asyncio.timeout(1):
+        await exchange

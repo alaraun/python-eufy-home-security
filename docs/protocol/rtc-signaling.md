@@ -149,12 +149,12 @@ sequence ([Client](#client)).
    sent again until the device's 200, an error code or a hang-up, not until the 100: the
    same packet (uuid, packet id, counter, sub id) on the call's own socket, every 0.5 s
    while the CALL is younger than 2 s, then every second while younger than 15 s; for a
-   T8172, T8215, T8223 or T8224 station, once the 100 came, not before 4 s and then every
-   2 s **[app]** (`next_call_copy`). A HomeBase 3 was seen to leave a CALL unanswered after
-   the server's 100. Each copy can draw answers of its own; the client acknowledges every
-   200 and uses the first. The answer to a kind-5 call may carry `transport_caps` (an
-   integer) or `pbsdp`, base64 of a protobuf message whose field 3, sub-field 16 (a
-   varint) holds the same value **[app]** (see [Session](#session)).
+   T8172, T8215, T8223 or T8224 station (the app's own list), once the 100 came, not before
+   4 s and then every 2 s **[app]** (`next_call_copy`). A HomeBase 3 was seen to leave a
+   CALL unanswered after the server's 100 and to answer an unchanged copy of it. Each copy
+   can draw answers of its own; the client acknowledges every 200 and uses the first. The
+   answer to a kind-5 call may carry `transport_caps` (an integer) or `pbsdp`, base64 of a
+   protobuf message whose field 3, sub-field 16 (a varint) holds the same value **[app]** (see [Session](#session)).
 5. **INFO** carries ICE candidates both ways, with `request_id` first when the device's
    200 carried one (`info_payload`). On a kind-5 call the device trickles
    `{"file_candidate": "a=candidate:…", "file_candidate_num": n}` and sends each again
@@ -386,11 +386,13 @@ A CALL the device has not answered (200, an error code or a hang-up) within its 
 ends locally, and the client places a new one, with its own uuid, on the same login and
 server: no DISCOVER, no login, no server marked failed for it. It does so for the data
 call and the live call, with or without a 100, as the eufy app does **[app]**
-(`CallFailover.call`). The window is 20 s, or 10 s when a user action waits for the call.
-The client takes 10 s for a live view's calls (the live call and the data call placed
-beside it), which are placed only when somebody asks for a picture, and 20 s for a
-session's data call: the session keeps its link up in the background and does not know
-whether a command waits for it.
+(`CallFailover.call`). In the app the window is 20 s, and 10 s for a CALL during which the
+user acted **[app]**. The client takes 20 s for a session's data call: the session keeps
+its link up in the background and does not know whether a command waits for it. For every
+CALL of a live view (the live call and the data call placed beside it) it takes 10 s: a
+library choice, since somebody waits for the picture. A station that needs longer than the
+window to answer each CALL does not connect: every answer comes after its CALL was given
+up, and the connect or the open ends with `DeviceTimeoutError`.
 
 The 60 s answer timeout counts from the first CALL and is not extended by a new one: a
 silent station gets three CALLs per connect of a session, or six per call of a live view,
@@ -701,7 +703,11 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   client per station shared by its live calls (signed in as in [Session](#session)
   step 1), closed with the last stream. The live CALL takes the
   [server failover](#server-failover) over the servers the station's live calls learnt, and
-  one the station leaves unanswered for 10 s is [placed anew](#unanswered-call).
+  one the station leaves unanswered for 10 s is [placed anew](#unanswered-call). When
+  another open replaces the signaling client under an open that still waits for the station
+  (a lost socket, the reset after a 480), or logs it in again just as that open's next CALL
+  is due, the waiting open starts again on the new login: once, and within what is left of
+  its 60 s answer timeout. A second such change raises `SignalingError`.
   A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
   app hangs up every call of the login on a 480, ends the other open streams on that
   client with `CommunicationError` (no live stop, also for a stream that already failed

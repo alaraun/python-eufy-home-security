@@ -530,8 +530,8 @@ class FileCandidates:
         self, signaling: InfoSignaling, call: Call, ice: IceAgent, log_name: str
     ) -> None:
         """Feed the device's candidates to ICE (acknowledging each) and re-send the
-        client's own until acknowledged; returns once the call ended (a hang-up or an
-        error code)."""
+        client's own until acknowledged; returns once the call ended (a hang-up, an error
+        code or its local end)."""
         resends = 0
         while not call.ended:
             pending = len(self.acked) < len(self.lines)  # acked: own numbers only
@@ -542,13 +542,13 @@ class FileCandidates:
             )
             try:
                 async with asyncio.timeout(wait):
-                    event = await call.events.get()
+                    event = await call.next_event()
             except TimeoutError:
                 resends += 1
                 with contextlib.suppress(SignalingError, OSError):
                     self.send(signaling, call)
                 continue
-            if event.kind is not CallEventKind.INFO:
+            if event is None or event.kind is not CallEventKind.INFO:
                 continue
             if event.header.is_response:
                 self.take_response(event.header, event.payload)
@@ -1176,7 +1176,7 @@ class RtcSession:
 
         async def relay(exchange: Coroutine[Any, Any, None]) -> None:
             await exchange
-            # A hang-up or an error code ends the call (``call.ended``).
+            # The station's hang-up or 480; a local end comes after this task's cancel.
             attempt.lose(SignalingError("the station ended the RTC data call"))
 
         _call, _answer, channel = await connect_data_call(

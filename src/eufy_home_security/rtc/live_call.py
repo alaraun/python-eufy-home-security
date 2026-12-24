@@ -46,12 +46,18 @@ from ..devices.recipes import (
     open_live_stream_single,
 )
 from ..devices.rtc_routes import RtcCommandRoute
-from ..exceptions import CallRefusedError, CommunicationError, UnsupportedError
+from ..exceptions import (
+    CallRefusedError,
+    CommunicationError,
+    DeviceTimeoutError,
+    SignalingError,
+    UnsupportedError,
+)
 from ..p2p.messages import device_msg
 from ..p2p.session import CommandIdentity
 from ..p2p.xzyh import FrameType
 from ._tasks import cancel_and_reap, log_failure
-from .client import SignalingClient
+from .client import ANSWER_TIMEOUT, SignalingClient
 from .codec import ResponseCode
 from .config import RtcConfig, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
@@ -317,6 +323,10 @@ class RtcLiveOpener:
     dropped, the open after it signs in). With no stream on it and no open for
     :data:`RELOGIN_IDLE`, the client closes.
 
+    An open that still waits for its calls when another one replaces the client, or logs it
+    in again as the first one's next CALL is due, starts again once on the client the opener
+    then has, within the answer timeout it had left.
+
     A stream whose open or stop rides the data call (:attr:`LiveCommand.route`) holds the
     station's data call on the same client: the open places it first when none is up
     (its failure, a 480 included, fails the open as the live call's would), the streams
@@ -356,7 +366,8 @@ class RtcLiveOpener:
         self._stream_number: tuple[SignalingClient | None, int] = (None, 0)
         """The client the last stream number went out on, and that number."""
         self._log_name = redact_serial(config.station_sn)
-        # Somebody waits for every live open, so its CALLs get the shorter window.
+        # Library choice: somebody waits for every live open, so all its CALLs get the
+        # shorter window (the eufy app shortens one during which the user acted).
         self._failover = CallFailover(
             config.signaling_host, log_name=self._log_name, user_waits=True
         )
@@ -453,8 +464,28 @@ class RtcLiveOpener:
         encrypted: bool,
         sealed: bool,
         first_frame_timeout: float,
+        answer_by: float | None = None,
     ) -> RtcLiveStream:
-        client = await self._acquire()
+        """One open. When another open replaced the client or logs it in again before this
+        one's calls were up, it runs once more on the client the opener then has:
+        ``answer_by`` (the loop's clock), the end of the answer timeout that was running,
+        then bounds the wait for that client and every CALL."""
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout_at(answer_by):
+                client = await self._acquire()
+        except TimeoutError as exc:
+            if answer_by is None or isinstance(exc, CommunicationError):
+                raise  # the login's own
+            raise DeviceTimeoutError("the RTC live signaling did not log in in time") from exc
+        call_ends: float | None = None
+
+        def answer_timeout() -> float:
+            """What the CALL placed now may wait for its answer."""
+            nonlocal call_ends
+            call_ends = loop.time() + ANSWER_TIMEOUT if answer_by is None else answer_by
+            return max(0.0, call_ends - loop.time())
+
         released = False
         holds_data = False
         opened: list[RtcLiveStream] = []
@@ -475,7 +506,7 @@ class RtcLiveOpener:
             if RtcCommandRoute.DATA_CALL in (command.route, stop_command.route):
                 self._data_users += 1
                 holds_data = True
-                await self._data_call(client, sealed)
+                await self._data_call(client, sealed, answer_timeout)
             ice = self._ice_factory() if self._ice_factory else IceTransport()
             call = await open_media_call(
                 client,
@@ -486,6 +517,7 @@ class RtcLiveOpener:
                 content_iv=self._crypto.new_media_secret(CONTENT_IV_LEN),
                 encrypted=encrypted,
                 rng=self._rng,
+                answer_timeout=answer_timeout(),
             )
             stream = await start_live(
                 call,
@@ -496,13 +528,15 @@ class RtcLiveOpener:
                 heartbeat_interval=self._heartbeat,
                 on_closed=release,
                 skip_stop=lambda: self._closed or any(s.aborted for s in opened),
-                data_call=lambda: self._data_call(client, sealed),
+                data_call=lambda: self._data_call(client, sealed, answer_timeout),
                 data_call_up=lambda: self._data_up(client),
                 number=lambda command: self._number(command, client),
                 sealed=sealed,
                 on_stream=lambda stream: self._note_call(channel, stream),
             )
         except BaseException as exc:
+            # Before the release, which lets go of a client no other open uses.
+            again = answer_by is None and self._client_changed(client, exc)
             try:
                 if (
                     isinstance(exc, CallRefusedError)
@@ -513,10 +547,31 @@ class RtcLiveOpener:
                     await self._hang_up(client)
             finally:
                 release()
-            raise
-        opened.append(stream)
-        self._streams[stream] = client
-        return stream
+            if not again:
+                raise
+            _LOGGER.debug("%s: RTC live open starts again: %s", self._log_name, exc)
+        else:
+            opened.append(stream)
+            self._streams[stream] = client
+            return stream
+        return await self._open(
+            channel,
+            open_command=open_command,
+            stop_command=stop_command,
+            encrypted=encrypted,
+            sealed=sealed,
+            first_frame_timeout=first_frame_timeout,
+            answer_by=loop.time() + ANSWER_TIMEOUT if call_ends is None else call_ends,
+        )
+
+    def _client_changed(self, client: SignalingClient, exc: BaseException) -> bool:
+        """Whether ``exc`` ended an open because another one closed ``client`` or is
+        logging it in again; the station's refusal never is."""
+        return (
+            isinstance(exc, SignalingError)
+            and not isinstance(exc, CallRefusedError)
+            and (client is not self._client or self._relogin)
+        )
 
     def _note_call(self, channel: int, stream: RtcLiveStream) -> None:
         self._last_call = (channel, stream.receive_stats)
@@ -531,15 +586,17 @@ class RtcLiveOpener:
         self._stream_number = (client, number)
         return replace(command, flag=number)
 
-    async def _data_call(self, client: SignalingClient, sealed: bool) -> DataCall:
+    async def _data_call(
+        self, client: SignalingClient, sealed: bool, answer_timeout: Callable[[], float]
+    ) -> DataCall:
         """The station's data call on ``client``: the one up, else a new one (placed
         once, sealing commands when ``sealed``; a call that ended or sits on another
-        client is hung up first). Raises what :func:`~.data_call.open_data_call` raises,
-        and :class:`~..exceptions.CommunicationError` once ``client`` is not the
-        opener's or :meth:`close` ran (the data call up is then left as it is)."""
+        client is hung up first), its answer waited for ``answer_timeout()``. Raises what :func:`~.data_call.open_data_call` raises,
+        and :class:`~..exceptions.SignalingError` once ``client`` is not the opener's or
+        :meth:`close` ran (the data call up is then left as it is)."""
         async with self._data_lock:
             if self._closed or client is not self._client:
-                raise CommunicationError("the RTC live signaling client is gone")
+                raise SignalingError("the RTC live signaling client is gone")
             data = self._data_up(client)
             if data is not None:
                 return data
@@ -558,6 +615,7 @@ class RtcLiveOpener:
                 ),
                 sealed=sealed,
                 rng=self._rng,
+                answer_timeout=answer_timeout(),
                 log_name=self._log_name,
             )
             if self._is_closed() or self._data_users == 0:  # nothing holds it any more

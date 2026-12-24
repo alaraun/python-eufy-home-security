@@ -2786,3 +2786,24 @@ async def test_closing_between_two_copies_leaves_nothing_running(
     assert len(fake.of_type(MessageType.CALL)) == sent
     assert ended_locally(fake)
     assert own_tasks(fake) == set()
+
+
+async def test_a_refused_second_call_is_followed_a_window_after_it_not_after_the_first(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CALL placed anew for a silent station is refused with 486: the next connect waits
+    out that CALL's window."""
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 0.01)
+    monkeypatch.setattr(session_mod, "CALL_WINDOW", 0.4)
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.4)
+    session = make_session()
+    await session.start()
+    fake.received.clear()
+    fake.call_reply = "trying"
+    fake.hang_up()
+    await until(lambda: _calls(fake) == 1)
+    fake.call_reply = "busy"
+    await until(lambda: _calls(fake) >= 3, timeout=5)
+    first, second, third = fake.placed_calls()[:3]
+    assert second.at - first.at >= 0.38
+    assert third.at - second.at >= 0.38
