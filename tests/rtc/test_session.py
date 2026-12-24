@@ -32,7 +32,7 @@ from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
-from eufy_home_security.rtc.codec import MessageType
+from eufy_home_security.rtc.codec import Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, QuickLogin, ServerInfo
 from eufy_home_security.rtc.data_channel import DataMsgType
 from eufy_home_security.rtc.ice import IceAgent, IceTransport, require_aioice
@@ -645,9 +645,55 @@ async def test_the_device_candidate_reaches_ice_once(
     assert pipes[0].remote_candidates == [DEVICE_CANDIDATE]
 
 
-async def test_unacknowledged_candidates_are_sent_again_until_acked(
+async def test_the_stations_200_that_repeats_a_candidate_is_its_acknowledgement_only(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
+    """The client's own candidate never becomes a remote one (ICE would connect the client
+    to itself), and the station's candidate of the same number still counts."""
+    pipe = fake.ice_factory()
+    pipe.lines = [f"candidate:{n} 1 udp 1 127.0.0.1 {n} typ srflx" for n in (1, 2)]
+    session = make_session(ice_factory=lambda: pipe)
+    await session.start()
+    assert session._attempt is not None
+    exchange = session._attempt.exchange
+    await until(lambda: 0 in fake.device_acks and len(fake.client_candidates) >= 2)
+    second = "a=candidate:9 1 udp 1 127.0.0.1 9 typ host"
+    fake.send_candidate(1, second)
+    await until(lambda: 1 in fake.device_acks)
+    assert pipe.remote_candidates == [DEVICE_CANDIDATE, second]
+    assert exchange.remote_types == {"host": 2}
+    assert exchange.acked == {0, 1}
+
+
+async def test_only_a_200_that_repeats_the_candidate_acknowledges_it(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    """Neither the 200 to the client's own ``file_candidate_ack`` (it carries the number of
+    a station candidate) nor a response with another code counts."""
+    fake.ack_candidates = False
+    session = make_session()
+    await session.start()
+    assert session._attempt is not None
+    exchange = session._attempt.exchange
+    await until(lambda: 0 in fake.device_acks)  # the client's ack, answered with its echo
+    header = Header(message_type=MessageType.INFO, packet_id=1, serial="", is_response=True)
+    own = {"file_candidate": exchange.lines[0], "file_candidate_num": 0}
+    for code in (0, 404):
+        exchange.take_response(dataclasses.replace(header, code=code), own)
+    for number in (-1, len(exchange.lines), False, "0", None):
+        exchange.take_response(
+            dataclasses.replace(header, code=200), {**own, "file_candidate_num": number}
+        )
+    await until(lambda: len(fake.client_candidates) >= 3)
+    assert exchange.acked == set()
+
+
+@pytest.mark.parametrize("echo", [True, False])
+async def test_unacknowledged_candidates_are_sent_again_until_acked(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], echo: bool
+) -> None:
+    """The acknowledgement is the 200 that repeats the candidate or an INFO of its own."""
+    fake.echo_infos = echo
     fake.ack_candidates = False
     session = make_session()
     await session.start()

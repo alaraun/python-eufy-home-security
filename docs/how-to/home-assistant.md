@@ -5155,6 +5155,5 @@ app does), how the newest CALL answer carried `crypto_key` and `crypto_iv`
 value, `differs`; a non-empty one is the call's key or IV), which answer fields a device
 INFO on that call carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names
 only; these three stay when a later CALL gets no answer) and
-`commands_returned_unopened` (acknowledgements that were a sealed command handed back
-unopened: the station does not take the client's command key); no address, serial,
-contact id or key. Dump it as it is.
+`commands_returned_unopened` (acknowledgements that were a sealed command as it was sent:
+no station acted on it); no address, serial, contact id or key. Dump it as it is.

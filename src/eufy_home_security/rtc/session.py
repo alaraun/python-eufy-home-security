@@ -59,7 +59,7 @@ from ..exceptions import (
 )
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
-from .codec import CallKind, ResponseCode
+from .codec import CallKind, Header, ResponseCode
 from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_channel import KcpDataChannel
@@ -395,9 +395,9 @@ class InfoSignaling(Protocol):
 @dataclass(eq=False)
 class FileCandidates:
     """The candidate exchange of a data call (kind 5): the client's own candidates go
-    out as ``file_candidate`` INFOs, sent again until the device acknowledges each; the
-    device's are acknowledged and handed to ICE (at most :data:`MAX_DEVICE_CANDIDATES`
-    distinct numbers)."""
+    out as ``file_candidate`` INFOs, sent again until the device acknowledges each (with a
+    200 that repeats it, or an INFO ``file_candidate_ack``); the device's are acknowledged
+    and handed to ICE (at most :data:`MAX_DEVICE_CANDIDATES` distinct numbers)."""
 
     lines: list[str] = field(default_factory=list)
     """The client's own candidates, numbered by position."""
@@ -437,8 +437,29 @@ class FileCandidates:
                 with contextlib.suppress(SignalingError, OSError):
                     self.send(signaling, call)
                 continue
-            if event.kind is CallEventKind.INFO:
+            if event.kind is not CallEventKind.INFO:
+                continue
+            if event.header.is_response:
+                self.take_response(event.header, event.payload)
+            else:
                 self.take(signaling, call, ice, event.payload, log_name)
+
+    def take_response(self, header: Header, payload: Mapping[str, Any]) -> None:
+        """The device's response to an INFO of the client. It repeats that INFO: a 200 with
+        an own candidate's number acknowledges it, and nothing in it is the device's (its
+        ``file_candidate`` as a remote one would let ICE connect the client to itself)."""
+        if header.code == ResponseCode.OK:
+            self._acknowledge(payload.get("file_candidate_num"))
+
+    def _acknowledge(self, number: object) -> None:
+        """Note the device's acknowledgement of own candidate ``number``; any other value
+        is ignored."""
+        if (
+            isinstance(number, int)
+            and not isinstance(number, bool)
+            and 0 <= number < len(self.lines)
+        ):
+            self.acked.add(number)
 
     def take(
         self,
@@ -448,14 +469,13 @@ class FileCandidates:
         payload: Mapping[str, Any],
         log_name: str,
     ) -> None:
-        """One INFO of the device: an acknowledgement of an own candidate, or a
+        """One INFO request of the device: an acknowledgement of an own candidate, or a
         candidate of its own. The answer fields it carries are only noted
         (:attr:`info_fields`, :func:`note_info_fields`): the call keeps its answer's key."""
         note_info_fields(self.info_fields, payload, log_name=log_name, call="data call")
         ack = payload.get("file_candidate_ack")
         if isinstance(ack, int) and not isinstance(ack, bool):
-            if 0 <= ack < len(self.lines):
-                self.acked.add(ack)
+            self._acknowledge(ack)
             return
         line = payload.get("file_candidate")
         number = payload.get("file_candidate_num")

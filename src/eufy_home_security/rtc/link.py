@@ -174,8 +174,8 @@ class RtcLink:
 
     def stats(self) -> LinkStats:
         """The RTC session's connect record plus ``commands_returned_unopened``
-        (acknowledgements that were a sealed command's own body: the station did not open
-        it, most likely a wrong command key); the P2P counters stay at their defaults."""
+        (acknowledgements that were a sealed command's own body: the command came back as
+        it was sent, no station acted on it); the P2P counters stay at their defaults."""
         record = dataclasses.asdict(self._rtc.stats())
         record["commands_returned_unopened"] = self._returned_unopened
         return LinkStats(rtc=record)
@@ -403,7 +403,7 @@ class RtcLink:
         self._returned_unopened += 1
         if self._throttle.should_log("returned unopened"):
             _LOGGER.debug(
-                "%s: the station returned a command unopened (wrong command key?)",
+                "%s: a sealed command came back unopened (returned as it was sent)",
                 self._log_name,
             )
 
