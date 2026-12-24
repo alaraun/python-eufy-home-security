@@ -5,14 +5,14 @@ commands go on the data channel of a private data call (kind 5, ``priv1``) to th
 rather than on the camera's live call (:mod:`..devices.rtc_routes` decides which).
 :func:`open_data_call` places that CALL on the station's logged-in signaling client
 (channel 0, the station) through the station's server failover, reads the device's answer
-(its ``sdp_info``: ICE credentials, content key, data-channel framing), exchanges the
+(its ``sdp_info``: ICE credentials, data-channel framing), exchanges the
 ``file_candidate`` INFOs (:class:`~.session.FileCandidates`), runs ICE as the controlled
 side and the KCP data channel over it (:class:`~.data_channel.KcpDataChannel`; the client
 offers KCP only), as :class:`~.session.RtcSession` does for a station reached over WebRTC
 only.
 
 :meth:`DataCall.request` sends one command as a COMMAND message: an XZYH frame whose
-subheader is ``01 00 <channel> 00 <flag> 00``, sealed under the answer's call key
+subheader is ``01 00 <channel> 00 <flag> 00``, sealed under the call's key
 (:attr:`~.session.CallAnswer.call_key`) where the station seals commands
 (:class:`~.command.CommandCipher`, :func:`~..devices.rtc_routes.seals_commands`; a command
 without a body goes clear), and waits for the station's acknowledgement on the COMMAND

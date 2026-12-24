@@ -39,13 +39,16 @@ from eufy_home_security.testing.rtc_media import (
 
 CHANNEL = 3
 """The camera's channel of the calls placed here."""
+KEY, IV = MEDIA_KEY.decode(), MEDIA_IV.decode()
+"""The client's own key and IV on the calls placed here, which the device seals under."""
+#: An answer that repeats the client's key and IV.
 DEVICE = SdpInfo(
     audio_ssrc=1,
     video_ssrc=2,
     ice_ufrag="devu",
     ice_pwd="devicepassword012345678",
-    content_key=MEDIA_KEY.decode(),
-    content_iv=MEDIA_IV.decode(),
+    content_key=KEY,
+    content_iv=IV,
 )
 
 
@@ -130,8 +133,8 @@ async def open_call(signaling: StubSignaling, ice: DeviceIce, **kwargs: Any) -> 
         CallFailover("127.0.0.1", log_name=kwargs.pop("log_name", "station")),
         channel=CHANNEL,
         ice=ice,
-        content_key="C" * 16,
-        content_iv="V" * 12,
+        content_key=kwargs.pop("content_key", KEY),
+        content_iv=kwargs.pop("content_iv", IV),
         encrypted=kwargs.pop("encrypted", True),
         **kwargs,
     )
@@ -150,7 +153,7 @@ async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
         kind, channel, info = signaling.placed[0]
         assert (kind, channel) == (CallKind.PRIV_MEDIA, 3)
         assert info is not None
-        assert (info.content_key, info.content_iv, info.data_channel) == ("C" * 16, "V" * 12, False)
+        assert (info.content_key, info.content_iv, info.data_channel) == (KEY, IV, False)
         assert client.credentials == (info.ice_ufrag, info.ice_pwd)
         assert signaling.infos == [{"candidate": line} for line in client.lines]
         live = call.stream(trailer_channel=CHANNEL, stop=stop)
@@ -216,7 +219,7 @@ async def test_a_clear_call_needs_no_key() -> None:
     assert signaling.hangups == 1
 
 
-#: An answer whose ``sdp_info`` key and IV differ from the media key and IV the device uses.
+#: An answer whose ``sdp_info`` key and IV are neither the client's nor the ones in use.
 OTHER_SDP = SdpInfo(
     audio_ssrc=1,
     video_ssrc=2,
@@ -228,30 +231,27 @@ OTHER_SDP = SdpInfo(
 
 
 @pytest.mark.parametrize(
-    ("info", "extra"),
+    ("own", "info", "extra"),
     [
-        (OTHER_SDP, {"crypto_key": MEDIA_KEY.decode(), "crypto_iv": MEDIA_IV.decode()}),
-        (
-            dataclasses.replace(OTHER_SDP, content_iv=DEVICE.content_iv),
-            {"crypto_key": MEDIA_KEY.decode()},
-        ),
-        (
-            dataclasses.replace(OTHER_SDP, content_key=DEVICE.content_key),
-            {"crypto_iv": MEDIA_IV.decode()},
-        ),
-        (DEVICE, {"crypto_key": "", "crypto_iv": ""}),
+        ((KEY, IV), OTHER_SDP, {}),
+        ((KEY, IV), dataclasses.replace(OTHER_SDP, content_key="short", content_iv="iv"), {}),
+        ((KEY, IV), OTHER_SDP, {"crypto_key": "", "crypto_iv": ""}),
+        (("C" * 16, "V" * 12), OTHER_SDP, {"crypto_key": KEY, "crypto_iv": IV}),
+        (("C" * 16, IV), OTHER_SDP, {"crypto_key": KEY}),
+        ((KEY, "V" * 12), OTHER_SDP, {"crypto_iv": IV}),
     ],
-    ids=["both", "key-only", "iv-only", "empty"],
+    ids=["own", "own-over-a-short-one", "empty", "both", "key-only", "iv-only"],
 )
-async def test_the_frames_open_under_the_answers_crypto_key_and_iv(
-    info: SdpInfo, extra: dict[str, Any]
+async def test_the_frames_open_under_the_clients_own_key_or_the_answers_crypto_key(
+    own: tuple[str, str], info: SdpInfo, extra: dict[str, Any]
 ) -> None:
-    """The in-frame cipher takes a non-empty ``crypto_key`` / ``crypto_iv`` of the answer,
-    each on its own, over the ``sdp_info``'s."""
+    """The in-frame cipher takes the key and IV of the client's CALL, a non-empty
+    ``crypto_key`` / ``crypto_iv`` of the answer over them, each on its own; the answer's
+    ``sdp_info`` key and IV are not used, nor checked."""
     signaling = StubSignaling(offer(info, **extra))
     client, device = pair()
     async with asyncio.timeout(5):
-        call = await open_call(signaling, client)
+        call = await open_call(signaling, client, content_key=own[0], content_iv=own[1])
         live = call.stream(trailer_channel=CHANNEL)
         nals = keyframe(VideoCodec.HEVC)
         for datagram in FakeRtcMediaSender(VideoCodec.HEVC, trailer_channel=CHANNEL).access_unit(
@@ -282,7 +282,6 @@ def info(payload: Mapping[str, Any]) -> CallEvent:
     return event(CallEventKind.INFO, payload)
 
 
-KEY, IV = MEDIA_KEY.decode(), MEDIA_IV.decode()
 OTHER_KEY, OTHER_IV = OTHER_SDP.content_key, OTHER_SDP.content_iv
 
 
@@ -299,8 +298,8 @@ OTHER_KEY, OTHER_IV = OTHER_SDP.content_key, OTHER_SDP.content_iv
 )
 async def test_a_device_info_never_changes_the_calls_key(infos: list[dict[str, Any]]) -> None:
     """A device INFO's ``crypto_key`` / ``crypto_iv`` before the call connects leave the
-    answer's key and IV in place (the call takes its key with the answer, as the eufy app
-    does): the frames open under the answer's key."""
+    call's key and IV in place (the call takes them with the answer, as the eufy app does):
+    the frames open under the client's own."""
     signaling = StubSignaling(offer(DEVICE), *(info(p) for p in infos))
     client, device = slow_pair()
     async with asyncio.timeout(5):
@@ -420,7 +419,7 @@ async def test_a_key_under_16_or_an_iv_under_8_bytes_fails_the_call_before_ice(
     extra: dict[str, Any],
 ) -> None:
     """A call key or IV the in-frame cipher cannot take fails the call before ICE gathers;
-    the fitting ``sdp_info`` key is not used instead."""
+    the client's own fitting key is not used instead."""
     signaling = StubSignaling(offer(DEVICE, **extra))
     client, _device = pair()
     with pytest.raises(ProtocolError, match="media key"):
@@ -486,23 +485,6 @@ async def test_an_answer_without_sdp_info_is_a_protocol_error() -> None:
     with pytest.raises(ProtocolError, match="sdp_info"):
         await open_call(signaling, client)
     assert signaling.hangups == 1
-
-
-async def test_a_media_key_of_another_size_is_a_protocol_error() -> None:
-    bad = SdpInfo(
-        audio_ssrc=1,
-        video_ssrc=2,
-        ice_ufrag="devu",
-        ice_pwd="devicepassword012345678",
-        content_key="short",
-        content_iv="iv",
-    )
-    signaling = StubSignaling(offer(bad))
-    client, _device = pair()
-    with pytest.raises(ProtocolError, match="media key"):
-        await open_call(signaling, client)
-    assert signaling.hangups == 1
-    assert client.closed
 
 
 async def test_ice_that_does_not_connect_is_a_timeout() -> None:

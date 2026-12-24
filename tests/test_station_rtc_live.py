@@ -81,8 +81,8 @@ DEVICE_INFO = SdpInfo(
     video_ssrc=0x05060708,
     ice_ufrag="dev01",
     ice_pwd="devpassword0123456789ab",
-    content_key=MEDIA_KEY.decode(),
-    content_iv=MEDIA_IV.decode(),
+    content_key="s" * 16,
+    content_iv="t" * 12,
 )
 
 
@@ -207,7 +207,8 @@ async def test_the_stations_stats_carry_the_last_live_calls_receive_counts(
     assert record["groups"]["pt99 ssrc#1"]["nal_headers"] > 0
     text = json.dumps(record)
     secrets = (SYNTHETIC.station_sn, DOORBELL.device_sn, SYNTHETIC.did, SYNTHETIC.account_id)
-    for value in (*secrets, MEDIA_KEY.decode(), str(VIDEO_SSRC)):
+    assert server.call_info is not None
+    for value in (*secrets, server.call_info.content_key, str(VIDEO_SSRC)):
         assert value not in text
     device.open_code = -106
     with pytest.raises(CommandRejectedError):
@@ -1407,14 +1408,16 @@ async def test_a_t8223_takes_the_answers_crypto_key_on_both_calls(
     open_route: RtcCommandRoute,
     sealed: bool,
 ) -> None:
-    """Both answers carry a ``crypto_key`` and ``crypto_iv`` other than their ``sdp_info``
-    secrets, which the device does not use: the data call and the live call seal under the
-    ``crypto_key``, the video opens under it and the ``crypto_iv``."""
+    """Both answers carry a ``crypto_key`` and ``crypto_iv`` other than the client's own
+    and their ``sdp_info`` secrets, which the device does not use: the data call and the
+    live call seal under the ``crypto_key``, the video opens under it and the
+    ``crypto_iv``."""
     device.routes = {1000: open_route, 1004: DATA}
     device.sealed = sealed
-    other = dataclasses.replace(DEVICE_INFO, content_key="s" * 16, content_iv="t" * 12)
     fake = await FakeRtcServer(
-        device_info=other,
+        device_info=DEVICE_INFO,
+        echo_key=False,
+        echo_iv=False,
         live_device=device,
         data_device=device,
         crypto_key=MEDIA_KEY.decode(),

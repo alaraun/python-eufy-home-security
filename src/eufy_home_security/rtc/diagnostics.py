@@ -15,7 +15,7 @@
 5. **data channel**: for ``seconds``, every message the station sends unasked: its link type
    and header length, and for an XZYH frame its type, length, subheader and channel; the
    time to the first frame naming the guard-mode parameter (1224), clear or sealed (opened
-   with the answer's call key, its contents never kept), and how many sealed frames
+   with the call's key, its contents never kept), and how many sealed frames
    opened;
 6. with ``probe_kinds``, after the session closed: a fresh login and one CALL of kinds 1,
    3 and 4 each, their answer codes only.
@@ -289,10 +289,10 @@ class DataChannelReport:
     guard_mode_at: float | None = None
     """Seconds after the watch began to the first frame naming the guard-mode parameter
     (1224): by its type (in the clear header, also of a sealed frame that did not open), or
-    in a clear body or one opened with the answer's call key; None when none came
+    in a clear body or one opened with the call's key; None when none came
     (unknown, not absent, when :attr:`sealed_unread` is not 0)."""
     sealed_opened: int = 0
-    """Sealed frames (subheader version 10) that opened with the answer's call key."""
+    """Sealed frames (subheader version 10) that opened with the call's key."""
     sealed_unread: int = 0
     ended: str | None = None
     """What ended the link during the watch (its error class), None when it held."""
@@ -853,7 +853,7 @@ def _frame_time(began: float, now: float) -> float:
 
 
 def _notify_key(answer: CallAnswer | None) -> bytes | None:
-    """The key a sealed notification is opened with: the answer's call key."""
+    """The key a sealed notification is opened with: the call's."""
     if answer is None:
         return None
     try:
@@ -1059,7 +1059,7 @@ def _call_report(run: _Run) -> CallReport:
         run.secrets["turn"] = dict(turn)
     pbsdp = answer.get("pbsdp")
     reading = read_pbsdp(pbsdp)  # the field listing only; the caps are the session's
-    parsed = _parsed(answer)
+    parsed = _parsed(call, answer)
     caps = parsed.transport_caps if parsed is not None else None
     source = "none"
     if parsed is not None and parsed.pbsdp:
@@ -1089,10 +1089,12 @@ def _call_report(run: _Run) -> CallReport:
     )
 
 
-def _parsed(answer: Mapping[str, Any]) -> CallAnswer | None:
-    """The answer as the session reads it; None when it does not parse."""
+def _parsed(call: Call, answer: Mapping[str, Any]) -> CallAnswer | None:
+    """The answer to ``call`` as the session reads it; None when it does not parse."""
+    if call.offer is None:  # not a private call
+        return None
     try:
-        return CallAnswer.parse(answer)
+        return CallAnswer.parse(answer, offer=call.offer)
     except ProtocolError:
         return None
 

@@ -4,7 +4,6 @@ client and the fake device end."""
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import gc
 import logging
 import struct
@@ -32,7 +31,7 @@ from eufy_home_security.rtc.signaling import CallEventKind
 from eufy_home_security.testing.rtc_media import FakeLiveDevice
 
 from .test__tasks import converts_its_cancel
-from .test_media_call import DEVICE, OTHER_SDP, StubSignaling, event, offer, pair
+from .test_media_call import DEVICE, IV, KEY, OTHER_SDP, StubSignaling, event, offer, pair
 
 STOP = (1004, struct.pack("<I", 3))
 
@@ -47,8 +46,8 @@ async def open_call(signaling: StubSignaling, ice: Any, **kwargs: Any) -> DataCa
         signaling,
         CallFailover("127.0.0.1", log_name="station"),
         ice=ice,
-        content_key="C" * 16,
-        content_iv="V" * 12,
+        content_key=kwargs.pop("content_key", KEY),
+        content_iv=IV,
         kcp_type=kwargs.pop("kcp_type", 1),
         **kwargs,
     )
@@ -84,15 +83,22 @@ async def test_the_data_call_is_a_private_kind_5_call_to_the_station() -> None:
     assert not call.usable
 
 
-async def test_the_commands_are_sealed_under_the_answers_crypto_key() -> None:
-    """The station opens commands under the answer's ``crypto_key`` only (its ``sdp_info``
-    carries another key): the data call seals under the ``crypto_key``."""
-    device = FakeLiveDevice(routes={1004: RtcCommandRoute.DATA_CALL})
-    signaling = StubSignaling(offer(OTHER_SDP, crypto_key=device.key.decode()))
+@pytest.mark.parametrize(
+    ("own", "extra"),
+    [(KEY, {}), ("C" * 16, {"crypto_key": KEY})],
+    ids=["own", "crypto-key"],
+)
+async def test_the_commands_are_sealed_under_the_clients_own_key_or_the_crypto_key(
+    own: str, extra: dict[str, str]
+) -> None:
+    """The device opens commands under one key, the client's own or the answer's
+    ``crypto_key``; the answer's ``sdp_info`` carries another one, which is not used."""
+    device = FakeLiveDevice(routes={1004: RtcCommandRoute.DATA_CALL}, key=KEY.encode())
+    signaling = StubSignaling(offer(OTHER_SDP, **extra))
     client, end = pair()
     try:
         async with asyncio.timeout(5):
-            call = await open_call(signaling, client)
+            call = await open_call(signaling, client, content_key=own)
             device.attach_data(end, prefixed=OTHER_SDP.data_channel)
             await call.request(*STOP, channel=3, timeout=2)
             await call.close()
@@ -119,11 +125,11 @@ async def test_an_empty_call_key_refuses_only_a_sealed_command(sealed: bool) -> 
     app; a sealed command is refused with ``ProtocolError`` before anything is sent or
     awaited, a station that takes commands clear (a T8025) is served."""
     device = FakeLiveDevice(sealed=sealed)
-    signaling = StubSignaling(offer(dataclasses.replace(DEVICE, content_key="\x00" * 16)))
+    signaling = StubSignaling(offer())
     client, end = pair()
     try:
         async with asyncio.timeout(5):
-            call = await open_call(signaling, client, sealed=sealed)
+            call = await open_call(signaling, client, sealed=sealed, content_key="\x00" * 16)
             device.attach_data(end, prefixed=DEVICE.data_channel)
             if sealed:
                 with pytest.raises(ProtocolError, match="call key is empty"):

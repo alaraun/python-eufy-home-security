@@ -112,6 +112,8 @@ class Call:
     sub_id: int
     request_id: int
     private: bool
+    offer: SdpInfo | None = field(default=None, repr=False)
+    """The client's own ``sdp_info`` of a private CALL; None on any other."""
     events: asyncio.Queue[CallEvent] = field(default_factory=lambda: asyncio.Queue(MAX_CALL_EVENTS))
     turn: Mapping[str, Any] | None = None
     """The TURN relay of the CALL 100 or 200 (``turn_addr``, ``turn_port``, ...)."""
@@ -745,6 +747,7 @@ class SignalingClient:
             sub_id=self._call_counter,
             request_id=header.request_id,
             private=private,
+            offer=sdp_info if private else None,
         )
         endpoint = None
         if private:

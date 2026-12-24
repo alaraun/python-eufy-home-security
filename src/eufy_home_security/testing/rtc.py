@@ -4,16 +4,16 @@
 station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401 challenge
 carrying the public half of an RSA-1024 key made for the test process, the key exchange and
 the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then the device's 200
-(a synthetic ``sdp_info``, optional ``request_id``, ``transport_caps``, ``crypto_key`` and
-``crypto_iv``), after which it trickles the device's ``file_candidate`` INFOs until the
-client acknowledges them and acknowledges the client's. Its crypto is the real one, so every
-attachment the client sends is decrypted and recorded (:attr:`received`);
-:meth:`~FakeRtcServer.open_call_ports` names the private CALLs whose client socket is still
-open (a private call ends with no HANGUP). It takes the client's CALL, INFO, ACK, HANGUP and
-MESSAGE answer only with the header fields a station expects (a private CALL's mode, INFO
-sub_id 1, an ACK's or HANGUP's sub_id that of its CALL, a MESSAGE answer from the socket the
-request reached); any other form is recorded in :attr:`~FakeRtcServer.refused` and not acted
-on.
+(a synthetic ``sdp_info`` that repeats the client's content key and IV, optional
+``request_id``, ``transport_caps``, ``crypto_key`` and ``crypto_iv``), after which it
+trickles the device's ``file_candidate`` INFOs until the client acknowledges them and
+acknowledges the client's. Its crypto is the real one, so every attachment the client sends
+is decrypted and recorded (:attr:`received`); :meth:`~FakeRtcServer.open_call_ports` names
+the private CALLs whose client socket is still open (a private call ends with no HANGUP). It
+takes the client's CALL, INFO, ACK, HANGUP and MESSAGE answer only with the header fields a
+station expects (a private CALL's mode, INFO sub_id 1, an ACK's or HANGUP's sub_id that of
+its CALL, a MESSAGE answer from the socket the request reached); any other form is recorded
+in :attr:`~FakeRtcServer.refused` and not acted on.
 
 :meth:`FakeRtcServer.ice_factory` gives the session an in-memory ICE connection
 (:class:`PipeIce`) that connects only with the credentials of both ``sdp_info`` and after
@@ -23,7 +23,8 @@ every message (:attr:`FakeRtcServer.device_channels`) and records it
 
 :class:`FakeRtcStation` is that server with a station behind its data channel: a
 :class:`~.station.FakeStation` answers the commands it receives (parameter dumps,
-settings, arming, history) over the data channel, sealed under the call's media key.
+settings, arming, history) over the data channel, sealed under the call's media key: the
+client's own from its CALL, or the answer's ``crypto_key``.
 
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
 ``hangup``, ``silent``) and ``kind_replies`` (the same per CALL kind), ``answer_extra``,
@@ -44,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import functools
 import json
 import os
@@ -103,7 +105,8 @@ LICENSE: Final = "ABCDEF"
 APP_ID: Final = "0123456789abcdef"
 #: The contact id every login of the fake gets.
 CONTACT: Final = "c0" * 16
-#: The device's answer ``sdp_info`` (ICE credentials, content key, kcp_type-2 flag).
+#: The device's answer ``sdp_info`` (ICE credentials, kcp_type-2 flag); its content key and IV
+#: go out only with :attr:`FakeRtcServer.echo_key` / :attr:`FakeRtcServer.echo_iv` False.
 DEVICE_INFO: Final = SdpInfo(
     audio_ssrc=0x01020304,
     video_ssrc=0x05060708,
@@ -260,6 +263,13 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """Fields added to (or replacing those of) the 200's answer."""
     turn: dict[str, Any] | None = field(default_factory=lambda: dict(TURN))
     device_info: SdpInfo = DEVICE_INFO
+    """The 200's ``sdp_info``, its content key and IV replaced by the client's
+    (:attr:`echo_key`, :attr:`echo_iv`)."""
+    echo_key: bool = True
+    """The 200's ``sdp_info`` repeats the client's content key (as a HomeBase 3's does); False:
+    it carries :attr:`device_info`'s, which no side seals with."""
+    echo_iv: bool = True
+    """The same for the content IV."""
     ice_connects: bool = True
     ack_candidates: bool = True
     """False: the client's candidates are never acknowledged."""
@@ -369,12 +379,38 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         """Hand the device end of a live call to :attr:`live_device`, of a data call to
         :attr:`data_device`; False for any other call."""
         if self.data_device is not None and self.last_call_kind == DATA_CALL_KIND:
-            self.data_device.attach_data(device, prefixed=self.device_info.data_channel)
+            self.data_device.attach_data(
+                device, self._keyed_call(), prefixed=self.device_info.data_channel
+            )
             return True
         if self.live_device is None or self.last_call_kind != LIVE_CALL_KIND:
             return False
-        self.live_device.attach(device, self.call_info)
+        self.live_device.attach(device, self._keyed_call())
         return True
+
+    def _keyed_call(self) -> SdpInfo | None:
+        """The client's ``sdp_info`` of the last CALL with the key and IV the call uses: the
+        answer's :attr:`crypto_key` / :attr:`crypto_iv`, each when non-empty up to its first
+        NUL, else the client's own."""
+        call = self.call_info
+        if call is None:
+            return None
+        return dataclasses.replace(
+            call,
+            content_key=c_text(self.crypto_key) or call.content_key,
+            content_iv=c_text(self.crypto_iv) or call.content_iv,
+        )
+
+    def _answer_info(self, client: SdpInfo | None) -> SdpInfo:
+        """The ``sdp_info`` that answers a CALL carrying ``client``."""
+        info = self.device_info
+        if client is None:
+            return info
+        return dataclasses.replace(
+            info,
+            content_key=client.content_key if self.echo_key else info.content_key,
+            content_iv=client.content_iv if self.echo_iv else info.content_iv,
+        )
 
     async def _echo(self, channel: KcpDataChannel) -> None:
         with contextlib.suppress(CommunicationError):
@@ -593,8 +629,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     def _call(self, header: Header, call: CallBody, item: Received, reply: Any) -> None:
         payload = item.payload or {}
         raw = payload.get("sdp_info")
-        if isinstance(raw, str):
-            self.call_info = SdpInfo.decode(base64.b64decode(raw))
+        client = SdpInfo.decode(base64.b64decode(raw)) if isinstance(raw, str) else None
+        if client is not None:
+            self.call_info = client
         self._calls.append((call, header, item.addr))
         self.last_call_kind = _call_kind(payload)
         script = self.kind_replies.get(_call_kind(payload), self.call_reply)
@@ -616,7 +653,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         if script != "answer":
             return
         answer: dict[str, Any] = {
-            "sdp_info": base64.b64encode(self.device_info.encode()).decode(),
+            "sdp_info": base64.b64encode(self._answer_info(client).encode()).decode(),
             "call_type": "scall",
             "eufy_p2p_type": "priv1",
             "port": codec.UDP_PORT,
@@ -775,13 +812,16 @@ class FakeRtcStation(FakeRtcServer):
             raise TypeError("FakeRtcStation.station must be built by the fake")
         self.station.rtc = self
         self.station.serial = self.serial
+        self._call_key = ""
 
     @property
     def key(self) -> bytes:
-        """The media key every frame is sealed under: the answer's :attr:`crypto_key` when
-        it is non-empty up to its first NUL, else its content key (the client's rule,
-        :attr:`~..rtc.session.CallAnswer.call_key`)."""
-        return media_key(c_text(self.crypto_key) or self.device_info.content_key)
+        """The media key every frame on the newest data channel is sealed under: the answer's
+        :attr:`crypto_key` when it is non-empty up to its first NUL, else the client's own
+        from that channel's CALL (the client's rule,
+        :attr:`~..rtc.session.CallAnswer.call_key`). Raises
+        :class:`~..exceptions.ProtocolError` before a data channel is up."""
+        return media_key(self._call_key)
 
     def _attach(self, device: PipeIce) -> None:
         if self._attach_live(device):
@@ -789,6 +829,8 @@ class FakeRtcStation(FakeRtcServer):
         channel = KcpDataChannel(
             device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
         )
+        call = self._keyed_call()
+        self._call_key = call.content_key if call is not None else ""
         self.device_channels.append(channel)
         self._spawn(self._serve(channel))
 

@@ -4,7 +4,7 @@ A private CALL (:data:`~.codec.PRIVATE_CALL_KINDS`) carries an ``sdp_info`` the 
 generates: both its SSRCs, its ICE username and password, a content key and IV, whether a
 data channel is wanted and whether the device is to end every media frame with a trailer.
 The device answers the CALL 200 with its own ``sdp_info`` of the same 86-byte shape (its ICE
-credentials, content key and IV, and SSRCs), not an SDP text offer; :meth:`SdpInfo.decode`
+credentials, a content key and IV, and SSRCs), not an SDP text offer; :meth:`SdpInfo.decode`
 reads it. Verified on a HomeBase 3.
 
 :class:`CompactOffer` / :func:`expand_offer` build a full SDP from a device's compact

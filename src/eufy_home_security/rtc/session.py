@@ -2,9 +2,9 @@
 
 :class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and
 LOGIN (or a quick login), the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
-carries the device's ``sdp_info`` (its ICE credentials and content key),
-``transport_caps`` and possibly a ``crypto_key`` / ``crypto_iv`` that replace the content
-key and IV (:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
+carries the device's ``sdp_info`` (its ICE credentials), ``transport_caps`` and possibly a
+``crypto_key`` / ``crypto_iv`` that replace the content key and IV of the client's own CALL
+(:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
 sent again until the device acknowledges each; the device's candidates are acknowledged
 and handed to ICE. Once ICE connects (the client is the controlled side) a KCP data
 channel runs over it (:class:`~.data_channel.KcpDataChannel`). Commands on that channel
@@ -304,7 +304,7 @@ def note_info_fields(
     """Add the :data:`INFO_ANSWER_FIELDS` a device INFO ``payload`` on ``call`` (``"data
     call"``, ``"live call"``) carries to ``seen``; an INFO carrying one new to ``seen`` is
     logged at DEBUG (its field names), once per 5 minutes per station and call. Such an INFO
-    changes no key: the call keeps its answer's, as in the eufy app."""
+    changes no key: the call keeps the one it took with the answer, as in the eufy app."""
     carried = set(info_answer_fields(payload))
     if carried <= seen:
         return
@@ -323,28 +323,33 @@ class CallAnswer:
     """What the device's answer to a private CALL says."""
 
     sdp_info: SdpInfo
-    """The device's ICE credentials, content key and framing flag."""
+    """The device's ICE credentials and framing flag; its content key and IV are not the
+    call's (:attr:`call_key`)."""
     transport_caps: int | None
     """The device's ``transport_caps``; None when the answer carries none."""
     pbsdp: bool
     """Whether the answer carries a ``pbsdp`` text, the source of ``transport_caps``."""
-    crypto_key: str | None = None
+    offer: SdpInfo
+    """The client's own ``sdp_info`` of the CALL answered: its content key and IV are the
+    call's unless the answer replaces them."""
+    crypto_key: str | None = field(default=None, repr=False)
     """The answer's ``crypto_key``; None when it carries none or no text."""
-    crypto_iv: str | None = None
+    crypto_iv: str | None = field(default=None, repr=False)
     """The answer's ``crypto_iv``; None when it carries none or no text."""
 
     @property
     def call_key(self) -> str:
         """The key the call's commands, notifications and media use: :attr:`crypto_key` up
-        to its first NUL when that is not empty, else the ``sdp_info`` content key, as the
-        eufy app takes it."""
-        return c_text(self.crypto_key) or self.sdp_info.content_key
+        to its first NUL when that is not empty, else the content key of the client's own
+        CALL (:attr:`offer`), as the eufy app takes it. The key in the answer's
+        ``sdp_info`` is not used."""
+        return c_text(self.crypto_key) or self.offer.content_key
 
     @property
     def call_iv(self) -> str:
         """The IV of the call's in-frame media cipher: :attr:`crypto_iv` by the same rule,
-        else the ``sdp_info`` IV, decided apart from the key."""
-        return c_text(self.crypto_iv) or self.sdp_info.content_iv
+        else the IV of the client's own CALL, decided apart from the key."""
+        return c_text(self.crypto_iv) or self.offer.content_iv
 
     @property
     def secret_states(self) -> tuple[str, str]:
@@ -356,8 +361,9 @@ class CallAnswer:
         )
 
     @classmethod
-    def parse(cls, payload: Mapping[str, Any]) -> CallAnswer:
-        """The answer in a CALL 200 attachment. ``transport_caps`` comes from ``pbsdp``
+    def parse(cls, payload: Mapping[str, Any], *, offer: SdpInfo) -> CallAnswer:
+        """The answer in a CALL 200 attachment to the CALL that carried ``offer``, the
+        client's own ``sdp_info``. ``transport_caps`` comes from ``pbsdp``
         when that is a non-empty text (0 when it does not decode or lacks the field) and
         from the JSON ``transport_caps`` only otherwise, as the eufy app reads it;
         ``crypto_key`` and ``crypto_iv`` count only as texts. Raises
@@ -376,12 +382,13 @@ class CallAnswer:
         }
         reading = read_pbsdp(payload.get("pbsdp"))
         if reading is not None:
-            return cls(info, reading.transport_caps, True, **secrets)
+            return cls(info, reading.transport_caps, True, offer, **secrets)
         caps = payload.get("transport_caps")
         return cls(
             info,
             caps if isinstance(caps, int) and not isinstance(caps, bool) else None,
             False,
+            offer,
             **secrets,
         )
 
@@ -539,11 +546,12 @@ async def connect_data_call(
     ``relay``, which runs it until the call ends), ICE as the controlled side and the KCP data
     channel, framed as the answer says. ``kcp_type`` is the station's data-channel kind
     (:func:`~.config.data_channel_kcp_type`), ``content_key``/``content_iv`` the client's own call
-    secrets; ``answer_timeout`` (default :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first
-    CALL to the answer, ``ice_timeout`` (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step``
-    receives each :class:`ConnectStep` as it begins (the call from :attr:`ConnectStep.ANSWER` on).
-    Fills ``parts`` as the steps run and closes nothing: the caller closes what ``parts`` holds when
-    this raises. Raises the answer's errors (:class:`~..exceptions.CallRefusedError`,
+    secrets, the call's key and IV unless the answer replaces them (:attr:`CallAnswer.call_key`);
+    ``answer_timeout`` (default :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first CALL to
+    the answer, ``ice_timeout`` (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step`` receives
+    each :class:`ConnectStep` as it begins (the call from :attr:`ConnectStep.ANSWER` on). Fills
+    ``parts`` as the steps run and closes nothing: the caller closes what ``parts`` holds when this
+    raises. Raises the answer's errors (:class:`~..exceptions.CallRefusedError`,
     :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an answer
     that does not decode, :class:`~..exceptions.UnsupportedError` for a device that picks QUIC and
     :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect in time. Returns the
@@ -575,7 +583,7 @@ async def connect_data_call(
     )
     payload = await failover.answer(call, deadline)
     on_step(ConnectStep.ANSWER, call)
-    answer = CallAnswer.parse(payload)
+    answer = CallAnswer.parse(payload, offer=info)
     parts.answer = answer
     _LOGGER.debug("%s: RTC answer: crypto_key %s, crypto_iv %s", log_name, *answer.secret_states)
     if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:

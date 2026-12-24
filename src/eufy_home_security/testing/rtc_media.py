@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import struct
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -32,7 +32,7 @@ from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
 from ..rtc.sdp import SdpInfo
 
 MEDIA_KEY: Final = b"KKKKKKKKkkkkkkkk"
-"""A synthetic in-frame content key (16 ASCII bytes, as in a device's answer)."""
+"""A synthetic in-frame content key (16 ASCII bytes, as a client's CALL names one)."""
 MEDIA_IV: Final = b"IIIIIIiiiiii"
 """A synthetic in-frame IV (12 ASCII bytes)."""
 VIDEO_SSRC: Final = 0x5EC0FFEE
@@ -281,6 +281,17 @@ KEYFRAME_EVERY: Final = 10
 FRAME_TICKS: Final = 3000
 
 
+@dataclass(eq=False, slots=True)
+class _DeviceCall:
+    """One call the fake device serves: the route it is, the ``sdp_info`` its key and IV come
+    from, and how an answer goes back on it."""
+
+    route: RtcCommandRoute
+    client: SdpInfo | None
+    ice: Any
+    answer: Callable[[bytes], Awaitable[object]]
+
+
 @dataclass(eq=False)
 class FakeLiveDevice:
     """The device end of a live call, and of the station's data call: answers the live
@@ -295,8 +306,8 @@ class FakeLiveDevice:
 
     It takes a command only in the eufy app's form: an XZYH frame whose header byte 0x0b
     is 0, whose byte 0x0e is a stream number (10 to 251) on a 1700 live open and 0 on any
-    other, its body sealed under the media key ``key`` (clear with ``sealed`` False; a
-    body-less command clear), and a 1350 body (or a 1700 body's ``data``) whose
+    other, its body sealed under the key of the call it came on (clear with ``sealed`` False;
+    a body-less command clear), and a 1350 body (or a 1700 body's ``data``) whose
     ``mChannel`` equals the header channel; a bare 1004's body is the header channel as
     u32. With ``routes`` (live command id: 1003
     or 1000 for an open, 1004 for a stop -> the call it must ride), a command on another
@@ -310,8 +321,11 @@ class FakeLiveDevice:
     """
 
     codec: VideoCodec = VideoCodec.H264
-    key: bytes = MEDIA_KEY
-    iv: bytes = MEDIA_IV
+    key: bytes | None = None
+    """The media key on every call, whatever the call names; None: each call's own (the
+    ``client`` handed to :meth:`attach` / :meth:`attach_data`, else :data:`MEDIA_KEY`)."""
+    iv: bytes | None = None
+    """The same for the in-frame IV (:data:`MEDIA_IV`)."""
     open_code: int = 0
     answer_open: bool = True
     answer_stop: bool = True
@@ -336,39 +350,58 @@ class FakeLiveDevice:
     def __post_init__(self) -> None:
         self.opened = asyncio.Event()
         self.stopped = asyncio.Event()
-        self._ice: Any = None
-        self._channel: RtcpChannel | None = None
-        self._data: KcpDataChannel | None = None
-        self._data_channels: list[KcpDataChannel] = []
+        self._live: _DeviceCall | None = None
+        """The newest live call: the video goes out on it."""
+        self._channels: list[RtcpChannel | KcpDataChannel] = []
         self._tasks: set[asyncio.Task[None]] = set()
         self._video: asyncio.Task[None] | None = None
         self._trailer_asked = True
 
+    def _key_of(self, call: _DeviceCall) -> bytes:
+        named = MEDIA_KEY if call.client is None else call.client.content_key.encode()
+        return named if self.key is None else self.key
+
+    def _iv_of(self, call: _DeviceCall) -> bytes:
+        named = MEDIA_IV if call.client is None else call.client.content_iv.encode()
+        return named if self.iv is None else self.iv
+
     def attach(self, ice: Any, client: SdpInfo | None = None) -> None:
         """Serve the device end ``ice`` of a connected live call (an
         :class:`~eufy_home_security.rtc.ice.IceAgent`). ``client`` is the client's
-        ``sdp_info`` of the CALL; None: one that asks for frame trailers."""
-        self._ice = ice
+        ``sdp_info`` of the CALL, with the key and IV the call uses; None: one that asks for
+        frame trailers, keyed :data:`MEDIA_KEY` and :data:`MEDIA_IV`."""
         self._trailer_asked = client is None or client.frame_trailer
-        self._channel = RtcpChannel(self._send_frame, heartbeat_interval=0)
-        self._spawn(self._read())
-        self._spawn(self._commands())
 
-    def attach_data(self, ice: Any, *, prefixed: bool = False) -> None:
+        async def send_frame(frame: bytes) -> None:
+            await ice.send(RtcpApp(APP_SUBTYPE, DEVICE_AUDIO_SSRC, APP_NAME, frame).encode())
+
+        channel = RtcpChannel(send_frame, heartbeat_interval=0)
+        self._channels.append(channel)
+        self._live = _DeviceCall(RtcCommandRoute.LIVE_CALL, client, ice, channel.send_data)
+        self._spawn(self._read(ice, channel))
+        self._spawn(self._commands(channel, self._live))
+
+    def attach_data(
+        self, ice: Any, client: SdpInfo | None = None, *, prefixed: bool = False
+    ) -> None:
         """Serve the device end ``ice`` of a connected data call: COMMAND messages on its
-        data channel."""
+        data channel. ``client`` as for :meth:`attach`."""
         channel = KcpDataChannel(ice, prefixed=prefixed)
-        self._data = channel
-        self._data_channels.append(channel)
-        self.data_calls += 1
-        self._spawn(self._read_data(channel))
 
-    async def _read_data(self, channel: KcpDataChannel) -> None:
+        async def answer(frame: bytes) -> None:
+            await channel.send_message(frame, msg_type=DataMsgType.COMMAND)
+
+        self._channels.append(channel)
+        self.data_calls += 1
+        call = _DeviceCall(RtcCommandRoute.DATA_CALL, client, ice, answer)
+        self._spawn(self._read_data(channel, call))
+
+    async def _read_data(self, channel: KcpDataChannel, call: _DeviceCall) -> None:
         with contextlib.suppress(CommunicationError):
             while True:
                 message = await channel.recv_message()
                 if message.msg_type == DataMsgType.COMMAND:
-                    self._take(message.payload, RtcCommandRoute.DATA_CALL)
+                    self._take(message.payload, call)
 
     def _spawn(self, coro: Any) -> asyncio.Task[None]:
         task = asyncio.get_running_loop().create_task(coro)
@@ -381,33 +414,27 @@ class FakeLiveDevice:
             task.cancel()
         if self._tasks:
             await asyncio.wait(self._tasks)
-        if self._channel is not None:
-            await self._channel.close()
-        for channel in self._data_channels:
+        for channel in self._channels:
             await channel.close()
 
-    async def _send_frame(self, frame: bytes) -> None:
-        await self._ice.send(RtcpApp(APP_SUBTYPE, DEVICE_AUDIO_SSRC, APP_NAME, frame).encode())
-
-    async def _read(self) -> None:
+    async def _read(self, ice: Any, channel: RtcpChannel) -> None:
         with contextlib.suppress(CommunicationError):
             while True:
-                datagram = await self._ice.recv()
+                datagram = await ice.recv()
                 if not is_rtcp(datagram):
                     continue
                 try:
                     app = RtcpApp.parse(datagram)
                 except ProtocolError:
                     continue
-                if app.name == APP_NAME and app.subtype == APP_SUBTYPE and self._channel:
-                    self._channel.feed(app.data)
+                if app.name == APP_NAME and app.subtype == APP_SUBTYPE:
+                    channel.feed(app.data)
 
-    async def _commands(self) -> None:
-        channel = self._channel
-        while channel is not None:
-            self._take(await channel.recv_data(), RtcCommandRoute.LIVE_CALL)
+    async def _commands(self, channel: RtcpChannel, call: _DeviceCall) -> None:
+        while True:
+            self._take(await channel.recv_data(), call)
 
-    def _open_command(self, data: bytes) -> tuple[Frame, bytes] | None:
+    def _open_command(self, data: bytes, call: _DeviceCall) -> tuple[Frame, bytes] | None:
         """The XZYH frame of an inbound command and its plaintext; None (recorded in
         :attr:`refused`) for one not in the app's form."""
         try:
@@ -424,13 +451,14 @@ class FakeLiveDevice:
                 return None
             if not self.sealed:
                 return frame, frame.payload
-            return frame, decrypt_command_reply(media_key(self.key), frame.payload)
+            return frame, decrypt_command_reply(media_key(self._key_of(call)), frame.payload)
         except ProtocolError as exc:
             self.refused.append(f"command not opened: {exc}")
             return None
 
-    def _take(self, data: bytes, route: RtcCommandRoute) -> None:
-        opened = self._open_command(data)
+    def _take(self, data: bytes, call: _DeviceCall) -> None:
+        route = call.route
+        opened = self._open_command(data, call)
         if opened is None:
             return
         frame, plain = opened
@@ -472,7 +500,7 @@ class FakeLiveDevice:
         if sub in (START_LIVE, START_SINGLE):
             self.opened.set()
             if self.answer_open:
-                self._answer(frame.type, channel, self.open_code, route)
+                self._answer(frame.type, channel, self.open_code, call)
             if self.open_code == 0 and self._video is None:
                 self._video = self._spawn(self._stream(self._frame_channel(frame.type, channel)))
         elif sub == STOP_LIVE:
@@ -481,27 +509,19 @@ class FakeLiveDevice:
                 self._video = None
             self.stopped.set()
             if self.answer_stop:
-                self._answer(frame.type, channel, 0, route)
+                self._answer(frame.type, channel, 0, call)
         else:
             self.refused.append(f"sub-command {sub} not a live command")
 
-    def _answer(self, frame_type: int, channel: int, code: int, route: RtcCommandRoute) -> None:
+    def _answer(self, frame_type: int, channel: int, code: int, call: _DeviceCall) -> None:
         body = struct.pack("<i", code) + bytes(128)
         frame = encode_frame(frame_type, body, bytes([1, 0, channel & 0xFF, 0, 0, 0]))
-        if route is RtcCommandRoute.DATA_CALL:
-            self._spawn(self._send_message(frame))
-        else:
-            self._spawn(self._send_data(frame))
 
-    async def _send_message(self, frame: bytes) -> None:
-        if self._data is not None:
+        async def send() -> None:
             with contextlib.suppress(CommunicationError):
-                await self._data.send_message(frame, msg_type=DataMsgType.COMMAND)
+                await call.answer(frame)
 
-    async def _send_data(self, frame: bytes) -> None:
-        if self._channel is not None:
-            with contextlib.suppress(CommunicationError):
-                await self._channel.send_data(frame)
+        self._spawn(send())
 
     def _frame_channel(self, frame_type: int, channel: int) -> int | None:
         """The channel byte that ends the frames of an open ``frame_type`` with header
@@ -512,18 +532,27 @@ class FakeLiveDevice:
             return self.trailer_channel
         return 0 if self.solo and frame_type == FrameType.CMD_TRANSFER else channel
 
-    async def _stream(self, frame_channel: int | None) -> None:
-        sender = FakeRtcMediaSender(
+    def _sender(self, call: _DeviceCall, frame_channel: int | None) -> FakeRtcMediaSender:
+        return FakeRtcMediaSender(
             self.codec,
-            key=self.key,
-            iv=self.iv,
+            key=media_key(self._key_of(call)),
+            iv=self._iv_of(call),
             extension=bytes(8),
             trailer_channel=frame_channel,
             trailer_time=TRAILER_TIME if self.trailer_timed else None,
         )
+
+    async def _stream(self, frame_channel: int | None) -> None:
+        live = self._live
+        if live is None:
+            return
+        sender = self._sender(live, frame_channel)
         number = 0
         with contextlib.suppress(CommunicationError):
             while True:
+                if (newest := self._live) is not None and newest is not live:
+                    live = newest  # a newer live call: its key, a new sequence
+                    sender = self._sender(live, frame_channel)
                 nals = (
                     keyframe(self.codec, seed=number)
                     if number % KEYFRAME_EVERY == 0
@@ -532,7 +561,7 @@ class FakeLiveDevice:
                 unit = sender.access_unit(nals, number * FRAME_TICKS)
                 fec = sender.fec_packet(len(unit), number * FRAME_TICKS)
                 for datagram in [*unit, fec]:
-                    await self._ice.send(datagram)
+                    await live.ice.send(datagram)
                 number += 1
                 self.frames_sent = number
                 await asyncio.sleep(self.frame_interval)

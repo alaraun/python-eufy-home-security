@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import gc
 import json
 import logging
@@ -43,6 +42,7 @@ from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
 from eufy_home_security.rtc import link as link_mod
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.command import encrypt_command, is_sealed
+from eufy_home_security.rtc.crypto import RtcSignalingCrypto
 from eufy_home_security.rtc.data_channel import DataMsgType
 from eufy_home_security.rtc.link import RtcLink
 from eufy_home_security.testing import SYNTHETIC
@@ -101,6 +101,11 @@ async def make(fake: FakeRtcStation) -> AsyncIterator[Callable[..., StationSessi
     yield build
     for session in made:
         await session.async_close()
+
+
+def empty_own_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every CALL names a key empty up to its first NUL."""
+    monkeypatch.setattr(RtcSignalingCrypto, "new_media_secret", lambda _self, n: "\x00" * n)
 
 
 def _link(session: StationSession) -> RtcLink:
@@ -215,7 +220,7 @@ async def test_a_station_answering_with_a_crypto_key_is_served_under_that_key(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
     """The station seals its notifications and opens commands under the answer's
-    ``crypto_key`` only; the link takes that key over the ``sdp_info``'s."""
+    ``crypto_key`` only; the link takes that key over the client's own."""
     fake.crypto_key = CRYPTO_KEY
     session = make()
     fake.station.params[255][1224] = "1"
@@ -237,15 +242,18 @@ async def test_a_station_answering_with_a_crypto_key_is_served_under_that_key(
     [{}, {"crypto_key": "", "crypto_iv": ""}, {"crypto_key": 10**16, "crypto_iv": 7}],
     ids=["absent", "empty", "no-text"],
 )
-async def test_without_a_crypto_key_text_the_sdp_info_key_seals(
-    fake: FakeRtcStation, make: Callable[..., StationSession], extra: dict[str, Any]
+@pytest.mark.parametrize("echo", [True, False], ids=["repeated", "differs"])
+async def test_without_a_crypto_key_text_the_clients_own_key_seals(
+    fake: FakeRtcStation, make: Callable[..., StationSession], extra: dict[str, Any], echo: bool
 ) -> None:
-    """A HomeBase 3's answer (no ``crypto_key``), an empty one and a non-text one: the
-    commands are sealed under the ``sdp_info`` content key as they are without the field."""
+    """No ``crypto_key`` (a HomeBase 3's answer), an empty one and a non-text one: commands
+    and notifications go under the key of the client's CALL, whether the answer's
+    ``sdp_info`` repeats it (as a HomeBase 3's does) or names another."""
     fake.answer_extra = extra
+    fake.echo_key = fake.echo_iv = echo
     session = make()
     await session.async_get_params(timeout=3.0)
-    assert session.state_authenticated is True  # the dump opened under the sdp_info key
+    assert session.state_authenticated is True  # the dump opened under that key
     # Taken sealed under that key (the fixture asserts nothing refused).
     assert [t for t, _, _ in fake.commands] == [FrameType.PARAM_NOTIFY]
 
@@ -254,7 +262,7 @@ async def test_a_crypto_key_shorter_than_16_bytes_seals_padded_with_zero_bytes(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
     """A short ``crypto_key`` is the command key zero-padded to 16 bytes, never the
-    ``sdp_info`` key: the station opens the query and its dump authenticates."""
+    client's own key: the station opens the query and its dump authenticates."""
     fake.crypto_key = "short"
     session = make()
     await session.async_get_params(timeout=3.0)
@@ -263,12 +271,12 @@ async def test_a_crypto_key_shorter_than_16_bytes_seals_padded_with_zero_bytes(
 
 
 async def test_a_sealing_station_with_an_empty_call_key_refuses_the_command(
-    fake: FakeRtcStation, make: Callable[..., StationSession]
+    fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With a call key empty up to its first NUL the link still connects; a command it
     would seal is refused with ``ProtocolError`` at the seal (as the eufy app sends none
     under an empty key), and nothing reaches the station."""
-    fake.device_info = dataclasses.replace(fake.device_info, content_key="\x00" * 16)
+    empty_own_key(monkeypatch)
     session = make()
     await session.async_connect()
     with pytest.raises(ProtocolError, match="call key is empty"):
@@ -295,11 +303,11 @@ async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_the_connect(
     assert session.connected
 
 
-async def test_a_crypto_key_empty_up_to_its_first_nul_keys_the_fake_by_the_sdp_info_key(
+async def test_a_crypto_key_empty_up_to_its_first_nul_keys_the_fake_by_the_clients_key(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
     """The fake station keys its frames as the client does: a ``crypto_key`` empty up to
-    its first NUL leaves the ``sdp_info`` key."""
+    its first NUL leaves the client's own key."""
     fake.crypto_key = "\x00" + CRYPTO_KEY
     session = make()
     await session.async_get_params(timeout=3.0)
@@ -614,15 +622,15 @@ async def test_a_hang_up_fails_a_waiting_command_before_the_reconnect_wait(
             await task
 
 
-@pytest.mark.parametrize("content_key", [None, "\x00" * 16], ids=["sdp-key", "empty-key"])
+@pytest.mark.parametrize("empty_key", [False, True], ids=["own-key", "empty-key"])
 async def test_a_clear_station_gets_clear_commands(
-    make: Callable[..., StationSession], content_key: str | None
+    monkeypatch: pytest.MonkeyPatch, empty_key: bool
 ) -> None:
     """A station that takes commands clear needs no call key: one empty up to its first
     NUL serves it, as in the eufy app."""
     clear = FakeRtcStation(sealed=False, dump_on_connect=True)
-    if content_key is not None:
-        clear.device_info = dataclasses.replace(clear.device_info, content_key=content_key)
+    if empty_key:
+        empty_own_key(monkeypatch)
     await clear.start()
     try:
         session = StationSession(

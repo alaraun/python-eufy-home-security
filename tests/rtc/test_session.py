@@ -34,8 +34,10 @@ from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.codec import Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, QuickLogin, ServerInfo
+from eufy_home_security.rtc.crypto import RtcSignalingCrypto
 from eufy_home_security.rtc.data_channel import DataMsgType
 from eufy_home_security.rtc.ice import IceAgent, IceTransport, require_aioice
+from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import (
     FLAG_QUIC,
     CallAnswer,
@@ -305,10 +307,20 @@ def pbsdp(caps: int | None, *, sdp_field: int = 3) -> str:
     return base64.b64encode(unit).decode()
 
 
+#: The client's own ``sdp_info``, whose key and IV no answer here repeats.
+OFFER = SdpInfo.generate("o" * 16, "n" * 12)
+OWN_KEY, OWN_IV = OFFER.content_key, OFFER.content_iv
+
+
+def parse(payload: dict[str, Any]) -> CallAnswer:
+    """``payload`` as the answer to a CALL that carried :data:`OFFER`."""
+    return CallAnswer.parse(payload, offer=OFFER)
+
+
 def test_the_answer_reads_sdp_info_and_the_json_transport_caps() -> None:
-    answer = CallAnswer.parse({"sdp_info": RAW_INFO, "transport_caps": 3})
+    answer = parse({"sdp_info": RAW_INFO, "transport_caps": 3})
     assert (answer.sdp_info, answer.transport_caps, answer.pbsdp) == (DEVICE_INFO, 3, False)
-    plain = CallAnswer.parse({"sdp_info": RAW_INFO, "transport_caps": True})
+    plain = parse({"sdp_info": RAW_INFO, "transport_caps": True})
     assert (plain.transport_caps, plain.pbsdp) == (None, False)
 
 
@@ -328,18 +340,18 @@ def test_a_pbsdp_answer_gives_the_transport_caps(pb: str, json_caps: int | None,
     payload: dict[str, Any] = {"sdp_info": RAW_INFO, "pbsdp": pb}
     if json_caps is not None:
         payload["transport_caps"] = json_caps
-    answer = CallAnswer.parse(payload)
+    answer = parse(payload)
     assert (answer.transport_caps, answer.pbsdp) == (caps, True)
 
 
 @pytest.mark.parametrize("pb", ["", None, 5])
 def test_without_a_pbsdp_text_the_json_transport_caps_count(pb: object) -> None:
-    answer = CallAnswer.parse({"sdp_info": RAW_INFO, "pbsdp": pb, "transport_caps": 3})
+    answer = parse({"sdp_info": RAW_INFO, "pbsdp": pb, "transport_caps": 3})
     assert (answer.transport_caps, answer.pbsdp) == (3, False)
 
 
 def test_a_pbsdp_declaring_quic_picks_quic_for_a_client_that_offers_it() -> None:
-    answer = CallAnswer.parse({"sdp_info": RAW_INFO, "pbsdp": pbsdp(3), "transport_caps": 1})
+    answer = parse({"sdp_info": RAW_INFO, "pbsdp": pbsdp(3), "transport_caps": 1})
     assert select_transport(FLAG_QUIC | 1, answer.transport_caps) is DataTransport.QUIC
 
 
@@ -357,7 +369,7 @@ def test_a_pbsdp_declaring_quic_picks_quic_for_a_client_that_offers_it() -> None
 )
 def test_an_answer_without_a_readable_sdp_info_is_refused(payload: dict[str, Any]) -> None:
     with pytest.raises(ProtocolError):
-        CallAnswer.parse(payload)
+        parse(payload)
 
 
 CRYPTO_KEY = "q" * 16
@@ -372,7 +384,7 @@ def test_an_answer_whose_crypto_key_or_iv_is_no_utf_8_text_is_refused(field: str
     """A ``crypto_key`` / ``crypto_iv`` text that does not encode as UTF-8 (a lone
     surrogate) fails the whole answer, as the eufy app's JSON parser fails it."""
     with pytest.raises(ProtocolError, match=f"{field} is no UTF-8 text"):
-        CallAnswer.parse({"sdp_info": RAW_INFO, field: NO_UTF8})
+        parse({"sdp_info": RAW_INFO, field: NO_UTF8})
 
 
 def test_a_device_info_line_is_throttled_per_station_and_call_kind(
@@ -394,19 +406,19 @@ def test_a_device_info_line_is_throttled_per_station_and_call_kind(
 @pytest.mark.parametrize(
     ("extra", "fields", "used"),
     [
-        ({}, (None, None), (SDP_KEY, SDP_IV)),
-        ({"crypto_key": "", "crypto_iv": ""}, ("", ""), (SDP_KEY, SDP_IV)),
+        ({}, (None, None), (OWN_KEY, OWN_IV)),
+        ({"crypto_key": "", "crypto_iv": ""}, ("", ""), (OWN_KEY, OWN_IV)),
         (
             {"crypto_key": CRYPTO_KEY, "crypto_iv": CRYPTO_IV},
             (CRYPTO_KEY, CRYPTO_IV),
             (CRYPTO_KEY, CRYPTO_IV),
         ),
-        ({"crypto_key": CRYPTO_KEY}, (CRYPTO_KEY, None), (CRYPTO_KEY, SDP_IV)),
-        ({"crypto_key": CRYPTO_KEY, "crypto_iv": ""}, (CRYPTO_KEY, ""), (CRYPTO_KEY, SDP_IV)),
-        ({"crypto_iv": CRYPTO_IV}, (None, CRYPTO_IV), (SDP_KEY, CRYPTO_IV)),
-        ({"crypto_key": "", "crypto_iv": CRYPTO_IV}, ("", CRYPTO_IV), (SDP_KEY, CRYPTO_IV)),
-        ({"crypto_key": 10**16, "crypto_iv": ["r"]}, (None, None), (SDP_KEY, SDP_IV)),
-        ({"crypto_key": {"k": CRYPTO_KEY}, "crypto_iv": True}, (None, None), (SDP_KEY, SDP_IV)),
+        ({"crypto_key": CRYPTO_KEY}, (CRYPTO_KEY, None), (CRYPTO_KEY, OWN_IV)),
+        ({"crypto_key": CRYPTO_KEY, "crypto_iv": ""}, (CRYPTO_KEY, ""), (CRYPTO_KEY, OWN_IV)),
+        ({"crypto_iv": CRYPTO_IV}, (None, CRYPTO_IV), (OWN_KEY, CRYPTO_IV)),
+        ({"crypto_key": "", "crypto_iv": CRYPTO_IV}, ("", CRYPTO_IV), (OWN_KEY, CRYPTO_IV)),
+        ({"crypto_key": 10**16, "crypto_iv": ["r"]}, (None, None), (OWN_KEY, OWN_IV)),
+        ({"crypto_key": {"k": CRYPTO_KEY}, "crypto_iv": True}, (None, None), (OWN_KEY, OWN_IV)),
     ],
     ids=[
         "absent",
@@ -420,15 +432,18 @@ def test_a_device_info_line_is_throttled_per_station_and_call_kind(
         "objects",
     ],
 )
-def test_a_non_empty_crypto_key_and_iv_each_replace_the_sdp_infos(
+def test_a_non_empty_crypto_key_and_iv_each_replace_the_clients_own(
     extra: dict[str, Any], fields: tuple[str | None, str | None], used: tuple[str, str]
 ) -> None:
     """The call's key and IV: the answer's ``crypto_key`` / ``crypto_iv`` when a non-empty
-    text, each on its own, else the ``sdp_info``'s; any other JSON value counts as absent."""
-    answer = CallAnswer.parse({"sdp_info": RAW_INFO, **extra})
+    text, each on its own, else those of the client's CALL, never the answer's
+    ``sdp_info``'s; any other JSON value counts as absent."""
+    answer = parse({"sdp_info": RAW_INFO, **extra})
     assert (answer.crypto_key, answer.crypto_iv) == fields
     assert (answer.call_key, answer.call_iv) == used
     assert answer.sdp_info == DEVICE_INFO  # the sdp_info itself stays as sent
+    shown = repr(answer)
+    assert not [v for v in (OWN_KEY, OWN_IV, SDP_KEY, SDP_IV, CRYPTO_KEY, CRYPTO_IV) if v in shown]
 
 
 @pytest.mark.parametrize(
@@ -455,6 +470,7 @@ async def test_the_stats_say_how_the_answer_carried_crypto_key_and_iv(
     """The debug log names the same states; neither holds a key."""
     caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
     fake.crypto_key, fake.crypto_iv = key, iv
+    fake.echo_key = fake.echo_iv = False  # the answer's sdp_info carries SDP_KEY and SDP_IV
     session = make_session()
     assert (session.stats().answer_crypto_key, session.stats().answer_crypto_iv) == (None, None)
     await session.start()
@@ -471,7 +487,7 @@ async def test_a_crypto_key_shorter_than_16_bytes_is_the_calls_key(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
     """A short ``crypto_key`` is still the call's key (zero-padded to 16 bytes for the
-    commands): the connect comes up, the ``sdp_info`` key is not used."""
+    commands): the connect comes up, the client's own key is not used."""
     fake.crypto_key = "short"
     session = make_session()
     await session.start()
@@ -487,27 +503,27 @@ async def test_a_crypto_key_shorter_than_16_bytes_is_the_calls_key(
     ("key", "used", "state"),
     [
         ("ab\x00" + CRYPTO_KEY, "ab", "differs"),
-        ("\x00" + CRYPTO_KEY, SDP_KEY, "empty"),
+        ("\x00" + CRYPTO_KEY, OWN_KEY, "empty"),
         (SDP_KEY + "\x00x", SDP_KEY, "same"),
     ],
     ids=["cut", "nul-first", "same-up-to-nul"],
 )
 def test_a_crypto_key_is_read_up_to_its_first_nul(key: str, used: str, state: str) -> None:
     """``crypto_key`` / ``crypto_iv`` are C strings: a NUL ends them, and one that is empty
-    up to it counts as empty (the ``sdp_info`` value stays)."""
-    answer = CallAnswer.parse({"sdp_info": RAW_INFO, "crypto_key": key, "crypto_iv": key})
+    up to it counts as empty (the client's own value stays)."""
+    answer = parse({"sdp_info": RAW_INFO, "crypto_key": key, "crypto_iv": key})
     assert answer.call_key == used
-    assert answer.call_iv == (SDP_IV if state == "empty" else used)
+    assert answer.call_iv == (OWN_IV if state == "empty" else used)
     assert answer.secret_states[0] == state
 
 
 async def test_a_call_key_empty_up_to_its_first_nul_keeps_the_call(
-    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+    make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With no command key at all (an ``sdp_info`` key empty up to its first NUL and no
+    """With no command key at all (a client key empty up to its first NUL and no
     ``crypto_key``) the call still connects, as in the eufy app: only a sealed command is
     refused (see the link and data-call tests)."""
-    fake.device_info = dataclasses.replace(fake.device_info, content_key="\x00" * 16)
+    monkeypatch.setattr(RtcSignalingCrypto, "new_media_secret", lambda _self, n: "\x00" * n)
     session = make_session()
     await session.start()
     assert session.connected
@@ -542,7 +558,8 @@ async def test_the_stats_name_the_answer_fields_a_device_info_carried(
     assert CRYPTO_KEY not in lines[0].getMessage()
     assert session._attempt is not None
     assert session._attempt.answer is not None
-    assert session._attempt.answer.call_key == SDP_KEY  # no key from an INFO on this call
+    assert fake.call_info is not None
+    assert session._attempt.answer.call_key == fake.call_info.content_key  # none from an INFO
 
 
 @pytest.mark.parametrize("reply", ["unavailable", "silent"])
@@ -608,7 +625,8 @@ async def test_start_brings_the_data_channel_up(
     assert session.connected
     assert session.link_generation == 1
     assert session.answer is not None
-    assert session.answer.sdp_info == DEVICE_INFO
+    assert session.answer.sdp_info.ice_ufrag == DEVICE_INFO.ice_ufrag
+    assert session.answer.offer == fake.call_info
     assert session.quick_login == records[0]
     # the CALL's sdp_info: kcp_type 2 framing bit for this station, no QUIC bit
     assert fake.call_info is not None
