@@ -133,7 +133,7 @@ sequence ([Client](#client)).
    **100** with a TURN relay `{"turn_addr", "turn_port", "turn_user", "turn_password",
    "alt_turn_addr", "alt_turn_port"}` **[verified]**; the app uses only the primary
    relay (`media.TurnServer`) **[app]**. A device that serves a private call answers
-   **200** with its own `sdp_info`, the relay again, `srflx` and `port`, sometimes
+   **200** with an `sdp_info`, the relay again, `srflx` and `port`, sometimes
    several times in a row **[verified]**; the client acknowledges each with **ACK** (the
    call body without attachment). 480 and 486 refuse the call (`call_event`). The answer
    to a kind-5 call may carry `transport_caps` (an integer) or `pbsdp`, base64 of a
@@ -152,7 +152,7 @@ sequence ([Client](#client)).
    and nothing else in a response is read **[app]**. The echoed candidate is the client's
    own: as a remote one it would let ICE connect the client to itself, since the device
    repeats the client's ICE credentials. A response on a media call is not read either
-   **[app]**; whether a device echoes there is not known.
+   **[app]**; a HomeBase 3's 200 there carries no candidate **[verified]**.
 6. **HANGUP** ends a call of a kind that is not private. A private call (kinds 5 and 6)
    ends without one: the client closes the call's own socket and forgets the call, as the
    eufy app does **[app]**.
@@ -175,9 +175,9 @@ the client always asks for it, the eufy app on every live call that names a cont
 a device-config byte, the ICE username (an 8-byte field) and password (24), a content key
 (20) and IV (20), then the audio and video SSRCs as u32; base64 in the encrypted
 attachment. The device answers kind 5 and kind 6 with an `sdp_info` of the same shape,
-content key 16 bytes and IV 12 **[verified]**. A HomeBase 3's answer to a kind-5 call
-repeats the client's own content key, IV, ICE username and password **[verified]**; kind 6
-was not measured. Which key a call uses: [Command encryption](#command-encryption).
+content key 16 bytes and IV 12 **[verified]**. A HomeBase 3's answer to either kind repeats
+the client's own content key, IV, ICE username and password **[verified]**. Which key a
+call uses: [Command encryption](#command-encryption).
 
 ## Client
 
@@ -780,10 +780,9 @@ command without a body is not sealed: its 16-byte header goes alone, in clear. A
 notification carries `tag | iv | ciphertext` after its frame header; the station's
 acknowledgement of a command is not encrypted. A HomeBase 3 acknowledges a query sealed
 under the call key with code 0 in a clear 132-byte body, header byte 0x0a 1; one that does
-not open (another key, a damaged tag) it refuses with a clear `int32` code, header byte
-0x0a 10: -104 for the parameter query, -5 for a 1350 query **[verified]**. A station keeps
-its previous key usable across a key change, so the client tries the current key, then the
-previous one.
+not open under the call key it refuses with a clear `int32` code, header byte 0x0a 10: -104
+for the parameter query, -5 for a 1350 query **[verified]**. A station keeps its previous
+key usable across a key change, so the client tries the current key, then the previous one.
 
 ## Command channel
 

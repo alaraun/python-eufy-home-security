@@ -40,7 +40,7 @@ from .live_media import RtcMediaReceiver
 from .live_stream import FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, RtcLiveStream
 from .media import TurnServer
 from .sdp import SdpInfo
-from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, note_info_fields
+from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, log_answer, note_info_fields
 from .signaling import CallEventKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -196,6 +196,7 @@ async def open_media_call(
             on_call=placed.append,
         )
         answer = CallAnswer.parse(await failover.answer(call, deadline), offer=info)
+        log_answer(answer, log_name=failover.log_name, call="live call")
         cipher = media_cipher(answer, encrypted=encrypted)  # before ICE: the call's key
         lines = await ice.gather(
             local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)

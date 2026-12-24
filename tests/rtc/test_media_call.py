@@ -140,6 +140,35 @@ async def open_call(signaling: StubSignaling, ice: DeviceIce, **kwargs: Any) -> 
     )
 
 
+@pytest.mark.parametrize(
+    ("repeats", "extra", "line"),
+    [
+        (
+            True,
+            {},
+            "crypto_key absent, crypto_iv absent, sdp_info key repeated, sdp_info iv repeated",
+        ),
+        (
+            False,
+            {"crypto_key": MEDIA_KEY.decode()[::-1]},
+            "crypto_key differs, crypto_iv absent, sdp_info key differs, sdp_info iv differs",
+        ),
+    ],
+)
+async def test_the_log_says_how_a_live_answer_carried_the_key(
+    repeats: bool, extra: dict[str, Any], line: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Labels only: no key or IV of either side is logged."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc")
+    answered = DEVICE if repeats else OTHER_SDP
+    client, _device = pair()
+    call = await open_call(StubSignaling(offer(answered, **extra)), client)
+    await call.close()
+    assert f"station: RTC answer: {line} (live call)" in caplog.messages
+    for secret in (KEY, IV, OTHER_SDP.content_key, OTHER_SDP.content_iv, *extra.values()):
+        assert secret not in caplog.text
+
+
 async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
     signaling = StubSignaling(offer())
     client, device = pair()

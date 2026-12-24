@@ -798,7 +798,8 @@ class FakeRtcStation(FakeRtcServer):
 
     Its answers on its channel 0 go back as COMMAND messages in clear (the
     acknowledgement: header byte 0x0a :attr:`ack_version`, an ``int32le`` code first, zero
-    bytes up to :data:`ACK_BODY_LEN` behind a code alone; with ``empty_acks`` a code-0 one has no body), every other frame as a NOTIFY
+    bytes up to :data:`ACK_BODY_LEN` behind a code alone; with ``empty_acks`` a code-0 one
+    has no body), every other frame as a NOTIFY
     message sealed with header byte 0x0a 10 (``tag | iv | ciphertext``; with ``sealed``
     False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
     channel is up.

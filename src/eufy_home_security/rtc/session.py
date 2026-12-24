@@ -331,6 +331,18 @@ def note_info_fields(
         )
 
 
+def log_answer(answer: CallAnswer, *, log_name: str, call: str) -> None:
+    """Log at DEBUG how the answer on ``call`` (``"data call"``, ``"live call"``) carried the
+    call's key and IV (labels, never the values)."""
+    _LOGGER.debug(
+        "%s: RTC answer: crypto_key %s, crypto_iv %s, sdp_info key %s, sdp_info iv %s (%s)",
+        log_name,
+        *answer.secret_states,
+        *answer.echo_states,
+        call,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CallAnswer:
     """What the device's answer to a private CALL says."""
@@ -607,12 +619,7 @@ async def connect_data_call(
     on_step(ConnectStep.ANSWER, call)
     answer = CallAnswer.parse(payload, offer=info)
     parts.answer = answer
-    _LOGGER.debug(
-        "%s: RTC answer: crypto_key %s, crypto_iv %s, sdp_info key %s, sdp_info iv %s",
-        log_name,
-        *answer.secret_states,
-        *answer.echo_states,
-    )
+    log_answer(answer, log_name=log_name, call="data call")
     if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
         raise UnsupportedError("the station chose QUIC for the RTC data channel")
     on_step(ConnectStep.ICE, call)
