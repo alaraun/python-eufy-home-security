@@ -1320,3 +1320,35 @@ async def test_an_arm_taken_whose_link_then_goes_was_delivered(
         await arming
     [entry] = session.stats().last_commands
     assert (entry.result, entry.error) == (CommandResult.DELIVERED, "StationUnreachableError")
+
+
+@pytest.mark.parametrize(
+    ("send", "command"),
+    [
+        (lambda s: s.async_send_command(1400, channel=2), 1400),
+        (lambda s: s.async_set_guard_mode(GuardMode.HOME), 1224),
+    ],
+    ids=["command", "arm"],
+)
+async def test_a_busy_answer_takes_the_receipt_before_it_back(
+    station: FakeStation,
+    session: StationSession,
+    monkeypatch: pytest.MonkeyPatch,
+    send: Send,
+    command: int,
+) -> None:
+    """Receipt 0, then busy; the second send is lost with the link before any answer."""
+
+    def busy(fake: FakeStation, obj: dict[str, Any], _subheader: bytes) -> None:
+        fake.send_receipt(1350, 5)
+        fake.unanswered_commands.add(obj["cmd"])
+
+    monkeypatch.setattr(FakeStation, "_on_command", busy)
+    await session.async_connect()
+    sending = asyncio.create_task(send(session))
+    await wait_until(lambda: [o.get("cmd") for o in station.received].count(command) == 2)
+    station.send_close()
+    with pytest.raises(StationUnreachableError):
+        await sending
+    [entry] = session.stats().last_commands
+    assert (entry.result, entry.error) == (CommandResult.LINK_LOST, "StationUnreachableError")

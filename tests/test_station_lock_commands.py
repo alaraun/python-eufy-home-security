@@ -2377,3 +2377,25 @@ async def test_a_1930_lock_command_is_listed_under_its_own_number(fake: FakeStat
     finally:
         await station.async_close()
     assert _recorded(station) == [(1930, 1, CommandResult.APPLIED, None, None)]
+
+
+async def test_a_lock_that_is_its_own_station_is_listed_as_the_station_without_a_link(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "DISCOVERY_ATTEMPTS", 1)
+    monkeypatch.setattr(session_module, "DISCOVERY_TIMEOUT", 0.1)
+    fake.stop()
+    station = Station(
+        _lock(LOCK_1940, station_sn=LOCK_1940, p2p_did=SYNTHETIC.did),
+        _session(fake),
+        sub_devices=[],
+        lock_cloud=_Cloud(lock_1940),
+    )
+    try:
+        with pytest.raises(StationUnreachableError):
+            await station.async_lock(LOCK_1940)
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [
+        (1940, 255, CommandResult.NOT_SENT, None, "StationUnreachableError")
+    ]
