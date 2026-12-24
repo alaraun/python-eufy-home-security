@@ -32,6 +32,7 @@ from eufy_home_security.p2p.session import CommandIdentity
 from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import live_call as live_call_mod
+from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc.client import SignalingClient
 from eufy_home_security.rtc.codec import BodyType, MessageType
 from eufy_home_security.rtc.command import CommandCipher, is_sealed
@@ -1610,3 +1611,42 @@ async def test_the_fake_device_sends_the_trailer_form_asked_for(timed: bool) -> 
         await device.close()
     stats = stream.receive_stats
     assert (stats.trailers_timed > 0, stats.trailers_plain > 0) == (timed, not timed)
+
+
+# ── a live CALL without the station's answer ─────────────────────────────────
+
+
+async def test_a_lost_live_call_opens_on_a_copy(station: FakeRtcServer, quick_copies: None) -> None:
+    station.lose_calls = 2
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_live(opener)
+            assert (await anext(stream)).is_keyframe
+            await stream.aclose()
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == 1
+    assert len(sent(station, MessageType.CALL)) >= 3
+
+
+async def test_a_live_call_the_station_ignores_is_placed_anew_after_the_shorter_window(
+    station: FakeRtcServer, quick_copies: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Somebody waits for every live open, so its window is the shorter one."""
+    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 0.2, raising=False)
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_live(opener)
+            assert (await anext(stream)).is_keyframe
+            logins = len(sent(station, MessageType.LOGIN))
+            assert len(station.open_call_ports()) == 1
+            await stream.aclose()
+    finally:
+        await opener.close()
+    first, second = station.placed_calls()
+    assert 0.18 <= second.at - first.at < 0.5
+    assert logins == 2  # the sign-in's two requests
+    assert station.call_kinds() == [6, 6]

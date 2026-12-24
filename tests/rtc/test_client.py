@@ -25,16 +25,19 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.rtc import client as client_mod
 from eufy_home_security.rtc import codec
+from eufy_home_security.rtc import signaling as signaling_mod
 from eufy_home_security.rtc.client import MAX_CALL_EVENTS, Call, CallEvent, SignalingClient
 from eufy_home_security.rtc.codec import CallBody, CallKind, Header, MessageBody, MessageType
 from eufy_home_security.rtc.config import ServerInfo
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.signaling import CallEventKind
+from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import (
     CONTACT,
     DEVICE_CANDIDATE,
     TURN,
     FakeRtcServer,
+    Received,
     rtc_config,
 )
 
@@ -1037,3 +1040,315 @@ async def test_a_task_that_fails_on_its_cancel_at_close_is_read(
     what = f"{redact_serial(rtc_config().station_sn)}: an RTC signaling task failed"
     lines = [(r.levelno, r.getMessage()) for r in caplog.records if what in r.getMessage()]
     assert lines == [(logging.DEBUG, f"{what}: ValueError('cancel turned into an error')")]
+
+
+# ── a private CALL sent again until the station's 200 ─────────────────────────
+
+
+def call_packets(fake: FakeRtcServer) -> list[Received]:
+    """Every CALL packet ``fake`` received, copies included."""
+    return [r for r in fake.of_type(MessageType.CALL) if not r.header.is_response]
+
+
+def then(fake: FakeRtcServer, monkeypatch: pytest.MonkeyPatch, *scripts: str) -> None:
+    """``fake`` answers the first CALL packets by ``scripts``, one each, the rest by the last."""
+    left = list(scripts)
+    real = fake._call
+
+    def answer(*args: Any) -> None:
+        fake.call_reply = left.pop(0) if len(left) > 1 else left[0]
+        real(*args)
+
+    monkeypatch.setattr(fake, "_call", answer)
+
+
+@pytest.mark.parametrize("kind", [CallKind.PRIV1, CallKind.PRIV_MEDIA])
+async def test_a_call_lost_after_the_servers_100_is_sent_again(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], kind: CallKind
+) -> None:
+    """At the schedule's own times: the same packet from the same socket after half a second."""
+    fake.lose_calls = 1
+    client = await logged_in(make_client)
+    call = await client.call(kind, sdp_info=INFO)
+    await call.wait_answer(3)
+    first, copy = call_packets(fake)
+    assert (copy.header, copy.body, copy.addr) == (first.header, first.body, first.addr)
+    assert 0.45 <= copy.at - first.at < 1.0
+    assert (call.copies, call.codes[:3]) == (1, [100, 100, 200])
+
+
+async def test_the_copies_end_at_the_stations_200(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
+) -> None:
+    fake.lose_calls = 4
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    sent = len(call_packets(fake))
+    await asyncio.sleep(0.15)  # three more copies would have gone out
+    assert len(call_packets(fake)) == sent >= 5
+    assert call.copies == sent - 1
+    assert call.codes[:6] == [100] * 5 + [200]
+
+
+async def test_the_copies_of_an_ignored_call_end_with_the_schedule(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(signaling_mod, "CALL_RESEND_UNTIL", 0.24)
+    fake.ignore_calls = 1
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await asyncio.sleep(0.5)
+    assert 2 <= len(call_packets(fake)) <= 7  # 25, 50, 75, 125, 175 and 225 ms after it
+    assert call.copies == len(call_packets(fake)) - 1
+    assert not call.settled.is_set()
+    assert client._tasks == set()
+
+
+async def test_the_copies_keep_the_server_and_the_login_of_their_call(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
+) -> None:
+    other = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
+    try:
+        fake.ignore_calls = 1
+        client = await logged_in(make_client)
+        call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+        await client.login()
+        assert client._session_key != call.session_key
+        await client.switch_server("127.0.0.2")
+        before = len(call_packets(fake))
+        await until(lambda: len(call_packets(fake)) >= before + 2)
+        assert {r.body for r in call_packets(fake)} == {call_packets(fake)[0].body}
+        assert call_packets(other) == []
+    finally:
+        await other.close()
+
+
+async def test_every_200_to_a_copy_is_acknowledged_and_the_first_one_counts(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Answers slower than the first copies: each copy draws its own 100 and 200."""
+    real, count = fake._call, 0
+
+    def later(*args: Any) -> None:
+        nonlocal count
+        count += 1
+        fake.request_id = f"r{count}"
+        asyncio.get_running_loop().call_later(0.1, answer, fake.request_id, *args)
+
+    def answer(request_id: str, *args: Any) -> None:
+        fake.request_id = request_id
+        real(*args)
+
+    monkeypatch.setattr(fake, "_call", later)
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert (await call.wait_answer(3))["request_id"] == "r1"
+    await asyncio.sleep(0.2)
+    sent = len(call_packets(fake))
+    assert sent >= 3
+    assert call.codes == [100, 200] * sent
+    assert len(fake.of_type(MessageType.ACK)) == sent
+    assert call.device_request_id == "r1"
+    assert call.answer is not None
+    assert call.answer["request_id"] == "r1"
+
+
+async def test_a_flag_on_the_100_of_every_copy_logs_in_once_and_the_copies_go_on(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake.lose_calls = 6
+    client = await logged_in(make_client)
+    fake.received.clear()
+    flag_every_answer(fake, monkeypatch)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    assert client._session_key != call.session_key  # logged in again meanwhile
+    assert len(fake.of_type(MessageType.DISCOVER)) == 1
+    assert len(fake.of_type(MessageType.LOGIN)) == 2
+    assert (len({r.body for r in call_packets(fake)}), call.copies) == (1, 6)
+
+
+@pytest.mark.parametrize(("script", "code"), [("busy", 486), ("unavailable", 480)])
+async def test_an_error_after_a_100_refuses_the_call_and_ends_its_copies(  # noqa: PLR0917
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    code: int,
+) -> None:
+    then(fake, monkeypatch, "trying", "trying", script)
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    with pytest.raises(CallRefusedError) as caught:
+        await call.wait_answer(3)
+    assert caught.value.code == code
+    sent = len(call_packets(fake))
+    await asyncio.sleep(0.15)
+    assert len(call_packets(fake)) == sent >= 3
+    assert call.codes[:3] == [100, 100, code]
+
+
+@pytest.mark.parametrize(("code", "ended"), [(486, False), (480, True)])
+async def test_after_the_200_only_a_480_to_a_copy_ends_the_call(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    ended: bool,
+) -> None:
+    """A copy that arrives after the answered CALL can meet a station busy with that call."""
+    taken: list[tuple[Any, ...]] = []
+    real = fake._call
+
+    def answer(*args: Any) -> None:
+        taken.append(args)
+        real(*args)
+
+    monkeypatch.setattr(fake, "_call", answer)
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    header, body, _item, reply = taken[0]
+    reply(header.response(code), body.without_attachment().encode())
+    await until(lambda: call.codes[-1:] == [code])
+    assert call.ended is ended
+
+
+async def test_ending_a_call_between_two_copies_ends_them(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
+) -> None:
+    fake.ignore_calls = 1
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await until(lambda: len(call_packets(fake)) >= 2)
+    client.hangup(call)
+    sent = call.copies
+    await asyncio.sleep(0.15)
+    assert len(call_packets(fake)) == sent + 1
+    assert call.copies == sent
+    assert client._tasks == set()
+
+
+async def test_a_call_with_a_100_is_not_sent_over_tcp(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_mod, "CALL_REPLY_TIMEOUT", 0.05)
+    fake.ignore_calls = 1
+    client = await logged_in(make_client)
+    await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await asyncio.sleep(0.2)
+    assert {r.via for r in call_packets(fake)} == {"udp"}
+
+
+async def test_a_call_without_any_answer_is_sent_again_on_both_ways(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_mod, "CALL_REPLY_TIMEOUT", 0.1)
+    fake.udp_calls = False
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    vias = [r.via for r in call_packets(fake)]
+    assert vias.count("tcp") == 1
+    assert vias.count("udp") >= 3
+    assert call.copies == len(vias) - 1
+    assert len({r.body for r in call_packets(fake)}) == 1
+
+
+async def test_a_call_that_ends_while_tcp_connects_is_not_sent_there(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_mod, "CALL_REPLY_TIMEOUT", 0.05)
+    fake.call_reply = "silent"
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
+    real = asyncio.open_connection
+
+    async def ends_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        streams = await real(*args, **kwargs)
+        client.hangup(call)
+        return streams
+
+    monkeypatch.setattr(asyncio, "open_connection", ends_meanwhile)
+    await client._wake(call, b"never sent")
+    assert client._tcp is None
+    assert call.copies == 0
+    assert client._tasks == set()
+
+
+async def test_a_late_answer_to_an_abandoned_call_does_not_answer_the_next(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    fake.ignore_calls = 2
+    client = await logged_in(make_client)
+    old = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
+    client.hangup(old)
+    new = await client.call(CallKind.PRIV1, sdp_info=INFO, wake=False)
+    await until(lambda: new.codes == [100])
+    abandoned = fake.placed_calls()[0]
+    late = CallBody(0, old.uuid, CONTACT).encode()
+    packet = codec.obfuscate(codec.encode_packet(abandoned.header.response(200), late))
+    client._received(client._private[new.uuid], packet, ("127.0.0.1", fake.port))
+    assert new.answer is None
+    assert not new.settled.is_set()
+    assert new.codes == [100]
+
+
+@pytest.mark.parametrize("model", ["T8223", "T8224", "T8215", "T8172"])
+async def test_a_wifi_station_gets_fewer_copies_once_the_server_answered(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    quick_copies: None,
+    model: str,
+) -> None:
+    fake.ignore_calls = 1
+    config = dataclasses.replace(rtc_config(), station_sn=model + SYNTHETIC.station_sn[5:])
+    client = await logged_in(make_client, config=config)
+    await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await until(lambda: len(call_packets(fake)) >= 3)  # at 0.2 s and 0.3 s
+    times = [r.at for r in call_packets(fake)]
+    assert times[1] - times[0] >= 0.19
+    assert times[2] - times[1] >= 0.09
+
+
+async def test_a_wifi_station_gets_every_copy_while_the_server_is_silent(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
+) -> None:
+    fake.call_reply = "silent"
+    config = dataclasses.replace(rtc_config(), station_sn="T8224" + SYNTHETIC.station_sn[5:])
+    client = await logged_in(make_client, config=config)
+    await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await until(lambda: len(call_packets(fake)) >= 4)
+    times = [r.at for r in call_packets(fake)]
+    assert times[3] - times[0] < 0.19
+
+
+async def test_a_held_event_loop_makes_up_for_no_copy(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
+) -> None:
+    fake.ignore_calls = 1
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await asyncio.sleep(0)
+    time.sleep(0.4)  # noqa: ASYNC251 - holds the loop on purpose
+    await asyncio.sleep(0.02)
+    assert call.copies <= 3  # nine were due

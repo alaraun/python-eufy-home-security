@@ -5,7 +5,8 @@ The inputs come from the station's cloud device-list entry (``signaling_servers`
 account (user id, an app install id). The signaling host is the first bare IPv4
 entry of ``signaling_servers``; a domain entry is only a cache key and is never
 resolved. Also the per-station protocol choices the eufy app makes from the station's
-prefix and versions: the data channel's KCP framing and whether commands are sealed.
+prefix and versions: the data channel's KCP framing, whether commands are sealed and how
+often an unanswered CALL is sent again.
 Declared (eufy app): per-prefix rules with no data source.
 """
 
@@ -125,6 +126,16 @@ def commands_encrypted(model: str, firmware: int | None) -> bool:
         return True
     fw = firmware or 0
     return any(low <= fw and (high is None or fw <= high) for low, high in ranges)
+
+
+#: Station prefixes the eufy app counts as Wi-Fi devices when it sends a CALL again.
+_WIFI_STATIONS: Final = frozenset({"T8172", "T8215", "T8223", "T8224"})
+
+
+def is_wifi_station(model: str) -> bool:
+    """Whether station prefix ``model`` gets the copies of a CALL further apart once the
+    server answered it (:func:`~.signaling.next_call_copy`). Declared (eufy app)."""
+    return model in _WIFI_STATIONS
 
 
 def missing_inputs(raw: Mapping[str, Any]) -> tuple[str, ...]:

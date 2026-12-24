@@ -46,8 +46,8 @@ for a packet of 978 bytes or more). A receiver also takes a plain packet.
 
 TCP to 5061 or 15061 carries plain packets back to back, transport flag 0x3b = 0; a
 receiver reads 0x29 bytes, then the rest of the header (extension length at 0x28) and
-the body (`codec.StreamDecoder`) **[app]**. The app sends a CALL again over TCP when no
-answer follows it.
+the body (`codec.StreamDecoder`) **[app]**. The client uses it for a CALL without any
+answer ([Client](#client)).
 
 ## Packet
 
@@ -145,7 +145,14 @@ sequence ([Client](#client)).
    several times in a row **[verified]**; the client acknowledges each with **ACK** (the
    call body without attachment). 480 and 486 refuse the call (`call_event`). The 100 is
    the signaling server's own **[app]**, so a refusal without one before it comes from
-   the server (inferred). The answer to a kind-5 call may carry `transport_caps` (an
+   the server (inferred), and a 100 says nothing about the device. A private CALL is
+   sent again until the device's 200, an error code or a hang-up, not until the 100: the
+   same packet (uuid, packet id, counter, sub id) on the call's own socket, every 0.5 s
+   while the CALL is younger than 2 s, then every second while younger than 15 s; for a
+   T8172, T8215, T8223 or T8224 station, once the 100 came, not before 4 s and then every
+   2 s **[app]** (`next_call_copy`). A HomeBase 3 was seen to leave a CALL unanswered after
+   the server's 100. Each copy can draw answers of its own; the client acknowledges every
+   200 and uses the first. The answer to a kind-5 call may carry `transport_caps` (an
    integer) or `pbsdp`, base64 of a protobuf message whose field 3, sub-field 16 (a
    varint) holds the same value **[app]** (see [Session](#session)).
 5. **INFO** carries ICE candidates both ways, with `request_id` first when the device's
@@ -214,9 +221,13 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   any other, so a call keeps the key and contact id of the login it was placed on for
   its INFOs and its HANGUP, and a packet of the call that does not open with that key is
   tried with the current one;
-- sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
-  sleeping device; the connection stays open until the next resend, the end of the
-  private call it answers for, or `close`;
+- sends a private CALL again on its own socket ([Sequence](#sequence) step 4), to the
+  server and with the login it was placed on, also after a login made meanwhile. An error
+  code ends the call and its copies; after the device's 200 only a 480 does, any other one
+  refuses a late copy and changes nothing;
+- also sends a CALL without any answer over TCP after 5 s, three times at most, to wake a
+  sleeping device (a 100 ends that); the connection stays open until the next one, the end
+  of the private call it answers for, or `close`;
 - drops datagrams from any address but the signaling host and the login server, and
   keeps at most 64 unread events per call (the oldest dropped);
 - reports the first socket error (`on_lost`); `close` ends open calls (as above: a
@@ -346,7 +357,10 @@ identifier or key. The station link hands it to the station session's
 
 `last_attempts` keeps the newest 10 connects, oldest first and the current one included.
 Each has the answers to its newest CALL in order as `[code, milliseconds after the CALL]`
-(the first 8), `trying_first` (whether a 100 came first) and `end`, one word:
+(at most 8: the first of each code before any other, and no 100 but the first, since every
+copy of a CALL draws one), `trying_first` (whether a 100 came first), `calls` (how many
+CALLs it placed), `copies` (how often those were sent again, over UDP and TCP) and `end`,
+one word:
 
 | `end` | the connect |
 |---|---|
@@ -363,7 +377,27 @@ Each has the answers to its newest CALL in order as `[code, milliseconds after t
 
 A 480 may have other causes than the login before the CALL. Which side sent a refusal is
 inferred from the 100 ([Sequence](#sequence) step 4). The CALL step logs the same answers of
-a data call and of a live call at DEBUG, except for a CALL the failover gave up.
+a data call and of a live call at DEBUG, with the number of copies; a CALL given up has a
+line of its own.
+
+### Unanswered CALL
+
+A CALL the device has not answered (200, an error code or a hang-up) within its window
+ends locally, and the client places a new one, with its own uuid, on the same login and
+server: no DISCOVER, no login, no server marked failed for it. It does so for the data
+call and the live call, with or without a 100, as the eufy app does **[app]**
+(`CallFailover.call`). The window is 20 s, or 10 s when a user action waits for the call.
+The client takes 10 s for a live view's calls (the live call and the data call placed
+beside it), which are placed only when somebody asks for a picture, and 20 s for a
+session's data call: the session keeps its link up in the background and does not know
+whether a command waits for it.
+
+The 60 s answer timeout counts from the first CALL and is not extended by a new one: a
+silent station gets three CALLs per connect of a session, or six per call of a live view,
+before `DeviceTimeoutError`. A session then goes on with the next CALL 0.4 s later. The
+answer to a CALL given up is not read: its socket and its TCP stream are closed. In the
+eufy app the 20 s of a data call run up to the data channel; here ICE has 20 s of its own
+after the answer.
 
 ### Server failover
 
@@ -377,9 +411,9 @@ does for the data call and the live call alike **[app]** (`rtc/failover.py`
 view](#live-view-app)):
 
 - the wait for the 100 is 5 s, then 10 s after one unanswered CALL in a row and 20 s after
-  two or more (never more than 20 s, the data channel's connect window); a 100 or the
-  device's answer resets it. No decision falls within 8 s of a login or a 100 (the server
-  proved alive) or within 3 s of the last switch;
+  two or more (never more than the CALL's [window](#unanswered-call): 20 s, or 10 s on a
+  live view's calls); a 100 or the device's answer resets it. No decision falls within 8 s
+  of a login or a 100 (the server proved alive) or within 3 s of the last switch;
 - the server is marked failed, also when it is the only one, and the next one chosen from
   the others: one that has not failed within 60 s before one that has; among those, the
   higher score (a point per 10 s since its last failure, at most 100, plus a quarter of
@@ -391,9 +425,10 @@ view](#live-view-app)):
   failures with no login or 100 in between (at most once per 30 s), it sends DISCOVER to
   the signaling host instead, logs in to its answer and places the CALL there, unless the
   failed server is the host itself. With one server known, this is the only way on: until
-  then the session keeps waiting on its CALL (the app places it anew), so a station whose
-  DISCOVER answer lists no backups discovers again at its third unanswered wait, about 38
-  s after the login (8 s for the login's alive hold, then 10 and 20 s);
+  then the session places its CALL anew on that server at the end of each window, so a
+  station whose DISCOVER answer lists no backups discovers again 40 s after the login (the
+  waits end at 8 s, the login's alive hold, and at 18 s; the CALL placed at 20 s waits 20 s
+  for its 100);
 - the answer timeout (60 s from the first CALL) bounds the whole CALL step, the logins
   and DISCOVER of a switch included: what is still running then fails the connect with
   `DeviceTimeoutError`. A switch login the server refuses fails the connect at once; the
@@ -665,7 +700,8 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
 - **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
   client per station shared by its live calls (signed in as in [Session](#session)
   step 1), closed with the last stream. The live CALL takes the
-  [server failover](#server-failover) over the servers the station's live calls learnt.
+  [server failover](#server-failover) over the servers the station's live calls learnt, and
+  one the station leaves unanswered for 10 s is [placed anew](#unanswered-call).
   A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
   app hangs up every call of the login on a 480, ends the other open streams on that
   client with `CommunicationError` (no live stop, also for a stream that already failed

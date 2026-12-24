@@ -13,8 +13,8 @@ data CALL gets no answer from its server (no 100):
   failure (one point per :data:`FAIL_AGE_STEP`, at most :data:`FAIL_AGE_MAX`) plus a
   quarter of the login round-trip score (:func:`rtt_score`).
 - The wait for the 100 grows with the CALLs that went unanswered in a row
-  (:data:`NOREPLY_WAITS`), at most :data:`CALL_WINDOW`; a 100 or the device's answer
-  resets it.
+  (:data:`NOREPLY_WAITS`), at most :attr:`ServerPool.call_window`; a 100 or the device's
+  answer resets it.
 - Nothing switches while the server proved alive (a login or a 100 within
   :data:`ALIVE_WINDOW`) or within :data:`SWITCH_GAP` of the last switch; the decision
   waits for those to lapse.
@@ -47,8 +47,11 @@ RTT_WEIGHT: Final = 0.25
 NOREPLY_WAITS: Final = (5.0, 10.0, 20.0)
 #: A login or a 100 this recent shows the server alive: no switch.
 ALIVE_WINDOW: Final = 8.0
-#: The longest wait for a CALL's 100 (a data channel's connect window).
+#: How long a CALL may stay without the device's 200 before a new one replaces it, and the
+#: longest wait for its 100.
 CALL_WINDOW: Final = 20.0
+#: The same for a CALL a user action waits for.
+USER_CALL_WINDOW: Final = 10.0
 #: No second switch within this many seconds.
 SWITCH_GAP: Final = 3.0
 #: A failure streak this long sends DISCOVER again (at most once per this long).
@@ -117,9 +120,11 @@ def _better(candidate: _Server, best: _Server, now: float) -> bool:
 
 
 class ServerPool:
-    """The login servers of one station's session and the failover state (see module)."""
+    """The login servers of one station's session and the failover state (see module).
+    ``user_waits``: whether a user action waits for every CALL (:attr:`call_window`)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, user_waits: bool = False) -> None:
+        self._user_waits = user_waits
         self._servers: dict[str, _Server] = {}
         self._tried: set[str] = set()
         self._failed: set[str] = set()
@@ -225,16 +230,22 @@ class ServerPool:
 
     # ── a CALL without a 100 ─────────────────────────────────────────────────
 
+    @property
+    def call_window(self) -> float:
+        """How long a CALL waits for the device's 200: :data:`USER_CALL_WINDOW` when a user
+        action waits for it, else :data:`CALL_WINDOW`."""
+        return USER_CALL_WINDOW if self._user_waits else CALL_WINDOW
+
     def noreply_wait(self) -> float:
         """How long a CALL waits for its 100 before :meth:`no_trying` applies."""
         return NOREPLY_WAITS[min(self.rounds, len(NOREPLY_WAITS) - 1)]
 
     def decide_at(self, sent: float) -> float:
         """When :meth:`no_trying` may first act on a CALL sent at ``sent``: after
-        :meth:`noreply_wait` (at most :data:`CALL_WINDOW`), once the alive and switch
+        :meth:`noreply_wait` (at most :attr:`call_window`), once the alive and switch
         guards have lapsed. The CALL waited on always counts as recent: the client
         repeats it."""
-        at = sent + min(self.noreply_wait(), CALL_WINDOW)
+        at = sent + min(self.noreply_wait(), self.call_window)
         if self._alive_at is not None:
             at = max(at, self._alive_at + ALIVE_WINDOW)
         if self._switched_at is not None:

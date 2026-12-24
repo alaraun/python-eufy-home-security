@@ -9,8 +9,9 @@ on that client (their calls are hung up, no live stop) and keeps the client for
 (:meth:`~.failover.CallFailover.relogin`, with at most one reset), as the eufy app does.
 Each open places the camera's live call (:func:`~.media_call.open_media_call`) over the
 station's signaling servers with their failover (:class:`~.failover.CallFailover`, kept
-for the opener's life), sends the device's own live open on the call each command names
-(:attr:`LiveCommand.route`, from :func:`~..devices.rtc_routes.command_route`) and
+for the opener's life; a CALL the station leaves unanswered is placed anew after
+:data:`~.servers.USER_CALL_WINDOW`), sends the device's own live open on the call each
+command names (:attr:`LiveCommand.route`, from :func:`~..devices.rtc_routes.command_route`) and
 returns the stream once the device answered it with success; closing the stream sends
 the device's live stop the same way, then hangs the call up. A command on the live call
 rides its command route (:class:`~.media_command.MediaCommands`); one on the data call
@@ -355,7 +356,10 @@ class RtcLiveOpener:
         self._stream_number: tuple[SignalingClient | None, int] = (None, 0)
         """The client the last stream number went out on, and that number."""
         self._log_name = redact_serial(config.station_sn)
-        self._failover = CallFailover(config.signaling_host, log_name=self._log_name)
+        # Somebody waits for every live open, so its CALLs get the shorter window.
+        self._failover = CallFailover(
+            config.signaling_host, log_name=self._log_name, user_waits=True
+        )
         self._streams: dict[RtcLiveStream, SignalingClient] = {}
         self._data: DataCall | None = None
         """The station's data call, on the client it was placed on."""

@@ -1,8 +1,8 @@
 """What the RTC signaling client sends and how it reads a call's packets (pure).
 
 The JSON a CALL, an INFO, the MESSAGE ping and a MESSAGE answer carry, the uuid of a
-private call, the LOGIN retry waits, and which event a packet on a call is. The
-client that sends them over UDP is not part of this module. See
+private call, the LOGIN retry waits, when a CALL is sent again, and which event a packet on
+a call is. The client that sends them over UDP is not part of this module. See
 ``docs/protocol/rtc-signaling.md`` § Sequence.
 """
 
@@ -24,6 +24,17 @@ LOGIN_ATTEMPTS: Final = 4
 LOGIN_RETRY_BASE: Final = 10.0
 LOGIN_RETRY_FACTOR: Final = 3
 LOGIN_RETRY_MAX: Final = 270.0
+#: When a private CALL without the device's 200 is sent again, by its age in seconds: every
+#: FAST while younger than FAST_UNTIL, then every SLOW while younger than UNTIL. Declared
+#: (eufy app), with the WIFI values below.
+CALL_RESEND_FAST: Final = 0.5
+CALL_RESEND_FAST_UNTIL: Final = 2.0
+CALL_RESEND_SLOW: Final = 1.0
+CALL_RESEND_UNTIL: Final = 15.0
+#: The same for a station :func:`~.config.is_wifi_station` names, once the server answered
+#: 100: not before FROM, then every WIFI_RESEND.
+WIFI_RESEND_FROM: Final = 4.0
+WIFI_RESEND: Final = 2.0
 #: The ``ftv`` field of a CALL attachment.
 CALL_FTV: Final = 20
 #: ``eufy_network_type`` of a client on UDP.
@@ -41,6 +52,19 @@ def login_retry_delays(rng: random.Random) -> list[float]:
         delays.append(min(delay, LOGIN_RETRY_MAX))
         delay *= LOGIN_RETRY_FACTOR
     return delays
+
+
+def next_call_copy(age: float, *, spaced: bool) -> float | None:
+    """The age (seconds after the CALL) at which a private CALL last sent at ``age`` (0: the
+    CALL itself) is sent again; None when no more. ``spaced``: the server answered 100 and
+    the station is a Wi-Fi one (:data:`WIFI_RESEND`)."""
+    if spaced:
+        due = max(age + WIFI_RESEND, WIFI_RESEND_FROM)
+    elif age + CALL_RESEND_FAST < CALL_RESEND_FAST_UNTIL:
+        due = age + CALL_RESEND_FAST
+    else:
+        due = age + CALL_RESEND_SLOW
+    return due if due < CALL_RESEND_UNTIL else None
 
 
 def md5_hex(text: str) -> str:

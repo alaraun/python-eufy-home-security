@@ -172,6 +172,14 @@ def test_the_wait_for_a_100_is_capped_at_the_call_window(monkeypatch: pytest.Mon
     assert servers.decide_at(0.0) == servers_mod.CALL_WINDOW
 
 
+def test_a_call_somebody_waits_for_has_the_shorter_window() -> None:
+    """It caps the wait for the 100 as well."""
+    assert (ServerPool().call_window, ServerPool(user_waits=True).call_window) == (20.0, 10.0)
+    servers = ServerPool(user_waits=True)
+    servers.rounds = 2
+    assert servers.decide_at(100.0) == 110.0
+
+
 def test_unanswered_calls_keep_switching_between_two_servers() -> None:
     servers = pool(A, B)
     current, sent, waits = A, 0.0, []

@@ -33,7 +33,7 @@ from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import SignalingClient
-from eufy_home_security.rtc.codec import BodyType, Header, MessageType
+from eufy_home_security.rtc.codec import BodyType, CallBody, Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, ServerInfo
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
 from eufy_home_security.rtc.data_channel import DataMsgType
@@ -1823,7 +1823,7 @@ def test_a_call_counts_as_accepted_on_the_servers_100_or_the_devices_200(
 def test_answer_codes_past_the_bound_count_as_other() -> None:
     codes: Counter[str] = Counter({str(c): 1 for c in range(session_mod.MAX_ANSWER_CODES - 1)})
     call = SimpleNamespace(codes=[900, 901, 0])
-    session_mod._count_codes(codes, cast(Any, call))
+    session_mod._count_codes(codes, [cast(Any, call)])
     assert len(codes) == session_mod.MAX_ANSWER_CODES + 1
     assert (codes["900"], codes["other"], codes["0"]) == (1, 1, 2)
 
@@ -1999,7 +1999,8 @@ async def second(fake: FakeRtcServer) -> AsyncIterator[FakeRtcServer]:
 
 
 def _calls(server: FakeRtcServer) -> int:
-    return len([r for r in server.of_type(MessageType.CALL) if not r.header.is_response])
+    """How many CALLs ``server`` got, copies left out."""
+    return len(server.placed_calls())
 
 
 async def test_a_call_without_a_100_moves_to_the_next_server(
@@ -2049,7 +2050,7 @@ async def test_when_every_server_stays_silent_the_call_times_out(
     assert (stats.servers_known, stats.servers_failed) == (2, 2)
 
 
-async def test_a_single_server_keeps_its_call(
+async def test_a_single_server_keeps_its_login_and_gets_each_call_in_turn(
     fake: FakeRtcServer,
     make_session: Callable[..., RtcSession],
     fast_failover: None,
@@ -2060,11 +2061,12 @@ async def test_a_single_server_keeps_its_call(
     session = make_session()
     with pytest.raises(DeviceTimeoutError):
         await session.start()
-    assert _calls(fake) == 1
+    assert _calls(fake) == 3  # one per 0.4 s window within the 1 s bound
+    assert login_bodies(fake) == KEY_EXCHANGE_LOGIN
     assert fake.of_type(MessageType.HANGUP) == []
     stats = session.stats()
     assert (stats.servers_known, stats.servers_tried, stats.servers_failed) == (1, 1, 1)
-    assert session._servers.rounds == 3  # 0.2 + 0.3 + 0.4 s within the 1 s bound
+    assert session._servers.rounds >= 2
 
 
 async def test_a_call_answered_in_time_stays_on_its_server(
@@ -2176,13 +2178,15 @@ async def test_a_lone_server_discovers_again_after_the_failure_streak(
     assert session.connected
     discovers = [r for r in fake.of_type(MessageType.DISCOVER) if not r.header.is_response]
     assert len(discovers) == 2
-    assert (_calls(second), _calls(fake)) == (1, 1)  # the lone server's CALL was kept
-    await until(lambda: ended_locally(second))  # kept until the session moved on
+    # the lone server gets a CALL per window until the streak is long enough
+    assert (_calls(second), _calls(fake)) == (2, 1)
+    await until(lambda: ended_locally(second))
     assert second.of_type(MessageType.HANGUP) == []
     stats = session.stats()
     assert stats.last_steps == (
         "discover",
         "login",
+        "call",
         "call",
         "discover",
         "login",
@@ -2700,3 +2704,85 @@ async def test_a_run_that_ends_before_it_connected_fails_the_start(
     finally:
         asyncio.get_running_loop().set_exception_handler(None)
     assert handler_errors == []
+
+
+# ── a CALL without the station's answer ──────────────────────────────────────
+
+
+async def test_a_lost_call_connects_on_a_copy(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], quick_copies: None
+) -> None:
+    fake.lose_calls = 10
+    session = make_session()
+    await session.start()
+    [attempt] = session.stats().last_attempts
+    assert (attempt.calls, attempt.end) == (1, AttemptEnd.UP)
+    assert attempt.copies >= 10
+    assert [code for code, _ in attempt.answers[:2]] == [100, 200]  # ten more 100s left out
+    assert attempt.answers[1][1] > 300
+    assert session.stats().answer_codes["100"] >= 11
+    assert len(fake._pipes) == 2  # one ICE connection, both its ends
+
+
+async def test_a_silent_station_gets_a_new_call_and_no_new_login(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.3)
+    fake.ignore_calls = 1
+    session = make_session()
+    await session.start()
+    stats = session.stats()
+    [attempt] = stats.last_attempts
+    assert (attempt.calls, attempt.end) == (2, AttemptEnd.UP)
+    assert attempt.copies >= 3
+    assert [code for code, _ in attempt.answers] == [100, 200]  # the newest CALL's
+    assert stats.answer_codes["100"] == attempt.copies + 2  # every CALL's
+    assert stats.last_steps[2:5] == ("call", "call", "answer")
+    first, second = fake.placed_calls()
+    assert CallBody.decode(first.body).uuid != CallBody.decode(second.body).uuid
+    assert CallBody.decode(first.body).contact_id == CallBody.decode(second.body).contact_id
+    assert 0.28 <= second.at - first.at < 0.6
+    assert login_bodies(fake) == KEY_EXCHANGE_LOGIN
+    assert stats.servers_failed == 0
+    assert len(fake.open_call_ports()) == 1  # the abandoned CALL's socket is closed
+    await session.close()
+    assert session.stats().answer_codes == stats.answer_codes
+
+
+async def test_a_station_silent_for_good_fails_the_start_at_the_answer_bound(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    quick_copies: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.2)
+    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.5)
+    fake.ignore_calls = 100
+    session = make_session()
+    with pytest.raises(DeviceTimeoutError):
+        await session.start()
+    [attempt] = session.stats().last_attempts
+    assert (attempt.calls, attempt.end) == (3, AttemptEnd.STATION_SILENT)
+    await until(lambda: ended_locally(fake))
+    assert own_tasks(fake) == set()
+
+
+async def test_closing_between_two_copies_leaves_nothing_running(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], quick_copies: None
+) -> None:
+    fake.ignore_calls = 1
+    session = make_session()
+    start = asyncio.get_running_loop().create_task(session.start())
+    await until(lambda: len(fake.of_type(MessageType.CALL)) >= 3)
+    await session.close()
+    with pytest.raises(CommunicationError):
+        await start
+    await asyncio.sleep(0.02)  # what was on its way arrives
+    sent = len(fake.of_type(MessageType.CALL))
+    await asyncio.sleep(0.15)
+    assert len(fake.of_type(MessageType.CALL)) == sent
+    assert ended_locally(fake)
+    assert own_tasks(fake) == set()
