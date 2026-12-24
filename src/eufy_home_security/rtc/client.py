@@ -126,6 +126,8 @@ class Call:
     session_key: str = field(default="", repr=False)
     contact_id: str = field(default="", repr=False)
     """The login the CALL was placed on: its INFOs keep it when the client logs in again."""
+    rediscovered: bool = False
+    """Whether a re-discover flag was answered while the call was open."""
     offer: SdpInfo | None = field(default=None, repr=False)
     """The client's own ``sdp_info`` of a private CALL; None on any other."""
     events: asyncio.Queue[CallEvent] = field(default_factory=lambda: asyncio.Queue(MAX_CALL_EVENTS))
@@ -632,8 +634,15 @@ class SignalingClient:
         )
 
     def _schedule_rediscover(self) -> None:
+        """Answer the server's re-discover flag: once while a call is open, however often it
+        comes, so that a server that sets it on every answer gets no login per ping."""
         if not self.logged_in or self._rediscover_task is not None or self._closed:
             return
+        calls = self._open_calls
+        if any(call.rediscovered for call in calls):
+            return
+        for call in calls:
+            call.rediscovered = True
         self._rediscover_task = asyncio.get_running_loop().create_task(self._rediscover())
 
     async def _rediscover(self) -> None:
@@ -644,22 +653,22 @@ class SignalingClient:
         try:
             _LOGGER.debug("%s: RTC signaling server asks for a new DISCOVER", self._log_name)
             server = await self._ask_discover()
-            self._joining = self._server if self._calling else server
+            self._joining = self._server if self._open_calls else server
             login = await self._log_in_to(self._joining)
         except (DeviceTimeoutError, ProtocolError, SignalingError, OSError) as exc:
             _LOGGER.debug("%s: RTC re-login failed: %s", self._log_name, exc)
         else:
             # Not after another login made meanwhile, nor away from a call placed meanwhile.
             if self._session_key == session_key and (
-                login.server == self._server or not self._calling
+                login.server == self._server or not self._open_calls
             ):
                 self._use_login(login)
         finally:
             self._joining = self._rediscover_task = None
 
     @property
-    def _calling(self) -> bool:
-        return any(not call.ended for call in self._calls)
+    def _open_calls(self) -> list[Call]:
+        return [call for call in self._calls if not call.ended]
 
     # ── ping and messages ────────────────────────────────────────────────────
 

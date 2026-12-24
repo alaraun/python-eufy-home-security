@@ -26,7 +26,7 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.rtc import client as client_mod
 from eufy_home_security.rtc import codec
 from eufy_home_security.rtc.client import MAX_CALL_EVENTS, Call, CallEvent, SignalingClient
-from eufy_home_security.rtc.codec import CallKind, Header, MessageBody, MessageType
+from eufy_home_security.rtc.codec import CallBody, CallKind, Header, MessageBody, MessageType
 from eufy_home_security.rtc.config import ServerInfo
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.signaling import CallEventKind
@@ -474,6 +474,79 @@ def slow_other(other: FakeRtcServer, monkeypatch: pytest.MonkeyPatch) -> FakeRtc
     return other
 
 
+def flag_every_answer(fake: FakeRtcServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every packet of the server asks for a new DISCOVER from now on."""
+    send = fake.send
+
+    def flagged(header: Header, body: bytes, addr: tuple[str, int]) -> None:
+        send(dataclasses.replace(header, flags=codec.FLAG_REDISCOVER), body, addr)
+
+    monkeypatch.setattr(fake, "send", flagged)
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_server_that_keeps_asking_during_a_call_is_answered_once(
+    fake: FakeRtcServer,
+    other: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+) -> None:
+    """Also when the new login fails. Once the call ended the client moves."""
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    fake.received.clear()
+    fake.server_addr = "127.0.0.2"
+    fake.refuse_login = refused
+    flag_every_answer(fake, monkeypatch)
+    client.start_ping(0.01)
+    await until(lambda: len(fake.of_type(MessageType.MESSAGE)) >= 25)
+    assert len(fake.of_type(MessageType.DISCOVER)) == 1
+    assert len(fake.of_type(MessageType.LOGIN)) == 2
+    assert client.server == "127.0.0.1"
+    client.hangup(call)
+    await until(lambda: client.server == "127.0.0.2")
+
+
+async def ask(fake: FakeRtcServer, client: SignalingClient) -> int:
+    """The server asks for a new DISCOVER and the client is done with it; the number of
+    DISCOVERs so far."""
+    answered = len(_responses(fake, MessageType.MESSAGE))
+    addr = fake.of_type(MessageType.LOGIN)[-1].addr
+    fake.device_message(addr, flags=codec.FLAG_REDISCOVER)
+    await until(lambda: len(_responses(fake, MessageType.MESSAGE)) > answered)
+    await until(lambda: client._rediscover_task is None)
+    return len(fake.of_type(MessageType.DISCOVER))
+
+
+async def test_a_server_that_asks_again_is_answered_once_the_first_call_ended(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    """Not for a call placed next to the one it was answered for."""
+    client = await logged_in(make_client)
+    fake.call_reply = "trying"
+    first = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert [await ask(fake, client) for _ in range(2)] == [2, 2]
+    await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert await ask(fake, client) == 2
+    client.hangup(first)
+    assert [await ask(fake, client) for _ in range(2)] == [3, 3]
+
+
+async def test_a_server_that_asks_again_during_a_rediscover_starts_no_second_one(
+    fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    addr = fake.of_type(MessageType.LOGIN)[-1].addr
+    await rediscover(fake, client)
+    await until(lambda: slow_other.of_type(MessageType.LOGIN))
+    fake.device_message(addr, flags=codec.FLAG_REDISCOVER)
+    await until(lambda: client._rediscover_task is None)
+    assert client.server == "127.0.0.2"
+    assert len(fake.of_type(MessageType.DISCOVER)) == 2  # the first login's and one more
+
+
 async def test_a_call_placed_during_a_rediscovers_login_stays_on_its_server(
     fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -767,6 +840,18 @@ async def test_a_second_calls_hangup_carries_its_sub_id(
     await until(lambda: fake.of_type(MessageType.HANGUP) or fake.refused)
     assert fake.refused == []
     assert fake.of_type(MessageType.HANGUP)[0].header.sub_id == 2
+
+
+async def test_a_hangup_names_the_login_its_call_was_placed_on(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PLAIN)
+    client._contact_id = "f" * 32  # a login made meanwhile
+    client.hangup(call)
+    await until(lambda: fake.of_type(MessageType.HANGUP))
+    [hangup] = fake.of_type(MessageType.HANGUP)
+    assert CallBody.decode(hangup.body).contact_id == CONTACT
 
 
 async def test_hangup_is_sent_once(

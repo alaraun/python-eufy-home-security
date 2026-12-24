@@ -113,19 +113,19 @@ sequence ([Client](#client)).
    `{"server_addr": "<ip>" | "self", "saddrs": [...], "timestamp": n}`: the server to
    log in to (`DiscoverAnswer`) **[verified]** and backup servers, which the eufy app
    adds to the servers it fails over to **[app]** ([Server failover](#server-failover)).
-2. **LOGIN**, mode 2, empty body: answered **401** with the server's time as its packet id
-   and a body that opens, under that id, to the server's public key. The second LOGIN reuses
-   the 401's packet id with a new counter
-   and carries body type 4: the fresh session key sealed for the server, then the
-   station identity `"<p2p_did>:<p2p_license>"` sealed with the session key. The
-   **200** carries body type 6, whose `contact_id` (32 characters) names this client
-   from then on **[verified]**. The server also answers 200 to a LOGIN that reuses a saved
-   session key and contact id (body type 6, mode 0, one request), but refuses every kind-5
-   CALL placed after it with 480 at once, without a 100 **[verified]** (HomeBase 3). The
-   client sends no such login. (The eufy app has a mode 2 form of it, for the re-discover
-   flag **[app]**; a CALL after that form is not tested.) A LOGIN without an answer is sent
-   again: the first wait is 10 s plus 1-10 s, in whole seconds,
-   each further wait three times the previous one, at most 270 s (`login_retry_delays`)
+2. **LOGIN**, mode 2, empty body: answered **401** with the server's time as its packet
+   id and a body that opens, under that id, to the server's public key. The second LOGIN
+   reuses the 401's packet id with a new counter and carries body type 4: the fresh
+   session key sealed for the server, then the station identity
+   `"<p2p_did>:<p2p_license>"` sealed with the session key. The **200** carries body
+   type 6, whose `contact_id` (32 characters) names this client from then on
+   **[verified]**. The server also answers 200 to a LOGIN that reuses a saved session
+   key and contact id (body type 6, mode 0, one request), but refuses every kind-5 CALL
+   placed after it with 480 at once, without a 100 **[verified]** (HomeBase 3). The
+   client sends no such login. (The eufy app has a mode 2 form of it, for the
+   re-discover flag **[app]**; a CALL after that form is not tested.) A LOGIN without an
+   answer is sent again: the first wait is 10 s plus 1-10 s, in whole seconds, each
+   further wait three times the previous one, at most 270 s (`login_retry_delays`)
    **[app]**.
 3. **MESSAGE ping** every 2 s: channel 0, command type 2, sub type 0x66, JSON
    `{"to": "device", "account": md5("0" + user id + time), "eufy_client_dynamic_id": n,
@@ -203,13 +203,17 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   it names an IPv4 address (a name would need a DNS lookup on the event loop); the login
   server and the answer's IPv4 backups are kept as `discovered`;
 - logs in to another server on the session's request (`switch_server`);
-- answers a packet with the re-discover flag with DISCOVER and a new login at once. An idle
-  client moves to the server DISCOVER names once it is logged in there; while a call is
-  open it logs in again where it is and keeps the named servers for the
-  [failover](#server-failover), as the eufy app does **[app]**. The app keeps its session
-  key in that login; the client's is a key exchange as any other, so a call keeps the key
-  and contact id of the login it was placed on for its INFOs, and a packet of the call that
-  does not open with that key is tried with the current one;
+- answers a packet with the re-discover flag with DISCOVER and a new login at once. An
+  idle client moves to the server DISCOVER names once it is logged in there; while a
+  call is open it logs in again where it is and keeps the named servers for the
+  [failover](#server-failover), as the eufy app does **[app]**. While a call is open the
+  flag is answered once, however often it comes and however the login ends (the app
+  answers each one); the next flag after that call ended is answered again, and an idle
+  client then moves. The app keeps its session key in that login and sends its open
+  calls an UPDATE with a changed contact id **[app]**; the client's is a key exchange as
+  any other, so a call keeps the key and contact id of the login it was placed on for
+  its INFOs and its HANGUP, and a packet of the call that does not open with that key is
+  tried with the current one;
 - sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
   sleeping device; the connection stays open until the next resend, the end of the
   private call it answers for, or `close`;
