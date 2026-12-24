@@ -55,14 +55,15 @@ servers, through which it reaches the station:
 3. asks the station for its command channel (one call), as the app does when it opens;
 4. connects that channel (ICE);
 5. listens on it for `--seconds`, recording what the station sends unasked, then closes
-   it;
+   it; meanwhile it sends the app's empty heartbeat twice a second, without which a station
+   may end the channel;
 6. with `--probe-kinds`, after closing that channel, logs in again and places one call
    of each older kind, hanging each up as soon as it is answered (or after a few
    seconds). The media-channel kind may briefly wake a camera.
 
 It sends **no command** to the station: no setting, no guard mode, no live view, no
-download, nothing on the command channel. It registers no push notifications, opens
-no local (P2P) session and writes nothing to your account. The station sees what it sees
+download, nothing but the heartbeat on the command channel. It registers no push notifications,
+opens no local (P2P) session and writes nothing to your account. The station sees what it sees
 when the eufy app connects and stays idle.
 
 ## What the file contains
@@ -86,7 +87,8 @@ not stop the others. Then the facts the support needs:
   channel; never its content. How many encrypted ones the run could open (with the key
   of this connection), and after how many seconds the first one naming the guard mode
   came (the mode itself is not kept; with encrypted messages it could not open, a missing
-  time means unknown, not absent);
+  time means unknown, not absent). Answers to the heartbeat are only counted
+  (`heartbeat_answers`);
 - how long closing the connection took (the run's time limit can end it there);
 - with `--probe-kinds`, the answer codes of the older channel kinds.
 

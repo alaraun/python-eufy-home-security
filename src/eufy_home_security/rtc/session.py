@@ -66,7 +66,7 @@ from .client import Call, SignalingClient
 from .codec import CallKind, Header, ResponseCode
 from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
-from .data_channel import KcpDataChannel
+from .data_channel import HEARTBEAT_INTERVAL, KcpDataChannel
 from .failover import CallFailover, FailoverSignaling, notable_answers
 from .failover import ConnectStep as ConnectStep  # noqa: PLC0414 - this module's API
 from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
@@ -672,14 +672,15 @@ async def connect_data_call(
     """The steps of a data call (kind 5, channel 0) on the logged-in ``signaling``: the CALL through
     ``failover``, the device's answer, the ``file_candidate`` exchange (the coroutine handed to
     ``relay``, which runs it until the call ends), ICE as the controlled side and the KCP data
-    channel, framed as the answer says. ``kcp_type`` is the station's data-channel kind
-    (:func:`~.config.data_channel_kcp_type`), ``content_key``/``content_iv`` the client's own call
-    secrets, the call's key and IV unless the answer replaces them (:attr:`CallAnswer.call_key`);
-    ``answer_timeout`` (default :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first CALL to
-    the answer, ``ice_timeout`` (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step`` receives
-    each :class:`ConnectStep` as it begins (the call from :attr:`ConnectStep.ANSWER` on). Fills
-    ``parts`` as the steps run and closes nothing: the caller closes what ``parts`` holds when this
-    raises. Raises the answer's errors (:class:`~..exceptions.CallRefusedError`,
+    channel, framed as the answer says and with the client's heartbeat. ``kcp_type`` is the
+    station's data-channel kind (:func:`~.config.data_channel_kcp_type`),
+    ``content_key``/``content_iv`` the client's own call secrets, the call's key and IV unless the
+    answer replaces them (:attr:`CallAnswer.call_key`); ``answer_timeout`` (default
+    :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first CALL to the answer, ``ice_timeout``
+    (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step`` receives each :class:`ConnectStep`
+    as it begins (the call from :attr:`ConnectStep.ANSWER` on). Fills ``parts`` as the steps run
+    and closes nothing: the caller closes what ``parts`` holds when this raises. Raises the
+    answer's errors (:class:`~..exceptions.CallRefusedError`,
     :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an answer
     that does not decode, :class:`~..exceptions.UnsupportedError` for a device that picks QUIC and
     :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect in time. Returns the
@@ -733,7 +734,9 @@ async def connect_data_call(
         raise DeviceTimeoutError("the RTC data channel's ICE did not connect in time") from exc
     parts.pair = selected_pair_of(ice)
     on_step(ConnectStep.DATA_CHANNEL, call)
-    parts.channel = KcpDataChannel(ice, prefixed=answer.sdp_info.data_channel)
+    parts.channel = KcpDataChannel(
+        ice, prefixed=answer.sdp_info.data_channel, heartbeat=HEARTBEAT_INTERVAL
+    )
     return call, answer, parts.channel
 
 

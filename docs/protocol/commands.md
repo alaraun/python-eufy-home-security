@@ -288,8 +288,12 @@ that serves reads, and do not resend into a stall — each resend queues again.
   configuration](../reference/devices.md#station-configuration)).
 - **`0x0473` (1139).** The eufy app sends an empty `0x0473` about every 20 s and the
   station answers each with a GCM body of 8 zero bytes **[verified]** — a keepalive,
-  not a status read. The library sends it only to a standalone device while it streams
+  not a status read. Over P2P the library sends it only to a standalone device while it
+  streams
   ([media.md](media.md#standalone-device-open-17001000-stop-bare-1004-ping-1139-verified)).
+  On a WebRTC data channel it is the client's heartbeat, sent twice a second and not
+  answered by a HomeBase 3 ([rtc-signaling.md § Data
+  channel](rtc-signaling.md#data-channel)).
 
 ## Settings
 

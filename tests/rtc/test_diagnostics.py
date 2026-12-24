@@ -333,7 +333,8 @@ async def test_a_run_sends_only_the_allowed_messages(fake: FakeRtcServer, run: A
     assert set(fake.kinds()) <= allowed
     assert fake.call_kinds() == [CallKind.PRIV1]
     assert fake.device_channels  # the data channel was up
-    assert fake.device_received == []  # nothing was sent on it
+    assert fake.device_received == []  # nothing but heartbeats was sent on it
+    assert fake.heartbeats
 
 
 async def test_the_fake_records_what_its_data_channel_receives(fake: FakeRtcServer) -> None:
@@ -398,6 +399,22 @@ async def test_unasked_frames_are_recorded_without_their_payload(
         (DataMsgType.NOTIFY, 0x0514, 40, subheader.hex(), 3),
         (DataMsgType.COMMAND, None, 17, None, None),
     ]
+
+
+async def test_answers_to_the_clients_heartbeats_are_counted_apart(
+    fake: FakeRtcServer, run: Any
+) -> None:
+    """They fill no place in the frame list; the same frame type as a NOTIFY stays a frame."""
+    answer = encode_frame(0x0473, bytes(8), bytes(6))
+    fake.unasked = [
+        (DataMsgType.COMMAND, answer),
+        (DataMsgType.COMMAND, answer),
+        (DataMsgType.HEARTBEAT, answer),
+        (DataMsgType.NOTIFY, answer),
+    ]
+    channel = (await run()).data_channel
+    assert (channel.messages, channel.heartbeats, channel.heartbeat_answers) == (4, 1, 2)
+    assert [f.link_type for f in channel.frames] == [DataMsgType.NOTIFY]
 
 
 async def test_the_older_link_header_is_recorded(fake: FakeRtcServer, run: Any) -> None:

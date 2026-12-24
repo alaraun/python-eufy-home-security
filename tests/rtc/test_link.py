@@ -39,6 +39,7 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.models import FrameCipher, GuardMode
 from eufy_home_security.p2p.messages import CMD_SET_DEVS_TONE_FILE, string_command_body
 from eufy_home_security.p2p.session import CommandIdentity, CommandOutcome, StationSession
+from eufy_home_security.p2p.session.core import Inbound
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
 from eufy_home_security.p2p.session.recorder import ConnectResult, LinkKind, Purpose
 from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
@@ -482,6 +483,63 @@ async def test_an_on_demand_link_closes_after_its_window_idle(
     ]
     await session.async_get_params()
     assert len(fake.device_channels) == 2
+
+
+@pytest.mark.parametrize("idle_close", [0.0, 0.3])
+async def test_heartbeats_do_not_hold_an_on_demand_link_past_its_window(
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    idle_close: float,
+) -> None:
+    """Heartbeats are no use of the station: the link closes at the first idle check past its
+    window although several went out in it, and none follows."""
+    monkeypatch.setattr(session_mod, "_IDLE_CHECK_EVERY", 0.05)
+    monkeypatch.setattr(rtc_session_mod, "HEARTBEAT_INTERVAL", 0.02, raising=False)
+    session = make(on_demand=True, idle_close=idle_close)
+    await session.async_start()
+    await session.async_get_params()
+    used = session._last_used
+    sent = len(fake.heartbeats)
+    await asyncio.sleep(idle_close * 0.7)
+    assert session._last_used == used
+    assert len(fake.heartbeats) - sent >= idle_close * 10
+
+    await _wait_until(lambda: not session.connected)
+    await _wait_until(lambda: not _link(session)._running)
+
+    await asyncio.sleep(0.05)
+    sent = len(fake.heartbeats)
+    await asyncio.sleep(0.1)
+    assert len(fake.heartbeats) == sent > 0
+    assert len(fake.device_channels) == 1
+
+
+@pytest.mark.parametrize("body", [b"", bytes(8)], ids=["returned", "answered"])
+async def test_an_answer_to_a_heartbeat_reaches_no_request(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+) -> None:
+    """A station's frame of the heartbeat's type on the command channel is no
+    acknowledgement: the session never sees it and it counts nowhere."""
+    session = make()
+    await session.async_get_params()
+    seen: list[int] = []
+    dispatch = session._dispatch
+
+    def record(inbound: Inbound) -> None:
+        seen.append(inbound.type)
+        dispatch(inbound)
+
+    monkeypatch.setattr(session, "_dispatch", record)
+    answer = encode_frame(FrameType.DEV_STATUS, body, bytes(6))
+    fake.device_channels[-1].send_nowait(answer, msg_type=DataMsgType.COMMAND)
+    fake.station.push_camera_event(3102)
+    await _wait_until(lambda: seen)
+    assert FrameType.DEV_STATUS not in seen
+    assert session.stats().dropped_undecodable == 0
 
 
 _LATE_ANSWER = 0.4

@@ -34,6 +34,7 @@ from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import live_call as live_call_mod
 from eufy_home_security.rtc import servers as servers_mod
+from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import CallEvent, SignalingClient
 from eufy_home_security.rtc.codec import BodyType, Header, MessageType
 from eufy_home_security.rtc.command import CommandCipher, is_sealed
@@ -1890,5 +1891,27 @@ async def test_a_login_that_times_out_by_itself_keeps_its_error_on_the_second_st
             await drop_client(opener)
             with pytest.raises(DeviceTimeoutError, match="answer to LOGIN"):
                 await waiting
+    finally:
+        await opener.close()
+
+
+async def test_the_data_call_beside_a_live_view_beats_until_the_view_closes(
+    station: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "HEARTBEAT_INTERVAL", 0.02)
+    station.data_device = device
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_with_data_call(opener)
+            while device.heartbeats < 3:
+                await asyncio.sleep(0.01)
+            await stream.aclose()
+            while opener._closing:
+                await asyncio.sleep(0.01)
+            assert opener._data is None
+            seen = device.heartbeats
+            await asyncio.sleep(0.2)
+            assert device.heartbeats <= seen + 1
     finally:
         await opener.close()

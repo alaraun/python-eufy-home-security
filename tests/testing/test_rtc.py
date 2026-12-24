@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import struct
 import subprocess
@@ -12,7 +13,7 @@ from typing import Any, cast
 
 import pytest
 
-from eufy_home_security.exceptions import CallRefusedError
+from eufy_home_security.exceptions import CallRefusedError, CommunicationError
 from eufy_home_security.p2p.xzyh import (
     HEADER_LEN,
     FrameCipher,
@@ -32,7 +33,12 @@ from eufy_home_security.rtc.codec import (
     MessageType,
 )
 from eufy_home_security.rtc.command import encrypt_command
-from eufy_home_security.rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
+from eufy_home_security.rtc.data_channel import (
+    HEARTBEAT_FRAME,
+    DataMsgType,
+    KcpDataChannel,
+    LinkMessage,
+)
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import (
@@ -357,3 +363,30 @@ def test_an_ignored_call_stays_unanswered_and_the_next_one_is_answered() -> None
     fake = FakeRtcServer(ignore_calls=1)
     answers = _scripted_call(fake, [1, 1, 2, 1, 2])
     assert answers == [(1, 100), (1, 100), (2, 100), (2, 200), (1, 100), (2, 100), (2, 200)]
+
+
+@pytest.mark.parametrize("kind", [FakeRtcServer, FakeRtcStation])
+async def test_the_fake_keeps_heartbeats_apart_and_ends_a_silent_channel(
+    kind: type[FakeRtcServer],
+) -> None:
+    """Heartbeats and commands alike hold a channel up under ``idle_close``; nothing answers a
+    heartbeat, and only one in the eufy app's exact form is one."""
+    fake = kind(idle_close=0.6)
+    ice = fake.ice_factory()
+    assert ice.peer is not None
+    fake._attach(ice.peer)
+    channel = KcpDataChannel(ice)
+    command = encode_frame(FrameType.PARAM_NOTIFY, b"", bytes(6))
+    marked = encode_frame(FrameType.DEV_STATUS, b"", bytes([1, 0, 0xFF, 0, 0, 0]))
+    try:
+        for payload in (HEARTBEAT_FRAME, command, HEARTBEAT_FRAME, marked):
+            await channel.send_message(payload)
+            await asyncio.sleep(0.25)
+        assert [m.payload for m in fake.heartbeats] == [HEARTBEAT_FRAME] * 2
+        assert [m.payload for m in fake.device_received] == [command, marked]
+        async with asyncio.timeout(2):
+            failure = await channel.wait_closed()
+        assert isinstance(failure, CommunicationError)
+    finally:
+        await channel.close()
+        await fake.close()

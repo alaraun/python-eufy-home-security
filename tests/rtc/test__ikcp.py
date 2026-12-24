@@ -132,3 +132,35 @@ def test_a_full_receive_window_announces_its_reopening() -> None:
     k.probe = 0
     k.get_received()
     assert k.probe & _ikcp.IKCP_ASK_TELL
+
+
+@pytest.mark.parametrize(("limit", "alive"), [(0, True), (_ikcp.IKCP_DEADLINK, False)])
+def test_fast_resends_without_a_limit_do_not_end_a_link_the_peer_acknowledges(
+    limit: int, alive: bool
+) -> None:
+    """One segment is lost again and again while the peer acknowledges 60 newer ones: only a
+    limited fast resend counts towards the dead link."""
+    a, b = _configured(1), _configured(1)
+    a.fastlimit = limit
+    sent: list[bytes] = []
+    acks: list[bytes] = []
+    a.include_outbound_handler(lambda _kcp, data: sent.append(bytes(data)))
+    b.include_outbound_handler(lambda _kcp, data: acks.append(bytes(data)))
+    a.enqueue(b"lost")
+    a.flush(0)
+    sent.clear()
+    resent = 0
+    for _ in range(60):
+        a.enqueue(b"newer")
+        a.flush(1)
+        resent += sum(b"lost" in datagram for datagram in sent)
+        for datagram in sent:
+            if b"lost" not in datagram:
+                b.receive(datagram)
+        sent.clear()
+        b.flush(1)
+        for datagram in acks:
+            a.receive(datagram)
+        acks.clear()
+    assert resent >= _ikcp.IKCP_DEADLINK - 1
+    assert (a.state == 0) is alive

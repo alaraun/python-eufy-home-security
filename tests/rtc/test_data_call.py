@@ -19,15 +19,21 @@ from eufy_home_security.exceptions import (
     DeviceTimeoutError,
     ProtocolError,
 )
-from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
+from eufy_home_security.p2p.xzyh import FrameType, decode_frame, encode_frame
 from eufy_home_security.rtc import data_call as data_call_mod
+from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.codec import CallKind
 from eufy_home_security.rtc.command import is_sealed
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI
 from eufy_home_security.rtc.data_call import DataCall, open_data_call
-from eufy_home_security.rtc.data_channel import DataMsgType, KcpDataChannel
+from eufy_home_security.rtc.data_channel import (
+    DataMsgType,
+    KcpDataChannel,
+    LinkMessage,
+)
 from eufy_home_security.rtc.failover import CallFailover
 from eufy_home_security.rtc.signaling import CallEventKind
+from eufy_home_security.testing.rtc import is_client_heartbeat
 from eufy_home_security.testing.rtc_media import FakeLiveDevice
 
 from .test__tasks import converts_its_cancel
@@ -39,6 +45,13 @@ STOP = (1004, struct.pack("<I", 3))
 def usable(call: DataCall) -> bool:
     """Whether ``call`` is usable, read afresh (not narrowed by an earlier assert)."""
     return call.usable
+
+
+async def next_command(station: KcpDataChannel) -> LinkMessage:
+    """The next message the station's end gets that is no heartbeat."""
+    while is_client_heartbeat(message := await station.recv_message()):
+        pass
+    return message
 
 
 async def open_call(signaling: StubSignaling, ice: Any, **kwargs: Any) -> DataCall:
@@ -201,9 +214,9 @@ async def test_a_command_is_a_sealed_command_message() -> None:
         station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             request = asyncio.ensure_future(call.request(1700, b'{"x":1}', channel=3, timeout=2))
-            message = await station.recv_message()
+            message = await next_command(station)
             empty = asyncio.ensure_future(call.request(1004, b"", channel=0, timeout=0.2))
-            bare = await station.recv_message()
+            bare = await next_command(station)
             request.cancel()
             with pytest.raises((asyncio.CancelledError, DeviceTimeoutError)):
                 await request
@@ -229,7 +242,7 @@ async def test_only_a_command_message_answers_a_command() -> None:
         station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             request = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
-            await station.recv_message()
+            await next_command(station)
             refused = encode_frame(1004, struct.pack("<i", 5) + bytes(4), bytes(6))
             await station.send_message(refused, msg_type=DataMsgType.NOTIFY)
             await asyncio.sleep(0.05)
@@ -252,11 +265,11 @@ async def test_each_acknowledgement_answers_one_request_in_order() -> None:
         station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             first = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
-            await station.recv_message()
+            await next_command(station)
             second = asyncio.ensure_future(
                 call.request(1004, struct.pack("<I", 4), channel=4, timeout=2)
             )
-            await station.recv_message()
+            await next_command(station)
             ok = encode_frame(1004, struct.pack("<i", 0), bytes(6))
             await station.send_message(ok, msg_type=DataMsgType.COMMAND)
             await first
@@ -457,3 +470,49 @@ async def test_a_cancel_while_connecting_hangs_up() -> None:
         await task
     assert signaling.hangups == 1
     assert client.closed
+
+
+async def test_the_data_call_sends_heartbeats_until_it_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_mod, "HEARTBEAT_INTERVAL", 0.02, raising=False)
+    device = FakeLiveDevice()
+    before = _pending_tasks()
+    try:
+        async with asyncio.timeout(5):
+            call, _ = await data_call(device)
+            while device.heartbeats < 3:
+                await asyncio.sleep(0.01)
+            await call.request(*STOP, channel=3, timeout=2)
+            await call.close()
+        seen = device.heartbeats
+        await asyncio.sleep(0.1)
+        assert device.heartbeats <= seen + 1  # one was still on its way
+    finally:
+        await device.close()
+    assert device.commands == [(1004, 3, STOP[1])]
+    assert device.refused == []
+    assert _pending_tasks() <= before
+
+
+@pytest.mark.parametrize("body", [b"", bytes(8)], ids=["returned", "answered"])
+async def test_an_answer_to_a_heartbeat_is_dropped_silently(
+    body: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.data_call")
+    signaling = StubSignaling(offer())
+    client, end = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
+        try:
+            request = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
+            await next_command(station)
+            answer = encode_frame(FrameType.DEV_STATUS, body, bytes(6))
+            await station.send_message(answer, msg_type=DataMsgType.COMMAND)
+            await station.send_message(encode_frame(1004, b"", bytes(6)))
+            await request
+        finally:
+            await call.close()
+            await station.close()
+    assert [r.getMessage() for r in caplog.records if "without a request" in r.getMessage()] == []

@@ -365,6 +365,8 @@ class RtcLink:
             self._session._on_lost(lost)
 
     def _on_message(self, conn: _Connection, message: LinkMessage) -> None:
+        if message.heartbeat_answer:
+            return
         if message.msg_type == DataMsgType.COMMAND:
             channel = COMMAND_CHANNEL
         elif message.msg_type == DataMsgType.NOTIFY:

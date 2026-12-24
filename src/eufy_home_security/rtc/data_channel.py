@@ -35,6 +35,7 @@ from typing import Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
 from ..exceptions import CommunicationError, ProtocolError, UnsupportedError
+from ..p2p.xzyh import FrameType, encode_frame
 from . import _ikcp
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +53,14 @@ _LINK_CONST: Final = 1
 OUTER_HEAD_MAGIC: Final = 0x585A5948
 #: Outer-head length: magic, flags, body length, CRC32, offset, then the body.
 OUTER_HEAD_LEN: Final = 20
+
+#: The client's heartbeat, the payload of a COMMAND message: an empty frame of type 0x0473,
+#: its subheader zero, never sealed.
+HEARTBEAT_FRAME: Final = encode_frame(FrameType.DEV_STATUS, b"", bytes(6))
+#: Its magic and frame type.
+_HEARTBEAT_HEAD: Final = HEARTBEAT_FRAME[:6]
+#: How often the client sends its heartbeat, in seconds (the eufy app's interval).
+HEARTBEAT_INTERVAL: Final = 0.5
 
 #: The KCP datagram prefix of a kcp_type-2 peer.
 KCP_PREFIX_LEN: Final = 32
@@ -73,7 +82,7 @@ class DataMsgType(IntEnum):
     PLAYBACK = 4
     """Playback stream data."""
     HEARTBEAT = 0x63
-    """A keep-alive: a bare 16-byte XZYH frame of type 0x0473."""
+    """The station's keep-alive. The client's is a COMMAND message (:data:`HEARTBEAT_FRAME`)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +94,13 @@ class LinkMessage:
     payload: bytes
     header_len: int = LINK_HEADER_LEN
     """The link header's length: :data:`LINK_HEADER_LEN`, or the older 20 bytes."""
+
+    @property
+    def heartbeat_answer(self) -> bool:
+        """Whether a station's message answers (or returns) the client's heartbeat: a COMMAND
+        message with a frame of its type. It acknowledges no command: the client sends none of
+        that type on this channel."""
+        return self.msg_type == DataMsgType.COMMAND and self.payload.startswith(_HEARTBEAT_HEAD)
 
 
 def encode_link_frame(
@@ -220,10 +236,16 @@ class KcpDataChannel:
     :meth:`recv_message` as :class:`LinkMessage`. A task drives KCP's timers. Construct
     it inside a running event loop.
 
+    With ``heartbeat`` (seconds) the channel sends :data:`HEARTBEAT_FRAME` as a COMMAND
+    message: the first before any other message, then one per ``heartbeat`` until the channel
+    ends, none while an earlier message still waits for KCP's window. Nothing waits for an
+    answer to it. A channel to a HomeBase 3 is lost when the client sends nothing on it.
+
     When the transport fails, or KCP gives up on a segment the peer never acknowledges
-    (a dead link: 20 transmissions), the channel stops: :meth:`recv_message` and
-    :meth:`send_message` raise :class:`~.exceptions.CommunicationError`, as they do
-    after :meth:`close`; :meth:`wait_closed` returns. At most
+    (a dead link: 20 transmissions, fast resends not counted), the channel stops:
+    :meth:`recv_message` and :meth:`send_message` raise
+    :class:`~.exceptions.CommunicationError`, as they do after :meth:`close`;
+    :meth:`wait_closed` returns. At most
     :data:`MAX_QUEUED_MESSAGES` inbound messages wait to be read.
     """
 
@@ -234,6 +256,7 @@ class KcpDataChannel:
         conv: int = KCP_CONV_COMMAND,
         old_protocol: bool = False,
         prefixed: bool = True,
+        heartbeat: float | None = None,
     ) -> None:
         self._transport = transport
         self._conv = conv
@@ -243,6 +266,9 @@ class KcpDataChannel:
         self._kcp.set_performance_options(True, _KCP_INTERVAL_MS, _KCP_RESEND, True)
         self._kcp.set_window_size(_KCP_WINDOW, _KCP_WINDOW)
         self._kcp.set_maximum_transmission(_KCP_MTU)
+        # Fast resend without a limit (the eufy app keeps KCP's 5): heartbeats lost in an outage
+        # would else hold up the next command until their own timers, which grow with every resend.
+        self._kcp.fastlimit = 0
         self._kcp.include_outbound_handler(self._on_segment)
         self._outbound: deque[bytes] = deque()
         self._received: asyncio.Queue[LinkMessage | None] = asyncio.Queue()
@@ -253,6 +279,9 @@ class KcpDataChannel:
         loop = asyncio.get_running_loop()
         self._ended: asyncio.Future[BaseException | None] = loop.create_future()
         self._kicker: asyncio.Task[None] | None = None
+        self._heartbeat = heartbeat
+        self._heartbeat_due = loop.time()
+        self._beat()
         self._tasks = [loop.create_task(self._read_loop()), loop.create_task(self._tick())]
 
     def _on_segment(self, _kcp: _ikcp.KCP, data: bytes) -> None:
@@ -312,6 +341,15 @@ class KcpDataChannel:
         token = (self._kcp.snd_nxt + len(self._kcp.snd_queue) - 1) & 0xFFFFFFFF
         self._kcp.flush()
         return token
+
+    def _beat(self) -> None:
+        """Queue a heartbeat when one is due (the tick sends it)."""
+        now = asyncio.get_running_loop().time()
+        if self._heartbeat is None or now < self._heartbeat_due:
+            return
+        self._heartbeat_due = now + self._heartbeat
+        if not self._kcp.snd_queue:
+            self._queue(HEARTBEAT_FRAME, DataMsgType.COMMAND)
 
     def _kick(self) -> None:
         """Send what KCP queued now rather than on the next tick."""
@@ -383,6 +421,7 @@ class KcpDataChannel:
     async def _tick(self) -> None:
         try:
             while True:
+                self._beat()
                 self._kcp.update()
                 if self._kcp.state == _KCP_DEAD:
                     self._fail(CommunicationError("RTC data channel peer stopped acknowledging"))

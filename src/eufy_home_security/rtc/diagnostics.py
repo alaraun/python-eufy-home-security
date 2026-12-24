@@ -20,9 +20,10 @@
 6. with ``probe_kinds``, after the session closed: a fresh client logs in to the same
    server and places one CALL of kinds 1, 3 and 4 each, their answer codes only.
 
-Nothing is sent on the data channel and no command, setting or mode is touched; on the
-wire go only DISCOVER, LOGIN, the MESSAGE ping and its answers, the CALLs with their ACK,
-INFO (ICE candidates) and HANGUP, ICE checks and KCP acknowledgements. A failed step is
+No command is sent and no setting or mode is touched; on the wire go only DISCOVER, LOGIN,
+the MESSAGE ping and its answers, the CALLs with their ACK, INFO (ICE candidates) and
+HANGUP, ICE checks, KCP acknowledgements and the data channel's empty heartbeat, which keeps
+it open while it is watched. A failed step is
 recorded (by error class, and code for a library error) and the steps that need it are
 skipped; the run never raises for a station's answer or another library's error (only a
 cancel ends it) and is bounded by :func:`station_budget`. The session closes when the watch ends,
@@ -286,6 +287,8 @@ class DataChannelReport:
     watched: float = 0.0
     messages: int = 0
     heartbeats: int = 0
+    heartbeat_answers: int = 0
+    """The station's answers to the client's own heartbeat."""
     header_lens: tuple[int, ...] = ()
     frames: tuple[FrameRecord, ...] = ()
     frames_dropped: int = 0
@@ -785,7 +788,7 @@ async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelR
     if answer is not None:
         kcp_type = KCP_TYPE_MULTI if answer.sdp_info.data_channel else KCP_TYPE_SINGLE
     began = run.loop.time()
-    messages = heartbeats = dropped = sealed_opened = sealed_unread = 0
+    messages = heartbeats = heartbeat_answers = dropped = sealed_opened = sealed_unread = 0
     guard_mode_at: float | None = None
     key = _notify_key(answer)
     header_lens: set[int] = set()
@@ -814,6 +817,9 @@ async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelR
         if message.msg_type == DataMsgType.HEARTBEAT:
             heartbeats += 1
             continue
+        if message.heartbeat_answer:
+            heartbeat_answers += 1
+            continue
         at = _frame_time(began, run.loop.time())
         form, names_guard_mode = _names_guard_mode(message.payload, key)
         sealed_unread += form == "unread"
@@ -838,6 +844,7 @@ async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelR
         watched=watched,
         messages=messages,
         heartbeats=heartbeats,
+        heartbeat_answers=heartbeat_answers,
         header_lens=tuple(sorted(header_lens)),
         frames=tuple(frames),
         frames_dropped=dropped,

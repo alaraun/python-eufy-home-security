@@ -30,6 +30,7 @@ from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
 from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
 from ..rtc.sdp import SdpInfo
+from .rtc import is_client_heartbeat
 
 MEDIA_KEY: Final = b"KKKKKKKKkkkkkkkk"
 """A synthetic in-frame content key (16 ASCII bytes, as a client's CALL names one)."""
@@ -346,6 +347,8 @@ class FakeLiveDevice:
     frames_sent: int = 0
     data_calls: int = 0
     """Data calls attached."""
+    heartbeats: int = 0
+    """The client's heartbeats on the data calls; nothing answers them."""
 
     def __post_init__(self) -> None:
         self.opened = asyncio.Event()
@@ -400,7 +403,9 @@ class FakeLiveDevice:
         with contextlib.suppress(CommunicationError):
             while True:
                 message = await channel.recv_message()
-                if message.msg_type == DataMsgType.COMMAND:
+                if is_client_heartbeat(message):
+                    self.heartbeats += 1
+                elif message.msg_type == DataMsgType.COMMAND:
                     self._take(message.payload, call)
 
     def _spawn(self, coro: Any) -> asyncio.Task[None]:
