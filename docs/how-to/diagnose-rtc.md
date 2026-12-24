@@ -53,7 +53,8 @@ servers, through which it reaches the station:
    device paired to it (nothing is sent);
 2. logs in to the signaling server, as the eufy app does;
 3. asks the station for its command channel (one call), as the app does when it opens;
-4. connects that channel (ICE), directly or over eufy's relay, whichever the station picks;
+4. connects that channel (ICE), directly or over eufy's relay, which it offers only when
+   no direct path answers; the station picks;
 5. listens on it for `--seconds`, recording what the station sends unasked, then closes
    it; meanwhile it sends the app's empty heartbeat twice a second, without which a station
    may end the channel;
@@ -81,8 +82,8 @@ not stop the others. Then the facts the support needs:
   description, the shape of its session description (lengths and flag bytes, not the
   values), and whether the key and IV in it repeat the ones the call sent (`answer_sdp_key`,
   `answer_sdp_iv`: `repeated` or `differs`, never the values);
-- the kinds of ICE candidates on each side (host, server-reflexive, relay) and the pair
-  that connected;
+- the kinds of ICE candidates on each side (host, server-reflexive, relay; the client's
+  relay only when it was offered) and the pair that connected;
 - for every message the station sent unasked: its type, length, header bytes and
   channel; never its content. How many encrypted ones the run could open (with the key
   of this connection), and after how many seconds the first one naming the guard mode

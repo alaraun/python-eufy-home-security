@@ -267,11 +267,15 @@ kind-5 call).
    client's byte it is always KCP (a device that picked QUIC would raise
    `UnsupportedError`);
 4. ICE as the controlled side over `aioice` (`rtc/ice.py`: UDP and IPv4 only, the call's
-   TURN relay, at most 16 remote candidates), the candidates exchanged as above; the
-   client's own are sent again after 0.3, 0.4, ... s (100 ms steps, 200 ms from the
-   sixth) until the device acknowledges each. ICE must connect within 20 s, the eufy
-   app's wait. The device does not signal the end of its candidates, and aioice fails
-   ICE only after it, so a failed ICE ends at those 20 s as `DeviceTimeoutError`;
+   TURN relay, at most 16 remote candidates), the candidates exchanged as above. The
+   client's host candidates go out once the TURN server has allocated a relay address,
+   refused, or stayed silent for 5 s; its relay candidate goes out later, under the next
+   number, and only when no direct path answers ([Direct or relayed](#direct-or-relayed)).
+   They are sent again after 0.3, 0.4, ... s (100 ms steps, 200 ms from the sixth) until
+   the device acknowledges each; the relay candidate starts these waits over. ICE must
+   connect within 20 s, the eufy app's wait. The device does not signal the end of its
+   candidates, and aioice fails ICE only after it, so a failed ICE ends at those 20 s as
+   `DeviceTimeoutError`;
 5. the KCP data channel over the ICE connection, framed as the answer's byte 2 says (bit
    0: the 32-byte prefix), with the client's heartbeat ([Data channel](#data-channel)).
 
@@ -330,10 +334,10 @@ refused with 480 is followed by a new login as well; after it the supervisor's c
 waits for the session's own reconnect (at most 60 s) instead of starting another, so the
 two schedules never add up. Every failed or lost connect ends its data call locally (no
 HANGUP, see [Sequence](#sequence)). `close` ends the data call and closes every socket
-and task, the ICE connectivity checks of a connect still running included. One leftover
-is aioice's: with a TURN server in the call, a cancel or close while candidates are
-gathered leaves aioice's TURN allocation running until its request times out, or its
-socket open when the server answers after it. Commands go over the channel through the
+and task, the ICE connectivity checks of a connect still running included. One step is
+not waited for: `aioice` cannot break off a TURN allocation, so after a cancel or close
+while candidates are gathered it runs on in the background for at most 5 s, and an
+allocation the server makes by then is deleted. Commands go over the channel through the
 [station link](#station-link).
 
 `on_connection` reports each connection of the session: None once a data channel is up
@@ -351,8 +355,9 @@ header's length (`LinkMessage.header_len`). `rtc/diagnostics.py` reads them for
 connects begun and made, the steps the newest connect reached, the data CALLs' answer
 codes (the first 64 answers of each CALL counted by code, at most 16 distinct codes,
 later ones as `other`), the newest connect's candidate types on each side (`host`,
-`srflx`, `prflx`, `relay`, any other as `other`; the device's counted as they arrive,
-also those ICE then rejects), whether its CALL was accepted with a TURN relay (None
+`srflx`, `prflx`, `relay`, any other as `other`; the client's counted as they go out, so
+no `relay` when a direct path answered; the device's as they arrive, also those ICE then
+rejects), whether its CALL was accepted with a TURN relay (None
 while no 100 or 200 arrived), its selected pair's types, the time the newest successful
 connect took, and the last error's class and code, how many signaling servers it knows,
 logged in to and marked failed, and how the newest answer carried `crypto_key` and
@@ -489,12 +494,36 @@ cache; the session does not, and it does not read back the records it reports to
 eufy's signaling server carries every login and CALL, so no WebRTC connection comes up
 without it. The connection itself, a data channel or a live call, runs on the ICE pair the
 station picks: directly between the two sides, or through the TURN relay the CALL's answer
-names **[app]**. The client offers both and refuses neither.
+names **[app]**.
+
+The client offers its own relay address only when no direct path answers. This is the
+library's own choice: the eufy app always offers its relay, as soon as it is allocated
+**[app]**. On the data call, the live call and in `diagnose rtc`:
+
+- the host candidates go out first; the relay is allocated, but its candidate is not sent
+  and the client checks nothing through it;
+- 1 s after the client's checks began (`RELAY_HOLD`) the relay candidate goes out and its
+  checks start, unless a direct pair has answered one of the client's checks by then. In
+  that case the client waits on for the station to nominate a pair, until 8 s after the
+  begin (`RELAY_LAST`), then offers the relay all the same. A pair of a host candidate of
+  the client with any candidate of the station counts as direct here, also with the
+  station's own relay address;
+- the first pair the station nominates, direct or relayed, carries the connection to its
+  end. The other side is closed, and a relay allocation that is not used is deleted;
+- without a TURN server in the call, or when it gives no relay address, the host
+  candidates are all there is.
+
+So a connection that only a relay can carry comes up about a second later than with the
+relay offered at once, up to 8 s later when the direct path answers but is not nominated.
+The relay candidate's line names no address of the client (`raddr 0.0.0.0 rport 9`). The
+client refuses no pair: a station can still pick a relayed one, through its own relay
+address or once the client's was offered.
 
 A station on the client's own LAN may pick the relay: 4 of 20 data channels to a HomeBase 3
 did, and 2 of 10 live calls (connected, no video asked for); the others were direct
-**[verified]**. None changed its pair while it was watched (6 to 8 s for most, 130 s for one
-over the relay). `link.pair` of an entry in `last_attempts` names a data channel's pair
+**[verified]**, with a client that offered its relay together with its host candidates.
+None changed its pair while it was watched (6 to 8 s for most, 130 s for one over the
+relay). `link.pair` of an entry in `last_attempts` names a data channel's pair
 (above): `relay` on either side is a relayed connection. A live call's pair is not recorded.
 
 The relay sees both sides' addresses and the size and time of every packet, and can read
@@ -752,7 +781,9 @@ raises `ProtocolError` with no candidate sent). The call takes its key with the 
 the eufy app does **[app]**: a device INFO changes neither, also one that carries `sdp`,
 `crypto_key` or `crypto_iv` (one DEBUG line per 5 minutes per station names those fields).
 ICE runs as the controlled side, candidates going both ways as INFO `{"candidate": ...}`
-(at most 16 of the device's taken), within 20 s or `DeviceTimeoutError`. A refusal, an
+(at most 16 of the device's taken; each of the client's sent once, its relay candidate only
+when no direct path answers: [Direct or relayed](#direct-or-relayed)), within 20 s or
+`DeviceTimeoutError`. A refusal, an
 answer that does not decode or ICE that does not connect hangs the call up and closes the
 connection before the error is raised. `MediaCall.stream` is the live view
 (`rtc/live_stream.py` `RtcLiveStream`), with the surface of a P2P live stream: iterate it

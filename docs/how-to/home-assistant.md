@@ -5255,7 +5255,8 @@ ICE consent checks sent and answered, the packets received, how long before the 
 answer and the last packet came, the pair's candidate types and whether the client was
 connected to its own address:
 [rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
-candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
+candidate types on each side (the client's own as they go out: its `relay` only when no
+direct path answered) and of the selected pair (`host`, `srflx`, `prflx`,
 `relay`, any other as `other`), whether the call was accepted with a TURN relay (None
 while no answer accepted it), the time to connect, the last error's class and code and
 how many signaling servers the session knows, logged in to and marked failed (it fails
