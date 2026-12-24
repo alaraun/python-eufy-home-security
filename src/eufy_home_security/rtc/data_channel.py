@@ -239,12 +239,13 @@ class KcpDataChannel:
     With ``heartbeat`` (seconds) the channel sends :data:`HEARTBEAT_FRAME` as a COMMAND
     message: the first before any other message, then one per ``heartbeat`` until the channel
     ends, none while an earlier message still waits for KCP's window. Nothing waits for an
-    answer to it. A HomeBase 3 ends a channel on which the client sends nothing.
+    answer to it. A channel to a HomeBase 3 is lost when the client sends nothing on it.
 
     When the transport fails, or KCP gives up on a segment the peer never acknowledges
-    (a dead link: 20 transmissions), the channel stops: :meth:`recv_message` and
-    :meth:`send_message` raise :class:`~.exceptions.CommunicationError`, as they do
-    after :meth:`close`; :meth:`wait_closed` returns. At most
+    (a dead link: 20 transmissions, fast resends not counted), the channel stops:
+    :meth:`recv_message` and :meth:`send_message` raise
+    :class:`~.exceptions.CommunicationError`, as they do after :meth:`close`;
+    :meth:`wait_closed` returns. At most
     :data:`MAX_QUEUED_MESSAGES` inbound messages wait to be read.
     """
 

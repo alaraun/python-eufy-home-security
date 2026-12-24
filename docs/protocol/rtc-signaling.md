@@ -936,10 +936,10 @@ u32 length | u32 CRC32 | u32 offset`); the client sends none. KCP, both header
 directions and the outer head are **[verified]**. A HomeBase 3 acknowledges a command on
 this channel with a clear frame of the command's type, an `int32le` code first (0, or
 negative for a command it cannot open) **[verified]**. The client keeps at most 256
-unread messages; when KCP has sent a segment 20 times without an acknowledgement (the
-peer went away) the channel ends with `CommunicationError`. The eufy app can also run
-this channel over QUIC, chosen per call as [Session](#session) says **[app]**; only KCP
-is implemented.
+unread messages; when KCP has sent a segment 20 times without an acknowledgement (fast
+resends not counted; the peer went away) the channel ends with `CommunicationError`. The
+eufy app can also run this channel over QUIC, chosen per call as [Session](#session)
+says **[app]**; only KCP is implemented.
 
 **Heartbeat.** The client sends a heartbeat on every data call (a WebRTC station's session,
 the data call beside a live view, `diagnose rtc`): a command message (type 1) whose payload
