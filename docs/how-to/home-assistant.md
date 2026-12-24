@@ -602,7 +602,8 @@ With `rtc=True`, `local` also stands for a station the eufy app reaches only ove
 link instead, without live view, snapshots and recordings; that link needs eufy's signaling
 server and [may run over eufy's
 relay](../protocol/rtc-signaling.md#direct-or-relayed). Label it "over WebRTC through eufy's
-servers (experimental)", not "local control".
+servers (experimental)", not "local control". One that did not answer the LAN probe reads
+`remote`, although it may still be served as `local`: offer that choice for it, unselected.
 
 **Config flow step "stations"** (after the login step):
 
