@@ -205,6 +205,10 @@ class ServerPool:
         last, self._last_login = self._last_login, None
         return last[0] if last is not None and now - last[1] <= LOGIN_LIFETIME else None
 
+    def forget_last_login(self) -> None:
+        """The next new client asks DISCOVER: the server took a login, but refused its CALL."""
+        self._last_login = None
+
     def trying(self, now: float) -> None:
         """A CALL got its 100: alive, and the no-reply wait starts over."""
         self._alive(now)

@@ -805,7 +805,7 @@ async def test_a_start_after_a_failed_one_logs_in_with_the_key_exchange(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
     """At the server of the last login, without a DISCOVER; the CALL is answered."""
-    fake.call_reply = "unavailable"
+    fake.call_reply = "declined"
     session = make_session()
     with pytest.raises(CallRefusedError):
         await session.start()
@@ -815,6 +815,43 @@ async def test_a_start_after_a_failed_one_logs_in_with_the_key_exchange(
     assert session.connected
     assert login_bodies(fake) == KEY_EXCHANGE_LOGIN
     assert session.stats().last_steps[:3] == ("login", "call", "answer")
+    assert MessageType.DISCOVER not in fake.kinds()
+
+
+@pytest.mark.parametrize(
+    ("script", "discovers"), [("unavailable", True), ("declined", False), ("trying", False)]
+)
+async def test_only_a_refusal_without_a_100_makes_the_next_start_discover(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    discovers: bool,
+) -> None:
+    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
+    fake.call_reply = script
+    session = make_session()
+    with pytest.raises((CallRefusedError, DeviceTimeoutError)):
+        await session.start()
+    fake.received.clear()
+    fake.call_reply = "answer"
+    await session.start()
+    assert (MessageType.DISCOVER in fake.kinds()) is discovers
+
+
+async def test_a_reconnect_refused_without_a_100_keeps_the_login_server(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 0.01)
+    session = make_session()
+    await session.start()
+    fake.call_reply = "busy"
+    fake.hang_up()
+    await until(lambda: ends(session)[-1] == ([486], AttemptEnd.REFUSED_BY_SERVER))
+    await session.close()
+    fake.received.clear()
+    fake.call_reply = "answer"
+    await session.start()
     assert MessageType.DISCOVER not in fake.kinds()
 
 
@@ -1138,6 +1175,8 @@ async def test_a_first_start_against_a_dead_server_gives_up_at_its_bound(
             await session.start()
     assert own_tasks(fake) == set()
     assert not session.connected
+    assert ends(session) == [([], "timed_out")]
+    assert session.stats().last_error == "DeviceTimeoutError"
     fake.drop_logins = 0
     await session.start()  # nothing of the given-up start is left in the way
     assert session.connected
@@ -1709,7 +1748,7 @@ async def test_stats_record_a_refused_call_by_its_code(
             await session.start()
     stats = session.stats()
     assert (stats.connect_attempts, stats.connects) == (2, 0)
-    assert stats.last_steps == ("login", "call")  # the second one skips DISCOVER
+    assert stats.last_steps == ("discover", "login", "call")
     assert stats.answer_codes == {str(code): 2}
     assert (stats.last_error, stats.last_error_code) == ("CallRefusedError", code)
     assert stats.seconds_to_connect is None
@@ -1893,6 +1932,19 @@ def test_a_cancel_a_silent_login_and_a_socket_error_are_not_the_stations_silence
     error: BaseException, codes: list[int] | None, end: AttemptEnd
 ) -> None:
     assert session_mod.connect_end(error, codes) is end
+
+
+async def test_stats_call_a_cancelled_start_closed(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.drop_logins = 1
+    session = make_session()
+    start = asyncio.create_task(session.start())
+    await until(lambda: fake.of_type(MessageType.LOGIN))
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert ends(session) == [([], AttemptEnd.CLOSED)]
 
 
 async def test_stats_keep_the_last_ten_attempts(

@@ -188,19 +188,22 @@ class AttemptEnd(StrEnum):
     LOST = "lost"
     """The data channel was up, then the connection was lost."""
     CLOSED = "closed"
-    """The client ended it: a close, a cancel or the start's own time bound."""
+    """The client ended it: a close or a cancel."""
+    TIMED_OUT = "timed_out"
+    """The start's own time bound (:data:`START_TIMEOUT`) ended it."""
     SIGNALING_FAILED = "signaling_failed"
     """DISCOVER, a login or the signaling socket failed."""
     REFUSED_BY_SERVER = "refused_by_server"
-    """The CALL got an error code and no 100 before it: the signaling server's answer."""
+    """The CALL got an error code and no 100 before it (inferred: the signaling server's
+    answer)."""
     REFUSED_BY_STATION = "refused_by_station"
-    """The CALL got a 100, then an error code."""
+    """The CALL got a 100, then an error code (inferred: the station's answer)."""
     HUNG_UP = "hung_up"
     """The station hung up before its answer."""
     NO_ANSWER = "no_answer"
     """The CALL got nothing at all."""
     STATION_SILENT = "station_silent"
-    """The CALL got the signaling server's 100 and nothing from the station."""
+    """The CALL got a 100 and nothing after it."""
     NOT_CONNECTED = "not_connected"
     """The station answered, but the data channel did not come up."""
 
@@ -929,6 +932,8 @@ class RtcSession:
                 async with asyncio.timeout(START_TIMEOUT):
                     await asyncio.wait({first, run}, return_when=asyncio.FIRST_COMPLETED)
             except (asyncio.CancelledError, TimeoutError) as exc:
+                if isinstance(exc, TimeoutError) and self._newest is not None:
+                    self._newest.end = AttemptEnd.TIMED_OUT
                 cancel_reaped(run, _LOGGER, self._run_what)
                 try:
                     await _finish(run)  # a cancel during the cleanup wins over the timeout
@@ -938,9 +943,10 @@ class RtcSession:
                     if self._run is run:
                         self._run = None
                 if isinstance(exc, TimeoutError):
-                    raise DeviceTimeoutError(
+                    self._last_error = DeviceTimeoutError(
                         f"the RTC session did not connect within {START_TIMEOUT:.0f} s"
-                    ) from exc
+                    )
+                    raise self._last_error from exc
                 raise
             if first.done():
                 if first.exception() is not None and self._run is run:
@@ -1114,7 +1120,10 @@ class RtcSession:
         try:
             await self._until_lost(attempt)
         except BaseException as exc:
-            attempt.end = connect_end(exc, attempt.call.codes if attempt.call else None)
+            if attempt.end is AttemptEnd.CONNECTING:
+                attempt.end = connect_end(exc, attempt.call.codes if attempt.call else None)
+            if not keep and attempt.end is AttemptEnd.REFUSED_BY_SERVER:
+                self._failover.servers.forget_last_login()
             await self._close_attempt(attempt, keep_login=keep and _usable(attempt))
             raise
         attempt.end = AttemptEnd.UP

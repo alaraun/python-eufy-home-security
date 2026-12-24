@@ -227,7 +227,8 @@ kind-5 call).
 1. DISCOVER, LOGIN, the ping. A new client skips DISCOVER and signs in at the server of
    the station's last login when that is at most 23 h old, as the eufy app starts at its
    saved server; the server counts once, so a sign-in that does not succeed there is
-   followed by a DISCOVER (`CallFailover.sign_in`, also for the live calls);
+   followed by a DISCOVER (`CallFailover.sign_in`, also for the live calls). So is a first
+   connect whose CALL got an error code and no 100;
 2. a kind-5 CALL on channel 0 whose `sdp_info` byte 2 has bit 0 set when the station's
    kcp_type is 2 and never bit 1. The eufy app also sets bit 1 when it offers QUIC; this
    client runs KCP only;
@@ -341,19 +342,19 @@ Each has the answers to its newest CALL in order as `[code, milliseconds after t
 | `end` | the connect |
 |---|---|
 | `connecting`, `up` | is under way; holds |
-| `lost`, `closed` | was up and lost; was ended by the client (a close, a cancel, the start's 180 s bound) |
+| `lost`, `closed` | was up and lost; was ended by the client (a close, a cancel) |
+| `timed_out` | was not up within the start's 180 s |
 | `signaling_failed` | failed at DISCOVER, at a login or on the signaling socket |
-| `refused_by_server` | its CALL got an error code and no 100: the signaling server refused it |
-| `refused_by_station` | its CALL got a 100, then an error code |
+| `refused_by_server` | its CALL got an error code and no 100: the signaling server refused it (inferred) |
+| `refused_by_station` | its CALL got a 100, then an error code: the station refused it (inferred) |
 | `hung_up` | was hung up before the station's answer |
 | `no_answer` | its CALL got no answer at all |
 | `station_silent` | its CALL got the server's 100 and nothing from the station |
 | `not_connected` | was answered by the station, but the data channel did not come up |
 
-A 480 has more than one cause: a station that is offline or in another call can be refused
-too, whatever the login before the CALL. Which side sent a refusal is inferred from the 100
-([Sequence](#sequence) step 4). The CALL step logs the same answers of a data call and of a
-live call at DEBUG.
+A 480 may have other causes than the login before the CALL. Which side sent a refusal is
+inferred from the 100 ([Sequence](#sequence) step 4). The CALL step logs the same answers of
+a data call and of a live call at DEBUG, except for a CALL the failover gave up.
 
 ### Server failover
 
