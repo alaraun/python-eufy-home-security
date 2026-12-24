@@ -24,7 +24,7 @@ from eufy_home_security.rtc import client as client_mod
 from eufy_home_security.rtc import codec
 from eufy_home_security.rtc.client import MAX_CALL_EVENTS, Call, CallEvent, SignalingClient
 from eufy_home_security.rtc.codec import CallKind, Header, MessageBody, MessageType
-from eufy_home_security.rtc.config import QuickLogin, ServerInfo
+from eufy_home_security.rtc.config import ServerInfo
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.signaling import CallEventKind
 from eufy_home_security.testing.rtc import (
@@ -82,24 +82,20 @@ async def logged_in(make_client: Callable[..., SignalingClient], **kwargs: Any) 
 # ── DISCOVER and LOGIN ───────────────────────────────────────────────────────
 
 
-async def test_a_full_login_runs_the_key_exchange_and_reports_its_record(
+async def test_a_login_runs_the_key_exchange_and_reports_its_server(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
-    records: list[QuickLogin] = []
     servers: list[ServerInfo] = []
     client = make_client(
         config=rtc_config(signaling_domain="signal.example.com"),
-        on_login=records.append,
         on_server_info=servers.append,
     )
     await client.open()
     assert await client.discover() == "127.0.0.1"
-    record = await client.login()
+    await client.login()
     assert client.logged_in
     assert client.contact_id == CONTACT
-    assert records == [record]
-    assert client.quick_login() == record
-    assert record.session_key == fake.sessions[CONTACT]
+    assert client._session_key == fake.sessions[CONTACT]
     logins = fake.of_type(MessageType.LOGIN)
     assert [r.header.body_type for r in logins] == [
         codec.BodyType.NONE,
@@ -109,58 +105,6 @@ async def test_a_full_login_runs_the_key_exchange_and_reports_its_record(
     assert (server.ip, server.port, server.domain) == ("127.0.0.1", fake.port, "signal.example.com")
     assert server.last_used_timestamp > 0
     assert server.last_fail_timestamp == 0
-
-
-async def test_a_quick_login_takes_one_request(
-    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
-) -> None:
-    first = await logged_in(make_client)
-    record = first.quick_login()
-    await first.close()
-    fake.received.clear()
-    second = make_client(config=rtc_config(quick_login=record))
-    await second.open()
-    assert (await second.login()).session_key == record.session_key  # type: ignore[union-attr]
-    logins = fake.of_type(MessageType.LOGIN)
-    assert [r.header.body_type for r in logins] == [codec.BodyType.CONTACT]
-
-
-async def test_a_quick_login_seals_its_identity_with_the_packet_id(
-    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
-) -> None:
-    """A clock that moves between the seal and the header must not split them."""
-    first = await logged_in(make_client)
-    record = first.quick_login()
-    await first.close()
-    fake.received.clear()
-    ticks = iter(range(1_000_000, 2_000_000))
-    second = make_client(config=rtc_config(quick_login=record), clock=lambda: float(next(ticks)))
-    await second.open()
-    await second.login()
-    logins = fake.of_type(MessageType.LOGIN)
-    assert [r.header.body_type for r in logins] == [codec.BodyType.CONTACT]
-
-
-async def test_a_refused_quick_login_falls_back_to_the_key_exchange(
-    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
-) -> None:
-    unknown = QuickLogin("q" * 16, "d" * 32, "127.0.0.1", 900.0)
-    client = make_client(clock=lambda: 1000.0)
-    await client.open()
-    record = await client.login(unknown)
-    assert record.session_key != unknown.session_key
-    kinds = [r.header.body_type for r in fake.of_type(MessageType.LOGIN)]
-    assert kinds == [codec.BodyType.CONTACT, codec.BodyType.KEY_EXCHANGE]
-
-
-async def test_a_stale_record_is_not_used(
-    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
-) -> None:
-    client = make_client(clock=lambda: 1_000_000.0)
-    await client.open()
-    await client.login(QuickLogin("q" * 16, "d" * 32, "127.0.0.1", 0.0))
-    kinds = [r.header.body_type for r in fake.of_type(MessageType.LOGIN)]
-    assert kinds == [codec.BodyType.NONE, codec.BodyType.KEY_EXCHANGE]
 
 
 async def test_a_refused_login_raises_with_its_code_and_reports_the_failure(
@@ -327,16 +271,21 @@ async def test_a_datagram_from_another_address_is_dropped(
     assert client.logged_in
 
 
-async def test_the_rediscover_flag_runs_discover_and_a_quick_login(
+async def test_the_rediscover_flag_runs_discover_and_a_login_that_can_call(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
-    await logged_in(make_client)
+    client = await logged_in(make_client)
     addr = fake.of_type(MessageType.LOGIN)[-1].addr
     fake.received.clear()
     fake.device_message(addr, flags=codec.FLAG_REDISCOVER)
-    await until(lambda: len(fake.of_type(MessageType.LOGIN)) == 1)
+    await until(lambda: fake.of_type(MessageType.LOGIN) and client._rediscover_task is None)
     assert MessageType.DISCOVER in fake.kinds()
-    assert fake.of_type(MessageType.LOGIN)[0].header.body_type == codec.BodyType.CONTACT
+    assert [r.header.body_type for r in fake.of_type(MessageType.LOGIN)] == [
+        codec.BodyType.NONE,
+        codec.BodyType.KEY_EXCHANGE,
+    ]
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    assert (await call.wait_answer(3))["call_type"] == "scall"
 
 
 async def test_discover_keeps_the_login_server_and_its_ipv4_backups(
@@ -354,16 +303,13 @@ async def test_switch_server_logs_in_on_the_other_server(
 ) -> None:
     other = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
     try:
-        first = (await logged_in(make_client)).quick_login()
-        assert first is not None
-        client = make_client(config=rtc_config(quick_login=first))
-        await client.open()
-        await client.login()  # quick, on the first server
-        record = await client.switch_server("127.0.0.2")
-        assert client.server == record.server == "127.0.0.2"
+        client = await logged_in(make_client)
+        first = client._session_key
+        await client.switch_server("127.0.0.2")
+        assert client.server == "127.0.0.2"
         bodies = [r.header.body_type for r in other.of_type(MessageType.LOGIN)]
-        assert codec.BodyType.KEY_EXCHANGE in bodies  # a full login, not the old record's
-        assert other.sessions[record.contact_id] == record.session_key != first.session_key
+        assert codec.BodyType.KEY_EXCHANGE in bodies
+        assert other.sessions[CONTACT] == client._session_key != first
     finally:
         await other.close()
 

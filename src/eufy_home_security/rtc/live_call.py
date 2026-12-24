@@ -2,7 +2,7 @@
 
 :class:`RtcLiveOpener` holds one station's signaling identity (its device-list entry,
 :class:`~.config.RtcConfig`): the first open logs in a :class:`~.client.SignalingClient`
-(quick login when the record is still good, else DISCOVER first), later opens share it,
+(:meth:`~.failover.CallFailover.sign_in`), later opens share it,
 and it closes with the last stream. A live CALL refused with 480 ends the other streams
 on that client (their calls are hung up, no live stop) and keeps the client for
 :data:`RELOGIN_IDLE`, and the next open logs it in again before its CALL
@@ -30,7 +30,6 @@ import asyncio
 import json
 import logging
 import random
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, cast
@@ -53,7 +52,7 @@ from ..p2p.xzyh import FrameType
 from ._tasks import cancel_and_reap, log_failure
 from .client import SignalingClient
 from .codec import ResponseCode
-from .config import QuickLogin, RtcConfig, data_channel_kcp_type
+from .config import RtcConfig, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_call import DataCall, open_data_call
 from .failover import RELOGIN_INTERVAL, CallFailover
@@ -302,8 +301,7 @@ class RtcLiveOpener:
 
     ``identity`` loads who the station's commands name (its owner's account id goes into
     the open and stop). ``ice_factory``, ``signaling_port``, ``tcp_ports``, ``crypto``,
-    ``rng`` and ``heartbeat_interval`` exist for tests. ``on_login`` receives every
-    login record.
+    ``rng`` and ``heartbeat_interval`` exist for tests.
 
     :meth:`close` (run by the station's close) cancels the opens under way, ends the open
     streams without the live stop (their calls are hung up) and closes the signaling
@@ -336,7 +334,6 @@ class RtcLiveOpener:
         crypto: RtcSignalingCrypto | None = None,
         rng: random.Random | None = None,
         heartbeat_interval: float | None = None,
-        on_login: Callable[[QuickLogin], None] | None = None,
     ) -> None:
         self._config = config
         self._identity = identity
@@ -346,8 +343,6 @@ class RtcLiveOpener:
         self._rng = rng or random.SystemRandom()
         self._crypto = crypto or RtcSignalingCrypto(self._rng)
         self._heartbeat = heartbeat_interval
-        self._on_login = on_login
-        self._quick_login = config.quick_login
         self._lock = asyncio.Lock()
         self._client: SignalingClient | None = None
         self._lost = False
@@ -662,7 +657,6 @@ class RtcLiveOpener:
             self._config,
             crypto=self._crypto,
             rng=self._rng,
-            on_login=self._logged_in,
             on_server_info=self._failover.server_used,
             on_lost=self._signaling_lost,
             **extra,
@@ -672,24 +666,12 @@ class RtcLiveOpener:
         client = self._signaling()
         try:
             await client.open()
-            record = self._quick_login
-            if record is None or not record.usable(time.time()):
-                await client.discover()
-                self._failover.add_discovered(client)
-            await client.login(record)
+            await self._failover.sign_in(client)
             client.start_ping()
         except BaseException:
             await client.close()
             raise
         return client
-
-    def _logged_in(self, record: QuickLogin) -> None:
-        self._quick_login = record
-        if self._on_login is not None:
-            try:
-                self._on_login(record)
-            except Exception:  # the consumer's code: any failure
-                _LOGGER.debug("%s: RTC login callback failed", self._log_name, exc_info=True)
 
     def _signaling_lost(self, exc: Exception) -> None:
         _LOGGER.debug("%s: RTC live signaling lost: %s", self._log_name, exc)

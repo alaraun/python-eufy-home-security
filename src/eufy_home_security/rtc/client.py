@@ -8,9 +8,9 @@
    another one.
 2. LOGIN: a request with an empty body draws a 401 challenge carrying the server's
    public key; the second request seals a fresh session key with it and proves the
-   station identity; the 200 carries the client's contact id. A stored
-   :class:`~.config.QuickLogin` younger than 23 h logs in with one request, and a 401 to
-   it falls back to the key exchange in the same attempt.
+   station identity; the 200 carries the client's contact id. The server also accepts a
+   login that reuses a saved session key and contact id, but refuses every CALL after it
+   with 480: the client sends none.
 3. A MESSAGE ping every 2 s while logged in; every MESSAGE request from the server or
    device is answered 200 carrying the client's own dynamic id.
 4. CALL per channel kind (:class:`~.codec.CallKind`): the server answers 100 (with a
@@ -56,7 +56,7 @@ from .codec import (
     MessageType,
     ResponseCode,
 )
-from .config import QuickLogin, RtcConfig, ServerInfo
+from .config import RtcConfig, ServerInfo
 from .crypto import RtcSignalingCrypto
 from .sdp import SdpInfo
 from .signaling import (
@@ -206,10 +206,9 @@ def _ipv4(address: str) -> str:
 class SignalingClient:
     """The signaling half of one station's WebRTC session.
 
-    ``on_login`` receives the record of every login (re-logins after a re-discover flag
-    included) for a consumer's quick-login cache; ``on_server_info`` the record of the
-    server each login used (:class:`~.config.ServerInfo`); ``on_lost`` the first socket
-    error. ``crypto`` and ``rng`` exist for tests.
+    ``on_server_info`` receives the record of the server each login used
+    (:class:`~.config.ServerInfo`; re-logins after a re-discover flag included),
+    ``on_lost`` the first socket error. ``crypto`` and ``rng`` exist for tests.
     """
 
     def __init__(
@@ -221,7 +220,6 @@ class SignalingClient:
         tcp_ports: Sequence[int] = codec.TCP_PORTS,
         clock: Callable[[], float] = time.time,
         rng: random.Random | None = None,
-        on_login: Callable[[QuickLogin], None] | None = None,
         on_server_info: Callable[[ServerInfo], None] | None = None,
         on_lost: Callable[[Exception], None] | None = None,
     ) -> None:
@@ -231,7 +229,6 @@ class SignalingClient:
         self._port = port
         self._tcp_ports = tuple(tcp_ports)
         self._clock = clock
-        self._on_login = on_login
         self._on_server_info = on_server_info
         self._on_lost = on_lost
         self._route = self._rng.getrandbits(8)
@@ -249,7 +246,6 @@ class SignalingClient:
         self._calls: list[Call] = []
         self._session_key: str | None = None
         self._contact_id: str | None = None
-        self._issued_at = 0.0
         self._login_sub = 0
         self._tasks: set[asyncio.Task[None]] = set()
         self._ping_task: asyncio.Task[None] | None = None
@@ -281,12 +277,6 @@ class SignalingClient:
     @property
     def calls(self) -> tuple[Call, ...]:
         return tuple(self._calls)
-
-    def quick_login(self) -> QuickLogin | None:
-        """The record a later client can log in with in one request."""
-        if self._session_key is None or self._contact_id is None:
-            return None
-        return QuickLogin(self._session_key, self._contact_id, self._server, self._issued_at)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -489,69 +479,36 @@ class SignalingClient:
             return self._server
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def switch_server(self, address: str) -> QuickLogin:
-        """Log in to ``address`` (an IPv4 literal) with the key exchange and use it from
-        then on (:attr:`server`); raises as :meth:`login`. The old server's TCP stream
-        is closed, so its late answers are not read."""
+    async def switch_server(self, address: str) -> None:
+        """Log in to ``address`` (an IPv4 literal) and use it from then on
+        (:attr:`server`); raises as :meth:`login`. The old server's TCP stream is closed,
+        so its late answers are not read."""
         self._server = _ipv4(address)
         self._close_tcp()
         self._session_key = self._contact_id = None
-        return await self.login(full=True)
+        await self.login()
 
-    async def login(self, record: QuickLogin | None = None, *, full: bool = False) -> QuickLogin:
-        """Log in: a quick login with a usable ``record`` (default: the config's), else
-        (and with ``full``) the key exchange; returns the record a later client can
-        quick-login with. Raises :class:`~.exceptions.SignalingError` when the server
-        refuses the login, :class:`~.exceptions.DeviceTimeoutError` when every attempt
-        goes unanswered."""
-        stored = None if full else record or self._config.quick_login
+    async def login(self) -> None:
+        """Log in to :attr:`server` with the key exchange, the login whose CALLs the server
+        takes. Raises :class:`~.exceptions.SignalingError` when the server refuses it,
+        :class:`~.exceptions.DeviceTimeoutError` when every attempt goes unanswered."""
         loop = asyncio.get_running_loop()
         began = loop.time()
         try:
-            if stored is not None and stored.usable(self._clock()):
-                result = await self._quick_login(stored)
-            else:
-                result = await self._full_login()
+            header, answer = await self._login_request(
+                lambda: self._header(
+                    MessageType.LOGIN, mode=codec.WORK_PROTOCOL, sub_id=self._login_sub
+                )
+            )
+            if header.code != ResponseCode.UNAUTHORIZED:
+                raise SignalingError(
+                    f"RTC LOGIN answered {header.code}, expected 401", code=header.code
+                )
+            await self._key_exchange(header, answer)
         except (DeviceTimeoutError, SignalingError):
             self._report_server(failed=True)
             raise
         self._report_server(rtt=loop.time() - began)
-        return result
-
-    async def _quick_login(self, stored: QuickLogin) -> QuickLogin:
-        self._server = _ipv4(stored.server or self._server)
-        now = int(self._clock())
-        body = ContactBody(
-            stored.contact_id,
-            self._crypto.seal(stored.session_key, now, self._config.identity),
-        ).encode()
-        header, answer = await self._login_request(
-            lambda: self._header(
-                MessageType.LOGIN,
-                packet_id=now,
-                mode=0,
-                sub_id=self._login_sub,
-                body_type=BodyType.CONTACT,
-            ),
-            body,
-        )
-        if header.code == ResponseCode.OK:
-            return self._logged_in(header, answer, stored.session_key)
-        if header.code != ResponseCode.UNAUTHORIZED:
-            raise SignalingError(f"RTC quick LOGIN answered {header.code}", code=header.code)
-        return await self._key_exchange(header, answer)
-
-    async def _full_login(self) -> QuickLogin:
-        header, answer = await self._login_request(
-            lambda: self._header(
-                MessageType.LOGIN, mode=codec.WORK_PROTOCOL, sub_id=self._login_sub
-            )
-        )
-        if header.code != ResponseCode.UNAUTHORIZED:
-            raise SignalingError(
-                f"RTC LOGIN answered {header.code}, expected 401", code=header.code
-            )
-        return await self._key_exchange(header, answer)
 
     async def _login_request(
         self, build: Callable[[], Header], body: bytes = b""
@@ -568,7 +525,7 @@ class SignalingClient:
                 )
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def _key_exchange(self, challenge: Header, body: bytes) -> QuickLogin:
+    async def _key_exchange(self, challenge: Header, body: bytes) -> None:
         public_key = self._crypto.open_challenge(body, challenge.packet_id)
         session_key = self._crypto.new_session_key()
         exchange = KeyExchangeBody(
@@ -587,21 +544,13 @@ class SignalingClient:
         )
         if header.code != ResponseCode.OK:
             raise SignalingError(f"RTC LOGIN key exchange answered {header.code}", code=header.code)
-        return self._logged_in(header, answer, session_key)
-
-    def _logged_in(self, header: Header, body: bytes, session_key: str) -> QuickLogin:
-        contact = ContactBody.decode(body).contact_id
+        contact = ContactBody.decode(answer).contact_id
         if not contact:
             raise ProtocolError("RTC LOGIN 200 carries no contact id")
         self._session_key = session_key
         self._contact_id = contact
         self._login_sub = header.sub_id
-        self._issued_at = self._clock()
         _LOGGER.debug("%s: RTC signaling logged in, contact %s", self._log_name, redact(contact))
-        record = QuickLogin(session_key, contact, self._server, self._issued_at)
-        if self._on_login is not None:
-            self._on_login(record)
-        return record
 
     def _report_server(self, *, rtt: float = 0.0, failed: bool = False) -> None:
         if self._on_server_info is None:
@@ -628,11 +577,12 @@ class SignalingClient:
         self._rediscover_task = asyncio.get_running_loop().create_task(self._rediscover())
 
     async def _rediscover(self) -> None:
-        """DISCOVER and a re-login with the current session, on the server's request."""
+        """DISCOVER and a new login, on the server's request; the current login stays in
+        use until the new one is made."""
         try:
             _LOGGER.debug("%s: RTC signaling server asks for a new DISCOVER", self._log_name)
             await self.discover()
-            await self.login(self.quick_login())
+            await self.login()
         except (DeviceTimeoutError, ProtocolError, SignalingError, OSError) as exc:
             _LOGGER.debug("%s: RTC re-login failed: %s", self._log_name, exc)
         finally:

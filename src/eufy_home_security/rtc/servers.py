@@ -1,10 +1,10 @@
 """The signaling servers one station's client can log in to, and the choice among them.
 
 A station's DISCOVER answer names the server to log in to and up to :data:`MAX_BACKUPS`
-backups (``saddrs``); a quick login names the server of its record. :class:`ServerPool`
-keeps them for the life of the station's session (a later DISCOVER adds its own) and
-decides, as the eufy app does, what to do when a data CALL gets no answer from its server
-(no 100):
+backups (``saddrs``). :class:`ServerPool` keeps them for the life of the station's session
+(a later DISCOVER adds its own), names the one a new client signs in to without a DISCOVER
+(:meth:`ServerPool.take_last_login`) and decides, as the eufy app does, what to do when a
+data CALL gets no answer from its server (no 100):
 
 - The server is marked failed, also when it is the only one. The next one is chosen from
   the others: a server that has not failed within :data:`FAIL_WINDOW` comes before one
@@ -53,6 +53,9 @@ CALL_WINDOW: Final = 20.0
 SWITCH_GAP: Final = 3.0
 #: A failure streak this long sends DISCOVER again (at most once per this long).
 REDISCOVER_STREAK: Final = 30.0
+#: How long after its login a server is signed in to again without a DISCOVER, in seconds
+#: (the eufy app's lifetime of a saved login).
+LOGIN_LIFETIME: Final = 82800
 #: The most servers a pool keeps, a memory bound of the client's (four DISCOVER answers
 #: of distinct servers); the app keeps every server it learns.
 MAX_SERVERS: Final = 4 * (1 + MAX_BACKUPS)
@@ -120,6 +123,8 @@ class ServerPool:
         self._servers: dict[str, _Server] = {}
         self._tried: set[str] = set()
         self._failed: set[str] = set()
+        self._last_login: tuple[str, float] | None = None
+        """The server of the last login and when, until :meth:`take_last_login`."""
         self.next_server: str | None = None
         """The server :meth:`no_trying` chose last."""
         self.rounds = 0
@@ -190,7 +195,15 @@ class ServerPool:
         if address in self._servers and rtt_ms > 0:
             self._servers[address].rtt_ms = rtt_ms
         self._tried.add(address)
+        self._last_login = (address, now)
         self._alive(now)
+
+    def take_last_login(self, now: float) -> str | None:
+        """The server of the last login, when that is at most :data:`LOGIN_LIFETIME` ago:
+        a new client signs in to it without a DISCOVER. Forgotten at once, so a sign-in
+        that does not succeed (a cancelled one included) is followed by a DISCOVER."""
+        last, self._last_login = self._last_login, None
+        return last[0] if last is not None and now - last[1] <= LOGIN_LIFETIME else None
 
     def trying(self, now: float) -> None:
         """A CALL got its 100: alive, and the no-reply wait starts over."""

@@ -22,7 +22,6 @@ from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call, CallEvent
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
-from eufy_home_security.rtc.config import QuickLogin
 from eufy_home_security.rtc.failover import CallFailover
 from eufy_home_security.rtc.media_call import MediaCall, open_media_call
 from eufy_home_security.rtc.sdp import SdpInfo
@@ -96,7 +95,7 @@ class StubSignaling:
     async def discover(self) -> str:
         raise AssertionError("one server: no DISCOVER")
 
-    async def switch_server(self, address: str) -> QuickLogin:
+    async def switch_server(self, address: str) -> None:
         raise AssertionError("one server: no switch")
 
 

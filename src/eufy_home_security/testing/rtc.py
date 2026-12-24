@@ -3,8 +3,8 @@
 :class:`FakeRtcServer` answers on UDP and TCP on 127.0.0.1 as eufy's signaling server and a
 station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401 challenge
 carrying the public half of an RSA-1024 key made for the test process, the key exchange and
-the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then the device's 200
-(a synthetic ``sdp_info`` that repeats the client's secrets, optional
+the login with a saved session key and contact, the MESSAGE ping, and a CALL with 100 (a TURN
+record) then the device's 200 (a synthetic ``sdp_info`` that repeats the client's secrets, optional
 ``request_id``, ``transport_caps``, ``crypto_key`` and ``crypto_iv``), after which it
 trickles the device's ``file_candidate`` INFOs until the client acknowledges them and
 acknowledges the client's. Its crypto is the real one, so every attachment the client sends
@@ -103,8 +103,11 @@ from .synthetic import SYNTHETIC
 LICENSE: Final = "ABCDEF"
 #: The synthetic app install id the fake config carries.
 APP_ID: Final = "0123456789abcdef"
-#: The contact id every login of the fake gets.
+#: The contact id every key-exchange login of the fake gets.
 CONTACT: Final = "c0" * 16
+#: The contact id of a login with a saved session key and contact: every CALL that names it is
+#: refused with 480 and no 100, as eufy's server refuses one.
+SAVED_CONTACT: Final = "c1" * 16
 #: The device's answer ``sdp_info`` (SSRCs, kcp_type-2 flag); its content key, IV and ICE
 #: credentials go out only with :attr:`FakeRtcServer.echo_key`, :attr:`FakeRtcServer.echo_iv`
 #: and :attr:`FakeRtcServer.echo_ice` False.
@@ -636,8 +639,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             contact = ContactBody.decode(body)
             known = self.sessions.get(contact.contact_id)
             if known is not None and self._identity_ok(known, header.packet_id, contact.data):
+                self.sessions[SAVED_CONTACT] = known
                 reply(
-                    header.response(200, body_type=BodyType.CONTACT), ContactBody(CONTACT).encode()
+                    header.response(200, body_type=BodyType.CONTACT),
+                    ContactBody(SAVED_CONTACT).encode(),
                 )
                 return
         self._challenge(header, reply)
@@ -651,6 +656,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._calls.append((call, header, item.addr))
         self.last_call_kind = _call_kind(payload)
         script = self.kind_replies.get(_call_kind(payload), self.call_reply)
+        if call.contact_id == SAVED_CONTACT:
+            script = "unavailable"
         if script == "silent":
             return
         if script in CALL_REFUSALS:
@@ -1070,6 +1077,7 @@ __all__ = [
     "CONTACT",
     "DEVICE_INFO",
     "LICENSE",
+    "SAVED_CONTACT",
     "TURN",
     "FakeRtcServer",
     "FakeRtcStation",

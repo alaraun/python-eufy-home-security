@@ -114,7 +114,7 @@ class BodyType(IntEnum):
     KEY_EXCHANGE = 4
     """``blob[0x80] | u16 len | blob``: the login key exchange (:class:`KeyExchangeBody`)."""
     CONTACT = 6
-    """``contact_id[32] | u16 len | data``: re-login and quick login (:class:`ContactBody`)."""
+    """``contact_id[32] | u16 len | data``: the LOGIN 200 (:class:`ContactBody`)."""
     CALL = 7
     """Call body (:class:`CallBody`): CALL, ACK, INFO, HANGUP, UPDATE, REPORT."""
     MESSAGE = 8
@@ -395,7 +395,8 @@ class KeyExchangeBody:
 @dataclass(frozen=True, slots=True)
 class ContactBody:
     """Body type 6: ``contact_id[32] | u16 len | data``. A LOGIN 200 carries the
-    contact id in it; re-login and quick login send it with the sealed identity."""
+    contact id in it. A LOGIN can carry it with the identity sealed under a saved session
+    key; the client sends none, since the server refuses every CALL after such a login."""
 
     contact_id: str
     data: bytes = b""

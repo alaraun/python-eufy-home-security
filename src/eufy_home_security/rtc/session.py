@@ -1,7 +1,7 @@
 """One station's WebRTC session, from signaling to the data channel's ICE.
 
-:class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and
-LOGIN (or a quick login), the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
+:class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and a
+LOGIN with the key exchange, the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
 carries the device's ``sdp_info`` (its ICE credentials), ``transport_caps`` and possibly a
 ``crypto_key`` / ``crypto_iv`` that replace the content key and IV of the client's own CALL
 (:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
@@ -60,7 +60,7 @@ from ..exceptions import (
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, Header, ResponseCode
-from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
+from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_channel import KcpDataChannel
 from .failover import CallFailover, FailoverSignaling
@@ -692,14 +692,14 @@ class RtcSession:
     """The WebRTC session to one station (by its serial in ``config``).
 
     ``ice_factory`` builds the ICE connection of each attempt (default
-    :class:`~.ice.IceTransport`, which needs the ``rtc`` extra). ``on_login`` receives
-    every login record for the consumer's quick-login cache, ``on_server_info`` the record
-    of every login server (:func:`~.config.merge_server_info` keeps a list of them),
-    ``on_step`` each :class:`ConnectStep` of a connect as it begins, with the data call once
-    it was sent (its ``answer`` and ``turn`` filled in from :attr:`ConnectStep.ANSWER` on),
-    ``on_connection`` None when a connection comes up and the cause when it is lost
-    (before the reconnect's wait; not on :meth:`close`); a callback that raises is logged
-    and does not stop the session. ``crypto``, ``clock`` and ``rng`` exist for tests.
+    :class:`~.ice.IceTransport`, which needs the ``rtc`` extra). ``on_server_info``
+    receives the record of every login server (:func:`~.config.merge_server_info` keeps a
+    list of them), ``on_step`` each :class:`ConnectStep` of a connect as it begins, with the
+    data call once it was sent (its ``answer`` and ``turn`` filled in from
+    :attr:`ConnectStep.ANSWER` on), ``on_connection`` None when a connection comes up and
+    the cause when it is lost (before the reconnect's wait; not on :meth:`close`); a
+    callback that raises is logged and does not stop the session. ``crypto``, ``clock`` and
+    ``rng`` exist for tests.
     """
 
     def __init__(
@@ -712,7 +712,6 @@ class RtcSession:
         rng: random.Random | None = None,
         signaling_port: int | None = None,
         tcp_ports: tuple[int, ...] | None = None,
-        on_login: Callable[[QuickLogin], None] | None = None,
         on_server_info: Callable[[ServerInfo], None] | None = None,
         on_step: Callable[[ConnectStep, Call | None], None] | None = None,
         on_connection: Callable[[Exception | None], None] | None = None,
@@ -724,11 +723,9 @@ class RtcSession:
         self._clock = clock
         self._port = signaling_port
         self._tcp_ports = tcp_ports
-        self._on_login = on_login
         self._on_server_info = on_server_info
         self._on_step = on_step
         self._on_connection = on_connection
-        self._quick_login = config.quick_login
         self._lock = asyncio.Lock()
         self._generation = 0
         self._run: asyncio.Task[None] | None = None
@@ -773,9 +770,9 @@ class RtcSession:
         return self._attempt.answer if self._attempt else None
 
     @property
-    def quick_login(self) -> QuickLogin | None:
-        """The newest login record (the config's until the first login)."""
-        return self._quick_login
+    def contact_id(self) -> str | None:
+        """The contact id of the newest connect's login; None without one."""
+        return self._newest.signaling.contact_id if self._newest is not None else None
 
     def stats(self) -> RtcSessionStats:
         """What the connects so far reached (:class:`RtcSessionStats`)."""
@@ -836,7 +833,7 @@ class RtcSession:
         QUIC, :class:`~.exceptions.CommunicationError` when ICE fails, the signaling
         socket fails or :meth:`close` ran meanwhile; a socket error or a hang-up ends the
         steps at once, and :class:`~.exceptions.DeviceTimeoutError` when no connection is up
-        within :data:`START_TIMEOUT` (without it, a quick login against a dead server alone
+        within :data:`START_TIMEOUT` (without it, a login against a dead server alone
         waits 7 to 9 minutes). After the first connection, reconnects keep the eufy app's
         schedule without an end. A second start while running returns at once. A
         cancelled start (cancelled again or not) returns only after the connect it
@@ -1002,15 +999,10 @@ class RtcSession:
             crypto=self._crypto,
             clock=self._clock,
             rng=self._rng,
-            on_login=self._logged_in,
             on_server_info=self._server_used,
             on_lost=lost,
             **extra,
         )
-
-    def _logged_in(self, record: QuickLogin) -> None:
-        self._quick_login = record
-        self._notify(self._on_login, record)
 
     def _server_used(self, record: ServerInfo) -> None:
         self._failover.server_used(record)
@@ -1077,13 +1069,7 @@ class RtcSession:
         signaling = attempt.signaling
         if attempt.sign_in:
             await signaling.open()
-            record = self._quick_login
-            if record is None or not record.usable(self._clock()):
-                self._step(attempt, ConnectStep.DISCOVER)
-                await signaling.discover()
-                self._failover.add_discovered(signaling)
-            self._step(attempt, ConnectStep.LOGIN)
-            await signaling.login(record)
+            await self._failover.sign_in(signaling, lambda step: self._step(attempt, step))
             signaling.start_ping()
 
         async def relay(exchange: Coroutine[Any, Any, None]) -> None:

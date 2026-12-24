@@ -15,7 +15,6 @@ from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc.client import Call
 from eufy_home_security.rtc.codec import CallKind
-from eufy_home_security.rtc.config import QuickLogin
 from eufy_home_security.rtc.failover import CallFailover, ConnectStep, note_answer, relogin_due
 from eufy_home_security.rtc.sdp import SdpInfo
 
@@ -63,9 +62,8 @@ class TwoServers:
     async def discover(self) -> str:
         raise AssertionError("no DISCOVER within the streak")
 
-    async def switch_server(self, address: str) -> QuickLogin:
+    async def switch_server(self, address: str) -> None:
         self.server = address
-        return QuickLogin("k" * 16, "c" * 32, address, 0.0)
 
 
 async def test_a_call_of_any_kind_moves_to_the_next_server_without_a_100(
@@ -133,7 +131,7 @@ class Relogins:
     async def discover(self) -> str:
         raise AssertionError("no DISCOVER in a re-login")
 
-    async def switch_server(self, address: str) -> QuickLogin:
+    async def switch_server(self, address: str) -> None:
         self._log.append((asyncio.get_running_loop().time(), address, self.number))
         outcome = self._outcomes.pop(0) if self._outcomes else "ok"
         if outcome == "refused":
@@ -141,7 +139,6 @@ class Relogins:
         if outcome == "silent":
             await asyncio.sleep(60)
         self.server = address
-        return QuickLogin("k" * 16, "c" * 32, address, 0.0)
 
 
 @pytest.fixture
@@ -230,11 +227,11 @@ async def test_a_relogin_failing_on_the_wire_resets(
     real = Relogins.switch_server
     raised: list[Exception] = []
 
-    async def failing_once(self: Relogins, address: str) -> QuickLogin:
+    async def failing_once(self: Relogins, address: str) -> None:
         if not raised:
             raised.append(exc)
             raise exc
-        return await real(self, address)
+        await real(self, address)
 
     monkeypatch.setattr(Relogins, "switch_server", failing_once)
     log, renewed, _ = await relogin_run([])

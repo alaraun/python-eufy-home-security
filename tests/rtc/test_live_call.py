@@ -33,7 +33,7 @@ from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import live_call as live_call_mod
 from eufy_home_security.rtc.client import SignalingClient
-from eufy_home_security.rtc.codec import MessageType
+from eufy_home_security.rtc.codec import BodyType, MessageType
 from eufy_home_security.rtc.command import CommandCipher, is_sealed
 from eufy_home_security.rtc.ice import IceAgent
 from eufy_home_security.rtc.live_call import (
@@ -826,6 +826,27 @@ async def drain(stream: Any) -> BaseException | None:
     except CommunicationError as exc:
         return exc
     return None
+
+
+async def test_a_live_call_after_the_last_one_closed_logs_in_with_the_key_exchange(
+    station: FakeRtcServer,
+) -> None:
+    """The client closed with its last stream: the next open signs a new one in at the same
+    server, without a DISCOVER, and its CALL is answered."""
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(10):
+            await (await open_live(opener)).aclose()
+            assert current(opener) is None
+            station.received.clear()
+            await (await open_live(opener)).aclose()
+    finally:
+        await opener.close()
+    assert [r.header.body_type for r in station.of_type(MessageType.LOGIN)] == [
+        BodyType.NONE,
+        BodyType.KEY_EXCHANGE,
+    ]
+    assert sent(station, MessageType.DISCOVER) == []
 
 
 async def test_a_480_ends_the_other_streams_and_the_next_open_logs_in_again_first(

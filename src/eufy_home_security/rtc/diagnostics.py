@@ -17,8 +17,8 @@
    time to the first frame naming the guard-mode parameter (1224), clear or sealed (opened
    with the call's key, its contents never kept), and how many sealed frames
    opened;
-6. with ``probe_kinds``, after the session closed: a fresh login and one CALL of kinds 1,
-   3 and 4 each, their answer codes only.
+6. with ``probe_kinds``, after the session closed: a fresh client logs in to the same
+   server and places one CALL of kinds 1, 3 and 4 each, their answer codes only.
 
 Nothing is sent on the data channel and no command, setting or mode is touched; on the
 wire go only DISCOVER, LOGIN, the MESSAGE ping and its answers, the CALLs with their ACK,
@@ -70,7 +70,6 @@ from .command import decrypt_notification, is_sealed, media_key
 from .config import (
     KCP_TYPE_MULTI,
     KCP_TYPE_SINGLE,
-    QuickLogin,
     RtcConfig,
     ServerInfo,
     commands_encrypted,
@@ -157,7 +156,7 @@ class StepOutcome:
     code: int | None = None
     """The signaling response code an error carries (401, 486, ...)."""
     reason: str | None = None
-    """Why a step was skipped (``"call failed"``, ``"quick login"``)."""
+    """Why a step was skipped (``"call failed"``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +194,6 @@ class LoginReport:
 
     discover: StepOutcome
     login: StepOutcome
-    quick_login: bool
     server: str | None
     """The login server's address class."""
     server_records: int
@@ -576,7 +574,6 @@ class _Run:
     failures: dict[str, tuple[StepStatus, BaseException | None]] = field(default_factory=dict)
     call: Call | None = None
     server_info: list[ServerInfo] = field(default_factory=list)
-    quick_login: QuickLogin | None = None
     local_candidates: list[str] = field(default_factory=list)
     remote_candidates: list[str] = field(default_factory=list)
     selected: tuple[str, str] | None = None
@@ -647,10 +644,6 @@ class _Run:
             return
         if step.value not in self.started:
             self.begin(step.value)
-
-    def on_login(self, record: QuickLogin) -> None:
-        self.quick_login = record
-        self.secrets["contact_id"] = record.contact_id
 
     def on_server_info(self, record: ServerInfo) -> None:
         self.server_info.append(record)
@@ -770,7 +763,6 @@ async def _connect_and_watch(
         ice_factory=run.ice_factory(ice_factory),
         signaling_port=signaling_port,
         tcp_ports=tcp_ports,
-        on_login=run.on_login,
         on_server_info=run.on_server_info,
         on_step=run.on_step,
     )
@@ -780,6 +772,9 @@ async def _connect_and_watch(
     except Exception as exc:
         run.fail(exc)
         return
+    finally:
+        if session.contact_id is not None:
+            run.secrets["contact_id"] = session.contact_id
     run.channel_report = await _watch(run, session, seconds)
 
 
@@ -934,8 +929,10 @@ def _frame(message: LinkMessage, at: float) -> FrameRecord:
 
 
 async def _probe(run: _Run, port: int | None, tcp_ports: tuple[int, ...] | None) -> None:
-    """Step 6: a fresh client logs in and CALLs each of :data:`PROBE_KINDS` once."""
-    if "login" not in run.ended or "login" in run.failures:
+    """Step 6: a fresh client logs in where the session did and CALLs each of
+    :data:`PROBE_KINDS` once."""
+    server = next((s.ip for s in reversed(run.server_info) if not s.last_fail_timestamp), None)
+    if server is None:  # the session never logged in
         return
     extra: dict[str, Any] = {}
     if port is not None:
@@ -947,7 +944,7 @@ async def _probe(run: _Run, port: int | None, tcp_ports: tuple[int, ...] | None)
     try:
         try:
             await client.open()
-            await client.login(run.quick_login)
+            await client.switch_server(server)
         except Exception as exc:
             error, code = error_fields(exc)
             run.probe_login = StepOutcome(StepStatus.FAILED, None, error, code)
@@ -1000,12 +997,10 @@ async def _probe_kind(run: _Run, client: SignalingClient, kind: CallKind) -> Pro
 def _report(
     run: _Run, station: CloudDevice, reason: str, inputs: InputsReport, probe_kinds: bool
 ) -> RtcStationReport:
-    quick = run.config.quick_login is not None and run.config.quick_login.usable()
     server = run.server_info[-1] if run.server_info else None
     login = LoginReport(
-        discover=run.outcome("discover", unused="quick login" if quick else None),
+        discover=run.outcome("discover"),
         login=run.outcome("login"),
-        quick_login=quick,
         server=ip_class(server.ip) if server is not None else None,
         server_records=len(run.server_info),
         login_rtt_ms=server.avg_rtt

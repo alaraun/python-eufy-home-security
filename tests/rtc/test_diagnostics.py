@@ -236,7 +236,6 @@ async def test_a_full_run_records_every_step(fake: FakeRtcServer, run: Any) -> N
     login = report.login
     assert login.discover.status is StepStatus.OK
     assert login.login.status is StepStatus.OK
-    assert login.quick_login is False
     assert login.server == "loopback"
     assert login.server_records == 1
     call = report.call
@@ -544,7 +543,7 @@ async def test_a_refused_probe_login_skips_the_kinds_as_login_failed(
     fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Refused(client_mod.SignalingClient):
-        async def login(self, *args: Any, **kwargs: Any) -> Any:
+        async def switch_server(self, address: str) -> None:
             raise CommunicationError("refused")
 
     monkeypatch.setattr(diag, "SignalingClient", Refused)
