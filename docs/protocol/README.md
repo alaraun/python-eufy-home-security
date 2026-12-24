@@ -56,11 +56,14 @@ e-mail + password
 
 ## What the cloud is needed for
 
-The cloud is a **bootstrap**, not a control path: the library has no cloud command
-path, and once the items below are cached a HomeBase 3 and its cameras are operated
-over the LAN alone **[verified]** (a warm start makes no cloud call; a cloud throttle
-or outage does not touch the P2P sessions). A battery camera, doorbell or lock on its own
-is the exception, because it can only be woken through eufy's servers.
+For a station served over P2P the cloud is a **bootstrap**, not a control path: no P2P
+command goes through it, and once the items below are cached a HomeBase 3 and its cameras
+are operated over the LAN alone **[verified]** (a warm start makes no cloud call; a cloud
+throttle or outage does not touch the P2P sessions). The exceptions: a battery camera,
+doorbell or lock on its own can only be woken through eufy's servers; every WebRTC
+connection (opt-in) needs eufy's signaling server and
+[may be relayed](rtc-signaling.md#direct-or-relayed); a Wi-Fi lock's MQTT commands go
+through eufy's broker ([mqtt.md](mqtt.md)).
 
 | item | needed for | lifetime | local alternative |
 |---|---|---|---|
@@ -77,8 +80,8 @@ id, cipher 40) discovery, the handshake, arming, settings, parameter dumps, the 
 database, stills, live video and recording download are LAN-only. The cloud is
 contacted again only for a cipher key that stops unwrapping, a sharing change or a new
 device. The exception is the live view of a paired camera the eufy app streams over WebRTC
-(opt-in): eufy's signaling server sets up each call, and its video may run over eufy's relay
-([rtc-signaling.md § Direct or relayed](rtc-signaling.md#direct-or-relayed)).
+(opt-in): eufy's signaling server sets up each call, and its video and commands may run
+over eufy's relay ([rtc-signaling.md § Direct or relayed](rtc-signaling.md#direct-or-relayed)).
 
 **Battery device on its own (verified on a T8170 camera).** Asleep, it answers no
 `LAN_SEARCH`; its only standing link is to eufy's PPPP rendezvous servers, and the wake

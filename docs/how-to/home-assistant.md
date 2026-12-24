@@ -597,6 +597,13 @@ What each reach gives:
 The library has no cloud command path, so a remote station is monitor-only. Say so in
 the flow before the user enables one.
 
+With `rtc=True`, `local` also stands for a station the eufy app reaches only over WebRTC
+(`devices.webrtc.app_webrtc_only(route_device(choice.device))`). It is served over the WebRTC
+link instead, without live view, snapshots and recordings; that link needs eufy's signaling
+server and [may run over eufy's
+relay](../protocol/rtc-signaling.md#direct-or-relayed). Label it "over WebRTC through eufy's
+servers (experimental)", not "local control".
+
 **Config flow step "stations"** (after the login step):
 
 - Headline: "Found N stations Home Assistant can reach, with M cameras and sensors.

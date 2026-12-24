@@ -9,9 +9,9 @@ Asyncio Python library and command-line tool for **eufy Security** systems. It t
 to the HomeBase and its cameras directly over the local network, and uses eufy's cloud
 for login, keys and push events. Devices the eufy app reaches over WebRTC (opt-in) are the
 exception: eufy's servers set up each of those connections and
-[may relay it](docs/protocol/rtc-signaling.md#direct-or-relayed). The library is written
-for a Home Assistant integration, but it has no Home Assistant dependency and works on its
-own.
+[may relay it](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/protocol/rtc-signaling.md#direct-or-relayed).
+The library is written for a Home Assistant integration, but it has no Home Assistant
+dependency and works on its own.
 
 **Home Assistant users:** install the
 [Anker eufy Home Security integration](https://github.com/alaraun/homeassistant-eufy-home-security)

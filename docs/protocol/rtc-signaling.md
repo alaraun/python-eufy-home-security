@@ -492,21 +492,28 @@ station picks: directly between the two sides, or through the TURN relay the CAL
 names **[app]**. The client offers both and refuses neither.
 
 A station on the client's own LAN may pick the relay: 4 of 20 data channels to a HomeBase 3
-did, the others were direct **[verified]**. No channel changed its pair while it was watched
-(8 s for most, 130 s for one over the relay). `link.pair` of an entry in `last_attempts`
-names a connect's pair (above): `relay` on either side is a relayed connection.
+did, and 2 of 10 live calls (connected, no video asked for); the others were direct
+**[verified]**. None changed its pair while it was watched (6 to 8 s for most, 130 s for one
+over the relay). `link.pair` of an entry in `last_attempts` names a data channel's pair
+(above): `relay` on either side is a relayed connection. A live call's pair is not recorded.
 
 The relay sees both sides' addresses and the size and time of every packet, and can read
 what is not encrypted between client and station:
 
-- on a data channel the acknowledgements and the commands without a body, always, and every
-  command and notification of a station that does not seal them (a T8025;
-  [Command encryption](#command-encryption));
+- on a data channel always the 16-byte header of every frame (its type, which for some
+  commands is the command itself, its channel and its length), the acknowledgements and the
+  heartbeat; also the body of every command to a station that takes commands clear (a T8025,
+  and some others below a firmware: [Inputs](#inputs)) and of every notification a station
+  sends clear (which stations do is not known);
 - on a live call what anyone on the path can read ([Media plane](#media-plane)): the video
-  frames between the keyframes, or everything where the frames are not encrypted.
+  frames between the keyframes, or all video and audio where the frames are not encrypted;
+  of the commands on that call the headers, those without a body and the station's answers,
+  or all of them where the station takes commands clear. Like anyone on the path, the relay
+  can also replace the picture.
 
 The key of a call goes to the station inside the CALL, which is sealed for eufy's signaling
-server and not for the station, so that server can read it **[app]**.
+server and not for the station, so that server can read it **[app]**. The same holds for a
+key the station's answer names instead.
 
 ## Media plane
 

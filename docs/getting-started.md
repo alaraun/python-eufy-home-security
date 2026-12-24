@@ -40,8 +40,8 @@ pass `EufySecurity(..., rtc=True)` (CLI `--rtc`). Its commands, settings, guard 
 parameters, history and events then run over the library's WebRTC link (no media yet);
 that link is declared from the eufy app and not verified on hardware. eufy's signaling
 server sets it up, and it
-[may run over eufy's relay](protocol/rtc-signaling.md#direct-or-relayed). Otherwise the
-station is skipped (`eufy.skipped_devices`, reason `rtc_unavailable`);
+[may run over eufy's relay](protocol/rtc-signaling.md#direct-or-relayed). Without the extra
+and the opt-in the station is skipped (`eufy.skipped_devices`, reason `rtc_unavailable`);
 [how-to/diagnose-rtc.md](how-to/diagnose-rtc.md) shows how to help test it.
 
 ## Log in and read a station

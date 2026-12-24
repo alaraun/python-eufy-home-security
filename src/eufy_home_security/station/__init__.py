@@ -1241,7 +1241,8 @@ def _cloud_value(
 
 
 class Station:
-    """A HomeBase and its paired devices, reached over local P2P."""
+    """A HomeBase, or a device that is its own station, with its paired devices, reached over
+    P2P or, with ``rtc``, over WebRTC."""
 
     def __init__(
         self,
