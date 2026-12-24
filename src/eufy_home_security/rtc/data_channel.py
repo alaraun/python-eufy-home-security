@@ -265,8 +265,8 @@ class KcpDataChannel:
         self._kcp.set_performance_options(True, _KCP_INTERVAL_MS, _KCP_RESEND, True)
         self._kcp.set_window_size(_KCP_WINDOW, _KCP_WINDOW)
         self._kcp.set_maximum_transmission(_KCP_MTU)
-        # Fast resend without a limit: heartbeats lost in an outage would else hold up the next
-        # command until their own timers, which grow with every resend.
+        # Fast resend without a limit (the eufy app keeps KCP's 5): heartbeats lost in an outage
+        # would else hold up the next command until their own timers, which grow with every resend.
         self._kcp.fastlimit = 0
         self._kcp.include_outbound_handler(self._on_segment)
         self._outbound: deque[bytes] = deque()

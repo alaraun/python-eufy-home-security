@@ -8,7 +8,8 @@ keeps the data channel free of a compiled dependency.
 Only the subset the data channel needs is exposed, with the method names of the
 ``kcp`` package: :class:`KCP` with ``include_outbound_handler``, ``enqueue``, ``flush``,
 ``receive``, ``next_packet_available``, ``get_received`` and ``update``. Unlike
-``ikcp_flush``, :meth:`KCP.flush` also works before the first :meth:`KCP.update`.
+``ikcp_flush``, :meth:`KCP.flush` also works before the first :meth:`KCP.update`, and with
+``fastlimit`` 0 a fast resend does not count towards ``dead_link``: the peer answers.
 
 MIT License
 
@@ -445,7 +446,7 @@ class KCP:
                 lost = True
             elif segx.fastack >= resent and (segx.xmit <= self.fastlimit or self.fastlimit <= 0):
                 needsend = True
-                segx.xmit += 1
+                segx.xmit += int(self.fastlimit > 0)  # unlimited ones are no sign of a dead link
                 segx.fastack = 0
                 segx.resendts = cur + segx.rto
                 change += 1
