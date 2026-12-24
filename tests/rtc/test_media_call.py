@@ -599,3 +599,16 @@ async def test_a_cancel_while_a_failed_call_is_cleaned_up_reaches_the_caller() -
     await asyncio.wait({opening})
     assert opening.cancelled()
     assert (signaling.hangups, client.closed) == (1, True)
+
+
+async def test_a_480_after_the_answer_closes_the_media() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        assert signaling.call_obj is not None
+        signaling.call_obj.push(event(CallEventKind.REFUSED, {}, 480))
+        signaling.call_obj.end()
+        await asyncio.wait({call.relay})
+        assert client.closed
+        await call.close()

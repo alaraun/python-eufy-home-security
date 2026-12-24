@@ -1103,3 +1103,18 @@ async def test_a_session_close_that_fails_is_logged_at_debug_not_left_unread(
     assert [(r.levelno, r.getMessage()) for r in lines] == [
         (logging.DEBUG, "closing the RTC session failed: CommunicationError('close failed')")
     ]
+
+
+async def test_a_probe_whose_client_closes_under_it_fails_at_once(fake: FakeRtcServer) -> None:
+    fake.kind_replies = {1: "silent"}
+    client = client_mod.SignalingClient(rtc_config(), port=fake.port, tcp_ports=(fake.tcp_port,))
+    await client.open()
+    await client.switch_server("127.0.0.1")
+    probe_run = diag._Run(rtc_config(), asyncio.get_running_loop(), {})
+    async with asyncio.timeout(3):
+        probe = asyncio.create_task(diag._probe_kind(probe_run, client, CallKind.COMMAND))
+        while not client.calls:
+            await asyncio.sleep(0.01)
+        await client.close()
+        report = await probe
+    assert report.outcome.status is StepStatus.FAILED

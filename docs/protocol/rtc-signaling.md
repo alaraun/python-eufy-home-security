@@ -150,10 +150,11 @@ sequence ([Client](#client)).
    same packet (uuid, packet id, counter, sub id) on the call's own socket, every 0.5 s
    while the CALL is younger than 2 s, then every second while younger than 15 s; for a
    T8172, T8215, T8223 or T8224 station (the app's own list), once the 100 came, not before
-   4 s and then every 2 s **[app]** (`next_call_copy`). A HomeBase 3 was seen to leave a
-   CALL unanswered after the server's 100 and to answer an unchanged copy of it. Each copy
-   can draw answers of its own; the client acknowledges every 200 and uses the first. The
-   answer to a kind-5 call may carry `transport_caps` (an integer) or `pbsdp`, base64 of a
+   4 s and then every 2 s **[app]** (`next_call_copy`). A HomeBase 3 now and then leaves a
+   CALL unanswered after the server's 100 and answers an unchanged copy of it; a copy of a
+   CALL it already answered draws one more 200 and leaves the session as it is
+   **[verified]**. The client acknowledges every 200 and uses the first. The answer to a
+   kind-5 call may carry `transport_caps` (an integer) or `pbsdp`, base64 of a
    protobuf message whose field 3, sub-field 16 (a varint) holds the same value **[app]**
    (see [Session](#session)).
 5. **INFO** carries ICE candidates both ways, with `request_id` first when the device's
