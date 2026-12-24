@@ -78,7 +78,8 @@ not stop the others. Then the facts the support needs:
   ones a call carries, its `transport_caps` (the data-channel
   transports it offers) and where it came from, the field numbers of its binary session
   description, the shape of its session description (lengths and flag bytes, not the
-  values);
+  values), and whether the key and IV in it repeat the ones the call sent (`answer_sdp_key`,
+  `answer_sdp_iv`: `repeated` or `differs`, never the values);
 - the kinds of ICE candidates on each side (host, server-reflexive, relay) and the pair
   that connected;
 - for every message the station sent unasked: its type, length, header bytes and

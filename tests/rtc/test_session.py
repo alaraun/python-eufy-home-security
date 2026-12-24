@@ -342,6 +342,7 @@ def test_a_pbsdp_answer_gives_the_transport_caps(pb: str, json_caps: int | None,
         payload["transport_caps"] = json_caps
     answer = parse(payload)
     assert (answer.transport_caps, answer.pbsdp) == (caps, True)
+    assert (answer.call_key, answer.call_iv) == (OWN_KEY, OWN_IV)
 
 
 @pytest.mark.parametrize("pb", ["", None, 5])
@@ -483,6 +484,33 @@ async def test_the_stats_say_how_the_answer_carried_crypto_key_and_iv(
     ]
 
 
+@pytest.mark.parametrize("echo_key", [True, False])
+@pytest.mark.parametrize("echo_iv", [True, False])
+async def test_the_stats_say_whether_the_answers_sdp_info_repeats_the_clients_key_and_iv(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    caplog: pytest.LogCaptureFixture,
+    *,
+    echo_key: bool,
+    echo_iv: bool,
+) -> None:
+    """The key and the IV each on its own; the debug log names the same words, and neither
+    holds a key."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.session")
+    fake.echo_key, fake.echo_iv = echo_key, echo_iv
+    session = make_session()
+    assert (session.stats().answer_sdp_key, session.stats().answer_sdp_iv) == (None, None)
+    await session.start()
+    stats = session.stats()
+    key, iv = ("repeated" if echo else "differs" for echo in (echo_key, echo_iv))
+    assert (stats.answer_sdp_key, stats.answer_sdp_iv) == (key, iv)
+    assert f"crypto_iv absent, sdp_info key {key}, sdp_info iv {iv}" in caplog.text
+    assert fake.call_info is not None
+    shown = caplog.text + json.dumps(dataclasses.asdict(stats))
+    secrets = (fake.call_info.content_key, fake.call_info.content_iv, SDP_KEY, SDP_IV)
+    assert not [secret for secret in secrets if secret in shown]
+
+
 async def test_a_crypto_key_shorter_than_16_bytes_is_the_calls_key(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
@@ -575,28 +603,37 @@ async def test_the_stats_keep_the_newest_answers_key_states_over_connects_withou
     monkeypatch.setattr(failover_mod, "RELOGIN_INTERVAL", 0.05)
     monkeypatch.setattr(failover_mod, "RELOGIN_WAIT", 0.05)
     fake.crypto_key, fake.crypto_iv = CRYPTO_KEY, CRYPTO_IV
+    fake.echo_iv = False
     session = make_session()
 
-    def carried() -> tuple[str | None, str | None, tuple[str, ...]]:
+    def carried() -> tuple[tuple[str | None, ...], tuple[str, ...]]:
         stats = session.stats()
-        return stats.answer_crypto_key, stats.answer_crypto_iv, stats.device_info_fields
+        return (
+            stats.answer_crypto_key,
+            stats.answer_crypto_iv,
+            stats.answer_sdp_key,
+            stats.answer_sdp_iv,
+        ), stats.device_info_fields
+
+    first = (("differs", "differs", "repeated", "differs"), ("sdp",))
 
     await session.start()
     fake.send_info({"sdp": "v=0"})
-    await until(lambda: carried() == ("differs", "differs", ("sdp",)))
+    await until(lambda: carried() == first)
 
     monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.1)
     fake.call_reply = reply
     fake.hang_up()
     await until(lambda: session.stats().connect_attempts >= 4, 10)  # two had no answer
     assert session.stats().last_steps[-1:] != ("data_channel",)
-    assert carried() == ("differs", "differs", ("sdp",))
+    assert carried() == first
 
     fake.crypto_key, fake.crypto_iv = None, ""
+    fake.echo_key, fake.echo_iv = False, True
     monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 5.0)
     fake.call_reply = "answer"
     await until(lambda: session.connected, 10)
-    assert carried() == ("absent", "empty", ())
+    assert carried() == (("absent", "empty", "differs", "repeated"), ())
 
 
 async def test_a_crypto_key_that_is_no_text_reads_as_absent_in_the_stats(

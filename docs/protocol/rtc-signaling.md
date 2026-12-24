@@ -311,12 +311,15 @@ while no 100 or 200 arrived), its selected pair's types, the time the newest suc
 connect took, and the last error's class and code, how many signaling servers it knows,
 logged in to and marked failed, and how the newest answer carried `crypto_key` and
 `crypto_iv` (`answer_crypto_key`, `answer_crypto_iv`: `absent`, `empty`, `same` as the
-`sdp_info` value, `differs`; None before an answer), and which of `sdp`, `crypto_key` and
-`crypto_iv` a device INFO on that answered call carried as a text (`device_info_fields`,
-no values; a later connect without an answer leaves these three; such an INFO changes no
-key on the data call, as in the eufy app, and is logged at DEBUG once per 5 minutes per
-station). It holds no address, identifier or key. The station link hands it to the
-station session's `SessionStats.rtc`, adding its own `commands_returned_unopened`
+value in the answer's own `sdp_info`, `differs` from it; None before an answer),
+whether the key and IV in that `sdp_info` are the client's own (`answer_sdp_key`,
+`answer_sdp_iv`: `repeated`, `differs`; None before an answer; a DEBUG line names all
+four), and which of `sdp`, `crypto_key` and `crypto_iv` a device INFO on that answered
+call carried as a text (`device_info_fields`, no values; a later connect without an
+answer leaves these five; such an INFO changes no key on the data call, as in the eufy
+app, and is logged at DEBUG once per 5 minutes per station). It holds no address,
+identifier or key. The station link hands it to the station session's
+`SessionStats.rtc`, adding its own `commands_returned_unopened`
 ([Station link](#station-link)).
 
 ### Server failover

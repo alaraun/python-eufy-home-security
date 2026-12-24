@@ -458,6 +458,19 @@ async def test_an_unreadable_answer_fails_step_three_with_its_keys_recorded(
     # no parsed answer, no caps: the session reads none either (pbsdp still listed)
     assert (report.call.transport_caps, report.call.transport_caps_source) == (None, "none")
     assert report.call.transport is None
+    assert (report.call.answer_sdp_key, report.call.answer_sdp_iv) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("echo_key", "echo_iv", "states"),
+    [(True, False, ("repeated", "differs")), (False, True, ("differs", "repeated"))],
+)
+async def test_the_report_says_whether_the_answer_repeats_the_clients_key_and_iv(
+    fake: FakeRtcServer, run: Any, *, echo_key: bool, echo_iv: bool, states: tuple[str, str]
+) -> None:
+    fake.echo_key, fake.echo_iv = echo_key, echo_iv
+    call = (await run()).as_dict()["call"]
+    assert (call["answer_sdp_key"], call["answer_sdp_iv"]) == states
 
 
 async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_step_three(

@@ -185,8 +185,9 @@ class RtcSessionStats:
     candidates by type, errors by class name and code. The counters run from the
     session's creation; the ``last_*`` fields, the candidate types and the selected pair
     describe the newest connect (the one up, or the last that failed), and
-    ``answer_crypto_key``, ``answer_crypto_iv`` and ``device_info_fields`` the newest call
-    the device answered: a later connect without an answer leaves them.
+    ``answer_crypto_key``, ``answer_crypto_iv``, ``answer_sdp_key``, ``answer_sdp_iv`` and
+    ``device_info_fields`` the newest call the device answered: a later connect without an
+    answer leaves them.
     """
 
     connect_attempts: int = 0
@@ -221,10 +222,16 @@ class RtcSessionStats:
     """Distinct signaling servers marked failed (a data CALL they sent no 100 to)."""
     answer_crypto_key: str | None = None
     """How the newest answer carried ``crypto_key`` (:func:`secret_state`: ``absent``,
-    ``empty``, ``same`` as the ``sdp_info`` content key, ``differs``); None before an
-    answer."""
+    ``empty``, ``same`` as the content key of the answer's own ``sdp_info``, ``differs``
+    from it); None before an answer."""
     answer_crypto_iv: str | None = None
-    """The same for ``crypto_iv`` against the ``sdp_info`` IV."""
+    """The same for ``crypto_iv`` against the IV of the answer's own ``sdp_info``."""
+    answer_sdp_key: str | None = None
+    """Whether the content key in the newest answer's ``sdp_info`` is the client's own from
+    the CALL (:func:`echo_state`: ``repeated``, ``differs``); None before an answer. The call
+    never uses the answer's."""
+    answer_sdp_iv: str | None = None
+    """The same for the content IV."""
     device_info_fields: tuple[str, ...] = ()
     """Which of ``sdp``, ``crypto_key`` and ``crypto_iv`` a device INFO on the newest
     answered call carried as a text (sorted; no values). Such an INFO changes no key, as
@@ -266,13 +273,19 @@ def c_text(value: str | None) -> str:
 
 def secret_state(value: str | None, sdp_value: str) -> str:
     """How an answer carried ``crypto_key`` or ``crypto_iv`` (``value``, None when absent)
-    next to the ``sdp_info``'s ``sdp_value``: ``absent``, ``empty`` (up to its first NUL),
-    ``same`` or ``differs``. Names no secret."""
+    next to ``sdp_value`` of the same answer's ``sdp_info``: ``absent``, ``empty`` (up to
+    its first NUL), ``same`` or ``differs``. Names no secret."""
     if value is None:
         return "absent"
     if not c_text(value):
         return "empty"
     return "same" if c_text(value) == sdp_value else "differs"
+
+
+def echo_state(answered: str, own: str) -> str:
+    """``repeated`` when the key or IV ``answered`` in the ``sdp_info`` of an answer is the
+    client's ``own`` from its CALL, else (an empty one too) ``differs``. Names no secret."""
+    return "repeated" if answered == own else "differs"
 
 
 def _secret(payload: Mapping[str, Any], name: str) -> str | None:
@@ -358,6 +371,15 @@ class CallAnswer:
         return (
             secret_state(self.crypto_key, info.content_key),
             secret_state(self.crypto_iv, info.content_iv),
+        )
+
+    @property
+    def echo_states(self) -> tuple[str, str]:
+        """:func:`echo_state` of the content key and of the IV in :attr:`sdp_info`."""
+        info, own = self.sdp_info, self.offer
+        return (
+            echo_state(info.content_key, own.content_key),
+            echo_state(info.content_iv, own.content_iv),
         )
 
     @classmethod
@@ -585,7 +607,12 @@ async def connect_data_call(
     on_step(ConnectStep.ANSWER, call)
     answer = CallAnswer.parse(payload, offer=info)
     parts.answer = answer
-    _LOGGER.debug("%s: RTC answer: crypto_key %s, crypto_iv %s", log_name, *answer.secret_states)
+    _LOGGER.debug(
+        "%s: RTC answer: crypto_key %s, crypto_iv %s, sdp_info key %s, sdp_info iv %s",
+        log_name,
+        *answer.secret_states,
+        *answer.echo_states,
+    )
     if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
         raise UnsupportedError("the station chose QUIC for the RTC data channel")
     on_step(ConnectStep.ICE, call)
@@ -631,11 +658,14 @@ class _Attempt(DataCallParts):
 
 @dataclass(frozen=True, slots=True)
 class _AnswerRecord:
-    """How a device's answer carried its key and IV (:attr:`CallAnswer.secret_states`) and
-    the answer fields its INFOs carried; holds no secret."""
+    """How a device's answer carried its keys and IVs (:attr:`CallAnswer.secret_states`,
+    :attr:`CallAnswer.echo_states`) and the answer fields its INFOs carried; holds no
+    secret."""
 
     crypto_key: str | None = None
     crypto_iv: str | None = None
+    sdp_key: str | None = None
+    sdp_iv: str | None = None
     info_fields: tuple[str, ...] = ()
 
 
@@ -765,6 +795,8 @@ class RtcSession:
             last_error_code=code,
             answer_crypto_key=answered.crypto_key,
             answer_crypto_iv=answered.crypto_iv,
+            answer_sdp_key=answered.sdp_key,
+            answer_sdp_iv=answered.sdp_iv,
             device_info_fields=answered.info_fields,
             servers_known=len(self._servers),
             servers_tried=self._servers.tried,
@@ -777,8 +809,11 @@ class RtcSession:
         newest = self._newest
         if newest is None or newest.answer is None:
             return self._answered
-        key, iv = newest.answer.secret_states
-        return _AnswerRecord(key, iv, tuple(sorted(newest.exchange.info_fields)))
+        return _AnswerRecord(
+            *newest.answer.secret_states,
+            *newest.answer.echo_states,
+            tuple(sorted(newest.exchange.info_fields)),
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 

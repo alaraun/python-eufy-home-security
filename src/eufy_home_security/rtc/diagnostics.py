@@ -10,7 +10,7 @@
    the device's ``transport_caps`` as the session reads it
    (:meth:`~.session.CallAnswer.parse`) with its source and ``pbsdp``'s field numbers
    (:func:`~.sdp.read_pbsdp`), the
-   device's ``sdp_info`` shape;
+   device's ``sdp_info`` shape and whether it repeats the client's content key and IV;
 4. **ice**: candidate types on each side, the selected pair, the time to connect;
 5. **data channel**: for ``seconds``, every message the station sends unasked: its link type
    and header length, and for an XZYH frame its type, length, subheader and channel; the
@@ -241,6 +241,12 @@ class CallReport:
     turn_present: bool = False
     turn_keys: tuple[str, ...] = ()
     device_sdp: SdpReport | None = None
+    answer_sdp_key: str | None = None
+    """Whether the content key in the answer's ``sdp_info`` is the client's own
+    (:func:`~.session.echo_state`: ``repeated``, ``differs``); None when the answer does not
+    parse."""
+    answer_sdp_iv: str | None = None
+    """The same for the content IV."""
     transport: str | None = None
     """``kcp`` or ``quic``: what the answer and the client's flag select; None when the
     answer does not parse."""
@@ -1061,6 +1067,7 @@ def _call_report(run: _Run) -> CallReport:
     reading = read_pbsdp(pbsdp)  # the field listing only; the caps are the session's
     parsed = _parsed(call, answer)
     caps = parsed.transport_caps if parsed is not None else None
+    sdp_key, sdp_iv = parsed.echo_states if parsed is not None else (None, None)
     source = "none"
     if parsed is not None and parsed.pbsdp:
         source = "pbsdp"
@@ -1085,6 +1092,8 @@ def _call_report(run: _Run) -> CallReport:
         turn_present=turn is not None,
         turn_keys=_key_names(turn) if turn is not None else (),
         device_sdp=_sdp_report(answer.get("sdp_info")),
+        answer_sdp_key=sdp_key,
+        answer_sdp_iv=sdp_iv,
         transport=select_transport(flag, caps).value if parsed is not None else None,
     )
 

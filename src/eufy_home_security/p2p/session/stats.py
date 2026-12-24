@@ -262,7 +262,8 @@ class SessionStats:
     """A WebRTC station's connect record (``rtc.session.RtcSessionStats`` as a dict:
     connects, the steps the newest one reached, answer codes, candidate types, selected
     pair, time to connect, last error class and code, how the answer carried
-    ``crypto_key`` / ``crypto_iv``, plus the link's ``commands_returned_unopened``); None
+    ``crypto_key`` / ``crypto_iv`` and whether its ``sdp_info`` repeats the client's key and
+    IV, plus the link's ``commands_returned_unopened``); None
     on P2P."""
     rtc_live_call: Mapping[str, Any] | None = None
     """What the newest WebRTC live call of a camera behind this station received, open or ended, a
