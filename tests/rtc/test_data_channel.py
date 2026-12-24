@@ -7,6 +7,7 @@ zero carry other values there, which the decoder ignores.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import struct
 import time
@@ -17,6 +18,8 @@ import pytest
 from eufy_home_security.exceptions import CommunicationError, ProtocolError, UnsupportedError
 from eufy_home_security.rtc import _ikcp
 from eufy_home_security.rtc.data_channel import (
+    HEARTBEAT_FRAME,
+    HEARTBEAT_INTERVAL,
     KCP_DOWNLOAD_CONV,
     KCP_PREFIX_LEN,
     LINK_HEADER_LEN,
@@ -502,3 +505,188 @@ async def test_send_nowait_refuses_like_send_message() -> None:
     await channel.close()
     with pytest.raises(CommunicationError):
         channel.send_nowait(b"late")
+
+
+# ── the client's heartbeat ───────────────────────────────────────────────────
+
+BEAT = 0.02
+"""A heartbeat interval for tests: two of the channel's ticks."""
+
+
+class _Ends:
+    """A client channel with a heartbeat and the station's end of it."""
+
+    def __init__(self, *, heartbeat: float | None = BEAT, old: bool = False) -> None:
+        self._a2b: asyncio.Queue[bytes] = asyncio.Queue()
+        self._b2a: asyncio.Queue[bytes] = asyncio.Queue()
+        self.client = KcpDataChannel(
+            _Pipe(self._a2b, self._b2a), heartbeat=heartbeat, old_protocol=old
+        )
+        self._station: KcpDataChannel | None = None
+
+    @property
+    def station(self) -> KcpDataChannel:
+        """The station's end, reading from its first use on."""
+        if self._station is None:
+            self._station = KcpDataChannel(_Pipe(self._b2a, self._a2b))
+        return self._station
+
+    async def next(self) -> LinkMessage:
+        async with asyncio.timeout(2):
+            return await self.station.recv_message()
+
+    async def close(self) -> None:
+        await self.client.close()
+        await self.station.close()
+
+
+def test_the_heartbeat_is_an_empty_frame_sent_twice_a_second() -> None:
+    assert HEARTBEAT_FRAME.hex() == "585a5948" + "7304" + "00" * 10
+    assert HEARTBEAT_INTERVAL == 0.5
+
+
+@pytest.mark.parametrize("old", [False, True])
+async def test_heartbeats_go_out_as_command_messages(old: bool) -> None:
+    ends = _Ends(old=old)
+    try:
+        beats = [await ends.next() for _ in range(4)]
+    finally:
+        await ends.close()
+    assert [(b.msg_type, b.payload) for b in beats] == [(DataMsgType.COMMAND, HEARTBEAT_FRAME)] * 4
+    assert [b.seq for b in beats] == [0, 1, 2, 3]
+
+
+async def test_the_first_heartbeat_goes_before_any_command() -> None:
+    """Also before one sent in the same turn of the loop as the channel came up; both take
+    their number from the one sequence."""
+    ends = _Ends(heartbeat=60.0)
+    try:
+        ends.client.send_nowait(b"command")
+        first, second = await ends.next(), await ends.next()
+    finally:
+        await ends.close()
+    assert [(m.seq, m.payload) for m in (first, second)] == [(0, HEARTBEAT_FRAME), (1, b"command")]
+
+
+async def test_heartbeats_keep_their_interval() -> None:
+    """Neither faster than the interval nor in a burst after the loop was held."""
+    ends = _Ends(heartbeat=0.4)
+    try:
+        await ends.next()
+        await asyncio.sleep(0.05)
+        time.sleep(1.0)  # noqa: ASYNC251 - a held event loop
+        await asyncio.sleep(0.1)
+        assert ends.station._received.qsize() == 1
+        async with asyncio.timeout(2):
+            while ends.station._received.qsize() < 2:
+                await asyncio.sleep(0.01)
+    finally:
+        await ends.close()
+
+
+async def test_a_command_replaces_no_heartbeat() -> None:
+    ends = _Ends()
+    try:
+        async with asyncio.timeout(3):
+            beats = 0
+            while beats < 4:  # a command every tick, more often than a heartbeat
+                ends.client.send_nowait(b"command")
+                await asyncio.sleep(0.01)
+                while ends.station._received.qsize():
+                    beats += (await ends.next()).payload == HEARTBEAT_FRAME
+    finally:
+        await ends.close()
+
+
+async def test_no_heartbeat_joins_a_queue_of_unsent_messages() -> None:
+    """While KCP's window holds a message back, no heartbeat queues behind it; they go on once
+    the station took the messages."""
+    ends = _Ends()
+    big = bytes(MAX_FRAME_LEN - LINK_HEADER_LEN)
+    try:
+        for _ in range(3):  # the station does not read yet: 128 segments are out, the rest waits
+            ends.client.send_nowait(big)
+        waiting = len(ends.client._kcp.snd_queue)
+        assert waiting > 0
+        await asyncio.sleep(5 * BEAT)
+        assert len(ends.client._kcp.snd_queue) == waiting
+        got = [await ends.next() for _ in range(5)]
+    finally:
+        await ends.close()
+    assert [m.payload == HEARTBEAT_FRAME for m in got] == [True, False, False, False, True]
+
+
+async def test_a_channel_without_the_option_sends_nothing_by_itself() -> None:
+    ends = _Ends(heartbeat=None)
+    try:
+        ends.station  # noqa: B018 - reads from here on
+        await asyncio.sleep(5 * BEAT)
+        assert ends._a2b.empty()
+        assert ends.station._received.empty()
+    finally:
+        await ends.close()
+
+
+class _Counting(_Pipe):
+    """A pipe that counts its sends and fails from the ``good``-th on."""
+
+    sent = 0
+    good = 10**9
+    fail: asyncio.Event
+
+    async def send(self, data: bytes) -> None:
+        self.sent += 1
+        if self.sent > self.good:
+            raise CommunicationError("the link went away")
+        await super().send(data)
+
+    async def recv(self) -> bytes:
+        await self.fail.wait()
+        raise CommunicationError("the link went away")
+
+
+def _counting(good: int = 10**9) -> _Counting:
+    pipe = _Counting(asyncio.Queue(), asyncio.Queue())
+    pipe.good, pipe.fail = good, asyncio.Event()
+    return pipe
+
+
+async def test_a_heartbeat_that_cannot_be_sent_ends_the_channel_as_a_loss() -> None:
+    """The loss reaches :meth:`wait_closed` and the readers; no task fails unread."""
+    errors: list[object] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    pipe = _counting(good=1)
+    channel = KcpDataChannel(pipe, heartbeat=BEAT)
+    try:
+        async with asyncio.timeout(2):
+            failure = await channel.wait_closed()
+        with pytest.raises(CommunicationError):
+            await channel.recv_message()
+        await channel.close()
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert str(failure) == "the link went away"
+    assert errors == []
+
+
+@pytest.mark.parametrize("end", ["closed", "failed"])
+async def test_no_heartbeat_follows_the_channels_end(end: str) -> None:
+    pipe = _counting()
+    before = asyncio.all_tasks()
+    channel = KcpDataChannel(pipe, heartbeat=BEAT)
+    await asyncio.sleep(0.01)
+    if end == "closed":
+        await channel.close()
+        assert asyncio.all_tasks() <= before
+    else:
+        pipe.fail.set()
+        await channel.wait_closed()
+    seq = channel._seq
+    assert seq >= 1
+    await asyncio.sleep(5 * BEAT)
+    assert channel._seq == seq
+    await channel.close()
+    assert asyncio.all_tasks() <= before

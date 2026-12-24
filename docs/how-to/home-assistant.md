@@ -5198,6 +5198,8 @@ integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra installe
 (`"requirements": ["eufy-home-security[rtc]==<version>"]`, which pulls `aioice`). It is
 then a `Station` like any other: its session runs over the WebRTC data channel instead of
 P2P (commands, settings, parameters, history, events, the storage record). A held one
+stays up while idle (the library sends the eufy app's heartbeat on the data channel twice a
+second, a few hundred bytes per second in all) and, after a loss,
 reconnects on its own; a battery camera, doorbell or lock on its own is reached on
 demand, as over P2P (`station.connects_on_demand`; a T8532's or T85M1's lock and unlock go
 over MQTT at every firmware: `eufy.lock_control`): its link comes

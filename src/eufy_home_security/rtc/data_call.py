@@ -123,7 +123,7 @@ class DataCall:
         try:
             while True:
                 message = await self.channel.recv_message()
-                if message.msg_type != DataMsgType.COMMAND:
+                if message.msg_type != DataMsgType.COMMAND or message.heartbeat_answer:
                     continue
                 try:
                     self._answer(message.payload)

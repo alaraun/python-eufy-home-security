@@ -1234,6 +1234,40 @@ async def test_a_broken_data_channel_reconnects(
     assert isinstance(session.last_error, CommunicationError)
 
 
+async def test_heartbeats_keep_an_idle_session_up(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A station that ends a data channel its client leaves silent (a HomeBase 3) keeps an
+    idle session's; nothing but heartbeats reaches it."""
+    monkeypatch.setattr(session_mod, "HEARTBEAT_INTERVAL", 0.05, raising=False)
+    fake.idle_close = 0.4
+    causes: list[Exception | None] = []
+    session = make_session(on_connection=causes.append)
+    await session.start()
+    await asyncio.sleep(1.0)
+    assert session.connected
+    assert causes == [None]
+    assert session.link_generation == 1
+    assert len(fake.heartbeats) > 5
+    assert fake.device_received == []
+
+
+@pytest.mark.usefixtures("quick")
+async def test_a_station_ends_a_session_whose_heartbeats_are_too_rare(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for the fake's ``idle_close``: the first heartbeat alone does not hold the
+    channel; the loss is an ordinary one and the session connects again."""
+    monkeypatch.setattr(session_mod, "HEARTBEAT_INTERVAL", 60.0, raising=False)
+    fake.idle_close = 0.2
+    causes: list[Exception | None] = []
+    session = make_session(on_connection=causes.append)
+    await session.start()
+    await until(lambda: session.link_generation == 2)
+    assert str(causes[1]) == "RTC ICE connection closed"
+    assert causes[2] is None
+
+
 async def test_a_peer_that_stops_acknowledging_reconnects(
     fake: FakeRtcServer,
     make_session: Callable[..., RtcSession],

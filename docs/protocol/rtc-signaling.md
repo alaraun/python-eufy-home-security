@@ -273,7 +273,7 @@ kind-5 call).
    app's wait. The device does not signal the end of its candidates, and aioice fails
    ICE only after it, so a failed ICE ends at those 20 s as `DeviceTimeoutError`;
 5. the KCP data channel over the ICE connection, framed as the answer's byte 2 says (bit
-   0: the 32-byte prefix).
+   0: the 32-byte prefix), with the client's heartbeat ([Data channel](#data-channel)).
 
 `start` returns once the data channel is up and otherwise raises the attempt's error with
 nothing left running: `MissingDependencyError` without the `rtc` extra (before any
@@ -925,22 +925,40 @@ message starts with a link header:
 | 4 | u32 | payload length (u16 in the older header) |
 | 8 (6) | u8 | 1 |
 | 12 (8) | u32 | time in seconds |
-| 16 (12) | u8 | message type: 1 command, 2 file data, 3 notification, 4 playback, 0x63 heartbeat |
+| 16 (12) | u8 | message type: 1 command, 2 file data, 3 notification, 4 playback, 0x63 the station's heartbeat |
 | 20 (16) | u32 | sequence number |
 
-The payload is an XZYH frame; a heartbeat is a bare 16-byte frame of type 0x0473. KCP
-carries a message in at most 127 segments, so a message with its link header is at most
-149,352 bytes at MTU 1200, and a payload behind the older header at most 65,535 bytes;
-the client refuses a longer one before sending. The
-device may put a 20-byte outer head before a message (`u32 0x585a5948 | u32 flags |
+The payload is an XZYH frame. KCP carries a message in at most 127 segments, so a
+message with its link header is at most 149,352 bytes at MTU 1200, and a payload behind
+the older header at most 65,535 bytes; the client refuses a longer one before sending.
+The device may put a 20-byte outer head before a message (`u32 0x585a5948 | u32 flags |
 u32 length | u32 CRC32 | u32 offset`); the client sends none. KCP, both header
 directions and the outer head are **[verified]**. A HomeBase 3 acknowledges a command on
 this channel with a clear frame of the command's type, an `int32le` code first (0, or
-negative for a command it cannot open), and does not answer a bare heartbeat
-**[verified]**. The client keeps at most 256 unread messages; when KCP has sent a segment
-20 times without an acknowledgement (the peer went away) the channel ends with
-`CommunicationError`. The eufy app can also run this channel over QUIC, chosen per call as
-[Session](#session) says **[app]**; only KCP is implemented.
+negative for a command it cannot open) **[verified]**. The client keeps at most 256
+unread messages; when KCP has sent a segment 20 times without an acknowledgement (the
+peer went away) the channel ends with `CommunicationError`. The eufy app can also run
+this channel over QUIC, chosen per call as [Session](#session) says **[app]**; only KCP
+is implemented.
+
+**Heartbeat.** The client sends a heartbeat on every data call (a WebRTC station's session,
+the data call beside a live view, `diagnose rtc`): a command message (type 1) whose payload
+is an empty XZYH frame of type 0x0473, 16 bytes with the subheader zero, never sealed. The
+first goes out as the channel comes up, before any command, then one every 0.5 s
+(`HEARTBEAT_INTERVAL`) until the channel ends **[app]**. A command replaces none; one is left
+out while an earlier message still waits for KCP's window. Heartbeats take their sequence
+numbers from the same counter as commands. The app sends them on every data call alike,
+those of battery devices included **[app]**.
+
+A HomeBase 3 ends a channel on which the client sends nothing: the station stops answering
+ICE's consent checks, and the client's ICE closes the connection about half a minute later
+(`RTC ICE connection closed`), 49 to 56 s after it came up. With a heartbeat every second an
+idle channel stayed up; one every 45 s did not hold it **[verified]** (the 0.5 s interval and
+other stations: not measured). It answers no heartbeat **[verified]**, so the client waits
+for no answer. The eufy app does end a KCP channel on which no message of the station came
+after about 8 heartbeats **[app]**; the library does not, since that would end an idle
+channel that works. A station's COMMAND message of type 0x0473 is taken as an answer to the
+heartbeat and dropped: it acknowledges no command.
 
 ## Station link
 
@@ -970,7 +988,9 @@ supervisor) is the same as over P2P; only the link differs:
   T8170, T8215, T8223 and T8224) it closes at the session's first idle check after the
   operation (within 5 s). An operation lasts until its answer has come, also one the
   session waits for outside the command lock (a still, a recipe's notify, an alarm frame);
-  such a wait that ends without its answer counts the idle time from its send. A lost
+  such a wait that ends without its answer counts the idle time from its send. The data
+  channel's [heartbeat](#data-channel) is no use of the station: it does not move the window,
+  though it can keep a station from ending a silent link before the window is over. A lost
   connection stays down until the next operation instead of reconnecting by itself.
 - **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
   subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as

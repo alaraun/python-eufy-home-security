@@ -19,7 +19,8 @@ in :attr:`~FakeRtcServer.refused` and not acted on.
 (:class:`PipeIce`) that connects only with the credentials of both ``sdp_info`` and after
 the client's first candidate; behind it the station runs a KCP data channel that echoes
 every message (:attr:`FakeRtcServer.device_channels`) and records it
-(:attr:`FakeRtcServer.device_received`).
+(:attr:`FakeRtcServer.device_received`); the client's heartbeats are kept apart
+(:attr:`FakeRtcServer.heartbeats`) and answered with nothing, as on a HomeBase 3.
 
 :class:`FakeRtcStation` is that server with a station behind its data channel: a
 :class:`~.station.FakeStation` answers the commands it receives (parameter dumps,
@@ -36,7 +37,8 @@ never the station's 200), ``refuse_login``, ``drop_logins``, ``drop_discovers``,
 ports to serve one), ``ice_connects`` False,
 ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
 (messages the station sends once its data channel is up, behind the older link header with
-``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
+``device_old_header``), ``idle_close`` (the station ends a silent data channel), and
+:meth:`~FakeRtcServer.hang_up`,
 :meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
 :meth:`~FakeRtcServer.send_info` mid-session. Synthetic identities only
 (:data:`~.synthetic.SYNTHETIC`).
@@ -94,7 +96,7 @@ from ..rtc.codec import (
 from ..rtc.command import VERSION_GCM, decrypt_command_reply, is_sealed, media_key
 from ..rtc.config import RtcConfig
 from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
-from ..rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
+from ..rtc.data_channel import HEARTBEAT_FRAME, DataMsgType, KcpDataChannel, LinkMessage
 from ..rtc.media import TurnServer
 from ..rtc.sdp import SdpInfo
 from ..rtc.session import c_text
@@ -147,6 +149,11 @@ UNOPENED_CODES: Final = {int(FrameType.PARAM_NOTIFY): -104, int(FrameType.CMD_TR
 LIVE_CALL_KIND: Final = int(CallKind.PRIV_MEDIA)
 #: The CALL kind of a data call.
 DATA_CALL_KIND: Final = int(CallKind.PRIV1)
+
+
+def is_client_heartbeat(message: LinkMessage) -> bool:
+    """Whether ``message`` is the client's heartbeat in the eufy app's form."""
+    return message.msg_type == DataMsgType.COMMAND and message.payload == HEARTBEAT_FRAME
 
 
 @functools.cache
@@ -309,7 +316,12 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     device_acks: set[int] = field(default_factory=set)
     device_channels: list[KcpDataChannel] = field(default_factory=list)
     device_received: list[LinkMessage] = field(default_factory=list)
-    """Every message the station's data channels received."""
+    """Every message the station's data channels received, heartbeats left out."""
+    heartbeats: list[LinkMessage] = field(default_factory=list)
+    """Every heartbeat of the client the station's data channels received."""
+    idle_close: float | None = None
+    """Seconds without a message of the client (heartbeats count) after which the station ends
+    a data channel, as a HomeBase 3 does; None: never."""
     unasked: list[tuple[int, bytes]] = field(default_factory=list)
     """``(link type, payload)`` the station sends once a data channel is up."""
     device_old_header: bool = False
@@ -450,9 +462,25 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             for msg_type, payload in self.unasked:
                 await channel.send_message(payload, msg_type=msg_type)
             while True:
-                message = await channel.recv_message()
-                self.device_received.append(message)
+                message = await self._next_message(channel)
                 await channel.send_message(message.payload, msg_type=message.msg_type)
+
+    async def _next_message(self, channel: KcpDataChannel) -> LinkMessage:
+        """The client's next message other than a heartbeat, recorded. Raises
+        :class:`~..exceptions.CommunicationError` once the channel ended, also by
+        :attr:`idle_close`."""
+        while True:
+            try:
+                async with asyncio.timeout(self.idle_close):
+                    message = await channel.recv_message()
+            except TimeoutError:
+                await channel.close()  # the client's ICE connection ends with it
+                raise CommunicationError("the client was silent") from None
+            if is_client_heartbeat(message):
+                self.heartbeats.append(message)
+                continue
+            self.device_received.append(message)
+            return message
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.get_running_loop().create_task(coro)
@@ -907,9 +935,7 @@ class FakeRtcStation(FakeRtcServer):
             if self.dump_on_connect:
                 self.station.send_param_dump()
             while True:
-                message = await channel.recv_message()
-                self.device_received.append(message)
-                self._on_client_message(message)
+                self._on_client_message(await self._next_message(channel))
 
     def _on_client_message(self, message: LinkMessage) -> None:
         if message.msg_type != DataMsgType.COMMAND:
@@ -1121,6 +1147,7 @@ __all__ = [
     "FakeRtcStation",
     "PipeIce",
     "Received",
+    "is_client_heartbeat",
     "rtc_config",
     "server_key",
 ]
