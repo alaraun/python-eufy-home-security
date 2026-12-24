@@ -690,3 +690,35 @@ async def test_no_heartbeat_follows_the_channels_end(end: str) -> None:
     assert channel._seq == seq
     await channel.close()
     assert asyncio.all_tasks() <= before
+
+
+class _Outage(_Pipe):
+    """A pipe that loses what is sent while ``down``."""
+
+    down = False
+
+    async def send(self, data: bytes) -> None:
+        if not self.down:
+            await super().send(data)
+
+
+async def test_a_command_after_an_outage_does_not_wait_for_the_lost_heartbeats() -> None:
+    """The heartbeats lost while the link was out are sent again as soon as the peer
+    acknowledges newer segments, whatever their own resend timers grew to."""
+    a2b: asyncio.Queue[bytes] = asyncio.Queue()
+    b2a: asyncio.Queue[bytes] = asyncio.Queue()
+    pipe = _Outage(a2b, b2a)
+    client = KcpDataChannel(pipe, heartbeat=BEAT)
+    peer = KcpDataChannel(_Pipe(b2a, a2b))
+    try:
+        await asyncio.sleep(0.1)
+        pipe.down = True
+        await asyncio.sleep(1.6)
+        pipe.down = False
+        client.send_nowait(b"command")
+        async with asyncio.timeout(0.4):
+            while (await peer.recv_message()).payload != b"command":
+                pass
+    finally:
+        await client.close()
+        await peer.close()

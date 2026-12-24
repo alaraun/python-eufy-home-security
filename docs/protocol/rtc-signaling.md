@@ -950,15 +950,18 @@ out while an earlier message still waits for KCP's window. Heartbeats take their
 numbers from the same counter as commands. The app sends them on every data call alike,
 those of battery devices included **[app]**.
 
-A HomeBase 3 ends a channel on which the client sends nothing: the station stops answering
-ICE's consent checks, and the client's ICE closes the connection about half a minute later
-(`RTC ICE connection closed`), 49 to 56 s after it came up. With a heartbeat every second an
-idle channel stayed up; one every 45 s did not hold it **[verified]** (the 0.5 s interval and
-other stations: not measured). It answers no heartbeat **[verified]**, so the client waits
-for no answer. The eufy app does end a KCP channel on which no message of the station came
-after about 8 heartbeats **[app]**; the library does not, since that would end an idle
-channel that works. A station's COMMAND message of type 0x0473 is taken as an answer to the
-heartbeat and dropped: it acknowledges no command.
+A channel to a HomeBase 3 on which the client sends nothing is lost 49 to 56 s after it
+came up **[verified]**: the client's ICE closes the connection (`RTC ICE connection
+closed`), which it does about half a minute after the last answer to its consent checks.
+With a heartbeat every 0.5 s an idle channel stayed up for 15 minutes, with one every
+second for as long as measured (170 s); one every 45 s did not hold it **[verified]**
+(other stations: not measured). It answers no heartbeat **[verified]**, so the client
+waits for no answer. Heartbeats lost in an outage are sent again as soon as the station
+acknowledges newer segments, so they hold up no command after it. The eufy app does end a
+KCP channel on which no message of the station came after about 8 heartbeats **[app]**;
+the library does not, since that would end an idle channel that works. A station's COMMAND
+message of type 0x0473 is taken as an answer to the heartbeat and dropped: it acknowledges
+no command.
 
 ## Station link
 
