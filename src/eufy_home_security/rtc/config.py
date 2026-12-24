@@ -13,17 +13,12 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
 from .._logging import redact, redact_serial
-from .codec import CONTACT_LEN, ascii_decimal
-from .crypto import SESSION_KEY_LEN
-
-#: How long a quick-login record stays usable after its login, in seconds.
-QUICK_LOGIN_LIFETIME: Final = 82800
+from .codec import ascii_decimal
 
 _DOMAIN: Final = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?$")
 
@@ -233,32 +228,6 @@ def servers_for_domain(stored: Sequence[ServerInfo], domain: str | None) -> tupl
     return tuple(s for s in stored if s.domain.lower() == domain.lower())
 
 
-@dataclass(frozen=True, slots=True)
-class QuickLogin:
-    """What a LOGIN 200 leaves for the next start: the session key, the contact id,
-    the server that accepted it and when."""
-
-    session_key: str
-    contact_id: str
-    server: str
-    logged_in_at: float
-
-    def usable(self, now: float | None = None) -> bool:
-        """Whether the record is complete and younger than :data:`QUICK_LOGIN_LIFETIME`."""
-        current = time.time() if now is None else now
-        return (
-            len(self.session_key) == SESSION_KEY_LEN
-            and len(self.contact_id) == CONTACT_LEN
-            and self.logged_in_at + QUICK_LOGIN_LIFETIME >= current
-        )
-
-    def __repr__(self) -> str:
-        return (
-            f"QuickLogin(session_key={redact(self.session_key)!r}, "
-            f"contact_id={redact(self.contact_id)!r}, server={self.server!r})"
-        )
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RtcConfig:
     """The inputs of one station's RTC signaling client."""
@@ -273,7 +242,6 @@ class RtcConfig:
     signaling_domain: str | None = None
     firmware: int | None = None
     sdk_version: str | None = None
-    quick_login: QuickLogin | None = None
 
     @property
     def identity(self) -> bytes:
@@ -281,14 +249,7 @@ class RtcConfig:
         return f"{self.p2p_did}:{self.p2p_license}".encode()
 
     @classmethod
-    def from_device(
-        cls,
-        raw: Mapping[str, Any],
-        *,
-        user_id: str,
-        app_id: str,
-        quick_login: QuickLogin | None = None,
-    ) -> RtcConfig | None:
+    def from_device(cls, raw: Mapping[str, Any], *, user_id: str, app_id: str) -> RtcConfig | None:
         """The config of the station whose device-list entry is ``raw``; None when the
         entry lacks one of :func:`missing_inputs`."""
         if missing_inputs(raw):
@@ -307,7 +268,6 @@ class RtcConfig:
             signaling_domain=signaling_domain(servers),
             firmware=firmware_number(version if isinstance(version, str) else None),
             sdk_version=sdk if isinstance(sdk, str) and sdk else None,
-            quick_login=quick_login,
         )
 
     def __repr__(self) -> str:

@@ -15,7 +15,6 @@ from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc.client import Call
 from eufy_home_security.rtc.codec import CallKind
-from eufy_home_security.rtc.config import QuickLogin
 from eufy_home_security.rtc.failover import CallFailover, ConnectStep, note_answer, relogin_due
 from eufy_home_security.rtc.sdp import SdpInfo
 
@@ -53,7 +52,7 @@ class TwoServers:
         self.placed.append((self.server, kind, channel, sdp_info))
         call = Call(kind=kind, channel=channel, uuid="u", sub_id=1, request_id=1, private=True)
         if self.server == SECOND:
-            call.codes.append(100)
+            call.answers.append((100, 0))
             call.answered.set()
         return call
 
@@ -63,9 +62,8 @@ class TwoServers:
     async def discover(self) -> str:
         raise AssertionError("no DISCOVER within the streak")
 
-    async def switch_server(self, address: str) -> QuickLogin:
+    async def switch_server(self, address: str) -> None:
         self.server = address
-        return QuickLogin("k" * 16, "c" * 32, address, 0.0)
 
 
 async def test_a_call_of_any_kind_moves_to_the_next_server_without_a_100(
@@ -98,6 +96,37 @@ async def test_a_call_of_any_kind_moves_to_the_next_server_without_a_100(
     assert signaling.hung_up == [calls[0]]
     assert steps == [ConnectStep.LOGIN, ConnectStep.CALL]
     assert failover.servers.failed == 1
+
+
+@pytest.mark.parametrize(
+    ("answers", "said"),
+    [([(100, 21), (480, 140)], "100 after 21 ms, 480 after 140 ms"), ([], "nothing")],
+)
+async def test_the_answers_of_each_call_are_logged_with_their_times(
+    caplog: pytest.LogCaptureFixture, answers: list[tuple[int, int]], said: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=failover_mod.__name__)
+    call = Call(kind=CallKind.PRIV_MEDIA, channel=3, uuid="u", sub_id=1, request_id=1, private=True)
+    call.answers.extend(answers)
+    failover = CallFailover("198.51.100.1", log_name="station")
+    with pytest.raises(DeviceTimeoutError):
+        await failover.answer(call, asyncio.get_running_loop().time())
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines == [f"station: RTC CALL (kind 6) answered: {said}"]
+
+
+async def test_a_server_the_client_heard_of_on_its_own_is_tried_without_a_100(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client's DISCOVER on the server's request named it while a call was open."""
+    monkeypatch.setattr(servers_mod, "NOREPLY_WAITS", (0.05, 0.1, 0.1))
+    failover = CallFailover("198.51.100.1", log_name="station")
+    failover.servers.add(FIRST)
+    signaling = TwoServers()
+    info = SdpInfo.generate(content_key="C" * 16, content_iv="V" * 12, data_channel=True)
+    deadline = asyncio.get_running_loop().time() + 2
+    await failover.call(signaling, CallKind.PRIV1, channel=0, sdp_info=info, deadline=deadline)
+    assert signaling.server == SECOND
 
 
 # ── re-login after a 480 ─────────────────────────────────────────────────────
@@ -133,7 +162,7 @@ class Relogins:
     async def discover(self) -> str:
         raise AssertionError("no DISCOVER in a re-login")
 
-    async def switch_server(self, address: str) -> QuickLogin:
+    async def switch_server(self, address: str) -> None:
         self._log.append((asyncio.get_running_loop().time(), address, self.number))
         outcome = self._outcomes.pop(0) if self._outcomes else "ok"
         if outcome == "refused":
@@ -141,7 +170,6 @@ class Relogins:
         if outcome == "silent":
             await asyncio.sleep(60)
         self.server = address
-        return QuickLogin("k" * 16, "c" * 32, address, 0.0)
 
 
 @pytest.fixture
@@ -230,11 +258,11 @@ async def test_a_relogin_failing_on_the_wire_resets(
     real = Relogins.switch_server
     raised: list[Exception] = []
 
-    async def failing_once(self: Relogins, address: str) -> QuickLogin:
+    async def failing_once(self: Relogins, address: str) -> None:
         if not raised:
             raised.append(exc)
             raise exc
-        return await real(self, address)
+        await real(self, address)
 
     monkeypatch.setattr(Relogins, "switch_server", failing_once)
     log, renewed, _ = await relogin_run([])

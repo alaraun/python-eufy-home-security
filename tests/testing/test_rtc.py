@@ -6,11 +6,13 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from typing import Any, cast
 
 import pytest
 
+from eufy_home_security.exceptions import CallRefusedError
 from eufy_home_security.p2p.xzyh import (
     HEADER_LEN,
     FrameCipher,
@@ -19,7 +21,16 @@ from eufy_home_security.p2p.xzyh import (
     encode_frame,
 )
 from eufy_home_security.rtc import codec
-from eufy_home_security.rtc.codec import BodyType, CallBody, Header, MessageBody, MessageType
+from eufy_home_security.rtc.client import SignalingClient
+from eufy_home_security.rtc.codec import (
+    BodyType,
+    CallBody,
+    CallKind,
+    ContactBody,
+    Header,
+    MessageBody,
+    MessageType,
+)
 from eufy_home_security.rtc.command import encrypt_command
 from eufy_home_security.rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
 from eufy_home_security.rtc.sdp import SdpInfo
@@ -28,6 +39,7 @@ from eufy_home_security.testing.rtc import (
     CONTACT,
     DEVICE_INFO,
     LICENSE,
+    SAVED_CONTACT,
     FakeRtcServer,
     FakeRtcStation,
     rtc_config,
@@ -134,6 +146,51 @@ def test_a_refused_packet_is_not_acted_on() -> None:
     fake.datagram_received(_packet(MessageType.CALL, _call(), mode=codec.WORK_PROTOCOL), ADDR)
     assert len(fake.refused) == 1
     assert fake._calls == []
+
+
+def test_only_the_401_carries_the_servers_own_time() -> None:
+    """By default a time other than the host's, so a client that expects its own fails."""
+    fake = FakeRtcServer()
+    answers: list[Header] = []
+    fake.send = lambda header, body, addr: answers.append(header)  # type: ignore[method-assign]
+    for kind in (MessageType.DISCOVER, MessageType.LOGIN):
+        fake.datagram_received(_packet(kind, b"", counter=9, route=7), ADDR)
+    discovered, challenge = answers
+    assert discovered.packet_id == 1
+    assert challenge.packet_id - time.time() == pytest.approx(5, abs=1.5)
+    assert (challenge.code, challenge.counter, challenge.route) == (401, 9, 7)
+
+
+async def test_a_call_after_a_login_with_a_saved_session_key_is_refused_at_once() -> None:
+    """The one-request login with a saved session key and contact is answered 200, as eufy's
+    server answers it, but no CALL on it gets through: 480 and no 100."""
+    fake = await FakeRtcServer().start()
+    client = SignalingClient(rtc_config(), port=fake.port, tcp_ports=(fake.tcp_port,))
+    try:
+        await client.open()
+        await client.login()
+        key = client._session_key
+        assert key is not None
+        header = client._header(MessageType.LOGIN, mode=0, body_type=BodyType.CONTACT)
+        identity = client._crypto.seal(key, header.packet_id, rtc_config().identity)
+        answer, body = await client._request(
+            header, ContactBody(CONTACT, identity).encode(), timeout=3
+        )
+        assert answer.code == 200
+        client._contact_id = ContactBody.decode(body).contact_id
+        assert client._contact_id == SAVED_CONTACT
+        call = await client.call(CallKind.PRIV1, sdp_info=DEVICE_INFO)
+        with pytest.raises(CallRefusedError) as caught:
+            await call.wait_answer(3)
+        assert caught.value.code == 480
+        assert call.codes == [480]
+        await client.login()  # the key exchange again
+        call = await client.call(CallKind.PRIV1, sdp_info=DEVICE_INFO)
+        await call.wait_answer(3)
+        assert call.codes == [100, 200]
+    finally:
+        await client.close()
+        await fake.close()
 
 
 def test_the_webrtc_fakes_static_key_bodies_go_in_clear(monkeypatch: pytest.MonkeyPatch) -> None:

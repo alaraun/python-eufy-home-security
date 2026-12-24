@@ -76,8 +76,11 @@ A 60-byte little-endian header, then the body (`rtc/codec.py`):
 | 0x39 | 2 | `00 03` |
 | 0x3b | u8 | 2 on an obfuscated packet |
 
-A response echoes the request's packet id, counter and route; the three together
-pair it with its request. Bodies:
+A response repeats the request's counter and route, which with the message type pair it
+with its request. The 200 to a DISCOVER and to the key exchange also repeat its packet id; a
+LOGIN's 401 carries the server's own time there **[verified]**, which differs from the
+client's whenever the clocks differ or the second turns in between. The eufy app compares no
+packet id of an answer **[app]**. Bodies:
 
 | type | layout |
 |---|---|
@@ -110,15 +113,20 @@ sequence ([Client](#client)).
    `{"server_addr": "<ip>" | "self", "saddrs": [...], "timestamp": n}`: the server to
    log in to (`DiscoverAnswer`) **[verified]** and backup servers, which the eufy app
    adds to the servers it fails over to **[app]** ([Server failover](#server-failover)).
-2. **LOGIN**, mode 2, empty body: answered **401** with a body that opens to the
-   server's public key. The second LOGIN reuses the 401's packet id with a new counter
-   and carries body type 4: the fresh session key sealed for the server, then the
-   station identity `"<p2p_did>:<p2p_license>"` sealed with the session key. The
-   **200** carries body type 6, whose `contact_id` (32 characters) names this client
-   from then on **[verified]**. The session key and contact id allow a one-request login
-   (body type 6, mode 0) for 23 h (`QuickLogin`) **[app]**. A LOGIN without an answer
-   is sent again: the first wait is 10 s plus 1-10 s, each further wait three times the
-   previous one, at most 270 s (`login_retry_delays`) **[app]**.
+2. **LOGIN**, mode 2, empty body: answered **401** with the server's time as its packet
+   id and a body that opens, under that id, to the server's public key. The second LOGIN
+   reuses the 401's packet id with a new counter and carries body type 4: the fresh
+   session key sealed for the server, then the station identity
+   `"<p2p_did>:<p2p_license>"` sealed with the session key. The **200** carries body
+   type 6, whose `contact_id` (32 characters) names this client from then on
+   **[verified]**. The server also answers 200 to a LOGIN that reuses a saved session
+   key and contact id (body type 6, mode 0, one request), but refuses every kind-5 CALL
+   placed after it with 480 at once, without a 100 **[verified]** (HomeBase 3). The
+   client sends no such login. (The eufy app has a mode 2 form of it, for the
+   re-discover flag **[app]**; a CALL after that form is not tested.) A LOGIN without an
+   answer is sent again: the first wait is 10 s plus 1-10 s, in whole seconds, each
+   further wait three times the previous one, at most 270 s (`login_retry_delays`)
+   **[app]**.
 3. **MESSAGE ping** every 2 s: channel 0, command type 2, sub type 0x66, JSON
    `{"to": "device", "account": md5("0" + user id + time), "eufy_client_dynamic_id": n,
    "content": base64({"eufy_contact_id", "eufy_network_type": 1, "eufy_app_id"})}`
@@ -135,10 +143,11 @@ sequence ([Client](#client)).
    relay (`media.TurnServer`) **[app]**. A device that serves a private call answers
    **200** with an `sdp_info`, the relay again, `srflx` and `port`, sometimes
    several times in a row **[verified]**; the client acknowledges each with **ACK** (the
-   call body without attachment). 480 and 486 refuse the call (`call_event`). The answer
-   to a kind-5 call may carry `transport_caps` (an integer) or `pbsdp`, base64 of a
-   protobuf message whose field 3, sub-field 16 (a varint) holds the same value
-   **[app]** (see [Session](#session)).
+   call body without attachment). 480 and 486 refuse the call (`call_event`). The 100 is
+   the signaling server's own **[app]**, so a refusal without one before it comes from
+   the server (inferred). The answer to a kind-5 call may carry `transport_caps` (an
+   integer) or `pbsdp`, base64 of a protobuf message whose field 3, sub-field 16 (a
+   varint) holds the same value **[app]** (see [Session](#session)).
 5. **INFO** carries ICE candidates both ways, with `request_id` first when the device's
    200 carried one (`info_payload`). On a kind-5 call the device trickles
    `{"file_candidate": "a=candidate:…", "file_candidate_num": n}` and sends each again
@@ -185,18 +194,26 @@ call uses: [Command encryption](#command-encryption).
 client plus one per private call, a TCP connection only to send a CALL again. It
 **[app]**:
 
-- logs in with a stored quick-login record younger than 23 h; a 401 to it falls back to
-  the key exchange within the same attempt. Each login's record goes to `on_login` for
-  the consumer's cache, and the login server's record (address, port, the login's round
-  trip, when it was last used or failed) to `on_server_info`; `config.merge_server_info`
-  keeps a per-station list of them as the eufy app does (a report replaces the record
-  with the same address; beyond 8 per server type the slowest is dropped);
+- logs in with the key exchange, every time ([Sequence](#sequence) step 2). The login
+  server's record (address, port, the login's round trip, when it was last used or
+  failed) goes to `on_server_info`; `config.merge_server_info` keeps a per-station list
+  of them as the eufy app does (a report replaces the record with the same address;
+  beyond 8 per server type the slowest is dropped);
 - sends DISCOVER three times, 4 s apart, before giving up, and uses its answer only when
   it names an IPv4 address (a name would need a DNS lookup on the event loop); the login
   server and the answer's IPv4 backups are kept as `discovered`;
-- logs in to another server with the key exchange on the session's request
-  (`switch_server`);
-- answers a packet with the re-discover flag with DISCOVER and a quick login;
+- logs in to another server on the session's request (`switch_server`);
+- answers a packet with the re-discover flag with DISCOVER and a new login at once. An
+  idle client moves to the server DISCOVER names once it is logged in there; while a
+  call is open it logs in again where it is and keeps the named servers for the
+  [failover](#server-failover), as the eufy app does **[app]**. While a call is open the
+  flag is answered once, however often it comes and however the login ends (the app
+  answers each one); the next flag after that call ended is answered again, and an idle
+  client then moves. The app keeps its session key in that login and sends its open
+  calls an UPDATE with a changed contact id **[app]**; the client's is a key exchange as
+  any other, so a call keeps the key and contact id of the login it was placed on for
+  its INFOs and its HANGUP, and a packet of the call that does not open with that key is
+  tried with the current one;
 - sends an unanswered CALL again over TCP after 5 s, three times at most, to wake a
   sleeping device; the connection stays open until the next resend, the end of the
   private call it answers for, or `close`;
@@ -216,7 +233,11 @@ kind-5 call).
 
 `rtc/session.py` `RtcSession` holds one station's link, by station serial **[app]**:
 
-1. DISCOVER (skipped with a usable quick login), LOGIN, the ping;
+1. DISCOVER, LOGIN, the ping. A new client skips DISCOVER and signs in at the server of
+   the station's last login when that is at most 23 h old, as the eufy app starts at its
+   saved server; the server counts once, so a sign-in that does not succeed there is
+   followed by a DISCOVER (`CallFailover.sign_in`, also for the live calls). So is a first
+   connect whose CALL got an error code and no 100;
 2. a kind-5 CALL on channel 0 whose `sdp_info` byte 2 has bit 0 set when the station's
    kcp_type is 2 and never bit 1. The eufy app also sets bit 1 when it offers QUIC; this
    client runs KCP only;
@@ -251,44 +272,45 @@ remote candidates also gets it for failed checks). A signaling socket error or a
 of the data call during these steps ends them at once with that error (a socket error as
 `CommunicationError`). The first `start` gives up with `DeviceTimeoutError` when no
 connection is up within 180 s, all steps and retries together (the library's bound: it
-covers DISCOVER, a refused quick login and the key exchange, gathering, the CALL's wake
-re-sends and TCP connect, the 60 s answer wait and ICE, with a margin; without it a quick
-login against a dead server alone waits 7 to 9 minutes through the LOGIN retries). The
-cleanup after the bound runs outside it: closing a TURN allocation on an unreachable TURN
-server can take 30 s and more. The eufy app has no such bound on its first connect. After
-that the session restarts the data call by itself, as the eufy app restarts a private call
+covers DISCOVER, both requests of the login, gathering, the CALL's wake re-sends and TCP
+connect, the 60 s answer wait and ICE, with a margin; without it a login against a dead
+server alone waits 7 to 9 minutes through the LOGIN retries). The cleanup after the
+bound runs outside it: closing a TURN allocation on an unreachable TURN server can take
+30 s and more. The eufy app has no such bound on its first connect. After that the
+session restarts the data call by itself, as the eufy app restarts a private call
 **[app]**: a call that fails or is lost (no answer, ICE not up in time, the data channel
 or ICE gone, the device's hang-up) ends locally, and the next CALL goes out on the same
 login 0.4 s later (two of the app's 0.2 s channel checks), with no growth and no end. A
 call refused with another code than 480 (486, busy) ends at once, and the next CALL goes
 out 20 s after the refused one (the data channel's connect window). A CALL refused with
-480 logs the client in again before the next CALL: at once, on the same socket and server,
-unless the last re-login began less than 9 s before. A skipped or failed re-login
-(refused, or unanswered within 9 s) is followed, 9 s after it, by a reset: a new socket
-and a key-exchange login at the same server, repeated every 9 s until one succeeds, so a
-station that refuses every CALL with 480 gets about one CALL per 9 s. When the signaling
-socket fails while the data channel is up, the session waits 1 s, closes everything, waits
-0.5 s and signs in again (DISCOVER or a quick login, then LOGIN), as the eufy app does. A
+480 logs the client in again before the next CALL: at once, on the same socket and
+server, unless the last re-login began less than 9 s before. A skipped or failed
+re-login (refused, or unanswered within 9 s) is followed, 9 s after it, by a reset: a
+new socket and a key-exchange login at the same server, repeated every 9 s until one
+succeeds, so a station that refuses every CALL with 480 gets about one CALL per 9 s.
+When the signaling socket fails while the data channel is up, the session waits 1 s,
+closes everything, waits 0.5 s and signs in again (step 1), as the eufy app does. A
 failed sign-in, a signaling socket error during a connect, a station that picks QUIC and
 an unreadable answer wait 1.5 s for their first three failures, then twice the previous
-wait, at most 64 s (the library's back-off, which restarted CALLs do not advance); a reset
-that cannot open its socket drops the login, and the session signs in again 1.5 s later.
-Reconnects after a working connection go on until `close`, with no overall bound. The eufy
-app restarts its private calls only while the station is in use; the session's link is
-wanted as long as it runs, so it restarts until `close`, also when every call fails at
-once: a station that hangs up each CALL before its answer, or a local socket error at ICE
-or at the call's own socket, gets a new CALL every 0.4 s for as long as it lasts. The
-app's 20-29, 50-59 and 100-109 s waits after repeated disconnects apply to the other call
-kinds only. Before the first connection a station's supervisor retries a failed `start`
-(5, 15, 60, then 300 s); after it the supervisor's connect waits for the session's own
-reconnect (at most 60 s) instead of starting another, so the two schedules never add up.
-Every failed or lost connect ends its data call locally (no HANGUP, see
-[Sequence](#sequence)). `close` ends the data call and closes every socket and task, the
-ICE connectivity checks of a connect still running included. One leftover is aioice's:
-with a TURN server in the call, a cancel or close while candidates are gathered leaves
-aioice's TURN allocation running until its request times out, or its socket open when the
-server answers after it. Commands go over the channel through the [station
-link](#station-link).
+wait, at most 64 s (the library's back-off, which restarted CALLs do not advance); a
+reset that cannot open its socket drops the login, and the session signs in again 1.5 s
+later. Reconnects after a working connection go on until `close`, with no overall bound.
+The eufy app restarts its private calls only while the station is in use; the session's
+link is wanted as long as it runs, so it restarts until `close`, also when every call
+fails at once: a station that hangs up each CALL before its answer, or a local socket
+error at ICE or at the call's own socket, gets a new CALL every 0.4 s for as long as it
+lasts. The app's 20-29, 50-59 and 100-109 s waits after repeated disconnects apply to
+the other call kinds only. Before the first connection a station's supervisor retries a
+failed `start` (5, 15, 60, then 300 s), each with a login of its own, so a first CALL
+refused with 480 is followed by a new login as well; after it the supervisor's connect
+waits for the session's own reconnect (at most 60 s) instead of starting another, so the
+two schedules never add up. Every failed or lost connect ends its data call locally (no
+HANGUP, see [Sequence](#sequence)). `close` ends the data call and closes every socket
+and task, the ICE connectivity checks of a connect still running included. One leftover
+is aioice's: with a TURN server in the call, a cancel or close while candidates are
+gathered leaves aioice's TURN allocation running until its request times out, or its
+socket open when the server answers after it. Commands go over the channel through the
+[station link](#station-link).
 
 `on_connection` reports each connection of the session: None once a data channel is up
 (the first and every reconnect), and the cause when one is lost, before the reconnect
@@ -322,12 +344,33 @@ identifier or key. The station link hands it to the station session's
 `SessionStats.rtc`, adding its own `commands_returned_unopened`
 ([Station link](#station-link)).
 
+`last_attempts` keeps the newest 10 connects, oldest first and the current one included.
+Each has the answers to its newest CALL in order as `[code, milliseconds after the CALL]`
+(the first 8), `trying_first` (whether a 100 came first) and `end`, one word:
+
+| `end` | the connect |
+|---|---|
+| `connecting`, `up` | is under way; holds |
+| `lost`, `closed` | was up and lost; was ended by the client (a close, a cancel) |
+| `timed_out` | was not up within the start's 180 s |
+| `signaling_failed` | failed at DISCOVER, at a login or on the signaling socket |
+| `refused_by_server` | its CALL got an error code and no 100: the signaling server refused it (inferred) |
+| `refused_by_station` | its CALL got a 100, then an error code: the station refused it (inferred) |
+| `hung_up` | was hung up before the station's answer |
+| `no_answer` | its CALL got no answer at all |
+| `station_silent` | its CALL got the server's 100 and nothing from the station |
+| `not_connected` | was answered by the station, but the data channel did not come up |
+
+A 480 may have other causes than the login before the CALL. Which side sent a refusal is
+inferred from the 100 ([Sequence](#sequence) step 4). The CALL step logs the same answers of
+a data call and of a live call at DEBUG, except for a CALL the failover gave up.
+
 ### Server failover
 
 The session keeps the login servers it learns, for its life (`rtc/servers.py`
 `ServerPool`): the DISCOVER answer's server and up to 16 of its backups (the IPv4 ones; a
-name would need a DNS lookup on the event loop), those of a later DISCOVER too, and the
-server of a quick login. It keeps at most 68 (a library bound; the app keeps every one).
+name would need a DNS lookup on the event loop), those of a later DISCOVER
+too. It keeps at most 68 (a library bound; the app keeps every one).
 When a private CALL's server sends no **100** in time, the client acts as the eufy app
 does for the data call and the live call alike **[app]** (`rtc/failover.py`
 `CallFailover`; a station's live calls keep their own pool, see [Live
@@ -620,8 +663,8 @@ on a live call when the consumer opts in (`EufySecurity(..., rtc=True)` and the 
 extra; `rtc/live_call.py` `RtcLiveOpener`):
 
 - **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
-  client per station shared by its live calls (quick login while the record is good, else
-  DISCOVER first), closed with the last stream. The live CALL takes the
+  client per station shared by its live calls (signed in as in [Session](#session)
+  step 1), closed with the last stream. The live CALL takes the
   [server failover](#server-failover) over the servers the station's live calls learnt.
   A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
   app hangs up every call of the login on a 480, ends the other open streams on that

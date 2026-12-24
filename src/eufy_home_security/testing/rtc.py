@@ -3,8 +3,8 @@
 :class:`FakeRtcServer` answers on UDP and TCP on 127.0.0.1 as eufy's signaling server and a
 station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401 challenge
 carrying the public half of an RSA-1024 key made for the test process, the key exchange and
-the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then the device's 200
-(a synthetic ``sdp_info`` that repeats the client's secrets, optional
+the login with a saved session key and contact, the MESSAGE ping, and a CALL with 100 (a TURN
+record) then the device's 200 (a synthetic ``sdp_info`` that repeats the client's secrets, optional
 ``request_id``, ``transport_caps``, ``crypto_key`` and ``crypto_iv``), after which it
 trickles the device's ``file_candidate`` INFOs until the client acknowledges them and
 acknowledges the client's. Its crypto is the real one, so every attachment the client sends
@@ -27,14 +27,14 @@ settings, arming, history) over the data channel, sealed under the call's media 
 client's own from its CALL, or the answer's ``crypto_key``.
 
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
-``hangup``, ``silent``) and ``kind_replies`` (the same per CALL kind), ``answer_extra``,
-``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
-``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``, ``saddrs``
-(the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake on
-another loopback address and the first one's ports to serve one), ``ice_connects``
-False, ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
-(messages the station sends once its data channel is up, behind the older link header
-with ``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
+``declined`` (100, then 480), ``hangup``, ``silent``) and ``kind_replies`` (the same per
+CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a
+sleeping device), ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
+``saddrs`` (the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake
+on another loopback address and the first one's ports to serve one), ``ice_connects`` False,
+``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
+(messages the station sends once its data channel is up, behind the older link header with
+``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
 :meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
 :meth:`~FakeRtcServer.send_info` mid-session. Synthetic identities only
 (:data:`~.synthetic.SYNTHETIC`).
@@ -103,8 +103,11 @@ from .synthetic import SYNTHETIC
 LICENSE: Final = "ABCDEF"
 #: The synthetic app install id the fake config carries.
 APP_ID: Final = "0123456789abcdef"
-#: The contact id every login of the fake gets.
+#: The contact id every key-exchange login of the fake gets.
 CONTACT: Final = "c0" * 16
+#: The contact id of a login with a saved session key and contact: every CALL that names it is
+#: refused with 480 and no 100, as eufy's server refuses one.
+SAVED_CONTACT: Final = "c1" * 16
 #: The device's answer ``sdp_info`` (SSRCs, kcp_type-2 flag); its content key, IV and ICE
 #: credentials go out only with :attr:`FakeRtcServer.echo_key`, :attr:`FakeRtcServer.echo_iv`
 #: and :attr:`FakeRtcServer.echo_ice` False.
@@ -319,6 +322,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """A :class:`~.rtc_media.FakeLiveDevice` that serves every data call (a kind-5
     CALL) once its ICE connects (:meth:`~.rtc_media.FakeLiveDevice.attach_data`); None:
     the data channel echoes."""
+    clock_offset: float = 5.0
+    """How far the server's clock is ahead of the host's, in seconds. A LOGIN's 401 carries
+    the server's own time as its packet id, as eufy's does; every other answer repeats the
+    request's."""
 
     def __post_init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
@@ -513,9 +520,12 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         if self.transport is not None and not self.transport.is_closing():
             self.transport.sendto(codec.obfuscate(codec.encode_packet(header, body)), addr)
 
+    def _now(self) -> int:
+        return int(time.time() + self.clock_offset)
+
     def _header(self, message_type: int, **fields: Any) -> Header:
         self._counter = self._counter % 255 + 1
-        fields.setdefault("packet_id", int(time.time()))
+        fields.setdefault("packet_id", self._now())
         return Header(
             message_type=message_type,
             serial=self.serial,
@@ -613,8 +623,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def _challenge(self, header: Header, reply: Any) -> None:
         modulus = f"{server_key().public_key().public_numbers().n:0256x}"
-        blob = aes_ecb_encrypt(DEFAULT_SECRET, header.packet_id, modulus.encode())
-        reply(header.response(401, body_type=BodyType.DEFAULT_KEY_BLOB), blob)
+        own = dataclasses.replace(header, packet_id=self._now())
+        blob = aes_ecb_encrypt(DEFAULT_SECRET, own.packet_id, modulus.encode())
+        reply(own.response(401, body_type=BodyType.DEFAULT_KEY_BLOB), blob)
 
     def _identity_ok(self, key: str, salt: int, sealed: bytes) -> bool:
         plain = aes_ecb_decrypt(key, salt, sealed).rstrip(b"\0")
@@ -636,8 +647,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             contact = ContactBody.decode(body)
             known = self.sessions.get(contact.contact_id)
             if known is not None and self._identity_ok(known, header.packet_id, contact.data):
+                self.sessions[SAVED_CONTACT] = known
                 reply(
-                    header.response(200, body_type=BodyType.CONTACT), ContactBody(CONTACT).encode()
+                    header.response(200, body_type=BodyType.CONTACT),
+                    ContactBody(SAVED_CONTACT).encode(),
                 )
                 return
         self._challenge(header, reply)
@@ -651,6 +664,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._calls.append((call, header, item.addr))
         self.last_call_kind = _call_kind(payload)
         script = self.kind_replies.get(_call_kind(payload), self.call_reply)
+        if call.contact_id == SAVED_CONTACT:
+            script = "unavailable"
         if script == "silent":
             return
         if script in CALL_REFUSALS:
@@ -663,6 +678,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying)
             ).encode(),
         )
+        if script == "declined":
+            reply(header.response(480), call.without_attachment().encode())
+            return
         if script == "hangup":
             self._device_packet(MessageType.HANGUP, call, None, item.addr)
             return
@@ -1070,6 +1088,7 @@ __all__ = [
     "CONTACT",
     "DEVICE_INFO",
     "LICENSE",
+    "SAVED_CONTACT",
     "TURN",
     "FakeRtcServer",
     "FakeRtcStation",

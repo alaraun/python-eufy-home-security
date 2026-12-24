@@ -21,6 +21,7 @@ from eufy_home_security.p2p._json import MAX_JSON_DEPTH
 from eufy_home_security.p2p.xzyh import encode_frame
 from eufy_home_security.rtc import client as client_mod
 from eufy_home_security.rtc import diagnostics as diag
+from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call
 from eufy_home_security.rtc.codec import CallKind, MessageType
@@ -236,7 +237,6 @@ async def test_a_full_run_records_every_step(fake: FakeRtcServer, run: Any) -> N
     login = report.login
     assert login.discover.status is StepStatus.OK
     assert login.login.status is StepStatus.OK
-    assert login.quick_login is False
     assert login.server == "loopback"
     assert login.server_records == 1
     call = report.call
@@ -360,6 +360,23 @@ async def test_probe_kinds_add_only_calls_of_kinds_1_3_4(fake: FakeRtcServer, ru
     await run(probe_kinds=True)
     assert fake.call_kinds() == [CallKind.PRIV1, 1, 3, 4]
     assert fake.device_received == []
+
+
+async def test_the_probes_log_in_where_the_failover_led(
+    fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(servers_mod, "NOREPLY_WAITS", (0.1, 0.1, 0.1))
+    monkeypatch.setattr(servers_mod, "ALIVE_WINDOW", 0.1)
+    second = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
+    try:
+        fake.saddrs = ["127.0.0.2"]
+        fake.call_reply = "silent"
+        report = await run(probe_kinds=True, ice_factory=second.ice_factory)
+        assert report.probes.login.status is StepStatus.OK
+        assert second.call_kinds() == [CallKind.PRIV1, 1, 3, 4]
+        assert fake.call_kinds() == [CallKind.PRIV1]
+    finally:
+        await second.close()
 
 
 async def test_unasked_frames_are_recorded_without_their_payload(
@@ -544,7 +561,7 @@ async def test_a_refused_probe_login_skips_the_kinds_as_login_failed(
     fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class Refused(client_mod.SignalingClient):
-        async def login(self, *args: Any, **kwargs: Any) -> Any:
+        async def switch_server(self, address: str) -> None:
             raise CommunicationError("refused")
 
     monkeypatch.setattr(diag, "SignalingClient", Refused)

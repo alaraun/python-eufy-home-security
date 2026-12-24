@@ -22,7 +22,6 @@ from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call, CallEvent
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
-from eufy_home_security.rtc.config import QuickLogin
 from eufy_home_security.rtc.failover import CallFailover
 from eufy_home_security.rtc.media_call import MediaCall, open_media_call
 from eufy_home_security.rtc.sdp import SdpInfo
@@ -75,7 +74,7 @@ class StubSignaling:
         call = Call(kind=kind, channel=channel, uuid="FF006x", sub_id=1, request_id=1, private=True)
         for e in self.events:
             call.push(e)
-            call.codes.append(e.header.code)
+            call.answers.append((e.header.code, 0))
             call.answered.set()
         self.call_obj = call
         return call
@@ -96,7 +95,7 @@ class StubSignaling:
     async def discover(self) -> str:
         raise AssertionError("one server: no DISCOVER")
 
-    async def switch_server(self, address: str) -> QuickLogin:
+    async def switch_server(self, address: str) -> None:
         raise AssertionError("one server: no switch")
 
 

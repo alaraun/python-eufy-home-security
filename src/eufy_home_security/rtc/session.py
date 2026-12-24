@@ -1,7 +1,7 @@
 """One station's WebRTC session, from signaling to the data channel's ICE.
 
-:class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and
-LOGIN (or a quick login), the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
+:class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and a
+LOGIN with the key exchange, the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
 carries the device's ``sdp_info`` (its ICE credentials), ``transport_caps`` and possibly a
 ``crypto_key`` / ``crypto_iv`` that replace the content key and IV of the client's own CALL
 (:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
@@ -41,8 +41,8 @@ import contextlib
 import logging
 import random
 import time
-from collections import Counter
-from collections.abc import Callable, Coroutine, Mapping
+from collections import Counter, deque
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -60,7 +60,7 @@ from ..exceptions import (
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, Header, ResponseCode
-from .config import KCP_TYPE_MULTI, QuickLogin, RtcConfig, ServerInfo, data_channel_kcp_type
+from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_channel import KcpDataChannel
 from .failover import CallFailover, FailoverSignaling
@@ -109,6 +109,9 @@ FLAG_KCP_MULTI: Final = 0x01
 FLAG_QUIC: Final = 0x02
 #: Distinct answer codes :class:`RtcSessionStats` counts; later ones count as ``other``.
 MAX_ANSWER_CODES: Final = 16
+#: The newest connects :attr:`RtcSessionStats.last_attempts` keeps, and the answers of each.
+MAX_ATTEMPTS: Final = 10
+MAX_ATTEMPT_ANSWERS: Final = 8
 
 
 class Restart(StrEnum):
@@ -177,6 +180,65 @@ def error_fields(exc: BaseException) -> tuple[str, int | None]:
     return type(exc).__name__, code if isinstance(code, int) else None
 
 
+class AttemptEnd(StrEnum):
+    """How one connect ended, or where it is (:class:`RtcAttempt`)."""
+
+    CONNECTING = "connecting"
+    UP = "up"
+    LOST = "lost"
+    """The data channel was up, then the connection was lost."""
+    CLOSED = "closed"
+    """The client ended it: a close or a cancel."""
+    TIMED_OUT = "timed_out"
+    """The start's own time bound (:data:`START_TIMEOUT`) ended it."""
+    SIGNALING_FAILED = "signaling_failed"
+    """DISCOVER, a login or the signaling socket failed."""
+    REFUSED_BY_SERVER = "refused_by_server"
+    """The CALL got an error code and no 100 before it (inferred: the signaling server's
+    answer)."""
+    REFUSED_BY_STATION = "refused_by_station"
+    """The CALL got a 100, then an error code (inferred: the station's answer)."""
+    HUNG_UP = "hung_up"
+    """The station hung up before its answer."""
+    NO_ANSWER = "no_answer"
+    """The CALL got nothing at all."""
+    STATION_SILENT = "station_silent"
+    """The CALL got a 100 and nothing after it."""
+    NOT_CONNECTED = "not_connected"
+    """The station answered, but the data channel did not come up."""
+
+
+def connect_end(exc: BaseException, answers: Sequence[int] | None) -> AttemptEnd:
+    """How a connect that ``exc`` ended before its data channel was up counts, by the codes
+    its newest CALL was answered with (None: no CALL was placed)."""
+    if isinstance(exc, asyncio.CancelledError):
+        return AttemptEnd.CLOSED
+    if answers is None:
+        return AttemptEnd.SIGNALING_FAILED
+    if ResponseCode.OK in answers:
+        return AttemptEnd.NOT_CONNECTED
+    trying = ResponseCode.TRYING in answers
+    if isinstance(exc, CallRefusedError):
+        if exc.code is None:
+            return AttemptEnd.HUNG_UP
+        return AttemptEnd.REFUSED_BY_STATION if trying else AttemptEnd.REFUSED_BY_SERVER
+    if isinstance(exc, DeviceTimeoutError):
+        return AttemptEnd.STATION_SILENT if trying else AttemptEnd.NO_ANSWER
+    return AttemptEnd.SIGNALING_FAILED
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RtcAttempt:
+    """One connect of a :class:`RtcSession`, for diagnostics."""
+
+    answers: tuple[tuple[int, int], ...] = ()
+    """The answers to its newest CALL in order, as ``(code, milliseconds after the CALL)``; at
+    most :data:`MAX_ATTEMPT_ANSWERS`."""
+    trying_first: bool = False
+    """Whether the first answer was the signaling server's 100."""
+    end: AttemptEnd = AttemptEnd.CONNECTING
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RtcSessionStats:
     """What :class:`RtcSession`'s connects reached, for diagnostics.
@@ -199,6 +261,8 @@ class RtcSessionStats:
     answer_codes: Mapping[str, int] = field(default_factory=dict)
     """Answers to the data CALLs by code (``"100"`` trying, ``"200"`` the device's answer,
     ``"480"``, ``"486"`` refusals), over every connect."""
+    last_attempts: tuple[RtcAttempt, ...] = ()
+    """The newest :data:`MAX_ATTEMPTS` connects, oldest first, the current one included."""
     local_candidates: Mapping[str, int] = field(default_factory=dict)
     """The client's ICE candidates of the newest connect, by type."""
     remote_candidates: Mapping[str, int] = field(default_factory=dict)
@@ -656,7 +720,14 @@ class _Attempt(DataCallParts):
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     began: float = 0.0
     counted: bool = False
-    """Whether the call's answer codes are in the session's totals."""
+    """Whether the call's answer codes and the attempt are in the session's totals."""
+    end: AttemptEnd = AttemptEnd.CONNECTING
+
+    def record(self) -> RtcAttempt:
+        """The attempt as the stats keep it."""
+        answers = tuple(self.call.answers[:MAX_ATTEMPT_ANSWERS]) if self.call is not None else ()
+        trying = bool(answers) and answers[0][0] == ResponseCode.TRYING
+        return RtcAttempt(answers=answers, trying_first=trying, end=self.end)
 
     def lose(self, exc: Exception) -> None:
         if not self.lost.done():
@@ -692,14 +763,14 @@ class RtcSession:
     """The WebRTC session to one station (by its serial in ``config``).
 
     ``ice_factory`` builds the ICE connection of each attempt (default
-    :class:`~.ice.IceTransport`, which needs the ``rtc`` extra). ``on_login`` receives
-    every login record for the consumer's quick-login cache, ``on_server_info`` the record
-    of every login server (:func:`~.config.merge_server_info` keeps a list of them),
-    ``on_step`` each :class:`ConnectStep` of a connect as it begins, with the data call once
-    it was sent (its ``answer`` and ``turn`` filled in from :attr:`ConnectStep.ANSWER` on),
-    ``on_connection`` None when a connection comes up and the cause when it is lost
-    (before the reconnect's wait; not on :meth:`close`); a callback that raises is logged
-    and does not stop the session. ``crypto``, ``clock`` and ``rng`` exist for tests.
+    :class:`~.ice.IceTransport`, which needs the ``rtc`` extra). ``on_server_info``
+    receives the record of every login server (:func:`~.config.merge_server_info` keeps a
+    list of them), ``on_step`` each :class:`ConnectStep` of a connect as it begins, with the
+    data call once it was sent (its ``answer`` and ``turn`` filled in from
+    :attr:`ConnectStep.ANSWER` on), ``on_connection`` None when a connection comes up and
+    the cause when it is lost (before the reconnect's wait; not on :meth:`close`); a
+    callback that raises is logged and does not stop the session. ``crypto``, ``clock`` and
+    ``rng`` exist for tests.
     """
 
     def __init__(
@@ -712,7 +783,6 @@ class RtcSession:
         rng: random.Random | None = None,
         signaling_port: int | None = None,
         tcp_ports: tuple[int, ...] | None = None,
-        on_login: Callable[[QuickLogin], None] | None = None,
         on_server_info: Callable[[ServerInfo], None] | None = None,
         on_step: Callable[[ConnectStep, Call | None], None] | None = None,
         on_connection: Callable[[Exception | None], None] | None = None,
@@ -724,11 +794,9 @@ class RtcSession:
         self._clock = clock
         self._port = signaling_port
         self._tcp_ports = tcp_ports
-        self._on_login = on_login
         self._on_server_info = on_server_info
         self._on_step = on_step
         self._on_connection = on_connection
-        self._quick_login = config.quick_login
         self._lock = asyncio.Lock()
         self._generation = 0
         self._run: asyncio.Task[None] | None = None
@@ -737,6 +805,8 @@ class RtcSession:
         self._last_error: Exception | None = None
         self._attempts = 0
         self._codes: Counter[str] = Counter()
+        self._ended: deque[RtcAttempt] = deque(maxlen=MAX_ATTEMPTS)
+        """The newest connects that ended, oldest first."""
         self._newest: _Attempt | None = None
         self._answered = _AnswerRecord()
         self._seconds_to_connect: float | None = None
@@ -773,16 +843,18 @@ class RtcSession:
         return self._attempt.answer if self._attempt else None
 
     @property
-    def quick_login(self) -> QuickLogin | None:
-        """The newest login record (the config's until the first login)."""
-        return self._quick_login
+    def contact_id(self) -> str | None:
+        """The contact id of the newest connect's login; None without one."""
+        return self._newest.signaling.contact_id if self._newest is not None else None
 
     def stats(self) -> RtcSessionStats:
         """What the connects so far reached (:class:`RtcSessionStats`)."""
         newest = self._newest
         codes = self._codes.copy()
+        attempts = self._ended.copy()
         if newest is not None and not newest.counted:
             _count_codes(codes, newest.call)
+            attempts.append(newest.record())
         error, code = error_fields(self._last_error) if self._last_error else (None, None)
         call = newest.call if newest is not None else None
         answered = self._answer_record()
@@ -791,6 +863,7 @@ class RtcSession:
             connects=self._link_generation,
             last_steps=tuple(newest.steps) if newest is not None else (),
             answer_codes=dict(codes),
+            last_attempts=tuple(attempts),
             local_candidates=(
                 dict(Counter(candidate_type(c) for c in newest.exchange.lines)) if newest else {}
             ),
@@ -836,7 +909,7 @@ class RtcSession:
         QUIC, :class:`~.exceptions.CommunicationError` when ICE fails, the signaling
         socket fails or :meth:`close` ran meanwhile; a socket error or a hang-up ends the
         steps at once, and :class:`~.exceptions.DeviceTimeoutError` when no connection is up
-        within :data:`START_TIMEOUT` (without it, a quick login against a dead server alone
+        within :data:`START_TIMEOUT` (without it, a login against a dead server alone
         waits 7 to 9 minutes). After the first connection, reconnects keep the eufy app's
         schedule without an end. A second start while running returns at once. A
         cancelled start (cancelled again or not) returns only after the connect it
@@ -859,6 +932,8 @@ class RtcSession:
                 async with asyncio.timeout(START_TIMEOUT):
                     await asyncio.wait({first, run}, return_when=asyncio.FIRST_COMPLETED)
             except (asyncio.CancelledError, TimeoutError) as exc:
+                if isinstance(exc, TimeoutError) and self._newest is not None:
+                    self._newest.end = AttemptEnd.TIMED_OUT
                 cancel_reaped(run, _LOGGER, self._run_what)
                 try:
                     await _finish(run)  # a cancel during the cleanup wins over the timeout
@@ -868,9 +943,10 @@ class RtcSession:
                     if self._run is run:
                         self._run = None
                 if isinstance(exc, TimeoutError):
-                    raise DeviceTimeoutError(
+                    self._last_error = DeviceTimeoutError(
                         f"the RTC session did not connect within {START_TIMEOUT:.0f} s"
-                    ) from exc
+                    )
+                    raise self._last_error from exc
                 raise
             if first.done():
                 if first.exception() is not None and self._run is run:
@@ -928,6 +1004,7 @@ class RtcSession:
             self._notify(self._on_connection, None)
             try:
                 cause = await attempt.lost
+                attempt.end = AttemptEnd.LOST
                 self._attempt = None
                 self._last_error = cause
                 _LOGGER.debug("%s: RTC session lost: %s", self._log_name, cause)
@@ -1002,15 +1079,10 @@ class RtcSession:
             crypto=self._crypto,
             clock=self._clock,
             rng=self._rng,
-            on_login=self._logged_in,
             on_server_info=self._server_used,
             on_lost=lost,
             **extra,
         )
-
-    def _logged_in(self, record: QuickLogin) -> None:
-        self._quick_login = record
-        self._notify(self._on_login, record)
 
     def _server_used(self, record: ServerInfo) -> None:
         self._failover.server_used(record)
@@ -1047,9 +1119,14 @@ class RtcSession:
         login.current = attempt
         try:
             await self._until_lost(attempt)
-        except BaseException:
+        except BaseException as exc:
+            if attempt.end is AttemptEnd.CONNECTING:
+                attempt.end = connect_end(exc, attempt.call.codes if attempt.call else None)
+            if not keep and attempt.end is AttemptEnd.REFUSED_BY_SERVER:
+                self._failover.servers.forget_last_login()
             await self._close_attempt(attempt, keep_login=keep and _usable(attempt))
             raise
+        attempt.end = AttemptEnd.UP
         return attempt
 
     async def _until_lost(self, attempt: _Attempt) -> None:
@@ -1077,13 +1154,7 @@ class RtcSession:
         signaling = attempt.signaling
         if attempt.sign_in:
             await signaling.open()
-            record = self._quick_login
-            if record is None or not record.usable(self._clock()):
-                self._step(attempt, ConnectStep.DISCOVER)
-                await signaling.discover()
-                self._failover.add_discovered(signaling)
-            self._step(attempt, ConnectStep.LOGIN)
-            await signaling.login(record)
+            await self._failover.sign_in(signaling, lambda step: self._step(attempt, step))
             signaling.start_ping()
 
         async def relay(exchange: Coroutine[Any, Any, None]) -> None:
@@ -1138,6 +1209,9 @@ class RtcSession:
         if not attempt.counted:
             attempt.counted = True
             _count_codes(self._codes, attempt.call)
+            if attempt.end is AttemptEnd.UP:  # nothing was lost: the session closes
+                attempt.end = AttemptEnd.CLOSED
+            self._ended.append(attempt.record())
         await cancel_and_reap(
             list(attempt.tasks), _LOGGER, f"{self._log_name}: an RTC connection task"
         )

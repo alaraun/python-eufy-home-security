@@ -2,7 +2,8 @@
 
 :class:`CallFailover` holds a station's :class:`~.servers.ServerPool` and places a CALL of
 any kind (the data call of :class:`~.session.RtcSession`, the live call of
-:class:`~.live_call.RtcLiveOpener`): while the call's server sends no 100 it acts as the
+:class:`~.live_call.RtcLiveOpener`), after signing a new client in
+(:meth:`CallFailover.sign_in`): while the call's server sends no 100 it acts as the
 pool decides (keep waiting, or end the CALL and place it anew on another server or
 after DISCOVER again), and it notes how the call was answered. After a CALL refused with
 480 it logs the client in again at the eufy app's pace (:meth:`CallFailover.relogin`). The
@@ -22,7 +23,7 @@ from typing import Any, Final, Protocol, cast
 from ..exceptions import DeviceTimeoutError, ProtocolError, SignalingError
 from .client import Call
 from .codec import CallKind, ResponseCode
-from .config import QuickLogin, ServerInfo
+from .config import ServerInfo
 from .sdp import SdpInfo
 from .servers import Decision, ServerPool
 
@@ -64,7 +65,11 @@ class FailoverSignaling(Protocol):
 
     async def discover(self) -> str: ...
 
-    async def switch_server(self, address: str) -> QuickLogin: ...
+    async def switch_server(self, address: str) -> None: ...
+
+
+def _no_step(_step: ConnectStep) -> None:
+    return None
 
 
 class CallFailover:
@@ -97,6 +102,31 @@ class CallFailover:
             now = asyncio.get_running_loop().time()
             self.servers.logged_in(record.ip, now, record.avg_rtt)
 
+    async def sign_in(
+        self,
+        signaling: FailoverSignaling,
+        on_step: Callable[[ConnectStep], None] = _no_step,
+    ) -> None:
+        """Log a new client in: at the server of the station's last login, as the eufy app
+        starts at its saved one, else (none, too old, or the last sign-in there failed) at
+        the server DISCOVER names. ``on_step`` receives each step. Raises what
+        :meth:`~.client.SignalingClient.discover` and
+        :meth:`~.client.SignalingClient.login` raise."""
+        address = self.servers.take_last_login(asyncio.get_running_loop().time())
+        if address is None:
+            address = await self._discover(signaling, on_step)
+        on_step(ConnectStep.LOGIN)
+        await signaling.switch_server(address)
+
+    async def _discover(
+        self, signaling: FailoverSignaling, on_step: Callable[[ConnectStep], None]
+    ) -> str:
+        """The server DISCOVER names; every server it names is kept."""
+        on_step(ConnectStep.DISCOVER)
+        await signaling.discover()
+        self.add_discovered(signaling)
+        return signaling.server
+
     async def call(
         self,
         signaling: FailoverSignaling,
@@ -106,7 +136,7 @@ class CallFailover:
         sdp_info: SdpInfo,
         deadline: float,
         on_call: Callable[[Call], None] | None = None,
-        on_step: Callable[[ConnectStep], None] | None = None,
+        on_step: Callable[[ConnectStep], None] = _no_step,
     ) -> Call:
         """Place the CALL. While its server sends no 100, act as :attr:`servers` decides.
         Return the call once one is answered or the next decision would fall after
@@ -133,6 +163,7 @@ class CallFailover:
                 return call
             except TimeoutError:
                 pass
+            self.add_discovered(signaling)  # a DISCOVER the server asked for since
             failed = signaling.server
             decision = self.servers.no_trying(failed, self._host, loop.time())
             _LOGGER.debug(
@@ -160,33 +191,32 @@ class CallFailover:
         self,
         signaling: FailoverSignaling,
         decision: Decision,
-        on_step: Callable[[ConnectStep], None] | None,
+        on_step: Callable[[ConnectStep], None],
     ) -> None:
         """Log in where ``decision`` leads: DISCOVER's answer or the pool's next server."""
-
-        def step(value: ConnectStep) -> None:
-            if on_step is not None:
-                on_step(value)
-
         if decision is Decision.REDISCOVER:
-            step(ConnectStep.DISCOVER)
-            await signaling.discover()
-            self.add_discovered(signaling)
-            address = signaling.server
+            address = await self._discover(signaling, on_step)
         else:
             address = cast("str", self.servers.next_server)
-        step(ConnectStep.LOGIN)
+        on_step(ConnectStep.LOGIN)
         await signaling.switch_server(address)
-        step(ConnectStep.CALL)
+        on_step(ConnectStep.CALL)
 
     async def answer(self, call: Call, deadline: float) -> Mapping[str, Any]:
         """The device's answer to ``call`` (:meth:`~.client.Call.wait_answer`, waited
-        until ``deadline`` on the loop's clock); how it was answered is noted either way."""
+        until ``deadline`` on the loop's clock); how it was answered is noted and logged at
+        DEBUG either way."""
         loop = asyncio.get_running_loop()
         try:
             return await call.wait_answer(max(0.0, deadline - loop.time()))
         finally:
             note_answer(self.servers, call, loop.time())
+            _LOGGER.debug(
+                "%s: RTC CALL (kind %d) answered: %s",
+                self._log_name,
+                call.kind,
+                ", ".join(f"{code} after {ms} ms" for code, ms in call.answers) or "nothing",
+            )
 
     async def relogin[S: FailoverSignaling](
         self,
@@ -228,7 +258,7 @@ class CallFailover:
             self._failed(failure, on_failed)
 
     async def _login_again(self, signaling: FailoverSignaling, address: str) -> Exception | None:
-        """One full login at ``address``, bounded by :data:`RELOGIN_WAIT`; its failure, or
+        """One login at ``address``, bounded by :data:`RELOGIN_WAIT`; its failure, or
         None when it succeeded."""
         try:
             async with asyncio.timeout(RELOGIN_WAIT):

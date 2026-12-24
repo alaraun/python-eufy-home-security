@@ -251,3 +251,18 @@ def test_a_login_or_a_100_ends_the_streak(event: str) -> None:
         servers.trying(1.0)
     assert servers.no_trying(B, HOST, servers_mod.REDISCOVER_STREAK) is Decision.SWITCH
     assert servers.tried == (1 if event == "login" else 0)
+
+
+def test_the_last_logins_server_is_signed_in_to_once_and_for_23_hours() -> None:
+    """Taken once: only the next login that succeeds names it again."""
+    servers = pool(A, B)
+    assert servers.take_last_login(0.0) is None  # known from DISCOVER, never logged in to
+    servers.logged_in(A, 10.0)
+    servers.logged_in(B, 20.0)
+    assert servers.take_last_login(21.0) == B
+    assert servers.take_last_login(21.0) is None
+    assert servers_mod.LOGIN_LIFETIME == 23 * 3600
+    servers.logged_in(A, 30.0)
+    assert servers.take_last_login(30.0 + servers_mod.LOGIN_LIFETIME) == A
+    servers.logged_in(A, 30.0)
+    assert servers.take_last_login(30.0 + servers_mod.LOGIN_LIFETIME + 1) is None
