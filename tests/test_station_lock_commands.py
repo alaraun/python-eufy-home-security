@@ -20,7 +20,13 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.devices._lock_routes_data import LOCK_ROUTES
 from eufy_home_security.devices.lock_routes import LockForm
 from eufy_home_security.devices.locks import LockState, LockStateSource
-from eufy_home_security.events import Event, EventSource, LockStateChanged, SecurityEvent
+from eufy_home_security.events import (
+    DisconnectCause,
+    Event,
+    EventSource,
+    LockStateChanged,
+    SecurityEvent,
+)
 from eufy_home_security.exceptions import (
     AccountRejectedError,
     CommandRejectedError,
@@ -38,6 +44,7 @@ from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.crypto import FRAME_PLAIN
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
+from eufy_home_security.p2p.session.recorder import CommandResult, Purpose
 from eufy_home_security.station import Station
 from eufy_home_security.station import lock_control as lock_control_module
 from eufy_home_security.testing import (
@@ -353,6 +360,22 @@ async def test_an_accepted_command_without_a_report_ends_as_the_standing_reading
         (LockState.LOCKING, LockStateSource.COMMAND),
         (LockState.LOCKED, LockStateSource.P2P),
     ]
+
+
+async def test_a_lock_command_is_recorded_with_the_connect_it_needed(
+    fake: FakeStation, locked_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lock_control_module, "LOCK_CONFIRM_TIMEOUT", 0.4)
+    station = await _hub(fake, _lock(LOCK_1940), locked_1940)
+    try:
+        station.session._teardown("idle", cause=DisconnectCause.IDLE)
+        with pytest.raises(DeviceTimeoutError, match="locked state"):  # it reports none
+            await station.async_lock(LOCK_1940)
+        stats = station.session.stats()
+    finally:
+        await station.async_close()
+    assert stats.last_connects[-1].trigger is Purpose.COMMAND
+    assert [(c.command, c.result) for c in stats.last_commands] == [(1940, CommandResult.APPLIED)]
 
 
 async def test_a_state_wait_the_callers_timeout_cut_confirms_nothing(

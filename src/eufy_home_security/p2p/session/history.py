@@ -36,6 +36,7 @@ from ..messages import (
 )
 from ..xzyh import FrameType
 from .core import Inbound, RequestCore
+from .recorder import CommandForm, CommandId, Purpose, SessionRecorder, recorded
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -623,6 +624,15 @@ class HistoryQueries:
             if held is walk:
                 del self._walks[key]
 
+    @property
+    def _recorder(self) -> SessionRecorder:
+        return self._core._recorder
+
+    @recorded(
+        lambda *_, verb=DB_QUERY_HISTORY, **__: CommandId(
+            Purpose.READ, CommandForm.PAYLOAD, CMD_DATABASE, verb
+        )
+    )
     async def _history_page(
         self,
         day: date,

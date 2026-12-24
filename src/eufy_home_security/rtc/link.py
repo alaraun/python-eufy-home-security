@@ -136,6 +136,8 @@ class RtcLink:
         self._running = False
         """Whether :attr:`_rtc` was started and not closed since (it reconnects itself)."""
         self._up = asyncio.Event()
+        self._identified = False
+        """Whether the newest :meth:`connect` got past its identity."""
         self._conn: _Connection | None = None
         self._closing: asyncio.Task[None] | None = None
         self._closed = False
@@ -178,7 +180,8 @@ class RtcLink:
         it was sent, no station acted on it); the P2P counters stay at their defaults."""
         record = dataclasses.asdict(self._rtc.stats())
         record["commands_returned_unopened"] = self._returned_unopened
-        return LinkStats(rtc=record)
+        steps = record["last_steps"] if self._identified else ("identity",)
+        return LinkStats(rtc=record, step=steps[-1] if steps else None)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -191,7 +194,9 @@ class RtcLink:
         own errors. After :meth:`close` (also while it waited) it raises
         :class:`~..exceptions.StationUnreachableError`."""
         self._raise_if_closed()
+        self._identified = False
         identity = await self._identity()
+        self._identified = True
         self._raise_if_closed()
         if self._closing is not None:
             await asyncio.wait({self._closing})

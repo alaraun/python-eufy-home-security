@@ -4974,7 +4974,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
   name, kept after recovery), `connect_path` and `connects_by_path` (whether its links
   come up over LAN discovery or through its rendezvous servers), and `lan_reply_blocked`
   (a station on the host's network whose LAN replies a firewall drops, linked through a
-  punch). Add `eufy.push_running`
+  punch). In which order things failed, after what and how fast is in `last_connects` and
+  `last_commands` ([below](#last-connects-and-commands)). Add `eufy.push_running`
   and the deduplicator's counters.
 
 Each station's `stats()` (`SessionStats`) also carries `conn_init_version` (8: ECIES, anything else:
@@ -5018,6 +5019,71 @@ channel numbers, counts and that one label only (from a station that sends no tr
 look there (the same counts are logged at INFO when each live view closes, with the station and the
 camera's channel): [rtc-signaling.md § Receiving](../protocol/rtc-signaling.md#media-plane) has a
 table of which counts name which failing layer.
+
+### Last connects and commands
+
+`last_connects` and `last_commands` in `station.stats()` hold what the station's session did last,
+at most 20 entries each, oldest first. They are always on, need no setup and add at most about 20 kB
+to an indented download. They live as long as the `Station`: reconnects keep them, **a Home
+Assistant restart or a reload of the integration empties them**, so ask a user to download the
+diagnostics before restarting.
+
+An entry holds fixed words and numbers only: no value sent or received, serial, name, address, path
+or error text. `age_s` counts whole seconds from an entry's begin to the snapshot, the same way in
+both lists and in `rtc.last_attempts`, so the three can be put in one order; a link went down
+`age_s - ms / 1000 - up_s` seconds before the snapshot.
+
+A `last_connects` entry (`ConnectRecord`):
+
+- `link`, `path`: `local` or `webrtc`; `lan` or `rendezvous` for a P2P link that stood, else
+  None.
+- `trigger`: what needed the link. `start`, `reconnect` (the library's own retries),
+  `command`, `read` (a poll, a lookup), `live_view`, `recording`, or `unknown` (the consumer
+  called `async_connect` itself).
+- `result`: `connected`, `failed`, `cancelled` (the caller gave up) or `connecting`.
+- `step`: the last step begun, unless it connected. P2P: `lan_search`, `rendezvous` (LAN and
+  rendezvous servers), `handshake` (the link stood, no usable CONN_INIT reply), `key` (the
+  reply came; its key or the session failed). WebRTC: `identity`, or a step of
+  `rtc.last_steps`.
+- `error`, `error_code`: the error's class and, where it has one, its code.
+- `ms`, `up_s`: how long the connect took; how long its link lasted, or has so far.
+- `ended`, `ended_error`, `ended_code`: why the link went down (a `DisconnectCause` value,
+  or `unknown`); None while it is up.
+- `extra_session`: an extra session beside the main one (a second live view, a recording).
+  Only failed ones are listed.
+
+A `last_commands` entry (`CommandRecord`):
+
+- `link`, `kind`: as above; `command`, `live_view`, `read` or `recording`.
+- `command`, `command_name`, `sub_command`: the command number, the library's name for it
+  (None when it has none), and the query of a database (1306) or storage (1307) read.
+- `form`: the frame it went out in, `payload`, `doorbell`, `scalar`, `string`, `json` or
+  `bare`; None for a live view or recording that was not sent.
+- `channel`: the device channel, 255 for the station, None for a read of the station.
+- `result`: `applied` (the station's result; a live view: its first picture), `delivered`
+  (the station took it and sent no result), `refused` (its code in `code`), `not_applied`,
+  `no_answer`, `link_lost`, `not_sent` (`error` says why), `cancelled`, `failed` or
+  `pending`.
+- `code`, `error`: the error's code and class; both None when the call raised none.
+- `sent_after_ms`, `ms`: from the call to its first send (the wait for a link and for other
+  commands), and to its end.
+
+What is listed, and what stays:
+
+- Every write and every live view, whatever its result. A read or a recording only when it did not
+  work: the polls of a healthy station would fill the list in 15 minutes.
+- When a list is full, two entries alike in everything but their times become one, the two that
+  stand closest together first. `count` says how many it stands for, `first_age_s` how old the
+  oldest is, and the other fields are the newest's. So one refused command stays readable through
+  hours of failing polls, and the newest failures keep their own times. Only when no two are alike
+  an entry goes: first the oldest that worked, then the oldest failed read.
+
+Not listed: a live view over a WebRTC call (`rtc_live_call`), commands to a lock over MQTT,
+cloud requests, a write the library refuses before it reaches the session, and the library's
+own keepalives, ping answers and the stop of a live view. A lock or garage door command
+whose connect failed is in `last_connects` only. A live view joins the list with its first
+picture or its end. A lock's or a garage door's `applied` is the station's result for the
+command; whether the lock or door then moved is in the error or state the call gave.
 
 ## Testing the integration
 
@@ -5148,8 +5214,8 @@ codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first 64 ans
 each CALL, at most 16 distinct codes, later ones as `"other"`), the newest 10 connects
 (`last_attempts`: each one's answers as `[code, ms after the CALL]`, `trying_first`, how
 many CALLs it placed (`calls`: a second one replaces one left unanswered), how often they
-were sent again (`copies`) and one word for its `end`, which tells a refusal by the
-signaling server, one by the station and silence apart:
+were sent again (`copies`), its age in seconds (`age_s`) and one word for its `end`, which
+tells a refusal by the signaling server, one by the station and silence apart:
 [rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
 candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
 `relay`, any other as `other`), whether the call was accepted with a TURN relay (None

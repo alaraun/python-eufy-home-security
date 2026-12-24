@@ -249,6 +249,7 @@ from ..p2p.session import (
 )
 from ..p2p.session.media_stream import LiveStream, MediaStream
 from ..p2p.session.param_state import ParamOrigin
+from ..p2p.session.recorder import Purpose
 from ..p2p.session.stats import SessionStats
 from ..p2p.station_config_codecs import Schedule
 from ..p2p.storage_info import (
@@ -1939,7 +1940,8 @@ class Station:
                 outcome = (await self.session.async_run_recipe(recipe, channel=target)).outcome
             case WritePath.SUB_1350:
                 if wire.account_members:
-                    await self.session.async_connect()
+                    with self.session.connecting_for(Purpose.COMMAND):
+                        await self.session.async_connect()
                     params = body_with_account(wire, self.session.account_id)
                 outcome = await self.session.async_send_command(
                     wire.cmd, channel=target, payload=params

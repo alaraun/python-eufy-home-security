@@ -27,6 +27,7 @@ from ..xzyh import Frame, FrameType
 
 if TYPE_CHECKING:
     from . import CommandIdentity
+    from .recorder import SessionRecorder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -108,6 +109,7 @@ class RequestCore(Protocol):
 
     serial: str
     _log_name: str
+    _recorder: SessionRecorder
 
     async def async_connect(self) -> None: ...
 

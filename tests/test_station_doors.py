@@ -41,6 +41,7 @@ from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.did import static_key
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.p2p.session.param_state import ParamOrigin
+from eufy_home_security.p2p.session.recorder import Purpose
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.station import garage as garage_module
@@ -1325,6 +1326,22 @@ async def test_an_operate_call_goes_by_the_state_the_read_gives(
     _report(fake, read)
     assert await garage.async_open_garage_door(GARAGE_SN, 1, operate=True) is GarageDoorState.OPEN
     assert [p["data"]["type"] for p in fake.doorbell_payloads] == sent
+
+
+async def test_a_link_lost_after_the_state_read_is_renewed_for_the_door_command(
+    garage: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _report(fake, CLOSED_BOTH)
+    await garage.async_update()
+    session = garage.session
+    known = len(session.stats().last_connects)
+
+    async def read_then_lost(*_: object) -> None:
+        session._teardown("idle", cause=DisconnectCause.IDLE)
+
+    monkeypatch.setattr(garage._garage, "_read_state", read_then_lost)
+    await garage.async_open_garage_door(GARAGE_SN, 1)
+    assert [c.trigger for c in session.stats().last_connects[known:]] == [Purpose.COMMAND]
 
 
 async def test_a_command_reads_while_the_other_door_is_held_moving(

@@ -47,7 +47,7 @@ import random
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
@@ -61,6 +61,7 @@ from ..exceptions import (
     SignalingError,
     UnsupportedError,
 )
+from ..p2p.session.recorder import error_fields
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, Header, ResponseCode
@@ -181,12 +182,6 @@ def client_flag(kcp_type: int) -> int:
     return FLAG_KCP_MULTI if kcp_type == KCP_TYPE_MULTI else 0
 
 
-def error_fields(exc: BaseException) -> tuple[str, int | None]:
-    """The class name of ``exc`` and, for a library error, its code; never its text."""
-    code = getattr(exc, "code", None) if isinstance(exc, EufySecurityError) else None
-    return type(exc).__name__, code if isinstance(code, int) else None
-
-
 class AttemptEnd(StrEnum):
     """How one connect ended, or where it is (:class:`RtcAttempt`)."""
 
@@ -249,6 +244,8 @@ class RtcAttempt:
     """How many CALLs it placed: a new one replaces a CALL left unanswered."""
     copies: int = 0
     """How often those CALLs were sent again unchanged."""
+    age_s: int = 0
+    """Whole seconds from its begin to the snapshot, as in ``SessionStats.last_connects``."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -753,6 +750,8 @@ class _Attempt(DataCallParts):
     steps: list[str] = field(default_factory=list)
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     began: float = 0.0
+    began_at: float = 0.0
+    """:attr:`began` on the clock of the session's record (monotonic)."""
     counted: bool = False
     """Whether the call's answer codes and the attempt are in the session's totals."""
     end: AttemptEnd = AttemptEnd.CONNECTING
@@ -845,8 +844,8 @@ class RtcSession:
         self._last_error: Exception | None = None
         self._attempts = 0
         self._codes: Counter[str] = Counter()
-        self._ended: deque[RtcAttempt] = deque(maxlen=MAX_ATTEMPTS)
-        """The newest connects that ended, oldest first."""
+        self._ended: deque[tuple[float, RtcAttempt]] = deque(maxlen=MAX_ATTEMPTS)
+        """The newest connects that ended with when they began, oldest first."""
         self._newest: _Attempt | None = None
         self._answered = _AnswerRecord()
         self._seconds_to_connect: float | None = None
@@ -894,7 +893,8 @@ class RtcSession:
         attempts = self._ended.copy()
         if newest is not None and not newest.counted:
             _count_codes(codes, newest.calls)
-            attempts.append(newest.record())
+            attempts.append((newest.began_at, newest.record()))
+        now = time.monotonic()
         error, code = error_fields(self._last_error) if self._last_error else (None, None)
         call = newest.call if newest is not None else None
         answered = self._answer_record()
@@ -903,7 +903,9 @@ class RtcSession:
             connects=self._link_generation,
             last_steps=tuple(newest.steps) if newest is not None else (),
             answer_codes=dict(codes),
-            last_attempts=tuple(attempts),
+            last_attempts=tuple(
+                replace(attempt, age_s=max(0, int(now - began))) for began, attempt in attempts
+            ),
             local_candidates=(
                 dict(Counter(candidate_type(c) for c in newest.exchange.lines)) if newest else {}
             ),
@@ -1169,6 +1171,7 @@ class RtcSession:
         sign_in = login.client is None
         client = self._new_client(login) if login.client is None else login.client
         attempt = _Attempt(client, lost, login, sign_in=sign_in, began=loop.time())
+        attempt.began_at = time.monotonic()
         self._attempts += 1
         self._answered = self._answer_record()
         self._newest = attempt
@@ -1267,7 +1270,7 @@ class RtcSession:
             _count_codes(self._codes, attempt.calls)
             if attempt.end is AttemptEnd.UP:  # nothing was lost: the session closes
                 attempt.end = AttemptEnd.CLOSED
-            self._ended.append(attempt.record())
+            self._ended.append((attempt.began_at, attempt.record()))
         await cancel_and_reap(
             list(attempt.tasks), _LOGGER, f"{self._log_name}: an RTC connection task"
         )

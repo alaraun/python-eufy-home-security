@@ -81,6 +81,7 @@ from ..transport import ConnectPath, PPPPTransport, Wake
 from ..xzyh import Frame, FrameCipher, FrameType, StreamDecoder, encode_frame
 from .core import FrameDecoder, Inbound, Matcher
 from .keys import SessionKeys
+from .recorder import LinkStep
 from .stats import ConnInitShape, HealthCounters, KeyProbe
 
 if TYPE_CHECKING:
@@ -200,6 +201,8 @@ class LinkStats:
 
     wrong_port_drops: int = 0
     """Datagrams the live transport dropped from an unexpected port."""
+    step: str | None = None
+    """The last step the newest connect began (:attr:`~.recorder.ConnectRecord.step`)."""
     connect_path: str | None = None
     lan_reply_blocked: bool = False
     conn_init_version: int | None = None
@@ -388,6 +391,8 @@ class P2PLink:
         self._local_port = local_port
 
         self._transport: PPPPTransport | None = None
+        self._step: LinkStep | None = None
+        """The last step the newest connect began."""
         self._links = 0
         """Transports this session brought up (:attr:`link_generation`)."""
         self._cipher_id: int | None = None
@@ -460,6 +465,7 @@ class P2PLink:
         """See :meth:`StationLink.stats`."""
         return LinkStats(
             wrong_port_drops=0 if self._transport is None else self._transport.wrong_port_drops,
+            step=self._step,
             connect_path=None if self._connect_path is None else str(self._connect_path),
             lan_reply_blocked=self._lan_reply_blocked,
             conn_init_version=self._conn_init_version,
@@ -589,6 +595,7 @@ class P2PLink:
         # The session tore the old connection down (_prepare_connect). A closed UDP
         # transport releases its socket on the next loop iteration; a pinned local port is
         # only free again after that.
+        self._step = LinkStep.LAN_SEARCH
         await asyncio.sleep(0)
         last_error: EufySecurityError = StationUnreachableError("no discovery attempt made")
         for attempt in range(1, self._session._link_tuning().discovery_attempts + 1):
@@ -601,6 +608,7 @@ class P2PLink:
                 self._local_port or "ephemeral",
             )
             wake = await self._wake(cached_only=not self._rendezvous_on(attempt))
+            self._step = LinkStep.LAN_SEARCH if wake is None else LinkStep.RENDEZVOUS
             # A punch answer is classified by this host's networks (see PPPPTransport.connect).
             networks = None if wake is None else await self._host_networks()
             transport = PPPPTransport(on_chunk=self._on_chunk, on_lost=self._session._on_lost)
@@ -638,6 +646,7 @@ class P2PLink:
             transport.close()
             raise ProtocolError(f"cannot derive the static key for this station: {err}") from err
         self._transport = transport
+        self._step = LinkStep.HANDSHAKE
         self._links += 1
         self._did = did
         self._keys.static_key = ecb_key
@@ -697,6 +706,7 @@ class P2PLink:
         except BaseException:
             self._session._teardown("handshake interrupted")
             raise
+        self._step = LinkStep.KEY
         try:
             creds, conn_init, session_key = await self._unwrap_conn_init(
                 cast(Frame, payload), key, creds

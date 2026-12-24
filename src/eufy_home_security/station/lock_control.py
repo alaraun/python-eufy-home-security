@@ -67,6 +67,7 @@ from ..lock_commands.sequence import LockSequences, SharedSequence
 from ..models import FrameCipher
 from ..p2p._json import json_int, parse_json
 from ..p2p.session import CommandOutcome
+from ..p2p.session.recorder import Purpose
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
@@ -408,7 +409,9 @@ class StationLockControl:
         serial = device.device_sn
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
-        await _within(deadline, timeout, serial, self._station.session.async_connect())
+        session = self._station.session
+        with session.connecting_for(Purpose.COMMAND):
+            await _within(deadline, timeout, serial, session.async_connect())
         sent = await _within(deadline, timeout, serial, self._build(device, form, action))
         channel = self._station._command_target(serial, self._station.channel_for(serial))
         pending = _Pending(

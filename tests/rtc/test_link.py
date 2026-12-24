@@ -31,6 +31,7 @@ from eufy_home_security.exceptions import (
     CommunicationError,
     DeviceTimeoutError,
     EufySecurityError,
+    NoCachedSessionError,
     ProtocolError,
     StationUnreachableError,
     UnsupportedError,
@@ -39,6 +40,7 @@ from eufy_home_security.models import FrameCipher, GuardMode
 from eufy_home_security.p2p.messages import CMD_SET_DEVS_TONE_FILE, string_command_body
 from eufy_home_security.p2p.session import CommandIdentity, CommandOutcome, StationSession
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
+from eufy_home_security.p2p.session.recorder import ConnectResult, LinkKind, Purpose
 from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
 from eufy_home_security.rtc import link as link_mod
 from eufy_home_security.rtc import session as rtc_session_mod
@@ -790,6 +792,52 @@ async def test_the_session_stats_carry_the_rtc_connect_record(
     rtc = session.stats().rtc
     assert rtc is not None
     assert (rtc["connect_attempts"], rtc["connects"]) == (2, 1)
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_the_session_record_names_the_webrtc_step_and_the_loss(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.call_reply = "unavailable"
+    session = make()
+    with pytest.raises(CommunicationError):
+        await session.async_connect()
+    fake.call_reply = "answer"
+    await session.async_start(probe_every=60.0)
+    await fake.break_link()
+    await _wait_until(lambda: session.stats().reconnects == 1, timeout=10.0)
+    records = session.stats().last_connects
+    assert {(c.link, c.path) for c in records} == {(LinkKind.WEBRTC, None)}
+    refused, lost, up = records
+    assert (refused.trigger, refused.result, refused.step) == (
+        Purpose.UNKNOWN,
+        ConnectResult.FAILED,
+        "call",
+    )
+    assert (refused.error, refused.error_code) == ("CallRefusedError", 480)
+    assert (lost.trigger, lost.ended) == (Purpose.START, DisconnectCause.UNREACHABLE)
+    assert lost.ended_error == "CommunicationError"
+    assert (up.trigger, up.step, up.ended) == (Purpose.RECONNECT, None, None)
+
+
+async def test_a_webrtc_connect_without_an_identity_names_that_step(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """The steps of the connect before it are not taken for its own."""
+    session = make(on_demand=True)
+    await session.async_connect()
+    session._teardown("idle", cause=DisconnectCause.IDLE)
+    link = _link(session)
+
+    async def refused() -> CommandIdentity:
+        raise NoCachedSessionError("no login")
+
+    link._identity = refused
+    with pytest.raises(NoCachedSessionError):
+        await session.async_connect()
+    first, failed = session.stats().last_connects
+    assert (first.result, first.ended) == (ConnectResult.CONNECTED, DisconnectCause.IDLE)
+    assert (failed.step, failed.error) == ("identity", "NoCachedSessionError")
 
 
 @pytest.mark.parametrize("version", [1, 10])

@@ -148,6 +148,7 @@ from eufy_home_security.p2p.session import (
 )
 from eufy_home_security.p2p.session.history import HISTORY_LOCAL_PAGE_SIZE
 from eufy_home_security.p2p.session.media_stream import MediaStream
+from eufy_home_security.p2p.session.recorder import Purpose
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import (
     Station,
@@ -1095,6 +1096,7 @@ async def test_a_1350_write_whose_body_names_the_owner_fills_it_when_sent(
         assert (last["cmd"], last["mChannel"]) == (6239, 1)
         assert request_params(last) == {"chimes": [chime], "encrypt_key": fake.account_id}
         assert setting.decode(st.session.params.get((1, 6239))) == {"chimes": [chime]}
+        assert [c.trigger for c in st.session.stats().last_connects] == [Purpose.COMMAND]
     finally:
         await st.async_close()
 

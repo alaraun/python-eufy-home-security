@@ -42,6 +42,7 @@ from ..exceptions import (
 from ..models import STATION_CHANNEL, FrameCipher, ValueSource
 from ..p2p._json import json_int
 from ..p2p.session import PARAM_QUERY_TIMEOUT
+from ..p2p.session.recorder import Purpose
 from .base import own_channel
 
 if TYPE_CHECKING:
@@ -380,7 +381,8 @@ class StationGarage:
         self._waiters[key] = waiter
         try:
             session = self._station.session
-            await session.async_connect()
+            with session.connecting_for(Purpose.COMMAND):
+                await session.async_connect()
             recipe = Recipe(
                 identifier="garage_door_on_off",
                 cmd=params.cmd,

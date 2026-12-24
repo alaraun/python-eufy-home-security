@@ -60,6 +60,7 @@ from ..devices.webrtc import app_uses_webrtc, app_webrtc_only, route_device
 from ..exceptions import CommunicationError, EufySecurityError, ProtocolError
 from ..p2p._json import MAX_JSON_DEPTH, json_int, loads_json
 from ..p2p.params import GUARD_MODE_PARAM
+from ..p2p.session.recorder import error_fields
 from ..p2p.xzyh import HEADER_LEN as XZYH_HEADER_LEN
 from ..p2p.xzyh import MAGIC as XZYH_MAGIC
 from . import session as rtc_session
@@ -89,7 +90,6 @@ from .session import (
     RtcSession,
     _finish,
     client_flag,
-    error_fields,
     select_transport,
 )
 from .signaling import CallEventKind

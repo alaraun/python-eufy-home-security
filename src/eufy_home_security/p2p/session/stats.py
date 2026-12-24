@@ -11,6 +11,7 @@ from ...devices.live_view import LensReport
 from ...exceptions import KeyRejectedCause
 from ..key_override import KeyOverride
 from ..media import MediaRecordShape, VideoCodec
+from .recorder import CommandRecord, ConnectRecord
 
 STAT_KEY_LIMIT = 64
 """Most distinct keys a wire-keyed statistic counts before bucketing the rest.
@@ -273,6 +274,14 @@ class SessionStats:
     payload type and SSRC arrival order, drops by reason, heartbeats, frames, frame trailers);
     None before one, and on a station without such calls. Filled by ``Station.stats()``; None from
     the session alone."""
+    last_connects: tuple[ConnectRecord, ...] = ()
+    """The last connects of the session, failed ones too, oldest first: what each was for,
+    how far it got, how long its link lasted and why it ended. At most
+    :data:`~.recorder.RECORD_LIMIT`, older ones alike joined with a ``count``."""
+    last_commands: tuple[CommandRecord, ...] = ()
+    """The last commands, oldest first, with their results: every write and live view, and
+    each read or recording that did not work. Kept as :attr:`last_connects`, ages from the
+    same snapshot. No value sent or received."""
 
 
 class MediaCounters:

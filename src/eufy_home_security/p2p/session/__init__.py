@@ -48,6 +48,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import StrEnum
@@ -139,8 +140,10 @@ from ..messages import (
     CMD_RECORD_VIEW,
     CMD_SET_ARMING,
     CMD_SET_TONE_FILE,
+    CMD_START_REALTIME_MEDIA,
     DB_EVENT_COUNT,
     DB_HISTORY_DATES,
+    DB_QUERY,
     ECB_RESULT_CODES,
     PARAM_QUERY_ALL,
     RECEIPT_CODES,
@@ -173,6 +176,8 @@ from ..storage_info import (
     CMD_HUB_STORAGE,
     CMD_SD_INFO,
     CMD_STORAGE,
+    STORAGE_GET_DISK_INFO,
+    STORAGE_QUERY_INFO,
     StorageInfo,
     disk_list_query_payload,
     disk_list_record,
@@ -203,6 +208,17 @@ from .link import HeldKeys, LinkHost, LinkTuning, P2PLink, StationLink
 from .media_slot import MediaSlot, MediaWaits
 from .media_stream import MediaStream
 from .param_state import ParamOrigin, ParamState
+from .recorder import (
+    CommandForm,
+    CommandId,
+    CommandResult,
+    LinkKind,
+    Purpose,
+    SessionRecorder,
+    command_form,
+    recorded,
+    recorded_read,
+)
 from .stats import HealthCounters, MediaCounters, SessionStats, count_capped
 from .wake import WakeBackoff
 
@@ -735,6 +751,11 @@ class StationSession:
         """A device ping arrived that no answer sent since covers."""
         self._throttle = LogThrottle()
         self._log_name = redact_serial(self.serial)
+        self._recorder = SessionRecorder(
+            LinkKind.LOCAL if link_factory is None else LinkKind.WEBRTC,
+            lambda: self._link.stats(),  # noqa: PLW0108 - the link is built after it
+        )
+        """The last connects and commands (:attr:`SessionStats.last_connects`)."""
         self._p2p_link: P2PLink | None = None
         """The P2P link, None for another link (see :meth:`_require_p2p`)."""
         self._listed_did = _listed_did(did)
@@ -1207,7 +1228,14 @@ class StationSession:
             device_pings_answered=self._health.device_ping_answers,
             device_ping_answers_failed=self._health.device_ping_failures,
             rtc=link.rtc,
+            last_connects=self._recorder.last_connects(),
+            last_commands=self._recorder.last_commands(),
         )
+
+    def connecting_for(self, purpose: Purpose) -> AbstractContextManager[None]:
+        """Within the block, a connect this task makes is recorded as made for ``purpose``
+        (:attr:`SessionStats.last_connects`)."""
+        return self._recorder.purpose(purpose)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -1257,19 +1285,20 @@ class StationSession:
                 # that just connected for it.
                 self._last_used = time.monotonic()
                 return
-            self._prepare_connect()
-            try:
-                await self._link.connect()
-            except _KEY_FAILURES as err:
-                if self.on_demand and not self._closed:
-                    self._report_failure(err)
-                raise
-            self._last_used = time.monotonic()
-            if self._closed:  # closed while the handshake ran
-                self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
-                self._raise_if_closed()
-            if not self._link.connected:  # lost after the handshake (the key's record)
-                raise StationUnreachableError("the link went down during the connect")
+            with self._recorder.connecting():
+                self._prepare_connect()
+                try:
+                    await self._link.connect()
+                except _KEY_FAILURES as err:
+                    if self.on_demand and not self._closed:
+                        self._report_failure(err)
+                    raise
+                self._last_used = time.monotonic()
+                if self._closed:  # closed while the handshake ran
+                    self._teardown("closed by the client", cause=DisconnectCause.CLOSED)
+                    self._raise_if_closed()
+                if not self._link.connected:  # lost after the handshake (the key's record)
+                    raise StationUnreachableError("the link went down during the connect")
             self._report_link_up()
             if isinstance(self._last_error, _KEY_FAILURES):
                 self._last_error = None  # the station took the key
@@ -1298,7 +1327,8 @@ class StationSession:
                 )
             return
         try:
-            await self.async_connect()
+            with self._recorder.purpose(Purpose.START):
+                await self.async_connect()
             await self.async_get_params()
         except EufySecurityError as err:
             self._report_failure(err)
@@ -1335,6 +1365,7 @@ class StationSession:
 
     # ── requests ─────────────────────────────────────────────────────────────
 
+    @recorded_read(FrameType.PARAM_NOTIFY, form=CommandForm.BARE)
     async def async_get_params(
         self,
         *,
@@ -1421,6 +1452,11 @@ class StationSession:
                 self._probe_ended_at = time.monotonic()
         return dump
 
+    @recorded(
+        lambda _self, _mode, *, scalar=False, **_: _write(
+            CommandForm.SCALAR if scalar else CommandForm.PAYLOAD, CMD_SET_ARMING
+        )
+    )
     async def async_set_guard_mode(  # noqa: C901
         self, mode: GuardMode, *, timeout: float | None = None, scalar: bool = False
     ) -> GuardMode | int:
@@ -1484,7 +1520,9 @@ class StationSession:
                 frame = encode_ecb_scalar_frame(
                     key, CMD_SET_ARMING, int(mode), creds.account_id, seq=seq, encryption=encryption
                 )
-                return self._p2p._send_request(CMD_SET_ARMING, frame, self._require_transport())
+                index = self._p2p._send_request(CMD_SET_ARMING, frame, self._require_transport())
+                self._recorder.sent()
+                return index
 
         else:
             body = self._station_msg(
@@ -1619,6 +1657,8 @@ class StationSession:
             # snapshot says otherwise.
             self._param_state.file_modes("arm", origin_kind=ParamOrigin.LOCAL_WRITE)
             if result != mode:
+                # The error's code is the station's mode, not a refusal's code.
+                self._recorder.note(CommandResult.NOT_APPLIED)
                 raise CommandRejectedError(
                     CMD_SET_ARMING, int(result), f"station applied {result!r}"
                 )
@@ -1658,6 +1698,11 @@ class StationSession:
         receipt = self._decode_receipt(inbound.channel, inbound.frame)
         return None if receipt is None else receipt[0]
 
+    @recorded(
+        lambda _self, command, *, channel=STATION_CHANNEL, **_: _write(
+            CommandForm.PAYLOAD, command, channel
+        )
+    )
     async def async_send_command(
         self,
         command: int,
@@ -1881,10 +1926,13 @@ class StationSession:
                 self._param(command, channel).label,
                 "0" if receipt.is_set() else "none",
             )
+            if not receipt.is_set():
+                self._recorder.note(CommandResult.NO_ANSWER)
             return CommandOutcome.DELIVERED
         waited = max(timeout, result_timeout(FrameType.CMD_TRANSFER))
         raise DeviceTimeoutError(f"no reply from the station within {waited:.0f}s")
 
+    @recorded(lambda *_, **__: _write(CommandForm.JSON, CMD_SET_ALL_ACTION))
     async def async_set_mode_table(
         self,
         table: ModeTable,
@@ -1920,7 +1968,14 @@ class StationSession:
         await self.async_send_json_frame(CMD_SET_ALL_ACTION, table.encode, timeout=timeout)
         if verify:
             await self._confirm_params(CMD_SET_ALL_ACTION, table.params(), one_block=one_block)
+        else:
+            self._recorder.note(CommandResult.DELIVERED)
 
+    @recorded(
+        lambda _self, command, _body, *, header_channel=STATION_HEADER_CHANNEL, **_: _write(
+            CommandForm.JSON, command, header_channel
+        )
+    )
     async def async_send_json_frame(
         self,
         command: int,
@@ -2036,6 +2091,11 @@ class StationSession:
             timeout=timeout,
         )
 
+    @recorded(
+        lambda _self, command, _payload, *, channel, **_: _write(
+            CommandForm.PAYLOAD, command, channel
+        )
+    )
     async def async_send_alarm(
         self,
         command: int,
@@ -2113,6 +2173,7 @@ class StationSession:
             tone.cancel()
             siren.cancel()
 
+    @recorded(lambda _self, recipe, *, channel=0, **_: _recipe_id(recipe, channel))
     async def async_run_recipe(
         self,
         recipe: Recipe,
@@ -2297,6 +2358,11 @@ class StationSession:
         )
         return cast(RecipeReply, reply)
 
+    @recorded(
+        lambda _self, command, _value, *, channel=STATION_CHANNEL, **_: _write(
+            CommandForm.SCALAR, command, channel
+        )
+    )
     async def async_send_ecb_scalar(
         self,
         command: int,
@@ -2390,6 +2456,7 @@ class StationSession:
 
             def send() -> None:
                 indices.append(p2p._send_request(command, frame, transport))
+                self._recorder.sent()
 
         try:
             result = await self._request(
@@ -2415,6 +2482,11 @@ class StationSession:
             )
         _raise_for_code(command, code, from_result=True)
 
+    @recorded(
+        lambda _self, command, _value, *, channel=STATION_CHANNEL, **_: _write(
+            CommandForm.STRING, command, channel
+        )
+    )
     async def async_send_string_command(
         self,
         command: int,
@@ -2482,6 +2554,7 @@ class StationSession:
         async with self._op("string command"):
             await resend_busy(attempt, started=started, log_name=self._log_name)
 
+    @recorded_read(CMD_STORAGE, STORAGE_QUERY_INFO)
     async def async_get_storage(self, *, timeout: float | None = None) -> StorageInfo:
         """Read the station's storage record (``1307`` / ``11001``): disk and eMMC figures.
 
@@ -2514,6 +2587,7 @@ class StationSession:
             CMD_STORAGE, lambda _account: storage_query_payload(), parse, timeout, "storage"
         )
 
+    @recorded_read(CMD_STORAGE, STORAGE_GET_DISK_INFO)
     async def async_get_disk_list(self, *, timeout: float | None = None) -> StorageInfo:
         """Read the station's disk list (``1307`` / ``11020``), the storage query the app
         sends a HomeBase 4 class station (:func:`~..storage_info.storage_query`).
@@ -2536,6 +2610,7 @@ class StationSession:
             CMD_STORAGE, lambda _account: disk_list_query_payload(), parse, timeout, "disk list"
         )
 
+    @recorded_read(CMD_HUB_STORAGE)
     async def async_get_hub_storage(self, *, timeout: float | None = None) -> StorageInfo:
         """Read a HomeBase 2's storage (``55000``, ``APP_CMD_GET_HUB_STORAGE_INFO``).
 
@@ -2596,6 +2671,7 @@ class StationSession:
             )
         return cast(StorageInfo, info)
 
+    @recorded_read(CMD_SD_INFO, form=CommandForm.BARE)
     async def async_get_sd_info(
         self, *, timeout: float | None = None, group: Callable[[int], int] = sd_status_group
     ) -> StorageInfo:
@@ -2643,6 +2719,7 @@ class StationSession:
             )
         return cast(StorageInfo, info)
 
+    @recorded_read(CMD_DATABASE, DB_QUERY)
     async def async_query_events(
         self,
         device_sns: Sequence[str],
@@ -2678,6 +2755,7 @@ class StationSession:
             )
         return cast(list[dict[str, Any]], rows)
 
+    @recorded_read(CMD_DATABASE, DB_HISTORY_DATES)
     async def async_list_history_dates(
         self, start_date: date, end_date: date, *, timeout: float | None = None
     ) -> list[date]:
@@ -2747,6 +2825,7 @@ class StationSession:
                 return EventSummary(summary.event_count, summary.newest_still)
         return EventSummary(0, None)
 
+    @recorded_read(CMD_DATABASE, DB_EVENT_COUNT)
     async def async_event_summaries(
         self, *, timeout: float | None = None
     ) -> tuple[DeviceEventSummary, ...]:
@@ -2997,6 +3076,7 @@ class StationSession:
         """The bytes of :meth:`async_fetch_still`, whatever their format."""
         return (await self.async_fetch_still(path, timeout=timeout)).data
 
+    @recorded_read(CMD_DATABASE_IMAGE)
     async def async_fetch_still(self, path: str, *, timeout: float | None = None) -> Still:
         """Download one still (``thumb_path`` / ``crop_path``) off the station's disk.
 
@@ -3165,6 +3245,7 @@ class StationSession:
 
     # ── media ────────────────────────────────────────────────────────────────
 
+    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
     async def async_trigger_frame(
         self,
         path: str,
@@ -3242,6 +3323,7 @@ class StationSession:
             command_channel=self._command_channel,
             on_link_up=self._on_link_up,
         )
+        short._recorder.record_into(self._recorder)
         short._e2e_cipher_keys = self._e2e_cipher_keys
         short._e2e_key_fetches = self._e2e_key_fetches
         return short
@@ -3325,6 +3407,11 @@ class StationSession:
             stop_receipt_wait=MEDIA_STOP_RECEIPT_WAIT,
         )
 
+    @recorded(
+        lambda _self, channel, **_: CommandId(
+            Purpose.LIVE_VIEW, None, CMD_START_REALTIME_MEDIA, channel=channel
+        )
+    )
     async def async_open_live(
         self,
         channel: int,
@@ -3479,6 +3566,7 @@ class StationSession:
         finally:
             self._talking = False
 
+    @recorded(lambda _self, recipe, stream, *_, **__: _recipe_id(recipe, stream.channel))
     async def _send_talkback_command(
         self,
         recipe: Recipe,
@@ -3533,6 +3621,7 @@ class StationSession:
         except TimeoutError as err:
             raise DeviceTimeoutError("The station did not confirm talkback") from err
 
+    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
     async def async_download_recording(
         self,
         path: str,
@@ -3581,6 +3670,7 @@ class StationSession:
             on_section=on_section,
         )
 
+    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
     async def async_play_recording(
         self,
         path: str,
@@ -3637,8 +3727,11 @@ class StationSession:
                 command,
                 channel,
             )
-        return self._require_transport().send_drw(0, frame)
+        index = self._require_transport().send_drw(0, frame)
+        self._recorder.sent()
+        return index
 
+    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
     async def async_open_recording(
         self,
         path: str,
@@ -3768,6 +3861,7 @@ class StationSession:
     ) -> None:
         """Drop the link; with a ``cause``, report it when the connection was announced."""
         was_announced, self._announced = self._announced, False
+        self._recorder.link_ended(cause, error)
         self._link.drop(reason)
         self._drop_device_ping_answer()
         self._still_owed.clear()  # a late reply cannot cross into a new connection
@@ -3807,13 +3901,15 @@ class StationSession:
         else:
             _LOGGER.info("%s: %s session lost: %s", self._log_name, self._link_name(), exc)
         was_announced, self._announced = self._announced, False
+        cause = _lost_cause(exc, asleep=asleep)
+        self._recorder.link_ended(cause, None if asleep else exc)
         self._link.lost()
         self._drop_device_ping_answer()
         error = StationUnreachableError(str(exc))
         self._last_error_name = type(error).__name__
         self._fail_waiters(error)
         if was_announced:
-            self._emit_down(_lost_cause(exc, asleep=asleep), None if asleep else error, str(exc))
+            self._emit_down(cause, None if asleep else error, str(exc))
 
     def _report_failure(self, error: EufySecurityError) -> None:
         """A failed start, connect or probe: record it and report it once per outage.
@@ -3880,7 +3976,8 @@ class StationSession:
             try:
                 fresh = not self.connected
                 if fresh:
-                    await self.async_connect()
+                    with self._recorder.purpose(Purpose.RECONNECT):
+                        await self.async_connect()
                 now = time.monotonic()
                 # Scheduled by the last successful probe alone: media or other traffic
                 # must not postpone the guard-mode poll.
@@ -4644,9 +4741,11 @@ class StationSession:
         (:meth:`_station_header_channel`)."""
         if dev_type is None:
             dev_type = self._station_header_channel()
-        return self._link.send_command(
+        token = self._link.send_command(
             plaintext, frame_type=frame_type, dev_type=dev_type, flag=flag
         )
+        self._recorder.sent()
+        return token
 
     def _decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         """See :meth:`StationLink.decode_receipt`."""
@@ -4736,6 +4835,25 @@ class StationSession:
         if not isinstance(creds, P2PCredentials):
             raise UnsupportedError("this station's WebRTC link holds no P2P keys")
         return creds
+
+
+def _write(form: CommandForm, command: int, channel: int = STATION_CHANNEL) -> CommandId:
+    return CommandId(Purpose.COMMAND, form, command, channel=channel)
+
+
+def _recording(channel: int) -> CommandId:
+    return CommandId(Purpose.RECORDING, None, CMD_RECORD_VIEW, channel=channel)
+
+
+def _recipe_id(recipe: Recipe, channel: int) -> CommandId:
+    """A recipe as the record names it: one answered by a notify is a query."""
+    query = recipe.result_from is not ResultFrom.CALLBACK
+    return CommandId(
+        Purpose.READ if query else Purpose.COMMAND,
+        command_form(recipe.cmd),
+        recipe.cmd if recipe.sub_cmd is None else recipe.sub_cmd,
+        channel=channel,
+    )
 
 
 def _session_budget(value: object) -> int:
