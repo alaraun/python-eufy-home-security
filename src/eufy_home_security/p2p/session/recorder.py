@@ -21,13 +21,13 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, Self, cast
 
+from ..._logging import error_fields
 from ...devices.command_types import COMMAND_NAMES
 from ...exceptions import (
     CommandNotAppliedError,
     CommandRejectedError,
     CommunicationError,
     DeviceTimeoutError,
-    EufySecurityError,
 )
 from ..xzyh import FrameType
 
@@ -41,8 +41,6 @@ _LOGGER = logging.getLogger(__name__)
 
 RECORD_LIMIT: Final = 20
 """Entries each list keeps (:meth:`_Log.add` says which)."""
-_CODE_LIMIT: Final = 2**31 - 1
-"""The largest code, either sign, an entry keeps: a station's code is an int32."""
 
 
 class LinkKind(StrEnum):
@@ -112,15 +110,17 @@ class CommandResult(StrEnum):
 
     PENDING = "pending"
     APPLIED = "applied"
-    """The station's result or report says so; a live view: its first picture came."""
+    """The station's result or report says so; a live view: its first picture came; a lock:
+    its state is the one asked for."""
     DELIVERED = "delivered"
-    """The station's receipt says 0: it took the command, and sent no result."""
+    """The station took the command (its receipt says 0) and no result came. An ``error``
+    says how the wait for the result or the read-back ended."""
     REFUSED = "refused"
     NOT_APPLIED = "not_applied"
     """Acknowledged, and then not done: no result where one was due, or another state."""
     NO_ANSWER = "no_answer"
     """It went out and the station said nothing to it, at most acknowledged its packets;
-    without an ``error`` the call returned all the same."""
+    without an ``error`` the call returned all the same. A read: its reply did not come."""
     LINK_LOST = "link_lost"
     NOT_SENT = "not_sent"
     """Nothing left the client; ``error`` says why."""
@@ -215,14 +215,6 @@ def command_form(frame_type: int) -> CommandForm:
     return CommandForm.DOORBELL if frame_type == FrameType.DOORBELL_PAYLOAD else CommandForm.BARE
 
 
-def error_fields(exc: BaseException) -> tuple[str, int | None]:
-    """The class name of ``exc`` and, for a library error, its code; never its text."""
-    code = getattr(exc, "code", None) if isinstance(exc, EufySecurityError) else None
-    if not isinstance(code, int) or isinstance(code, bool) or abs(code) > _CODE_LIMIT:
-        return type(exc).__name__, None
-    return type(exc).__name__, int(code)
-
-
 def _never_raises[**P, T](method: Callable[P, T]) -> Callable[P, T | None]:
     """``method``, with None in place of any error: a record is dropped, not raised."""
 
@@ -280,7 +272,7 @@ class _Log[R: _Record]:
     def add(self, entry: _Entry[R]) -> None:
         """Add ``entry``. One too many: the two alike closest together (the oldest such
         pair) become one, which counts both. Without two alike the oldest entry of the
-        lowest worth goes."""
+        lowest worth goes, never that of the link that is up."""
         self._entries.append(entry)
         if len(self._entries) <= RECORD_LIMIT:
             return
@@ -293,11 +285,11 @@ class _Log[R: _Record]:
                 pair = before, index
             seen[alike] = index
         if pair is None:
-            worth = [self._worth(held.record) for held in self._entries]
+            worth = [(held.up_at is not None, self._worth(held.record)) for held in self._entries]
             del self._entries[worth.index(min(worth))]
             return
         older, newer = self._entries[pair[0]], self._entries[pair[1]]
-        newer.first = older.first
+        newer.first = min(older.first, newer.first)
         newer.record = replace(newer.record, count=older.record.count + newer.record.count)
         del self._entries[pair[0]]
 
@@ -312,13 +304,14 @@ def _connect_worth(record: ConnectRecord) -> int:
 
 
 def _command_worth(record: CommandRecord) -> int:
-    if record.result in (CommandResult.APPLIED, CommandResult.DELIVERED):
+    if record.error is None and record.result in (CommandResult.APPLIED, CommandResult.DELIVERED):
         return 0
     return 1 if record.kind in _FAILURES_ONLY else 2
 
 
 _FAILURES_ONLY: Final = frozenset({Purpose.READ, Purpose.RECORDING})
-"""What is listed only when it did not work: polls and fetches that run by themselves."""
+"""What is listed only when it did not work: polls and fetches that run by themselves (a
+recording works once its first picture came)."""
 
 
 @dataclass(slots=True, eq=False)
@@ -329,6 +322,8 @@ class Running:
     began: float
     task: asyncio.Task[Any] | None
     sent_at: float | None = None
+    taken: bool = False
+    """Whether the station answered it with code 0 (:meth:`SessionRecorder.taken`)."""
     result: CommandResult | None = None
     """What the session itself said of the result (:meth:`SessionRecorder.note`)."""
     handed_over: bool = False
@@ -431,7 +426,9 @@ class SessionRecorder:
         task = _task()
         if task in self._running:
             return None
-        running = Running(wanted(), self._clock(), task)
+        asked = wanted()
+        command = replace(asked, command=int(asked.command), channel=_number(asked.channel))
+        running = Running(command, self._clock(), task)
         self._running[task] = running
         return running
 
@@ -439,8 +436,17 @@ class SessionRecorder:
     def sent(self) -> None:
         """This task's command went out (its first send counts)."""
         running = self._running.get(_task())
-        if running is not None and running.sent_at is None:
+        if running is None or running.id.form is None:
+            return  # a media open: what goes out before it is the stop of another stream
+        if running.sent_at is None:
             running.sent_at = self._clock()
+
+    @_never_raises
+    def taken(self) -> None:
+        """The station answered this task's command with code 0: a wait that then ends
+        without more is no silence."""
+        if (running := self._running.get(_task())) is not None:
+            running.taken = True
 
     @_never_raises
     def note(self, result: CommandResult) -> None:
@@ -457,6 +463,7 @@ class SessionRecorder:
         if running is None:
             return None
         running.id = replace(running.id, command=command, form=form)
+        running.sent_at = self._clock()
         running.handed_over = True
         return running
 
@@ -487,9 +494,11 @@ class SessionRecorder:
     ) -> _Entry[CommandRecord]:
         name: str | None = None
         code: int | None = None
-        result = running.result or _answered(answer)
+        result = running.result or _answered(answer, taken=running.taken)
         if error is not None:
-            result = running.result or _failed(error, sent=running.sent_at is not None)
+            result = running.result or _failed(
+                error, sent=running.sent_at is not None, taken=running.taken
+            )
             if result is not CommandResult.CANCELLED:
                 name, code = error_fields(error)
             if running.result is not None:
@@ -499,7 +508,7 @@ class SessionRecorder:
             link=self._link,
             kind=what.kind,
             form=what.form,
-            command=int(what.command),
+            command=what.command,
             sub_command=what.sub_command,
             command_name=COMMAND_NAMES.get(what.command),
             channel=what.channel,
@@ -520,10 +529,46 @@ class SessionRecorder:
         now = self._clock()
         running = [
             self._entry(held, now, None, CommandResult.PENDING)
-            for held in self._running.values()
-            if held.id.kind not in _FAILURES_ONLY
+            for task, held in self._running.items()
+            if held.task is task and held.id.kind not in _FAILURES_ONLY
         ]
         return self._commands.snapshot(now, running)
+
+
+class OneCommand:
+    """A block recorded as one command, whatever it sends: a command whose answer is more
+    than the station's, or that goes out again. It is ``applied`` when the block ends, else
+    what the block's error says."""
+
+    def __init__(self, recorder: SessionRecorder, wanted: CommandId) -> None:
+        self._recorder = recorder
+        self._wanted = wanted
+        self._running: Running | None = None
+
+    def __enter__(self) -> Self:
+        self._running = self._recorder.begin(lambda: self._wanted)
+        return self
+
+    def __exit__(
+        self,
+        _type: type[BaseException] | None,
+        exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        self._recorder.returned(self._running, exc, None)
+
+    @contextlib.contextmanager
+    def step(self) -> Iterator[None]:
+        """Within the block, what another task sends is a step of this command."""
+        running, task = self._recorder._running, _task()
+        if self._running is None or task in running:
+            yield
+            return
+        running[task] = self._running
+        try:
+            yield
+        finally:
+            running.pop(task, None)
 
 
 class _Connecting:
@@ -646,7 +691,7 @@ def recorded_read[F: Callable[..., Coroutine[Any, Any, Any]]](
 _GIVEN_UP: Final = (asyncio.CancelledError, GeneratorExit)
 
 
-def _answered(answer: object) -> CommandResult:
+def _answered(answer: object, *, taken: bool) -> CommandResult:
     """The result of a call that returned ``answer``: a ``CommandOutcome`` or what carries
     one, True and False for a receipt and none, anything else for a result."""
     outcome = getattr(answer, "outcome", answer)
@@ -654,12 +699,14 @@ def _answered(answer: object) -> CommandResult:
         return CommandResult.PENDING
     if outcome is False:
         return CommandResult.NO_ANSWER
-    if outcome is True or outcome == CommandResult.DELIVERED:
+    if outcome is True:
         return CommandResult.DELIVERED
+    if outcome == CommandResult.DELIVERED:  # also said of a transport ACK alone
+        return CommandResult.DELIVERED if taken else CommandResult.NO_ANSWER
     return CommandResult.APPLIED
 
 
-def _failed(error: BaseException, *, sent: bool) -> CommandResult:
+def _failed(error: BaseException, *, sent: bool, taken: bool) -> CommandResult:
     if isinstance(error, _GIVEN_UP):
         return CommandResult.CANCELLED
     if not sent:
@@ -668,6 +715,8 @@ def _failed(error: BaseException, *, sent: bool) -> CommandResult:
         return CommandResult.NOT_APPLIED
     if isinstance(error, CommandRejectedError):
         return CommandResult.REFUSED
+    if taken and isinstance(error, CommunicationError):
+        return CommandResult.DELIVERED
     if isinstance(error, DeviceTimeoutError):
         return CommandResult.NO_ANSWER
     if isinstance(error, CommunicationError):
@@ -680,6 +729,10 @@ def _task() -> asyncio.Task[Any] | None:
         return asyncio.current_task()
     except RuntimeError:  # no running event loop
         return None
+
+
+def _number(value: object) -> int | None:
+    return int(value) if isinstance(value, int) else None
 
 
 def _millis(seconds: float) -> int:

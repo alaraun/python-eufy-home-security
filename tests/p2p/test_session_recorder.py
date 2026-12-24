@@ -7,16 +7,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import inspect
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
 
 import eufy_home_security.p2p.session as session_module
 import eufy_home_security.p2p.session.recorder as recorder_module
+from eufy_home_security._logging import error_fields
 from eufy_home_security.devices.recipes import (
     PanTilt,
     Recipe,
@@ -31,6 +36,7 @@ from eufy_home_security.exceptions import (
     CommandRejectedError,
     CommandUnsupportedError,
     DeviceTimeoutError,
+    EufySecurityError,
     LiveStreamLimitError,
     NoCachedSessionError,
     ProtocolError,
@@ -40,7 +46,8 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.models import GuardMode
 from eufy_home_security.p2p.messages import CMD_DATABASE, DB_QUERY_HISTORY
 from eufy_home_security.p2p.mode_actions import ModeTable
-from eufy_home_security.p2p.session import P2PCredentials, StationSession
+from eufy_home_security.p2p.session import CommandOutcome, P2PCredentials, StationSession
+from eufy_home_security.p2p.session.history import HistoryQueries
 from eufy_home_security.p2p.session.link import LinkStats
 from eufy_home_security.p2p.session.media_stream import MediaStream
 from eufy_home_security.p2p.session.recorder import (
@@ -55,7 +62,6 @@ from eufy_home_security.p2p.session.recorder import (
     LinkStep,
     Purpose,
     SessionRecorder,
-    error_fields,
     recorded,
 )
 from eufy_home_security.p2p.transport import SilentLinkError
@@ -99,6 +105,8 @@ class Rig:
                 self.clock.now += step
             elif step == "sent":
                 self._recorder.sent()
+            elif step == "taken":
+                self._recorder.taken()
             elif isinstance(step, BaseException):
                 raise step
             else:
@@ -166,7 +174,17 @@ LOST = StationUnreachableError(LEAK)
     ("steps", "result", "code", "error"),
     [
         (("sent", "applied"), CommandResult.APPLIED, None, None),
-        (("sent", "delivered"), CommandResult.DELIVERED, None, None),
+        (("sent", "taken", "delivered"), CommandResult.DELIVERED, None, None),
+        (("sent", "delivered"), CommandResult.NO_ANSWER, None, None),  # a transport ACK at most
+        (
+            ("sent", "taken", DeviceTimeoutError(LEAK)),
+            CommandResult.DELIVERED,
+            None,
+            "DeviceTimeoutError",
+        ),
+        (("sent", "taken", LOST), CommandResult.DELIVERED, None, "StationUnreachableError"),
+        (("sent", "taken", ProtocolError(LEAK)), CommandResult.FAILED, None, "ProtocolError"),
+        (("sent", "taken", REFUSED), CommandResult.REFUSED, -108, "CommandUnsupportedError"),
         (("sent", False), CommandResult.NO_ANSWER, None, None),
         (("sent", True), CommandResult.DELIVERED, None, None),
         (("sent", REFUSED), CommandResult.REFUSED, -108, "CommandUnsupportedError"),
@@ -291,7 +309,7 @@ async def test_a_refused_write_outlasts_a_day_of_failed_polls_and_other_writes(r
         if poll % 3 == 0:
             await rig.fails(read(1307), LOST)
         if poll % 40 == 0:
-            await rig.run(write(1400, poll % 12), "sent", "delivered")
+            await rig.run(write(1400, poll % 12), "sent", "taken", "delivered")
     assert len(rig.commands) == RECORD_LIMIT
     first = rig.commands[0]
     assert (first.result, first.code, first.count) == (CommandResult.REFUSED, -108, 1)
@@ -373,6 +391,7 @@ async def test_what_worked_goes_before_a_failed_read_and_that_before_a_failed_wr
 async def test_without_two_alike_a_connect_that_worked_goes_first(rig: Rig) -> None:
     rig.connect(error=CloudApiError(1, LEAK))
     rig.connect()
+    rig._recorder.link_ended(DisconnectCause.CLOSED)
     for code in range(2, RECORD_LIMIT + 1):
         rig.connect(error=CloudApiError(code, LEAK))
     assert [c.error_code for c in rig.connects] == list(range(1, RECORD_LIMIT + 1))
@@ -785,22 +804,11 @@ async def test_an_arm_answered_with_another_mode_names_no_mode(
 
 @pytest.mark.parametrize("verify", [True, False])
 async def test_a_mode_table_is_only_as_applied_as_its_read_back(
-    session: StationSession, monkeypatch: pytest.MonkeyPatch, verify: bool
+    station: FakeStation, session: StationSession, monkeypatch: pytest.MonkeyPatch, verify: bool
 ) -> None:
     monkeypatch.setattr(session_module, "MODE_TABLE_READBACK_DELAY", 0.0)
-    table = cast(
-        ModeTable,
-        type(
-            "Table",
-            (),
-            {
-                "mode": GuardMode.HOME,
-                "actions": {},
-                "encode": staticmethod(lambda _account: b"{}"),
-                "params": staticmethod(lambda: {0: {4242: 1}}),
-            },
-        )(),
-    )
+    station.apply_settings = False
+    table = ModeTable(mode=GuardMode.HOME, actions={0: 1})
     with pytest.raises(CommandNotAppliedError) if verify else contextlib.nullcontext():
         await session.async_set_mode_table(table, verify=verify)
     result = CommandResult.NOT_APPLIED if verify else CommandResult.DELIVERED
@@ -996,3 +1004,304 @@ async def test_the_snapshot_is_json_and_holds_no_value_of_the_session(
     assert len(stats.last_commands) == 3
     assert_clean(*stats.last_commands, *stats.last_connects)
     assert json.loads(json.dumps(asdict(stats)))["last_connects"][0]["trigger"] == "start"
+
+
+# ── what the words mean ──────────────────────────────────────────────────────
+
+
+class _Asked(BaseException):
+    """Ends a call where its command is named, before the method itself runs."""
+
+
+class _Names:
+    """A session's stand-in: keeps what a call says it sends, and goes no further."""
+
+    def __init__(self) -> None:
+        self._recorder = self
+        self.named: list[CommandId] = []
+
+    def begin(self, wanted: Callable[[], CommandId]) -> NoReturn:
+        self.named.append(wanted())
+        raise _Asked
+
+
+def _recorded_methods() -> dict[str, Any]:
+    code = Rig.run.__code__  # what recorded() makes of any method
+    return {
+        f"{owner.__name__}.{name}": method
+        for owner in (StationSession, HistoryQueries)
+        for name, method in vars(owner).items()
+        if getattr(method, "__code__", None) is code
+    }
+
+
+ARGUMENTS: dict[str, Any] = {
+    "command": 1400,
+    "channel": 2,
+    "header_channel": 2,
+    "scalar": True,
+    "verb": 10999,
+    "recipe": pan_tilt(PanTilt.LEFT),
+    "stream": SimpleNamespace(channel=2),
+}
+
+
+def test_every_recorded_method_is_in_the_walk() -> None:
+    sources = Path(recorder_module.__file__).parents[2].rglob("*.py")
+    marked = sum(len(re.findall(r"^ +@recorded", s.read_text(), re.MULTILINE)) for s in sources)
+    assert len(_recorded_methods()) == marked
+
+
+@pytest.mark.parametrize("name", _recorded_methods())
+async def test_a_call_names_its_command_however_its_arguments_are_passed(name: str) -> None:
+    method = _recorded_methods()[name]
+    parameters = list(inspect.signature(method).parameters.values())[1:]
+    values = {p.name: ARGUMENTS.get(p.name, object()) for p in parameters}
+    positional = [p.name for p in parameters if p.kind is p.POSITIONAL_OR_KEYWORD]
+    named = _Names()
+    for by_position in (positional, []):
+        keywords = {key: value for key, value in values.items() if key not in by_position}
+        with pytest.raises(_Asked):
+            await method(named, *(values[key] for key in by_position), **keywords)
+    first, second = named.named
+    assert first == second
+    if "command" in values:
+        assert first.command == 1400
+    if values.keys() & {"channel", "header_channel", "stream"}:
+        assert first.channel == 2
+    if "scalar" in values:
+        assert first.form is CommandForm.SCALAR
+    if "verb" in values:
+        assert first.sub_command == 10999
+
+
+async def test_a_receipt_is_no_result_whatever_frame_it_answers(session: StationSession) -> None:
+    await session.async_send_string_command(1216, "x")
+    await session.async_send_json_frame(1271, lambda _: b"{}", header_channel=2)
+    assert [c.result for c in session.stats().last_commands] == [CommandResult.DELIVERED] * 2
+
+
+async def test_an_unverified_mode_table_without_a_receipt_got_no_answer(
+    session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FakeStation, "_on_mode_table", lambda *_: None)
+    await session.async_set_mode_table(ModeTable(mode=GuardMode.HOME, actions={0: 1}), verify=False)
+    assert commands(session)[0][5] == CommandResult.NO_ANSWER
+
+
+async def test_a_mode_table_taken_whose_read_back_is_silent_was_delivered(
+    station: FakeStation, session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "PARAM_QUERY_TIMEOUT", 0.3)
+    station.answer_params = False
+    with pytest.raises(DeviceTimeoutError):
+        await session.async_set_mode_table(ModeTable(mode=GuardMode.HOME, actions={0: 1}))
+    assert commands(session)[0][5] == CommandResult.DELIVERED
+
+
+async def test_the_stop_of_an_abandoned_stream_is_no_send_of_the_next_open(
+    station: FakeStation, session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = await session.async_open_live(0)
+    await anext(aiter(first))
+    monkeypatch.setattr(MediaStream, "_expired", lambda stream, _now: not stream._closed)
+    monkeypatch.setattr(session._media_slot, "drain_wait", lambda _deadline: 0.05)
+    opening = asyncio.create_task(session.async_open_live(1))
+    await wait_until(lambda: session._media_slot.stream is None)
+    station.send_close()
+    await wait_until(lambda: not session.connected)
+    monkeypatch.setattr(session._media_slot, "drain_wait", lambda _deadline: 0.0)
+    with pytest.raises(StationUnreachableError):
+        await opening
+    last = session.stats().last_commands[-1]
+    assert (last.channel, last.result, last.sent_after_ms) == (1, CommandResult.NOT_SENT, None)
+
+
+async def test_a_stream_nobody_reads_is_recorded_when_it_is_reclaimed(
+    session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(MediaStream, "_feed", lambda *_a, **_k: None)
+    await session.async_open_live(0, first_frame_timeout=0.05)
+    await asyncio.sleep(0.1)
+    session._media_slot.close_abandoned()
+    [entry] = session.stats().last_commands
+    assert (entry.result, entry.error) == (CommandResult.NO_ANSWER, "DeviceTimeoutError")
+
+
+async def test_a_station_that_went_to_sleep_names_no_error(
+    session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await session.async_connect()
+    monkeypatch.setattr(session, "on_demand", True)
+    transport = session._p2p._transport
+    assert transport is not None
+    transport._report_lost(SilentLinkError(LEAK))
+    [entry] = session.stats().last_connects
+    assert (entry.ended, entry.ended_error) == (DisconnectCause.IDLE, None)
+
+
+async def test_a_purpose_inside_another_gives_way_to_it_again(rig: Rig) -> None:
+    with rig._recorder.purpose(Purpose.START):
+        with rig._recorder.purpose(Purpose.READ):
+            rig.connect()
+        rig.connect()
+    assert [c.trigger for c in rig.connects] == [Purpose.READ, Purpose.START]
+
+
+async def test_an_alarm_confirmed_after_the_commands_own_wait_was_applied(
+    station: FakeStation, session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No receipt within the wait, then the siren's own frame."""
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.2)
+    station.unanswered_commands.add(1202)
+    send = session.async_send_alarm(1202, {"time_out": 9}, channel=2, on=True)
+    ringing = asyncio.create_task(send)
+    await wait_until(lambda: bool(session._siren_waiters))
+    await wait_until(lambda: not session._op_lock.locked())
+    assert not ringing.done()
+    session._siren_waiters[0][3].set_result(None)
+    assert await ringing is CommandOutcome.APPLIED
+    assert commands(session)[0][5] == CommandResult.APPLIED
+
+
+async def test_talkback_is_answered_by_a_receipt(
+    session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await session.async_connect()
+
+    async def receipt(send: Callable[[], None], *_: object, **__: object) -> bool:
+        send()
+        return True
+
+    monkeypatch.setattr(session, "_request", receipt)
+    recipe = pan_tilt(PanTilt.LEFT)
+    stream = cast(MediaStream, SimpleNamespace(channel=2))
+    await session._send_talkback_command(recipe, stream, session._require_transport())
+    assert commands(session)[0][5] == CommandResult.DELIVERED
+
+
+async def test_a_scalar_is_answered_by_its_result(session: StationSession) -> None:
+    await session.async_send_ecb_scalar(1250, 1, channel=2)
+    assert commands(session)[0][5] == CommandResult.APPLIED
+
+
+async def test_a_doorbell_command_is_answered_by_a_receipt(session: StationSession) -> None:
+    await session.async_run_recipe(pan_tilt(PanTilt.LEFT), channel=2)
+    assert commands(session)[0][5] == CommandResult.DELIVERED
+
+
+async def test_an_arm_taken_whose_read_back_is_silent_was_delivered(
+    station: FakeStation, session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "PARAM_QUERY_TIMEOUT", 0.2)
+    monkeypatch.setattr(session, "_arm_result", lambda *_a, **_k: None)
+    monkeypatch.setattr(session, "_decode_alarm_mode", lambda _frame: None)
+    station.answer_params = False
+    with pytest.raises(DeviceTimeoutError):
+        await session.async_set_guard_mode(GuardMode.HOME, timeout=0.2)
+    [entry] = session.stats().last_commands
+    assert (entry.result, entry.error) == (CommandResult.DELIVERED, "DeviceTimeoutError")
+
+
+async def test_a_command_taken_and_then_cancelled_is_cancelled(rig: Rig) -> None:
+    await rig.fails(write(), "sent", "taken", asyncio.CancelledError())
+    assert [c.result for c in rig.commands] == [CommandResult.CANCELLED]
+
+
+# ── a recording that breaks ──────────────────────────────────────────────────
+
+
+async def test_a_recording_that_breaks_later_shows_as_the_end_of_the_sessions_link(
+    station: FakeStation, session: StationSession
+) -> None:
+    async with await session.async_open_recording(SECRETS["path"], 0) as stream:
+        await anext(aiter(stream))
+        station.send_close()
+        await wait_until(lambda: not session.connected)
+    assert session.stats().last_commands == ()
+    assert connects(session) == [
+        (Purpose.RECORDING, ConnectResult.CONNECTED, None, "lan", DisconnectCause.STATION_CLOSED)
+    ]
+
+
+async def test_a_recording_that_breaks_on_an_extra_session_shows_nowhere(
+    session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    streams: list[MediaStream] = []
+    opened = MediaStream._opened
+
+    def breaks(stream: MediaStream, error: BaseException | None) -> None:
+        opened(stream, error)
+        if error is None:
+            streams.append(stream)
+            transport = cast(StationSession, stream._session)._p2p._transport
+            assert transport is not None
+            transport._report_lost(SilentLinkError(LEAK))
+
+    monkeypatch.setattr(MediaStream, "_opened", breaks)
+
+    async def discard(_data: bytes) -> None: ...
+
+    with contextlib.suppress(EufySecurityError):
+        await session.async_play_recording(SECRETS["path"], 0, discard, realtime=False)
+    assert streams
+    assert session.stats().last_commands == ()
+    assert session.stats().last_connects == ()
+
+
+# ── entries that must stay, values that must not ─────────────────────────────
+
+
+async def test_a_taken_write_that_ended_in_an_error_is_kept_as_a_failure(rig: Rig) -> None:
+    await rig.fails(write(1), "sent", "taken", DeviceTimeoutError())
+    for command in range(2, 2 * RECORD_LIMIT):
+        await rig.run(write(command), "sent", "applied")
+    assert rig.commands[0].command == 1
+
+
+async def test_the_entry_of_the_link_that_is_up_is_never_dropped(rig: Rig) -> None:
+    rig.connect()
+    extra = Rig()
+    extra._recorder.record_into(rig._recorder)
+    for code in range(2 * RECORD_LIMIT):  # a second live view that fails, each time otherwise
+        extra.connect(error=CloudApiError(code, LEAK))
+    assert len(rig.connects) == RECORD_LIMIT
+    assert rig.connects[0].result is ConnectResult.CONNECTED
+    rig._recorder.link_ended(DisconnectCause.CLOSED)
+    assert rig.connects[0].ended == DisconnectCause.CLOSED
+    extra.connect(error=CloudApiError(-1, LEAK))
+    assert all(c.result is ConnectResult.FAILED for c in rig.connects)
+
+
+async def test_a_joined_entry_counts_from_the_first_to_begin(rig: Rig) -> None:
+    """Of two alike commands that overlapped, the one that began first may end last."""
+
+    @recorded(lambda _rig: write(1))
+    async def outer(self: Rig) -> None:
+        self.clock.now += 5.0
+        inner = self.run(write(1), "sent", LOST)
+        with contextlib.suppress(StationUnreachableError):
+            await asyncio.create_task(cast(Coroutine[Any, Any, Any], inner))
+        self._recorder.sent()
+        raise LOST
+
+    with pytest.raises(StationUnreachableError):
+        await outer(rig)
+    for command in range(2, RECORD_LIMIT + 1):
+        await rig.run(write(command), "sent", "applied")
+    [joined] = [c for c in rig.commands if c.command == 1]
+    assert (joined.count, joined.age_s, joined.first_age_s) == (2, 5, 5)
+
+
+@pytest.mark.parametrize("channel", [SECRETS["serial"], 2.5, object()])
+async def test_a_channel_that_is_no_number_is_left_out(rig: Rig, channel: object) -> None:
+    @recorded(lambda _rig: write(1400, cast(int, channel)))
+    async def send(self: Rig) -> None:
+        assert self.commands[0].channel is None  # while it runs, too
+        raise TypeError(LEAK)
+
+    with pytest.raises(TypeError):
+        await send(rig)
+    assert [(c.command, c.channel) for c in rig.commands] == [(1400, None)]
+    assert_clean(*rig.commands)

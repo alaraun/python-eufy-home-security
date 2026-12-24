@@ -9,7 +9,7 @@ import gc
 import json
 import struct
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from types import MappingProxyType
 from typing import Any
 
@@ -34,6 +34,7 @@ from eufy_home_security.exceptions import (
     DeviceTimeoutError,
     GuestAccessError,
     LockNotMovedError,
+    StationUnreachableError,
     UnsupportedError,
 )
 from eufy_home_security.lock_commands import control
@@ -280,6 +281,7 @@ async def test_a_jam_is_reported_although_the_reading_was_the_asked_state(
         assert _state(station) is LockState.INTERMEDIATE
     finally:
         await station.async_close()
+    assert _recorded(station) == [(1940, 1, CommandResult.NOT_APPLIED, None, "LockNotMovedError")]
 
 
 async def test_two_lock_commands_in_a_row_are_both_sent(
@@ -375,7 +377,147 @@ async def test_a_lock_command_is_recorded_with_the_connect_it_needed(
     finally:
         await station.async_close()
     assert stats.last_connects[-1].trigger is Purpose.COMMAND
-    assert [(c.command, c.result) for c in stats.last_commands] == [(1940, CommandResult.APPLIED)]
+    assert _recorded(station) == [(1940, 1, CommandResult.DELIVERED, None, "DeviceTimeoutError")]
+
+
+def _recorded(station: Station) -> list[tuple[object, ...]]:
+    return [
+        (c.command, c.channel, c.result, c.code, c.error)
+        for c in station.session.stats().last_commands
+    ]
+
+
+@pytest.mark.parametrize(
+    ("serial", "command"),
+    [("T8502P2000000001", 1940), ("T8520P2000000001", 1961), ("T8530P2000000001", 1961)],
+)
+async def test_a_lock_command_that_worked_is_one_applied_entry(
+    fake: FakeStation, serial: str, command: int
+) -> None:
+    lock = FakeLock(serial=serial, channel=1, user_id=SYNTHETIC.account_id)
+    station = await _hub(fake, _lock(serial), lock)
+    try:
+        assert await station.async_lock(serial) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(command, 1, CommandResult.APPLIED, None, None)]
+
+
+async def test_a_resend_given_up_for_the_locks_state_is_no_entry_of_its_own(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The station refuses the sequence number, the command goes out again, and the lock's
+    state arrives before any answer to that second send, which is then cancelled."""
+    lock_1940.seq_report = 500
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    take = FakeLock.on_command
+    pending: list[tuple[object, ...]] = []
+
+    def second_is_silent(
+        lock: FakeLock, to: FakeStation, command: int, obj: Mapping[str, Any]
+    ) -> None:
+        if lock.seq_report is not None:
+            take(lock, to, command, obj)
+            return
+        pending.extend(_recorded(station))
+        assert station.note_lock_push(_lock_push(262, 1)) is True
+
+    monkeypatch.setattr(FakeLock, "on_command", second_is_silent)
+    try:
+        async with asyncio.timeout(5):
+            assert await station.async_lock(LOCK_1940) is LockState.LOCKED
+        await asyncio.sleep(0.05)  # the cancelled resend has ended
+        assert not station.session._recorder._running
+    finally:
+        await station.async_close()
+    assert pending == [(1940, 1, CommandResult.PENDING, None, None)]
+    assert _recorded(station) == [(1940, 1, CommandResult.APPLIED, None, None)]
+
+
+@pytest.mark.parametrize("timeout", [0.3, None], ids=["own-timeout", "answer-wait"])
+async def test_a_lock_command_nothing_answered_says_what_its_caller_was_told(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, timeout: float | None
+) -> None:
+    monkeypatch.setattr(session_module, "COMMAND_TIMEOUT", 0.4)
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.4)
+    monkeypatch.setattr(lock_control_module, "LOCK_ANSWER_TIMEOUT", 0.1)
+    fake.unanswered_commands.add(1961)
+    lock = FakeLock(serial="T8530P2000000001", channel=1)
+    station = await _hub(fake, _lock(lock.serial), lock)
+    try:
+        with pytest.raises(DeviceTimeoutError):
+            await station.async_lock(lock.serial, timeout=timeout)
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1961, 1, CommandResult.NO_ANSWER, None, "DeviceTimeoutError")]
+
+
+async def test_a_lock_command_taken_before_its_own_timeout_was_delivered(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The station's receipt came, its result did not, and the call's bound ended the wait."""
+    lock = FakeLock(serial="T8530P2000000001", channel=1, result=False)
+    station = await _hub(fake, _lock(lock.serial), lock)
+    try:
+        with pytest.raises(DeviceTimeoutError):
+            await station.async_lock(lock.serial, timeout=0.3)
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1961, 1, CommandResult.DELIVERED, None, "DeviceTimeoutError")]
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+async def test_a_lock_that_accepted_and_reports_no_state_was_delivered(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch, receipt: bool
+) -> None:
+    lock_1940.report = False
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    if not receipt:  # the station's result alone
+        monkeypatch.setattr(station.session, "_decode_receipt", lambda *_: None)
+    try:
+        with pytest.raises(DeviceTimeoutError, match="locked state"):
+            await station.async_lock(LOCK_1940, timeout=0.3)
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1940, 1, CommandResult.DELIVERED, None, "DeviceTimeoutError")]
+
+
+async def test_a_lock_command_its_caller_cancelled_is_cancelled(
+    fake: FakeStation, locked_1940: FakeLock
+) -> None:
+    station = await _hub(fake, _lock(LOCK_1940), locked_1940)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1940))
+        await _until(lambda: _state(station) is LockState.LOCKING)
+        locking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await locking
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1940, 1, CommandResult.CANCELLED, None, None)]
+
+
+@pytest.mark.parametrize("how", ["no-link", "no-key"])
+async def test_a_lock_command_that_never_went_out_was_not_sent(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    lock = FakeLock(serial="T8520P2000000001", channel=1)
+    cloud = _Cloud(lock)
+    station = await _hub(fake, _lock(lock.serial), lock, cloud)
+    if how == "no-link":
+        monkeypatch.setattr(session_module, "DISCOVERY_ATTEMPTS", 1)
+        monkeypatch.setattr(session_module, "DISCOVERY_TIMEOUT", 0.1)
+        station.session._teardown("idle", cause=DisconnectCause.IDLE)
+        fake.stop()
+    else:
+        cloud.keys.clear()
+    try:
+        with pytest.raises((StationUnreachableError, KeyError)) as raised:
+            await station.async_lock(lock.serial)
+    finally:
+        await station.async_close()
+    name = type(raised.value).__name__
+    assert _recorded(station) == [(1961, 1, CommandResult.NOT_SENT, None, name)]
 
 
 async def test_a_state_wait_the_callers_timeout_cut_confirms_nothing(
@@ -828,6 +970,7 @@ async def test_a_state_reported_after_the_send_counts_though_the_send_fails(
         assert await locking is LockState.LOCKED
     finally:
         await station.async_close()
+    assert _recorded(station) == [(1961, 1, CommandResult.APPLIED, None, None)]
 
 
 @pytest.mark.usefixtures("short_lock_waits")
@@ -1062,9 +1205,12 @@ async def test_a_sequence_refusal_without_an_answer_raises_its_code(
                 await station.async_lock(LOCK_1940, timeout=0.5)
     finally:
         await station.async_close()
+    [(*_, result, code, _error)] = _recorded(station)
     if result_code:
         assert raised.value.code == -151  # type: ignore[attr-defined]
+        assert (result, code) == (CommandResult.REFUSED, -151)
     else:
+        assert (result, code) == (CommandResult.DELIVERED, None)
         assert "no answer" in str(raised.value)
 
 

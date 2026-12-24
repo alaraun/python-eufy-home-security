@@ -54,13 +54,12 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
 
-from .._logging import redact_serial
+from .._logging import error_fields, redact_serial
 from ..cloud.models import CloudDevice
 from ..devices.webrtc import app_uses_webrtc, app_webrtc_only, route_device
 from ..exceptions import CommunicationError, EufySecurityError, ProtocolError
 from ..p2p._json import MAX_JSON_DEPTH, json_int, loads_json
 from ..p2p.params import GUARD_MODE_PARAM
-from ..p2p.session.recorder import error_fields
 from ..p2p.xzyh import HEADER_LEN as XZYH_HEADER_LEN
 from ..p2p.xzyh import MAGIC as XZYH_MAGIC
 from . import session as rtc_session

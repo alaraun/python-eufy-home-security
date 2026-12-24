@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
-from .._logging import LogThrottle, redact_serial
+from .._logging import LogThrottle, error_fields, redact_serial
 from ..exceptions import (
     CallRefusedError,
     CommunicationError,
@@ -61,7 +61,6 @@ from ..exceptions import (
     SignalingError,
     UnsupportedError,
 )
-from ..p2p.session.recorder import error_fields
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, Header, ResponseCode

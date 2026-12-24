@@ -67,10 +67,10 @@ from ..lock_commands.sequence import LockSequences, SharedSequence
 from ..models import FrameCipher
 from ..p2p._json import json_int, parse_json
 from ..p2p.session import CommandOutcome
-from ..p2p.session.recorder import Purpose
 
 if TYPE_CHECKING:
     from ..cloud.models import CloudDevice
+    from ..p2p.session.recorder import OneCommand
     from . import Station
     from .locks import StationLocks
 
@@ -83,6 +83,15 @@ KEY_TYPE_ECC: Final = 2
 KEY_TYPE_ECDH: Final = 3
 """``app/public_key/query`` type of the lock's ECDH key."""
 _THROUGH_DATA: Final = frozenset({cm2.P2P_COMMAND, anker.COMMAND_1930})
+_COMMANDS: Final[Mapping[LockForm, int]] = {
+    LockForm.P2P_1940: cm2.P2P_COMMAND,
+    LockForm.P2P_1940_HKDF: cm2.P2P_COMMAND,
+    LockForm.P2P_1961: anker.COMMAND_1961,
+    LockForm.P2P_1961_PLAIN: anker.COMMAND_1961,
+    LockForm.P2P_1930: anker.COMMAND_1930,
+    LockForm.P2P_1930_ECDH: anker.COMMAND_1930,
+}
+"""The command each form is sent as."""
 
 
 class LockCloud(LockAccount, Protocol):
@@ -394,7 +403,11 @@ class StationLockControl:
             )
         self._busy.add(device_sn)
         try:
-            return await self._run(device, form, action, TARGET_STATES[action], timeout)
+            channel = self._station._command_target(device_sn, self._station.channel_for(device_sn))
+            with self._station.session.as_one_command(_COMMANDS[form], channel=channel) as record:
+                return await self._run(
+                    device, form, action, timeout=timeout, channel=channel, record=record
+                )
         finally:
             self._busy.discard(device_sn)
 
@@ -403,17 +416,16 @@ class StationLockControl:
         device: CloudDevice,
         form: LockForm,
         action: LockAction,
-        target: LockState,
+        *,
         timeout: float | None,
+        channel: int,
+        record: OneCommand,
     ) -> LockState:
-        serial = device.device_sn
+        serial, target = device.device_sn, TARGET_STATES[action]
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
-        session = self._station.session
-        with session.connecting_for(Purpose.COMMAND):
-            await _within(deadline, timeout, serial, session.async_connect())
+        await _within(deadline, timeout, serial, self._station.session.async_connect())
         sent = await _within(deadline, timeout, serial, self._build(device, form, action))
-        channel = self._station._command_target(serial, self._station.channel_for(serial))
         pending = _Pending(
             serial, form, action, sent, answer=loop.create_future(), state=loop.create_future()
         )
@@ -434,7 +446,8 @@ class StationLockControl:
                     try:
                         rebuilt = await self._build(device, form, action)
                         pending.sent = rebuilt
-                        await self._send(rebuilt, channel, pending)
+                        with record.step():
+                            await self._send(rebuilt, channel, pending)
                     except Exception as err:
                         if not pending.answer.done():
                             pending.answer.set_exception(err)

@@ -213,6 +213,7 @@ from .recorder import (
     CommandId,
     CommandResult,
     LinkKind,
+    OneCommand,
     Purpose,
     SessionRecorder,
     command_form,
@@ -1237,6 +1238,12 @@ class StationSession:
         (:attr:`SessionStats.last_connects`)."""
         return self._recorder.purpose(purpose)
 
+    def as_one_command(self, command: int, *, channel: int) -> OneCommand:
+        """The block is one 1350 ``command`` to ``channel`` in
+        :attr:`SessionStats.last_commands`, from the connect it needs to its end, whatever it
+        sends; another task's sends too, within :meth:`~.recorder.OneCommand.step`."""
+        return OneCommand(self._recorder, _write(CommandForm.PAYLOAD, command, channel))
+
     # ── lifecycle ────────────────────────────────────────────────────────────
 
     async def async_connect(self) -> None:
@@ -1453,7 +1460,7 @@ class StationSession:
         return dump
 
     @recorded(
-        lambda _self, _mode, *, scalar=False, **_: _write(
+        lambda *_, scalar=False, **__: _write(
             CommandForm.SCALAR if scalar else CommandForm.PAYLOAD, CMD_SET_ARMING
         )
     )
@@ -1663,6 +1670,8 @@ class StationSession:
                     CMD_SET_ARMING, int(result), f"station applied {result!r}"
                 )
             return result
+        if taken:
+            self._recorder.taken()
         error = self._unanswered_error(CMD_SET_ARMING, 0, indices)
         current = (await self.async_get_params()).guard_mode
         if current == mode:
@@ -1811,8 +1820,10 @@ class StationSession:
         """One send of :meth:`async_send_command`'s ``body`` and its wait; the caller holds
         the command lock."""
         receipt = asyncio.Event()
+        taken = False
 
         def match(inbound: Inbound) -> object | None:
+            nonlocal taken
             if inbound.type == FrameType.CMD_TRANSFER and (code := inbound.receipt()) is not None:
                 if receipt_result and not self._receipt_names(inbound, target):
                     _LOGGER.debug(
@@ -1826,6 +1837,7 @@ class StationSession:
                 receipt.set()
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
+                taken = True
                 if not receipt_result:
                     return None
                 if on_receipt is not None:
@@ -1840,6 +1852,7 @@ class StationSession:
             if code is None:
                 return None
             _raise_for_code(command, code)
+            taken = True
             return True
 
         _LOGGER.debug(
@@ -1900,6 +1913,8 @@ class StationSession:
                     event=receipt,
                 )
         finally:
+            if taken:  # also when the wait was cut short
+                self._recorder.taken()
             if confirmed is not None:
                 confirmed.remove_done_callback(settle)
             self._remove_waiter(waiter)
@@ -1926,8 +1941,6 @@ class StationSession:
                 self._param(command, channel).label,
                 "0" if receipt.is_set() else "none",
             )
-            if not receipt.is_set():
-                self._recorder.note(CommandResult.NO_ANSWER)
             return CommandOutcome.DELIVERED
         waited = max(timeout, result_timeout(FrameType.CMD_TRANSFER))
         raise DeviceTimeoutError(f"no reply from the station within {waited:.0f}s")
@@ -1965,14 +1978,14 @@ class StationSession:
             len(table.actions),
         )
         # Acknowledged without a receipt: the read-back decides.
-        await self.async_send_json_frame(CMD_SET_ALL_ACTION, table.encode, timeout=timeout)
+        taken = await self.async_send_json_frame(CMD_SET_ALL_ACTION, table.encode, timeout=timeout)
         if verify:
             await self._confirm_params(CMD_SET_ALL_ACTION, table.params(), one_block=one_block)
         else:
-            self._recorder.note(CommandResult.DELIVERED)
+            self._recorder.note(CommandResult.DELIVERED if taken else CommandResult.NO_ANSWER)
 
     @recorded(
-        lambda _self, command, _body, *, header_channel=STATION_HEADER_CHANNEL, **_: _write(
+        lambda _self, command, *_, header_channel=STATION_HEADER_CHANNEL, **__: _write(
             CommandForm.JSON, command, header_channel
         )
     )
@@ -2036,6 +2049,7 @@ class StationSession:
                     raise error from None
                 return False
             _raise_for_code(command, code, from_result=True)
+            self._recorder.taken()
             return True
 
         async with self._op(f"cmd {command} write"):
@@ -2092,9 +2106,7 @@ class StationSession:
         )
 
     @recorded(
-        lambda _self, command, _payload, *, channel, **_: _write(
-            CommandForm.PAYLOAD, command, channel
-        )
+        lambda _self, command, *_, channel, **__: _write(CommandForm.PAYLOAD, command, channel)
     )
     async def async_send_alarm(
         self,
@@ -2356,10 +2368,12 @@ class StationSession:
             result=taken if wants_notify and answer_by is not None else None,
             answer_by=answer_by or 0.0,
         )
+        if not wants_notify:
+            self._recorder.taken()
         return cast(RecipeReply, reply)
 
     @recorded(
-        lambda _self, command, _value, *, channel=STATION_CHANNEL, **_: _write(
+        lambda _self, command, *_, channel=STATION_CHANNEL, **__: _write(
             CommandForm.SCALAR, command, channel
         )
     )
@@ -2483,7 +2497,7 @@ class StationSession:
         _raise_for_code(command, code, from_result=True)
 
     @recorded(
-        lambda _self, command, _value, *, channel=STATION_CHANNEL, **_: _write(
+        lambda _self, command, *_, channel=STATION_CHANNEL, **__: _write(
             CommandForm.STRING, command, channel
         )
     )
@@ -2553,6 +2567,7 @@ class StationSession:
 
         async with self._op("string command"):
             await resend_busy(attempt, started=started, log_name=self._log_name)
+        self._recorder.note(CommandResult.DELIVERED)  # its answer is a receipt
 
     @recorded_read(CMD_STORAGE, STORAGE_QUERY_INFO)
     async def async_get_storage(self, *, timeout: float | None = None) -> StorageInfo:
@@ -3245,7 +3260,7 @@ class StationSession:
 
     # ── media ────────────────────────────────────────────────────────────────
 
-    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
+    @recorded(lambda _self, path, channel, *_, **__: _recording(channel))
     async def async_trigger_frame(
         self,
         path: str,
@@ -3620,8 +3635,9 @@ class StationSession:
                 await self._request(send, match, timeout=TALKBACK_REPLY_TIMEOUT, label=label)
         except TimeoutError as err:
             raise DeviceTimeoutError("The station did not confirm talkback") from err
+        self._recorder.note(CommandResult.DELIVERED)  # its answer is a receipt
 
-    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
+    @recorded(lambda _self, path, channel, *_, **__: _recording(channel))
     async def async_download_recording(
         self,
         path: str,
@@ -3670,7 +3686,7 @@ class StationSession:
             on_section=on_section,
         )
 
-    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
+    @recorded(lambda _self, path, channel, *_, **__: _recording(channel))
     async def async_play_recording(
         self,
         path: str,
@@ -3731,7 +3747,7 @@ class StationSession:
         self._recorder.sent()
         return index
 
-    @recorded(lambda _self, _path, channel, *_, **__: _recording(channel))
+    @recorded(lambda _self, path, channel, *_, **__: _recording(channel))
     async def async_open_recording(
         self,
         path: str,

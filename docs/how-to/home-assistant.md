@@ -5028,9 +5028,14 @@ to an indented download. They live as long as the `Station`: reconnects keep the
 Assistant restart or a reload of the integration empties them**, so ask a user to download the
 diagnostics before restarting.
 
-An entry holds fixed words and numbers only: no value sent or received, serial, name, address, path
-or error text. `age_s` counts whole seconds from an entry's begin to the snapshot, the same way in
-both lists and in `rtc.last_attempts`, so the three can be put in one order; a link went down
+An entry holds fixed words and numbers only: no value sent or received, serial, name,
+address, path or error text. It does show what was done and when: from these lists a posted
+file tells that an arming command, a lock command or a live view of channel N happened and
+how long before the download, but not which mode was set and not whether the lock was locked
+or unlocked. Say so where you ask users to post the file.
+
+`age_s` counts whole seconds from an entry's begin to the snapshot, the same way in both
+lists and in `rtc.last_attempts`, so the three can be put in one order; a link went down
 `age_s - ms / 1000 - up_s` seconds before the snapshot.
 
 A `last_connects` entry (`ConnectRecord`):
@@ -5060,30 +5065,45 @@ A `last_commands` entry (`CommandRecord`):
 - `form`: the frame it went out in, `payload`, `doorbell`, `scalar`, `string`, `json` or
   `bare`; None for a live view or recording that was not sent.
 - `channel`: the device channel, 255 for the station, None for a read of the station.
-- `result`: `applied` (the station's result; a live view: its first picture), `delivered`
-  (the station took it and sent no result), `refused` (its code in `code`), `not_applied`,
-  `no_answer`, `link_lost`, `not_sent` (`error` says why), `cancelled`, `failed` or
-  `pending`.
+- `result`: `applied` (the station's result or report says so; a live view: its first
+  picture; a lock: its state is the one asked for), `delivered` (the station took it, its
+  receipt says 0, and no result came), `refused` (its code in `code`), `not_applied`
+  (acknowledged and not done, or another state), `no_answer` (nothing but a packet
+  acknowledgement; a read: no reply), `link_lost`, `not_sent` (`error` says why),
+  `cancelled`, `failed` or `pending`. The forms `string` and `doorbell`, a single `json`
+  frame and talkback are answered by a receipt only, so they are `delivered` at best; a mode
+  table is `applied` once read back.
 - `code`, `error`: the error's code and class; both None when the call raised none.
+  `delivered` with an error: the station took the command, and the wait for its result, the
+  read-back or the lock's state ended in that error.
 - `sent_after_ms`, `ms`: from the call to its first send (the wait for a link and for other
   commands), and to its end.
 
 What is listed, and what stays:
 
-- Every write and every live view, whatever its result. A read or a recording only when it did not
-  work: the polls of a healthy station would fill the list in 15 minutes.
-- When a list is full, two entries alike in everything but their times become one, the two that
-  stand closest together first. `count` says how many it stands for, `first_age_s` how old the
-  oldest is, and the other fields are the newest's. So one refused command stays readable through
-  hours of failing polls, and the newest failures keep their own times. Only when no two are alike
-  an entry goes: first the oldest that worked, then the oldest failed read.
+- Every write and every live view, whatever its result. A read only when it did not work:
+  the polls of a healthy station would fill the list in 15 minutes. A recording only when it
+  did not start (no first picture came).
+- When a list is full, two entries alike in everything but their times become one, the two
+  that stand closest together first. `count` says how many it stands for, `first_age_s` how
+  old the oldest is, and the other fields are the newest's. So one refused command stays
+  readable through hours of failing polls, and the newest failures keep their own times.
+  Only when no two are alike an entry goes: first the oldest that worked, then the oldest
+  failed read. The connect whose link is up always stays.
 
 Not listed: a live view over a WebRTC call (`rtc_live_call`), commands to a lock over MQTT,
 cloud requests, a write the library refuses before it reaches the session, and the library's
-own keepalives, ping answers and the stop of a live view. A lock or garage door command
-whose connect failed is in `last_connects` only. A live view joins the list with its first
-picture or its end. A lock's or a garage door's `applied` is the station's result for the
-command; whether the lock or door then moved is in the error or state the call gave.
+own keepalives, ping answers and the stop of a live view.
+
+A live view or a recording that breaks after its first picture adds nothing to its entry.
+When the link of the station's own session went down under it, `last_connects` shows that as
+the end of that connect. Downloads, playbacks, trigger frames and a second live view run on
+extra sessions, whose working connects are not listed, so a break there is in neither list.
+
+A lock command is one entry from the connect it needs to what its caller was told, a
+repeated send included. A garage door command is `delivered` when the station took it;
+whether the door then moved is in the error or state the call gave, and one whose connect
+failed is in `last_connects` only.
 
 ## Testing the integration
 

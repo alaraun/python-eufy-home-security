@@ -279,9 +279,9 @@ class SessionStats:
     how far it got, how long its link lasted and why it ended. At most
     :data:`~.recorder.RECORD_LIMIT`, older ones alike joined with a ``count``."""
     last_commands: tuple[CommandRecord, ...] = ()
-    """The last commands, oldest first, with their results: every write and live view, and
-    each read or recording that did not work. Kept as :attr:`last_connects`, ages from the
-    same snapshot. No value sent or received."""
+    """The last commands, oldest first, with their results: every write and live view, each
+    read that did not work and each recording that did not start. Kept as
+    :attr:`last_connects`, ages from the same snapshot. No value sent or received."""
 
 
 class MediaCounters:
