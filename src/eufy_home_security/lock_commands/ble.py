@@ -1,42 +1,62 @@
 """The 1911 form: a Bluetooth lock's on/off frame, passed on by the station it is paired to.
 
-A Bluetooth lock (cloud device type 50: T8500, T8510) has no P2P endpoint of its own. The
-station it is paired to (a HomeBase or a Smart Lock Wi-Fi Bridge) relays a sealed blob to it
-over Bluetooth. The command is ``CMD_DOORLOCK_DATA_PASS_THROUGH`` (1911) in the station's 1350
-wrapper on the lock's channel, its payload ``{"payload": blob}`` (declared, eufy app, as
-eufy-security-client and eufy-sdk send it):
+A Bluetooth lock (T8500, T8510) takes its commands over Bluetooth only: the station it is
+paired to (a HomeBase or a Smart Lock Wi-Fi Bridge) passes a sealed blob on. The command is
+1911 in the station's 1350 wrapper on the lock's channel, its payload ``{"payload": blob}``
+(declared, eufy app):
 
 - ``blob`` is base64 of AES-128-CBC with PKCS#7 padding over the plaintext zero-padded to
   whole blocks, under :func:`station_lock_key` with the station serial as the IV
   (:func:`~.actions.serial_iv`);
 - the plaintext is the JSON object ``{channel, lock_cmd, lock_payload, seq_num}``:
   ``channel`` 0 (the lock's channel rides the 1350 wrapper), ``lock_cmd`` 8 (on/off),
-  ``lock_payload`` base64 of :func:`on_off_body`, ``seq_num`` the lock's sequence number;
-- :func:`on_off_body` is a TLV of the station member's short user id (2 bytes, big
-  endian), the direction (1 lock, 0 unlock), the time in seconds (4 bytes, little endian)
-  and the member's nickname.
+  ``lock_payload`` base64 of :func:`on_off_body`, ``seq_num`` the station's sequence number;
+- :func:`on_off_body` is a TLV of the member's short user id (2 bytes, big endian), the
+  direction (1 lock, 0 unlock), the time in seconds (4 bytes, little endian) and the
+  account's nickname.
 
-The key and the TLV name the station's member record (``admin_user_id``,
-``short_user_id``, ``nick_name``), not the lock's.
+The owner id of the key and the short user id come from the lock's own member record, as on
+the other lock forms; only the serial in the key and the IV is the station's.
+
+The lock answers through the station with a 1911 notify ``{lock_cmd, lock_payload}``
+(:func:`parse_1911_reply`), sealed under the same key and IV; the station's own result only
+says that it took the frame.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
-from .actions import LockAction, cbc_encrypt, hex_bytes, serial_iv
+from ..exceptions import LockReplyMismatchError, ProtocolError
+from ..p2p._json import json_int
+from .actions import (
+    LockAction,
+    LockReply,
+    LockResult,
+    cbc_decrypt,
+    cbc_encrypt,
+    hex_bytes,
+    serial_iv,
+)
 from .frames import tlv
 
 COMMAND_1911: Final = 1911
-"""``CMD_DOORLOCK_DATA_PASS_THROUGH``: a Bluetooth lock's frame, through its station."""
+"""A Bluetooth lock's frame, through its station."""
 LOCK_CMD_ON_OFF: Final = 8
 """The blob's ``lock_cmd`` of lock/unlock."""
 
 _KEY_SEED: Final = (104, -83, -72, 38, -107, 99, -110, 17, -95, -121, 54, 57, -46, -98, -111, 89)
 """The seed :func:`station_lock_key` adds the owner id's and station serial's bytes to."""
+_RESULTS: Final = {
+    0: LockResult.ACCEPTED,
+    0x50: LockResult.ALREADY_UNLOCKED,
+    0x51: LockResult.ALREADY_LOCKED,
+}
+"""The answer codes the eufy app names, as on the 1930 form; any other is a refusal."""
 _ADMIN_ID_LEN: Final = 40
 _STATION_SN_LEN: Final = 16
 _SHORT_USER_ID_LEN: Final = 2
@@ -44,7 +64,7 @@ _BLOCK: Final = 16
 
 
 def station_lock_key(admin_user_id: str, station_sn: str) -> bytes:
-    """The AES-128 key of a 1911 blob, from the station owner's 40-character admin id and
+    """The AES-128 key of a 1911 blob, from the owner's 40-character user id and
     the 16-character station serial. Another length raises :class:`ValueError`: it would
     still give a key, one the lock ignores without a word."""
     owner, station = admin_user_id.encode(), station_sn.encode()
@@ -65,8 +85,8 @@ def station_lock_key(admin_user_id: str, station_sn: str) -> bytes:
 
 
 def on_off_body(action: LockAction, short_user_id: str, nickname: str, *, timestamp: int) -> bytes:
-    """The on/off TLV: short user id (hex text, 2 bytes), direction, time, nickname (cut at
-    255 bytes, the length field's bound)."""
+    """The on/off TLV: short user id (hex text, 2 bytes), direction, time, nickname (cut to
+    whole characters within 255 bytes, the length field's bound)."""
     short = hex_bytes(short_user_id, "short user id")
     if len(short) != _SHORT_USER_ID_LEN:
         raise ValueError(f"a 1911 short user id must be 2 bytes, got {len(short)}")
@@ -75,7 +95,7 @@ def on_off_body(action: LockAction, short_user_id: str, nickname: str, *, timest
             short,
             bytes([1 if action is LockAction.LOCK else 0]),
             (timestamp & 0xFFFF_FFFF).to_bytes(4, "little"),
-            nickname.encode()[:0xFF],
+            nickname.encode()[:0xFF].decode(errors="ignore").encode(),
         ]
     )
 
@@ -91,6 +111,8 @@ class Ble1911Request:
 
     plain: dict[str, object]
     blob: str
+    key: bytes
+    station_sn: str
     command: int = COMMAND_1911
 
     @property
@@ -110,7 +132,7 @@ def build_1911_request(
     timestamp: int,
 ) -> Ble1911Request:
     """The 1911 lock/unlock request of a Bluetooth lock paired to ``station_sn``, sealed
-    for the station member ``admin_user_id``."""
+    for the owner ``admin_user_id``."""
     plain: dict[str, object] = {
         "channel": 0,
         "lock_cmd": LOCK_CMD_ON_OFF,
@@ -120,7 +142,24 @@ def build_1911_request(
         "seq_num": seq_num,
     }
     text = json.dumps(plain, separators=(",", ":"), ensure_ascii=False).encode()
-    sealed = cbc_encrypt(
-        zero_pad(text), station_lock_key(admin_user_id, station_sn), serial_iv(station_sn)
+    key = station_lock_key(admin_user_id, station_sn)
+    sealed = cbc_encrypt(zero_pad(text), key, serial_iv(station_sn))
+    return Ble1911Request(
+        plain=plain, blob=base64.b64encode(sealed).decode(), key=key, station_sn=station_sn
     )
-    return Ble1911Request(plain=plain, blob=base64.b64encode(sealed).decode())
+
+
+def parse_1911_reply(answer: Mapping[str, Any], request: Ble1911Request) -> LockReply:
+    """The lock's answer to ``request``: its first byte is the result (0 accepted, 0x50 already
+    unlocked, 0x51 already locked, anything else refused). An answer to another ``lock_cmd``
+    raises :class:`LockReplyMismatchError`."""
+    if json_int(answer.get("lock_cmd")) != LOCK_CMD_ON_OFF:
+        raise LockReplyMismatchError("1911 answer to another lock command")
+    try:
+        sealed = base64.b64decode(answer["lock_payload"], validate=True)
+    except (KeyError, TypeError, ValueError) as err:
+        raise ProtocolError("1911 answer without a readable lock_payload") from err
+    body = cbc_decrypt(sealed, request.key, serial_iv(request.station_sn))
+    if not body:
+        raise ProtocolError("1911 answer with an empty body")
+    return LockReply(body[0], _RESULTS.get(body[0], LockResult.REFUSED))

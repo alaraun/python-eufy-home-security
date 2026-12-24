@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ..exceptions import ProtocolError
 from ..lock_commands import anker, ble, cm2, frames
-from ..lock_commands.actions import LockAction, cbc_decrypt, serial_iv
+from ..lock_commands.actions import LockAction, cbc_decrypt, cbc_encrypt, serial_iv
 from ..p2p._json import parse_json
 from ..p2p.crypto import ecies_decrypt
 from ..p2p.xzyh import FrameType
@@ -71,8 +71,9 @@ class FakeLock:
     ``seq_after_answer`` sends a sequence report of that number naming the on/off command
     right after a 1940 answer.
     ``status_code`` is the code of a 1940 lock's status report (0: a state).
-    ``station_sn`` and ``admin_user_id`` key a 1911 blob (the station's serial and its
-    member's admin id); a blob that does not open under them is dropped, as the lock drops it.
+    ``station_sn`` and ``admin_user_id`` key a 1911 blob (the station's serial and the owner's
+    user id); the station takes a blob that does not open under them and the lock stays silent.
+    ``pass_error`` makes the station report that the frame did not reach the lock.
     ``received`` records each command as decrypted: ``(command, action, seq_num)``;
     ``names`` its sender name (the account's nickname), ``user_ids`` the user id it names
     (1940 ``A2``, 1961 ``userId``, 1911 the short user id as hex; None when left out, and
@@ -96,6 +97,7 @@ class FakeLock:
     status_code: int = 0
     station_sn: str = ""
     admin_user_id: str = ""
+    pass_error: bool = False
     ecc_key: ec.EllipticCurvePrivateKey = field(
         default_factory=lambda: ec.generate_private_key(ec.SECP256R1())
     )
@@ -140,6 +142,13 @@ class FakeLock:
                 "mChannel": self.channel,
                 "payload": {"dev_sn": self.serial} | payload,
             },
+        )
+
+    def _through_1911(self, station: FakeStation, command: int, payload: dict[str, Any]) -> None:
+        """A notify of the 1911 form, which names the lock by its channel only."""
+        station.send_json(
+            FrameType.NOTIFY_PAYLOAD,
+            {"cmd": command, "mChannel": self.channel, "payload": payload},
         )
 
     def _moved(self, action: LockAction) -> int:
@@ -255,8 +264,24 @@ class FakeLock:
         self.received.append((ble.COMMAND_1911, action, int(blob["seq_num"])))
         self.names.append(body[0xA4].decode())
         self.user_ids.append(body[0xA1].hex())
+        if self.seq_report is not None:
+            seq, self.seq_report = self.seq_report, None
+            self._result(station, ble.COMMAND_1911, -151)
+            self._through_1911(station, _SEQ_REPORT, {"seq_num": seq, "lock_cmd": 8})
+            return
         self._result(station, ble.COMMAND_1911, self.result_code)
-        if self.result_code == 0:
+        if self.pass_error:
+            self._through_1911(station, 1918, {"err": 1, "lock_cmd": 8})
+            return
+        if self.result_code != 0 or not self.answer:
+            return
+        sealed = cbc_encrypt(bytes([self.answer_code]), key, serial_iv(self.station_sn))
+        self._through_1911(
+            station,
+            ble.COMMAND_1911,
+            {"lock_cmd": 8, "lock_payload": base64.b64encode(sealed).decode()},
+        )
+        if self.answer_code == 0:
             self._moved(action)
             self._report_param(station)
 
