@@ -1305,3 +1305,18 @@ async def test_a_channel_that_is_no_number_is_left_out(rig: Rig, channel: object
         await send(rig)
     assert [(c.command, c.channel) for c in rig.commands] == [(1400, None)]
     assert_clean(*rig.commands)
+
+
+async def test_an_arm_taken_whose_link_then_goes_was_delivered(
+    station: FakeStation, session: StationSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FakeStation, "_on_command", lambda *_: None)  # its receipt, no more
+    await session.async_connect()
+    arming = asyncio.create_task(session.async_set_guard_mode(GuardMode.HOME))
+    await wait_until(lambda: any(obj.get("cmd") == 1224 for obj in station.received))
+    await asyncio.sleep(0.05)
+    station.send_close()
+    with pytest.raises(StationUnreachableError):
+        await arming
+    [entry] = session.stats().last_commands
+    assert (entry.result, entry.error) == (CommandResult.DELIVERED, "StationUnreachableError")

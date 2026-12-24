@@ -442,11 +442,11 @@ class SessionRecorder:
             running.sent_at = self._clock()
 
     @_never_raises
-    def taken(self) -> None:
+    def taken(self, taken: bool = True) -> None:
         """The station answered this task's command with code 0: a wait that then ends
-        without more is no silence."""
+        without more is no silence. False: it refused it (it may go out again)."""
         if (running := self._running.get(_task())) is not None:
-            running.taken = True
+            running.taken = taken
 
     @_never_raises
     def note(self, result: CommandResult) -> None:
@@ -556,6 +556,12 @@ class OneCommand:
         _traceback: TracebackType | None,
     ) -> None:
         self._recorder.returned(self._running, exc, None)
+
+    @_never_raises
+    def to(self, channel: int | None) -> None:
+        """The channel the command goes to, as known so far."""
+        if self._running is not None:
+            self._running.id = replace(self._running.id, channel=_number(channel))
 
     @contextlib.contextmanager
     def step(self) -> Iterator[None]:

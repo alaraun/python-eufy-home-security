@@ -2261,3 +2261,119 @@ class _NoBroker:
 
 async def _no_credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
     raise AssertionError("no session is opened")
+
+
+@pytest.mark.parametrize("during", ["connect", "key"])
+async def test_a_lock_moved_to_another_slot_while_its_command_waits_is_sent_there(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch, during: str
+) -> None:
+    """A device list taken during the connect or the key fetch names the lock's new slot."""
+    serial = "T8520P2000000001"
+    lock = FakeLock(serial=serial, channel=1)
+    cloud = _Cloud(lock)
+    station = await _hub(fake, _lock(serial), lock, cloud)
+    fake.locks[3] = fake.locks.pop(1)
+    lock.channel = 3
+    connect, get_key = station.session.async_connect, cloud.async_get_lock_public_key
+
+    def move() -> None:
+        station.update_sub_devices([_lock(serial, 3)])
+
+    async def connected() -> None:
+        await connect()
+        if during == "connect":
+            move()
+
+    async def key(device_sn: str, key_type: int) -> bytes:
+        if during == "key":
+            move()
+        return await get_key(device_sn, key_type)
+
+    monkeypatch.setattr(station.session, "async_connect", connected)
+    monkeypatch.setattr(cloud, "async_get_lock_public_key", key)
+    try:
+        assert await station.async_lock(serial, timeout=2.0) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1961, 3, CommandResult.APPLIED, None, None)]
+
+
+async def test_a_lock_without_a_channel_is_refused_only_once_the_station_is_reached(
+    fake: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = FakeLock(serial="T8520P2000000001", channel=1)
+    station = await _hub(fake, _lock(lock.serial), lock)
+    station.update_sub_devices([_lock(lock.serial, channel=None)])  # type: ignore[arg-type]
+    try:
+        with pytest.raises(UnsupportedError, match="no channel"):
+            await station.async_lock(lock.serial)
+        monkeypatch.setattr(session_module, "DISCOVERY_ATTEMPTS", 1)
+        monkeypatch.setattr(session_module, "DISCOVERY_TIMEOUT", 0.1)
+        station.session._teardown("idle", cause=DisconnectCause.IDLE)
+        fake.stop()
+        with pytest.raises(StationUnreachableError):
+            await station.async_lock(lock.serial)
+    finally:
+        await station.async_close()
+
+
+async def test_a_resend_lost_with_the_link_is_not_taken_because_the_refused_send_was(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Receipt 0, then the sequence refusal; the second send gets no answer at all."""
+    lock_1940.seq_report = 500
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    take = FakeLock.on_command
+
+    def then_silent(lock: FakeLock, to: FakeStation, command: int, obj: Mapping[str, Any]) -> None:
+        take(lock, to, command, obj)
+        to.unanswered_commands.add(1940)
+
+    def sends() -> int:
+        return sum(obj.get("cmd") == 1940 for obj in fake.received)
+
+    monkeypatch.setattr(FakeLock, "on_command", then_silent)
+    try:
+        locking = asyncio.create_task(station.async_lock(LOCK_1940))
+        await _until(lambda: sends() == 2)
+        fake.send_close()
+        with pytest.raises(StationUnreachableError):
+            await locking
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [
+        (1940, 1, CommandResult.LINK_LOST, None, "StationUnreachableError")
+    ]
+
+
+@pytest.mark.parametrize("form", LockForm)
+async def test_every_form_sent_over_the_session_has_its_command_number(form: LockForm) -> None:
+    offered = control.lock_control(form, _lock(LOCK_1940)).path is LockPath.STATION
+    assert (form in lock_control_module._COMMANDS) is offered
+
+
+async def test_each_send_of_a_lock_form_without_a_number_is_listed(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lock_control_module, "_COMMANDS", {})
+    lock_1940.seq_report = 500
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    try:
+        assert await station.async_lock(LOCK_1940) is LockState.LOCKED
+        await _until(lambda: not station.session._recorder._running)
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [
+        (1940, 1, CommandResult.REFUSED, -151, "CommandRejectedError"),
+        (1940, 1, CommandResult.APPLIED, None, None),
+    ]
+
+
+async def test_a_1930_lock_command_is_listed_under_its_own_number(fake: FakeStation) -> None:
+    lock = FakeLock(serial=LOCK_1930, channel=1)
+    station = await _hub(fake, _lock(LOCK_1930), lock)
+    try:
+        assert await station.async_lock(LOCK_1930) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1930, 1, CommandResult.APPLIED, None, None)]

@@ -1238,12 +1238,15 @@ class StationSession:
         (:attr:`SessionStats.last_connects`)."""
         return self._recorder.purpose(purpose)
 
-    def as_one_command(self, command: Callable[[], int], *, channel: int) -> OneCommand:
-        """The block is one 1350 ``command`` to ``channel`` in
-        :attr:`SessionStats.last_commands`, from the connect it needs to its end, whatever it
-        sends; another task's sends too, within :meth:`~.recorder.OneCommand.step`. When
-        ``command`` raises, the block runs all the same and each send is its own entry."""
-        return OneCommand(self._recorder, lambda: _write(CommandForm.PAYLOAD, command(), channel))
+    def as_one_command(self, command: Callable[[], int]) -> OneCommand:
+        """The block is one 1350 ``command`` in :attr:`SessionStats.last_commands`, from the
+        connect it needs to its end, whatever it sends; another task's sends too, within
+        :meth:`~.recorder.OneCommand.step`. :meth:`~.recorder.OneCommand.to` names its
+        channel. When ``command`` raises, the block runs all the same and each send is its own
+        entry."""
+        return OneCommand(
+            self._recorder, lambda: CommandId(Purpose.COMMAND, CommandForm.PAYLOAD, command())
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -1631,6 +1634,7 @@ class StationSession:
                         indices.append(send())
                         resent = True
             finally:
+                self._recorder.taken(taken)  # also when the wait was cut short
                 self._arming_to = None
                 self._remove_waiter(waiter)
             _LOGGER.debug(
@@ -1671,8 +1675,6 @@ class StationSession:
                     CMD_SET_ARMING, int(result), f"station applied {result!r}"
                 )
             return result
-        if taken:
-            self._recorder.taken()
         error = self._unanswered_error(CMD_SET_ARMING, 0, indices)
         current = (await self.async_get_params()).guard_mode
         if current == mode:
@@ -1821,7 +1823,7 @@ class StationSession:
         """One send of :meth:`async_send_command`'s ``body`` and its wait; the caller holds
         the command lock."""
         receipt = asyncio.Event()
-        taken = False
+        taken: bool | None = None
 
         def match(inbound: Inbound) -> object | None:
             nonlocal taken
@@ -1836,9 +1838,9 @@ class StationSession:
                     )
                     return None
                 receipt.set()
+                taken = code == RECEIPT_TAKEN
                 if code != RECEIPT_TAKEN:
                     raise _receipt_error(command, code)
-                taken = True
                 if not receipt_result:
                     return None
                 if on_receipt is not None:
@@ -1852,8 +1854,8 @@ class StationSession:
             code = self._command_code(inbound, command)
             if code is None:
                 return None
+            taken = code == 0  # a refusal takes a receipt 0 before it back
             _raise_for_code(command, code)
-            taken = True
             return True
 
         _LOGGER.debug(
@@ -1914,8 +1916,8 @@ class StationSession:
                     event=receipt,
                 )
         finally:
-            if taken:  # also when the wait was cut short
-                self._recorder.taken()
+            if taken is not None:  # also when the wait was cut short
+                self._recorder.taken(taken)
             if confirmed is not None:
                 confirmed.remove_done_callback(settle)
             self._remove_waiter(waiter)

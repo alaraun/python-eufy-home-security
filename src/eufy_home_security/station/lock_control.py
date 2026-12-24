@@ -64,7 +64,7 @@ from ..lock_commands.control import (
     phase_wait,
 )
 from ..lock_commands.sequence import LockSequences, SharedSequence
-from ..models import FrameCipher
+from ..models import STATION_CHANNEL, FrameCipher
 from ..p2p._json import json_int, parse_json
 from ..p2p.session import CommandOutcome
 
@@ -403,12 +403,8 @@ class StationLockControl:
             )
         self._busy.add(device_sn)
         try:
-            channel = self._station._command_target(device_sn, self._station.channel_for(device_sn))
-            session = self._station.session
-            with session.as_one_command(lambda: _COMMANDS[form], channel=channel) as record:
-                return await self._run(
-                    device, form, action, timeout=timeout, channel=channel, record=record
-                )
+            with self._station.session.as_one_command(lambda: _COMMANDS[form]) as record:
+                return await self._run(device, form, action, timeout=timeout, record=record)
         finally:
             self._busy.discard(device_sn)
 
@@ -419,14 +415,18 @@ class StationLockControl:
         action: LockAction,
         *,
         timeout: float | None,
-        channel: int,
         record: OneCommand,
     ) -> LockState:
         serial, target = device.device_sn, TARGET_STATES[action]
+        own = serial == self._station.serial
+        record.to(STATION_CHANNEL if own else device.channel)
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         await _within(deadline, timeout, serial, self._station.session.async_connect())
         sent = await _within(deadline, timeout, serial, self._build(device, form, action))
+        # Read here: a device list taken during the connect may have moved the lock.
+        channel = self._station._command_target(serial, self._station.channel_for(serial))
+        record.to(channel)
         pending = _Pending(
             serial, form, action, sent, answer=loop.create_future(), state=loop.create_future()
         )
