@@ -4,7 +4,7 @@
 station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401 challenge
 carrying the public half of an RSA-1024 key made for the test process, the key exchange and
 the quick login, the MESSAGE ping, and a CALL with 100 (a TURN record) then the device's 200
-(a synthetic ``sdp_info`` that repeats the client's content key and IV, optional
+(a synthetic ``sdp_info`` that repeats the client's secrets, optional
 ``request_id``, ``transport_caps``, ``crypto_key`` and ``crypto_iv``), after which it
 trickles the device's ``file_candidate`` INFOs until the client acknowledges them and
 acknowledges the client's. Its crypto is the real one, so every attachment the client sends
@@ -76,7 +76,7 @@ from ..p2p.messages import (
 )
 from ..p2p.session import STATION_HEADER_CHANNEL
 from ..p2p.storage_info import CMD_HUB_STORAGE, CMD_STORAGE
-from ..p2p.xzyh import HEADER_LEN, FrameType, decode_frame, encode_frame
+from ..p2p.xzyh import HEADER_LEN, Frame, FrameType, decode_frame, encode_frame
 from ..rtc import codec
 from ..rtc.codec import (
     BodyType,
@@ -89,7 +89,7 @@ from ..rtc.codec import (
     MessageBody,
     MessageType,
 )
-from ..rtc.command import decrypt_command_reply, is_sealed, media_key
+from ..rtc.command import VERSION_GCM, decrypt_command_reply, is_sealed, media_key
 from ..rtc.config import RtcConfig
 from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
 from ..rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
@@ -105,8 +105,9 @@ LICENSE: Final = "ABCDEF"
 APP_ID: Final = "0123456789abcdef"
 #: The contact id every login of the fake gets.
 CONTACT: Final = "c0" * 16
-#: The device's answer ``sdp_info`` (ICE credentials, kcp_type-2 flag); its content key and IV
-#: go out only with :attr:`FakeRtcServer.echo_key` / :attr:`FakeRtcServer.echo_iv` False.
+#: The device's answer ``sdp_info`` (SSRCs, kcp_type-2 flag); its content key, IV and ICE
+#: credentials go out only with :attr:`FakeRtcServer.echo_key`, :attr:`FakeRtcServer.echo_iv`
+#: and :attr:`FakeRtcServer.echo_ice` False.
 DEVICE_INFO: Final = SdpInfo(
     audio_ssrc=0x01020304,
     video_ssrc=0x05060708,
@@ -131,6 +132,12 @@ CALL_REFUSALS: Final = {"busy": 486, "unavailable": 480}
 CANDIDATE_RESEND: Final = 0.2
 #: The public-key field a string command carries over WebRTC after its P2P body.
 STRING_KEY_FIELD_LEN: Final = 128
+#: The body length of an acknowledgement on the data channel (a code, then zero bytes), as a
+#: HomeBase 3 sends it.
+ACK_BODY_LEN: Final = 132
+#: The code a HomeBase 3 refuses a sealed command with that does not open under the call's
+#: key, by frame type; others were not measured and get no answer.
+UNOPENED_CODES: Final = {int(FrameType.PARAM_NOTIFY): -104, int(FrameType.CMD_TRANSFER): -5}
 #: The CALL kind of a live call.
 LIVE_CALL_KIND: Final = int(CallKind.PRIV_MEDIA)
 #: The CALL kind of a data call.
@@ -201,7 +208,7 @@ class PipeIce:
         if not server.ice_connects:
             await asyncio.Event().wait()
         await server.client_candidate.wait()
-        device = server.device_info
+        device = server.answer_info
         call = server.call_info
         if (remote_ufrag, remote_pwd) != (device.ice_ufrag, device.ice_pwd) or (
             call is None or self.credentials != (call.ice_ufrag, call.ice_pwd)
@@ -263,13 +270,17 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """Fields added to (or replacing those of) the 200's answer."""
     turn: dict[str, Any] | None = field(default_factory=lambda: dict(TURN))
     device_info: SdpInfo = DEVICE_INFO
-    """The 200's ``sdp_info``, its content key and IV replaced by the client's
-    (:attr:`echo_key`, :attr:`echo_iv`)."""
+    """The 200's ``sdp_info``, its content key, IV and ICE credentials replaced by the
+    client's (:attr:`echo_key`, :attr:`echo_iv`, :attr:`echo_ice`)."""
     echo_key: bool = True
     """The 200's ``sdp_info`` repeats the client's content key (as a HomeBase 3's does); False:
     it carries :attr:`device_info`'s, which no side seals with."""
     echo_iv: bool = True
     """The same for the content IV."""
+    echo_ice: bool = True
+    """The 200's ``sdp_info`` repeats the client's ICE username and password (as a
+    HomeBase 3's does); False: it carries :attr:`device_info`'s. ICE connects with the ones
+    the 200 carried."""
     ice_connects: bool = True
     ack_candidates: bool = True
     """False: the client's candidates are never acknowledged."""
@@ -313,6 +324,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self.transport: asyncio.DatagramTransport | None = None
         self.tcp: asyncio.Server | None = None
         self.client_candidate = asyncio.Event()
+        self.answer_info = self.device_info
+        """The ``sdp_info`` of the last 200."""
         self.last_call_kind = -1
         """The kind of the newest CALL received."""
         self._tasks: set[asyncio.Task[None]] = set()
@@ -406,8 +419,11 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         info = self.device_info
         if client is None:
             return info
+        ice = client if self.echo_ice else info
         return dataclasses.replace(
             info,
+            ice_ufrag=ice.ice_ufrag,
+            ice_pwd=ice.ice_pwd,
             content_key=client.content_key if self.echo_key else info.content_key,
             content_iv=client.content_iv if self.echo_iv else info.content_iv,
         )
@@ -652,8 +668,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             return
         if script != "answer":
             return
+        self.answer_info = self._answer_info(client)
         answer: dict[str, Any] = {
-            "sdp_info": base64.b64encode(self._answer_info(client).encode()).decode(),
+            "sdp_info": base64.b64encode(self.answer_info.encode()).decode(),
             "call_type": "scall",
             "eufy_p2p_type": "priv1",
             "port": codec.UDP_PORT,
@@ -775,11 +792,13 @@ class FakeRtcStation(FakeRtcServer):
     opened command goes to :attr:`station` (a :class:`~.station.FakeStation`, its fields the
     scripts: ``params``, ``rows``, ``guard_mode``, ``reply_to_settings``,
     ``refused_scalars``, ...). Anything else is recorded in
-    :attr:`~FakeRtcServer.refused` and not acted on.
+    :attr:`~FakeRtcServer.refused` and not acted on; a sealed command that does not open under
+    the call's key is also refused with its code (:data:`UNOPENED_CODES`) in an
+    acknowledgement whose header byte 0x0a is 10.
 
     Its answers on its channel 0 go back as COMMAND messages in clear (the
-    acknowledgement: header byte 0x0a :attr:`ack_version`, an ``int32le`` code first;
-    with ``empty_acks`` a code-0 one has no body), every other frame as a NOTIFY
+    acknowledgement: header byte 0x0a :attr:`ack_version`, an ``int32le`` code first, zero
+    bytes up to :data:`ACK_BODY_LEN` behind a code alone; with ``empty_acks`` a code-0 one has no body), every other frame as a NOTIFY
     message sealed with header byte 0x0a 10 (``tag | iv | ciphertext``; with ``sealed``
     False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
     channel is up.
@@ -787,8 +806,9 @@ class FakeRtcStation(FakeRtcServer):
 
     sealed: bool = True
     dump_on_connect: bool = False
-    ack_version: int = 10
-    """Header byte 0x0a of an acknowledgement (its body is clear either way)."""
+    ack_version: int = 1
+    """Header byte 0x0a of an acknowledgement (its body is clear either way): 1 on a
+    HomeBase 3."""
     empty_acks: bool = False
     return_unopened: bool = False
     """A channel on which nothing acts on commands: each sealed command comes back
@@ -866,8 +886,14 @@ class FakeRtcStation(FakeRtcServer):
             elif sealed != self.sealed:
                 self.refused.append(f"a {'sealed' if sealed else 'clear'} command")
                 return
+            elif sealed:
+                try:
+                    plain = decrypt_command_reply(self.key, frame.payload)
+                except ProtocolError:
+                    self._refuse_unopened(frame)
+                    raise
             else:
-                plain = decrypt_command_reply(self.key, frame.payload) if sealed else frame.payload
+                plain = frame.payload
             if sealed and not plain:
                 self.refused.append("a sealed empty body")
                 return
@@ -902,6 +928,16 @@ class FakeRtcStation(FakeRtcServer):
         else:
             self.station._on_session_frame(frame.type, frame.subheader, plain)
 
+    def _refuse_unopened(self, frame: Frame) -> None:
+        """Answer a sealed command that did not open, where its code is known."""
+        code = UNOPENED_CODES.get(frame.type)
+        if code is None:
+            return
+        body = struct.pack("<i", code).ljust(ACK_BODY_LEN, b"\0")
+        ack = encode_frame(frame.type, body, bytes([VERSION_GCM, *frame.subheader[1:]]))
+        with contextlib.suppress(CommunicationError):
+            self.device_channels[-1].send_nowait(ack, msg_type=DataMsgType.COMMAND)
+
     def _station_header(self, ftype: int, plain: bytes) -> int | None:
         """The header channel the eufy app writes on a station-level command, None on a
         command to a device: :data:`~..p2p.session.STATION_HEADER_CHANNEL` on an empty-body
@@ -930,6 +966,8 @@ class FakeRtcStation(FakeRtcServer):
         if ack:
             if self.empty_acks and len(payload) >= 4 and not any(payload):
                 payload = b""
+            elif len(payload) >= 4 and not any(payload[4:]):
+                payload = payload.ljust(ACK_BODY_LEN, b"\0")
             frame = encode_frame(ftype, payload, bytes([self.ack_version, *subheader[1:]]))
         else:
             frame = encode_frame(ftype, payload, subheader)

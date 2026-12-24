@@ -176,8 +176,8 @@ a device-config byte, the ICE username (an 8-byte field) and password (24), a co
 (20) and IV (20), then the audio and video SSRCs as u32; base64 in the encrypted
 attachment. The device answers kind 5 and kind 6 with an `sdp_info` of the same shape,
 content key 16 bytes and IV 12 **[verified]**. A HomeBase 3's answer to a kind-5 call
-repeats the client's own content key and IV **[verified]**; kind 6 was not measured. Which
-key a call uses: [Command encryption](#command-encryption).
+repeats the client's own content key, IV, ICE username and password **[verified]**; kind 6
+was not measured. Which key a call uses: [Command encryption](#command-encryption).
 
 ## Client
 
@@ -778,8 +778,12 @@ call](#media-plane)). A command is the XZYH frame with header byte 0x0a set to 1
 counter | ciphertext`; the counter counts the call's commands and is not authenticated. A
 command without a body is not sealed: its 16-byte header goes alone, in clear. A
 notification carries `tag | iv | ciphertext` after its frame header; the station's
-acknowledgement of a command is not encrypted. A station keeps its previous key usable
-across a key change, so the client tries the current key, then the previous one.
+acknowledgement of a command is not encrypted. A HomeBase 3 acknowledges a query sealed
+under the call key with code 0 in a clear 132-byte body, header byte 0x0a 1; one that does
+not open (another key, a damaged tag) it refuses with a clear `int32` code, header byte
+0x0a 10: -104 for the parameter query, -5 for a 1350 query **[verified]**. A station keeps
+its previous key usable across a key change, so the client tries the current key, then the
+previous one.
 
 ## Command channel
 
@@ -967,9 +971,8 @@ station link is declared from the eufy app and not verified on hardware.
   trailer of a device's frame has been read yet;
 - which channel number the kind-6 CALL names for a camera behind a station, and whether
   it carries a `boot_action`;
-- the station link against hardware: the acknowledgement's header byte 0x0a (10 or 1)
-  and body, a notification over the data channel, which stations send their frames
-  clear;
+- the station link against hardware: a notification over the data channel, which stations
+  send their frames clear, the acknowledgements of stations other than a HomeBase 3;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
 - an answer carrying `crypto_key` or `crypto_iv` on hardware (their format, and which

@@ -286,7 +286,9 @@ async def test_the_report_carries_no_synthetic_identifier(fake: FakeRtcServer, r
     fake.unasked = [(DataMsgType.NOTIFY, encode_frame(0x0473, b"payload-bytes", bytes(6)))]
     report = await run(probe_kinds=True)
     text = json.dumps(report.as_dict())
-    leaked = [v for v in secret_values() if v and v in text]
+    assert fake.call_info is not None
+    own = [fake.call_info.ice_ufrag, fake.call_info.ice_pwd]
+    leaked = [v for v in secret_values() + own if v and v in text]
     assert leaked == []
     assert b"payload-bytes".hex() not in text
     secrets = json.dumps(report.secrets_dict())

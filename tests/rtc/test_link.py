@@ -26,6 +26,7 @@ from eufy_home_security.events import (
 from eufy_home_security.exceptions import (
     AccountRejectedError,
     CommandNotAppliedError,
+    CommandRejectedError,
     CommandUnsupportedError,
     CommunicationError,
     DeviceTimeoutError,
@@ -802,6 +803,20 @@ async def test_an_acknowledgement_is_read_in_clear_whatever_its_version(
     with pytest.raises(CommandUnsupportedError):
         async with asyncio.timeout(5):
             await session.async_send_command(1234, channel=0, timeout=3.0)
+
+
+async def test_a_command_the_station_cannot_open_raises_its_refusal_code(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    session = make()
+    await session.async_get_params()
+    fake._call_key = "w" * 16
+    async with asyncio.timeout(3):
+        with pytest.raises(CommandRejectedError) as caught:
+            await session.async_send_command(1234, channel=0, timeout=30)
+    assert caught.value.code == -5
+    assert len(fake.refused) == 1
+    fake.refused.clear()
 
 
 async def test_an_empty_acknowledgement_is_code_0(

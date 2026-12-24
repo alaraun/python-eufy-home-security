@@ -651,6 +651,23 @@ async def test_a_crypto_key_that_is_no_text_reads_as_absent_in_the_stats(
 # ── connect ──────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("echo", [True, False], ids=["repeated", "its-own"])
+async def test_ice_connects_with_the_credentials_of_the_answer(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], echo: bool
+) -> None:
+    """An answer whose ICE credentials repeat the client's own (a HomeBase 3's) and one that
+    names others both connect."""
+    if not echo:  # repeated is the fake's default
+        fake.echo_ice = False
+    session = make_session()
+    await session.start()
+    assert session.answer is not None
+    assert fake.call_info is not None
+    named = fake.call_info if echo else DEVICE_INFO
+    info = session.answer.sdp_info
+    assert (info.ice_ufrag, info.ice_pwd) == (named.ice_ufrag, named.ice_pwd)
+
+
 async def test_start_brings_the_data_channel_up(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
@@ -662,7 +679,7 @@ async def test_start_brings_the_data_channel_up(
     assert session.connected
     assert session.link_generation == 1
     assert session.answer is not None
-    assert session.answer.sdp_info.ice_ufrag == DEVICE_INFO.ice_ufrag
+    assert session.answer.sdp_info == fake.answer_info
     assert session.answer.offer == fake.call_info
     assert session.quick_login == records[0]
     # the CALL's sdp_info: kcp_type 2 framing bit for this station, no QUIC bit
@@ -911,12 +928,9 @@ async def test_ice_that_never_connects_times_out_and_ends_the_call_locally(
 async def test_ice_with_wrong_credentials_fails(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
-    fake.device_info = dataclasses.replace(DEVICE_INFO, ice_ufrag="other")
-
     class Lying(PipeIce):
         async def connect(self, *, remote_ufrag: str, remote_pwd: str) -> None:
-            fake.device_info = DEVICE_INFO  # the answer said `other`; ICE runs with `dev01`
-            await super().connect(remote_ufrag=remote_ufrag, remote_pwd=remote_pwd)
+            await super().connect(remote_ufrag="other", remote_pwd=remote_pwd)
 
     def factory() -> PipeIce:
         pipe = Lying(fake)
