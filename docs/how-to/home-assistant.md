@@ -5256,7 +5256,7 @@ answer and the last packet came, the pair's candidate types and whether the clie
 connected to its own address:
 [rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
 candidate types on each side (the client's own as they go out: its `relay` only when no
-direct path answered) and of the selected pair (`host`, `srflx`, `prflx`,
+direct path was up in time) and of the selected pair (`host`, `srflx`, `prflx`,
 `relay`, any other as `other`), whether the call was accepted with a TURN relay (None
 while no answer accepted it), the time to connect, the last error's class and code and
 how many signaling servers the session knows, logged in to and marked failed (it fails

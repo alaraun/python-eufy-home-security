@@ -40,7 +40,12 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
-from ..exceptions import CommunicationError, MissingDependencyError, ProtocolError
+from ..exceptions import (
+    CommunicationError,
+    EufySecurityError,
+    MissingDependencyError,
+    ProtocolError,
+)
 from ._tasks import cancel_and_reap, log_failure
 from .media import CANDIDATE_PREFIX, TurnServer, candidate_body
 
@@ -316,7 +321,8 @@ class IceTransport:
         calls ``take`` with its line, once, when no direct path answers in time
         (:data:`RELAY_HOLD`, :data:`RELAY_LAST`); the client's checks through the relay start
         then. ``take`` is not called when a direct path is up before that, nor without a relay
-        candidate. An error it raises ends the connect."""
+        candidate. When it cannot send the line (a library error or an :class:`OSError`), the
+        checks go on: the station learns the relay's address from them."""
         self._take_relay = take
 
     async def gather(
@@ -444,7 +450,10 @@ class IceTransport:
                 await asyncio.wait(checks, timeout=RELAY_LAST - RELAY_HOLD)
             if not checks[0].done() or checks[0].exception() is not None:
                 if self._take_relay is not None:
-                    self._take_relay(_lines(relay))
+                    try:
+                        self._take_relay(_lines(relay))
+                    except (EufySecurityError, OSError) as exc:
+                        _LOGGER.debug("RTC relay candidate not sent: %s", exc)
                 checks.append(loop.create_task(relay.connect()))
             up = await _first_up(checks)
         except BaseException:

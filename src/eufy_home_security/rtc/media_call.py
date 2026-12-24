@@ -221,7 +221,7 @@ async def open_media_call(
                 )
         except TimeoutError as err:
             raise DeviceTimeoutError("the RTC media call's ICE did not connect in time") from err
-    except (EufySecurityError, asyncio.CancelledError):
+    except (EufySecurityError, OSError, asyncio.CancelledError):
         try:
             if relay is not None:
                 await cancel_and_wait(relay)

@@ -356,7 +356,7 @@ connects begun and made, the steps the newest connect reached, the data CALLs' a
 codes (the first 64 answers of each CALL counted by code, at most 16 distinct codes,
 later ones as `other`), the newest connect's candidate types on each side (`host`,
 `srflx`, `prflx`, `relay`, any other as `other`; the client's counted as they go out, so
-no `relay` when a direct path answered; the device's as they arrive, also those ICE then
+no `relay` when a direct path was up in time; the device's as they arrive, also those ICE then
 rejects), whether its CALL was accepted with a TURN relay (None
 while no 100 or 200 arrived), its selected pair's types, the time the newest successful
 connect took, and the last error's class and code, how many signaling servers it knows,
@@ -510,6 +510,8 @@ library's own choice: the eufy app always offers its relay, as soon as it is all
   station's own relay address;
 - the first pair the station nominates, direct or relayed, carries the connection to its
   end. The other side is closed, and a relay allocation that is not used is deleted;
+- a relay candidate that cannot be sent (the signaling client is changing servers) ends
+  nothing: the checks through the relay start all the same, and the data call sends it again;
 - without a TURN server in the call, or when it gives no relay address, the host
   candidates are all there is.
 

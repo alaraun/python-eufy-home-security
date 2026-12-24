@@ -607,10 +607,10 @@ class FileCandidates:
         if call.ended:
             return
         self._resends = 0
-        self.send(signaling, call)
         if self._wait is not None and not self._wait.expired():
             due = asyncio.get_running_loop().time() + candidate_resend_delay(1)
             self._wait.reschedule(due)
+        self.send(signaling, call)  # last: one that fails is sent again
 
     def send(self, signaling: InfoSignaling, call: Call) -> None:
         """Send every own candidate the device has not acknowledged."""

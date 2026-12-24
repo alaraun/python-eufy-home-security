@@ -609,6 +609,22 @@ async def test_an_answer_without_sdp_info_is_a_protocol_error() -> None:
     assert signaling.hangups == 1
 
 
+async def test_a_gather_that_fails_in_the_system_hangs_up_and_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+
+    async def failing(**_kw: Any) -> list[str]:
+        raise OSError("no interfaces")
+
+    monkeypatch.setattr(client, "gather", failing)
+    with pytest.raises(OSError, match="no interfaces"):
+        await open_call(signaling, client)
+    assert signaling.hangups == 1
+    assert client.closed
+
+
 async def test_ice_that_does_not_connect_is_a_timeout() -> None:
     signaling = StubSignaling(offer())
     client, _device = pair(connects=False)

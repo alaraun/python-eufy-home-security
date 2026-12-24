@@ -265,7 +265,7 @@ class IceReport:
 
     outcome: StepOutcome
     local_types: dict[str, int] = field(default_factory=dict)
-    """The client's candidates that went out: no relay when a direct path answered."""
+    """The client's candidates that went out: no relay when a direct path was up in time."""
     remote_types: dict[str, int] = field(default_factory=dict)
     selected: tuple[str, str] | None = None
 

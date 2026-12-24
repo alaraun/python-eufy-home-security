@@ -1326,6 +1326,31 @@ async def test_a_new_candidate_is_sent_again_after_the_first_wait() -> None:
     assert 0 <= due - begin - session_mod.candidate_resend_delay(1) < 0.1
 
 
+async def test_a_new_candidate_whose_first_send_fails_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.01)
+    sent: list[int] = []
+    errors: list[Exception] = [SignalingError("not logged in")]
+
+    def send_info(_call: object, info: dict[str, Any]) -> None:
+        if errors:
+            raise errors.pop()
+        sent.append(info["file_candidate_num"])
+
+    signaling = cast("Any", SimpleNamespace(send_info=send_info))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await asyncio.sleep(0)  # it waits for an event
+    with pytest.raises(SignalingError):
+        exchange.offer(signaling, call, ["candidate:a"])
+    await until(lambda: sent)
+    call.end()
+    await relay
+    assert sent[0] == 0
+
+
 async def test_a_candidate_offered_as_a_resend_falls_due_does_not_break_the_exchange(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

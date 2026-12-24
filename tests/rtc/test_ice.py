@@ -17,7 +17,12 @@ from typing import Any
 
 import pytest
 
-from eufy_home_security.exceptions import CommunicationError, MissingDependencyError, ProtocolError
+from eufy_home_security.exceptions import (
+    CommunicationError,
+    MissingDependencyError,
+    ProtocolError,
+    SignalingError,
+)
 from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc.ice import (
     MAX_REMOTE_CANDIDATES,
@@ -654,16 +659,38 @@ async def test_a_relayed_link_that_loses_consent_ends_as_a_direct_one(
 
 
 @needs_aioice
-async def test_an_error_of_the_taker_ends_the_connect(make_call: Any) -> None:
+@pytest.mark.parametrize("error", [SignalingError("not logged in"), OSError("no route")])
+@pytest.mark.parametrize("path", ["relay", "direct"])
+async def test_a_relay_candidate_that_could_not_be_sent_leaves_both_paths_open(
+    make_call: Any, error: Exception, path: str
+) -> None:
+    """The station learns the relay's address from the client's checks."""
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    lines = await call.gather()
+
+    def failing(_lines: list[str]) -> None:
+        if path == "direct":
+            call.station.deaf_to = {"relay"}
+            call.tell_station(lines)
+        raise error
+
+    hold_relay(call.client, failing)
+    await call.connect([])
+    assert call.client.selected_pair()[0] == {"relay": "relay", "direct": "host"}[path]
+
+
+@needs_aioice
+async def test_any_other_error_of_the_taker_ends_the_connect(make_call: Any) -> None:
     call = await make_call()
     call.station.deaf_to = {"direct"}
     await call.gather()
 
     def failing(_lines: list[str]) -> None:
-        raise ProtocolError("not sent")
+        raise RuntimeError("a fault")
 
     hold_relay(call.client, failing)
-    with pytest.raises(ProtocolError, match="not sent"):
+    with pytest.raises(RuntimeError, match="a fault"):
         await call.connect([])
     assert call.turn.passed_on == 0
 
@@ -1240,3 +1267,62 @@ async def test_the_answers_to_the_connects_own_checks_are_no_consent_answers(aio
     counts = counts_of(client)
     assert (counts.checks_sent, counts.checks_answered) == (2, 1)
     await client.close()
+
+
+@needs_aioice
+async def test_the_losing_sides_checks_end_before_it_closes(
+    racing: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """aioice leaves its consent task behind when it closes beside a running connect."""
+    client, hosts, relay = racing
+    checking: list[bool] = []
+    at_close: list[bool] = []
+
+    async def connect() -> None:
+        checking.append(True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            checking.clear()
+
+    close = relay.close
+
+    async def closing() -> None:
+        at_close.append(bool(checking))
+        await close()
+
+    monkeypatch.setattr(relay, "connect", connect)
+    monkeypatch.setattr(relay, "close", closing)
+    connecting = await released(client)
+    assert checking
+    hosts.ends.set_result(None)
+    await connecting
+    await until(lambda: at_close)
+    assert at_close == [False]
+
+
+@needs_aioice
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failing_closes_of_both_sides_are_raised_once_and_all_read(
+    aioice: Any, loop_errors: list[dict[str, Any]], cancelled: bool
+) -> None:
+    class Failing(_ScriptedConnection):
+        async def close(self) -> None:
+            await asyncio.sleep(0.01)
+            raise OSError("not closed")
+
+    client = IceTransport()
+    hosts: Any = Failing(candidate(aioice, "192.0.2.1", 7000))
+    relay: Any = Failing(candidate(aioice, "203.0.113.9", 1, "relay"))
+    client._connection, client._relay = hosts, relay
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    if cancelled:
+        closing.cancel()
+    await asyncio.wait({closing})
+    assert closing.cancelled() is cancelled
+    if not cancelled:
+        assert isinstance(closing.exception(), OSError)
+    await asyncio.sleep(0.03)
+    del client, closing
+    await settled(loop_errors)
