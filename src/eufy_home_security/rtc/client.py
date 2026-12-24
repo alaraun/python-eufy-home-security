@@ -20,9 +20,10 @@
    (its socket closes, nothing is sent), as the eufy app ends one.
 
 A LOGIN without an answer is sent again after 11-20 s, then at three times the previous
-wait, up to 270 s. A packet with the re-discover flag starts DISCOVER and a re-login. A
-CALL without an answer is sent again, plain, over TCP (5061 or 15061) to wake the device.
-Datagrams from any address but the signaling host and the login server are dropped.
+wait, up to 270 s. A packet with the re-discover flag starts DISCOVER and a re-login, once
+while a call is open. A CALL without an answer is sent again, plain, over TCP (5061 or
+15061) to wake the device. Datagrams from any address but the signaling host and the login
+server are dropped.
 
 A socket error on any of the client's sockets is reported once through ``on_lost``; the
 session (:mod:`.session`) reconnects. See ``docs/protocol/rtc-signaling.md`` § Client.
@@ -125,7 +126,8 @@ class Call:
     private: bool
     session_key: str = field(default="", repr=False)
     contact_id: str = field(default="", repr=False)
-    """The login the CALL was placed on: its INFOs keep it when the client logs in again."""
+    """The login the CALL was placed on: its INFOs and HANGUP keep it when the client logs in
+    again."""
     rediscovered: bool = False
     """Whether a re-discover flag was answered while the call was open."""
     offer: SdpInfo | None = field(default=None, repr=False)

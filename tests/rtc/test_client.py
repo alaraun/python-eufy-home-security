@@ -534,6 +534,17 @@ async def test_a_server_that_asks_again_is_answered_once_the_first_call_ended(
     assert [await ask(fake, client) for _ in range(2)] == [3, 3]
 
 
+async def test_a_flag_answered_for_two_calls_is_not_answered_again_for_the_second(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    fake.call_reply = "trying"
+    first, _second = [await client.call(CallKind.PRIV1, sdp_info=INFO) for _ in range(2)]
+    assert await ask(fake, client) == 2
+    client.hangup(first)
+    assert await ask(fake, client) == 2
+
+
 async def test_a_server_that_asks_again_during_a_rediscover_starts_no_second_one(
     fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
