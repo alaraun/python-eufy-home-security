@@ -25,6 +25,7 @@ from eufy_home_security.exceptions import (
     CommunicationError,
     DeviceTimeoutError,
     ProtocolError,
+    SignalingError,
     UnsupportedError,
 )
 from eufy_home_security.p2p.media import VideoCodec
@@ -32,8 +33,9 @@ from eufy_home_security.p2p.session import CommandIdentity
 from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import live_call as live_call_mod
-from eufy_home_security.rtc.client import SignalingClient
-from eufy_home_security.rtc.codec import BodyType, MessageType
+from eufy_home_security.rtc import servers as servers_mod
+from eufy_home_security.rtc.client import CallEvent, SignalingClient
+from eufy_home_security.rtc.codec import BodyType, Header, MessageType
 from eufy_home_security.rtc.command import CommandCipher, is_sealed
 from eufy_home_security.rtc.ice import IceAgent
 from eufy_home_security.rtc.live_call import (
@@ -53,6 +55,7 @@ from eufy_home_security.rtc.rtcp_channel import APP_NAME, FrameType
 from eufy_home_security.rtc.rtcp_channel import decode_frame as decode_cc
 from eufy_home_security.rtc.rtcp_channel import encode_frame as encode_cc
 from eufy_home_security.rtc.sdp import SdpInfo
+from eufy_home_security.rtc.signaling import CallEventKind
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
 from eufy_home_security.testing.rtc_media import (
@@ -1537,7 +1540,7 @@ async def test_a_data_call_nothing_holds_once_it_is_up_is_hung_up(
     opener._client = client
     opener._data_users = 1 if closed else 0
     with pytest.raises(CommunicationError, match="closed while the data call opened"):
-        await opener._data_call(client, True)
+        await opener._data_call(client, True, lambda: 1)
     assert hung_up == [True]
     assert opener._data is None
 
@@ -1545,8 +1548,9 @@ async def test_a_data_call_nothing_holds_once_it_is_up_is_hung_up(
 async def test_a_stale_caller_leaves_the_current_clients_data_call_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An open that waited for the data call while its client was replaced fails, and
-    the data call streaming on the current client stays up."""
+    """An open that waited for the data call while its client was replaced gets the error
+    that starts it again on the current one, and the data call streaming on the current
+    client stays up."""
     opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
     stale, current = cast("SignalingClient", object()), cast("SignalingClient", object())
     hung_up: list[bool] = []
@@ -1564,8 +1568,8 @@ async def test_a_stale_caller_leaves_the_current_clients_data_call_up(
     monkeypatch.setattr(live_call_mod, "open_data_call", placing)
     up = Up()
     opener._client, opener._data, opener._data_users = current, cast("Any", up), 2
-    with pytest.raises(CommunicationError, match="signaling client is gone"):
-        await opener._data_call(stale, True)
+    with pytest.raises(SignalingError, match="signaling client is gone"):
+        await opener._data_call(stale, True, lambda: 1)
     assert hung_up == []
     assert opener._data is up
 
@@ -1610,3 +1614,281 @@ async def test_the_fake_device_sends_the_trailer_form_asked_for(timed: bool) -> 
         await device.close()
     stats = stream.receive_stats
     assert (stats.trailers_timed > 0, stats.trailers_plain > 0) == (timed, not timed)
+
+
+# ── a live CALL without the station's answer ─────────────────────────────────
+
+
+async def test_a_lost_live_call_opens_on_a_copy(station: FakeRtcServer, quick_copies: None) -> None:
+    station.lose_calls = 2
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_live(opener)
+            assert (await anext(stream)).is_keyframe
+            await stream.aclose()
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == 1
+    assert len(sent(station, MessageType.CALL)) >= 3
+
+
+async def test_a_live_call_the_station_ignores_is_placed_anew_after_the_shorter_window(
+    station: FakeRtcServer, quick_copies: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Somebody waits for every live open, so its window is the shorter one."""
+    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 0.2, raising=False)
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_live(opener)
+            assert (await anext(stream)).is_keyframe
+            logins = len(sent(station, MessageType.LOGIN))
+            assert len(station.open_call_ports()) == 1
+            await stream.aclose()
+    finally:
+        await opener.close()
+    first, second = station.placed_calls()
+    assert 0.18 <= second.at - first.at < 0.5
+    assert logins == 2  # the sign-in's two requests
+    assert station.call_kinds() == [6, 6]
+
+
+# ── an open whose signaling client changes under it ──────────────────────────
+
+
+async def placed(fake: FakeRtcServer, count: int) -> None:
+    async with asyncio.timeout(5):
+        while len(fake.placed_calls()) < count:
+            await asyncio.sleep(0.01)
+
+
+async def drop_client(opener: RtcLiveOpener) -> None:
+    """Close the opener's client, as an open that replaces it does."""
+    client = current(opener)
+    assert client is not None
+    opener._client, opener._users = None, 0
+    await client.close()
+
+
+async def test_an_open_whose_client_another_open_replaced_opens_on_the_new_one(
+    station: FakeRtcServer,
+) -> None:
+    """The client is lost while one open waits for the station; the next open closes it and
+    signs a new one in. The waiting open places its CALL there at once."""
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            await placed(station, 1)
+            opener._signaling_lost(ConnectionError("dropped"))
+            other = await opener._acquire()  # the next open's sign-in
+            stream = await waiting
+            assert opener._streams[stream] is other is current(opener)
+            assert opener._users == 2
+            opener._release(other)
+            await stream.aclose()
+            assert current(opener) is None
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == 2
+
+
+async def test_an_open_changes_its_client_once(station: FakeRtcServer) -> None:
+    station.ignore_calls = 2
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            for count in (1, 2):
+                await placed(station, count)
+                await drop_client(opener)
+            with pytest.raises(SignalingError, match="ended before"):
+                await waiting
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == 2
+
+
+@pytest.mark.parametrize("left", [0.0, 0.3], ids=["none-left", "some-left"])
+async def test_a_changed_client_gives_the_open_no_new_answer_time(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch, left: float
+) -> None:
+    """The CALLs on both clients and the login between them share the first one's bound."""
+    monkeypatch.setattr(live_call_mod, "ANSWER_TIMEOUT", 0.3 + left, raising=False)
+    station.ignore_calls = 9
+    opener = fake_opener(station)
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            await placed(station, 1)
+            began = loop.time()
+            await asyncio.sleep(0.2)
+            async with opener._lock:  # another open's login, up to 0.4 s after the CALL
+                await drop_client(opener)
+                await asyncio.sleep(0.2)
+            with pytest.raises(DeviceTimeoutError):
+                await waiting
+            assert loop.time() - began < 0.4 + left + 0.1
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == (2 if left else 1)
+
+
+async def test_an_open_whose_new_call_falls_into_a_relogin_waits_for_the_login(
+    station: FakeRtcServer, quick_copies: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One camera waits for the station; another one's CALL is refused with 480 and its next
+    open logs the client in again. The first one's window ends meanwhile: its new CALL goes
+    out after that login, on the same client."""
+    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 0.4)
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    login = station._login
+
+    def later(*args: Any) -> None:
+        asyncio.get_running_loop().call_later(0.3, login, *args)
+
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            await placed(station, 1)
+            client = current(opener)
+            await refuse(opener, station, "unavailable", 480)
+            monkeypatch.setattr(station, "_login", later)
+            other = await opener._acquire()  # the refused one's next open
+            stream = await waiting
+            assert other is client is current(opener)
+            opener._release(other)
+            await stream.aclose()
+    finally:
+        await opener.close()
+    calls, logins = station.placed_calls(), station.of_type(MessageType.LOGIN)
+    assert len(calls) == 3
+    assert calls[1].at < logins[-1].at < calls[2].at
+    assert len(sent(station, MessageType.LOGIN)) == 4  # the sign-in and one re-login
+
+
+async def test_a_call_that_ends_on_an_unchanged_client_ends_its_open(
+    station: FakeRtcServer,
+) -> None:
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            await placed(station, 1)
+            client = current(opener)
+            assert client is not None
+            client.hangup(client.calls[0])
+            with pytest.raises(SignalingError, match="ended before"):
+                await waiting
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == 1
+
+
+async def test_a_refusal_is_not_repeated_on_another_client(station: FakeRtcServer) -> None:
+    """An error code that arrived before the client was replaced is the open's error."""
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            await placed(station, 1)
+            client = current(opener)
+            assert client is not None
+            header = Header(message_type=MessageType.CALL, packet_id=1, serial="", code=486)
+            client.calls[0].push(CallEvent(CallEventKind.REFUSED, header, {}))
+            opener._client, opener._users = None, 0
+            with pytest.raises(CallRefusedError):
+                await waiting
+            await client.close()
+    finally:
+        await opener.close()
+    assert len(station.placed_calls()) == 1
+
+
+async def open_with_data_call(opener: RtcLiveOpener) -> Any:
+    """An open whose stop rides the station's data call, which it places first."""
+    stop = dataclasses.replace(STOP, route=RtcCommandRoute.DATA_CALL)
+    return await opener.open(
+        channel=3, open_command=lambda _msg_id: OPEN, stop_command=stop, encrypted=True
+    )
+
+
+async def test_an_open_that_starts_again_holds_the_client_and_the_data_call_once(
+    station: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first start's hold on the client that is logged in again and on the data call is
+    given back: both close with the last stream."""
+    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 0.4)
+    station.data_device = device
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+    login = station._login
+
+    def later(*args: Any) -> None:
+        asyncio.get_running_loop().call_later(0.3, login, *args)
+
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_with_data_call(opener))
+            await placed(station, 1)
+            await refuse(opener, station, "unavailable", 480)
+            monkeypatch.setattr(station, "_login", later)
+            other = await opener._acquire()  # the refused one's next open
+            stream = await waiting
+            assert (opener._users, opener._data_users) == (2, 1)
+            opener._release(other)
+            await stream.aclose()
+            assert (current(opener), opener._users, opener._data_users) == (None, 0, 0)
+            assert opener._data is None
+    finally:
+        await opener.close()
+
+
+async def test_the_data_call_of_an_open_that_starts_again_gets_no_new_answer_time(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(live_call_mod, "ANSWER_TIMEOUT", 0.6)
+    station.ignore_calls = 9
+    opener = fake_opener(station)
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_with_data_call(opener))
+            await placed(station, 1)
+            began = loop.time()
+            await asyncio.sleep(0.3)
+            await drop_client(opener)
+            with pytest.raises(DeviceTimeoutError):
+                await waiting
+            assert loop.time() - began < 0.8
+    finally:
+        await opener.close()
+    assert station.call_kinds() == [5, 5]
+
+
+async def test_a_login_that_times_out_by_itself_keeps_its_error_on_the_second_start(
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    station.ignore_calls = 1
+    opener = fake_opener(station)
+
+    async def unanswered() -> Any:
+        raise DeviceTimeoutError("no RTC signaling answer to LOGIN")
+
+    try:
+        async with asyncio.timeout(5):
+            waiting = asyncio.create_task(open_live(opener))
+            await placed(station, 1)
+            monkeypatch.setattr(opener, "_login", unanswered)
+            await drop_client(opener)
+            with pytest.raises(DeviceTimeoutError, match="answer to LOGIN"):
+                await waiting
+    finally:
+        await opener.close()

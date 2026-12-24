@@ -403,8 +403,8 @@ async def test_a_station_hang_up_ends_the_call() -> None:
             call, signaling = await data_call(device)
             assert call.usable
             assert signaling.call_obj is not None
-            signaling.call_obj.ended = True
             signaling.call_obj.push(event(CallEventKind.HANGUP, {}))
+            signaling.call_obj.end()
             await asyncio.wait({call.relay})
             assert not usable(call)
             with pytest.raises(CommunicationError):

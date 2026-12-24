@@ -27,10 +27,14 @@ socket fails while the data channel is up, the session waits 1 s, closes everyth
 waits 0.5 s and signs in again, as the eufy app does. A failed sign-in, a signaling
 socket error during a connect, a station that picks QUIC and an unreadable answer wait
 1.5 s for their first three failures, then twice the previous wait, at most 64 s (the
-library's back-off). :meth:`RtcSession.close` stops it. A station's
+library's back-off). A station that stays silent behind the server's 100 on three
+connects in a row is called again after a pause that grows to 64 s
+(:func:`silence_delay`). :meth:`RtcSession.close` stops it. A station's
 :class:`~.link.RtcLink` runs one. When the data CALL's server sends no 100 in time, the
 session fails over to another signaling server it learnt or sends DISCOVER again
-(:mod:`.servers`). See ``docs/protocol/rtc-signaling.md`` § Session.
+(:mod:`.servers`); a CALL the station leaves unanswered is sent again and then placed
+anew (:meth:`~.failover.CallFailover.call`). See ``docs/protocol/rtc-signaling.md`` §
+Session.
 """
 
 from __future__ import annotations
@@ -63,7 +67,7 @@ from .codec import CallKind, Header, ResponseCode
 from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
 from .data_channel import KcpDataChannel
-from .failover import CallFailover, FailoverSignaling
+from .failover import CallFailover, FailoverSignaling, notable_answers
 from .failover import ConnectStep as ConnectStep  # noqa: PLC0414 - this module's API
 from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
 from .media import TurnServer
@@ -86,7 +90,7 @@ ICE_TIMEOUT: Final = 20.0
 #: retries together; it covers a slow but working connect with a margin (a library
 #: bound). The cleanup after it runs outside it.
 START_TIMEOUT: Final = 180.0
-#: How long the CALL waits for the device's answer.
+#: How long a connect waits for the device's answer, every CALL it places together.
 ANSWER_TIMEOUT: Final = 60.0
 #: After the signaling socket failed: wait, close everything, wait, sign in again (the eufy
 #: app's schedule).
@@ -100,6 +104,9 @@ RESTART_DELAY: Final = 2 * CHECK_TICK
 #: :data:`REINIT_DELAY`; later ones double the wait up to :data:`RECONNECT_MAX`.
 RECONNECT_STEADY_FAILURES: Final = 3
 RECONNECT_MAX: Final = 64.0
+#: Connects in a row a station stays silent on (:attr:`AttemptEnd.STATION_SILENT`) before the
+#: session pauses ahead of the next one (:func:`silence_delay`; the library's choice).
+SILENT_CONNECTS: Final = 3
 #: Candidate re-sends per call; the device acknowledges within the first few.
 CANDIDATE_RESENDS: Final = 50
 #: Device candidate numbers taken per connection; more are acknowledged and dropped.
@@ -233,10 +240,15 @@ class RtcAttempt:
 
     answers: tuple[tuple[int, int], ...] = ()
     """The answers to its newest CALL in order, as ``(code, milliseconds after the CALL)``; at
-    most :data:`MAX_ATTEMPT_ANSWERS`."""
+    most :data:`MAX_ATTEMPT_ANSWERS`, without the repeated 100s
+    (:func:`~.failover.notable_answers`)."""
     trying_first: bool = False
     """Whether the first answer was the signaling server's 100."""
     end: AttemptEnd = AttemptEnd.CONNECTING
+    calls: int = 0
+    """How many CALLs it placed: a new one replaces a CALL left unanswered."""
+    copies: int = 0
+    """How often those CALLs were sent again unchanged."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -306,6 +318,23 @@ def reconnect_delay(failures: int) -> float:
     """The wait before the next connect after ``failures`` failed ones in a row."""
     doublings = max(0, failures - RECONNECT_STEADY_FAILURES)
     return min((LOSS_DELAY + REINIT_DELAY) * 2.0**doublings, RECONNECT_MAX)
+
+
+def silent_connects(silent: int, end: AttemptEnd) -> int:
+    """The connects in a row the station stayed silent on, ``silent`` before one that ended
+    as ``end``. A connect without a 100 or that failed at the signaling says nothing about the
+    station and leaves the count; any answer about it (an error code, the server's 480 too, a
+    hang-up or the 200) ends it."""
+    if end is AttemptEnd.STATION_SILENT:
+        return silent + 1
+    return silent if end in (AttemptEnd.NO_ANSWER, AttemptEnd.SIGNALING_FAILED) else 0
+
+
+def silence_delay(silent: int) -> float:
+    """The wait after the ``silent``-th connect in a row the station stayed silent on:
+    :data:`RESTART_DELAY`, from :data:`SILENT_CONNECTS` on a pause that doubles from 3 s to
+    :data:`RECONNECT_MAX`."""
+    return RESTART_DELAY if silent < SILENT_CONNECTS else reconnect_delay(silent + 1)
 
 
 def candidate_resend_delay(count: int) -> float:
@@ -524,8 +553,8 @@ class FileCandidates:
         self, signaling: InfoSignaling, call: Call, ice: IceAgent, log_name: str
     ) -> None:
         """Feed the device's candidates to ICE (acknowledging each) and re-send the
-        client's own until acknowledged; returns once the call ended (a hang-up or an
-        error code)."""
+        client's own until acknowledged; returns once the call ended (a hang-up, an error
+        code or its local end)."""
         resends = 0
         while not call.ended:
             pending = len(self.acked) < len(self.lines)  # acked: own numbers only
@@ -536,13 +565,13 @@ class FileCandidates:
             )
             try:
                 async with asyncio.timeout(wait):
-                    event = await call.events.get()
+                    event = await call.next_event()
             except TimeoutError:
                 resends += 1
                 with contextlib.suppress(SignalingError, OSError):
                     self.send(signaling, call)
                 continue
-            if event.kind is not CallEventKind.INFO:
+            if event is None or event.kind is not CallEventKind.INFO:
                 continue
             if event.header.is_response:
                 self.take_response(event.header, event.payload)
@@ -608,8 +637,8 @@ class DataCallParts:
     """What the steps of a data call set up, each part kept as its step runs, so a
     failure closes what exists."""
 
-    call: Call | None = None
-    """The newest CALL placed."""
+    calls: list[Call] = field(default_factory=list)
+    """Every CALL placed, oldest first."""
     sent: float | None = None
     """When the newest CALL went out (the loop's clock)."""
     answer: CallAnswer | None = None
@@ -617,6 +646,11 @@ class DataCallParts:
     channel: KcpDataChannel | None = None
     exchange: FileCandidates = field(default_factory=FileCandidates)
     pair: tuple[str, str] | None = None
+
+    @property
+    def call(self) -> Call | None:
+        """The newest CALL placed."""
+        return self.calls[-1] if self.calls else None
 
 
 def _no_step(_step: ConnectStep, _call: Call | None) -> None:
@@ -667,7 +701,7 @@ async def connect_data_call(
     deadline = loop.time() + (ANSWER_TIMEOUT if answer_timeout is None else answer_timeout)
 
     def placed(call: Call) -> None:
-        parts.call = call
+        parts.calls.append(call)
         parts.sent = loop.time()
 
     call = await failover.call(
@@ -725,9 +759,15 @@ class _Attempt(DataCallParts):
 
     def record(self) -> RtcAttempt:
         """The attempt as the stats keep it."""
-        answers = tuple(self.call.answers[:MAX_ATTEMPT_ANSWERS]) if self.call is not None else ()
-        trying = bool(answers) and answers[0][0] == ResponseCode.TRYING
-        return RtcAttempt(answers=answers, trying_first=trying, end=self.end)
+        call = self.call
+        answers = notable_answers(call.answers, MAX_ATTEMPT_ANSWERS) if call is not None else ()
+        return RtcAttempt(
+            answers=answers,
+            trying_first=bool(answers) and answers[0][0] == ResponseCode.TRYING,
+            end=self.end,
+            calls=len(self.calls),
+            copies=sum(placed.copies for placed in self.calls),
+        )
 
     def lose(self, exc: Exception) -> None:
         if not self.lost.done():
@@ -853,7 +893,7 @@ class RtcSession:
         codes = self._codes.copy()
         attempts = self._ended.copy()
         if newest is not None and not newest.counted:
-            _count_codes(codes, newest.call)
+            _count_codes(codes, newest.calls)
             attempts.append(newest.record())
         error, code = error_fields(self._last_error) if self._last_error else (None, None)
         call = newest.call if newest is not None else None
@@ -979,7 +1019,7 @@ class RtcSession:
             await _drop_client(login)
 
     async def _connections(self, first: asyncio.Future[None], login: _Login) -> None:
-        failures = 0
+        failures = silent = 0
         while True:
             try:
                 attempt = await self._connect_once(login, keep=first.done())
@@ -989,14 +1029,18 @@ class RtcSession:
                     first.set_exception(exc)
                     return
                 self._failed("reconnect", exc)
+                end = self._newest.end if self._newest is not None else AttemptEnd.CONNECTING
+                silent = silent_connects(silent, end)
                 plan = restart_plan(exc, login_kept=login.client is not None)
                 if plan is Restart.BACKOFF:
                     failures += 1
                     await asyncio.sleep(reconnect_delay(failures))
-                    continue
-                await self._restart(login, plan, exc, self._newest)
+                elif end is AttemptEnd.STATION_SILENT and silent >= SILENT_CONNECTS:
+                    await self._pause(silent)
+                else:
+                    await self._restart(login, plan, exc, self._newest)
                 continue
-            failures = 0
+            failures = silent = 0
             self._attempt = attempt
             self._link_generation += 1
             if not first.done():
@@ -1018,6 +1062,18 @@ class RtcSession:
                 await asyncio.sleep(REINIT_DELAY)
             else:
                 await self._restart(login, Restart.CALL, cause, attempt)
+
+    async def _pause(self, silent: int) -> None:
+        """Wait before the next CALL to a station silent on ``silent`` connects in a row. The
+        login stays and pings; one that is lost meanwhile is replaced by the next connect."""
+        delay = silence_delay(silent)
+        _LOGGER.debug(
+            "%s: RTC station silent on %d connects in a row, calling again in %g s",
+            self._log_name,
+            silent,
+            delay,
+        )
+        await asyncio.sleep(delay)
 
     async def _restart(
         self, login: _Login, plan: Restart, exc: BaseException, attempt: _Attempt | None
@@ -1159,7 +1215,7 @@ class RtcSession:
 
         async def relay(exchange: Coroutine[Any, Any, None]) -> None:
             await exchange
-            # A hang-up or an error code ends the call (``call.ended``).
+            # The station's hang-up or 480; a local end comes after this task's cancel.
             attempt.lose(SignalingError("the station ended the RTC data call"))
 
         _call, _answer, channel = await connect_data_call(
@@ -1208,7 +1264,7 @@ class RtcSession:
             login.current = None
         if not attempt.counted:
             attempt.counted = True
-            _count_codes(self._codes, attempt.call)
+            _count_codes(self._codes, attempt.calls)
             if attempt.end is AttemptEnd.UP:  # nothing was lost: the session closes
                 attempt.end = AttemptEnd.CLOSED
             self._ended.append(attempt.record())
@@ -1253,9 +1309,10 @@ def _accepted(call: Call) -> bool:
     return any(code in (ResponseCode.TRYING, ResponseCode.OK) for code in call.codes)
 
 
-def _count_codes(codes: Counter[str], call: Call | None) -> None:
-    """Add ``call``'s answer codes to ``codes``; past :data:`MAX_ANSWER_CODES` distinct
-    codes, a new one counts as ``other``."""
-    for code in call.codes if call is not None else ():
-        key = str(code)
-        codes[key if key in codes or len(codes) < MAX_ANSWER_CODES else "other"] += 1
+def _count_codes(codes: Counter[str], calls: Sequence[Call]) -> None:
+    """Add the answer codes of ``calls`` to ``codes``; past :data:`MAX_ANSWER_CODES`
+    distinct codes, a new one counts as ``other``."""
+    for call in calls:
+        for code in call.codes:
+            key = str(code)
+            codes[key if key in codes or len(codes) < MAX_ANSWER_CODES else "other"] += 1

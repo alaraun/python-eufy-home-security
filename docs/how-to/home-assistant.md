@@ -5146,9 +5146,11 @@ record (None on a P2P station): connects begun and made, the steps the newest on
 (`discover`, `login`, `call`, `answer`, `ice`, `data_channel`), the data CALL's answer
 codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first 64 answers of
 each CALL, at most 16 distinct codes, later ones as `"other"`), the newest 10 connects
-(`last_attempts`: each one's answers as `[code, ms after the CALL]`, `trying_first` and one
-word for its `end`, which tells a refusal by the signaling server, one by the station and
-silence apart: [rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
+(`last_attempts`: each one's answers as `[code, ms after the CALL]`, `trying_first`, how
+many CALLs it placed (`calls`: a second one replaces one left unanswered), how often they
+were sent again (`copies`) and one word for its `end`, which tells a refusal by the
+signaling server, one by the station and silence apart:
+[rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
 candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
 `relay`, any other as `other`), whether the call was accepted with a TURN relay (None
 while no answer accepted it), the time to connect, the last error's class and code and
@@ -5163,3 +5165,20 @@ carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names only; the
 stay when a later CALL gets no answer) and `commands_returned_unopened`
 (acknowledgements that were a sealed command as it was sent: no station acted on it); no
 address, serial, contact id or key. Dump it as it is.
+
+A HomeBase 3 was seen to leave a call unanswered now and then, and to answer it when it was
+sent again. The library sends the call again, as the eufy app does, and places a new one
+after 20 s without an answer (10 s for a live view, a library choice). A connect or a live
+view can take that much longer; the library's own bounds do not change, and the integration
+has nothing to repeat. A station that needs longer than that to answer every call does not
+connect: `DeviceTimeoutError` ([rtc-signaling.md § Unanswered
+CALL](../protocol/rtc-signaling.md#unanswered-call)).
+
+A held session whose station stays silent on three connects in a row (`last_attempts` ends
+with three or more `station_silent`) pauses before each further one: 3 s, then twice as
+long each time, at most 64 s. The pause is the library's own choice. The WebRTC
+session notices a station that comes back up to 64 s later; the station session follows
+with the supervisor's next connect. A command waits for the connection for at most 60 s,
+then raises `StationUnreachableError`, so one given shortly before a long pause or in its
+first seconds can fail although the station is back. The debug log names each pause
+(`RTC station silent on 3 connects in a row, calling again in 3 s`).

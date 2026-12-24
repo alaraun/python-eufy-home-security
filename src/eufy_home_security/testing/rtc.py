@@ -29,9 +29,11 @@ client's own from its CALL, or the answer's ``crypto_key``.
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
 ``declined`` (100, then 480), ``hangup``, ``silent``) and ``kind_replies`` (the same per
 CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a
-sleeping device), ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
-``saddrs`` (the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake
-on another loopback address and the first one's ports to serve one), ``ice_connects`` False,
+sleeping device), ``lose_calls`` and ``ignore_calls`` (CALLs that get the server's 100 and
+never the station's 200), ``refuse_login``, ``drop_logins``, ``drop_discovers``,
+``answer_repeats``, ``saddrs`` (the DISCOVER answer's backup servers;
+:meth:`~FakeRtcServer.start` a second fake on another loopback address and the first one's
+ports to serve one), ``ice_connects`` False,
 ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
 (messages the station sends once its data channel is up, behind the older link header with
 ``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
@@ -326,6 +328,12 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """How far the server's clock is ahead of the host's, in seconds. A LOGIN's 401 carries
     the server's own time as its packet id, as eufy's does; every other answer repeats the
     request's."""
+    lose_calls: int = 0
+    """How many CALL packets still get lost between the server and the station: each gets the
+    server's 100 and nothing from the station. A copy counts like any other packet."""
+    ignore_calls: int = 0
+    """How many CALLs, from the first on, the station never answers, whatever their copies:
+    each packet gets the server's 100 only."""
 
     def __post_init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
@@ -338,6 +346,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._tasks: set[asyncio.Task[None]] = set()
         self._pipes: list[PipeIce] = []
         self._calls: list[tuple[CallBody, Header, tuple[str, int]]] = []
+        self._trickled: set[int] = set()
+        """The CALLs the station sends its candidate for, by request id."""
         self._message_to: set[tuple[str, int]] = set()
         self._call_sub_ids: dict[str, int] = {}
         self._counter = 0
@@ -458,13 +468,18 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     def of_type(self, message_type: int) -> list[Received]:
         return [r for r in self.received if r.header.message_type == message_type]
 
+    def placed_calls(self) -> list[Received]:
+        """The first packet of every CALL received, in order; its copies (the same packet
+        again) are left out."""
+        first: dict[int, Received] = {}
+        for item in self.of_type(MessageType.CALL):
+            if not item.header.is_response:
+                first.setdefault(item.header.request_id, item)
+        return list(first.values())
+
     def call_kinds(self) -> list[int]:
-        """The kind of every CALL request received, in order (-1: unreadable)."""
-        return [
-            _call_kind(r.payload)
-            for r in self.of_type(MessageType.CALL)
-            if not r.header.is_response
-        ]
+        """The kind of every CALL received, copies left out, in order (-1: unreadable)."""
+        return [_call_kind(r.payload) for r in self.placed_calls()]
 
     def open_call_ports(self) -> list[int]:
         """The client ports of the private CALLs received over UDP whose socket is still
@@ -678,6 +693,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying)
             ).encode(),
         )
+        if self._lost(header):
+            return
         if script == "declined":
             reply(header.response(480), call.without_attachment().encode())
             return
@@ -713,8 +730,18 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                     call.channel, call.uuid, CONTACT, self._seal(header.packet_id, answer)
                 ).encode(),
             )
-        if item.via == "udp":
+        if item.via == "udp" and header.request_id not in self._trickled:
+            self._trickled.add(header.request_id)
             self._spawn(self._trickle(call, item.addr))
+
+    def _lost(self, header: Header) -> bool:
+        """Whether a CALL packet does not get the station's answer (:attr:`lose_calls`,
+        :attr:`ignore_calls`)."""
+        if self.lose_calls > 0:
+            self.lose_calls -= 1
+            return True
+        ignored = self.placed_calls()[: self.ignore_calls]
+        return any(item.header.request_id == header.request_id for item in ignored)
 
     async def _trickle(self, call: CallBody, addr: tuple[str, int]) -> None:
         """Send the device's candidate until the client acknowledges it."""

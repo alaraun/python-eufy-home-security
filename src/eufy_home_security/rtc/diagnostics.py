@@ -972,7 +972,10 @@ async def _probe_kind(run: _Run, client: SignalingClient, kind: CallKind) -> Pro
     try:
         async with asyncio.timeout(PROBE_TIMEOUT):
             while True:
-                event = await call.events.get()
+                event = await call.next_event()
+                if event is None:  # the client closed under the probe
+                    status = StepStatus.FAILED
+                    break
                 if event.kind is CallEventKind.HANGUP:
                     hung_up = True
                     break

@@ -83,7 +83,7 @@ class StubSignaling:
         self.infos.append(payload)
 
     def hangup(self, call: Call) -> None:
-        call.ended = True
+        call.end()
         self.hangups += 1
 
     discovered: tuple[str, ...] = ()
@@ -469,12 +469,26 @@ async def test_device_candidates_reach_ice_and_a_hang_up_ends_the_stream() -> No
             line = f"a=candidate:{n} 1 udp 1 10.0.0.9 {n + 1} typ host"
             signaling.call_obj.push(event(CallEventKind.INFO, {"candidate": line}))
         signaling.call_obj.push(event(CallEventKind.INFO, {"other": 1}))
-        signaling.call_obj.ended = True
         signaling.call_obj.push(event(CallEventKind.HANGUP, {}))
+        signaling.call_obj.end()
         with pytest.raises(CommunicationError, match="RTC media connection"):
             await anext(live)
     assert len(client.remote_candidates) == MAX_DEVICE_CANDIDATES
     assert client.remote_candidates[0] == "a=candidate:0 1 udp 1 10.0.0.9 1 typ host"
+
+
+async def test_a_stream_goes_on_when_its_signaling_ends_the_call_locally() -> None:
+    """Another open replaced the signaling client: the media does not need it."""
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        assert signaling.call_obj is not None
+        signaling.call_obj.end()
+        await asyncio.wait({call.relay})
+        assert not client.closed
+        await call.close()
+    assert client.closed
 
 
 async def test_the_stations_200_that_repeats_a_candidate_never_reaches_ice() -> None:
@@ -585,3 +599,16 @@ async def test_a_cancel_while_a_failed_call_is_cleaned_up_reaches_the_caller() -
     await asyncio.wait({opening})
     assert opening.cancelled()
     assert (signaling.hangups, client.closed) == (1, True)
+
+
+async def test_a_480_after_the_answer_closes_the_media() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        assert signaling.call_obj is not None
+        signaling.call_obj.push(event(CallEventKind.REFUSED, {}, 480))
+        signaling.call_obj.end()
+        await asyncio.wait({call.relay})
+        assert client.closed
+        await call.close()

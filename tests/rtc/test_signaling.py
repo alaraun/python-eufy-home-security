@@ -198,3 +198,26 @@ def _header(mtype: MessageType, code: int = 0, *, response: bool = False) -> Hea
 )
 def test_a_call_packet_maps_to_its_event(header: Header, event: CallEventKind) -> None:
     assert signaling.call_event(header) is event
+
+
+def copies(*, spaced: bool) -> list[float]:
+    """The ages a CALL is sent again at, each copy sent on time."""
+    ages = [0.0]
+    while (due := signaling.next_call_copy(ages[-1], spaced=spaced)) is not None:
+        ages.append(due)
+    return ages[1:]
+
+
+def test_a_call_is_sent_again_on_the_apps_schedule() -> None:
+    """Every 0.5 s while it is younger than 2 s, then every second while younger than 15 s."""
+    assert copies(spaced=False) == [0.5, 1.0, 1.5, *(n + 0.5 for n in range(2, 15))]
+
+
+def test_a_call_to_a_wifi_station_is_sent_again_from_4_s_every_2_s() -> None:
+    assert copies(spaced=True) == [4.0, 6.0, 8.0, 10.0, 12.0, 14.0]
+
+
+def test_a_late_copy_is_followed_by_one_interval_and_no_burst() -> None:
+    assert signaling.next_call_copy(3.7, spaced=False) == 4.7
+    assert signaling.next_call_copy(14.2, spaced=False) is None
+    assert signaling.next_call_copy(14.0, spaced=False) is None  # younger than 15 s only

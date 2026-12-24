@@ -5,7 +5,9 @@ any kind (the data call of :class:`~.session.RtcSession`, the live call of
 :class:`~.live_call.RtcLiveOpener`), after signing a new client in
 (:meth:`CallFailover.sign_in`): while the call's server sends no 100 it acts as the
 pool decides (keep waiting, or end the CALL and place it anew on another server or
-after DISCOVER again), and it notes how the call was answered. After a CALL refused with
+after DISCOVER again); a CALL the device has not answered within
+:attr:`~.servers.ServerPool.call_window` it ends and places anew on the same login; and it
+notes how the call was answered. After a CALL refused with
 480 it logs the client in again at the eufy app's pace (:meth:`CallFailover.relogin`). The
 eufy app takes these steps for the data and the media call kinds alike (declared, eufy
 app). See ``docs/protocol/rtc-signaling.md`` § Server failover and § Session.
@@ -16,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any, Final, Protocol, cast
 
@@ -75,11 +77,12 @@ def _no_step(_step: ConnectStep) -> None:
 class CallFailover:
     """One station's signaling servers and the CALL step over them (see module).
 
-    ``host`` is the station's signaling host, which DISCOVER goes to.
+    ``host`` is the station's signaling host, which DISCOVER goes to; ``user_waits`` says
+    whether a user action waits for every CALL placed here (a shorter window).
     """
 
-    def __init__(self, host: str, *, log_name: str) -> None:
-        self.servers = ServerPool()
+    def __init__(self, host: str, *, log_name: str, user_waits: bool = False) -> None:
+        self.servers = ServerPool(user_waits=user_waits)
         self._host = host
         self._log_name = log_name
         self._relogin_at: float | None = None
@@ -138,11 +141,14 @@ class CallFailover:
         on_call: Callable[[Call], None] | None = None,
         on_step: Callable[[ConnectStep], None] = _no_step,
     ) -> Call:
-        """Place the CALL. While its server sends no 100, act as :attr:`servers` decides.
-        Return the call once one is answered or the next decision would fall after
+        """Place the CALL until one is settled (the device's answer, a refusal, a hang-up).
+        While its server sends no 100, act as :attr:`servers` decides; a CALL not settled
+        within :attr:`~.servers.ServerPool.call_window` ends and a new one is placed on the
+        same login and server. Returns the settled call, or the one still open at
         ``deadline`` (the loop's clock); raises :class:`~..exceptions.DeviceTimeoutError`
-        when moving on outlasts it, and what the switch's login raises. ``on_call``
-        receives every CALL placed, ``on_step`` the steps of a move."""
+        when a move or a new CALL outlasts it, and what the switch's login raises.
+        ``on_call`` receives every CALL placed, ``on_step`` the steps after the first
+        CALL."""
         loop = asyncio.get_running_loop()
 
         async def place() -> Call:
@@ -152,40 +158,59 @@ class CallFailover:
             return placed
 
         call = await place()
-        sent = loop.time()
+        sent = asked = loop.time()
         while True:
-            at = self.servers.decide_at(sent)
-            if at >= deadline:
+            given_up = sent + self.servers.call_window
+            decided = self.servers.decide_at(asked)
+            at = min(decided, given_up)
+            if await _set_by(call.answered, min(at, deadline)):
+                note_answer(self.servers, call, loop.time())
+                at = given_up
+                await _set_by(call.settled, min(at, deadline))
+            if call.settled.is_set() or at >= deadline:
                 return call
+            decision = None
+            if at == decided and not call.answered.is_set():
+                decision = self._no_trying(signaling, loop.time())
+                asked = loop.time()
+                if decision is Decision.NONE:
+                    continue
+            else:
+                _LOGGER.debug(
+                    "%s: RTC CALL (kind %d) got no answer from the device within %g s (%s), "
+                    "placing a new one",
+                    self._log_name,
+                    kind,
+                    self.servers.call_window,
+                    _answers_text(call),
+                )
+            with contextlib.suppress(SignalingError, OSError):
+                signaling.hangup(call)
             try:
-                async with asyncio.timeout_at(at):
-                    await call.answered.wait()
-                return call
-            except TimeoutError:
-                pass
-            self.add_discovered(signaling)  # a DISCOVER the server asked for since
-            failed = signaling.server
-            decision = self.servers.no_trying(failed, self._host, loop.time())
-            _LOGGER.debug(
-                "%s: RTC CALL got no 100 (%d in a row): %s, %d of %d servers failed",
-                self._log_name,
-                self.servers.rounds,
-                decision.value,
-                self.servers.failed,
-                len(self.servers),
-            )
-            if decision is not Decision.NONE:
-                with contextlib.suppress(SignalingError, OSError):
-                    signaling.hangup(call)
-                try:
-                    async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(deadline):
+                    if decision is not None:
                         await self._move(signaling, decision, on_step)
-                        call = await place()
-                except TimeoutError as exc:
-                    raise DeviceTimeoutError(
-                        f"the RTC CALL (kind {int(kind)}) got no answer in time"
-                    ) from exc
-            sent = loop.time()
+                    on_step(ConnectStep.CALL)
+                    call = await place()
+            except TimeoutError as exc:
+                raise DeviceTimeoutError(
+                    f"the RTC CALL (kind {int(kind)}) got no answer in time"
+                ) from exc
+            sent = asked = loop.time()
+
+    def _no_trying(self, signaling: FailoverSignaling, now: float) -> Decision:
+        """The decision for a CALL whose server sent no 100 in time."""
+        self.add_discovered(signaling)  # a DISCOVER the server asked for since
+        decision = self.servers.no_trying(signaling.server, self._host, now)
+        _LOGGER.debug(
+            "%s: RTC CALL got no 100 (%d in a row): %s, %d of %d servers failed",
+            self._log_name,
+            self.servers.rounds,
+            decision.value,
+            self.servers.failed,
+            len(self.servers),
+        )
+        return decision
 
     async def _move(
         self,
@@ -200,22 +225,20 @@ class CallFailover:
             address = cast("str", self.servers.next_server)
         on_step(ConnectStep.LOGIN)
         await signaling.switch_server(address)
-        on_step(ConnectStep.CALL)
 
     async def answer(self, call: Call, deadline: float) -> Mapping[str, Any]:
         """The device's answer to ``call`` (:meth:`~.client.Call.wait_answer`, waited
-        until ``deadline`` on the loop's clock); how it was answered is noted and logged at
-        DEBUG either way."""
+        until ``deadline`` on the loop's clock); how it was answered is logged at DEBUG
+        either way."""
         loop = asyncio.get_running_loop()
         try:
             return await call.wait_answer(max(0.0, deadline - loop.time()))
         finally:
-            note_answer(self.servers, call, loop.time())
             _LOGGER.debug(
                 "%s: RTC CALL (kind %d) answered: %s",
                 self._log_name,
                 call.kind,
-                ", ".join(f"{code} after {ms} ms" for code, ms in call.answers) or "nothing",
+                _answers_text(call),
             )
 
     async def relogin[S: FailoverSignaling](
@@ -280,6 +303,36 @@ class CallFailover:
             _LOGGER.debug("%s: RTC re-login after a 480 failed: %r", self._log_name, exc)
 
 
+async def _set_by(event: asyncio.Event, at: float) -> bool:
+    """Whether ``event`` is set, waiting for it until ``at`` (the loop's clock)."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout_at(at):
+            await event.wait()
+    return event.is_set()
+
+
+def notable_answers(answers: Sequence[tuple[int, int]], bound: int) -> tuple[tuple[int, int], ...]:
+    """At most ``bound`` of a CALL's ``answers`` (:attr:`~.client.Call.answers`), in order:
+    the first of each code before any other, and no 100 but the first (each copy of the CALL
+    draws one)."""
+    first: dict[int, int] = {}
+    for index, (code, _) in enumerate(answers):
+        first.setdefault(code, index)
+    repeats = (
+        index
+        for index, (code, _) in enumerate(answers)
+        if code != ResponseCode.TRYING and first[code] != index
+    )
+    return tuple(answers[index] for index in sorted([*first.values(), *repeats][:bound]))
+
+
+def _answers_text(call: Call) -> str:
+    """How ``call`` was answered, and the copies of it when some went out."""
+    answers = notable_answers(call.answers, len(call.answers))
+    text = ", ".join(f"{code} after {ms} ms" for code, ms in answers) or "nothing"
+    return f"{text}, copies of the CALL sent: {call.copies}" if call.copies else text
+
+
 def relogin_due(last: float | None, now: float) -> bool:
     """Whether a re-login may begin at ``now`` when the last began at ``last`` (None:
     never): :data:`RELOGIN_INTERVAL` or more later."""
@@ -301,6 +354,7 @@ __all__ = [
     "CallFailover",
     "ConnectStep",
     "FailoverSignaling",
+    "notable_answers",
     "note_answer",
     "relogin_due",
 ]

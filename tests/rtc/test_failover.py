@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from eufy_home_security.exceptions import DeviceTimeoutError, ProtocolError, SignalingError
+from eufy_home_security.exceptions import (
+    CallRefusedError,
+    DeviceTimeoutError,
+    ProtocolError,
+    SignalingError,
+)
+from eufy_home_security.rtc import client as client_mod
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import servers as servers_mod
-from eufy_home_security.rtc.client import Call
-from eufy_home_security.rtc.codec import CallKind
+from eufy_home_security.rtc import session as session_mod
+from eufy_home_security.rtc.client import Call, CallEvent
+from eufy_home_security.rtc.codec import CallKind, Header, MessageType
 from eufy_home_security.rtc.failover import CallFailover, ConnectStep, note_answer, relogin_due
 from eufy_home_security.rtc.sdp import SdpInfo
+from eufy_home_security.rtc.signaling import CallEventKind
+from tests.virtual_time import run_virtual
 
 FIRST, SECOND = "192.0.2.1", "192.0.2.2"
 
@@ -38,7 +49,8 @@ def test_a_100_shows_the_server_alive_and_a_200_only_restarts_the_wait(
 
 
 class TwoServers:
-    """A signaling client whose first server never answers a CALL; the second answers 100."""
+    """A signaling client whose first server never answers a CALL; the second passes it on to
+    the device, which answers."""
 
     def __init__(self) -> None:
         self.server = FIRST
@@ -54,6 +66,7 @@ class TwoServers:
         if self.server == SECOND:
             call.answers.append((100, 0))
             call.answered.set()
+            call.settled.set()
         return call
 
     def hangup(self, call: Call) -> None:
@@ -309,3 +322,229 @@ async def test_a_bounded_relogin_raises_the_last_resets_failure(
             await failover.relogin(clients[0], renew, resets=resets, on_failed=failed.append)
     assert [n for _, _, n in log] == list(range(resets + 1))  # at once, then each reset
     assert [type(e) for e in failed] == [SignalingError] * resets
+
+
+# ── a CALL the station leaves unanswered ─────────────────────────────────────
+
+
+class DiscoversError(Exception):
+    """The CALL step asked DISCOVER."""
+
+
+class SilentStation(TwoServers):
+    """A server that answers each CALL 100 and a station that answers the CALL numbered
+    ``answers`` (0: none); ``trying`` False leaves the 100 out."""
+
+    def __init__(self, answers: int = 0, *, trying: bool = True) -> None:
+        super().__init__()
+        self.discovered = (FIRST,)
+        self._answers = answers
+        self._trying = trying
+        self.times: list[float] = []
+
+    async def call(
+        self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
+    ) -> Call:
+        self.times.append(asyncio.get_running_loop().time())
+        self.placed.append((self.server, kind, channel, sdp_info))
+        call = Call(kind=kind, channel=channel, uuid="u", sub_id=1, request_id=1, private=True)
+        if self._trying:
+            call.answers.append((100, 0))
+            call.answered.set()
+        if len(self.placed) == self._answers:
+            header = Header(message_type=MessageType.CALL, packet_id=1, serial="", code=200)
+            call.answers.append((200, 0))
+            call.answered.set()
+            call.push(CallEvent(CallEventKind.OFFER, header, {"sdp_info": "x"}))
+        return call
+
+    async def discover(self) -> str:
+        raise DiscoversError
+
+    async def switch_server(self, address: str) -> None:
+        raise AssertionError("no login for a silent station")
+
+
+async def place(
+    signaling: TwoServers, failover: CallFailover, bound: float, **kwargs: Any
+) -> Mapping[str, Any]:
+    info = SdpInfo.generate(content_key="C" * 16, content_iv="V" * 12, data_channel=True)
+    deadline = asyncio.get_running_loop().time() + bound
+    failover.add_discovered(signaling)
+    async with asyncio.timeout(bound + 2):
+        call = await failover.call(
+            signaling, CallKind.PRIV1, channel=0, sdp_info=info, deadline=deadline, **kwargs
+        )
+        return await failover.answer(call, deadline)
+
+
+async def test_a_silent_station_gets_a_new_call_on_the_same_login(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=failover_mod.__name__)
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.1)
+    signaling, failover = SilentStation(answers=3), CallFailover("198.51.100.1", log_name="station")
+    calls: list[Call] = []
+    steps: list[ConnectStep] = []
+    answer = await place(signaling, failover, 2, on_call=calls.append, on_step=steps.append)
+    assert answer == {"sdp_info": "x"}
+    assert len(calls) == 3
+    assert signaling.hung_up == calls[:2]  # each ended before the next one is placed
+    assert steps == [ConnectStep.CALL] * 2
+    assert all(b - a >= 0.09 for a, b in itertools.pairwise(signaling.times))
+    assert (failover.servers.failed, failover.servers.rounds) == (0, 0)
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines[0] == (
+        "station: RTC CALL (kind 5) got no answer from the device within 0.1 s "
+        "(100 after 0 ms), placing a new one"
+    )
+
+
+async def test_new_calls_stay_within_the_answer_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bound counts from the first CALL; a CALL whose window ends past it is waited on
+    up to it, and no other is placed."""
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.2)
+    signaling = SilentStation()
+    began = asyncio.get_running_loop().time()
+    with pytest.raises(DeviceTimeoutError):
+        await place(signaling, CallFailover("198.51.100.1", log_name="station"), 0.5)
+    assert 0.45 <= asyncio.get_running_loop().time() - began < 0.8
+    assert len(signaling.placed) == 3  # at 0, 0.2 and 0.4 s
+    assert len(signaling.hung_up) == 2  # the caller ends the last one
+
+
+async def at_real_scale(
+    *, bound: float = client_mod.ANSWER_TIMEOUT, user_waits: bool = False, trying: bool = True
+) -> tuple[list[float], float, list[ConnectStep], int]:
+    """When a silent station's CALLs went out, when the CALL step failed (seconds after the
+    login), its steps and the decisions taken without a 100, at the production timings."""
+    loop = asyncio.get_running_loop()
+    failover = CallFailover("198.51.100.1", log_name="station", user_waits=user_waits)
+    signaling = SilentStation(trying=trying)
+    steps: list[ConnectStep] = []
+    began = loop.time()
+    failover.servers.logged_in(FIRST, began)
+    info = SdpInfo.generate(content_key="C" * 16, content_iv="V" * 12, data_channel=True)
+    deadline = began + bound
+    with contextlib.suppress(DeviceTimeoutError, DiscoversError):
+        call = await failover.call(
+            signaling,
+            CallKind.PRIV1,
+            channel=0,
+            sdp_info=info,
+            deadline=deadline,
+            on_step=steps.append,
+        )
+        await failover.answer(call, deadline)
+    times = [round(t - began, 3) for t in signaling.times]
+    return times, round(loop.time() - began, 3), steps, failover.servers.rounds
+
+
+@pytest.mark.parametrize(
+    ("user_waits", "placed"), [(False, [0, 20, 40]), (True, [0, 10, 20, 30, 40, 50])]
+)
+def test_a_silent_station_gets_a_call_per_window_up_to_the_answer_bound(
+    user_waits: bool, placed: list[float]
+) -> None:
+    times, ended, _, _ = run_virtual(at_real_scale(user_waits=user_waits))
+    assert (times, ended) == (placed, 60)
+    assert client_mod.ANSWER_TIMEOUT == session_mod.ANSWER_TIMEOUT
+
+
+def test_a_window_that_ends_past_the_answer_bound_is_cut_at_it() -> None:
+    times, ended, _, _ = run_virtual(at_real_scale(bound=50.0))
+    assert (times, ended) == ([0, 20, 40], 50)
+
+
+def test_a_lone_server_without_a_100_is_left_for_discover_40_s_after_its_login() -> None:
+    """Its waits end 8 and 18 s after the login (the login's alive hold, then 10 s); the CALL
+    placed anew at 20 s starts the third, whose end meets the failure streak."""
+    times, ended, steps, rounds = run_virtual(at_real_scale(trying=False))
+    assert (times, ended, rounds) == ([0, 20], 40, 3)
+    assert steps == [ConnectStep.CALL, ConnectStep.DISCOVER]
+
+
+async def test_a_station_silent_without_a_100_gets_a_new_call_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One server and nowhere to move: it is marked failed, and the CALL placed anew at the
+    end of its window all the same."""
+    monkeypatch.setattr(servers_mod, "NOREPLY_WAITS", (0.05, 0.2, 0.2))
+    monkeypatch.setattr(servers_mod, "SWITCH_GAP", 0.0)
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.2)
+    signaling = SilentStation(answers=2, trying=False)
+    failover = CallFailover("198.51.100.1", log_name="station")
+    await place(signaling, failover, 2)
+    assert len(signaling.placed) == 2
+    assert 0.18 <= signaling.times[1] - signaling.times[0] < 0.35
+    assert failover.servers.failed == 1
+
+
+async def test_a_100_is_noted_when_it_comes_and_not_when_its_call_is_given_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server's alive hold runs from the 100, so the next CALL's wait for its own 100
+    is not longer than usual."""
+    monkeypatch.setattr(servers_mod, "CALL_WINDOW", 0.3)
+    failover = CallFailover("198.51.100.1", log_name="station")
+    failover.servers.rounds = 2
+    signaling = SilentStation(answers=2)
+    noted: list[float] = []
+    real = failover.servers.trying
+
+    def trying(now: float) -> None:
+        noted.append(now)
+        real(now)
+
+    monkeypatch.setattr(failover.servers, "trying", trying)
+    await place(signaling, failover, 2)
+    assert len(noted) == 2  # once per CALL
+    assert all(at - sent < 0.1 for at, sent in zip(noted, signaling.times, strict=True))
+    assert failover.servers.rounds == 0
+
+
+async def test_a_hang_up_before_any_answer_ends_the_wait_at_once() -> None:
+    class HangsUp(SilentStation):
+        async def call(
+            self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
+        ) -> Call:
+            call = await super().call(kind, channel=channel, sdp_info=sdp_info)
+            header = Header(message_type=MessageType.HANGUP, packet_id=1, serial="")
+            call.push(CallEvent(CallEventKind.HANGUP, header, {}))
+            return call
+
+    signaling = HangsUp(trying=False)
+    began = asyncio.get_running_loop().time()
+    with pytest.raises(CallRefusedError, match="hung up"):
+        await place(signaling, CallFailover("198.51.100.1", log_name="station"), 2)
+    assert asyncio.get_running_loop().time() - began < 0.5
+    assert len(signaling.placed) == 1
+
+
+@pytest.mark.parametrize(
+    ("answers", "bound", "kept"),
+    [
+        ([(100, 1), (100, 2), (100, 3), (200, 4)], 2, [(100, 1), (200, 4)]),
+        ([(100, 1), (200, 2), (200, 3), (100, 4), (480, 5)], 3, [(100, 1), (200, 2), (480, 5)]),
+        ([(100, 1), (200, 2), (200, 3), (100, 4)], 8, [(100, 1), (200, 2), (200, 3)]),
+        ([(200, 1), (100, 2), (486, 3)], 8, [(200, 1), (100, 2), (486, 3)]),
+        ([], 8, []),
+    ],
+)
+def test_the_answers_that_matter_leave_out_repeated_100s(
+    answers: list[tuple[int, int]], bound: int, kept: list[tuple[int, int]]
+) -> None:
+    assert failover_mod.notable_answers(answers, bound) == tuple(kept)
+
+
+async def test_the_answer_line_counts_the_copies(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger=failover_mod.__name__)
+    call = Call(kind=CallKind.PRIV1, channel=0, uuid="u", sub_id=1, request_id=1, private=True)
+    call.answers.extend([(100, 21), (100, 560), (200, 640)])
+    call.copies = 1
+    with pytest.raises(DeviceTimeoutError):
+        await CallFailover("198.51.100.1", log_name="station").answer(call, 0.0)
+    assert [r.getMessage() for r in caplog.records] == [
+        "station: RTC CALL (kind 5) answered: 100 after 21 ms, 200 after 640 ms, "
+        "copies of the CALL sent: 1"
+    ]
