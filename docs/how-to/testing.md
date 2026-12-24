@@ -127,7 +127,7 @@ async def test_warm_start_needs_no_cloud() -> None:
   A garage-door camera fake (a T8452 or T8453 serial) moves its doors when `garage_moves`
   is set: a door command changes the door-state bits (param 7500) and reports them in a
   7500 notify after `garage_report_delay` seconds; with `garage_moves` off the command
-  gets its receipt and is dropped. It answers the storage query (`SDINFO_EX`) by default
+  gets its receipt and is dropped. It answers the SD info query (`SDINFO_EX`) by default
   (`SYNTHETIC_SD_INFO`); any other model answers it only when `sd_info` is set.
   `push_camera_event(cipher=...)` sends a camera event under either frame cipher (with
   `unique_id=`, `session_id=` and `trigger_time=` for its payload, such as a doorbell press
@@ -222,7 +222,7 @@ three 6 s discovery attempts. A test that meets such a wait on purpose shortens 
 | setting read-back retry | `station.READBACK_DELAY` | 0.05 s |
 | read-back of a number two settings share, in all | `station.SPLIT_READBACK_WINDOW` | 0.3 s |
 | reconnect back-off | `p2p.session.RECONNECT_BACKOFF` | 0.1 s |
-| still download, SD info | `p2p.session.STILL_FETCH_TIMEOUT`, `SD_INFO_TIMEOUT` | 1 s |
+| still download, SD info, storage query | `p2p.session.STILL_FETCH_TIMEOUT`, `SD_INFO_TIMEOUT`, `STORAGE_TIMEOUT` | 1 s |
 | first live / recording frame | `p2p.session.MEDIA_LIVE_FIRST_FRAME_TIMEOUT`, `MEDIA_RECORDING_FIRST_FRAME_TIMEOUT` | 2 s |
 | the next command's wait for a live stop's receipt | `p2p.session.MEDIA_STOP_RECEIPT_WAIT` | 1 s |
 | preset image stream idle, capture start | `station.PRESET_STREAM_IDLE_SECONDS`, `p2p.broadcast.CAPTURE_START_TIMEOUT` | 1 s, 2 s |

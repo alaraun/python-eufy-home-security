@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import time
 from collections.abc import AsyncIterator
@@ -121,6 +122,21 @@ async def test_a_patched_still_timeout_bounds_a_fetch_without_a_timeout(
         with pytest.raises(DeviceTimeoutError):
             await session.async_fetch_still("/zx/missing.jpg")  # the fake never answers it
         assert time.monotonic() - started < 2.0  # not the 12 s default
+    finally:
+        await session.async_close()
+
+
+async def test_an_unanswered_storage_query_ends_within_the_short_wait(fake: FakeStation) -> None:
+    assert fake.hub_storage is None  # a HomeBase 2 storage query gets no answer
+    session = _session(fake)
+    try:
+        with short_timeouts():
+            await session.async_connect()
+            started = time.monotonic()
+            with pytest.raises(DeviceTimeoutError):
+                async with asyncio.timeout(5):
+                    await session.async_get_hub_storage()
+            assert time.monotonic() - started < 3.0  # not the 30 s default
     finally:
         await session.async_close()
 
