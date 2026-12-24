@@ -41,8 +41,8 @@ import contextlib
 import logging
 import random
 import time
-from collections import Counter
-from collections.abc import Callable, Coroutine, Mapping
+from collections import Counter, deque
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -109,6 +109,9 @@ FLAG_KCP_MULTI: Final = 0x01
 FLAG_QUIC: Final = 0x02
 #: Distinct answer codes :class:`RtcSessionStats` counts; later ones count as ``other``.
 MAX_ANSWER_CODES: Final = 16
+#: The newest connects :attr:`RtcSessionStats.last_attempts` keeps, and the answers of each.
+MAX_ATTEMPTS: Final = 10
+MAX_ATTEMPT_ANSWERS: Final = 8
 
 
 class Restart(StrEnum):
@@ -177,6 +180,62 @@ def error_fields(exc: BaseException) -> tuple[str, int | None]:
     return type(exc).__name__, code if isinstance(code, int) else None
 
 
+class AttemptEnd(StrEnum):
+    """How one connect ended, or where it is (:class:`RtcAttempt`)."""
+
+    CONNECTING = "connecting"
+    UP = "up"
+    LOST = "lost"
+    """The data channel was up, then the connection was lost."""
+    CLOSED = "closed"
+    """The client ended it: a close, a cancel or the start's own time bound."""
+    SIGNALING_FAILED = "signaling_failed"
+    """DISCOVER, a login or the signaling socket failed."""
+    REFUSED_BY_SERVER = "refused_by_server"
+    """The CALL got an error code and no 100 before it: the signaling server's answer."""
+    REFUSED_BY_STATION = "refused_by_station"
+    """The CALL got a 100, then an error code."""
+    HUNG_UP = "hung_up"
+    """The station hung up before its answer."""
+    NO_ANSWER = "no_answer"
+    """The CALL got nothing at all."""
+    STATION_SILENT = "station_silent"
+    """The CALL got the signaling server's 100 and nothing from the station."""
+    NOT_CONNECTED = "not_connected"
+    """The station answered, but the data channel did not come up."""
+
+
+def connect_end(exc: BaseException, answers: Sequence[int] | None) -> AttemptEnd:
+    """How a connect that ``exc`` ended before its data channel was up counts, by the codes
+    its newest CALL was answered with (None: no CALL was placed)."""
+    if isinstance(exc, asyncio.CancelledError):
+        return AttemptEnd.CLOSED
+    if answers is None:
+        return AttemptEnd.SIGNALING_FAILED
+    if ResponseCode.OK in answers:
+        return AttemptEnd.NOT_CONNECTED
+    trying = ResponseCode.TRYING in answers
+    if isinstance(exc, CallRefusedError):
+        if exc.code is None:
+            return AttemptEnd.HUNG_UP
+        return AttemptEnd.REFUSED_BY_STATION if trying else AttemptEnd.REFUSED_BY_SERVER
+    if isinstance(exc, DeviceTimeoutError):
+        return AttemptEnd.STATION_SILENT if trying else AttemptEnd.NO_ANSWER
+    return AttemptEnd.SIGNALING_FAILED
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RtcAttempt:
+    """One connect of a :class:`RtcSession`, for diagnostics."""
+
+    answers: tuple[tuple[int, int], ...] = ()
+    """The answers to its newest CALL in order, as ``(code, milliseconds after the CALL)``; at
+    most :data:`MAX_ATTEMPT_ANSWERS`."""
+    trying_first: bool = False
+    """Whether the first answer was the signaling server's 100."""
+    end: AttemptEnd = AttemptEnd.CONNECTING
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RtcSessionStats:
     """What :class:`RtcSession`'s connects reached, for diagnostics.
@@ -199,6 +258,8 @@ class RtcSessionStats:
     answer_codes: Mapping[str, int] = field(default_factory=dict)
     """Answers to the data CALLs by code (``"100"`` trying, ``"200"`` the device's answer,
     ``"480"``, ``"486"`` refusals), over every connect."""
+    last_attempts: tuple[RtcAttempt, ...] = ()
+    """The newest :data:`MAX_ATTEMPTS` connects, oldest first, the current one included."""
     local_candidates: Mapping[str, int] = field(default_factory=dict)
     """The client's ICE candidates of the newest connect, by type."""
     remote_candidates: Mapping[str, int] = field(default_factory=dict)
@@ -656,7 +717,14 @@ class _Attempt(DataCallParts):
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     began: float = 0.0
     counted: bool = False
-    """Whether the call's answer codes are in the session's totals."""
+    """Whether the call's answer codes and the attempt are in the session's totals."""
+    end: AttemptEnd = AttemptEnd.CONNECTING
+
+    def record(self) -> RtcAttempt:
+        """The attempt as the stats keep it."""
+        answers = tuple(self.call.answers[:MAX_ATTEMPT_ANSWERS]) if self.call is not None else ()
+        trying = bool(answers) and answers[0][0] == ResponseCode.TRYING
+        return RtcAttempt(answers=answers, trying_first=trying, end=self.end)
 
     def lose(self, exc: Exception) -> None:
         if not self.lost.done():
@@ -734,6 +802,8 @@ class RtcSession:
         self._last_error: Exception | None = None
         self._attempts = 0
         self._codes: Counter[str] = Counter()
+        self._ended: deque[RtcAttempt] = deque(maxlen=MAX_ATTEMPTS)
+        """The newest connects that ended, oldest first."""
         self._newest: _Attempt | None = None
         self._answered = _AnswerRecord()
         self._seconds_to_connect: float | None = None
@@ -778,8 +848,10 @@ class RtcSession:
         """What the connects so far reached (:class:`RtcSessionStats`)."""
         newest = self._newest
         codes = self._codes.copy()
+        attempts = self._ended.copy()
         if newest is not None and not newest.counted:
             _count_codes(codes, newest.call)
+            attempts.append(newest.record())
         error, code = error_fields(self._last_error) if self._last_error else (None, None)
         call = newest.call if newest is not None else None
         answered = self._answer_record()
@@ -788,6 +860,7 @@ class RtcSession:
             connects=self._link_generation,
             last_steps=tuple(newest.steps) if newest is not None else (),
             answer_codes=dict(codes),
+            last_attempts=tuple(attempts),
             local_candidates=(
                 dict(Counter(candidate_type(c) for c in newest.exchange.lines)) if newest else {}
             ),
@@ -925,6 +998,7 @@ class RtcSession:
             self._notify(self._on_connection, None)
             try:
                 cause = await attempt.lost
+                attempt.end = AttemptEnd.LOST
                 self._attempt = None
                 self._last_error = cause
                 _LOGGER.debug("%s: RTC session lost: %s", self._log_name, cause)
@@ -1039,9 +1113,11 @@ class RtcSession:
         login.current = attempt
         try:
             await self._until_lost(attempt)
-        except BaseException:
+        except BaseException as exc:
+            attempt.end = connect_end(exc, attempt.call.codes if attempt.call else None)
             await self._close_attempt(attempt, keep_login=keep and _usable(attempt))
             raise
+        attempt.end = AttemptEnd.UP
         return attempt
 
     async def _until_lost(self, attempt: _Attempt) -> None:
@@ -1124,6 +1200,9 @@ class RtcSession:
         if not attempt.counted:
             attempt.counted = True
             _count_codes(self._codes, attempt.call)
+            if attempt.end is AttemptEnd.UP:  # nothing was lost: the session closes
+                attempt.end = AttemptEnd.CLOSED
+            self._ended.append(attempt.record())
         await cancel_and_reap(
             list(attempt.tasks), _LOGGER, f"{self._log_name}: an RTC connection task"
         )

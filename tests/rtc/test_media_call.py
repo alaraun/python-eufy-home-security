@@ -74,7 +74,7 @@ class StubSignaling:
         call = Call(kind=kind, channel=channel, uuid="FF006x", sub_id=1, request_id=1, private=True)
         for e in self.events:
             call.push(e)
-            call.codes.append(e.header.code)
+            call.answers.append((e.header.code, 0))
             call.answered.set()
         self.call_obj = call
         return call

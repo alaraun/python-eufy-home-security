@@ -328,6 +328,27 @@ identifier or key. The station link hands it to the station session's
 `SessionStats.rtc`, adding its own `commands_returned_unopened`
 ([Station link](#station-link)).
 
+`last_attempts` keeps the newest 10 connects, oldest first and the current one included.
+Each has the answers to its newest CALL in order as `[code, milliseconds after the CALL]`
+(the first 8), `trying_first` (whether a 100 came first) and `end`, one word:
+
+| `end` | the connect |
+|---|---|
+| `connecting`, `up` | is under way; holds |
+| `lost`, `closed` | was up and lost; was ended by the client (a close, a cancel, the start's 180 s bound) |
+| `signaling_failed` | failed at DISCOVER, at a login or on the signaling socket |
+| `refused_by_server` | its CALL got an error code and no 100: the signaling server refused it |
+| `refused_by_station` | its CALL got a 100, then an error code |
+| `hung_up` | was hung up before the station's answer |
+| `no_answer` | its CALL got no answer at all |
+| `station_silent` | its CALL got the server's 100 and nothing from the station |
+| `not_connected` | was answered by the station, but the data channel did not come up |
+
+A 480 has more than one cause: a station that is offline or in another call can be refused
+too, whatever the login before the CALL. Which side sent a refusal is inferred from the 100
+([Sequence](#sequence) step 4). The CALL step logs the same answers of a data call and of a
+live call at DEBUG.
+
 ### Server failover
 
 The session keeps the login servers it learns, for its life (`rtc/servers.py`

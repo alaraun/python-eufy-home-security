@@ -126,8 +126,16 @@ class Call:
     """Set by the first answer to the CALL (100, 200 or an error code)."""
     dropped: int = 0
     """Events dropped because the queue was full."""
-    codes: list[int] = field(default_factory=list)
-    """The code of each answer to the CALL (100, 200, an error code), in arrival order."""
+    placed_at: float = 0.0
+    """When the CALL went out (the loop's clock)."""
+    answers: list[tuple[int, int]] = field(default_factory=list)
+    """Each answer to the CALL in arrival order: its code (100, 200, an error code) and the
+    milliseconds after the CALL."""
+
+    @property
+    def codes(self) -> list[int]:
+        """The codes of :attr:`answers`."""
+        return [code for code, _ in self.answers]
 
     def push(self, event: CallEvent) -> None:
         """Queue ``event``, dropping the oldest when :data:`MAX_CALL_EVENTS` wait."""
@@ -708,6 +716,7 @@ class SignalingClient:
             self._calls.remove(old)
         self._calls.append(call)
         body = CallBody(channel, uuid, self._contact_id, self._seal(now, attachment)).encode()
+        call.placed_at = asyncio.get_running_loop().time()
         self._send(header, body, endpoint=endpoint)
         if wake:
             self._spawn(self._wake(call, codec.encode_packet(header, body, obfuscated=False)))
@@ -784,8 +793,9 @@ class SignalingClient:
         kind = call_event(header)
         if header.message_type == MessageType.CALL and header.is_response:
             call.answered.set()
-            if len(call.codes) < MAX_CALL_EVENTS:
-                call.codes.append(header.code)
+            if len(call.answers) < MAX_CALL_EVENTS:
+                after = asyncio.get_running_loop().time() - call.placed_at
+                call.answers.append((header.code, round(after * 1000)))
         if kind is CallEventKind.HANGUP:
             call.ended = True
         elif kind is CallEventKind.INFO and not header.is_response:

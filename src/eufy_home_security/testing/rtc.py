@@ -27,14 +27,14 @@ settings, arming, history) over the data channel, sealed under the call's media 
 client's own from its CALL, or the answer's ``crypto_key``.
 
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
-``hangup``, ``silent``) and ``kind_replies`` (the same per CALL kind), ``answer_extra``,
-``udp_calls`` False (only a CALL over TCP is answered: a sleeping device),
-``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``, ``saddrs``
-(the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake on
-another loopback address and the first one's ports to serve one), ``ice_connects``
-False, ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
-(messages the station sends once its data channel is up, behind the older link header
-with ``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
+``declined`` (100, then 480), ``hangup``, ``silent``) and ``kind_replies`` (the same per
+CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a
+sleeping device), ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``,
+``saddrs`` (the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake
+on another loopback address and the first one's ports to serve one), ``ice_connects`` False,
+``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
+(messages the station sends once its data channel is up, behind the older link header with
+``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
 :meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
 :meth:`~FakeRtcServer.send_info` mid-session. Synthetic identities only
 (:data:`~.synthetic.SYNTHETIC`).
@@ -670,6 +670,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying)
             ).encode(),
         )
+        if script == "declined":
+            reply(header.response(480), call.without_attachment().encode())
+            return
         if script == "hangup":
             self._device_packet(MessageType.HANGUP, call, None, item.addr)
             return

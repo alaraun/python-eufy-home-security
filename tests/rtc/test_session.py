@@ -32,6 +32,7 @@ from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
+from eufy_home_security.rtc.client import SignalingClient
 from eufy_home_security.rtc.codec import BodyType, Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, ServerInfo
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
@@ -40,6 +41,7 @@ from eufy_home_security.rtc.ice import IceAgent, IceTransport, require_aioice
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import (
     FLAG_QUIC,
+    AttemptEnd,
     CallAnswer,
     ConnectStep,
     DataTransport,
@@ -1785,6 +1787,137 @@ def test_answer_codes_past_the_bound_count_as_other() -> None:
     session_mod._count_codes(codes, cast(Any, call))
     assert len(codes) == session_mod.MAX_ANSWER_CODES + 1
     assert (codes["900"], codes["other"], codes["0"]) == (1, 1, 2)
+
+
+def ends(session: RtcSession) -> list[tuple[list[int], str]]:
+    """The answer codes and the end of each attempt the stats keep, oldest first."""
+    return [([c for c, _ in a.answers], a.end) for a in session.stats().last_attempts]
+
+
+@pytest.mark.parametrize(
+    ("script", "codes", "end"),
+    [
+        ("unavailable", [480], AttemptEnd.REFUSED_BY_SERVER),
+        ("declined", [100, 480], AttemptEnd.REFUSED_BY_STATION),
+        ("trying", [100], AttemptEnd.STATION_SILENT),
+        ("silent", [], AttemptEnd.NO_ANSWER),
+        ("hangup", [100], AttemptEnd.HUNG_UP),
+    ],
+)
+async def test_stats_say_how_an_unanswered_attempt_ended(  # noqa: PLR0917
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    codes: list[int],
+    end: AttemptEnd,
+) -> None:
+    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.3)
+    fake.call_reply = script
+    session = make_session()
+    with pytest.raises((CallRefusedError, DeviceTimeoutError)):
+        await session.start()
+    assert ends(session) == [(codes, end)]
+    [attempt] = session.stats().last_attempts
+    assert attempt.trying_first is (codes[:1] == [100])
+
+
+async def test_stats_time_each_answer_from_its_call(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The login before the CALL does not count."""
+    real = SignalingClient.login
+
+    async def slow(self: SignalingClient) -> None:
+        await asyncio.sleep(0.5)
+        await real(self)
+
+    answer = fake._call
+
+    def later(*args: Any) -> None:
+        asyncio.get_running_loop().call_later(0.1, answer, *args)
+
+    monkeypatch.setattr(SignalingClient, "login", slow)
+    monkeypatch.setattr(fake, "_call", later)
+    session = make_session()
+    await session.start()
+    [attempt] = session.stats().last_attempts
+    assert [code for code, _ in attempt.answers] == [100, 200]
+    assert all(80 <= ms < 450 for _, ms in attempt.answers)
+
+
+async def test_stats_follow_an_attempt_from_its_connect_to_its_loss(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 0.01)
+    seen: list[str] = []
+    session: RtcSession = make_session(
+        on_step=lambda _step, _call: seen.append(ends(session)[-1][1])
+    )
+    await session.start()
+    assert set(seen) == {AttemptEnd.CONNECTING}
+    assert ends(session) == [([100, 200], AttemptEnd.UP)]
+    fake.hang_up()
+    await until(lambda: session.link_generation == 2 and session.connected)
+    await session.close()
+    assert ends(session) == [([100, 200], AttemptEnd.LOST), ([100, 200], AttemptEnd.CLOSED)]
+
+
+async def test_stats_name_a_sign_in_that_failed_and_an_answered_call_that_did_not_connect(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 0.1)
+    session = make_session()
+    fake.refuse_login = True
+    with pytest.raises(SignalingError):
+        await session.start()
+    fake.refuse_login = False
+    fake.ice_connects = False
+    with pytest.raises(DeviceTimeoutError):
+        await session.start()
+    assert ends(session) == [
+        ([], AttemptEnd.SIGNALING_FAILED),
+        ([100, 200], AttemptEnd.NOT_CONNECTED),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "codes", "end"),
+    [
+        (asyncio.CancelledError(), [100], AttemptEnd.CLOSED),
+        (DeviceTimeoutError("LOGIN"), None, AttemptEnd.SIGNALING_FAILED),
+        (CommunicationError("socket"), [100], AttemptEnd.SIGNALING_FAILED),
+    ],
+)
+def test_a_cancel_a_silent_login_and_a_socket_error_are_not_the_stations_silence(
+    error: BaseException, codes: list[int] | None, end: AttemptEnd
+) -> None:
+    assert session_mod.connect_end(error, codes) is end
+
+
+async def test_stats_keep_the_last_ten_attempts(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    session = make_session()
+    fake.call_reply = "busy"
+    for _ in range(session_mod.MAX_ATTEMPTS + 1):
+        with pytest.raises(CallRefusedError):
+            await session.start()
+    fake.call_reply = "answer"
+    await session.start()
+    kept = ends(session)
+    assert len(kept) == session_mod.MAX_ATTEMPTS == 10
+    assert kept[-2:] == [([486], AttemptEnd.REFUSED_BY_SERVER), ([100, 200], AttemptEnd.UP)]
+
+
+async def test_stats_bound_the_answers_of_an_attempt(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.answer_repeats = 20
+    session = make_session()
+    await session.start()
+    await until(lambda: session.stats().answer_codes.get("200") == 20)
+    assert len(session.stats().last_attempts[-1].answers) == session_mod.MAX_ATTEMPT_ANSWERS
 
 
 # ── signaling-server failover ─────────────────────────────────────────────────

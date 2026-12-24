@@ -203,12 +203,19 @@ class CallFailover:
 
     async def answer(self, call: Call, deadline: float) -> Mapping[str, Any]:
         """The device's answer to ``call`` (:meth:`~.client.Call.wait_answer`, waited
-        until ``deadline`` on the loop's clock); how it was answered is noted either way."""
+        until ``deadline`` on the loop's clock); how it was answered is noted and logged at
+        DEBUG either way."""
         loop = asyncio.get_running_loop()
         try:
             return await call.wait_answer(max(0.0, deadline - loop.time()))
         finally:
             note_answer(self.servers, call, loop.time())
+            _LOGGER.debug(
+                "%s: RTC CALL (kind %d) answered: %s",
+                self._log_name,
+                call.kind,
+                ", ".join(f"{code} after {ms} ms" for code, ms in call.answers) or "nothing",
+            )
 
     async def relogin[S: FailoverSignaling](
         self,

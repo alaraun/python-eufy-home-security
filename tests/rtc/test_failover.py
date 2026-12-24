@@ -52,7 +52,7 @@ class TwoServers:
         self.placed.append((self.server, kind, channel, sdp_info))
         call = Call(kind=kind, channel=channel, uuid="u", sub_id=1, request_id=1, private=True)
         if self.server == SECOND:
-            call.codes.append(100)
+            call.answers.append((100, 0))
             call.answered.set()
         return call
 
@@ -96,6 +96,23 @@ async def test_a_call_of_any_kind_moves_to_the_next_server_without_a_100(
     assert signaling.hung_up == [calls[0]]
     assert steps == [ConnectStep.LOGIN, ConnectStep.CALL]
     assert failover.servers.failed == 1
+
+
+@pytest.mark.parametrize(
+    ("answers", "said"),
+    [([(100, 21), (480, 140)], "100 after 21 ms, 480 after 140 ms"), ([], "nothing")],
+)
+async def test_the_answers_of_each_call_are_logged_with_their_times(
+    caplog: pytest.LogCaptureFixture, answers: list[tuple[int, int]], said: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=failover_mod.__name__)
+    call = Call(kind=CallKind.PRIV_MEDIA, channel=3, uuid="u", sub_id=1, request_id=1, private=True)
+    call.answers.extend(answers)
+    failover = CallFailover("198.51.100.1", log_name="station")
+    with pytest.raises(DeviceTimeoutError):
+        await failover.answer(call, asyncio.get_running_loop().time())
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines == [f"station: RTC CALL (kind 6) answered: {said}"]
 
 
 # ── re-login after a 480 ─────────────────────────────────────────────────────
