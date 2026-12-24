@@ -42,6 +42,7 @@ from eufy_home_security.testing.rtc import (
     SAVED_CONTACT,
     FakeRtcServer,
     FakeRtcStation,
+    Received,
     rtc_config,
     server_key,
 )
@@ -321,3 +322,38 @@ def test_without_proc_any_holder_of_the_port_counts(
 
     monkeypatch.setattr("os.listdir", no_proc)
     assert _called_from(foreign_port).open_call_ports() == [foreign_port]
+
+
+def _scripted_call(fake: FakeRtcServer, packets: list[int]) -> list[tuple[int, int]]:
+    """``(request number, code)`` of each answer to CALL packets with the packet ids
+    ``packets``."""
+    fake.sessions[CONTACT] = "k" * 16
+    answers: list[tuple[int, int]] = []
+    for packet_id in packets:
+        header = Header(
+            message_type=MessageType.CALL,
+            packet_id=packet_id,
+            serial=SYNTHETIC.station_sn,
+            mode=codec.WORK_PROTOCOL,
+        )
+        item = Received(header, _call(f"{packet_id:016}"), ADDR, via="tcp")
+        fake._handle(item, lambda h, _b: answers.append((h.packet_id, h.code)))
+    return answers
+
+
+def test_a_copy_of_an_answered_call_is_answered_again_as_the_same_call() -> None:
+    fake = FakeRtcServer()
+    assert _scripted_call(fake, [1, 1]) == [(1, 100), (1, 200), (1, 100), (1, 200)]
+    assert len(fake.placed_calls()) == 1
+    assert fake.call_kinds() == [-1]
+
+
+def test_lost_calls_get_the_servers_100_and_the_next_packet_an_answer() -> None:
+    fake = FakeRtcServer(lose_calls=2)
+    assert _scripted_call(fake, [1, 1, 1]) == [(1, 100), (1, 100), (1, 100), (1, 200)]
+
+
+def test_an_ignored_call_stays_unanswered_and_the_next_one_is_answered() -> None:
+    fake = FakeRtcServer(ignore_calls=1)
+    answers = _scripted_call(fake, [1, 1, 2, 1, 2])
+    assert answers == [(1, 100), (1, 100), (2, 100), (2, 200), (1, 100), (2, 100), (2, 200)]
