@@ -30,6 +30,7 @@ import time
 from collections.abc import Mapping
 from typing import Final
 
+from .exceptions import EufySecurityError
 from .models import IDENTIFYING_PARAMS
 from .p2p._json import MAX_JSON_DEPTH, parse_json
 
@@ -505,6 +506,18 @@ def _without_location(
         path.discard(id(value))
     done[key] = copy
     return copy
+
+
+_CODE_LIMIT: Final = 2**31 - 1
+"""The largest code, either sign, an entry keeps: a station's code is an int32."""
+
+
+def error_fields(exc: BaseException) -> tuple[str, int | None]:
+    """The class name of ``exc`` and, for a library error, its code; never its text."""
+    code = getattr(exc, "code", None) if isinstance(exc, EufySecurityError) else None
+    if not isinstance(code, int) or isinstance(code, bool) or abs(code) > _CODE_LIMIT:
+        return type(exc).__name__, None
+    return type(exc).__name__, int(code)
 
 
 def redact_serial(serial: str | None) -> str:

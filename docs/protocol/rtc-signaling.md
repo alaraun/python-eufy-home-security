@@ -372,8 +372,8 @@ identifier or key. The station link hands it to the station session's
 Each has the answers to its newest CALL in order as `[code, milliseconds after the CALL]`
 (at most 8: the first of each code before any other, and no 100 but the first, since every
 copy of a CALL draws one), `trying_first` (whether a 100 came first), `calls` (how many
-CALLs it placed), `copies` (how often those were sent again, over UDP and TCP) and `end`,
-one word:
+CALLs it placed), `copies` (how often those were sent again, over UDP and TCP), `age_s`
+(whole seconds from its begin to the snapshot) and `end`, one word:
 
 | `end` | the connect |
 |---|---|

@@ -51,6 +51,7 @@ from ..media import (
 from ..messages import CMD_START_REALTIME_MEDIA
 from ..talkback import _LIVE_AAC_ELD, _NO_AAC_LC, _OPEN_LIVE_VIEW
 from ..xzyh import FrameType
+from .recorder import CommandResult
 from .stats import MEDIA_SHAPE_RECORDS, MediaCounters, count_capped
 from .wake import WakeBackoff
 
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from ...devices.talkback import Talkback
     from ..talkback import TalkbackSpeaker
     from .media_slot import MediaSlot
+    from .recorder import Running, SessionRecorder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -218,6 +220,8 @@ class MediaStream:
         """Keyframes dropped before the first one because they did not decode for this
         stream's key."""
         self._open_index: int | None = None
+        self._opening: Running | None = None
+        """The open in the session's record of commands, until its first picture or its end."""
         self._open_frame_type: int | None = None
         """The frame type the open went out as (its receipt comes back as that type)."""
         self._throttle = LogThrottle()
@@ -356,6 +360,7 @@ class MediaStream:
                     self._finish()
                     continue
                 fetching = self._key_fetching
+                opening, self._opening = self._opening, None
                 await self.aclose()
                 if self._started:
                     raise StopAsyncIteration
@@ -384,6 +389,7 @@ class MediaStream:
                     indices = [] if self._open_index is None else [self._open_index]
                     timed_out = self._session._unanswered_error(self.command, 0, indices)
                 self._session._media_slot.count_failure(timed_out, self.channel)
+                self._session._recorder.end(opening, timed_out)
                 raise timed_out
             self._wake.clear()
             with contextlib.suppress(TimeoutError):
@@ -442,6 +448,7 @@ class MediaStream:
             self._key_task.cancel()
         self._wake.set()
         if closing:
+            self._opened(asyncio.CancelledError())
             self._session._media_slot.detach(self)
 
     def _wait_for_media(self, last_rx: float) -> None:
@@ -683,6 +690,7 @@ class MediaStream:
                 if self.command == CMD_START_REALTIME_MEDIA:
                     self._session._wake_backoff.failures.pop(self.channel, None)
                 self._wake.set()  # the reader's deadline was the first-frame timeout
+                self._opened(None)
             self._started = True
             if self._wrapped_key is None:
                 self._wrapped_key = wrapped
@@ -838,6 +846,9 @@ class MediaStream:
     def _finish(self) -> None:
         """End the stream after the held frame and what is queued are delivered."""
         self._log_summary()
+        if self._opening is not None:  # ended by the station before a picture
+            self._opening.result = CommandResult.FAILED
+            self._opened(None)
         self._release_held()
         self._ended = True
         self._closed = True
@@ -1045,9 +1056,16 @@ class MediaStream:
             )
             self._session._media_slot.detach(self)
 
+    def _opened(self, error: BaseException | None) -> None:
+        """Record how the open ended, once: with a picture (None) or ``error``."""
+        opening, self._opening = self._opening, None
+        if opening is not None:
+            self._session._recorder.end(opening, error)
+
     def _fail(self, error: Exception) -> None:
         if self._closed:
             return
+        self._opened(error)
         self._session._media_slot.count_failure(error, self.channel)
         _LOGGER.debug("media (cmd %d ch%d) failed: %s", self.command, self.channel, error)
         self._closed = True
@@ -1062,6 +1080,7 @@ class StreamOwner(Protocol):
     _media_counters: MediaCounters
     _wake_backoff: WakeBackoff
     _media_slot: MediaSlot
+    _recorder: SessionRecorder
 
     @property
     def tags_live_camera(self) -> bool: ...

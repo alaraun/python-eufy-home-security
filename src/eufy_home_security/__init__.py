@@ -272,6 +272,7 @@ if TYPE_CHECKING:
         DeviceEventSummary,
     )
     from .p2p.session.media_stream import LiveStream
+    from .p2p.session.recorder import CommandRecord, ConnectRecord
     from .p2p.session.stats import ConnInitShape, KeyProbe, SessionStats
     from .p2p.station_config_codecs import Schedule, ScheduleSlot, Weekday
     from .p2p.storage_info import DiskInfo, EmmcInfo, MediumState, StorageInfo, StorageMedium
@@ -604,6 +605,8 @@ _EXPORTS: dict[str, str] = {
     ),
     "KeyOverride": "p2p.key_override",
     "LiveStream": "p2p.session.media_stream",
+    "CommandRecord": "p2p.session.recorder",
+    "ConnectRecord": "p2p.session.recorder",
     "SessionStats": "p2p.session.stats",
     "ConnInitShape": "p2p.session.stats",
     "KeyProbe": "p2p.session.stats",
@@ -714,11 +717,13 @@ __all__ = [
     "CommandError",
     "CommandNotAppliedError",
     "CommandOutcome",
+    "CommandRecord",
     "CommandRejectedError",
     "CommandUnsupportedError",
     "CommunicationError",
     "ConfigChangedError",
     "ConnInitShape",
+    "ConnectRecord",
     "ConnectionChanged",
     "CredentialsRefreshed",
     "CrossCameraConfig",

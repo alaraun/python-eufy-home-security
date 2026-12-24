@@ -34,6 +34,7 @@ from ...events import is_station_recording_path
 from ...exceptions import (
     CameraWakeError,
     CommunicationError,
+    DeviceTimeoutError,
     EufySecurityError,
     UnsupportedError,
 )
@@ -65,6 +66,7 @@ from ..xzyh import FrameType
 from .core import _RECORDING_COMMANDS, Inbound, _receipt_error, _rejection
 from .keys import SessionKeys
 from .media_stream import MediaStream, StreamOwner
+from .recorder import command_form
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -433,6 +435,9 @@ class MediaSlot:
                     self.set_stream(None)
                     raise
                 self._session._media_counters.opens += 1
+                stream._opening = self._session._recorder.hand_over(
+                    command, command_form(frame_type)
+                )
                 return stream
 
     async def wait_for_slot(self, wait: bool, deadline: float, timeout: float) -> None:
@@ -696,6 +701,7 @@ class MediaSlot:
             stream.command,
         )
         stream._wake.set()
+        stream._opened(DeviceTimeoutError())
         self.detach(stream)
 
 

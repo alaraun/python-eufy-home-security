@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
 
-from .._logging import redact_serial
+from .._logging import error_fields, redact_serial
 from ..cloud.models import CloudDevice
 from ..devices.webrtc import app_uses_webrtc, app_webrtc_only, route_device
 from ..exceptions import CommunicationError, EufySecurityError, ProtocolError
@@ -89,7 +89,6 @@ from .session import (
     RtcSession,
     _finish,
     client_flag,
-    error_fields,
     select_transport,
 )
 from .signaling import CallEventKind

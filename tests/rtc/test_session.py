@@ -9,6 +9,7 @@ import gc
 import importlib.util
 import json
 import logging
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
@@ -1859,6 +1860,24 @@ async def test_stats_say_how_an_unanswered_attempt_ended(  # noqa: PLR0917
     assert ends(session) == [(codes, end)]
     [attempt] = session.stats().last_attempts
     assert attempt.trying_first is (codes[:1] == [100])
+
+
+async def test_stats_age_each_attempt_from_its_begin(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the clock of ``SessionStats.last_connects``, so that both lists order together."""
+    now = 5000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr(session_mod, "time", clock)
+    fake.call_reply = "unavailable"
+    session = make_session()
+    with pytest.raises(CallRefusedError):
+        await session.start()
+    now += 70.9
+    fake.call_reply = "answer"
+    await session.start()
+    now += 30.0
+    assert [a.age_s for a in session.stats().last_attempts] == [100, 30]
 
 
 async def test_stats_time_each_answer_from_its_call(

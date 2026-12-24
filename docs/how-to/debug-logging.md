@@ -249,6 +249,9 @@ logger:
   logged as `LAN discovery only on this attempt (no rendezvous servers, or no DSK held)`;
   no session key; or no server name resolved: check DNS and outbound UDP 32100). The
   setup probe's own failure reads `no punch through N rendezvous servers within Ns`.
+- Without a debug log, `station.stats()` still has the last connects and commands of each
+  station with their results and times, as a Home Assistant diagnostics download does
+  ([home-assistant.md § Last connects and commands](home-assistant.md#last-connects-and-commands)).
 - `acknowledged … but never acted on it` means the station dropped a command —
   almost always an `account_id` that is not the station owner's.
 - `replied under GCM, not ECB` means a firmware moved a setting to the
