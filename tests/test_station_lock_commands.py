@@ -403,6 +403,18 @@ async def test_a_lock_command_that_worked_is_one_applied_entry(
     assert _recorded(station) == [(command, 1, CommandResult.APPLIED, None, None)]
 
 
+async def test_a_lock_form_the_record_has_no_number_for_is_sent_all_the_same(
+    fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lock_control_module, "_COMMANDS", {})
+    station = await _hub(fake, _lock(LOCK_1940), lock_1940)
+    try:
+        assert await station.async_lock(LOCK_1940) is LockState.LOCKED
+    finally:
+        await station.async_close()
+    assert [entry[0] for entry in _recorded(station)] == [1940]  # the send's own entry
+
+
 async def test_a_resend_given_up_for_the_locks_state_is_no_entry_of_its_own(
     fake: FakeStation, lock_1940: FakeLock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

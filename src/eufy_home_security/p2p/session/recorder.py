@@ -540,13 +540,13 @@ class OneCommand:
     than the station's, or that goes out again. It is ``applied`` when the block ends, else
     what the block's error says."""
 
-    def __init__(self, recorder: SessionRecorder, wanted: CommandId) -> None:
+    def __init__(self, recorder: SessionRecorder, wanted: Callable[[], CommandId]) -> None:
         self._recorder = recorder
         self._wanted = wanted
         self._running: Running | None = None
 
     def __enter__(self) -> Self:
-        self._running = self._recorder.begin(lambda: self._wanted)
+        self._running = self._recorder.begin(self._wanted)
         return self
 
     def __exit__(

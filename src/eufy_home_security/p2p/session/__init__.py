@@ -1238,11 +1238,12 @@ class StationSession:
         (:attr:`SessionStats.last_connects`)."""
         return self._recorder.purpose(purpose)
 
-    def as_one_command(self, command: int, *, channel: int) -> OneCommand:
+    def as_one_command(self, command: Callable[[], int], *, channel: int) -> OneCommand:
         """The block is one 1350 ``command`` to ``channel`` in
         :attr:`SessionStats.last_commands`, from the connect it needs to its end, whatever it
-        sends; another task's sends too, within :meth:`~.recorder.OneCommand.step`."""
-        return OneCommand(self._recorder, _write(CommandForm.PAYLOAD, command, channel))
+        sends; another task's sends too, within :meth:`~.recorder.OneCommand.step`. When
+        ``command`` raises, the block runs all the same and each send is its own entry."""
+        return OneCommand(self._recorder, lambda: _write(CommandForm.PAYLOAD, command(), channel))
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 

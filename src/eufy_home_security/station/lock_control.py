@@ -404,7 +404,8 @@ class StationLockControl:
         self._busy.add(device_sn)
         try:
             channel = self._station._command_target(device_sn, self._station.channel_for(device_sn))
-            with self._station.session.as_one_command(_COMMANDS[form], channel=channel) as record:
+            session = self._station.session
+            with session.as_one_command(lambda: _COMMANDS[form], channel=channel) as record:
                 return await self._run(
                     device, form, action, timeout=timeout, channel=channel, record=record
                 )
