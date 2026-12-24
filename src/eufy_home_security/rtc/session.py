@@ -5,10 +5,11 @@ LOGIN with the key exchange, the 2 s ping, then a kind-5 (``priv1``) CALL whose 
 carries the device's ``sdp_info`` (its ICE credentials), ``transport_caps`` and possibly a
 ``crypto_key`` / ``crypto_iv`` that replace the content key and IV of the client's own CALL
 (:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
-sent again until the device acknowledges each; the device's candidates are acknowledged
-and handed to ICE. Once ICE connects (the client is the controlled side) a KCP data
-channel runs over it (:class:`~.data_channel.KcpDataChannel`). Commands on that channel
-are not part of this module.
+sent again until the device acknowledges each, the relay candidate only when no direct
+path answers (:mod:`.ice`); the device's candidates are acknowledged and handed to ICE.
+Once ICE connects (the client is the controlled side) a KCP data channel runs over it
+(:class:`~.data_channel.KcpDataChannel`). Commands on that channel are not part of this
+module.
 
 The client's ``sdp_info`` byte 2 carries bit 0 when the station's kcp_type is 2
 (:func:`~.config.data_channel_kcp_type`) and never bit 1: the client runs KCP only, where
@@ -49,6 +50,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from typing import Any, Final, Protocol
 
 from .._logging import LogThrottle, error_fields, redact_serial
@@ -73,6 +75,7 @@ from .ice import (
     IceAgent,
     IceTransport,
     candidate_type,
+    hold_relay,
     link_counts_of,
     require_aioice,
     selected_pair_of,
@@ -323,7 +326,7 @@ class RtcSessionStats:
     last_attempts: tuple[RtcAttempt, ...] = ()
     """The newest :data:`MAX_ATTEMPTS` connects, oldest first, the current one included."""
     local_candidates: Mapping[str, int] = field(default_factory=dict)
-    """The client's ICE candidates of the newest connect, by type."""
+    """The client's ICE candidates of the newest connect that went out, by type."""
     remote_candidates: Mapping[str, int] = field(default_factory=dict)
     """The device's ICE candidates of the newest connect, by type."""
     relay_offered: bool | None = None
@@ -575,10 +578,11 @@ class InfoSignaling(Protocol):
 
 @dataclass(eq=False)
 class FileCandidates:
-    """The candidate exchange of a data call (kind 5): the client's own candidates go
-    out as ``file_candidate`` INFOs, sent again until the device acknowledges each (with a
-    200 that repeats it, or an INFO ``file_candidate_ack``); the device's are acknowledged
-    and handed to ICE (at most :data:`MAX_DEVICE_CANDIDATES` distinct numbers)."""
+    """The candidate exchange of a data call (kind 5): the client's own candidates
+    (:meth:`offer`) go out as ``file_candidate`` INFOs, sent again until the device
+    acknowledges each (with a 200 that repeats it, or an INFO ``file_candidate_ack``); the
+    device's are acknowledged and handed to ICE (at most :data:`MAX_DEVICE_CANDIDATES`
+    distinct numbers)."""
 
     lines: list[str] = field(default_factory=list)
     """The client's own candidates, numbered by position."""
@@ -587,6 +591,26 @@ class FileCandidates:
     remote_types: Counter[str] = field(default_factory=Counter)
     info_fields: set[str] = field(default_factory=set)
     """Which :data:`INFO_ANSWER_FIELDS` the device's INFOs carried (diagnostics only)."""
+    _resends: int = field(default=0, init=False)
+    """Re-sends since the newest own candidate."""
+    _wait: asyncio.Timeout | None = field(default=None, init=False)
+    """The running :meth:`relay`'s wait for the next event or re-send."""
+
+    def offer(self, signaling: InfoSignaling, call: Call, lines: list[str]) -> None:
+        """Take the client's own candidates ``lines``. Those not taken before get the next
+        numbers and go out at once, with every other one not acknowledged, and the re-send
+        schedule starts over; without a new one, or once the call ended, nothing is sent."""
+        new = [line for line in lines if line not in self.lines]
+        if not new:
+            return
+        self.lines += new
+        if call.ended:
+            return
+        self._resends = 0
+        self.send(signaling, call)
+        if self._wait is not None and not self._wait.expired():
+            due = asyncio.get_running_loop().time() + candidate_resend_delay(1)
+            self._wait.reschedule(due)
 
     def send(self, signaling: InfoSignaling, call: Call) -> None:
         """Send every own candidate the device has not acknowledged."""
@@ -602,22 +626,23 @@ class FileCandidates:
         """Feed the device's candidates to ICE (acknowledging each) and re-send the
         client's own until acknowledged; returns once the call ended (a hang-up, an error
         code or its local end)."""
-        resends = 0
         while not call.ended:
             pending = len(self.acked) < len(self.lines)  # acked: own numbers only
             wait = (
-                candidate_resend_delay(resends + 1)
-                if pending and resends < CANDIDATE_RESENDS
+                candidate_resend_delay(self._resends + 1)
+                if pending and self._resends < CANDIDATE_RESENDS
                 else None
             )
             try:
-                async with asyncio.timeout(wait):
+                async with asyncio.timeout(wait) as self._wait:
                     event = await call.next_event()
             except TimeoutError:
-                resends += 1
+                self._resends += 1
                 with contextlib.suppress(SignalingError, OSError):
                     self.send(signaling, call)
                 continue
+            finally:
+                self._wait = None
             if event is None or event.kind is not CallEventKind.INFO:
                 continue
             if event.header.is_response:
@@ -772,10 +797,13 @@ async def connect_data_call(
     ice = ice_factory()
     parts.ice = ice
     relay(parts.exchange.relay(signaling, call, ice, log_name))
-    parts.exchange.lines = await ice.gather(
-        local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
+    offer = partial(parts.exchange.offer, signaling, call)
+    hold_relay(ice, offer)
+    offer(
+        await ice.gather(
+            local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
+        )
     )
-    parts.exchange.send(signaling, call)
     try:
         async with asyncio.timeout(ICE_TIMEOUT if ice_timeout is None else ice_timeout):
             await ice.connect(

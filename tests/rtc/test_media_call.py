@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import importlib.util
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -19,10 +20,12 @@ from eufy_home_security.exceptions import (
     ProtocolError,
 )
 from eufy_home_security.p2p.media import VideoCodec
+from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call, CallEvent
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
 from eufy_home_security.rtc.failover import CallFailover
+from eufy_home_security.rtc.ice import IceTransport, candidate_type, require_aioice
 from eufy_home_security.rtc.media_call import MediaCall, open_media_call
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import MAX_DEVICE_CANDIDATES
@@ -35,6 +38,8 @@ from eufy_home_security.testing.rtc_media import (
     annex_b,
     keyframe,
 )
+
+from .turn_stand_in import TurnStandIn
 
 CHANNEL = 3
 """The camera's channel of the calls placed here."""
@@ -60,8 +65,9 @@ def event(kind: CallEventKind, payload: Mapping[str, Any], code: int = 200) -> C
 class StubSignaling:
     """Answers the CALL from a script; records INFO and HANGUP."""
 
-    def __init__(self, *events: CallEvent) -> None:
+    def __init__(self, *events: CallEvent, turn: Mapping[str, Any] | None = None) -> None:
         self.events = events
+        self.turn = turn
         self.placed: list[tuple[CallKind, int, SdpInfo | None]] = []
         self.infos: list[Mapping[str, Any]] = []
         self.hangups = 0
@@ -72,6 +78,7 @@ class StubSignaling:
     ) -> Call:
         self.placed.append((kind, channel, sdp_info))
         call = Call(kind=kind, channel=channel, uuid="FF006x", sub_id=1, request_id=1, private=True)
+        call.turn = self.turn
         for e in self.events:
             call.push(e)
             call.answers.append((e.header.code, 0))
@@ -289,6 +296,79 @@ async def test_the_frames_open_under_the_clients_own_key_or_the_answers_crypto_k
         frame = await anext(live)
         await live.aclose()
     assert frame.data == annex_b(nals)
+
+
+async def test_an_ice_connection_without_the_hold_sends_each_candidate_once_at_once() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    client.lines = ["candidate:host", "candidate:relay"]
+    call = await open_call(signaling, client)
+    await call.close()
+    assert signaling.infos == [{"candidate": line} for line in client.lines]
+
+
+class StationSignaling(StubSignaling):
+    """Hands every candidate the client sends to the station's ICE connection, unless it is
+    not to know the client's hosts."""
+
+    station: Any = None
+    hosts = True
+
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None:
+        super().send_info(call, payload)
+        line = payload["candidate"]
+        if self.hosts or candidate_type(line) != "host":
+            candidate = require_aioice().Candidate.from_sdp(line.split(":", 1)[1])
+            task = asyncio.ensure_future(self.station.add_remote_candidate(candidate))
+            self.adds = [*getattr(self, "adds", []), task]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("aioice") is None, reason="needs the rtc extra")
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "direct-blocked"])
+async def test_a_live_call_offers_the_relay_once_and_only_without_a_direct_path(
+    monkeypatch: pytest.MonkeyPatch, direct: bool
+) -> None:
+    aioice = require_aioice()
+    monkeypatch.setattr(aioice.ice, "get_host_addresses", lambda **_kw: ["127.0.0.1"])
+    monkeypatch.setattr(ice_mod, "RELAY_HOLD", 0.1)
+    turn = await TurnStandIn().start()
+    station = aioice.Connection(ice_controlling=True, use_ipv6=False)
+    if not direct:
+        take_check = station.request_received
+        station.request_received = lambda message, addr, protocol: (
+            take_check(message, addr, protocol) if addr in turn.made else None
+        )
+    await station.gather_candidates()
+    answer = dataclasses.replace(
+        DEVICE, ice_ufrag=station.local_username, ice_pwd=station.local_password
+    )
+    theirs = [info({"candidate": f"candidate:{c.to_sdp()}"}) for c in station.local_candidates]
+    signaling = StationSignaling(offer(answer), *theirs, turn=turn.record)
+    signaling.station, signaling.hosts = station, direct
+    client = IceTransport()
+    opening = asyncio.create_task(open_call(signaling, cast("Any", client)))
+    try:
+        async with asyncio.timeout(5):
+            while not signaling.infos:
+                await asyncio.sleep(0.01)
+            offered = signaling.placed[0][2]
+            assert offered is not None
+            station.remote_username = offered.ice_ufrag
+            station.remote_password = offered.ice_pwd
+            await station.connect()
+            call = await opening
+            selected = client.selected_pair()
+            await asyncio.sleep(0.15)
+            await call.close()
+    finally:
+        await client.close()
+        await station.close()
+        assert turn.open == 0
+        turn.close()
+    kinds = ["host"] if direct else ["host", "relay"]
+    assert [candidate_type(i["candidate"]) for i in signaling.infos] == kinds
+    assert selected is not None
+    assert selected[0] == kinds[-1]
 
 
 class SlowIce(DeviceIce):

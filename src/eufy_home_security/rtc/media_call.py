@@ -3,7 +3,8 @@
 :func:`open_media_call` places the private media CALL on a logged-in signaling client
 (channel = the camera's channel), reads the device's answer (the ICE credentials of its
 ``sdp_info``), runs ICE as the controlled side with the candidates
-exchanged as INFO ``{"candidate": ...}``, and returns a :class:`MediaCall` whose
+exchanged as INFO ``{"candidate": ...}`` (the client's relay candidate only when no direct
+path answers, :mod:`.ice`), and returns a :class:`MediaCall` whose
 :meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): plain RTP,
 the in-frame layer under the call's key and IV, the client's own unless the answer replaces
 them (:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device
@@ -35,7 +36,7 @@ from .client import ANSWER_TIMEOUT, Call
 from .codec import CallKind
 from .failover import CallFailover, FailoverSignaling
 from .frame_crypto import MediaCipher
-from .ice import IceAgent
+from .ice import IceAgent, hold_relay
 from .live_media import RtcMediaReceiver
 from .live_stream import FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, RtcLiveStream
 from .media import TurnServer
@@ -200,14 +201,19 @@ async def open_media_call(
         answer = CallAnswer.parse(await failover.answer(call, deadline), offer=info)
         log_answer(answer, log_name=failover.log_name, call="live call")
         cipher = media_cipher(answer, encrypted=encrypted)  # before ICE: the call's key
+
+        def send(lines: list[str]) -> None:
+            for line in lines:
+                signaling.send_info(call, {MEDIA_CANDIDATE: line})
+
+        hold_relay(ice, send)
         lines = await ice.gather(
             local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
         )
         relay = asyncio.get_running_loop().create_task(
             _relay(signaling, call, ice, failover.log_name)
         )
-        for line in lines:
-            signaling.send_info(call, {MEDIA_CANDIDATE: line})
+        send(lines)
         try:
             async with asyncio.timeout(ice_timeout):
                 await ice.connect(
