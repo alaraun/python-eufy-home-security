@@ -313,12 +313,12 @@ the server's 100 and nothing from the station (`station_silent`), the session pa
 the next CALL, 3 s after the third, then 6, 12, 24, 48 and at most 64 s. This is the
 library's own choice; the eufy app has no such pause. The login stays and pings meanwhile;
 a signaling socket lost in a pause leads to a new login after it. A connection ends the
-count, and so does an error code (the 480 too) or a hang-up. A connect without a 100, or
-one that failed at the signaling, leaves the count as it is and takes its own wait. A
-station that comes back is noticed up to 64 s later. A command given meanwhile does not
-shorten the pause: it waits for the connection for at most 60 s, as during the back-off
-above, so one given in the first seconds of a 64 s pause can fail with
-`StationUnreachableError` although the station is back.
+count, and so does a 200 whose data channel does not come up, an error code (the 480 too)
+or a hang-up. A connect without a 100, or one that failed at the signaling, leaves the
+count as it is and takes its own wait. The session notices a station that comes back up to
+64 s later. A command does not shorten the pause: it waits for the connection for at most
+60 s, as during the back-off above, so one given shortly before a 64 s pause or in its
+first seconds can fail with `StationUnreachableError` although the station is back.
 The eufy app restarts its private calls only while the station is in use; the session's
 link is wanted as long as it runs, so it restarts until `close`, also when every call
 fails at once: a station that hangs up each CALL before its answer, or a local socket

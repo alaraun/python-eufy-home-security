@@ -5176,7 +5176,9 @@ CALL](../protocol/rtc-signaling.md#unanswered-call)).
 
 A held session whose station stays silent on three connects in a row (`last_attempts` ends
 with three or more `station_silent`) pauses before each further one: 3 s, then twice as
-long each time, at most 64 s. The pause is the library's own choice. A station that comes
-back is noticed up to 64 s later, and a command given meanwhile waits for the connection
-for at most 60 s, then raises `StationUnreachableError`. The debug log names each pause
+long each time, at most 64 s. The pause is the library's own choice. The WebRTC
+session notices a station that comes back up to 64 s later; the station session follows
+with the supervisor's next connect. A command waits for the connection for at most 60 s,
+then raises `StationUnreachableError`, so one given shortly before a long pause or in its
+first seconds can fail although the station is back. The debug log names each pause
 (`RTC station silent on 3 connects in a row, calling again in 3 s`).
