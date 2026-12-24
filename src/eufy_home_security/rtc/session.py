@@ -2,9 +2,9 @@
 
 :class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and
 LOGIN (or a quick login), the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
-carries the device's ``sdp_info`` (its ICE credentials and content key),
-``transport_caps`` and possibly a ``crypto_key`` / ``crypto_iv`` that replace the content
-key and IV (:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
+carries the device's ``sdp_info`` (its ICE credentials), ``transport_caps`` and possibly a
+``crypto_key`` / ``crypto_iv`` that replace the content key and IV of the client's own CALL
+(:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
 sent again until the device acknowledges each; the device's candidates are acknowledged
 and handed to ICE. Once ICE connects (the client is the controlled side) a KCP data
 channel runs over it (:class:`~.data_channel.KcpDataChannel`). Commands on that channel
@@ -185,8 +185,9 @@ class RtcSessionStats:
     candidates by type, errors by class name and code. The counters run from the
     session's creation; the ``last_*`` fields, the candidate types and the selected pair
     describe the newest connect (the one up, or the last that failed), and
-    ``answer_crypto_key``, ``answer_crypto_iv`` and ``device_info_fields`` the newest call
-    the device answered: a later connect without an answer leaves them.
+    ``answer_crypto_key``, ``answer_crypto_iv``, ``answer_sdp_key``, ``answer_sdp_iv`` and
+    ``device_info_fields`` the newest call the device answered: a later connect without an
+    answer leaves them.
     """
 
     connect_attempts: int = 0
@@ -221,10 +222,16 @@ class RtcSessionStats:
     """Distinct signaling servers marked failed (a data CALL they sent no 100 to)."""
     answer_crypto_key: str | None = None
     """How the newest answer carried ``crypto_key`` (:func:`secret_state`: ``absent``,
-    ``empty``, ``same`` as the ``sdp_info`` content key, ``differs``); None before an
-    answer."""
+    ``empty``, ``same`` as the content key of the answer's own ``sdp_info``, ``differs``
+    from it); None before an answer."""
     answer_crypto_iv: str | None = None
-    """The same for ``crypto_iv`` against the ``sdp_info`` IV."""
+    """The same for ``crypto_iv`` against the IV of the answer's own ``sdp_info``."""
+    answer_sdp_key: str | None = None
+    """Whether the content key in the newest answer's ``sdp_info`` is the client's own from
+    the CALL (:func:`echo_state`: ``repeated``, ``differs``); None before an answer. The call
+    never uses the answer's."""
+    answer_sdp_iv: str | None = None
+    """The same for the content IV."""
     device_info_fields: tuple[str, ...] = ()
     """Which of ``sdp``, ``crypto_key`` and ``crypto_iv`` a device INFO on the newest
     answered call carried as a text (sorted; no values). Such an INFO changes no key, as
@@ -266,13 +273,19 @@ def c_text(value: str | None) -> str:
 
 def secret_state(value: str | None, sdp_value: str) -> str:
     """How an answer carried ``crypto_key`` or ``crypto_iv`` (``value``, None when absent)
-    next to the ``sdp_info``'s ``sdp_value``: ``absent``, ``empty`` (up to its first NUL),
-    ``same`` or ``differs``. Names no secret."""
+    next to ``sdp_value`` of the same answer's ``sdp_info``: ``absent``, ``empty`` (up to
+    its first NUL), ``same`` or ``differs``. Names no secret."""
     if value is None:
         return "absent"
     if not c_text(value):
         return "empty"
     return "same" if c_text(value) == sdp_value else "differs"
+
+
+def echo_state(answered: str, own: str) -> str:
+    """``repeated`` when the key or IV ``answered`` in the ``sdp_info`` of an answer is the
+    client's ``own`` from its CALL, else (an empty one too) ``differs``. Names no secret."""
+    return "repeated" if answered == own else "differs"
 
 
 def _secret(payload: Mapping[str, Any], name: str) -> str | None:
@@ -304,7 +317,7 @@ def note_info_fields(
     """Add the :data:`INFO_ANSWER_FIELDS` a device INFO ``payload`` on ``call`` (``"data
     call"``, ``"live call"``) carries to ``seen``; an INFO carrying one new to ``seen`` is
     logged at DEBUG (its field names), once per 5 minutes per station and call. Such an INFO
-    changes no key: the call keeps its answer's, as in the eufy app."""
+    changes no key: the call keeps the one it took with the answer, as in the eufy app."""
     carried = set(info_answer_fields(payload))
     if carried <= seen:
         return
@@ -318,33 +331,50 @@ def note_info_fields(
         )
 
 
+def log_answer(answer: CallAnswer, *, log_name: str, call: str) -> None:
+    """Log at DEBUG how the answer on ``call`` (``"data call"``, ``"live call"``) carried the
+    call's key and IV (labels, never the values)."""
+    _LOGGER.debug(
+        "%s: RTC answer: crypto_key %s, crypto_iv %s, sdp_info key %s, sdp_info iv %s (%s)",
+        log_name,
+        *answer.secret_states,
+        *answer.echo_states,
+        call,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CallAnswer:
     """What the device's answer to a private CALL says."""
 
     sdp_info: SdpInfo
-    """The device's ICE credentials, content key and framing flag."""
+    """The device's ICE credentials and framing flag; its content key and IV are not the
+    call's (:attr:`call_key`)."""
     transport_caps: int | None
     """The device's ``transport_caps``; None when the answer carries none."""
     pbsdp: bool
     """Whether the answer carries a ``pbsdp`` text, the source of ``transport_caps``."""
-    crypto_key: str | None = None
+    offer: SdpInfo
+    """The client's own ``sdp_info`` of the CALL answered: its content key and IV are the
+    call's unless the answer replaces them."""
+    crypto_key: str | None = field(default=None, repr=False)
     """The answer's ``crypto_key``; None when it carries none or no text."""
-    crypto_iv: str | None = None
+    crypto_iv: str | None = field(default=None, repr=False)
     """The answer's ``crypto_iv``; None when it carries none or no text."""
 
     @property
     def call_key(self) -> str:
         """The key the call's commands, notifications and media use: :attr:`crypto_key` up
-        to its first NUL when that is not empty, else the ``sdp_info`` content key, as the
-        eufy app takes it."""
-        return c_text(self.crypto_key) or self.sdp_info.content_key
+        to its first NUL when that is not empty, else the content key of the client's own
+        CALL (:attr:`offer`), as the eufy app takes it. The key in the answer's
+        ``sdp_info`` is not used."""
+        return c_text(self.crypto_key) or self.offer.content_key
 
     @property
     def call_iv(self) -> str:
         """The IV of the call's in-frame media cipher: :attr:`crypto_iv` by the same rule,
-        else the ``sdp_info`` IV, decided apart from the key."""
-        return c_text(self.crypto_iv) or self.sdp_info.content_iv
+        else the IV of the client's own CALL, decided apart from the key."""
+        return c_text(self.crypto_iv) or self.offer.content_iv
 
     @property
     def secret_states(self) -> tuple[str, str]:
@@ -355,9 +385,19 @@ class CallAnswer:
             secret_state(self.crypto_iv, info.content_iv),
         )
 
+    @property
+    def echo_states(self) -> tuple[str, str]:
+        """:func:`echo_state` of the content key and of the IV in :attr:`sdp_info`."""
+        info, own = self.sdp_info, self.offer
+        return (
+            echo_state(info.content_key, own.content_key),
+            echo_state(info.content_iv, own.content_iv),
+        )
+
     @classmethod
-    def parse(cls, payload: Mapping[str, Any]) -> CallAnswer:
-        """The answer in a CALL 200 attachment. ``transport_caps`` comes from ``pbsdp``
+    def parse(cls, payload: Mapping[str, Any], *, offer: SdpInfo) -> CallAnswer:
+        """The answer in a CALL 200 attachment to the CALL that carried ``offer``, the
+        client's own ``sdp_info``. ``transport_caps`` comes from ``pbsdp``
         when that is a non-empty text (0 when it does not decode or lacks the field) and
         from the JSON ``transport_caps`` only otherwise, as the eufy app reads it;
         ``crypto_key`` and ``crypto_iv`` count only as texts. Raises
@@ -376,12 +416,13 @@ class CallAnswer:
         }
         reading = read_pbsdp(payload.get("pbsdp"))
         if reading is not None:
-            return cls(info, reading.transport_caps, True, **secrets)
+            return cls(info, reading.transport_caps, True, offer, **secrets)
         caps = payload.get("transport_caps")
         return cls(
             info,
             caps if isinstance(caps, int) and not isinstance(caps, bool) else None,
             False,
+            offer,
             **secrets,
         )
 
@@ -539,11 +580,12 @@ async def connect_data_call(
     ``relay``, which runs it until the call ends), ICE as the controlled side and the KCP data
     channel, framed as the answer says. ``kcp_type`` is the station's data-channel kind
     (:func:`~.config.data_channel_kcp_type`), ``content_key``/``content_iv`` the client's own call
-    secrets; ``answer_timeout`` (default :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first
-    CALL to the answer, ``ice_timeout`` (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step``
-    receives each :class:`ConnectStep` as it begins (the call from :attr:`ConnectStep.ANSWER` on).
-    Fills ``parts`` as the steps run and closes nothing: the caller closes what ``parts`` holds when
-    this raises. Raises the answer's errors (:class:`~..exceptions.CallRefusedError`,
+    secrets, the call's key and IV unless the answer replaces them (:attr:`CallAnswer.call_key`);
+    ``answer_timeout`` (default :data:`ANSWER_TIMEOUT`) bounds the CALL step from the first CALL to
+    the answer, ``ice_timeout`` (default :data:`ICE_TIMEOUT`) the ICE connect. ``on_step`` receives
+    each :class:`ConnectStep` as it begins (the call from :attr:`ConnectStep.ANSWER` on). Fills
+    ``parts`` as the steps run and closes nothing: the caller closes what ``parts`` holds when this
+    raises. Raises the answer's errors (:class:`~..exceptions.CallRefusedError`,
     :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an answer
     that does not decode, :class:`~..exceptions.UnsupportedError` for a device that picks QUIC and
     :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect in time. Returns the
@@ -575,9 +617,9 @@ async def connect_data_call(
     )
     payload = await failover.answer(call, deadline)
     on_step(ConnectStep.ANSWER, call)
-    answer = CallAnswer.parse(payload)
+    answer = CallAnswer.parse(payload, offer=info)
     parts.answer = answer
-    _LOGGER.debug("%s: RTC answer: crypto_key %s, crypto_iv %s", log_name, *answer.secret_states)
+    log_answer(answer, log_name=log_name, call="data call")
     if select_transport(flag, answer.transport_caps) is DataTransport.QUIC:
         raise UnsupportedError("the station chose QUIC for the RTC data channel")
     on_step(ConnectStep.ICE, call)
@@ -623,11 +665,14 @@ class _Attempt(DataCallParts):
 
 @dataclass(frozen=True, slots=True)
 class _AnswerRecord:
-    """How a device's answer carried its key and IV (:attr:`CallAnswer.secret_states`) and
-    the answer fields its INFOs carried; holds no secret."""
+    """How a device's answer carried its keys and IVs (:attr:`CallAnswer.secret_states`,
+    :attr:`CallAnswer.echo_states`) and the answer fields its INFOs carried; holds no
+    secret."""
 
     crypto_key: str | None = None
     crypto_iv: str | None = None
+    sdp_key: str | None = None
+    sdp_iv: str | None = None
     info_fields: tuple[str, ...] = ()
 
 
@@ -757,6 +802,8 @@ class RtcSession:
             last_error_code=code,
             answer_crypto_key=answered.crypto_key,
             answer_crypto_iv=answered.crypto_iv,
+            answer_sdp_key=answered.sdp_key,
+            answer_sdp_iv=answered.sdp_iv,
             device_info_fields=answered.info_fields,
             servers_known=len(self._servers),
             servers_tried=self._servers.tried,
@@ -769,8 +816,11 @@ class RtcSession:
         newest = self._newest
         if newest is None or newest.answer is None:
             return self._answered
-        key, iv = newest.answer.secret_states
-        return _AnswerRecord(key, iv, tuple(sorted(newest.exchange.info_fields)))
+        return _AnswerRecord(
+            *newest.answer.secret_states,
+            *newest.answer.echo_states,
+            tuple(sorted(newest.exchange.info_fields)),
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 

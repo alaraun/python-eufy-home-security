@@ -2,7 +2,7 @@
 
 A live view's open and stop ride the live call itself, not a data channel: each command is
 an XZYH frame (subheader ``01 00 <channel> 00 00 00``) sealed under the call's media key
-(:class:`~.command.CommandCipher` of the answer's :attr:`~.session.CallAnswer.call_key`; a
+(:class:`~.command.CommandCipher` of :attr:`~.session.CallAnswer.call_key`; a
 command without a body goes clear), sent as one DATA frame of the command channel
 (:class:`~.rtcp_channel.RtcpChannel`) inside an RTCP APP packet ``AZWC``/0 with the client's
 audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers with
@@ -47,7 +47,7 @@ def command_frame(frame_type: int, plaintext: bytes, channel: int, flag: int = 0
 class MediaCommands:
     """The command route of one live call over its ICE connection ``ice``.
 
-    ``content_key`` is the answer's call key (:attr:`~.session.CallAnswer.call_key`), ``ssrc``
+    ``content_key`` is the call's key (:attr:`~.session.CallAnswer.call_key`), ``ssrc``
     the client's audio SSRC from its offer, ``sealed`` whether a command with a body is sealed
     (:func:`~..devices.rtc_routes.seals_commands`). :meth:`feed` takes every RTCP packet the
     call receives (:class:`~.live_stream.RtcLiveStream`'s ``on_rtcp``). Create it inside the

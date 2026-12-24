@@ -24,6 +24,7 @@ from eufy_home_security.rtc import diagnostics as diag
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call
 from eufy_home_security.rtc.codec import CallKind, MessageType
+from eufy_home_security.rtc.crypto import RtcSignalingCrypto
 from eufy_home_security.rtc.data_channel import LINK_HEADER_LEN, LINK_HEADER_LEN_OLD, DataMsgType
 from eufy_home_security.rtc.diagnostics import (
     RtcStationReport,
@@ -120,9 +121,19 @@ def run(fake: FakeRtcServer) -> Callable[..., Any]:
     return run
 
 
+#: The content key and IV every CALL of a run names (:func:`own_secrets`).
+OWN_KEY, OWN_IV = "c" * 16, "c" * 12
+
+
+@pytest.fixture
+def own_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The client's CALLs name :data:`OWN_KEY` and :data:`OWN_IV`."""
+    monkeypatch.setattr(RtcSignalingCrypto, "new_media_secret", lambda _self, n: "c" * n)
+
+
 def secret_values() -> list[str]:
     """Every identifier and key of the synthetic run, as text."""
-    values = []
+    values = [OWN_KEY, OWN_IV]
     for f in dataclasses.fields(SYNTHETIC):
         value = getattr(SYNTHETIC, f.name)
         if isinstance(value, bytes):
@@ -268,13 +279,16 @@ async def test_a_full_run_records_every_step(fake: FakeRtcServer, run: Any) -> N
     assert report.probes.login.status is StepStatus.OK
 
 
+@pytest.mark.usefixtures("own_secrets")
 async def test_the_report_carries_no_synthetic_identifier(fake: FakeRtcServer, run: Any) -> None:
     fake.request_id = "synthetic-request"
     fake.turn = TURN | {"turn_user": TURN_USER, "turn_password": TURN_PASSWORD}
     fake.unasked = [(DataMsgType.NOTIFY, encode_frame(0x0473, b"payload-bytes", bytes(6)))]
     report = await run(probe_kinds=True)
     text = json.dumps(report.as_dict())
-    leaked = [v for v in secret_values() if v and v in text]
+    assert fake.call_info is not None
+    own = [fake.call_info.ice_ufrag, fake.call_info.ice_pwd]
+    leaked = [v for v in secret_values() + own if v and v in text]
     assert leaked == []
     assert b"payload-bytes".hex() not in text
     secrets = json.dumps(report.secrets_dict())
@@ -446,6 +460,19 @@ async def test_an_unreadable_answer_fails_step_three_with_its_keys_recorded(
     # no parsed answer, no caps: the session reads none either (pbsdp still listed)
     assert (report.call.transport_caps, report.call.transport_caps_source) == (None, "none")
     assert report.call.transport is None
+    assert (report.call.answer_sdp_key, report.call.answer_sdp_iv) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("echo_key", "echo_iv", "states"),
+    [(True, False, ("repeated", "differs")), (False, True, ("differs", "repeated"))],
+)
+async def test_the_report_says_whether_the_answer_repeats_the_clients_key_and_iv(
+    fake: FakeRtcServer, run: Any, *, echo_key: bool, echo_iv: bool, states: tuple[str, str]
+) -> None:
+    fake.echo_key, fake.echo_iv = echo_key, echo_iv
+    call = (await run()).as_dict()["call"]
+    assert (call["answer_sdp_key"], call["answer_sdp_iv"]) == states
 
 
 async def test_an_answer_whose_crypto_key_is_no_utf_8_text_fails_step_three(
@@ -463,8 +490,10 @@ async def test_the_caps_are_the_parsed_answers(
 ) -> None:
     parse = session_mod.CallAnswer.parse.__func__  # type: ignore[attr-defined]
 
-    def parse_as_5(cls: type[session_mod.CallAnswer], payload: Any) -> session_mod.CallAnswer:
-        parsed: session_mod.CallAnswer = parse(cls, payload)
+    def parse_as_5(
+        cls: type[session_mod.CallAnswer], /, payload: Any, **kwargs: Any
+    ) -> session_mod.CallAnswer:
+        parsed: session_mod.CallAnswer = parse(cls, payload, **kwargs)
         return dataclasses.replace(parsed, transport_caps=5)
 
     monkeypatch.setattr(session_mod.CallAnswer, "parse", classmethod(parse_as_5))
@@ -860,7 +889,7 @@ def test_the_sdp_unit_fields_are_recorded() -> None:
     assert reading.sdp_fields == (16,)
 
 
-def guard_mode_frame(sealed: bool, key: str = DEVICE_INFO.content_key) -> bytes:
+def guard_mode_frame(sealed: bool, key: str = OWN_KEY) -> bytes:
     """A PARAM_NOTIFY frame naming param 1224, clear or sealed under ``key`` as a station
     seals it."""
     body = json.dumps({"params": [{"param_type": "1224", "param_value": "1"}]}).encode()
@@ -872,6 +901,7 @@ def guard_mode_frame(sealed: bool, key: str = DEVICE_INFO.content_key) -> bytes:
     return encode_frame(0x044F, payload, bytes([10, 0, 0, 0, 0, 0]))
 
 
+@pytest.mark.usefixtures("own_secrets")
 @pytest.mark.parametrize("sealed", [False, True])
 async def test_the_first_frame_naming_the_guard_mode_param_is_timed(
     fake: FakeRtcServer, run: Any, sealed: bool
@@ -912,14 +942,25 @@ async def test_only_the_first_guard_mode_frame_is_timed(
     assert report.data_channel.guard_mode_at == 0.5
 
 
-@pytest.mark.parametrize(("crypto_key", "opened"), [("q" * 16, (1, 0)), ("", (0, 1))])
-async def test_a_sealed_frame_opens_under_the_answers_crypto_key(
-    fake: FakeRtcServer, run: Any, crypto_key: str, opened: tuple[int, int]
+@pytest.mark.usefixtures("own_secrets")
+@pytest.mark.parametrize(
+    ("crypto_key", "sealed_under", "opened"),
+    [
+        ("q" * 16, "q" * 16, (1, 0)),
+        ("", "q" * 16, (0, 1)),
+        ("", OWN_KEY, (1, 0)),
+        ("", DEVICE_INFO.content_key, (0, 1)),
+    ],
+    ids=["crypto-key", "empty-crypto-key", "own", "the-answers-sdp-key"],
+)
+async def test_a_sealed_frame_opens_under_the_calls_key(
+    fake: FakeRtcServer, run: Any, crypto_key: str, sealed_under: str, opened: tuple[int, int]
 ) -> None:
-    """A non-empty ``crypto_key`` is the key a sealed frame opens with; an empty one
-    leaves the ``sdp_info`` key, under which this frame does not open."""
+    """A non-empty ``crypto_key`` is the key a sealed frame opens with, else the client's
+    own; the answer's ``sdp_info`` names another key here, which opens nothing."""
     fake.crypto_key = crypto_key
-    fake.unasked = [(DataMsgType.NOTIFY, guard_mode_frame(True, key="q" * 16))]
+    fake.echo_key = False
+    fake.unasked = [(DataMsgType.NOTIFY, guard_mode_frame(True, key=sealed_under))]
     report = await run()
     channel = report.data_channel
     assert (channel.sealed_opened, channel.sealed_unread) == opened

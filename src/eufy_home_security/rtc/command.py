@@ -2,14 +2,14 @@
 
 Commands the client sends the station (in an RTCP APP packet or over the data
 channel) and the notifications the station sends back are AES-128-GCM with the AAD
-``b"eufy security"`` under the call's media key (:func:`media_key`) of the CALL answer's
-``crypto_key`` when that is a non-empty text, else of its ``sdp_info`` content key
-(:attr:`~.session.CallAnswer.call_key`). A command is an XZYH frame whose body is
+``b"eufy security"`` under the call's media key (:func:`media_key`): of the CALL answer's
+``crypto_key`` when that is a non-empty text, else of the content key the client named in its
+own CALL (:attr:`~.session.CallAnswer.call_key`). A command is an XZYH frame whose body is
 replaced by ``tag | iv | counter | ciphertext``, a notification carries ``tag | iv |
 ciphertext`` after its frame header.
 
 Declared (eufy app); the ``crypto_key`` rule is not verified on hardware. A HomeBase 3's
-CALL 200 carries no ``crypto_key`` (verified), so its calls take the ``sdp_info`` key.
+CALL 200 carries no ``crypto_key`` (verified), so its calls take the client's own key.
 See ``docs/protocol/rtc-signaling.md`` § Command encryption.
 """
 

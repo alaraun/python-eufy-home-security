@@ -65,7 +65,7 @@ from eufy_home_security.testing.rtc_media import (
 )
 
 from .test__tasks import converts_its_cancel
-from .test_media_call import DEVICE, OTHER_SDP, StubSignaling, offer, open_call, pair
+from .test_media_call import DEVICE, IV, KEY, OTHER_SDP, StubSignaling, offer, open_call, pair
 
 OPEN_BODY = json.dumps({"cmd": 1003, "mChannel": 3, "payload": {"streamtype": 2}}).encode()
 OPEN = LiveCommand(1350, OPEN_BODY)
@@ -74,11 +74,15 @@ STOP = LiveCommand(1004, struct.pack("<I", 3))
 
 
 async def live(
-    device: FakeLiveDevice, *, signaling: StubSignaling | None = None, **kwargs: Any
+    device: FakeLiveDevice,
+    *,
+    signaling: StubSignaling | None = None,
+    own: tuple[str, str] = (KEY, IV),
+    **kwargs: Any,
 ) -> tuple[Any, StubSignaling, PipeIce]:
     signaling = signaling or StubSignaling(offer())
     client, end = pair()
-    call = await open_call(signaling, client)
+    call = await open_call(signaling, client, content_key=own[0], content_iv=own[1])
     device.attach(end, call.offer)
     kwargs = {"open_command": OPEN, "stop_command": STOP, **kwargs}
     stream = await start_live(call, channel=3, heartbeat_interval=0, **kwargs)
@@ -107,16 +111,22 @@ async def test_the_open_succeeds_on_the_answer_and_the_stop_goes_before_the_hang
     assert closed == ["x"]
 
 
-async def test_the_commands_and_frames_take_the_answers_crypto_key_and_iv() -> None:
-    """The answer's ``sdp_info`` names other secrets than the device uses; its
-    ``crypto_key`` / ``crypto_iv`` seal the open and stop and the video."""
-    device = FakeLiveDevice(VideoCodec.H264)
-    signaling = StubSignaling(
-        offer(OTHER_SDP, crypto_key=MEDIA_KEY.decode(), crypto_iv=MEDIA_IV.decode())
-    )
+@pytest.mark.parametrize(
+    ("own", "extra"),
+    [((KEY, IV), {}), (("C" * 16, "V" * 12), {"crypto_key": KEY, "crypto_iv": IV})],
+    ids=["own", "crypto-key"],
+)
+async def test_the_commands_and_frames_take_the_clients_own_key_or_the_crypto_key(
+    own: tuple[str, str], extra: dict[str, str]
+) -> None:
+    """The device seals the video and opens the open and stop under one key and IV, the
+    client's own or the answer's ``crypto_key`` / ``crypto_iv``; the answer's ``sdp_info``
+    names others, which are not used."""
+    device = FakeLiveDevice(VideoCodec.H264, key=MEDIA_KEY, iv=MEDIA_IV)
+    signaling = StubSignaling(offer(OTHER_SDP, **extra))
     try:
         async with asyncio.timeout(5):
-            stream, signaling, _client = await live(device, signaling=signaling)
+            stream, signaling, _client = await live(device, signaling=signaling, own=own)
             first = await anext(stream)
             await stream.aclose()
     finally:
@@ -478,7 +488,7 @@ async def test_a_cancel_of_the_closer_during_close_reaches_it() -> None:
 
 async def test_a_short_crypto_key_is_the_command_routes_key_padded_with_zero_bytes() -> None:
     """A short ``crypto_key`` keys the command route zero-padded to 16 bytes; the
-    ``sdp_info`` key is not used instead."""
+    client's own key is not used instead."""
     signaling = StubSignaling(offer(DEVICE, crypto_key="short"))
     client, _end = pair()
     call = await open_call(signaling, client, encrypted=False)
@@ -493,17 +503,9 @@ async def test_a_short_crypto_key_is_the_command_routes_key_padded_with_zero_byt
 
 
 async def test_a_media_key_the_command_route_cannot_take_hangs_the_call_up() -> None:
-    short = SdpInfo(
-        audio_ssrc=1,
-        video_ssrc=2,
-        ice_ufrag=DEVICE.ice_ufrag,
-        ice_pwd=DEVICE.ice_pwd,
-        content_key="\x00" * 16,
-        content_iv=DEVICE.content_iv,
-    )
-    signaling = StubSignaling(offer(short))
+    signaling = StubSignaling(offer())
     client, _end = pair()
-    call = await open_call(signaling, client, encrypted=False)
+    call = await open_call(signaling, client, encrypted=False, content_key="\x00" * 16)
     closed: list[str] = []
     with pytest.raises(ProtocolError, match="empty"):
         await start_live(
@@ -748,8 +750,8 @@ LIVE_INFO = SdpInfo(
     video_ssrc=0x05060708,
     ice_ufrag="dev01",
     ice_pwd="devpassword0123456789ab",
-    content_key=MEDIA_KEY.decode(),
-    content_iv=MEDIA_IV.decode(),
+    content_key="s" * 16,
+    content_iv="t" * 12,
 )
 
 

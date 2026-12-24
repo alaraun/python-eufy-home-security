@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import socket
+import struct
 import subprocess
 import sys
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from eufy_home_security.p2p.xzyh import FrameCipher, FrameType
+from eufy_home_security.p2p.xzyh import (
+    HEADER_LEN,
+    FrameCipher,
+    FrameType,
+    decode_frame,
+    encode_frame,
+)
 from eufy_home_security.rtc import codec
 from eufy_home_security.rtc.codec import BodyType, CallBody, Header, MessageBody, MessageType
+from eufy_home_security.rtc.command import encrypt_command
+from eufy_home_security.rtc.data_channel import DataMsgType, KcpDataChannel, LinkMessage
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.testing import SYNTHETIC
 from eufy_home_security.testing.rtc import (
@@ -150,6 +159,62 @@ def test_the_webrtc_fakes_static_key_bodies_go_in_clear(monkeypatch: pytest.Monk
         (0x0517, bytes(16)),
         (FrameType.NOTIFY_PAYLOAD, b'{"cmd": 1}\x00\x00'),
     ]
+
+
+class _Channel:
+    """A data channel that keeps what the fake station sends."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, bytes]] = []
+
+    def send_nowait(self, frame: bytes, *, msg_type: int) -> None:
+        self.sent.append((msg_type, frame))
+
+
+def _keyed_station(channel: _Channel) -> FakeRtcStation:
+    """A fake station whose call is keyed ``k...`` and whose data channel is ``channel``."""
+    fake = FakeRtcStation(serial=SYNTHETIC.station_sn)
+    fake._call_key = "k" * 16
+    fake.device_channels.append(cast(KcpDataChannel, channel))
+    return fake
+
+
+@pytest.mark.parametrize("fault", ["wrong key", "damaged tag"])
+@pytest.mark.parametrize(
+    ("ftype", "code"), [(FrameType.PARAM_NOTIFY, -104), (FrameType.CMD_TRANSFER, -5), (1224, None)]
+)
+def test_the_fake_station_refuses_a_command_it_cannot_open_with_a_clear_code(
+    ftype: int, code: int | None, fault: str
+) -> None:
+    """The acknowledgement a HomeBase 3 sends: header byte 0x0a 10 around a clear 132-byte
+    body; a frame type whose code was not measured gets none."""
+    channel = _Channel()
+    fake = _keyed_station(channel)
+    key = b"w" * 16 if fault == "wrong key" else fake.key
+    sealed = bytearray(encrypt_command(key, encode_frame(ftype, b"{}", bytes(6)), 0))
+    if fault == "damaged tag":
+        sealed[HEADER_LEN] ^= 1
+    fake._on_client_message(LinkMessage(DataMsgType.COMMAND, 0, bytes(sealed)))
+
+    assert fake.refused == ["command not opened: RTC command reply did not authenticate"]
+    assert fake.commands == []
+    answers = [(kind, decode_frame(data)) for kind, data in channel.sent]
+    assert [(k, f.type, f.subheader[0], f.payload) for k, f in answers] == (
+        []
+        if code is None
+        else [(DataMsgType.COMMAND, ftype, 10, struct.pack("<i", code) + bytes(128))]
+    )
+
+
+def test_the_fake_station_acknowledges_in_a_clear_132_byte_body() -> None:
+    """Header byte 0x0a 1 and a code behind which all is zero; a longer answer stays whole."""
+    channel = _Channel()
+    fake = _keyed_station(channel)
+    listing = struct.pack("<i", 0) + b"list"
+    for body in (bytes(16), listing):
+        fake.send_station_frame(FrameType.CMD_TRANSFER, body, bytes(6), 0)
+    frames = [decode_frame(data) for _, data in channel.sent]
+    assert [(f.subheader[0], f.payload) for f in frames] == [(1, bytes(132)), (1, listing)]
 
 
 _HOLD_A_PORT = """

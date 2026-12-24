@@ -1,13 +1,13 @@
 """A live call: the kind-6 CALL that carries a camera's live media.
 
 :func:`open_media_call` places the private media CALL on a logged-in signaling client
-(channel = the camera's channel), reads the device's answer (its ``sdp_info``: ICE
-credentials, content key and IV), runs ICE as the controlled side with the candidates
+(channel = the camera's channel), reads the device's answer (the ICE credentials of its
+``sdp_info``), runs ICE as the controlled side with the candidates
 exchanged as INFO ``{"candidate": ...}``, and returns a :class:`MediaCall` whose
 :meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): plain RTP,
-the in-frame layer under the answer's call key and IV
-(:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device INFO
-changes neither) when the station encrypts, each frame's trailer checked and taken off
+the in-frame layer under the call's key and IV, the client's own unless the answer replaces
+them (:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device
+INFO changes neither) when the station encrypts, each frame's trailer checked and taken off
 because the client's own ``sdp_info`` asks for it (:attr:`~.sdp.SdpInfo.frame_trailer`; the
 answer's flag is not read). Closing the stream runs the caller's stop and
 hangs the call up. A failure before the call is up hangs it up and closes the connection.
@@ -40,7 +40,7 @@ from .live_media import RtcMediaReceiver
 from .live_stream import FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, RtcLiveStream
 from .media import TurnServer
 from .sdp import SdpInfo
-from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, note_info_fields
+from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, log_answer, note_info_fields
 from .signaling import CallEventKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class MediaCall:
 
 
 def media_cipher(answer: CallAnswer, *, encrypted: bool) -> MediaCipher | None:
-    """The in-frame cipher of the answer's call key and IV, None for a clear call.
+    """The in-frame cipher of the call's key and IV, None for a clear call.
     Raises :class:`~..exceptions.ProtocolError` for a key shorter than 16 bytes or an IV
     shorter than 8 (:meth:`~.frame_crypto.MediaCipher.from_text`)."""
     if not encrypted:
@@ -130,7 +130,7 @@ def media_cipher(answer: CallAnswer, *, encrypted: bool) -> MediaCipher | None:
     try:
         return MediaCipher.from_text(answer.call_key, answer.call_iv)
     except ValueError as err:
-        raise ProtocolError(f"the device's media key does not fit: {err}") from err
+        raise ProtocolError(f"the call's media key does not fit: {err}") from err
 
 
 async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent, log_name: str) -> None:
@@ -170,14 +170,15 @@ async def open_media_call(
     """Place the live call for the camera on ``channel`` through ``failover`` (the
     station's signaling servers, :meth:`~.failover.CallFailover.call`) and connect it.
 
-    ``content_key``/``content_iv`` are the client's own call secrets (16 and 12
-    characters); ``encrypted`` says whether the station seals the frames. Raises the
-    answer's errors (:class:`~..exceptions.CallRefusedError`,
-    :class:`~..exceptions.DeviceTimeoutError`), :class:`~..exceptions.ProtocolError` for an
-    answer that does not decode or whose key or IV the in-frame cipher cannot take (before
-    ICE gathers, :func:`media_cipher`), and :class:`~..exceptions.DeviceTimeoutError` when ICE
-    does not connect within ``ice_timeout``; the call is then hung up and ``ice`` closed.
-    ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
+    ``content_key``/``content_iv`` are the client's own call secrets (16 and 12 characters),
+    the call's key and IV unless the answer replaces them; ``encrypted`` says whether the
+    station seals the frames. Raises the answer's errors
+    (:class:`~..exceptions.CallRefusedError`, :class:`~..exceptions.DeviceTimeoutError`),
+    :class:`~..exceptions.ProtocolError` for an answer that does not decode or for a key or IV
+    the in-frame cipher cannot take (before ICE gathers, :func:`media_cipher`), and
+    :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect within ``ice_timeout``;
+    the call is then hung up and ``ice`` closed. ``answer_timeout`` bounds the CALL step from
+    the first CALL to the device's answer.
     """
     info = SdpInfo.generate(
         content_key=content_key, content_iv=content_iv, data_channel=False, rng=rng
@@ -194,7 +195,8 @@ async def open_media_call(
             deadline=deadline,
             on_call=placed.append,
         )
-        answer = CallAnswer.parse(await failover.answer(call, deadline))
+        answer = CallAnswer.parse(await failover.answer(call, deadline), offer=info)
+        log_answer(answer, log_name=failover.log_name, call="live call")
         cipher = media_cipher(answer, encrypted=encrypted)  # before ICE: the call's key
         lines = await ice.gather(
             local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
