@@ -86,6 +86,7 @@ from .ice import (
     IceLinkCounts,
     IceTransport,
     candidate_type,
+    hold_relay,
     link_counts_of,
     require_aioice,
     selected_pair_of,
@@ -264,6 +265,7 @@ class IceReport:
 
     outcome: StepOutcome
     local_types: dict[str, int] = field(default_factory=dict)
+    """The client's candidates that went out: no relay when a direct path answered."""
     remote_types: dict[str, int] = field(default_factory=dict)
     selected: tuple[str, str] | None = None
 
@@ -544,6 +546,13 @@ class _RecordingIce:
     def __init__(self, inner: IceAgent, run: _Run) -> None:
         self._inner = inner
         self._run = run
+
+    def on_relay_candidate(self, take: Callable[[list[str]], None]) -> None:
+        def note(lines: list[str]) -> None:
+            self._run.local_candidates.extend(lines)
+            take(lines)
+
+        hold_relay(self._inner, note)
 
     async def gather(
         self, *, local_ufrag: str, local_pwd: str, turn: TurnServer | None
