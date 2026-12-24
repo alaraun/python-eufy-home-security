@@ -6,10 +6,10 @@ lock's answer is read. The library holds these as pure codecs
 (`devices.lock_routes`), and sends them over a station session or the MQTT broker
 (§ Commands).
 
-**Grade: declared (eufy app); not tested on hardware.** Every byte below follows the eufy
-app's behaviour; no lock has answered any of it. The ECIES scheme is pinned against the
-app's own output for synthetic keys. Unlock is a physical security action: a command is a
-codec output until a lock owner has tested the path.
+**Grade: declared (eufy app); not verified on hardware.** Every byte below follows the eufy
+app's behaviour; only the 1911 form was reported working by a user. The ECIES scheme is pinned
+against the app's own output for synthetic keys. Unlock is a physical security action: a
+command is a codec output until a lock owner has tested the path.
 
 All P2P forms travel to the lock's **station** (for a Wi-Fi lock without a HomeBase, the
 lock is its own station) as the payload of a P2P command inside the station's command
@@ -43,7 +43,7 @@ lock configuration (`devices/_lock_routes_data.py`, `scripts/gen_lock_routes.py`
 | T8530 | 1961 (plain JSON) | current |
 | T8501, T8503 | 1930 (ECIES-wrapped key) | current |
 | T8501, T8503 reporting parameter 6610 = `"1"` | 1930 (ECDH key) | current |
-| T8500, T8510 | 1911 (a BLE frame through the station) | current; no codec here |
+| T8500, T8510 behind a station | 1911 (a BLE frame through the station) | current |
 | T85D0, T85D2, T85F0, T85F1, T85F2, T85F3, T85L0, T85L1, T85P0, T85P1, T8506 with 7th serial character `8`; T8531, T8532, T85M0, T85M1, T85V0 not behind a station | MQTT (the 1940 frame over the eufy cloud's broker) | current; sent over the broker ([mqtt.md](mqtt.md#lock-commands)) |
 
 A lock of the MQTT row on its own (the T8531, T8532, T85M0, T85M1 and T85V0 by the
@@ -54,8 +54,9 @@ library skips that station (no WebRTC link, an entry without the WebRTC inputs, 
 that does not parse), the lock is still served over MQTT, as the eufy app locks it
 ([mqtt.md](mqtt.md#which-devices)). A lock of a P2P row on its own (the T8501, T8502, T8503,
 T8520, T8530 and the T8506 unless its 7th serial character is `8`) takes that form over its
-own station, and the T8500 and T8510 their 1911 frame; with that station skipped it takes no
-command.
+own station; with that station skipped it takes no command. The 1911 frame of the T8500 and
+T8510 needs another station that passes it on over Bluetooth, so the library refuses the
+command for one the device list pairs to none.
 
 The HKDF thresholds are the app's defaults for two Remote Config values; the generator takes
 a fetched Remote Config over them when it names the keys. Versions compare as the app
@@ -83,10 +84,9 @@ or parameter picks between them, and the library ports both.
   absent `admin_user_id` out too.
 - **Result**: an answer code 0 is accepted (the state change follows). The lock's answer can
   also say it already is there: "already unlocked" is 48 and "already locked" 49 on the 1940
-  form (P2P and MQTT), 0x50 and 0x51 on the 1930 form (declared, eufy app; no lock seen to
-  send them). The 1961 form has no such answer known to the library. Any other code is
-  refused.
-  A well-formed answer for another lock, another command or another time value (both
+  form (P2P and MQTT), 0x50 and 0x51 on the 1930 and 1911 forms (declared, eufy app; no lock
+  seen to send them). The 1961 form has no such answer known to the library. Any other code is
+  refused. A well-formed answer for another lock, another command or another time value (both
   times positive as signed 32-bit hex, as the app reads them, and different) raises
   `LockReplyMismatchError` (the caller keeps waiting); anything that does not decode raises
   `ProtocolError`.
@@ -171,6 +171,44 @@ answer frame is `FF 09 | length | version | device type | command | C0 | body | 
 length field is not read). A version other than 33 means the body is encrypted under the
 request's key. The first byte of the body is the result code.
 
+## 1911: a BLE frame through the station
+
+The station the lock is paired to (a HomeBase or a Wi-Fi bridge) passes the frame on over
+Bluetooth. The owner id and the short user id are those of the **lock's** member record and
+the name is the account's nickname, as on the other forms; the serial in the key and the IV
+is the **station's**.
+
+Body (on/off TLV): `A1 02 <short user id, 2 bytes BE> | A2 01 <1 lock, 0 unlock> |
+A3 04 <Unix time u32 LE> | A4 <length> <nickname UTF-8>`. The library cuts a nickname to the
+whole characters that fit in 255 bytes, the bound of the length field.
+
+Plaintext: `{"channel": 0, "lock_cmd": 8, "lock_payload": "<body base64>", "seq_num"}`,
+written compact in that order.
+
+Blob: the plaintext zero-padded to whole AES blocks, then AES-128-CBC/PKCS#7 under the
+**station lock key** with the station serial's IV, base64. The key, from the 40-character
+owner id `A` and the 16-character station serial `S` (UTF-8 bytes), is
+`key[i] = seed[i] + S[(S[i]·3 + 5) mod 16] + A[(A[i]·3 + 5) mod 40]` (mod 256) with
+`seed = 68 AD B8 26 95 63 92 11 A1 87 36 39 D2 9E 91 59`.
+
+The P2P payload object is `{"account_id", "cmd": 1911, "mChannel", "mValue3": 0,
+"payload": {"payload": "<blob>"}}` on the lock's channel.
+
+**Answer**: the station's result says only that it took the frame. The lock answers with a
+notify `{"cmd": 1911, "payload": {"lock_cmd": 8, "lock_payload": "<base64>"}}`, sealed under
+the same key and IV; its first byte is the result (0 accepted, 0x50 already unlocked, 0x51
+already locked, anything else refused). A notify 1918 with `err` 1 says that the station got no
+answer from the lock. None of them has to name the lock's serial: `dev_sn`, else `mChannel`,
+says which lock it is about. One that names neither a paired device by `dev_sn` nor a
+Bluetooth lock by `mChannel` is taken for the only command waiting.
+
+**Sequence number**: one per station, not per lock. A report `R` (notify 1916) puts `R + 1`
+on the wire and resends the waiting command; with nothing stored the current Unix time + 1
+is sent. A -151 result waits for that report.
+
+Grade: declared (eufy app); lock and unlock reported working by a user
+([hardware-verification.md](../reference/hardware-verification.md#reported-by-users)).
+
 ## ECIES
 
 P-256 ECIES as the station's session handshake uses it ([session-crypto.md](session-crypto.md)):
@@ -187,9 +225,9 @@ alone) and return the `LockState` once the lock reports the asked state. A stati
 acknowledgement alone never counts. In order:
 
 1. **Before sending** (nothing goes out on a refusal). `lock_control(device_sn)` decides
-   from the route, the firmware and the cloud record, without a session: no route, the
-   1911 form, or a station route whose station this client does not run raise
-   `UnsupportedError`; an account whose member record for the lock names a
+   from the route, the firmware and the cloud record, without a session: no route, a
+   1911 lock paired to no station, or a station route whose station this client does not
+   run raise `UnsupportedError`; an account whose member record for the lock names a
    guest (`member_type` 0, or none named, which the app reads as 0) raises
    `GuestAccessError`, as the app refuses guests. A cloud entry without a member record
    raises `UnsupportedError`, as the app sends nothing then; a record without
@@ -213,18 +251,19 @@ acknowledgement alone never counts. In order:
    while the station was offline, a cloud copy, a late push), so the command is sent also
    when the reading already is the asked state, unknown or offline.
 2. **The station's result** (P2P): a non-zero code raises `CommandRejectedError(code)`,
-   except -151 (sequence number refused) on the 1940 and 1930 forms, where the wait for the
-   lock's answer goes on, as in the app. On the 1961 form the station's result is the
+   except -151 (sequence number refused) on the 1940, 1930 and 1911 forms, where the wait for
+   the lock's answer goes on, as in the app. On the 1961 form the station's result is the
    lock's answer: any non-zero code refuses, -151 included. Over MQTT the broker's
    acknowledgement takes its place (15 s; [mqtt.md](mqtt.md#lock-commands)).
 3. **The lock's answer** (1940 and 1930: a through-data notify `{"cmd": 1940|1930,
-   "payload": {"dev_sn": ..., ...}}`; over MQTT a device message on the response topic):
-   an answer to another request (another time value) is skipped. "Already locked" to a
-   lock command, or "already unlocked" to an unlock (the codes above), is the lock's own
-   word on its state: the reading takes it (`source` `lock`) and the call returns at
-   once. Any other non-zero code, the "already" code of the other state included, raises
-   `CommandRejectedError(code)` and leaves the reading as it was. A -151 followed by
-   neither an answer nor a resend within the wait raises `CommandRejectedError(-151)`.
+   "payload": {"dev_sn": ..., ...}}`; 1911: [its own](#1911-a-ble-frame-through-the-station);
+   over MQTT a device message on the response topic): an answer to another request (another
+   time value) is skipped. "Already locked" to a lock command, or "already unlocked" to an
+   unlock (the codes above), is the lock's own word on its state: the reading takes it
+   (`source` `lock`) and the call returns at once. Any other non-zero code, the "already" code
+   of the other state included, raises `CommandRejectedError(code)` and leaves the reading as
+   it was. A -151 followed by neither an answer nor a resend within the wait raises
+   `CommandRejectedError(-151)`.
 4. **The state**: the asked state from any source (the lock's status report, `0x4A` in the
    1940 through data: a code byte, then `A1` the battery level and `A2` the lock-state
    code, a missing entry read as 0 as the app reads it; a parameter dump or notify; a push)
@@ -282,10 +321,11 @@ lock's answer or its state.
 station's notify 1916 `{"dev_sn", "seq_num", "bus_type", "lock_cmd"}`) is stored as `R + 1`,
 each send takes the stored value plus one and stores it, so a report `R` puts `R + 2` on the
 wire; with nothing stored the current Unix time stands in. A 1916 naming the waiting 1940
-command (`lock_cmd` the on/off command) resends it with the next number, each time one
-arrives within the wait. The 1961 form counts on one number per station client from a random
-start below 1000; a 1916 of a 1961 lock moves it to `R + 1`. All are kept in memory, as the
-app keeps them: a restart starts again from these fallbacks.
+command (`lock_cmd` the on/off command) resends it with the next number, each time one arrives
+within the wait. The 1961 form counts on one number per station client from a random start
+below 1000; a 1916 of a 1961 lock moves it to `R + 1`. The 1911 form counts per station ([its
+own rule](#1911-a-ble-frame-through-the-station)). All are kept in memory, as the app keeps
+them: a restart starts again from these fallbacks.
 
 **Public keys.** The 1961 (ECIES) and 1930 forms need the lock's key:
 `EufyCloudApi.async_get_lock_public_key(device_sn, key_type)`, a signed GET of
@@ -327,7 +367,7 @@ answered, whatever used it) each say that it is online. The push that calls a lo
 ## Not covered
 
 - The app's status query over MQTT: the library sends none.
-- The 1911 form (T8500, T8510): the BLE frame through the station is not built;
-  `lock_control()` says so.
+- The 1911 form's other `lock_cmd` values (status query, status report, settings): only
+  lock and unlock and their answer are read.
 - Multi-packet frames: a lock command and its answer fit one packet; a multi-packet answer
   raises `ProtocolError`.

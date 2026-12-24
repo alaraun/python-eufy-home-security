@@ -7,7 +7,7 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
 1. refusals before anything is sent (:mod:`~..lock_commands.control`), one command per lock;
 2. the station's result: a non-zero code refuses the command, except the sequence refusal
    (-151) on the through-data forms, where the lock's answer is still awaited;
-3. the lock's answer (1940/1930 through data; 1961 rides the station's result): an answer
+3. the lock's answer (1940/1930/1911 through data; 1961 rides the station's result): an answer
    to another request is skipped, "already there" is the lock's report of the asked state, a
    refusal raises :class:`CommandRejectedError`;
 4. the lock's state: the asked state returns it, a fault state raises
@@ -17,10 +17,10 @@ station's 1350 wrapper on the lock's channel, and counts only once the lock's st
 
 A command is sent whatever the lock's reading says, which can be old.
 
-A lock's sequence report (1916) stores its number (for a 1961 lock: the shared counter) and
-resends a pending 1940 command with the next one, as the app does. A command the station
-refused for its sequence number (-151) that gets neither answer nor resend within the wait
-raises :class:`CommandRejectedError` with code -151.
+A lock's sequence report (1916) stores its number (for a 1961 lock: the shared counter, for a
+1911 lock: the station's) and resends a pending 1940 or 1911 command with the next one, as the
+app does. A command the station refused for its sequence number (-151) that gets neither answer
+nor resend within the wait raises :class:`CommandRejectedError` with code -151.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from ..exceptions import (
     LockReplyMismatchError,
     UnsupportedError,
 )
-from ..lock_commands import anker, cm2
+from ..lock_commands import anker, ble, cm2
 from ..lock_commands.actions import LockAction, LockReply, LockResult
 from ..lock_commands.control import (
     ALREADY_STATES,
@@ -77,11 +77,13 @@ _LOGGER = logging.getLogger(__name__)
 
 SEQ_REPORT_COMMAND: Final = 1916
 """The station's notify of a lock's sequence number."""
+PASS_ERROR_COMMAND: Final = 1918
+"""The station's notify that a 1911 frame did not reach its lock (``err`` 1)."""
 KEY_TYPE_ECC: Final = 2
 """``app/public_key/query`` type of the key a command's AES key is wrapped to."""
 KEY_TYPE_ECDH: Final = 3
 """``app/public_key/query`` type of the lock's ECDH key."""
-_THROUGH_DATA: Final = frozenset({cm2.P2P_COMMAND, anker.COMMAND_1930})
+_THROUGH_DATA: Final = frozenset({cm2.P2P_COMMAND, anker.COMMAND_1930, ble.COMMAND_1911})
 
 
 class LockCloud(LockAccount, Protocol):
@@ -225,9 +227,11 @@ class StationLockControl:
     def on_notify(self, obj: Mapping[str, Any], _cipher: FrameCipher) -> None:
         """Take a lock's sequence report, answer or status report from a notify."""
         command = json_int(obj.get("cmd"))
-        if command != SEQ_REPORT_COMMAND and command not in _THROUGH_DATA:
+        if command not in (SEQ_REPORT_COMMAND, PASS_ERROR_COMMAND) and command not in _THROUGH_DATA:
             return
         payload = _payload(obj)
+        if payload is not None and self._on_1911_notify(command, obj, payload):
+            return
         serial = None if payload is None else payload.get("dev_sn")
         if payload is None or not isinstance(serial, str):
             return
@@ -239,6 +243,64 @@ class StationLockControl:
             self._on_answer(pending, payload)
         if command == cm2.P2P_COMMAND:
             self._on_status(serial, payload)
+
+    def _pending_1911(self, obj: Mapping[str, Any], payload: Mapping[str, Any]) -> _Pending | None:
+        """The waiting 1911 command a notify is about: that of the paired device its
+        ``dev_sn`` names, else of the Bluetooth lock on its channel, else the only one."""
+        waiting = [p for p in self._pending.values() if p.form is LockForm.P2P_1911]
+        paired = [d for d in self._station.devices if d.device_sn != self._station.serial]
+        named = [d.device_sn for d in paired if d.device_sn == payload.get("dev_sn")]
+        if not named and (channel := json_int(obj.get("mChannel"))) is not None:
+            named = [
+                d.device_sn
+                for d in paired
+                if d.channel == channel and self.form(d) is LockForm.P2P_1911
+            ]
+        if named:
+            waiting = [p for p in waiting if p.device_sn in named]
+        return waiting[0] if len(waiting) == 1 else None
+
+    def _on_1911_notify(
+        self, command: int | None, obj: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> bool:
+        """Take a notify of the 1911 form, whose sequence number is the station's; whether
+        it was one."""
+        pending = self._pending_1911(obj, payload)
+        on_off = json_int(payload.get("lock_cmd")) == ble.LOCK_CMD_ON_OFF
+        if pending is not None or command in (PASS_ERROR_COMMAND, ble.COMMAND_1911):
+            _LOGGER.debug(
+                "%s: notify %s, lock_cmd %s, err %s, seq_num %s, mChannel %s, dev_sn %s",
+                redact_serial(self._station.serial),
+                command,
+                json_int(payload.get("lock_cmd")),
+                json_int(payload.get("err")),
+                json_int(payload.get("seq_num")),
+                json_int(obj.get("mChannel")),
+                "named" if payload.get("dev_sn") else "absent",
+            )
+        if command == SEQ_REPORT_COMMAND:
+            seq = json_int(payload.get("seq_num"))
+            if pending is None or seq is None:
+                return False
+            self._sequences.report(self._station.serial, seq - 1)  # the next send carries seq + 1
+            if on_off and pending.resend is not None and not pending.answer.done():
+                pending.resend()
+            return True
+        if command == PASS_ERROR_COMMAND:
+            failed = json_int(payload.get("err")) == 1 and on_off
+            if pending is not None and failed and not pending.answer.done():
+                pending.answer.set_exception(
+                    DeviceTimeoutError(
+                        f"{redact_serial(pending.device_sn)}: the station got no answer from the lock",
+                        device_sn=pending.device_sn,
+                    )
+                )
+            return True
+        if command == ble.COMMAND_1911:
+            if pending is not None:
+                self._on_answer(pending, payload)
+            return True
+        return False
 
     def _on_sequence(self, serial: str, payload: Mapping[str, Any]) -> None:
         seq = json_int(payload.get("seq_num"))
@@ -273,6 +335,12 @@ class StationLockControl:
         except Exception as err:
             pending.answer.set_exception(err)
             return
+        _LOGGER.debug(
+            "%s: the lock answered %s (code %d)",
+            redact_serial(pending.device_sn),
+            reply.result.value,
+            reply.code,
+        )
         pending.answer.set_result(reply)
 
     def _on_status(self, serial: str, payload: Mapping[str, Any]) -> None:
@@ -338,6 +406,8 @@ class StationLockControl:
             return _Sent(
                 request.command, request.payload, read=lambda a: cm2.parse_on_off_reply(a, request)
             )
+        if form is LockForm.P2P_1911:
+            return self._build_1911(device, action, user_name, now)
         user = anker.AnkerUser(device.owner_user_id, user_name, device.short_user_id)
         if form is LockForm.P2P_1961_PLAIN:
             plain = anker.build_1961_plain_request(action, user)
@@ -364,6 +434,37 @@ class StationLockControl:
             lock_ecdh_public_key=key if ecdh else None,
         )
         return _Sent(cm.command, cm.payload, read=lambda a: anker.parse_1930_reply(a, cm))
+
+    def _build_1911(
+        self, device: CloudDevice, action: LockAction, user_name: str, now: float
+    ) -> _Sent:
+        """The 1911 request of a Bluetooth lock: named for the lock's member record and the
+        account's nickname as on the other forms, keyed with the station's serial and counted
+        on the station's sequence number (docs/protocol/locks.md § 1911)."""
+        serial = device.device_sn
+        station_sn = self._station.serial
+        admin, short = self._key_user(device), device.short_user_id
+        if not admin or not short:
+            raise UnsupportedError(
+                f"{redact_serial(serial)}: a 1911 command needs the owner's user id and the "
+                "lock member's short user id, which the device list leaves out",
+                device_sn=serial,
+            )
+        try:
+            request = ble.build_1911_request(
+                action,
+                admin_user_id=admin,
+                short_user_id=short,
+                nickname=user_name,
+                station_sn=station_sn,
+                seq_num=self._sequences.next(station_sn),
+                timestamp=int(now),
+            )
+        except ValueError as err:
+            raise UnsupportedError(f"{redact_serial(serial)}: {err}", device_sn=serial) from err
+        return _Sent(
+            request.command, request.payload, read=lambda a: ble.parse_1911_reply(a, request)
+        )
 
     def _require_cloud(self, serial: str) -> LockCloud:
         if self._cloud is None:
@@ -424,7 +525,7 @@ class StationLockControl:
             ):
                 pending.state.set_result(reading.state)
 
-        if form in (LockForm.P2P_1940, LockForm.P2P_1940_HKDF):
+        if form in (LockForm.P2P_1940, LockForm.P2P_1940_HKDF, LockForm.P2P_1911):
 
             def resend() -> None:
                 async def again() -> None:
@@ -457,7 +558,7 @@ class StationLockControl:
             try:
                 done = await self._first(pending, budget, serial, "answer")
             except DeviceTimeoutError:
-                if not pending.refused:
+                if not pending.refused or pending.answer.done():
                     raise
                 raise CommandRejectedError(
                     pending.sent.command,

@@ -133,12 +133,12 @@ def lock_control(form: LockForm | None, device: CloudDevice) -> LockControl:
     account connects). Reads the model's bundled data the client loaded at discovery."""
     if form is None:
         return LockControl(form=None, path=None, reason="no lock command route for this model")
-    if form is LockForm.P2P_1911:
+    if form is LockForm.P2P_1911 and device.station_sn in (None, "", device.device_sn):
         return LockControl(
             form=form,
             path=None,
             reason="the lock takes its commands as Bluetooth frames through its station, "
-            "which this library does not build",
+            "and the device list pairs it to no station that would pass them on",
         )
     if form is LockForm.MQTT and not is_mqtt_device(device):
         return LockControl(form=form, path=None, reason=NOT_SELECTED_FOR_MQTT)
