@@ -21,6 +21,8 @@
 | [protocol/README.md](protocol/README.md) | The wire formats: cloud, P2P transport, session crypto, commands, events, media, MQTT, the WebRTC protocol layers |
 
 Scope: the eufy HomeBase 3 (T8030) and the cameras paired to it, over local P2P,
-with the eufy cloud used only for login, keys and push. Models and capabilities are
+with the eufy cloud used only for login, keys and push; and, on request, devices the eufy
+app reaches over WebRTC, whose connections eufy's servers set up and
+[may relay](protocol/rtc-signaling.md#direct-or-relayed). Models and capabilities are
 marked *verified* (proven on hardware), *declared* (from the app, unproven) or
 *unknown*; settings come from per-model files generated from eufy's own code.

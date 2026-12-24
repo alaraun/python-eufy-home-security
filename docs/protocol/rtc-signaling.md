@@ -484,6 +484,30 @@ The eufy app's score also weighs when a server was last used and a value of its 
 cache; the session does not, and it does not read back the records it reports to
 `on_server_info`.
 
+### Direct or relayed
+
+eufy's signaling server carries every login and CALL, so no WebRTC connection comes up
+without it. The connection itself, a data channel or a live call, runs on the ICE pair the
+station picks: directly between the two sides, or through the TURN relay the CALL's answer
+names **[app]**. The client offers both and refuses neither.
+
+A station on the client's own LAN may pick the relay: 4 of 20 data channels to a HomeBase 3
+did, the others were direct **[verified]**. No channel changed its pair while it was watched
+(8 s for most, 130 s for one over the relay). `link.pair` of an entry in `last_attempts`
+names a connect's pair (above): `relay` on either side is a relayed connection.
+
+The relay sees both sides' addresses and the size and time of every packet, and can read
+what is not encrypted between client and station:
+
+- on a data channel the acknowledgements and the commands without a body, always, and every
+  command and notification of a station that does not seal them (a T8025;
+  [Command encryption](#command-encryption));
+- on a live call what anyone on the path can read ([Media plane](#media-plane)): the video
+  frames between the keyframes, or everything where the frames are not encrypted.
+
+The key of a call goes to the station inside the CALL, which is sealed for eufy's signaling
+server and not for the station, so that server can read it **[app]**.
+
 ## Media plane
 
 The app builds a remote SDP from a fixed template for the event path (`sdp.py`

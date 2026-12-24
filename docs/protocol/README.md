@@ -76,7 +76,9 @@ is the exception, because it can only be woken through eufy's servers.
 id, cipher 40) discovery, the handshake, arming, settings, parameter dumps, the event
 database, stills, live video and recording download are LAN-only. The cloud is
 contacted again only for a cipher key that stops unwrapping, a sharing change or a new
-device.
+device. The exception is the live view of a paired camera the eufy app streams over WebRTC
+(opt-in): eufy's signaling server sets up each call, and its video may run over eufy's relay
+([rtc-signaling.md § Direct or relayed](rtc-signaling.md#direct-or-relayed)).
 
 **Battery device on its own (verified on a T8170 camera).** Asleep, it answers no
 `LAN_SEARCH`; its only standing link is to eufy's PPPP rendezvous servers, and the wake

@@ -7,8 +7,11 @@
 
 Asyncio Python library and command-line tool for **eufy Security** systems. It talks
 to the HomeBase and its cameras directly over the local network, and uses eufy's cloud
-only for login, keys and push events. It is written for a Home Assistant integration,
-but it has no Home Assistant dependency and works on its own.
+for login, keys and push events. Devices the eufy app reaches over WebRTC (opt-in) are the
+exception: eufy's servers set up each of those connections and
+[may relay it](docs/protocol/rtc-signaling.md#direct-or-relayed). The library is written
+for a Home Assistant integration, but it has no Home Assistant dependency and works on its
+own.
 
 **Home Assistant users:** install the
 [Anker eufy Home Security integration](https://github.com/alaraun/homeassistant-eufy-home-security)
@@ -28,8 +31,11 @@ automatically, so do not add this repository to HACS.
 - **Local P2P to the station**: guard mode, status (battery, signal, storage,
   firmware), device settings, live video and audio, stored recordings and stills, the
   station's event history, pan/tilt presets, doorbell quick responses and a doorbell's
-  MiniBase Chimes (ringtone, volume, switch per chime). Once connected, commands and
-  state stay on your LAN.
+  MiniBase Chimes (ringtone, volume, switch per chime). Once connected to a station on
+  your LAN, commands and state stay on it.
+- **WebRTC (optional, `rtc` extra, experimental)**: stations and cameras the eufy app
+  reaches only that way. eufy's signaling server sets up each connection, which then runs
+  directly or over eufy's relay, also when the station is on your LAN.
 - **eufy cloud** (the `eufy_mega` backend): login with the e-mailed code or captcha,
   the device list, the per-station keys a local session needs, and firmware-update
   notices.
