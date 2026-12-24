@@ -322,6 +322,10 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     """A :class:`~.rtc_media.FakeLiveDevice` that serves every data call (a kind-5
     CALL) once its ICE connects (:meth:`~.rtc_media.FakeLiveDevice.attach_data`); None:
     the data channel echoes."""
+    clock_offset: float = 5.0
+    """How far the server's clock is ahead of the host's, in seconds. A LOGIN's 401 carries
+    the server's own time as its packet id, as eufy's does; every other answer repeats the
+    request's."""
 
     def __post_init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
@@ -516,9 +520,12 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         if self.transport is not None and not self.transport.is_closing():
             self.transport.sendto(codec.obfuscate(codec.encode_packet(header, body)), addr)
 
+    def _now(self) -> int:
+        return int(time.time() + self.clock_offset)
+
     def _header(self, message_type: int, **fields: Any) -> Header:
         self._counter = self._counter % 255 + 1
-        fields.setdefault("packet_id", int(time.time()))
+        fields.setdefault("packet_id", self._now())
         return Header(
             message_type=message_type,
             serial=self.serial,
@@ -616,8 +623,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def _challenge(self, header: Header, reply: Any) -> None:
         modulus = f"{server_key().public_key().public_numbers().n:0256x}"
-        blob = aes_ecb_encrypt(DEFAULT_SECRET, header.packet_id, modulus.encode())
-        reply(header.response(401, body_type=BodyType.DEFAULT_KEY_BLOB), blob)
+        own = dataclasses.replace(header, packet_id=self._now())
+        blob = aes_ecb_encrypt(DEFAULT_SECRET, own.packet_id, modulus.encode())
+        reply(own.response(401, body_type=BodyType.DEFAULT_KEY_BLOB), blob)
 
     def _identity_ok(self, key: str, salt: int, sealed: bytes) -> bool:
         plain = aes_ecb_decrypt(key, salt, sealed).rstrip(b"\0")

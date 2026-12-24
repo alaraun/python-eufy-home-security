@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import gc
 import json
 import logging
 import socket
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -135,6 +137,77 @@ async def test_an_unanswered_login_is_sent_again(
     await client.open()
     await client.login()
     assert len(fake.of_type(MessageType.LOGIN)) == 3
+
+
+@pytest.mark.parametrize("offset", [-60, -1, 0, 1, 60])
+async def test_a_login_works_whatever_the_servers_clock_says(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], offset: int
+) -> None:
+    fake.clock_offset = offset
+    async with asyncio.timeout(3):
+        client = await logged_in(make_client)
+        call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+        await call.wait_answer(3)
+    assert len(fake.of_type(MessageType.LOGIN)) == 2
+
+
+async def test_a_login_works_when_the_second_turns_before_the_401(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    sent = 1_789_000_000.95
+    fake.clock_offset = sent + 0.1 - time.time()
+    async with asyncio.timeout(3):
+        await logged_in(make_client, clock=lambda: sent)
+    asked, exchanged = (r.header.packet_id for r in fake.of_type(MessageType.LOGIN))
+    assert (asked, exchanged) == (1_789_000_000, 1_789_000_001)
+
+
+@pytest.mark.parametrize("behind", [1, 2])
+async def test_a_late_401_to_an_earlier_send_answers_no_later_request(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+    behind: int,
+) -> None:
+    """The first LOGIN's 401 arrives right before the answer to the re-send (``behind`` 1) or
+    to the key exchange (2)."""
+    monkeypatch.setattr(client_mod, "login_retry_delays", lambda _rng: [0.3] * 4)
+    login = fake._login
+    seen: list[tuple[Any, ...]] = []
+
+    def held(*args: Any) -> None:
+        seen.append(args)
+        if len(seen) == behind + 1:
+            login(*seen[0])
+        if len(seen) > 1:
+            login(*args)
+
+    monkeypatch.setattr(fake, "_login", held)
+    client = make_client()
+    await client.open()
+    async with asyncio.timeout(3):
+        await client.login()
+    assert client._session_key == fake.sessions[CONTACT]
+    assert [len(body) > 0 for _, body, _ in seen] == [False, False, True]
+
+
+@pytest.mark.parametrize("field", ["message_type", "counter", "route"])
+async def test_an_answer_to_another_request_is_not_the_logins(
+    fake: FakeRtcServer,
+    make_client: Callable[..., SignalingClient],
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+) -> None:
+    challenge = fake._challenge
+
+    def after_a_stray(header: Header, reply: Any) -> None:
+        stray = {field: getattr(header, field) + 1}
+        reply(dataclasses.replace(header, **stray).response(500), b"")
+        challenge(header, reply)
+
+    monkeypatch.setattr(fake, "_challenge", after_a_stray)
+    async with asyncio.timeout(3):
+        await logged_in(make_client)
 
 
 async def test_a_login_never_answered_times_out(

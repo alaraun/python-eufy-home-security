@@ -76,8 +76,11 @@ A 60-byte little-endian header, then the body (`rtc/codec.py`):
 | 0x39 | 2 | `00 03` |
 | 0x3b | u8 | 2 on an obfuscated packet |
 
-A response echoes the request's packet id, counter and route; the three together
-pair it with its request. Bodies:
+A response repeats the request's counter and route, which with the message type pair it
+with its request. The 200 to a DISCOVER and to the key exchange also repeat its packet id; a
+LOGIN's 401 carries the server's own time there **[verified]**, which differs from the
+client's whenever the clocks differ or the second turns in between. The eufy app compares no
+packet id of an answer **[app]**. Bodies:
 
 | type | layout |
 |---|---|
@@ -110,16 +113,18 @@ sequence ([Client](#client)).
    `{"server_addr": "<ip>" | "self", "saddrs": [...], "timestamp": n}`: the server to
    log in to (`DiscoverAnswer`) **[verified]** and backup servers, which the eufy app
    adds to the servers it fails over to **[app]** ([Server failover](#server-failover)).
-2. **LOGIN**, mode 2, empty body: answered **401** with a body that opens to the
-   server's public key. The second LOGIN reuses the 401's packet id with a new counter
+2. **LOGIN**, mode 2, empty body: answered **401** with the server's time as its packet id
+   and a body that opens, under that id, to the server's public key. The second LOGIN reuses
+   the 401's packet id with a new counter
    and carries body type 4: the fresh session key sealed for the server, then the
    station identity `"<p2p_did>:<p2p_license>"` sealed with the session key. The
    **200** carries body type 6, whose `contact_id` (32 characters) names this client
    from then on **[verified]**. The server also answers 200 to a LOGIN that reuses a saved
    session key and contact id (body type 6, mode 0, one request), but refuses every kind-5
    CALL placed after it with 480 at once, without a 100 **[verified]** (HomeBase 3). The
-   eufy app sends no such login on this work protocol **[app]**, and neither does the
-   client. A LOGIN without an answer is sent again: the first wait is 10 s plus 1-10 s,
+   client sends no such login. (The eufy app has a mode 2 form of it, for the re-discover
+   flag **[app]**; a CALL after that form is not tested.) A LOGIN without an answer is sent
+   again: the first wait is 10 s plus 1-10 s, in whole seconds,
    each further wait three times the previous one, at most 270 s (`login_retry_delays`)
    **[app]**.
 3. **MESSAGE ping** every 2 s: channel 0, command type 2, sub type 0x66, JSON

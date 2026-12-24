@@ -207,6 +207,12 @@ class _Endpoint(asyncio.DatagramProtocol):
             self.transport.close()
 
 
+def _answer_key(header: Header) -> tuple[int, int, int]:
+    """What pairs an answer with its request. Not the packet id: a LOGIN's 401 carries the
+    server's own time there."""
+    return header.message_type, header.counter, header.route
+
+
 def _is_ipv4(address: str) -> bool:
     try:
         ipaddress.IPv4Address(address)
@@ -264,7 +270,7 @@ class SignalingClient:
         IPv4 backups), for the session's server pool."""
         self._main: _Endpoint | None = None
         self._private: dict[str, _Endpoint] = {}
-        self._pending: dict[tuple[int, int], asyncio.Future[tuple[Header, bytes]]] = {}
+        self._pending: dict[tuple[int, int, int], asyncio.Future[tuple[Header, bytes]]] = {}
         self._calls: list[Call] = []
         self._session_key: str | None = None
         self._contact_id: str | None = None
@@ -404,7 +410,7 @@ class SignalingClient:
         timeout: float,
         address: str | None = None,
     ) -> tuple[Header, bytes]:
-        key = (header.message_type, header.request_id)
+        key = _answer_key(header)
         future: asyncio.Future[tuple[Header, bytes]] = asyncio.get_running_loop().create_future()
         self._pending[key] = future
         try:
@@ -438,7 +444,7 @@ class SignalingClient:
         if header.flags & codec.FLAG_REDISCOVER:
             self._schedule_rediscover()
         if header.is_response:
-            future = self._pending.get((header.message_type, header.request_id))
+            future = self._pending.get(_answer_key(header))
             if future is not None and not future.done():
                 future.set_result((header, body))
                 return
@@ -580,7 +586,8 @@ class SignalingClient:
     async def _key_exchange(
         self, server: str, challenge: Header, body: bytes
     ) -> tuple[str, str, int]:
-        """Answer the 401; the new session key, the contact id and the login's sub id."""
+        """Answer the 401 under its packet id, the server's time; the new session key, the
+        contact id and the login's sub id."""
         public_key = self._crypto.open_challenge(body, challenge.packet_id)
         session_key = self._crypto.new_session_key()
         exchange = KeyExchangeBody(

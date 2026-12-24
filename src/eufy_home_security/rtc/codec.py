@@ -203,7 +203,8 @@ class Header:
 
     @property
     def request_id(self) -> int:
-        """The id that pairs a response with its request: packet id, counter, route."""
+        """Packet id, counter and route in one number. An answer need not repeat it: the
+        packet id of a LOGIN's 401 is the server's own time."""
         return ((self.packet_id & 0xFFFFFFFF) << 16) | (self.counter << 8) | self.route
 
     def response(self, code: int, *, body_type: int | None = None) -> Header:

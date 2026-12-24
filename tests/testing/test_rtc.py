@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from typing import Any, cast
 
@@ -145,6 +146,19 @@ def test_a_refused_packet_is_not_acted_on() -> None:
     fake.datagram_received(_packet(MessageType.CALL, _call(), mode=codec.WORK_PROTOCOL), ADDR)
     assert len(fake.refused) == 1
     assert fake._calls == []
+
+
+def test_only_the_401_carries_the_servers_own_time() -> None:
+    """By default a time other than the host's, so a client that expects its own fails."""
+    fake = FakeRtcServer()
+    answers: list[Header] = []
+    fake.send = lambda header, body, addr: answers.append(header)  # type: ignore[method-assign]
+    for kind in (MessageType.DISCOVER, MessageType.LOGIN):
+        fake.datagram_received(_packet(kind, b"", counter=9, route=7), ADDR)
+    discovered, challenge = answers
+    assert discovered.packet_id == 1
+    assert challenge.packet_id - time.time() == pytest.approx(5, abs=1.5)
+    assert (challenge.code, challenge.counter, challenge.route) == (401, 9, 7)
 
 
 async def test_a_call_after_a_login_with_a_saved_session_key_is_refused_at_once() -> None:
