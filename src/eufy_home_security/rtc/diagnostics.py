@@ -81,7 +81,15 @@ from .config import (
     signaling_ipv4,
 )
 from .data_channel import DataMsgType, LinkMessage
-from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
+from .ice import (
+    IceAgent,
+    IceLinkCounts,
+    IceTransport,
+    candidate_type,
+    link_counts_of,
+    require_aioice,
+    selected_pair_of,
+)
 from .media import TurnServer
 from .sdp import SdpInfo, read_pbsdp
 from .session import (
@@ -552,6 +560,9 @@ class _RecordingIce:
         await self._inner.connect(remote_ufrag=remote_ufrag, remote_pwd=remote_pwd)
         if (pair := selected_pair_of(self._inner)) is not None:
             self._run.selected = pair
+
+    def link_counts(self) -> IceLinkCounts | None:
+        return link_counts_of(self._inner)
 
     async def recv(self) -> bytes:
         return await self._inner.recv()

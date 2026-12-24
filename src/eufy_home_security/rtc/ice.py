@@ -26,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
@@ -44,6 +46,10 @@ MAX_REMOTE_CANDIDATES: Final = 16
 #: aioice's own bound on gathering STUN and TURN candidates, in seconds.
 AIOICE_GATHER_TIMEOUT: Final = 5.0
 
+#: How often a connected :class:`IceTransport` reads aioice's counts, in seconds: aioice
+#: does not say when an answer came.
+COUNT_INTERVAL: Final = 1.0
+
 _CHECKS: Final = "RTC ICE checks"
 
 _CANDIDATE_TYPE: Final = re.compile(r"\btyp\s+([A-Za-z]+)")
@@ -55,9 +61,50 @@ def candidate_type(line: str) -> str:
     """The ICE type an ICE candidate line names (one of :data:`CANDIDATE_TYPES`, lower
     case); ``other`` for any other text or none, so the peer's own words never pass."""
     found = _CANDIDATE_TYPE.search(line)
-    if found and (kind := found.group(1).lower()) in CANDIDATE_TYPES:
-        return kind
-    return "other"
+    return _type_word(found.group(1)) if found else "other"
+
+
+def _type_word(kind: str) -> str:
+    """``kind`` as one of :data:`CANDIDATE_TYPES`, else ``other``."""
+    word = kind.lower()
+    return word if word in CANDIDATE_TYPES else "other"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IceLinkCounts:
+    """What an ICE connection counted since it connected; holds no address."""
+
+    checks_sent: int = 0
+    """The client's consent checks: one every 4 to 6 s, sent once."""
+    checks_answered: int = 0
+    """Those the peer answered in time (aioice waits 0.5 s; a refusal is no answer)."""
+    answered_at: float | None = None
+    """When the last answer was seen (``time.monotonic``), at most :data:`COUNT_INTERVAL`
+    late; None before one."""
+    packets: int = 0
+    """Datagrams received, ICE's own packets left out."""
+    packet_at: float | None = None
+    """When the last of them was received; None before one."""
+    pair: tuple[str, str] | None = None
+    """The candidate types of the selected pair, local first."""
+    own_address: bool | None = None
+    """Whether the pair's remote address and port are one of the client's own candidates."""
+    consent_lost: bool = False
+    """Whether the connection ended because the consent checks went unanswered."""
+
+
+def link_counts_of(agent: object) -> IceLinkCounts | None:
+    """``agent``'s :class:`IceLinkCounts` when it keeps them
+    (:meth:`IceTransport.link_counts`); None otherwise, also when it fails to."""
+    read = getattr(agent, "link_counts", None)
+    if not callable(read):
+        return None
+    try:
+        counts = read()
+    except Exception as exc:  # an injected agent's: diagnostics end no link
+        _LOGGER.debug("RTC ICE counts not read: %s", type(exc).__name__)
+        return None
+    return counts if isinstance(counts, IceLinkCounts) else None
 
 
 def selected_pair_of(agent: object) -> tuple[str, str] | None:
@@ -68,7 +115,7 @@ def selected_pair_of(agent: object) -> tuple[str, str] | None:
         return None
     pair = selected()
     if isinstance(pair, tuple) and len(pair) == len(("local", "remote")):
-        return str(pair[0]), str(pair[1])
+        return _type_word(str(pair[0])), _type_word(str(pair[1]))
     return None
 
 
@@ -103,6 +150,80 @@ class IceAgent(Protocol):
     async def close(self) -> None: ...
 
 
+class _LinkCounter:
+    """Keeps the :class:`IceLinkCounts` of a connected aioice ``connection`` from its public
+    statistics, read every :data:`COUNT_INTERVAL` until :meth:`stop` or until aioice closed
+    the connection itself."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+        self.counts: IceLinkCounts | None = IceLinkCounts()
+        self._answers_before: dict[tuple[Candidate, Candidate], int] = {}
+        """Per pair the answers to its checks before its first consent check: aioice counts
+        both kinds as one."""
+        self._packets = 0
+        """Counted in :meth:`received`: aioice leaves out those that arrive on another pair
+        than the selected one, which it hands over all the same."""
+        self._packet_at: float | None = None
+        self._done = False
+        self._timer: asyncio.TimerHandle | None = None
+        self._tick()
+
+    def _tick(self) -> None:
+        self.read()
+        if not self._done:
+            self._timer = asyncio.get_running_loop().call_later(COUNT_INTERVAL, self._tick)
+
+    def read(self) -> None:
+        """Bring :attr:`counts` up to date; None for good once the statistics fail."""
+        if self._done:
+            return
+        try:
+            self.counts = self._count(self.counts or IceLinkCounts())
+            self._done = self.counts.consent_lost
+        except Exception as exc:  # diagnostics end no link
+            _LOGGER.debug("RTC ICE statistics not read: %s", type(exc).__name__)
+            self.counts, self._done = None, True
+
+    def received(self) -> None:
+        """Count one datagram."""
+        self._packets += 1
+        self._packet_at = time.monotonic()
+
+    def stop(self) -> None:
+        """Read once more, then never again."""
+        self.read()
+        self._done = True
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def _count(self, last: IceLinkCounts) -> IceLinkCounts:
+        sent = answered = 0
+        pair, own_address, selected = last.pair, last.own_address, False
+        for stats in self._connection.get_statistics():
+            local, remote = stats.local_candidate, stats.remote_candidate
+            if not stats.consent_requests_sent:
+                self._answers_before[local, remote] = stats.responses_received
+            sent += stats.consent_requests_sent
+            answered += stats.responses_received - self._answers_before.get((local, remote), 0)
+            if stats.selected:
+                selected = True
+                pair = _type_word(local.type), _type_word(remote.type)
+                own = {(c.host, c.port) for c in self._connection.local_candidates}
+                own_address = (remote.host, remote.port) in own
+        return IceLinkCounts(
+            checks_sent=sent,
+            checks_answered=answered,
+            answered_at=(time.monotonic() if answered > last.checks_answered else last.answered_at),
+            packets=self._packets,
+            packet_at=self._packet_at,
+            pair=pair,
+            own_address=own_address,
+            # No pair is selected once aioice closed: before stop() only its consent loop does.
+            consent_lost=not selected,
+        )
+
+
 class IceTransport:
     """An :class:`IceAgent` over one :class:`aioice.Connection`."""
 
@@ -113,6 +234,7 @@ class IceTransport:
         self._remote = 0
         self._tasks: set[asyncio.Task[None]] = set()
         self._checks: asyncio.Task[None] | None = None
+        self._counter: _LinkCounter | None = None
         self._closed = False
         self._throttle = LogThrottle()
 
@@ -186,6 +308,7 @@ class IceTransport:
             if isinstance(exc, ConnectionError):
                 raise CommunicationError(f"RTC ICE did not connect: {exc}") from exc
             raise exc
+        self._counter = _LinkCounter(connection)
 
     def selected_pair(self) -> tuple[str, str] | None:
         """The candidate types (``host``, ``srflx``, ``relay``, ...) of the selected pair,
@@ -197,11 +320,22 @@ class IceTransport:
                 return stats.local_candidate.type, stats.remote_candidate.type
         return None
 
+    def link_counts(self) -> IceLinkCounts | None:
+        """What the connection counted since ICE connected, kept once it ended; None before
+        that and when aioice's statistics cannot be read."""
+        if self._counter is None:
+            return None
+        self._counter.read()
+        return self._counter.counts
+
     async def recv(self) -> bytes:
         try:
-            return await self._require().recv()
+            data = await self._require().recv()
         except ConnectionError as exc:
             raise CommunicationError("RTC ICE connection closed") from exc
+        if self._counter is not None:
+            self._counter.received()
+        return data
 
     async def send(self, data: bytes) -> None:
         try:
@@ -213,6 +347,8 @@ class IceTransport:
         """Close the connection, which stops its checks, and every socket; a running
         :meth:`connect` raises :class:`~.exceptions.CommunicationError`."""
         self._closed = True
+        if self._counter is not None:
+            self._counter.stop()
         adds = list(self._tasks)  # read by _added
         for task in adds:
             task.cancel()

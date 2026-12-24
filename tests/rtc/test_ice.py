@@ -9,7 +9,9 @@ import inspect
 import logging
 import socket
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict, replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,9 +21,12 @@ from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc.ice import (
     MAX_REMOTE_CANDIDATES,
     IceAgent,
+    IceLinkCounts,
     IceTransport,
     candidate_type,
+    link_counts_of,
     require_aioice,
+    selected_pair_of,
 )
 
 from .test__tasks import converts_its_cancel
@@ -411,3 +416,267 @@ async def test_a_candidate_add_that_fails_on_the_close_is_logged_once(
     assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == ice_mod.__name__] == [
         (logging.DEBUG, "RTC remote candidate not added: cancel turned into an error")
     ]
+
+
+# ── what a link's ICE counted ────────────────────────────────────────────────
+
+
+async def until(check: Callable[[], object], timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not check():
+            await asyncio.sleep(0.01)
+
+
+def counts_of(client: IceTransport) -> IceLinkCounts:
+    counts = client.link_counts()
+    assert counts is not None
+    return counts
+
+
+@pytest.fixture
+def quick_consent(monkeypatch: pytest.MonkeyPatch, aioice: Any) -> None:
+    """A consent check every 0.08 to 0.12 s, an answer awaited 0.05 s."""
+    monkeypatch.setattr(aioice.ice, "CONSENT_INTERVAL", 0.1)
+    monkeypatch.setattr(aioice.stun, "RETRY_RTO", 0.05)
+
+
+async def linked(aioice: Any) -> tuple[IceTransport, Any]:
+    """A connected client and its device's aioice connection."""
+    client = IceTransport()
+    device = aioice.Connection(ice_controlling=True, components=1, use_ipv6=False)
+    await device.gather_candidates()
+    for candidate in device.local_candidates:
+        client.add_remote_candidate(f"candidate:{candidate.to_sdp()}")
+    lines = await client.gather(local_ufrag="abcd", local_pwd="p" * 22, turn=None)
+    assert client.link_counts() is None  # nothing to count before ICE connects
+    await connect_both(aioice, client, device, lines)
+    return client, device
+
+
+@needs_aioice
+async def test_a_links_counts_are_its_consent_checks_and_its_data_packets(
+    loopback_only: None, quick_consent: None, aioice: Any
+) -> None:
+    """The checks before the connect count as neither, nor does any STUN packet; the counts
+    stay readable after the close."""
+    client, device = await linked(aioice)
+    try:
+        assert client.link_counts() == IceLinkCounts(pair=("host", "host"), own_address=False)
+        for _ in range(3):
+            await device.send(b"data")
+            await client.recv()
+        await until(lambda: counts_of(client).checks_answered >= 2)
+        counts = counts_of(client)
+        assert counts.checks_answered <= counts.checks_sent
+        assert counts.packets == 3
+        assert counts.answered_at is not None
+        assert counts.packet_at is not None
+        assert counts.packet_at < counts.answered_at
+    finally:
+        await client.close()
+        await device.close()
+    kept = counts_of(client)
+    assert (kept.packets, kept.pair, kept.consent_lost) == (3, ("host", "host"), False)
+    assert kept.checks_answered >= counts.checks_answered
+
+
+@needs_aioice
+async def test_the_time_of_an_answer_is_taken_without_anyone_reading_the_counts(
+    loopback_only: None, quick_consent: None, aioice: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ice_mod, "COUNT_INTERVAL", 0.02)
+    client, device = await linked(aioice)
+    loop = asyncio.get_running_loop()
+    try:
+        await device.send(b"data")
+        await client.recv()
+        await asyncio.sleep(0.3)
+        await device.close()
+        gone = loop.time()
+        await asyncio.sleep(0.3)
+        counts = counts_of(client)
+        assert counts.answered_at is not None
+        assert counts.packet_at is not None
+        assert counts.packet_at < counts.answered_at < gone + 0.1
+        assert counts.packet_at < gone - 0.1
+    finally:
+        await client.close()
+
+
+@needs_aioice
+@pytest.mark.parametrize("cause", ["consent", "socket"])
+async def test_only_a_link_the_consent_checks_ended_counts_as_consent_lost(
+    loopback_only: None, quick_consent: None, aioice: Any, cause: str
+) -> None:
+    client, device = await linked(aioice)
+    try:
+        if cause == "consent":
+            await device.close()
+        else:
+            assert client._connection is not None
+            client._connection._protocols[0].transport.abort()
+        with pytest.raises(CommunicationError):
+            async with asyncio.timeout(5):
+                await client.recv()
+        counts = counts_of(client)
+        assert counts.consent_lost is (cause == "consent")
+        assert (counts.pair, counts.own_address) == (("host", "host"), False)
+    finally:
+        await client.close()
+        await device.close()
+    assert client.link_counts() == counts  # the close changes nothing
+
+
+class _ScriptedConnection(_InstantConnection):
+    """An aioice connection stand-in with the pair statistics a test sets."""
+
+    def __init__(self, *own: Any) -> None:
+        super().__init__()
+        self.local_candidates = list(own)
+        self.pairs: list[Any] = []
+        self.reads = 0
+
+    def get_statistics(self) -> list[Any]:
+        self.reads += 1
+        return [replace(pair) for pair in self.pairs]
+
+    async def recv(self) -> bytes:
+        return b"data"
+
+
+def candidate(aioice: Any, host: str, port: int, kind: str = "host") -> Any:
+    return aioice.Candidate("1", 1, "udp", 1, host, port, kind)
+
+
+async def scripted(aioice: Any, remote: Any) -> tuple[IceTransport, _ScriptedConnection, Any]:
+    """A connected client over a scripted connection with one selected pair to ``remote``."""
+    own = candidate(aioice, "192.0.2.1", 7000)
+    connection = _ScriptedConnection(own)
+    pair = aioice.ice.CandidatePairStats(
+        local_candidate=own, remote_candidate=remote, selected=True, responses_received=2
+    )
+    connection.pairs.append(pair)
+    client = IceTransport()
+    client._connection = connection  # type: ignore[assignment]
+    await client.connect(remote_ufrag="wxyz", remote_pwd="q" * 22)
+    return client, connection, pair
+
+
+@needs_aioice
+async def test_the_counts_go_on_when_ice_moves_to_another_pair(
+    aioice: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checks and answers of both pairs add up; the types are the newer pair's. A datagram
+    counts whichever pair it came on."""
+    now = 100.0
+    monkeypatch.setattr(ice_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    remote = candidate(aioice, "192.0.2.9", 7000, "prflx")
+    client, connection, first = await scripted(aioice, remote)
+    first.consent_requests_sent, first.responses_received = 2, 4
+    now = 105.0
+    await client.recv()
+    now = 110.0
+    assert client.link_counts() == IceLinkCounts(
+        checks_sent=2,
+        checks_answered=2,
+        answered_at=110.0,
+        packets=1,
+        packet_at=105.0,
+        pair=("host", "prflx"),
+        own_address=False,
+    )
+    first.selected = False
+    second = aioice.ice.CandidatePairStats(
+        local_candidate=first.local_candidate,
+        remote_candidate=candidate(aioice, "203.0.113.9", 3478, "relay"),
+        selected=True,
+        responses_received=3,  # to the checks that chose it
+    )
+    connection.pairs.append(second)
+    now = 120.0
+    assert counts_of(client).answered_at == 110.0
+    await client.recv()
+    second.consent_requests_sent, second.responses_received = 1, 4
+    now = 130.0
+    assert client.link_counts() == IceLinkCounts(
+        checks_sent=3,
+        checks_answered=3,
+        answered_at=130.0,
+        packets=2,
+        packet_at=120.0,
+        pair=("host", "relay"),
+        own_address=False,
+    )
+    await client.close()
+
+
+@needs_aioice
+@pytest.mark.parametrize(
+    ("host", "port", "own"),
+    [("192.0.2.1", 7000, True), ("192.0.2.1", 7001, False), ("192.0.2.9", 7000, False)],
+)
+async def test_a_remote_address_is_our_own_when_a_local_candidate_has_its_host_and_port(
+    aioice: Any, host: str, port: int, own: bool
+) -> None:
+    client, _connection, _pair = await scripted(aioice, candidate(aioice, host, port))
+    counts = counts_of(client)
+    assert counts.own_address is own
+    assert host not in repr(counts) + repr(asdict(counts))
+    await client.close()
+
+
+@needs_aioice
+async def test_statistics_that_cannot_be_read_give_no_counts_and_raise_nothing(
+    aioice: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=ice_mod.__name__)
+    monkeypatch.setattr(ice_mod, "COUNT_INTERVAL", 0.01)
+
+    def unreadable(_self: Any) -> Any:
+        raise AttributeError("no statistics for 192.0.2.1")
+
+    monkeypatch.setattr(_ScriptedConnection, "get_statistics", unreadable)
+    client, connection, _pair = await scripted(aioice, candidate(aioice, "192.0.2.9", 1))
+    await asyncio.sleep(0.05)
+    assert client.link_counts() is None
+    await client.close()
+    assert connection.closed
+    assert client.link_counts() is None
+    assert [r.getMessage() for r in caplog.records if r.name == ice_mod.__name__] == [
+        "RTC ICE statistics not read: AttributeError"
+    ]
+
+
+@needs_aioice
+@pytest.mark.parametrize("ended_by", ["close", "consent"])
+async def test_nothing_reads_the_statistics_after_the_link_ended(
+    aioice: Any, monkeypatch: pytest.MonkeyPatch, ended_by: str
+) -> None:
+    monkeypatch.setattr(ice_mod, "COUNT_INTERVAL", 0.01)
+    client, connection, pair = await scripted(aioice, candidate(aioice, "192.0.2.9", 1))
+    await until(lambda: connection.reads >= 3)
+    if ended_by == "close":
+        await client.close()
+    else:
+        pair.selected = False
+        await asyncio.sleep(0.05)
+    before = connection.reads
+    await asyncio.sleep(0.05)
+    assert connection.reads == before
+    await client.close()
+
+
+def test_an_agent_without_counts_or_with_failing_ones_has_none() -> None:
+    def failing() -> Any:
+        raise RuntimeError("192.0.2.1")
+
+    assert link_counts_of(object()) is None
+    assert link_counts_of(SimpleNamespace(link_counts=failing)) is None
+    assert link_counts_of(SimpleNamespace(link_counts=lambda: {"checks_sent": 1})) is None
+    counts = IceLinkCounts(checks_sent=1)
+    assert link_counts_of(SimpleNamespace(link_counts=lambda: counts)) is counts
+
+
+def test_a_selected_pair_names_ice_types_only() -> None:
+    agent = SimpleNamespace(selected_pair=lambda: ("host", "192.0.2.1"))
+    assert selected_pair_of(agent) == ("host", "other")

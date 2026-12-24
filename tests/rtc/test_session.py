@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import gc
 import importlib.util
 import json
 import logging
+import random
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -37,8 +39,8 @@ from eufy_home_security.rtc.client import SignalingClient
 from eufy_home_security.rtc.codec import BodyType, CallBody, Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, ServerInfo
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
-from eufy_home_security.rtc.data_channel import DataMsgType
-from eufy_home_security.rtc.ice import IceAgent, IceTransport, require_aioice
+from eufy_home_security.rtc.data_channel import HEARTBEAT_INTERVAL, DataMsgType, KcpDataChannel
+from eufy_home_security.rtc.ice import IceAgent, IceLinkCounts, IceTransport, require_aioice
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import (
     FLAG_QUIC,
@@ -46,7 +48,10 @@ from eufy_home_security.rtc.session import (
     CallAnswer,
     ConnectStep,
     DataTransport,
+    LinkEnd,
     Restart,
+    RtcAttempt,
+    RtcLinkRecord,
     RtcSession,
     RtcSessionStats,
     candidate_resend_delay,
@@ -2023,6 +2028,378 @@ async def test_stats_bound_the_answers_of_an_attempt(
     await session.start()
     await until(lambda: session.stats().answer_codes.get("200") == 20)
     assert len(session.stats().last_attempts[-1].answers) == session_mod.MAX_ATTEMPT_ANSWERS
+
+
+async def test_stats_hold_no_link_record_before_ice_connected(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 0.1)
+    fake.ice_connects = False
+    session = make_session()
+    with pytest.raises(DeviceTimeoutError):
+        await session.start()
+    assert [a.link for a in session.stats().last_attempts] == [None]
+
+
+class CountingIce(PipeIce):
+    """An in-memory ICE connection with the counts a test sets."""
+
+    counts: Any = None
+
+    def link_counts(self) -> Any:
+        if isinstance(self.counts, Exception):
+            raise self.counts
+        return self.counts
+
+
+def counting(fake: FakeRtcServer, counts: Any) -> Callable[[], PipeIce]:
+    def factory() -> PipeIce:
+        pipe = fake.ice_factory()
+        pipe.__class__ = CountingIce
+        pipe.counts = counts  # type: ignore[attr-defined]
+        return pipe
+
+    return factory
+
+
+async def test_a_link_record_is_current_while_up_and_kept_as_it_ended(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its times count back from the snapshot while the link is up, then from its end."""
+    caplog.set_level(logging.DEBUG, logger=session_mod.__name__)
+    now = 5000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr(session_mod, "time", clock)
+    counts = IceLinkCounts(
+        checks_sent=4,
+        checks_answered=3,
+        answered_at=5010.5,
+        packets=70,
+        packet_at=5019.0,
+        pair=("host", "srflx"),
+        own_address=False,
+    )
+    session = make_session(ice_factory=counting(fake, counts))
+    await session.start()
+    now += 20.9
+    record = RtcLinkRecord(
+        up_s=20,
+        checks_sent=4,
+        checks_answered=3,
+        since_answer_s=10,
+        packets=70,
+        since_packet_s=1,
+        pair=("host", "srflx"),
+        own_address=False,
+    )
+    assert [a.link for a in session.stats().last_attempts] == [record]
+    now += 1.0
+    await session.close()
+    now += 500.0
+    [attempt] = session.stats().last_attempts
+    ended = dataclasses.replace(record, up_s=21, since_answer_s=11, since_packet_s=2)
+    assert (attempt.end, attempt.link, attempt.age_s) == (AttemptEnd.CLOSED, ended, 521)
+    lines = [r for r in caplog.records if "RTC link ended" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in lines] == [
+        (
+            logging.DEBUG,
+            f"{redact_serial(SYNTHETIC.station_sn)}: RTC link ended (closed): up_s=21, "
+            "ended_by=None, checks_sent=4, checks_answered=3, since_answer_s=11, packets=70, "
+            "since_packet_s=2, pair=host/srflx, own_address=False",
+        )
+    ]
+
+
+@pytest.mark.parametrize("counts", [None, RuntimeError("192.0.2.1")])
+async def test_an_ice_connection_without_counts_leaves_those_numbers_out(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], counts: Any
+) -> None:
+    session = make_session(ice_factory=counting(fake, counts))
+    await session.start()
+    record = RtcLinkRecord(up_s=0, pair=("host", "host"))
+    assert session.stats().last_attempts[-1].link == record
+    await session.close()
+    assert session.stats().last_attempts[-1].link == record
+
+
+@pytest.mark.parametrize(
+    ("cause", "by"),
+    [
+        ("hang_up", LinkEnd.HUNG_UP),
+        ("break_link", LinkEnd.ICE),
+        ("kcp", LinkEnd.KCP),
+        ("signaling", LinkEnd.SIGNALING),
+        ("consent", LinkEnd.CONSENT),
+    ],
+)
+async def test_a_lost_link_says_what_ended_it(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+    by: LinkEnd,
+) -> None:
+    """From the moment the loss is reported, and after the link was closed."""
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 5.0)
+    monkeypatch.setattr(session_mod, "LOSS_DELAY", 5.0)
+    seen: list[RtcAttempt] = []
+
+    def report(exc: Exception | None) -> None:
+        if exc is not None:
+            seen.append(session.stats().last_attempts[-1])
+
+    counts = IceLinkCounts(consent_lost=cause == "consent")
+    session: RtcSession = make_session(ice_factory=counting(fake, counts), on_connection=report)
+    await session.start()
+    attempt = session._attempt
+    assert attempt is not None
+    assert attempt.channel is not None
+    if cause == "hang_up":
+        fake.hang_up()
+    elif cause == "kcp":
+        attempt.channel._kcp.state = 0xFFFFFFFF
+    elif cause == "signaling":
+        attempt.signaling._on_lost(SignalingError("socket"))  # type: ignore[misc]
+    else:
+        await fake.break_link()
+    await until(lambda: seen)
+    await session.close()
+    for kept in (seen[0], session.stats().last_attempts[-1]):
+        assert kept.link is not None
+        assert (kept.end, kept.link.ended_by) == (AttemptEnd.LOST, by)
+
+
+async def test_a_lost_links_times_end_at_the_loss_not_at_the_later_close(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a signaling loss the session waits before it closes the link."""
+    monkeypatch.setattr(session_mod, "LOSS_DELAY", 5.0)
+    now = 5000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr(session_mod, "time", clock)
+    counts = IceLinkCounts(checks_sent=2, checks_answered=1, answered_at=5006.0)
+    session = make_session(ice_factory=counting(fake, counts))
+    await session.start()
+    attempt = session._attempt
+    assert attempt is not None
+    now += 10.0
+    attempt.signaling._on_lost(SignalingError("socket"))  # type: ignore[misc]
+    await until(lambda: not session.connected)
+    now += 3.0
+    later = dataclasses.replace(counts, packets=1, packet_at=now)
+    attempt.ice.counts = later  # type: ignore[union-attr]
+    record = RtcLinkRecord(
+        up_s=10,
+        ended_by=LinkEnd.SIGNALING,
+        checks_sent=2,
+        checks_answered=1,
+        since_answer_s=4,
+        packets=1,
+        since_packet_s=0,
+        pair=("host", "host"),
+    )
+    assert session.stats().last_attempts[-1].link == record
+    await session.close()
+    assert session.stats().last_attempts[-1].link == record
+
+
+async def test_no_address_reaches_an_attempts_record_or_its_log_line(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The candidates of both sides, their types, the pair and the error text hold one."""
+    caplog.set_level(logging.DEBUG, logger=session_mod.__name__)
+    address, port = "198.51.100.77", 45678
+    line = f"candidate:1 1 udp 1 {address} {port} typ {address}"
+
+    def factory() -> PipeIce:
+        pipe = fake.ice_factory()
+        pipe.lines = [line]
+        pipe.selected_pair = lambda: (address, f"{address}:{port}")  # type: ignore[method-assign]
+        return pipe
+
+    session = make_session(ice_factory=factory)
+    await session.start()
+    fake.send_candidate(1, f"a={line}")
+    await until(lambda: session.stats().remote_candidates.get("other"))
+    assert session._attempt is not None
+    texts = [repr(session.stats()), json.dumps(dataclasses.asdict(session.stats()))]
+    session._attempt.lose(CommunicationError(f"{address}:{port} went away"))
+    await until(lambda: session.stats().last_attempts[0].end is AttemptEnd.LOST)
+    await session.close()
+    texts += [repr(session.stats()), json.dumps(dataclasses.asdict(session.stats()))]
+    texts += [r.getMessage() for r in caplog.records if "RTC link ended" in r.getMessage()]
+    assert len(texts) >= 5
+    assert not [text for text in texts if address in text or str(port) in text]
+
+
+# ── a link's record over real ICE ────────────────────────────────────────────
+
+#: How much faster than real time aioice's consent checks and the record's clock run below.
+SPEED = 20
+
+
+class PeerIce(IceTransport):
+    """The client's ICE connection with a device's aioice connection opposite it, which has
+    the credentials the fake server's answer repeats."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.device: Any = None
+        self.answering: asyncio.Task[None] | None = None
+        self.channel: KcpDataChannel | None = None
+
+    async def gather(self, *, local_ufrag: str, local_pwd: str, turn: Any) -> list[str]:
+        lines = await super().gather(local_ufrag=local_ufrag, local_pwd=local_pwd, turn=turn)
+        aioice = require_aioice()
+        device = self.device = aioice.Connection(
+            ice_controlling=True,
+            use_ipv6=False,
+            local_username=local_ufrag,
+            local_password=local_pwd,
+        )
+        device.remote_username, device.remote_password = local_ufrag, local_pwd
+        await device.gather_candidates()
+        for line in lines:
+            await device.add_remote_candidate(aioice.Candidate.from_sdp(line.split(":", 1)[1]))
+        for candidate in device.local_candidates:
+            self.add_remote_candidate(f"candidate:{candidate.to_sdp()}")
+        self.answering = asyncio.create_task(device.connect())
+        return lines
+
+    async def connect(self, *, remote_ufrag: str, remote_pwd: str) -> None:
+        await super().connect(remote_ufrag=remote_ufrag, remote_pwd=remote_pwd)
+        assert self.answering is not None
+        await self.answering
+        self.channel = KcpDataChannel(self.device)
+
+    async def device_leaves(self) -> None:
+        assert self.channel is not None
+        await self.channel.close()
+
+
+class SelfIce(IceTransport):
+    """An ICE connection that is given its own candidates as the station's."""
+
+    async def gather(self, *, local_ufrag: str, local_pwd: str, turn: Any) -> list[str]:
+        lines = await super().gather(local_ufrag=local_ufrag, local_pwd=local_pwd, turn=turn)
+        for line in lines:
+            self.add_remote_candidate(line)
+        return lines
+
+
+@pytest.fixture
+def fast_consent(real_ice: None, fake: FakeRtcServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """aioice's consent checks, the heartbeat and the record's clock :data:`SPEED` times
+    faster; an answer to a check may take 50 ms. No relay, no reconnect."""
+    aioice = require_aioice()
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() * SPEED, time=time.time)
+    monkeypatch.setattr(aioice.ice, "CONSENT_INTERVAL", aioice.ice.CONSENT_INTERVAL / SPEED)
+    monkeypatch.setattr(aioice.stun, "RETRY_RTO", 0.05)
+    monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 1.0)
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 5.0)
+    monkeypatch.setattr(session_mod, "HEARTBEAT_INTERVAL", HEARTBEAT_INTERVAL / SPEED)
+    monkeypatch.setattr(session_mod, "time", clock)
+    monkeypatch.setattr(ice_mod, "time", clock)
+    monkeypatch.setattr(ice_mod, "COUNT_INTERVAL", ice_mod.COUNT_INTERVAL / SPEED)
+    fake.turn = None
+
+
+async def ended_link(session: RtcSession) -> tuple[AttemptEnd, RtcLinkRecord]:
+    """The newest connect's end and link record once the link is down."""
+    await until(lambda: not session.connected, timeout=6)
+    attempt = session.stats().last_attempts[-1]
+    assert attempt.link is not None
+    return attempt.end, attempt.link
+
+
+@needs_aioice
+@pytest.mark.parametrize("station", ["stays", "leaves", "never_answers", "answers_no_check"])
+async def test_a_link_record_tells_what_the_station_did(
+    make_session: Callable[..., RtcSession], fast_consent: None, station: str
+) -> None:
+    ice = PeerIce()
+    session = make_session(ice_factory=lambda: ice)
+    await session.start()
+    try:
+        if station == "answers_no_check":
+            ice.device.request_received = lambda *_args: None
+        elif station != "never_answers":
+            await asyncio.sleep(15 / SPEED)
+        if station == "stays":
+            await session.close()
+        elif station != "answers_no_check":
+            await ice.device_leaves()
+        end, link = await ended_link(session)
+    finally:
+        await session.close()
+        await ice.device_leaves()
+    assert (link.pair, link.own_address) == (("host", "host"), False)
+    sent, answered, packets = link.checks_sent, link.checks_answered, link.packets
+    answer_s, packet_s = link.since_answer_s, link.since_packet_s
+    assert sent is not None
+    assert answered is not None
+    assert packets is not None
+    if station == "stays":
+        assert (end, link.ended_by) == (AttemptEnd.CLOSED, None)
+        assert link.up_s >= 14
+        assert sent >= answered >= 1
+        assert answer_s is not None
+        assert answer_s < link.up_s
+        assert packets >= 5
+        assert packet_s is not None
+        assert packet_s <= 10
+        return
+    assert (end, link.ended_by) == (AttemptEnd.LOST, LinkEnd.CONSENT)
+    assert link.up_s >= 24
+    if station == "leaves":
+        assert answered >= 1
+        assert sent >= answered + 6
+        assert answer_s is not None
+        assert 24 <= answer_s < link.up_s
+        assert packets >= 5
+        assert packet_s is not None
+        assert 20 <= packet_s < link.up_s
+        return
+    assert (sent, answered, answer_s) == (6, 0, None)
+    if station == "never_answers":
+        assert packets <= 3
+    else:
+        assert packets >= 20
+        assert packet_s is not None
+        assert packet_s <= 10
+
+
+@needs_aioice
+async def test_a_link_record_tells_a_link_to_ourselves(
+    make_session: Callable[..., RtcSession], fast_consent: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three own addresses and a path with a delay: most connects end at ourselves."""
+    aioice = require_aioice()
+    hosts = ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
+    monkeypatch.setattr(aioice.ice, "get_host_addresses", lambda **_kw: hosts)
+    send = aioice.ice.StunProtocol.send_stun
+    rng = random.Random(1)
+
+    def later(self: Any, message: Any, addr: Any) -> None:
+        def sent() -> None:
+            if not self.transport.is_closing():
+                send(self, message, addr)
+
+        asyncio.get_running_loop().call_later(rng.uniform(0, 0.02), sent)
+
+    monkeypatch.setattr(aioice.ice.StunProtocol, "send_stun", later)
+    session = make_session(ice_factory=SelfIce)
+    for _ in range(12):
+        with contextlib.suppress(DeviceTimeoutError):
+            await session.start()
+            break
+    end, link = await ended_link(session)
+    assert (end, link.ended_by) == (AttemptEnd.LOST, LinkEnd.CONSENT)
+    assert link.own_address is True
+    assert link.packets
 
 
 # ── signaling-server failover ─────────────────────────────────────────────────
