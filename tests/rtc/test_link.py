@@ -310,8 +310,8 @@ async def test_a_crypto_key_empty_up_to_its_first_nul_keys_the_fake_by_the_sdp_i
 async def test_a_command_returned_unopened_is_counted_and_logged_once(
     fake: FakeRtcStation, make: Callable[..., StationSession], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A station that does not take the client's key hands each sealed command back as its
-    acknowledgement; its code is still read as the first int32 as it came."""
+    """Each sealed command comes back as it was sent, in place of an acknowledgement; its
+    code is still read as the first int32 as it came."""
     fake.return_unopened = True
     session = make()
     caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.link")
@@ -322,7 +322,7 @@ async def test_a_command_returned_unopened_is_counted_and_logged_once(
     rtc = session.stats().rtc
     assert rtc is not None
     assert rtc["commands_returned_unopened"] == 2
-    lines = [r for r in caplog.records if "returned a command unopened" in r.getMessage()]
+    lines = [r for r in caplog.records if "command came back unopened" in r.getMessage()]
     assert len(lines) == 1
 
 

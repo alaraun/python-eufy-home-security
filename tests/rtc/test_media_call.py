@@ -450,6 +450,27 @@ async def test_device_candidates_reach_ice_and_a_hang_up_ends_the_stream() -> No
     assert client.remote_candidates[0] == "a=candidate:0 1 udp 1 10.0.0.9 1 typ host"
 
 
+async def test_the_stations_200_that_repeats_a_candidate_never_reaches_ice() -> None:
+    """The client's own candidate as a remote one would connect it to itself."""
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        assert signaling.call_obj is not None
+        for sent in signaling.infos:
+            echo = event(CallEventKind.INFO, sent)
+            signaling.call_obj.push(
+                dataclasses.replace(echo, header=dataclasses.replace(echo.header, is_response=True))
+            )
+        line = "a=candidate:1 1 udp 1 10.0.0.9 1 typ host"
+        signaling.call_obj.push(event(CallEventKind.INFO, {"candidate": line}))
+        while not client.remote_candidates or not signaling.call_obj.events.empty():
+            await asyncio.sleep(0)
+        await call.close()
+    assert signaling.infos
+    assert client.remote_candidates == [line]
+
+
 async def test_a_refused_call_raises_and_hangs_up() -> None:
     signaling = StubSignaling(event(CallEventKind.REFUSED, {}, code=480))
     client, _device = pair()

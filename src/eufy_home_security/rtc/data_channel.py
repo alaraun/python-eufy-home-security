@@ -17,7 +17,7 @@ application message is::
 
 The eufy app can also run this channel over QUIC, chosen per call from the device's
 answer; only KCP is implemented. Verified on a HomeBase 3 (KCP, both prefixes' framing,
-the link header both ways, the outer head, heartbeats); see
+the link header both ways, the outer head); see
 ``docs/protocol/rtc-signaling.md`` § Data channel.
 """
 

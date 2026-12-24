@@ -31,7 +31,7 @@ Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable``
 ``refuse_login``, ``drop_logins``, ``drop_discovers``, ``answer_repeats``, ``saddrs``
 (the DISCOVER answer's backup servers; :meth:`~FakeRtcServer.start` a second fake on
 another loopback address and the first one's ports to serve one), ``ice_connects``
-False, ``ack_candidates``/``ack_only``, ``pbsdp`` (an answer blob), ``unasked``
+False, ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
 (messages the station sends once its data channel is up, behind the older link header
 with ``device_old_header``), and :meth:`~FakeRtcServer.hang_up`,
 :meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
@@ -263,6 +263,11 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     ice_connects: bool = True
     ack_candidates: bool = True
     """False: the client's candidates are never acknowledged."""
+    echo_infos: bool = True
+    """The station answers each client INFO with a 200 that repeats its attachment (a
+    HomeBase 3 does on a data call), which acknowledges a candidate; a candidate
+    :attr:`ack_candidates` or :attr:`ack_only` leaves out gets none. False: it acknowledges
+    with an INFO of its own (``file_candidate_ack``)."""
     ack_only: set[int] | None = None
     """The candidate numbers acknowledged; None: all."""
     server_addr: str = "self"
@@ -530,7 +535,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         elif mtype == MessageType.CALL and (self.udp_calls or item.via == "tcp"):
             self._call(header, CallBody.decode(body), item, reply)
         elif mtype == MessageType.INFO and item.payload is not None:
-            self._client_info(CallBody.decode(body), item)
+            self._client_info(CallBody.decode(body), item, reply)
 
     def _form(self, item: Received) -> str | None:
         """What is off in the client's packet's header; None when a station takes it."""
@@ -652,13 +657,22 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             )
             await asyncio.sleep(CANDIDATE_RESEND)
 
-    def _client_info(self, call: CallBody, item: Received) -> None:
+    def _client_info(self, call: CallBody, item: Received, reply: Any) -> None:
         payload = item.payload or {}
+        number = payload.get("file_candidate_num")
+        acknowledged = "file_candidate" not in payload or (
+            self.ack_candidates and (self.ack_only is None or number in self.ack_only)
+        )
+        if self.echo_infos and acknowledged:
+            echo = self._seal(item.header.packet_id, payload)
+            reply(
+                item.header.response(200),
+                CallBody(call.channel, call.uuid, CONTACT, echo).encode(),
+            )
         ack = payload.get("file_candidate_ack")
         if isinstance(ack, int):
             self.device_acks.add(ack)
             return
-        number = payload.get("file_candidate_num")
         if isinstance(payload.get("candidate"), str):  # a live call's candidate
             self.client_candidates.append(payload)
             self.client_candidate.set()
@@ -666,7 +680,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         if isinstance(number, int) and "file_candidate" in payload:
             self.client_candidates.append(payload)
             self.client_candidate.set()
-            if self.ack_candidates and (self.ack_only is None or number in self.ack_only):
+            if acknowledged and not self.echo_infos:
                 self._device_packet(
                     MessageType.INFO, call, {"file_candidate_ack": number}, item.addr
                 )
@@ -740,7 +754,7 @@ class FakeRtcStation(FakeRtcServer):
     """Header byte 0x0a of an acknowledgement (its body is clear either way)."""
     empty_acks: bool = False
     return_unopened: bool = False
-    """A station that does not take the client's key: each sealed command comes back
+    """A channel on which nothing acts on commands: each sealed command comes back
     unopened, as an acknowledgement (header byte 0x0a 1) whose body is the command's sealed
     body as it came; nothing else is done with it."""
     returned: list[int] = field(default_factory=list)

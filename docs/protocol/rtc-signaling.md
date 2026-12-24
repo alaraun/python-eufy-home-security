@@ -142,10 +142,17 @@ sequence ([Client](#client)).
 5. **INFO** carries ICE candidates both ways, with `request_id` first when the device's
    200 carried one (`info_payload`). On a kind-5 call the device trickles
    `{"file_candidate": "a=candidate:…", "file_candidate_num": n}` and sends each again
-   about every 200 ms until acknowledged **[verified]**; the client acknowledges with
-   `{"file_candidate_ack": n}` and sends its own candidates the same way **[app]**. On a
-   media call they travel as `{"candidate": …}` **[verified]**. A device INFO is answered
-   200; on a private call the 200 echoes the INFO's attachment **[app]**.
+   about every 200 ms until acknowledged **[verified]**; the client sends its own
+   candidates the same way **[app]**. On a media call they travel as `{"candidate": …}`
+   **[verified]**. A device INFO is answered 200; on a private call the 200 echoes the
+   INFO's attachment, which is the app's acknowledgement of a candidate **[app]**. This
+   client also sends an INFO `{"file_candidate_ack": n}` (its own addition; the app only
+   reads one). A HomeBase 3 answers the client's INFOs on a kind-5 call with such an echo
+   **[verified]**: a 200 with the `file_candidate_num` of an own candidate acknowledges it,
+   and nothing else in a response is read **[app]**. The echoed candidate is the client's
+   own: as a remote one it would let ICE connect the client to itself, since the device
+   repeats the client's ICE credentials. A response on a media call is not read either
+   **[app]**; whether a device echoes there is not known.
 6. **HANGUP** ends a call of a kind that is not private. A private call (kinds 5 and 6)
    ends without one: the client closes the call's own socket and forgets the call, as the
    eufy app does **[app]**.
@@ -200,9 +207,8 @@ client plus one per private call, a TCP connection only to send a CALL again. It
 Errors: `SignalingError` (`code`: 401 for a refused login), `CallRefusedError` (486 or
 480, `code` None for a hang-up before the answer), `DeviceTimeoutError` for a step that
 gets no answer, `ProtocolError` for an answer that does not decode. The sequence up to an
-ICE-connected data channel is **[verified]** on a HomeBase 3 with a probe client; this
-client has run only against the library's loopback fake
-(`eufy_home_security.testing.rtc`).
+ICE-connected data channel is **[verified]** on a HomeBase 3, also with this client (a
+kind-5 call).
 
 ## Session
 
@@ -817,11 +823,13 @@ carries a message in at most 127 segments, so a message with its link header is 
 the client refuses a longer one before sending. The
 device may put a 20-byte outer head before a message (`u32 0x585a5948 | u32 flags |
 u32 length | u32 CRC32 | u32 offset`); the client sends none. KCP, both header
-directions, the outer head and the heartbeat echo are **[verified]**; a command reply
-over this channel has not been seen. The client keeps at most 256 unread messages; when
-KCP has sent a segment 20 times without an acknowledgement (the peer went away) the
-channel ends with `CommunicationError`. The eufy app can also run this channel over
-QUIC, chosen per call as [Session](#session) says **[app]**; only KCP is implemented.
+directions and the outer head are **[verified]**. A HomeBase 3 acknowledges a command on
+this channel with a clear frame of the command's type, an `int32le` code first (0, or
+negative for a command it cannot open), and does not answer a bare heartbeat
+**[verified]**. The client keeps at most 256 unread messages; when KCP has sent a segment
+20 times without an acknowledgement (the peer went away) the channel ends with
+`CommunicationError`. The eufy app can also run this channel over QUIC, chosen per call as
+[Session](#session) says **[app]**; only KCP is implemented.
 
 ## Station link
 
@@ -912,8 +920,8 @@ supervisor) is the same as over P2P; only the link differs:
   does not copy). A frame that does not decode or open is counted
   (`SessionStats.dropped_undecodable`) and dropped; any other message type is ignored.
   An acknowledgement whose body has the length of the last sealed command of its frame
-  type and starts with that command's GCM tag is the command handed back unopened (most
-  likely a wrong command key): the link counts it (`commands_returned_unopened` in
+  type and starts with that command's GCM tag is the command as it was sent, which no
+  station acted on: the link counts it (`commands_returned_unopened` in
   `SessionStats.rtc`; the last sealed command of at most 32 frame types is kept) and logs
   it at DEBUG, once per 5 minutes, and its code is read as any other (a library
   diagnostic, no app counterpart).

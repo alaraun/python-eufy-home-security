@@ -140,8 +140,8 @@ async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent, log_name:
     fields: set[str] = set()
     while not (call.ended and call.events.empty()):
         event = await call.events.get()
-        if event.kind is not CallEventKind.INFO:
-            continue
+        if event.kind is not CallEventKind.INFO or event.header.is_response:
+            continue  # a response repeats the client's own INFO
         note_info_fields(fields, event.payload, log_name=log_name, call="live call")
         line = event.payload.get(MEDIA_CANDIDATE)
         if not isinstance(line, str) or not line or seen >= MAX_DEVICE_CANDIDATES:
