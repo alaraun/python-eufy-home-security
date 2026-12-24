@@ -5236,8 +5236,12 @@ codes (`{"100": 1, "200": 1}`, a refusal as `"480"` or `"486"`; the first 64 ans
 each CALL, at most 16 distinct codes, later ones as `"other"`), the newest 10 connects
 (`last_attempts`: each one's answers as `[code, ms after the CALL]`, `trying_first`, how
 many CALLs it placed (`calls`: a second one replaces one left unanswered), how often they
-were sent again (`copies`), its age in seconds (`age_s`) and one word for its `end`, which
-tells a refusal by the signaling server, one by the station and silence apart:
+were sent again (`copies`), its age in seconds (`age_s`), one word for its `end`, which
+tells a refusal by the signaling server, one by the station and silence apart, and for one
+that came up a `link` record, kept after it ended: how long it was up, what ended it, the
+ICE consent checks sent and answered, the packets received, how long before the end the last
+answer and the last packet came, the pair's candidate types and whether the client was
+connected to its own address:
 [rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
 candidate types on each side and of the selected pair (`host`, `srflx`, `prflx`,
 `relay`, any other as `other`), whether the call was accepted with a TURN relay (None

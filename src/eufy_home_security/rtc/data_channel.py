@@ -324,6 +324,11 @@ class KcpDataChannel:
         (:meth:`send_nowait`) names; a transport acknowledgement, not an answer."""
         return _ikcp._itimediff(self._kcp.snd_una, token) > 0
 
+    @property
+    def peer_dead(self) -> bool:
+        """Whether KCP gave up on a segment the peer never acknowledged."""
+        return self._kcp.state == _KCP_DEAD
+
     def _queue(self, payload: bytes, msg_type: int) -> int:
         """Frame ``payload`` into KCP; returns the KCP sequence number of its last
         segment (segments are numbered in the order they are queued)."""
@@ -423,7 +428,7 @@ class KcpDataChannel:
             while True:
                 self._beat()
                 self._kcp.update()
-                if self._kcp.state == _KCP_DEAD:
+                if self.peer_dead:
                     self._fail(CommunicationError("RTC data channel peer stopped acknowledging"))
                     return
                 await self._drain()

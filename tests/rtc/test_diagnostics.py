@@ -10,7 +10,8 @@ import json
 import logging
 import struct
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -35,6 +36,7 @@ from eufy_home_security.rtc.diagnostics import (
     placeholder,
     rtc_stations,
 )
+from eufy_home_security.rtc.ice import IceLinkCounts, link_counts_of
 from eufy_home_security.rtc.sdp import read_pbsdp
 from eufy_home_security.rtc.session import ConnectStep, RtcSession
 from eufy_home_security.testing import SYNTHETIC
@@ -277,6 +279,13 @@ async def test_a_full_run_records_every_step(fake: FakeRtcServer, run: Any) -> N
     assert all(p.outcome.status is StepStatus.OK for p in report.probes.kinds)
     assert all(p.codes == (100, 200) for p in report.probes.kinds)
     assert report.probes.login.status is StepStatus.OK
+
+
+def test_the_recording_ice_passes_on_the_counts_of_the_connection_it_wraps() -> None:
+    counts = IceLinkCounts(checks_sent=3)
+    for inner, read in ((SimpleNamespace(link_counts=lambda: counts), counts), (object(), None)):
+        recording = diag._RecordingIce(cast(Any, inner), cast(Any, None))
+        assert link_counts_of(recording) is read
 
 
 @pytest.mark.usefixtures("own_secrets")

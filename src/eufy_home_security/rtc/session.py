@@ -47,7 +47,7 @@ import random
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
@@ -69,7 +69,14 @@ from .crypto import RtcSignalingCrypto
 from .data_channel import HEARTBEAT_INTERVAL, KcpDataChannel
 from .failover import CallFailover, FailoverSignaling, notable_answers
 from .failover import ConnectStep as ConnectStep  # noqa: PLC0414 - this module's API
-from .ice import IceAgent, IceTransport, candidate_type, require_aioice, selected_pair_of
+from .ice import (
+    IceAgent,
+    IceTransport,
+    candidate_type,
+    link_counts_of,
+    require_aioice,
+    selected_pair_of,
+)
 from .media import TurnServer
 from .sdp import CONTENT_IV_LEN, CONTENT_KEY_LEN, SdpInfo, read_pbsdp
 from .servers import CALL_WINDOW
@@ -228,6 +235,48 @@ def connect_end(exc: BaseException, answers: Sequence[int] | None) -> AttemptEnd
     return AttemptEnd.SIGNALING_FAILED
 
 
+class LinkEnd(StrEnum):
+    """What ended a link that was lost (:attr:`RtcLinkRecord.ended_by`)."""
+
+    CONSENT = "consent"
+    """The station left the client's ICE consent checks unanswered."""
+    HUNG_UP = "hung_up"
+    """The call was ended over the signaling: a hang-up, or a 480."""
+    KCP = "kcp"
+    """The station acknowledged a KCP segment in none of its transmissions."""
+    SIGNALING = "signaling"
+    """The signaling socket failed, which ends the call."""
+    ICE = "ice"
+    """The ICE connection or the data channel failed in another way (a lost socket)."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RtcLinkRecord:
+    """One link of a :class:`RtcSession`, from its data channel coming up to its end, for
+    diagnostics: fixed words and numbers, no address. Its times are whole seconds; the
+    ``since_*`` ones run to the link's end, or to the snapshot while it is up. A number the
+    ICE connection does not keep is None."""
+
+    up_s: int
+    """How long the data channel was up."""
+    ended_by: LinkEnd | None = None
+    """What ended a lost link; None while it is up and when the client closed it."""
+    checks_sent: int | None = None
+    """The client's ICE consent checks, one every 4 to 6 s."""
+    checks_answered: int | None = None
+    """Those the station answered; six in a row without an answer end the link."""
+    since_answer_s: int | None = None
+    """How long ago the last answer came; None without one."""
+    packets: int | None = None
+    """Datagrams received, ICE's own packets left out (KCP's acknowledgements count)."""
+    since_packet_s: int | None = None
+    """How long ago the last of them came; None without one."""
+    pair: tuple[str, str] | None = None
+    """The candidate types of the ICE pair, local first."""
+    own_address: bool | None = None
+    """Whether the pair's remote address is the client's own: it is linked to itself."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RtcAttempt:
     """One connect of a :class:`RtcSession`, for diagnostics."""
@@ -245,6 +294,8 @@ class RtcAttempt:
     """How often those CALLs were sent again unchanged."""
     age_s: int = 0
     """Whole seconds from its begin to the snapshot, as in ``SessionStats.last_connects``."""
+    link: RtcLinkRecord | None = None
+    """The link it brought up; None when its data channel did not come up."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -757,6 +808,48 @@ class _Attempt(DataCallParts):
     counted: bool = False
     """Whether the call's answer codes and the attempt are in the session's totals."""
     end: AttemptEnd = AttemptEnd.CONNECTING
+    up_at: float | None = None
+    """When the data channel came up, on the clock of :attr:`began_at`."""
+    lost_at: float | None = None
+    """When its link was lost; None while it is up and when the client closes it."""
+    ended_by: LinkEnd | None = None
+
+    def lost_by(self, cause: Exception) -> LinkEnd:
+        """What ``cause``, the end of :attr:`lost`, says about the end of the link."""
+        if cause is self.login.lost:
+            return LinkEnd.SIGNALING
+        if isinstance(cause, SignalingError):
+            return LinkEnd.HUNG_UP
+        if self.channel is not None and self.channel.peer_dead:
+            return LinkEnd.KCP
+        counts = link_counts_of(self.ice)
+        return LinkEnd.CONSENT if counts is not None and counts.consent_lost else LinkEnd.ICE
+
+    def link_record(self) -> RtcLinkRecord | None:
+        """The attempt's link up to its end, or to now; None when none came up."""
+        if self.up_at is None:
+            return None
+        end = time.monotonic() if self.lost_at is None else self.lost_at
+
+        def since(at: float | None) -> int | None:
+            return None if at is None else max(0, int(end - at))
+
+        record = RtcLinkRecord(
+            up_s=max(0, int(end - self.up_at)), ended_by=self.ended_by, pair=self.pair
+        )
+        counts = link_counts_of(self.ice)
+        if counts is None:
+            return record
+        return replace(
+            record,
+            checks_sent=counts.checks_sent,
+            checks_answered=counts.checks_answered,
+            since_answer_s=since(counts.answered_at),
+            packets=counts.packets,
+            since_packet_s=since(counts.packet_at),
+            pair=counts.pair or self.pair,
+            own_address=counts.own_address,
+        )
 
     def record(self) -> RtcAttempt:
         """The attempt as the stats keep it."""
@@ -768,6 +861,7 @@ class _Attempt(DataCallParts):
             end=self.end,
             calls=len(self.calls),
             copies=sum(placed.copies for placed in self.calls),
+            link=self.link_record(),
         )
 
     def lose(self, exc: Exception) -> None:
@@ -1052,7 +1146,8 @@ class RtcSession:
             self._notify(self._on_connection, None)
             try:
                 cause = await attempt.lost
-                attempt.end = AttemptEnd.LOST
+                attempt.end, attempt.lost_at = AttemptEnd.LOST, time.monotonic()
+                attempt.ended_by = attempt.lost_by(cause)
                 self._attempt = None
                 self._last_error = cause
                 _LOGGER.debug("%s: RTC session lost: %s", self._log_name, cause)
@@ -1236,6 +1331,7 @@ class RtcSession:
             log_name=self._log_name,
             on_step=lambda step, call: self._step(attempt, step, call),
         )
+        attempt.up_at = time.monotonic()
         self._spawn(attempt, self._watch(attempt, channel))
         self._seconds_to_connect = round(asyncio.get_running_loop().time() - attempt.began, 3)
         _LOGGER.debug("%s: RTC data channel up", self._log_name)
@@ -1263,6 +1359,18 @@ class RtcSession:
         task.add_done_callback(log_failure(_LOGGER, f"{self._log_name}: closing the RTC call"))
         await _finish(task)
 
+    def _log_link(self, attempt: RtcAttempt) -> None:
+        """Log an ended ``attempt``'s :class:`RtcLinkRecord` at DEBUG, when it has one."""
+        if (link := attempt.link) is None:
+            return
+        words = asdict(link) | {"pair": "/".join(link.pair) if link.pair else None}
+        _LOGGER.debug(
+            "%s: RTC link ended (%s): %s",
+            self._log_name,
+            attempt.end,
+            ", ".join(f"{name}={value}" for name, value in words.items()),
+        )
+
     async def _close_parts(self, attempt: _Attempt, keep_login: bool) -> None:
         login = attempt.login
         if login.current is attempt:
@@ -1272,7 +1380,9 @@ class RtcSession:
             _count_codes(self._codes, attempt.calls)
             if attempt.end is AttemptEnd.UP:  # nothing was lost: the session closes
                 attempt.end = AttemptEnd.CLOSED
-            self._ended.append((attempt.began_at, attempt.record()))
+            record = attempt.record()
+            self._ended.append((attempt.began_at, record))
+            self._log_link(record)
         await cancel_and_reap(
             list(attempt.tasks), _LOGGER, f"{self._log_name}: an RTC connection task"
         )
