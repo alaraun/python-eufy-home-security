@@ -94,7 +94,8 @@ def _add_global_options(parser: argparse.ArgumentParser, *, suppress: bool) -> N
         action="store_true",
         default=default(False),
         help="reach a station the eufy app reaches only over WebRTC over the library's "
-        "WebRTC link (needs the 'rtc' extra; not verified on hardware)",
+        "WebRTC link, which eufy's signaling server sets up and eufy's relay may carry "
+        "(needs the 'rtc' extra; not verified on hardware)",
     )
     group.add_argument(
         "--redact-serials",

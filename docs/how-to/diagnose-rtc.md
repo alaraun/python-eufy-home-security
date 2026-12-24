@@ -53,7 +53,7 @@ servers, through which it reaches the station:
    device paired to it (nothing is sent);
 2. logs in to the signaling server, as the eufy app does;
 3. asks the station for its command channel (one call), as the app does when it opens;
-4. connects that channel (ICE);
+4. connects that channel (ICE), directly or over eufy's relay, whichever the station picks;
 5. listens on it for `--seconds`, recording what the station sends unasked, then closes
    it; meanwhile it sends the app's empty heartbeat twice a second, without which a station
    may end the channel;

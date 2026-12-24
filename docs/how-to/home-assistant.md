@@ -597,6 +597,14 @@ What each reach gives:
 The library has no cloud command path, so a remote station is monitor-only. Say so in
 the flow before the user enables one.
 
+With `rtc=True`, `local` also stands for a station the eufy app reaches only over WebRTC
+(`devices.webrtc.app_webrtc_only(route_device(choice.device))`). It is served over the WebRTC
+link instead, without live view, snapshots and recordings; that link needs eufy's signaling
+server and [may run over eufy's
+relay](../protocol/rtc-signaling.md#direct-or-relayed). Label it "over WebRTC through eufy's
+servers (experimental)", not "local control". One that did not answer the LAN probe reads
+`remote`, although it may still be served as `local`: offer that choice for it, unselected.
+
 **Config flow step "stations"** (after the login step):
 
 - Headline: "Found N stations Home Assistant can reach, with M cameras and sensors.
@@ -2862,8 +2870,10 @@ picks: the live call or the station's data call, opened beside it on the same lo
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
 the client's close ends it, no live stop sent). A WebRTC live view is not authenticated:
-someone on the network path can watch parts of it and replace the picture. Do not base a
-security decision on it, and say so where the user turns the option on
+someone on the network path can watch parts of it and replace the picture. That path may
+include eufy's relay server, also for a station on the same LAN
+([rtc-signaling.md § Direct or relayed](../protocol/rtc-signaling.md#direct-or-relayed)). Do
+not base a security decision on it, and say both where the user turns the option on
 ([rtc-signaling.md § Media plane](../protocol/rtc-signaling.md#media-plane)). Its live
 image (`ImageSource.LIVE`, declared) is the next keyframe of the newest live view open on
 that camera (no second call), else a fresh keyframe of a live call opened for the image
@@ -5223,7 +5233,9 @@ guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 ov
 data channel. The link is declared from the eufy app and not verified on hardware: offer
 it as an experimental option, off by default. The same option opens the WebRTC live views
 of cameras behind a HomeBase 3 or T8025, which are not authenticated
-([Which cameras stream](#which-cameras-stream)). Without the opt-in or the extra the station
+([Which cameras stream](#which-cameras-stream)). Both need eufy's signaling server for every
+connect and may run over eufy's relay, also on the station's LAN: do not call them local.
+Without the opt-in or the extra the station
 is in `skipped_devices` as `rtc_unavailable` (a repair issue can say which is needed); a
 lock on its own (a T8532 or T85M1) is then still served over MQTT (`served_by` `mqtt`, a
 `lock` entity on its own device), and only its camera, settings and station events need

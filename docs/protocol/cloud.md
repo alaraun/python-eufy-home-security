@@ -6,7 +6,8 @@ After those are cached, a client can run a HomeBase on the LAN with no cloud cal
 all. Only cloud push ([events.md](events.md)) stays on the cloud; a battery camera,
 doorbell or lock on its own also needs a [DSK](#device-session-key-dsk) for each wake,
 and a station LAN discovery does not reach needs one to connect through its rendezvous
-servers.
+servers. The opt-in WebRTC connections need eufy's signaling server for every connect
+([rtc-signaling.md](rtc-signaling.md#direct-or-relayed)).
 
 Code: `src/eufy_home_security/cloud/crypto.py` (pure primitives),
 `cloud/api.py` (calls), `cloud/const.py` (constants and codes).
