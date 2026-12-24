@@ -27,11 +27,14 @@ socket fails while the data channel is up, the session waits 1 s, closes everyth
 waits 0.5 s and signs in again, as the eufy app does. A failed sign-in, a signaling
 socket error during a connect, a station that picks QUIC and an unreadable answer wait
 1.5 s for their first three failures, then twice the previous wait, at most 64 s (the
-library's back-off). :meth:`RtcSession.close` stops it. A station's
+library's back-off). A station that stays silent behind the server's 100 on three
+connects in a row is called again after a pause that grows to 64 s
+(:func:`silence_delay`). :meth:`RtcSession.close` stops it. A station's
 :class:`~.link.RtcLink` runs one. When the data CALL's server sends no 100 in time, the
 session fails over to another signaling server it learnt or sends DISCOVER again
-(:mod:`.servers`); a CALL the station leaves unanswered is sent again and then placed anew
-(:meth:`~.failover.CallFailover.call`). See ``docs/protocol/rtc-signaling.md`` § Session.
+(:mod:`.servers`); a CALL the station leaves unanswered is sent again and then placed
+anew (:meth:`~.failover.CallFailover.call`). See ``docs/protocol/rtc-signaling.md`` §
+Session.
 """
 
 from __future__ import annotations
@@ -101,6 +104,9 @@ RESTART_DELAY: Final = 2 * CHECK_TICK
 #: :data:`REINIT_DELAY`; later ones double the wait up to :data:`RECONNECT_MAX`.
 RECONNECT_STEADY_FAILURES: Final = 3
 RECONNECT_MAX: Final = 64.0
+#: Connects in a row a station stays silent on (:attr:`AttemptEnd.STATION_SILENT`) before the
+#: session pauses ahead of the next one (:func:`silence_delay`; the library's choice).
+SILENT_CONNECTS: Final = 3
 #: Candidate re-sends per call; the device acknowledges within the first few.
 CANDIDATE_RESENDS: Final = 50
 #: Device candidate numbers taken per connection; more are acknowledged and dropped.
@@ -312,6 +318,23 @@ def reconnect_delay(failures: int) -> float:
     """The wait before the next connect after ``failures`` failed ones in a row."""
     doublings = max(0, failures - RECONNECT_STEADY_FAILURES)
     return min((LOSS_DELAY + REINIT_DELAY) * 2.0**doublings, RECONNECT_MAX)
+
+
+def silent_connects(silent: int, end: AttemptEnd) -> int:
+    """The connects in a row the station stayed silent on, ``silent`` before one that ended
+    as ``end``. A connect without a 100 or that failed at the signaling says nothing about the
+    station and leaves the count; any answer about it (an error code, the server's 480 too, a
+    hang-up or the 200) ends it."""
+    if end is AttemptEnd.STATION_SILENT:
+        return silent + 1
+    return silent if end in (AttemptEnd.NO_ANSWER, AttemptEnd.SIGNALING_FAILED) else 0
+
+
+def silence_delay(silent: int) -> float:
+    """The wait after the ``silent``-th connect in a row the station stayed silent on:
+    :data:`RESTART_DELAY`, from :data:`SILENT_CONNECTS` on a pause that doubles from 3 s to
+    :data:`RECONNECT_MAX`."""
+    return RESTART_DELAY if silent < SILENT_CONNECTS else reconnect_delay(silent + 1)
 
 
 def candidate_resend_delay(count: int) -> float:
@@ -996,7 +1019,7 @@ class RtcSession:
             await _drop_client(login)
 
     async def _connections(self, first: asyncio.Future[None], login: _Login) -> None:
-        failures = 0
+        failures = silent = 0
         while True:
             try:
                 attempt = await self._connect_once(login, keep=first.done())
@@ -1006,14 +1029,18 @@ class RtcSession:
                     first.set_exception(exc)
                     return
                 self._failed("reconnect", exc)
+                end = self._newest.end if self._newest is not None else AttemptEnd.CONNECTING
+                silent = silent_connects(silent, end)
                 plan = restart_plan(exc, login_kept=login.client is not None)
                 if plan is Restart.BACKOFF:
                     failures += 1
                     await asyncio.sleep(reconnect_delay(failures))
-                    continue
-                await self._restart(login, plan, exc, self._newest)
+                elif end is AttemptEnd.STATION_SILENT and silent >= SILENT_CONNECTS:
+                    await self._pause(silent)
+                else:
+                    await self._restart(login, plan, exc, self._newest)
                 continue
-            failures = 0
+            failures = silent = 0
             self._attempt = attempt
             self._link_generation += 1
             if not first.done():
@@ -1035,6 +1062,18 @@ class RtcSession:
                 await asyncio.sleep(REINIT_DELAY)
             else:
                 await self._restart(login, Restart.CALL, cause, attempt)
+
+    async def _pause(self, silent: int) -> None:
+        """Wait before the next CALL to a station silent on ``silent`` connects in a row. The
+        login stays and pings; one that is lost meanwhile is replaced by the next connect."""
+        delay = silence_delay(silent)
+        _LOGGER.debug(
+            "%s: RTC station silent on %d connects in a row, calling again in %g s",
+            self._log_name,
+            silent,
+            delay,
+        )
+        await asyncio.sleep(delay)
 
     async def _restart(
         self, login: _Login, plan: Restart, exc: BaseException, attempt: _Attempt | None

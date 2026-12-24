@@ -591,9 +591,10 @@ class RtcLiveOpener:
     ) -> DataCall:
         """The station's data call on ``client``: the one up, else a new one (placed
         once, sealing commands when ``sealed``; a call that ended or sits on another
-        client is hung up first), its answer waited for ``answer_timeout()``. Raises what :func:`~.data_call.open_data_call` raises,
-        and :class:`~..exceptions.SignalingError` once ``client`` is not the opener's or
-        :meth:`close` ran (the data call up is then left as it is)."""
+        client is hung up first), its answer waited for ``answer_timeout()``. Raises what
+        :func:`~.data_call.open_data_call` raises, and :class:`~..exceptions.SignalingError`
+        once ``client`` is not the opener's or :meth:`close` ran (the data call up is then
+        left as it is)."""
         async with self._data_lock:
             if self._closed or client is not self._client:
                 raise SignalingError("the RTC live signaling client is gone")

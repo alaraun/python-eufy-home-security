@@ -1549,7 +1549,8 @@ async def test_a_stale_caller_leaves_the_current_clients_data_call_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An open that waited for the data call while its client was replaced gets the error
-    that starts it again on the current one, and the data call streaming on the current client stays up."""
+    that starts it again on the current one, and the data call streaming on the current
+    client stays up."""
     opener = RtcLiveOpener(rtc_config(), identity, ice_factory=lambda: cast("IceAgent", None))
     stale, current = cast("SignalingClient", object()), cast("SignalingClient", object())
     hung_up: list[bool] = []

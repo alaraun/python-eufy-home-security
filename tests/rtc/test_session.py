@@ -2807,3 +2807,187 @@ async def test_a_refused_second_call_is_followed_a_window_after_it_not_after_the
     first, second, third = fake.placed_calls()[:3]
     assert second.at - first.at >= 0.38
     assert third.at - second.at >= 0.38
+
+
+# ── a station that stays silent ──────────────────────────────────────────────
+
+
+def test_a_silent_station_is_called_less_often_from_the_third_connect_on() -> None:
+    delays = [session_mod.silence_delay(n) for n in range(1, 10)]
+    assert delays == [0.4, 0.4, 3, 6, 12, 24, 48, 64, 64]
+
+
+@pytest.mark.parametrize(
+    ("end", "count"),
+    [
+        (AttemptEnd.STATION_SILENT, 6),
+        (AttemptEnd.NO_ANSWER, 5),
+        (AttemptEnd.SIGNALING_FAILED, 5),
+        (AttemptEnd.REFUSED_BY_STATION, 0),
+        (AttemptEnd.REFUSED_BY_SERVER, 0),
+        (AttemptEnd.HUNG_UP, 0),
+        (AttemptEnd.NOT_CONNECTED, 0),
+    ],
+)
+def test_only_an_answer_about_the_station_ends_its_silence(end: AttemptEnd, count: int) -> None:
+    assert session_mod.silent_connects(5, end) == count
+
+
+@pytest.fixture
+def pauses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Connects that give up after 0.1 s and restart at once; the failures each wait of the
+    back-off was asked for. A wait takes 0.05 s."""
+    monkeypatch.setattr(session_mod, "RESTART_DELAY", 0.01)
+    monkeypatch.setattr(session_mod, "ANSWER_TIMEOUT", 0.1)
+    monkeypatch.setattr(session_mod, "CALL_WINDOW", 0.05)
+    asked: list[int] = []
+
+    def delay(failures: int) -> float:
+        asked.append(failures)
+        return 0.05
+
+    monkeypatch.setattr(session_mod, "reconnect_delay", delay)
+    return asked
+
+
+def answer_in_turn(fake: FakeRtcServer, monkeypatch: pytest.MonkeyPatch, *scripts: str) -> None:
+    """``fake`` answers its next CALLs by ``scripts``, one each, then as usual."""
+    real, before = FakeRtcServer._call.__get__(fake), _calls(fake)
+
+    def call(*args: Any) -> None:
+        index = _calls(fake) - before - 1
+        fake.call_reply = scripts[index] if index < len(scripts) else "answer"
+        real(*args)
+
+    monkeypatch.setattr(fake, "_call", call)
+
+
+async def test_a_session_pauses_before_it_calls_a_silent_station_again(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    pauses: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On the kept login. A connection ends the count: the next silence starts at once."""
+    caplog.set_level(logging.DEBUG, logger=session_mod.__name__)
+    session = make_session()
+    await session.start()
+    logins = len(fake.of_type(MessageType.LOGIN))
+    for generation in (2, 3):
+        pauses.clear()
+        answer_in_turn(fake, monkeypatch, *["trying"] * 5)
+        fake.hang_up()
+        async with asyncio.timeout(3):
+            while not (session.connected and session.link_generation == generation):
+                await asyncio.sleep(0.01)
+        assert pauses == [4, 5, 6]
+    assert len(fake.of_type(MessageType.LOGIN)) == logins
+    assert "RTC station silent on 3 connects in a row, calling again in 0.05 s" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("scripts", "asked"),
+    [
+        (["trying", "trying", "busy", "trying"], []),
+        (["trying", "trying", "unavailable", "trying"], []),
+        (["trying", "trying", "hangup", "trying"], []),
+        (["trying", "trying", "silent", "trying"], [4]),
+        (["trying", "trying", "trying", "silent", "trying"], [4, 5]),
+    ],
+)
+async def test_what_ends_the_count_of_silent_connects(  # noqa: PLR0917
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    pauses: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    scripts: list[str],
+    asked: list[int],
+) -> None:
+    """An error code or a hang-up does. A CALL without a 100 says nothing about the station:
+    it neither pauses nor resets."""
+    session = make_session()
+    await session.start()
+    answer_in_turn(fake, monkeypatch, *scripts)
+    fake.hang_up()
+    await until(lambda: session.link_generation == 2 and session.connected)
+    assert pauses == asked
+
+
+async def test_the_login_pings_through_a_pause_and_a_lapsed_one_is_renewed(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    pauses: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server refuses the CALL after the pause with 480: a login, then the next CALL."""
+    monkeypatch.setattr(session_mod, "reconnect_delay", lambda _n: 0.4)
+    session = make_session()
+    await session.start()
+    client = session._attempt.signaling  # type: ignore[union-attr]
+    client._ping_task.cancel()  # type: ignore[union-attr]
+    client._ping_task = None
+    client.start_ping(0.05)
+    fake.received.clear()
+    answer_in_turn(fake, monkeypatch, "trying", "trying", "trying", "unavailable")
+    fake.hang_up()
+    await until(lambda: session.link_generation == 2 and session.connected)
+    _, _, silent, refused, answered = fake.placed_calls()
+    pings = [r for r in fake.of_type(MessageType.MESSAGE) if silent.at < r.at < refused.at]
+    assert refused.at - silent.at >= 0.45
+    assert len(pings) >= 5
+    logins = fake.of_type(MessageType.LOGIN)
+    assert len(logins) == 2
+    assert refused.at < logins[0].at < logins[1].at < answered.at
+    assert session._attempt.signaling is client  # type: ignore[union-attr]
+
+
+async def test_close_ends_a_pause_at_once(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    pauses: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = make_session()
+    await session.start()
+    waiting = asyncio.Event()
+
+    def delay(_failures: int) -> float:
+        waiting.set()
+        return 30.0
+
+    monkeypatch.setattr(session_mod, "reconnect_delay", delay)
+    fake.call_reply = "trying"
+    fake.hang_up()
+    async with asyncio.timeout(3):
+        await waiting.wait()
+        calls = _calls(fake)
+        await session.close()
+    assert _calls(fake) == calls
+    assert own_tasks(fake) == set()
+
+
+async def test_a_socket_lost_during_a_pause_leads_to_a_new_login(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    pauses: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No CALL on the dead client. A sign-in that fails then starts the back-off at its first
+    step, whatever the pause was."""
+    session = make_session()
+    await session.start()
+    client = session._attempt.signaling  # type: ignore[union-attr]
+    answer_in_turn(fake, monkeypatch, "trying", "trying", "trying")
+    fake.hang_up()
+    await until(lambda: pauses == [4])
+    calls = _calls(fake)
+    fake.refuse_login = True
+    assert client._main is not None
+    client._main.error_received(ConnectionRefusedError("gone"))
+    await until(lambda: len(pauses) >= 2)
+    assert _calls(fake) == calls
+    fake.refuse_login = False
+    await until(lambda: session.link_generation == 2 and session.connected)
+    assert pauses[:2] == [4, 1]
+    assert session._attempt.signaling is not client  # type: ignore[union-attr]

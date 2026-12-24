@@ -154,7 +154,8 @@ sequence ([Client](#client)).
    CALL unanswered after the server's 100 and to answer an unchanged copy of it. Each copy
    can draw answers of its own; the client acknowledges every 200 and uses the first. The
    answer to a kind-5 call may carry `transport_caps` (an integer) or `pbsdp`, base64 of a
-   protobuf message whose field 3, sub-field 16 (a varint) holds the same value **[app]** (see [Session](#session)).
+   protobuf message whose field 3, sub-field 16 (a varint) holds the same value **[app]**
+   (see [Session](#session)).
 5. **INFO** carries ICE candidates both ways, with `request_id` first when the device's
    200 carried one (`info_payload`). On a kind-5 call the device trickles
    `{"file_candidate": "a=candidate:…", "file_candidate_num": n}` and sends each again
@@ -306,6 +307,17 @@ an unreadable answer wait 1.5 s for their first three failures, then twice the p
 wait, at most 64 s (the library's back-off, which restarted CALLs do not advance); a
 reset that cannot open its socket drops the login, and the session signs in again 1.5 s
 later. Reconnects after a working connection go on until `close`, with no overall bound.
+A station that stays silent is called less often: when three connects in a row ended with
+the server's 100 and nothing from the station (`station_silent`), the session pauses before
+the next CALL, 3 s after the third, then 6, 12, 24, 48 and at most 64 s. This is the
+library's own choice; the eufy app has no such pause. The login stays and pings meanwhile;
+a signaling socket lost in a pause leads to a new login after it. A connection ends the
+count, and so does an error code (the 480 too) or a hang-up. A connect without a 100, or
+one that failed at the signaling, leaves the count as it is and takes its own wait. A
+station that comes back is noticed up to 64 s later. A command given meanwhile does not
+shorten the pause: it waits for the connection for at most 60 s, as during the back-off
+above, so one given in the first seconds of a 64 s pause can fail with
+`StationUnreachableError` although the station is back.
 The eufy app restarts its private calls only while the station is in use; the session's
 link is wanted as long as it runs, so it restarts until `close`, also when every call
 fails at once: a station that hangs up each CALL before its answer, or a local socket
@@ -396,7 +408,8 @@ up, and the connect or the open ends with `DeviceTimeoutError`.
 
 The 60 s answer timeout counts from the first CALL and is not extended by a new one: a
 silent station gets three CALLs per connect of a session, or six per call of a live view,
-before `DeviceTimeoutError`. A session then goes on with the next CALL 0.4 s later. The
+before `DeviceTimeoutError`. A session then goes on with the next CALL 0.4 s later, from
+the third such connect in a row on after a pause ([Session](#session)). The
 answer to a CALL given up is not read: its socket and its TCP stream are closed. In the
 eufy app the 20 s of a data call run up to the data channel; here ICE has 20 s of its own
 after the answer.
