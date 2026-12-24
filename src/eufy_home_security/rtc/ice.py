@@ -8,13 +8,21 @@ Remote candidates may arrive before :meth:`IceTransport.gather`; they are kept a
 over then. A device sends a handful of candidates; at most :data:`MAX_REMOTE_CANDIDATES`
 are taken per connection.
 
-:meth:`IceTransport.close` closes the aioice connection, which stops its connectivity
+A caller that takes the relay candidate by itself (:meth:`IceTransport.on_relay_candidate`)
+gets it only when no direct path answers (:data:`RELAY_HOLD`, :data:`RELAY_LAST`): the
+library's own choice, where the eufy app always offers its relay. The transport then runs two
+aioice connections with the same credentials, one for the host candidates and one for the
+relay's, whose checks start with the hand-over; the first one the device nominates a pair of
+is the link, the other is closed.
+
+:meth:`IceTransport.close` closes the aioice connections, which stops their connectivity
 checks; a cancelled or timed-out connect leaves them to that close (the session always
 closes an attempt). aioice fails ICE only after the end of the remote candidates, which
 the device does not signal, so a failed ICE ends at the session's ``ICE_TIMEOUT`` as a
-:class:`~.exceptions.DeviceTimeoutError`. With a TURN server, a cancel or a close while
-candidates are gathered leaves aioice's TURN allocation running until its request times
-out, or its socket open when the server answers after it (an aioice limit).
+:class:`~.exceptions.DeviceTimeoutError`. aioice cannot break off a TURN allocation: after a
+cancel or a close while candidates are gathered it runs on in the background, at most
+:data:`AIOICE_GATHER_TIMEOUT`, and an allocation made by then is deleted once the transport
+is closed.
 
 :mod:`aioice` is imported on first use; without the extra the constructor raises
 :class:`~.exceptions.MissingDependencyError`. See ``docs/protocol/rtc-signaling.md``
@@ -27,12 +35,13 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
 from ..exceptions import CommunicationError, MissingDependencyError, ProtocolError
-from ._tasks import cancel_and_reap
+from ._tasks import cancel_and_reap, log_failure
 from .media import CANDIDATE_PREFIX, TurnServer, candidate_body
 
 if TYPE_CHECKING:
@@ -45,6 +54,12 @@ MAX_REMOTE_CANDIDATES: Final = 16
 
 #: aioice's own bound on gathering STUN and TURN candidates, in seconds.
 AIOICE_GATHER_TIMEOUT: Final = 5.0
+
+#: How long a held relay candidate waits for a direct path, in seconds from the begin of the
+#: client's checks. A direct pair that has answered one of them by then keeps it back further,
+#: until :data:`RELAY_LAST`.
+RELAY_HOLD: Final = 1.0
+RELAY_LAST: Final = 8.0
 
 #: How often a connected :class:`IceTransport` reads aioice's counts, in seconds: aioice
 #: does not say when an answer came.
@@ -126,6 +141,15 @@ def selected_pair_of(agent: object) -> tuple[str, str] | None:
     return _type_words(selected())
 
 
+def hold_relay(agent: object, take: Callable[[list[str]], None]) -> None:
+    """Have ``agent`` hold its relay candidate back and hand it to ``take`` when no direct path
+    answers, when it can (:meth:`IceTransport.on_relay_candidate`); any other agent's gather
+    returns every candidate."""
+    register = getattr(agent, "on_relay_candidate", None)
+    if callable(register):
+        register(take)
+
+
 def require_aioice() -> Any:
     """The ``aioice`` module; :class:`~.exceptions.MissingDependencyError` without the
     ``rtc`` extra."""
@@ -143,7 +167,9 @@ class IceAgent(Protocol):
     async def gather(
         self, *, local_ufrag: str, local_pwd: str, turn: TurnServer | None
     ) -> list[str]:
-        """Gather local candidates; returns their ``candidate:`` lines."""
+        """Gather local candidates; returns their ``candidate:`` lines. An agent may leave
+        its relay's out and offer it later (the optional ``on_relay_candidate``,
+        :func:`hold_relay`)."""
         ...
 
     def add_remote_candidate(self, candidate: str) -> None: ...
@@ -162,8 +188,10 @@ class _LinkCounter:
     statistics, read every :data:`COUNT_INTERVAL` until :meth:`stop` or until aioice closed
     the connection itself."""
 
-    def __init__(self, connection: Connection) -> None:
+    def __init__(self, connection: Connection, also_own: frozenset[tuple[str, int]]) -> None:
         self._connection = connection
+        self._also_own = also_own
+        """The client's candidate addresses that are not the connection's."""
         self.counts: IceLinkCounts | None = IceLinkCounts()
         self._answers_before: dict[tuple[Candidate, Candidate], int] = {}
         """Per pair the answers to its checks before its first consent check: aioice counts
@@ -219,7 +247,7 @@ class _LinkCounter:
                 selected = True
                 pair = _type_word(local.type), _type_word(remote.type)
                 own = {(c.host, c.port) for c in self._connection.local_candidates}
-                own_address = (remote.host, remote.port) in own
+                own_address = (remote.host, remote.port) in own | self._also_own
         return IceLinkCounts(
             checks_sent=sent,
             checks_answered=answered,
@@ -233,39 +261,121 @@ class _LinkCounter:
         )
 
 
+def _lines(connection: Connection) -> list[str]:
+    return [f"{CANDIDATE_PREFIX}{c.to_sdp()}" for c in connection.local_candidates]
+
+
+def _answered(connection: Connection) -> bool:
+    """Whether the peer has answered a check of the client on a pair of ``connection``."""
+    return any(pair.state == "succeeded" for pair in connection.get_statistics())
+
+
+def _read(task: asyncio.Task[None]) -> None:
+    """Read the error of a gather whose caller is gone."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _first_up(tasks: list[asyncio.Task[None]]) -> int:
+    """The index of the first of ``tasks`` to end without an error, the lowest when several
+    end at once; raises the first task's error when all fail."""
+    pending = set(tasks)
+    while True:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for index, task in enumerate(tasks):
+            if task in done and not task.cancelled() and task.exception() is None:
+                return index
+        if not pending:
+            tasks[0].result()
+
+
 class IceTransport:
-    """An :class:`IceAgent` over one :class:`aioice.Connection`."""
+    """An :class:`IceAgent` over :mod:`aioice`."""
 
     def __init__(self) -> None:
         self._aioice = require_aioice()
         self._connection: Connection | None = None
+        """The link's connection; until ICE connects, the one with the host candidates."""
+        self._relay: Connection | None = None
+        """The connection of a held relay candidate, until ICE connects."""
+        self._take_relay: Callable[[list[str]], None] | None = None
+        self._also_own: frozenset[tuple[str, int]] = frozenset()
         self._pending: list[Candidate] = []
         self._remote = 0
         self._tasks: set[asyncio.Task[None]] = set()
         self._checks: asyncio.Task[None] | None = None
         self._counter: _LinkCounter | None = None
         self._closed = False
+        self._ends: list[asyncio.Task[None]] = []
+        """The closes of aioice connections; none is ever cancelled."""
+        self._closing: asyncio.Task[None] | None = None
         self._throttle = LogThrottle()
+
+    def on_relay_candidate(self, take: Callable[[list[str]], None]) -> None:
+        """Hold the relay candidate back: :meth:`gather` leaves it out, and :meth:`connect`
+        calls ``take`` with its line, once, when no direct path answers in time
+        (:data:`RELAY_HOLD`, :data:`RELAY_LAST`); the client's checks through the relay start
+        then. ``take`` is not called when a direct path is up before that, nor without a relay
+        candidate. An error it raises ends the connect."""
+        self._take_relay = take
 
     async def gather(
         self, *, local_ufrag: str, local_pwd: str, turn: TurnServer | None
     ) -> list[str]:
-        connection = self._aioice.Connection(
-            ice_controlling=False,
-            components=1,
-            turn_server=(turn.host, turn.port) if turn else None,
-            turn_username=turn.username if turn else None,
-            turn_password=turn.password if turn else None,
-            use_ipv6=False,
-            local_username=local_ufrag,
-            local_password=local_pwd,
-        )
-        self._connection = connection
+        """Gather local candidates; returns their ``candidate:`` lines once the TURN server
+        answered or was given up (:data:`AIOICE_GATHER_TIMEOUT`), which leaves the relay's out."""
+
+        def connection(relay: TurnServer | None, **policy: Any) -> Connection:
+            built: Connection = self._aioice.Connection(
+                ice_controlling=False,
+                components=1,
+                turn_server=(relay.host, relay.port) if relay else None,
+                turn_username=relay.username if relay else None,
+                turn_password=relay.password if relay else None,
+                use_ipv6=False,
+                local_username=local_ufrag,
+                local_password=local_pwd,
+                **policy,
+            )
+            return built
+
+        if turn is None or self._take_relay is None:
+            self._connection = connection(turn)
+        else:
+            self._connection = connection(None)
+            only_relay = self._aioice.TransportPolicy.RELAY
+            self._relay = connection(turn, transport_policy=only_relay)
         pending, self._pending = self._pending, []
         for candidate in pending:
-            await connection.add_remote_candidate(candidate)
-        await connection.gather_candidates()
-        return [f"{CANDIDATE_PREFIX}{c.to_sdp()}" for c in connection.local_candidates]
+            for each in self._connections():
+                await each.add_remote_candidate(candidate)
+        loop = asyncio.get_running_loop()
+        gathering = [loop.create_task(self._gather(each)) for each in self._connections()]
+        for task in gathering:
+            task.add_done_callback(_read)
+        # The hosts' lines wait for the relay's allocation too: a HomeBase 3 that gets them
+        # earlier more often takes 4 to 6 s to choose a pair.
+        done, _ = await asyncio.wait(gathering, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            task.result()
+        if self._closed:
+            raise CommunicationError("RTC ICE closed while it gathered candidates")
+        if self._relay is not None and not self._relay.local_candidates:
+            self._end(self._relay)
+            self._relay = None
+        return _lines(self._connection)
+
+    async def _gather(self, connection: Connection) -> None:
+        """Runs to its end whatever becomes of its caller: a cancel would leave aioice's
+        TURN allocation behind. Frees what it opened after :meth:`close`."""
+        try:
+            await connection.gather_candidates()
+        finally:
+            if self._closed:
+                await connection.close()
+
+    def _connections(self) -> list[Connection]:
+        return [each for each in (self._connection, self._relay) if each is not None]
 
     def add_remote_candidate(self, candidate: str) -> None:
         """Take one remote candidate line (``a=candidate:...`` or ``candidate:...``);
@@ -285,9 +395,10 @@ class IceTransport:
         if self._connection is None:
             self._pending.append(parsed)
             return
-        task = asyncio.get_running_loop().create_task(self._connection.add_remote_candidate(parsed))
-        self._tasks.add(task)
-        task.add_done_callback(self._added)
+        for connection in self._connections():
+            task = asyncio.get_running_loop().create_task(connection.add_remote_candidate(parsed))
+            self._tasks.add(task)
+            task.add_done_callback(self._added)
 
     def _added(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
@@ -295,12 +406,15 @@ class IceTransport:
             _LOGGER.debug("RTC remote candidate not added: %s", exc)
 
     async def connect(self, *, remote_ufrag: str, remote_pwd: str) -> None:
-        """Run the ICE checks; raises :class:`~.exceptions.CommunicationError` when they
-        fail."""
+        """Run the ICE checks, the relay's as :meth:`on_relay_candidate` says; raises
+        :class:`~.exceptions.CommunicationError` when they fail."""
         connection = self._require()
-        connection.remote_username = remote_ufrag
-        connection.remote_password = remote_pwd
-        checks = asyncio.get_running_loop().create_task(connection.connect())
+        for each in self._connections():
+            each.remote_username = remote_ufrag
+            each.remote_password = remote_pwd
+        checks = asyncio.get_running_loop().create_task(
+            connection.connect() if self._relay is None else self._race(connection, self._relay)
+        )
         self._checks = checks
         try:
             await asyncio.wait({checks})
@@ -317,7 +431,41 @@ class IceTransport:
             if isinstance(exc, ConnectionError):
                 raise CommunicationError(f"RTC ICE did not connect: {exc}") from exc
             raise exc
-        self._counter = _LinkCounter(connection)
+        self._counter = _LinkCounter(self._require(), self._also_own)
+
+    async def _race(self, hosts: Connection, relay: Connection) -> None:
+        """Connect ``hosts``, and ``relay`` once it is released; the first up becomes the
+        link's connection, the other is closed in the background."""
+        loop = asyncio.get_running_loop()
+        checks = [loop.create_task(hosts.connect())]
+        try:
+            await asyncio.wait(checks, timeout=RELAY_HOLD)
+            if not checks[0].done() and _answered(hosts):
+                await asyncio.wait(checks, timeout=RELAY_LAST - RELAY_HOLD)
+            if not checks[0].done() or checks[0].exception() is not None:
+                if self._take_relay is not None:
+                    self._take_relay(_lines(relay))
+                checks.append(loop.create_task(relay.connect()))
+            up = await _first_up(checks)
+        except BaseException:
+            await cancel_and_reap(checks, _LOGGER, _CHECKS)
+            raise
+        self._connection, lost = (relay, hosts) if up else (hosts, relay)
+        self._relay = None
+        self._also_own = frozenset((c.host, c.port) for c in lost.local_candidates)
+        self._end(lost, [check for check in checks if check is not checks[up]])
+
+    def _end(self, connection: Connection, checks: list[asyncio.Task[None]] | None = None) -> None:
+        """Close ``connection`` in a task of its own, its ``checks`` first: a cancelled close
+        would leave aioice's sockets or its TURN allocation behind."""
+
+        async def end() -> None:
+            await cancel_and_reap(checks or [], _LOGGER, _CHECKS)
+            await connection.close()
+
+        task = asyncio.get_running_loop().create_task(end())
+        task.add_done_callback(log_failure(_LOGGER, "RTC ICE close"))
+        self._ends.append(task)
 
     def selected_pair(self) -> tuple[str, str] | None:
         """The candidate types (``host``, ``srflx``, ``relay``, ...) of the selected pair,
@@ -353,11 +501,19 @@ class IceTransport:
             raise CommunicationError("RTC ICE connection closed") from exc
 
     async def close(self) -> None:
-        """Close the connection, which stops its checks, and every socket; a running
-        :meth:`connect` raises :class:`~.exceptions.CommunicationError`."""
+        """Close the connections, which stops their checks, and every socket; a running
+        :meth:`connect` raises :class:`~.exceptions.CommunicationError`. A cancel of the
+        caller does not reach the close, which then ends in the background."""
         self._closed = True
-        if self._counter is not None:
-            self._counter.stop()
+        if self._closing is None:
+            if self._counter is not None:
+                self._counter.stop()
+            self._closing = asyncio.get_running_loop().create_task(self._close())
+            self._closing.add_done_callback(_read)
+        await asyncio.wait({self._closing})
+        self._closing.result()
+
+    async def _close(self) -> None:
         adds = list(self._tasks)  # read by _added
         for task in adds:
             task.cancel()
@@ -365,8 +521,12 @@ class IceTransport:
             await cancel_and_reap([self._checks], _LOGGER, _CHECKS)
         if adds:
             await asyncio.wait(adds)
-        if self._connection is not None:
-            await self._connection.close()
+        for connection in self._connections():
+            self._end(connection)
+        if self._ends:
+            await asyncio.wait(self._ends)
+        for end in self._ends:
+            end.result()
 
     def _require(self) -> Connection:
         if self._connection is None:
