@@ -38,6 +38,7 @@ SHORT_TIMEOUTS: Final[Mapping[str, tuple[str, Any]]] = {
     "STILL_FETCH_TIMEOUT": ("p2p.session", 1.0),
     "HISTORY_QUERY_TIMEOUT": ("p2p.session", 2.5),
     "SD_INFO_TIMEOUT": ("p2p.session", 1.0),
+    "STORAGE_TIMEOUT": ("p2p.session", 1.0),
     "MEDIA_LIVE_FIRST_FRAME_TIMEOUT": ("p2p.session", 2.0),
     "MEDIA_RECORDING_FIRST_FRAME_TIMEOUT": ("p2p.session", 2.0),
     "MEDIA_STOP_RECEIPT_WAIT": ("p2p.session", 1.0),
