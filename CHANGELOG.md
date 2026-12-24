@@ -4,6 +4,25 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.29](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.28...v0.4.29) (2026-12-24)
+
+
+### Features
+
+* **locks:** report whether eufy lists a lock without a held session as online (EufySecurity.device_online, DeviceOnlineChanged), confirmed by a second device list, and add the status values to the account report ([integration issue 331](https://github.com/alaraun/homeassistant-eufy-home-security/issues/331)) ([#389](https://github.com/alaraun/python-eufy-home-security/issues/389)) ([41e3063](https://github.com/alaraun/python-eufy-home-security/commit/41e3063e170416a79ee911a249cec4c55a82e001))
+* read and change Record and Notification per guard mode on a camera or doorbell without a HomeBase (declared, not tested on hardware) ([integration issue 310](https://github.com/alaraun/homeassistant-eufy-home-security/issues/310)) ([#390](https://github.com/alaraun/python-eufy-home-security/issues/390)) ([d4cb4b2](https://github.com/alaraun/python-eufy-home-security/commit/d4cb4b28e8bf555e7ceb8d72014ea3c10d6849a7))
+* **recordings:** `async_list_recordings` and `async_list_recordings_page` take a `zone` that says which day is today, and the newest recorded image is looked for from the station's own today ([#382](https://github.com/alaraun/python-eufy-home-security/issues/382)) ([232b623](https://github.com/alaraun/python-eufy-home-security/commit/232b623f56edeb14929c32962156a4201d21f253))
+* **station:** `Station.async_device_zone()` gives the time zone a station's clock follows, for a sync to list recordings by the station's days ([#393](https://github.com/alaraun/python-eufy-home-security/issues/393)) ([11b1563](https://github.com/alaraun/python-eufy-home-security/commit/11b1563baa934d42a621946594a4d3efdd775a3c))
+
+
+### Bug Fixes
+
+* **client:** keep the newest device list when a discovery and a cloud-state refresh overlap ([#392](https://github.com/alaraun/python-eufy-home-security/issues/392)) ([2e89ee5](https://github.com/alaraun/python-eufy-home-security/commit/2e89ee52018eb71c8e8d75c58f490f741b83dcd8))
+* **locks:** a ring, person, motion or other detection push of a lock ends its offline reading at once, as a lock or unlock push does ([integration issue 331](https://github.com/alaraun/homeassistant-eufy-home-security/issues/331)) ([#394](https://github.com/alaraun/python-eufy-home-security/issues/394)) ([1ce6569](https://github.com/alaraun/python-eufy-home-security/commit/1ce6569f804fcab670d41dafc8a412dc83013533))
+* read and change a doorbell's streaming quality without losing its video encoding format (declared, not tested on hardware) ([integration issue 221](https://github.com/alaraun/homeassistant-eufy-home-security/issues/221)) ([#391](https://github.com/alaraun/python-eufy-home-security/issues/391)) ([f0f2faf](https://github.com/alaraun/python-eufy-home-security/commit/f0f2fafad2ccab6d8317790252bb808d356d4323))
+* **rtc:** check and take off the trailer a station puts behind every frame of a WebRTC live call, as the eufy app does ([integration issue 324](https://github.com/alaraun/homeassistant-eufy-home-security/issues/324), [integration issue 268](https://github.com/alaraun/homeassistant-eufy-home-security/issues/268)) ([#388](https://github.com/alaraun/python-eufy-home-security/issues/388)) ([5c070e6](https://github.com/alaraun/python-eufy-home-security/commit/5c070e67b6475883bf298c98e274d3514722adbe))
+* **rtc:** the diagnostics keep how a WebRTC station's last answer carried its key when later calls get no answer ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#387](https://github.com/alaraun/python-eufy-home-security/issues/387)) ([1ac6d28](https://github.com/alaraun/python-eufy-home-security/commit/1ac6d282e862c9b26e6953e4a6b9278a05e6ed21))
+
 ## [0.4.28](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.27...v0.4.28) (2026-12-22)
 
 
