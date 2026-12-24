@@ -50,7 +50,8 @@ ALIVE_WINDOW: Final = 8.0
 #: How long a CALL may stay without the device's 200 before a new one replaces it, and the
 #: longest wait for its 100.
 CALL_WINDOW: Final = 20.0
-#: The same for a CALL a user action waits for.
+#: The same for the CALLs of a live open. The eufy app shortens the window of a CALL during
+#: which the user acted; taking that for every CALL of a live open is the library's choice.
 USER_CALL_WINDOW: Final = 10.0
 #: No second switch within this many seconds.
 SWITCH_GAP: Final = 3.0

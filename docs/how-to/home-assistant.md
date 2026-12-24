@@ -5166,8 +5166,10 @@ stay when a later CALL gets no answer) and `commands_returned_unopened`
 (acknowledgements that were a sealed command as it was sent: no station acted on it); no
 address, serial, contact id or key. Dump it as it is.
 
-A HomeBase 3 was seen to leave a call unanswered now and then. The library sends the call
-again and, after 20 s without an answer (10 s for a live view), places a new one, as the
-eufy app does. A connect or a live view can take that much longer; the library's own bounds
-do not change, and the integration has nothing to repeat ([rtc-signaling.md § Unanswered
+A HomeBase 3 was seen to leave a call unanswered now and then, and to answer it when it was
+sent again. The library sends the call again, as the eufy app does, and places a new one
+after 20 s without an answer (10 s for a live view, a library choice). A connect or a live
+view can take that much longer; the library's own bounds do not change, and the integration
+has nothing to repeat. A station that needs longer than that to answer every call does not
+connect: `DeviceTimeoutError` ([rtc-signaling.md § Unanswered
 CALL](../protocol/rtc-signaling.md#unanswered-call)).
