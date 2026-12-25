@@ -2557,7 +2557,9 @@ class Station:
         The request takes the form the eufy app sends this station's model
         (:func:`~..devices.model_settings.arms_by_scalar`): the station scalar 1224 where
         its handler builds a bare 1224, else the 1350 payload object. The station's
-        result code 0 is final, as the eufy app takes it
+        result code 0 is final, as the eufy app takes it; a positive code to the scalar over
+        WebRTC is not: the station's report or a read-back must show the mode, else
+        ``CommandNotAppliedError``
         (:meth:`~..p2p.session.StationSession.async_set_guard_mode`).
 
         Raises ``UnsupportedError`` before anything is sent for a station model on

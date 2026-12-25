@@ -1481,7 +1481,8 @@ class StationSession:
         ``[u32 mode][char[128] account]``): the form the eufy app sends a station whose
         handler builds a bare 1224 (see docs/protocol/commands.md § Guard mode). Over
         WebRTC the scalar's body goes in clear inside the link's seal, and the station's
-        acknowledgement of it is its result (declared, eufy app).
+        acknowledgement of it is its result (declared, eufy app), its positive codes
+        excepted (below).
 
         The station's answer is read as the eufy app reads it (declared, eufy app):
 
@@ -1494,7 +1495,10 @@ class StationSession:
           session a non-zero receipt too;
         - a GCM receipt 0 only says the station took the command off its queue: it stops
           the resend, and the arm waits on for its result, a report or the read-back. On
-          the WebRTC link the station's acknowledgement 0 reads the same way;
+          the WebRTC link the station's acknowledgement 0 of the payload object reads the
+          same way, and so does a positive one of the scalar: the app takes that as
+          success, but no other word says the station armed (a library rule, for arming
+          only; :meth:`StationLink.positive_code`);
         - a guard-mode report (0x047F) that comes first answers it, under any encryption
           (:meth:`_take_state`); another mode than asked raises
           :class:`CommandRejectedError`. While :attr:`GuardMode.SCHEDULE` is asked for,
@@ -1506,7 +1510,7 @@ class StationSession:
           :class:`DeviceTimeoutError` when not even the datagram was acknowledged.
 
         The arm waits for its channel-0 result up to :func:`result_timeout` from the send,
-        as every command does; after a receipt 0 it waits ``timeout`` (default
+        as every command does; after a receipt it waits ``timeout`` (default
         :data:`COMMAND_TIMEOUT`, the library's own window) from the send for the reply or a
         report, then reads the mode back. A busy result is resent once
         (:func:`~.core.resend_busy`).
@@ -1556,12 +1560,13 @@ class StationSession:
 
         applied = False
         taken = False
+        taken_code = RECEIPT_TAKEN
         processed_at: float | None = None
         reported: list[int] = []
         schedule = mode is GuardMode.SCHEDULE
 
         def match(inbound: Inbound) -> int | None:
-            nonlocal applied, taken, processed_at
+            nonlocal applied, taken, taken_code, processed_at
             code = self._arm_result(inbound, scalar=scalar)
             from_result = scalar  # a scalar's code is its channel-0 result, a reply's is not
             if code is None and inbound.type == FrameType.CMD_TRANSFER and not scalar:
@@ -1578,6 +1583,10 @@ class StationSession:
             if code is not None:
                 if code != 0:
                     raise _receipt_error(CMD_SET_ARMING, code, from_result=from_result)
+                if scalar and (positive := self._link.positive_code(inbound.frame)) is not None:
+                    taken, taken_code = True, positive  # the station's word, not that it armed
+                    receipt.set()
+                    return None
                 applied = True
                 return int(mode)
             if inbound.type == FrameType.ALARM_MODE_NOTIFY:
@@ -1596,8 +1605,8 @@ class StationSession:
         receipt = asyncio.Event()
 
         def reset() -> None:  # each send of the arm reads its own answer
-            nonlocal applied, taken, processed_at
-            applied, taken, processed_at = False, False, None
+            nonlocal applied, taken, taken_code, processed_at
+            applied, taken, taken_code, processed_at = False, False, RECEIPT_TAKEN, None
             reported.clear()
             slots.clear()
             receipt.clear()
@@ -1614,7 +1623,7 @@ class StationSession:
                 while not waiter.future.done():
                     now = time.monotonic()
                     # The channel-0 result is waited for as long as any command's; after a
-                    # receipt 0 the library's own window for the reply or report.
+                    # receipt the library's own window for the reply or report.
                     end = sent + (timeout if taken else max(timeout, result_wait))
                     remaining = end - now
                     if processed_at is not None:
@@ -1645,7 +1654,7 @@ class StationSession:
                 self._log_name,
                 (time.monotonic() - started) * 1000,
                 "code 0" if applied else "none",
-                "0" if taken else "none",
+                taken_code if taken else "none",
                 reported or "none",
             )
             _raise_waiter_error(waiter)  # the session was lost, or the station rejected it
@@ -1686,9 +1695,11 @@ class StationSession:
             )
             return mode
         if taken:
+            answer = "receipt" if taken_code == RECEIPT_TAKEN else "code"
             raise CommandNotAppliedError(
                 CMD_SET_ARMING,
-                f"the station took the arm (receipt 0) but reports guard mode {current!r}",
+                f"the station took the arm ({answer} {taken_code}) but reports guard mode "
+                f"{current!r}",
             )
         raise error
 

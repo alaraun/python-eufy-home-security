@@ -212,7 +212,7 @@ class LinkStats:
     key_override: KeyOverride | None = None
     rtc: Mapping[str, Any] | None = None
     """A WebRTC link's connect record (``RtcSessionStats`` as a dict, plus the link's
-    ``commands_returned_unopened``); None on P2P."""
+    ``commands_returned_unopened`` and ``commands_answered_positive``); None on P2P."""
 
 
 class StationLink(Protocol):
@@ -286,6 +286,12 @@ class StationLink(Protocol):
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         """The code of a command receipt and the result slot it answers (None outside an
         RSA session); None for any other frame."""
+        ...
+
+    def positive_code(self, frame: Frame) -> int | None:
+        """The positive code of the command acknowledgement ``frame`` where
+        :meth:`decode_receipt` reads it as 0 (WebRTC), else None: always None on P2P, whose
+        receipts keep their codes."""
         ...
 
     def decode_json(self, frame: Frame) -> dict[str, Any] | None:
@@ -1222,6 +1228,10 @@ class P2PLink:
         if code is None or (slot := self._take_result_due(frame.type)) is None:
             return None
         return code, slot
+
+    def positive_code(self, frame: Frame) -> int | None:
+        """None: :meth:`decode_receipt` gives a positive code as it came."""
+        return None
 
     def acked(self, indices: Sequence[int], channel: int = 0) -> bool:
         """Whether the station acknowledged any of the DRW chunks ``indices`` on ``channel``."""

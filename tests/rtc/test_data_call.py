@@ -419,16 +419,22 @@ async def test_a_task_that_turns_the_close_into_an_error_is_read_and_logged(
 
 
 @pytest.mark.parametrize("code", [1, 5, 2**31 - 1])
-async def test_a_positive_result_is_success(code: int) -> None:
+async def test_a_positive_result_is_success(code: int, caplog: pytest.LogCaptureFixture) -> None:
+    """Its code is logged at INFO once per command type of the call; a code 0 is not."""
+    caplog.set_level(logging.INFO, data_call_mod.__name__)
     device = FakeLiveDevice(open_code=code)
     try:
         async with asyncio.timeout(5):
-            call, _ = await data_call(device)
+            call, _ = await data_call(device, log_name="station")
             body = b'{"commandType":1000,"data":{"mChannel":3}}'
-            await call.request(1700, body, channel=3, timeout=2, flag=10)
+            for _ in range(2):
+                await call.request(1700, body, channel=3, timeout=2, flag=10)
+            await call.request(*STOP, channel=3, timeout=2)
             await call.close()
     finally:
         await device.close()
+    lines = [r.getMessage() for r in caplog.records if "acknowledged with" in r.getMessage()]
+    assert lines == [f"station: command 1700 acknowledged with {code} on the RTC data call"]
 
 
 async def test_a_command_that_comes_back_as_it_was_sent_is_no_success() -> None:

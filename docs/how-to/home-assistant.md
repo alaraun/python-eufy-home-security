@@ -984,9 +984,13 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   arm the station only acknowledged or took off its queue (a receipt 0, which is no
   result) raises `CommandNotAppliedError`. The request takes the form the eufy app uses
   for the station's model (`commands.md` § Arming); nothing to choose in the integration.
+  Over WebRTC a T8215, T8217, T8223, T8224, T8532 or T85M1 on its own is armed by the
+  scalar form. When it answers that with a positive code, the arm returns only once a mode
+  report or a read-back shows the asked mode, and raises `CommandNotAppliedError` otherwise.
+  The eufy app takes such a code as success; the library does not for an arm.
   The arm waits for its result up to 20 s (`COMMAND_RESULT_TIMEOUT`), as every command,
-  and a busy one (1 to 20, over P2P) is sent once more; after a receipt 0 the
-  library waits its own 6 s (`COMMAND_TIMEOUT`) for the reply or a report, then
+  and a busy one (1 to 20, over P2P) is sent once more; after a receipt 0 (or that positive
+  code) the library waits its own 6 s (`COMMAND_TIMEOUT`) for the reply or a report, then
   reads the mode back. Budget a service call for about 30 s plus the read-back.
 - A mode set to the one already in force sends no report; its result settles it (a
   station that sends no result is read back), so `async_set_guard_mode` still returns
@@ -2907,7 +2911,10 @@ open rides the data call, the open places that call first and fails with its err
 live call's below); closing the last stream that needs it hangs it up, and a stream closed
 after its data call ended sends no stop. That is a library bound: the close never places a
 data call, so it stays within the stop's 5 s bound; the station ends the camera's stream
-only when it drops the ended live call. A live or data call the station's signaling
+only when it drops the ended live call. An open waits up to 20 s for its answer or its first
+picture, or on the data call 15 s for its answer (a T8223 or T8224 behind a T8025, whose open
+rides it), signing in and placing the calls apart; once it succeeded, the first picture may
+take 20 s on every model. A live or data call the station's signaling
 refuses with 480 raises `CallRefusedError` (code 480) to its open and ends the station's
 other live-call streams with `CommunicationError` (no live stop), as the eufy app hangs up
 every call of that login; the next open logs the signaling in again first, at most once
@@ -3940,7 +3947,8 @@ does, and raises the second answer's `CommandRejectedError`; it does not wait fo
 camera to stop. An edit issued right after a turn can therefore fail with code 1: retry it
 after the turn (about 1 s for a pan/tilt step). Over WebRTC a positive code reads as
 success, as in the eufy app, so a busy camera's code 1 raises nothing: wait for the turn
-to end before an edit, and trust the read-back.
+to end before an edit, and trust the read-back. `commands_answered_positive` in
+`station.stats().rtc` counts such codes.
 
 #### Saving the current view
 
@@ -5275,8 +5283,10 @@ or IV, otherwise the call uses the client's own), whether the key and IV in that
 `sdp_info` are the client's own (`answer_sdp_key`, `answer_sdp_iv`: `repeated`,
 `differs`; None before an answer), which answer fields a device INFO on that call
 carried (`device_info_fields`: `sdp`, `crypto_key`, `crypto_iv`; names only; these five
-stay when a later CALL gets no answer) and `commands_returned_unopened`
-(acknowledgements that were a sealed command as it was sent: no station acted on it); no
+stay when a later CALL gets no answer), `commands_returned_unopened`
+(acknowledgements that were a sealed command as it was sent: no station acted on it) and
+`commands_answered_positive` (positive answer codes by `"<frame type>:<code>"`, for example
+`{"1224:1": 2}`; the call that got one raised nothing, an arm by the scalar excepted); no
 address, serial, contact id or key. Dump it as it is.
 
 A HomeBase 3 was seen to leave a call unanswered now and then, and to answer it when it was

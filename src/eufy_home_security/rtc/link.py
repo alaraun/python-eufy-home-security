@@ -26,6 +26,7 @@ import asyncio
 import dataclasses
 import logging
 import struct
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -41,10 +42,11 @@ from ..exceptions import (
 from ..models import FrameCipher
 from ..p2p.crypto import FRAME_PLAIN
 from ..p2p.messages import decode_json_payload
-from ..p2p.session import CommandIdentity
+from ..p2p.session import _DATA_ANSWER_TYPES, CommandIdentity
 from ..p2p.session.core import Inbound
 from ..p2p.session.keys import SessionKeys
 from ..p2p.session.link import CommandRoute, LinkHost, LinkStats
+from ..p2p.session.stats import count_capped
 from ..p2p.xzyh import HEADER_LEN as FRAME_HEADER_LEN
 from ..p2p.xzyh import Frame, FrameType, encode_frame
 from ._tasks import log_failure
@@ -178,6 +180,8 @@ class RtcLink:
         self._sent_clear: dict[int, bytes] = {}
         """The same for a type whose last command went clear."""
         self._returned_unopened = 0
+        self._answered_positive: Counter[str] = Counter()
+        """Positive acknowledgements by ``"<frame type>:<code>"``."""
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -209,9 +213,12 @@ class RtcLink:
     def stats(self) -> LinkStats:
         """The RTC session's connect record plus ``commands_returned_unopened``
         (acknowledgements that were a sealed command's own body: the command came back as
-        it was sent, no station acted on it); the P2P counters stay at their defaults."""
+        it was sent, no station acted on it) and ``commands_answered_positive``
+        (acknowledgements with a positive code, which reads as success, by ``"<frame
+        type>:<code>"``); the P2P counters stay at their defaults."""
         record = dataclasses.asdict(self._rtc.stats())
         record["commands_returned_unopened"] = self._returned_unopened
+        record["commands_answered_positive"] = dict(self._answered_positive)
         steps = record["last_steps"] if self._identified else ("identity",)
         return LinkStats(rtc=record, step=steps[-1] if steps else None)
 
@@ -427,10 +434,11 @@ class RtcLink:
             if channel == COMMAND_CHANNEL:
                 frame = _ack(raw)
                 self._check_returned(frame)
-                if (code := decode_ack(frame.payload)) is not None and code > 0:
-                    _LOGGER.debug(
-                        "%s: command %d acknowledged with %d", self._log_name, frame.type, code
-                    )
+                if (
+                    frame.type not in _DATA_ANSWER_TYPES
+                    and (code := self.positive_code(frame)) is not None
+                ):
+                    self._note_positive(frame.type, code)
             else:
                 frame = self._open_notify(conn, raw)
         except ProtocolError as exc:
@@ -469,6 +477,15 @@ class RtcLink:
                 self._log_name,
             )
 
+    def _note_positive(self, frame_type: int, code: int) -> None:
+        """Count an acknowledgement with the positive ``code`` and log it: at INFO, for the
+        next ones of its command type within the throttle's interval at DEBUG."""
+        count_capped(self._answered_positive, f"{frame_type}:{code}")
+        level = (
+            logging.INFO if self._throttle.should_log(("positive", frame_type)) else logging.DEBUG
+        )
+        _LOGGER.log(level, "%s: command %d acknowledged with %d", self._log_name, frame_type, code)
+
     def _open_notify(self, conn: _Connection, raw: Frame) -> Frame:
         """A NOTIFY frame with its plaintext: a sealed one opened (GCM-tagged, the tag
         authenticated it), a clear one as it came (nothing authenticates it). The first
@@ -499,9 +516,19 @@ class RtcLink:
         never a result slot. Frames on any other channel are no receipts."""
         if channel != COMMAND_CHANNEL:
             return None
-        sent = self._sent_tags.get(frame.type) or self._sent_clear.get(frame.type)
-        code = command_result(frame.payload, sent)
+        code = self._result(frame)
         return None if code is None else (code, None)
+
+    def _result(self, frame: Frame) -> int | None:
+        sent = self._sent_tags.get(frame.type) or self._sent_clear.get(frame.type)
+        return command_result(frame.payload, sent)
+
+    def positive_code(self, frame: Frame) -> int | None:
+        """The positive code of the acknowledgement ``frame``, which :meth:`decode_receipt`
+        reads as 0; None for any other code, also that of a command that came back as it was
+        sent."""
+        code = decode_ack(frame.payload)
+        return code if code is not None and code > 0 and self._result(frame) == 0 else None
 
     def decode_json(self, frame: Frame) -> dict[str, Any] | None:
         """The JSON object of an opened frame; one that has none counts as undecodable."""

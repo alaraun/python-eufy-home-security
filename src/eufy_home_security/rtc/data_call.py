@@ -32,6 +32,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 
+from .._logging import LogThrottle
 from ..exceptions import (
     CommunicationError,
     DeviceTimeoutError,
@@ -79,6 +80,7 @@ class DataCall:
     """Per frame type the requests that wait for the body of their acknowledgement."""
     _reader: asyncio.Task[None] = field(init=False, repr=False)
     _closed: bool = field(default=False, init=False)
+    _throttle: LogThrottle = field(default_factory=LogThrottle, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._cipher = CommandCipher(self.answer.call_key)
@@ -94,9 +96,10 @@ class DataCall:
         self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
     ) -> None:
         """Send one command (``flag``: its header byte 0x0e) and wait for the station's
-        acknowledgement. Raises
-        :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal
-        (:func:`~.link.command_result`), :class:`~..exceptions.DeviceTimeoutError` when none comes within
+        acknowledgement; a positive code is success (:func:`~.link.command_result`), logged
+        at INFO once per command type. Raises
+        :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal,
+        :class:`~..exceptions.DeviceTimeoutError` when none comes within
         ``timeout``, :class:`~..exceptions.CommunicationError` when the call is no
         longer :attr:`usable` or ends meanwhile, and :class:`~..exceptions.ProtocolError`
         for a command to be sealed under an empty call key (nothing sent)."""
@@ -122,6 +125,13 @@ class DataCall:
         code = command_result(body, seal_mark(data[HEADER_LEN:]))
         if code:
             raise _receipt_error(frame_type, code)
+        if (answered := decode_ack(body)) and self._throttle.should_log(frame_type):
+            _LOGGER.info(
+                "%s: command %d acknowledged with %d on the RTC data call",
+                self.log_name,
+                frame_type,
+                answered,
+            )
 
     async def _read(self) -> None:
         loop = asyncio.get_running_loop()

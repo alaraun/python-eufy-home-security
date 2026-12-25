@@ -129,6 +129,9 @@ class FakeLink:
     def decode_receipt(self, channel: int, frame: Frame) -> tuple[int, int | None] | None:
         return None
 
+    def positive_code(self, frame: Frame) -> int | None:
+        return None
+
     def decode_json(self, frame: Frame) -> dict[str, Any] | None:
         obj = json.loads(frame.payload)
         return obj if isinstance(obj, dict) else None

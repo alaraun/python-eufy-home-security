@@ -44,7 +44,14 @@ from eufy_home_security.p2p.messages import CMD_SET_DEVS_TONE_FILE, string_comma
 from eufy_home_security.p2p.session import CommandIdentity, CommandOutcome, StationSession
 from eufy_home_security.p2p.session.core import Inbound
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
-from eufy_home_security.p2p.session.recorder import ConnectResult, LinkKind, Purpose
+from eufy_home_security.p2p.session.recorder import (
+    CommandResult,
+    ConnectResult,
+    LinkKind,
+    Purpose,
+)
+from eufy_home_security.p2p.session.stats import STAT_KEY_LIMIT
+from eufy_home_security.p2p.storage_info import CMD_SD_INFO
 from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
 from eufy_home_security.rtc import frame_stream as frame_stream_mod
 from eufy_home_security.rtc import link as link_mod
@@ -927,23 +934,44 @@ async def test_the_newest_command_of_a_type_is_the_one_that_can_come_back(
     assert 100 not in link._sent_clear
 
 
-async def test_a_positive_acknowledgement_is_logged_with_its_code(
+async def test_a_positive_acknowledgement_is_logged_and_counted_with_its_code(
     fake: FakeRtcStation,
     make: Callable[..., StationSession],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The result reads as 0 from there on: only this line names the station's code."""
+    """The result reads as 0 from there on: these lines and this count name the station's
+    code. INFO once per command type, DEBUG for the next ones; the SD-card query's answer is
+    its data and a code 0 names nothing."""
     caplog.set_level(logging.DEBUG, link_mod.__name__)
     session = make()
     await session.async_get_params()
     caplog.clear()
-    for code in (0, 5):
-        ack = b"XZYH" + struct.pack("<HI", 1132, 4) + bytes([1, 0, 0xFF, 0, 0, 0])
+    for command, code in ((1132, 0), (CMD_SD_INFO, 5), (1132, 5), (1132, 6), (1132, 5), (1235, 7)):
+        ack = b"XZYH" + struct.pack("<HI", command, 4) + bytes([1, 0, 0xFF, 0, 0, 0])
         _send_bare(fake, DataMsgType.COMMAND, ack + struct.pack("<i", code))
-    await _wait_until(lambda: "acknowledged with" in caplog.text)
-    lines = [r.getMessage() for r in caplog.records if "acknowledged with" in r.getMessage()]
-    assert len(lines) == 1
-    assert lines[0].endswith("command 1132 acknowledged with 5")
+    await _wait_until(lambda: "command 1235" in caplog.text)
+
+    lines = [r for r in caplog.records if "acknowledged with" in r.getMessage()]
+    assert [(r.levelname, r.getMessage().split(": ", 1)[1]) for r in lines] == [
+        ("INFO", "command 1132 acknowledged with 5"),
+        ("DEBUG", "command 1132 acknowledged with 6"),
+        ("DEBUG", "command 1132 acknowledged with 5"),
+        ("INFO", "command 1235 acknowledged with 7"),
+    ]
+    assert SYNTHETIC.station_sn not in caplog.text
+    stats = json.loads(json.dumps(dataclasses.asdict(session.stats())))
+    assert stats["rtc"]["commands_answered_positive"] == {"1132:5": 2, "1132:6": 1, "1235:7": 1}
+
+
+async def test_the_positive_codes_counted_are_bounded(
+    make: Callable[..., StationSession],
+) -> None:
+    link = _link(make())
+    for code in range(1, STAT_KEY_LIMIT + 3):
+        link._note_positive(1132, code)
+    counted = (link.stats().rtc or {})["commands_answered_positive"]
+    assert len(counted) == STAT_KEY_LIMIT + 1
+    assert counted["other"] == 2
 
 
 async def test_only_a_command_message_answers_the_heartbeat(
@@ -1966,6 +1994,149 @@ async def test_the_scalar_arm_goes_as_its_plaintext_body_and_its_acknowledgement
     ]
     assert fake.station.guard_mode == int(GuardMode.HOME)
     assert fake.station.param_queries == queries  # the acknowledgement, not a read-back
+
+
+def _arm_with_code(
+    fake: FakeRtcStation, code: int, *, takes: GuardMode | None, after: float = 0.0
+) -> None:
+    """The station, in Home, answers the scalar arm with ``code`` and takes ``takes`` (None:
+    nothing) ``after`` seconds later (0: before its answer)."""
+    station = fake.station
+    station.guard_mode = int(GuardMode.HOME)
+    station.params[255] = {1224: "1", 1151: "1"}
+    station.refused_scalars = {1224: code}
+
+    def take(_command: int, _channel: int) -> None:
+        if takes is None:
+            return
+        if after:
+            asyncio.get_running_loop().call_later(after, station._arm, int(takes))
+        else:
+            station._arm(int(takes))
+
+    station.scalar_prelude = take
+
+
+@pytest.mark.parametrize("code", [1, 5, 2**31 - 1])
+@pytest.mark.parametrize("mode", [GuardMode.AWAY, GuardMode.SCHEDULE])
+async def test_a_positive_code_alone_does_not_arm(
+    fake: FakeRtcStation, make: Callable[..., StationSession], code: int, mode: GuardMode
+) -> None:
+    """The scalar arm answered with a positive code and not applied: the mode is read back
+    ``timeout`` after the send, and the arm fails. It is sent once (1 is busy over P2P)."""
+    _arm_with_code(fake, code, takes=None)
+    session = make()
+    await session.async_get_params()
+    queries = fake.station.param_queries
+
+    async with asyncio.timeout(5):
+        with pytest.raises(CommandNotAppliedError, match=rf"\(code {code}\).*GuardMode\.HOME"):
+            await session.async_set_guard_mode(mode, scalar=True, timeout=0.3)
+
+    assert [t for t, _, _ in fake.commands].count(1224) == 1
+    assert fake.station.param_queries == queries + 1
+    assert session.guard_mode == GuardMode.HOME
+    record = session.stats().last_commands[-1]
+    assert (record.result, record.code) == (CommandResult.NOT_APPLIED, None)
+
+
+async def test_a_negative_code_refuses_the_scalar_arm(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """At once, without a read-back."""
+    _arm_with_code(fake, -104, takes=None)
+    session = make()
+    await session.async_get_params()
+    queries = fake.station.param_queries
+
+    async with asyncio.timeout(5):
+        with pytest.raises(AccountRejectedError):
+            await session.async_set_guard_mode(GuardMode.AWAY, scalar=True)
+
+    assert [t for t, _, _ in fake.commands].count(1224) == 1
+    assert fake.station.param_queries == queries
+
+
+async def test_a_positive_code_without_a_mode_to_read_back_does_not_arm(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """Applied, but neither reported nor in the parameters: nothing confirms the arm."""
+    _arm_with_code(fake, 5, takes=GuardMode.AWAY)
+    fake.station.params[255] = {1133: "1"}
+    fake.station.mode_in_dump = fake.station.mode_reports = False
+    session = make()
+
+    async with asyncio.timeout(5):
+        with pytest.raises(CommandNotAppliedError, match=r"\(code 5\) but reports guard mode None"):
+            await session.async_set_guard_mode(GuardMode.AWAY, scalar=True, timeout=0.3)
+
+
+async def test_a_report_after_a_positive_code_confirms_the_arm(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    _arm_with_code(fake, 5, takes=GuardMode.AWAY, after=0.3)
+    session = make()
+    await session.async_get_params()
+    queries = fake.station.param_queries
+
+    async with asyncio.timeout(5):
+        mode = await session.async_set_guard_mode(GuardMode.AWAY, scalar=True, timeout=4.0)
+
+    assert mode == session.guard_mode == GuardMode.AWAY
+    assert fake.station.guard_mode == int(GuardMode.AWAY)
+    assert fake.station.param_queries == queries  # the report, not a read-back
+
+
+@pytest.mark.parametrize(
+    ("mode", "reports"),
+    [
+        pytest.param(GuardMode.AWAY, False, id="silent"),
+        pytest.param(GuardMode.SCHEDULE, True, id="schedule-reports-its-slot"),
+        pytest.param(GuardMode.SCHEDULE, False, id="schedule-silent"),
+    ],
+)
+async def test_a_read_back_after_a_positive_code_confirms_the_arm(
+    fake: FakeRtcStation, make: Callable[..., StationSession], mode: GuardMode, reports: bool
+) -> None:
+    """Applied without a report, or under Schedule, whose report names the slot's mode: the
+    parameters confirm it."""
+    fake.station.schedule_mode = int(GuardMode.AWAY)
+    fake.station.mode_reports = reports
+    _arm_with_code(fake, 5, takes=mode)
+    session = make()
+    await session.async_get_params()
+    queries = fake.station.param_queries
+
+    async with asyncio.timeout(5):
+        assert await session.async_set_guard_mode(mode, scalar=True, timeout=0.3) == mode
+
+    assert fake.station.param_queries == queries + 1
+    assert session.guard_mode == mode
+    assert session.stats().last_commands[-1].result is CommandResult.APPLIED
+
+
+async def test_a_scalar_arm_that_comes_back_as_it_was_sent_is_refused(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """Its first word, the mode, reads as a positive code: a failure at once, not a receipt,
+    and not counted as the station's code."""
+    fake.sealed = False
+    fake.station.ecb_apply_late = True  # taken, never answered
+    session = make(firmware=CLEAR_FIRMWARE)
+    await session.async_get_params(timeout=3.0)
+    task = asyncio.create_task(
+        session.async_set_guard_mode(GuardMode.DISARMED, scalar=True, timeout=0.3)
+    )
+    await _wait_until(lambda: any(t == 1224 for t, _, _ in fake.commands))
+    body = next(p for t, _, p in fake.commands if t == 1224)
+    head = b"XZYH" + struct.pack("<HI", 1224, len(body)) + bytes([1, 0, 0xFF, 0, 0, 0])
+    _send_bare(fake, DataMsgType.COMMAND, head + body)
+
+    async with asyncio.timeout(5):
+        with pytest.raises(CommandRejectedError):
+            await task
+
+    assert (session.stats().rtc or {})["commands_answered_positive"] == {}
 
 
 @pytest.mark.parametrize(

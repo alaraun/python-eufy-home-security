@@ -386,8 +386,8 @@ call carried as a text (`device_info_fields`, no values; a later connect without
 answer leaves these five; such an INFO changes no key on the data call, as in the eufy
 app, and is logged at DEBUG once per 5 minutes per station). It holds no address,
 identifier or key. The station link hands it to the station session's
-`SessionStats.rtc`, adding its own `commands_returned_unopened`
-([Station link](#station-link)).
+`SessionStats.rtc`, adding its own `commands_returned_unopened` and
+`commands_answered_positive` ([Station link](#station-link)).
 
 `last_attempts` keeps the newest 10 connects, oldest first and the current one included.
 Each has the answers to its newest CALL in order as `[code, milliseconds after the CALL]`
@@ -940,7 +940,8 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   subheader, sealed under the data call's key where the station seals commands; a
   body-less one clear), answered by the station's acknowledgement on the COMMAND channel:
   an XZYH frame of the command's type whose body starts with the `int32le` result, read in
-  clear; a negative one refuses, any other is success **[app]**. A refused data call
+  clear; a negative one refuses, any other is success **[app]**, a positive one logged at
+  INFO once per command type of the call. A refused data call
   fails the open that placed it before any live call; a 480 there marks the client
   as a live call's does.
 - **Command route** (live call): each command is an XZYH frame, subheader
@@ -1263,8 +1264,13 @@ supervisor) is the same as over P2P; only the link differs:
   as it came, never decrypted: an empty body is code 0, any other body's first
   `int32le` is the code; a body of 1 to 3 bytes is no acknowledgement and is dropped. A
   negative code is a refusal, any other is success **[app]**: the busy resend of P2P
-  ([commands.md](commands.md), codes 1 to 20) does not apply on this link, and a positive
-  code is logged at DEBUG (`command <type> acknowledged with <code>`).
+  ([commands.md](commands.md), codes 1 to 20) does not apply on this link. One exception, a
+  library rule: a positive code to an arm sent as a scalar only says the station took it, and
+  a mode report or a read-back confirms it ([commands.md §
+  Arming](commands.md#arming-1224-verified)). A positive code is logged
+  (`command <type> acknowledged with <code>`: at INFO, repeats of a command type within 5
+  minutes at DEBUG) and counted by `"<type>:<code>"` in `commands_answered_positive` of
+  `SessionStats.rtc` (at most 64 keys, the rest as `other`).
   On the request channel a frame only settles a command's receipt (or answers a query
   whose reply is the acknowledgement's body, such as the SD-card query 1144): it is
   never read as JSON, a guard-mode report or station state. A NOTIFY frame (station
