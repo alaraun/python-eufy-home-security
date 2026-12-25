@@ -342,8 +342,8 @@ def _scripted_call(fake: FakeRtcServer, packets: list[int]) -> list[tuple[int, i
             serial=SYNTHETIC.station_sn,
             mode=codec.WORK_PROTOCOL,
         )
-        fake._trickled.add(header.request_id)  # no loop runs: no candidate
         item = Received(header, _call(f"{packet_id:016}"), ADDR)
+        fake._trickled.add(item.key)  # no loop runs: no candidate
         fake._handle(item, lambda h, _b: answers.append((h.packet_id, h.code)))
     return answers
 
@@ -391,3 +391,14 @@ async def test_the_fake_keeps_heartbeats_apart_and_ends_a_silent_channel(
     finally:
         await channel.close()
         await fake.close()
+
+
+def test_two_calls_with_one_packet_number_are_two_calls() -> None:
+    """The number is short: another client's CALL can carry the same one."""
+    fake = FakeRtcServer()
+    header = Header(message_type=MessageType.CALL, packet_id=1, serial=SYNTHETIC.station_sn)
+    other = ("127.0.0.1", ADDR[1] + 1)
+    fake.received = [Received(header, b"", addr) for addr in (ADDR, ADDR, other)]
+    assert [item.addr for item in fake.placed_calls()] == [ADDR, other]
+    fake.ignore_calls = 1
+    assert [fake._lost(item) for item in fake.received] == [True, True, False]

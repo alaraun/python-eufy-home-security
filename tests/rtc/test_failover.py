@@ -278,12 +278,14 @@ async def test_a_resets_login_starts_the_interval(monkeypatch: pytest.MonkeyPatc
 async def test_a_failed_relogin_resets_and_a_failed_reset_repeats_at_the_wait(
     short_relogin: None, outcome: str
 ) -> None:
+    began = asyncio.get_running_loop().time()
     log, renewed, clients = await relogin_run([outcome, outcome])
     assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1), (FIRST, 2)]
     assert len(renewed) == 2
+    # From before each login: a loop held as it goes out shortens the time after it.
     wait = failover_mod.RELOGIN_WAIT - 0.01
-    assert renewed[0] - log[0][0] >= wait
-    assert renewed[1] - log[1][0] >= wait
+    assert renewed[0] - began >= wait
+    assert renewed[1] - renewed[0] >= wait
     assert clients[-1].server == FIRST
 
 

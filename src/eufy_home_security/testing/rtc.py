@@ -216,6 +216,12 @@ class Received:
     at: float = field(default_factory=time.monotonic)
     """When it arrived (``time.monotonic``, the clock of asyncio's default event loop)."""
 
+    @property
+    def key(self) -> tuple[int, tuple[str, int]]:
+        """What a packet and its copies share: number and socket. Another client's packet can
+        carry the same number."""
+        return self.header.request_id, self.addr
+
 
 async def station_heartbeats(channel: KcpDataChannel, every: float | None) -> None:
     """Send the station's HEARTBEAT on its end ``channel`` of a data channel, the first at
@@ -396,7 +402,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._tasks: set[asyncio.Task[None]] = set()
         self._pipes: list[PipeIce] = []
         self._calls: list[tuple[CallBody, Header, tuple[str, int]]] = []
-        self._trickled: set[int] = set()
+        self._trickled: set[tuple[int, tuple[str, int]]] = set()
         """The CALLs the station sends its candidate for, by request id."""
         self._message_to: set[tuple[str, int]] = set()
         self._call_sub_ids: dict[str, int] = {}
@@ -532,11 +538,11 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def placed_calls(self) -> list[Received]:
         """The first packet of every CALL received, in order; its copies (the same packet
-        again) are left out."""
-        first: dict[int, Received] = {}
+        from the same socket again) are left out."""
+        first: dict[tuple[int, tuple[str, int]], Received] = {}
         for item in self.of_type(MessageType.CALL):
             if not item.header.is_response:
-                first.setdefault(item.header.request_id, item)
+                first.setdefault(item.key, item)
         return list(first.values())
 
     def call_kinds(self) -> list[int]:
@@ -741,7 +747,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying)
             ).encode(),
         )
-        if self._lost(header):
+        if self._lost(item):
             return
         if script == "declined":
             reply(header.response(480), call.without_attachment().encode())
@@ -778,18 +784,17 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                     call.channel, call.uuid, CONTACT, self._seal(header.packet_id, answer)
                 ).encode(),
             )
-        if header.request_id not in self._trickled:
-            self._trickled.add(header.request_id)
+        if item.key not in self._trickled:
+            self._trickled.add(item.key)
             self._spawn(self._trickle(call, item.addr))
 
-    def _lost(self, header: Header) -> bool:
+    def _lost(self, item: Received) -> bool:
         """Whether a CALL packet does not get the station's answer (:attr:`lose_calls`,
         :attr:`ignore_calls`)."""
         if self.lose_calls > 0:
             self.lose_calls -= 1
             return True
-        ignored = self.placed_calls()[: self.ignore_calls]
-        return any(item.header.request_id == header.request_id for item in ignored)
+        return item.key in [call.key for call in self.placed_calls()[: self.ignore_calls]]
 
     async def _trickle(self, call: CallBody, addr: tuple[str, int]) -> None:
         """Send the device's candidate until the client acknowledges it."""
