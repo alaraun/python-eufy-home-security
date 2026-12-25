@@ -177,6 +177,10 @@ class ModeTableView:
     mode: GuardMode
     devices: tuple[ModeDeviceAction, ...]
     """One entry per device of the table, by channel."""
+    reported: bool = field(default=True, compare=False)
+    """False for the table of a camera that is its own station which no report of the camera
+    carries: the cloud's copy, or this library's own write. It can be older than what the
+    camera does (:func:`~.detection_delivery.detection_delivery` does not judge by it)."""
 
     def device(self, device_sn: str) -> ModeDeviceAction | None:
         """The entry of the device with cloud serial ``device_sn``, if the table has it."""
@@ -288,7 +292,9 @@ def build_station_config(state: StationState) -> StationConfig:
     dump, then the cloud's copy) with their :attr:`~.station.StationState.param_sources`;
     a mode table from the paired devices' per-mode parameters in the dump, else from its
     stored parameter where a source carries it (1157-1161 and 1177; 61300-61309 on a
-    pro-alarm model, :func:`stored_mode_table`).
+    pro-alarm model, :func:`stored_mode_table`). A camera that is its own station and does
+    not report a mode's action has that mode's parameters from the station values
+    (:attr:`~.station.StationState.unreported_mode_params`).
     """
     sources: dict[str, ValueSource] = {}
     unreadable: dict[str, str] = {}
@@ -444,13 +450,23 @@ def _mode_table(
     # once, while the stored copy in the cloud list lags until the next list fetch.
     if mode in MODE_TABLE_MODES:
         blocks = {ch: d.params for ch, d in state.devices.items()}
+        action_param = FIELD_PARAMS[ModeTableField.ACTION][mode]
+        copied = action_param in state.unreported_mode_params and not any(
+            action_param in block for ch, block in blocks.items() if serials.get(ch) != own
+        )
+        if copied:
+            fields = (by_mode[mode] for by_mode in FIELD_PARAMS.values())
+            values = {p: state.setting_params[p] for p in fields if p in state.setting_params}
+            blocks |= {
+                ch: {**blocks.get(ch, {}), **values} for ch, sn in serials.items() if sn == own
+            }
         try:
             table = mode_table_from_params(blocks, mode)
         except (UnsupportedError, ValueError) as err:
             unreadable[name] = str(err)
         else:
             if table.actions:
-                sources[name] = ValueSource.P2P
+                sources[name] = state.param_sources[action_param] if copied else ValueSource.P2P
                 return _view(
                     mode,
                     table.actions,
@@ -458,6 +474,7 @@ def _mode_table(
                     table.leaving_delays,
                     serials,
                     own_serial=own,
+                    reported=not copied,
                 )
     pid = stored_mode_table_params(state.product_code).get(mode)
     raw, source = _param(state, pid) if pid is not None else (None, None)
@@ -535,11 +552,14 @@ def _view(
     serials: Mapping[int, str | None],
     *,
     own_serial: str | None,
+    reported: bool = True,
 ) -> ModeTableView:
     """The view of a table; ``own_serial`` is the station's serial when the station is a
-    device of its own table (a camera without a HomeBase), else None."""
+    device of its own table (a camera without a HomeBase), else None. ``reported``:
+    :attr:`ModeTableView.reported`."""
     return ModeTableView(
         mode=mode,
+        reported=reported,
         devices=tuple(
             ModeDeviceAction(
                 channel=channel,

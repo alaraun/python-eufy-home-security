@@ -117,13 +117,13 @@ def detection_delivery(
     Otherwise the device's action in the table of ``mode`` (:func:`table_mode`) decides:
     Notification on is :attr:`~DetectionDelivery.SENT`, off is
     :attr:`~DetectionDelivery.NOT_SENT_IN_MODE`; a mode without a table, or a table the
-    station does not report, is unknown. The action is the table's entry for the device,
-    else the entry for ``channel`` in the station's stored table of that mode (a table
-    built from the device blocks lacks the devices whose block the dump does not carry).
-    With neither, the eufy app's rule applies: a missing action reads as on, so the
-    answer is ``SENT`` when the device's own source is reported (its block in the dump,
-    or the stored table) and unknown when it is not: an absent block is no missing
-    action.
+    station does not report (:attr:`~.station_config.ModeTableView.reported`), is unknown.
+    The action is the table's entry for the device, else the entry for ``channel`` in the
+    station's stored table of that mode (a table built from the device blocks lacks the
+    devices whose block the dump does not carry). With neither, the eufy app's rule
+    applies: a missing action reads as on, so the answer is ``SENT`` when the device's own
+    source is reported (its block in the dump, or the stored table) and unknown when it is
+    not: an absent block is no missing action.
     """
 
     def report(
@@ -162,7 +162,7 @@ def detection_delivery(
             DetectionDelivery.UNKNOWN, f"{name} has no per-device actions", sending=sending
         )
     table = config.mode_tables.get(table_of)
-    if table is None:
+    if table is None or not table.reported:
         return report(
             DetectionDelivery.UNKNOWN,
             f"the station reports no {config.mode_name(table_of)} table",
@@ -231,7 +231,7 @@ def _sending_modes(
     is unset, in the order of :attr:`~.station_config.StationConfig.mode_tables`."""
     sending: list[GuardMode] = []
     for mode, table in config.mode_tables.items():
-        if table is None:
+        if table is None or not table.reported:
             continue
         action, known = _action(table, device_sn, state, channel)
         if known and (action is None or mode_action_on(NOTIFICATION_FLAG, action)):

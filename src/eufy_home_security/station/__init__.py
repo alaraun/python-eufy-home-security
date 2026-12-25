@@ -816,6 +816,13 @@ class StationState:
     this library's own write yields to a cloud value that changed after the write."""
     param_sources: Mapping[int, ValueSource] = field(default_factory=dict, repr=False)
     """Where each value of :attr:`setting_params` came from (P2P, NOTIFY or CLOUD)."""
+    unreported_mode_params: frozenset[int] = field(
+        default_factory=frozenset, repr=False, compare=False
+    )
+    """The per-mode action and delay parameters of a camera that is its own station
+    (:data:`~..p2p.mode_actions.MODE_TABLE_PARAMS`) that :attr:`setting_params` has only from
+    the cloud's copy or from this library's own write: the camera reports none of them. Empty
+    for a hub, and for a camera reached on demand, whose state is the cloud's snapshot."""
 
     @property
     def cloud_param_ids(self) -> tuple[int, ...]:
@@ -2505,6 +2512,7 @@ class Station:
             settings=own_settings,
             setting_params=setting_params,
             param_sources=param_sources,
+            unreported_mode_params=self._unreported_mode_params(product_code, param_sources),
             settings_by_serial={
                 serial: self._settings_by_key(serial)
                 for serial in dict.fromkeys((self.serial, *(d.device_sn for d in self.devices)))
@@ -2548,6 +2556,25 @@ class Station:
             values[pid] = value
             sources[pid] = ValueSource.P2P if origin is None else origin.value_source
         return values, sources
+
+    def _unreported_mode_params(
+        self, product_code: str | None, sources: Mapping[int, ValueSource]
+    ) -> frozenset[int]:
+        """:attr:`StationState.unreported_mode_params` of a state with ``sources`` as its
+        :attr:`StationState.param_sources`."""
+        if (
+            self.connects_on_demand
+            or own_channel(self.device) is None
+            or is_station_model(product_code)
+        ):
+            return frozenset()
+        origins = self.session.param_origins
+        return frozenset(
+            pid
+            for pid in MODE_TABLE_PARAMS.keys() & sources.keys()
+            if sources[pid] is ValueSource.CLOUD
+            or origins.get((STATION_CHANNEL, pid)) is ParamOrigin.LOCAL_WRITE
+        )
 
     # ── writes ───────────────────────────────────────────────────────────────
 

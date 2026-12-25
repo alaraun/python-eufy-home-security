@@ -168,12 +168,15 @@ def station_device(
     did: str = SYNTHETIC.did,
     name: str = "Home Base",
     params: Mapping[int, str] | None = None,
+    standalone: bool = False,
 ) -> dict[str, Any]:
     """A device-list entry for a station, as ``get_devs_list`` returns it; ``params``
     is the cloud's copy of station parameters (the mode list and schedule of
-    :mod:`.station_config`, say)."""
+    :mod:`.station_config`, say). ``standalone``: a camera that is its own station, which
+    names itself as its parent, on channel 0."""
     model = model_for_serial(serial)
     return {
+        **({"parent_sn": serial, "device_channel": 0} if standalone else {}),
         "device_sn": serial,
         "device_type": model.cloud_device_type if model else None,
         "device_name": name,
@@ -495,18 +498,39 @@ class FakeCloud:
             **kwargs,
         )
 
-    def set_station_params(self, serial: str, params: Mapping[int, str]) -> None:
+    def set_station_params(
+        self, serial: str, params: Mapping[int, str], *, update_time: float | None = None
+    ) -> None:
         """Merge ``params`` into the cloud's copy of station ``serial``'s parameters (its
         device-list entry), replacing a parameter it already lists; the client sees them
-        at its next device-list fetch. Raises ``KeyError`` when no listed station has
-        that serial."""
+        at its next device-list fetch. ``update_time`` (epoch seconds) dates them; None lists
+        them without a date. Raises ``KeyError`` when no listed station has that serial."""
         entry = next(
             (d for d in self.devices if d.get("device_sn") == serial and "p2p_did" in d), None
         )
         if entry is None:
             raise KeyError("no station with that serial in the device list")
-        merged = {p["param_type"]: p["param_value"] for p in entry.get("params", [])}
-        entry["params"] = _param_list({**merged, **params})
+        dated = {} if update_time is None else {"update_time": update_time}
+        merged = {p["param_type"]: p for p in entry.get("params", [])}
+        merged |= {p["param_type"]: {**p, **dated} for p in _param_list(params)}
+        entry["params"] = list(merged.values())
+
+    def upload_params(self, station: FakeStation, *, at: float | None = None) -> None:
+        """Take the parameters ``station`` leaves out of its dump
+        (:attr:`.FakeStation.cloud_only_params`) into the cloud's copy, as after the camera's
+        upload: a value that changed is dated ``at`` (default now), one that did not keeps its
+        date. Until a test calls it, the copy is as old as the last call. Raises ``KeyError``
+        when no listed station has that serial."""
+        now = time.time() if at is None else at
+        entry = next((d for d in self.devices if d.get("device_sn") == station.serial), {})
+        listed = {p["param_type"]: p["param_value"] for p in entry.get("params", [])}
+        values = {pid: value for block in station.params.values() for pid, value in block.items()}
+        changed = {
+            pid: values[pid]
+            for pid in sorted(station.cloud_only_params & values.keys())
+            if listed.get(pid) != values[pid]
+        }
+        self.set_station_params(station.serial, changed, update_time=now)
 
     def set_online_status(
         self, serial: str, *, hub_status: str | None = None, device_status: str | None = None
