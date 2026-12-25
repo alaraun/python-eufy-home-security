@@ -4,7 +4,7 @@ A live view's open and stop ride the live call itself, not a data channel: each 
 an XZYH frame (subheader ``01 00 <channel> 00 00 00``) sealed under the call's media key
 (:class:`~.command.CommandCipher` of :attr:`~.session.CallAnswer.call_key`; a command
 without a body goes clear), sent as one DATA frame of the command channel
-(:class:`~.rtcp_channel.RtcpChannel`) inside an RTCP APP packet ``AZWC``/0 with the client's
+(:class:`~.rtcp_channel.RtcpChannel`) inside an RTCP APP packet ``ANKE``/30 with the client's
 audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers with
 a DATA frame of its own: an XZYH frame of the command's type whose body starts with the
 ``int32le`` result (an empty body: 0), read in clear whatever its header says, as the eufy
@@ -32,7 +32,14 @@ from .command import CommandCipher
 from .ice import IceAgent
 from .link import decode_ack
 from .media import RtcpApp
-from .rtcp_channel import APP_NAME, APP_SUBTYPE, HEARTBEAT_INTERVAL, RtcpChannel
+from .rtcp_channel import (
+    CLIENT_APP_NAME,
+    CLIENT_APP_SUBTYPE,
+    HEARTBEAT_INTERVAL,
+    STATION_APP_NAME,
+    STATION_APP_SUBTYPE,
+    RtcpChannel,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -96,16 +103,18 @@ class MediaCommands:
         self._channel.start()
 
     async def _send_frame(self, frame: bytes) -> None:
-        await self._ice.send(RtcpApp(APP_SUBTYPE, self._ssrc, APP_NAME, frame).encode())
+        await self._ice.send(
+            RtcpApp(CLIENT_APP_SUBTYPE, self._ssrc, CLIENT_APP_NAME, frame).encode()
+        )
 
     def feed(self, packet: bytes) -> None:
-        """Hand one inbound RTCP packet to the command channel; packets other than
-        ``AZWC``/0 are ignored."""
+        """Hand one inbound RTCP packet to the command channel; packets other than a
+        station's (``AZWC``/0) are ignored."""
         try:
             app = RtcpApp.parse(packet)
         except ProtocolError:
             return
-        if app.name == APP_NAME and app.subtype == APP_SUBTYPE:
+        if app.name == STATION_APP_NAME and app.subtype == STATION_APP_SUBTYPE:
             self._channel.feed(app.data)
 
     async def request(

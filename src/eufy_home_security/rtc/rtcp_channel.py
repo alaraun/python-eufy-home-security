@@ -1,10 +1,10 @@
 """The reliable command channel carried inside RTCP APP packets on an RTC call.
 
-Commands travel in RTCP APP packets with name ``AZWC`` and subtype 0, sent with the
-client's audio SSRC, plain over ICE (no SRTCP, as all of a live call's packets). Inside
-each packet is one frame of a small reliable protocol. This module is the frame codec
-and the channel; wrapping a frame in an RTCP APP packet (:class:`~.media.RtcpApp`) and
-moving it over ICE is the caller's job.
+Commands travel in RTCP APP packets, the client's named ``ANKE`` with subtype 30, a
+station's ``AZWC`` with subtype 0, sent with the client's audio SSRC, plain over ICE (no
+SRTCP, as all of a live call's packets). Inside each packet is one frame of a small
+reliable protocol. This module is the frame codec and the channel; wrapping a frame in an
+RTCP APP packet (:class:`~.media.RtcpApp`) and moving it over ICE is the caller's job.
 
 Frame, little-endian, 20-byte header + body::
 
@@ -46,11 +46,12 @@ _LOGGER = logging.getLogger(__name__)
 FRAME_MAGIC: Final = 0x12345678
 #: Length of the frame header before the body.
 FRAME_HEADER_LEN: Final = 20
-#: RTCP APP name and subtype of the command channel, both ways: the name the eufy app takes
-#: from a station, and a HomeBase 3 acknowledges it. The app's own packets have another name
-#: (see the docs).
-APP_NAME: Final = b"AZWC"
-APP_SUBTYPE: Final = 0
+#: RTCP APP name and subtype of the client's packets, as the eufy app sends them.
+CLIENT_APP_NAME: Final = b"ANKE"
+CLIENT_APP_SUBTYPE: Final = 30
+#: RTCP APP name and subtype of a station's packets.
+STATION_APP_NAME: Final = b"AZWC"
+STATION_APP_SUBTYPE: Final = 0
 
 #: Resend delays (seconds) of an unacknowledged DATA frame, one per resend.
 RETRANSMIT_DELAYS: Final = (0.1, 0.2, 0.5, 0.5, 0.5)

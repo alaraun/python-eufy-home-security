@@ -822,8 +822,8 @@ Which of it a station acts on is not known, and none is verified on hardware. Th
 `rtc/media_call.py` `open_media_call` **[app]**: a kind-6 CALL on the station's
 logged-in signaling client (with the [server failover](#server-failover)), its channel 0
 whatever the camera (as every CALL's, in the call and in its `account` hash: only the
-live open names the camera), with a fresh `sdp_info` (data-channel flag 0, which a
-HomeBase 3 answers **[verified]**; the app sends 1, whose effect is not known); the
+live open names the camera), with a fresh `sdp_info` (data-channel flag 1, though the call
+opens no data channel; a HomeBase 3 repeats it in its answer **[verified]**); the
 device's answer gives its ICE credentials. The key and IV of the in-frame layer are
 those of the client's own `sdp_info`, a non-empty `crypto_key` / `crypto_iv` of the
 answer over them, each on its own, checked before ICE gathers (a key or IV the in-frame
@@ -939,7 +939,7 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   its first open, one more on each, 10 again after 251, taken as the open goes out (an
   open that fails before it sends takes none); a new client starts at 10 (the data call's
   commands carry it the same way). The frame goes as one DATA frame of the
-  [command channel](#command-channel) in an `AZWC`/0 RTCP APP packet with the client's
+  [command channel](#command-channel) in an `ANKE`/30 RTCP APP packet with the client's
   audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers
   with a DATA frame of its own: an XZYH frame of the command's type whose body starts with
   the `int32le` result (an empty body 0), read in clear whatever its header says, as the
@@ -1046,12 +1046,11 @@ whose key was not empty **[app]**; commands go under the call's own key only.
 
 ## Command channel
 
-Commands travel in RTCP APP packets. The client sends name `AZWC`, subtype 0, which a
-HomeBase 3 acknowledges **[verified]** and which is the name the eufy app takes from a
-station; the app's own packets carry the name `ANKE`, subtype 30 **[app]**, which a
-HomeBase 3 acknowledges too **[verified]**. They are
-sent raw over ICE (plain RTCP, as every packet of a live call: [No SRTP](#media-plane))
-with the client's audio SSRC. Inside each packet is a frame of a small reliable protocol
+Commands travel in RTCP APP packets. The client's carry the name `ANKE`, subtype 30, a
+station's the name `AZWC`, subtype 0 **[app]**; a HomeBase 3 acknowledges the client's
+packets under either name and sends its own as `AZWC` **[verified]**. They are sent raw over
+ICE (plain RTCP, as every packet of a live call: [No SRTP](#media-plane)) with the client's
+audio SSRC. Inside each packet is a frame of a small reliable protocol
 (`rtc/rtcp_channel.py`), all fields little-endian:
 
 | offset | size | field |
@@ -1314,9 +1313,9 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
 - which form of the frame trailer (with a time, or the channel alone) a device sends; frames
   open with it taken off by the eufy app's rule (reported);
 - whether the kind-6 CALL carries a `boot_action`;
-- on a live call: whether a station other than a HomeBase 3 takes command packets of only one
-  of the two names (a HomeBase 3 acknowledges both), and what the data-channel flag of the
-  client's `sdp_info` changes;
+- on a live call: what the data-channel flag of the client's `sdp_info` changes, and a
+  picture with it set and with command packets named `ANKE` (users' pictures came with the
+  flag clear and `AZWC`);
 - the station link against hardware: a write and an event over the data channel, which
   stations send their frames clear, whether and where a station cuts a long frame into
   messages, a kcp_type-1 station, a station on firmware that takes commands clear, what

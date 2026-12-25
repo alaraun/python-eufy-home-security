@@ -14,8 +14,8 @@ import pytest
 
 from eufy_home_security.exceptions import CommunicationError, ProtocolError
 from eufy_home_security.rtc.rtcp_channel import (
-    APP_NAME,
-    APP_SUBTYPE,
+    CLIENT_APP_NAME,
+    CLIENT_APP_SUBTYPE,
     DEDUP_WINDOW,
     FRAME_HEADER_LEN,
     FRAME_MAGIC,
@@ -23,6 +23,8 @@ from eufy_home_security.rtc.rtcp_channel import (
     MAX_QUEUED_BODIES,
     MAX_TASKS,
     RETRANSMIT_DELAYS,
+    STATION_APP_NAME,
+    STATION_APP_SUBTYPE,
     Frame,
     FrameType,
     RtcpChannel,
@@ -128,8 +130,8 @@ def _channel(send: _Recorder, **kwargs: object) -> RtcpChannel:
 
 
 async def test_app_name_and_subtype() -> None:
-    assert APP_NAME == b"AZWC"
-    assert APP_SUBTYPE == 0
+    assert (CLIENT_APP_NAME, CLIENT_APP_SUBTYPE) == (b"ANKE", 30)
+    assert (STATION_APP_NAME, STATION_APP_SUBTYPE) == (b"AZWC", 0)
 
 
 async def test_send_data_emits_type1_frames_with_incrementing_seq() -> None:

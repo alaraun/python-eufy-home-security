@@ -248,7 +248,7 @@ async def open_media_call(
     info = SdpInfo.generate(
         content_key=content_key,
         content_iv=content_iv,
-        data_channel=False,  # the eufy app sets it; a HomeBase 3 answers without
+        data_channel=True,  # as the eufy app; the call opens no data channel
         rng=rng,
     )
     deadline = asyncio.get_running_loop().time() + answer_timeout
