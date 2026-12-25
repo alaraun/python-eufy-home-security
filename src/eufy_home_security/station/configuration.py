@@ -626,7 +626,8 @@ class StationConfiguration:
 
     def _require_reported_actions(self, mode: GuardMode) -> None:
         """On a station that is no hub, whose fresh read holds no mask of ``mode``:
-        ``UnsupportedError`` when another copy has one, which a write never starts from."""
+        ``UnsupportedError`` when another copy has one that :meth:`_async_cloud_entry` does
+        not start from."""
         own = None if self._is_hub else own_channel(self._station.device)
         param = FIELD_PARAMS[ModeTableField.ACTION][mode]
         if own is not None and self._copies(own, param):

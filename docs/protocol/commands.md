@@ -1282,9 +1282,14 @@ by a receipt (code 0) and no `0x0547`.
   Those the app reaches only over WebRTC are not among them. A camera on its own reports
   one block, so any frame of its dump, or a push, looks like a whole answer: before a
   write the library waits up to a second for the mode's four parameters (action, both
-  delays, siren trigger). It refuses the write when the action does not come, or when a
-  delay or the siren trigger does not come that an earlier read or the cloud's copy has
-  on. The delays go back as reported; one that no copy has on goes out as 0.
+  delays, siren trigger). It refuses the write when an action the camera reported before
+  does not come, or when a delay or the siren trigger does not come that an earlier read or
+  the cloud's copy has on. The delays go back as reported; one that no copy has on goes out
+  as 0. Some cameras never report the action, and only the device list's `params` have it:
+  the library then fetches that list right before the write, starts from the action, delays
+  and siren trigger there, takes the camera's zero receipt as the confirmation where no dump
+  carries the action, and fetches the list again. It sends nothing without a fresh record of
+  the camera, or with a siren trigger on.
 - The delay ids run Home first: alarm 1166 Home, 1167 Away, 1168–1170 Custom 1–3;
   leaving 1171 Home, 1172 Away, 1173–1175 Custom 1–3 **[app]**.
   The app reads a count-down back from the dump as "the channels whose delay for this
@@ -1304,7 +1309,7 @@ by a receipt (code 0) and no `0x0547`.
 
   | layout | models | the mode's table after a 1255 |
   |---|---|---|
-  | `ACTION_PARAMS` | T8001, T8002, T8010, T8025, a camera or doorbell that is its own station | each device's per-mode params (actions 1239/1225/1148–1150, delays 1166–1175) |
+  | `ACTION_PARAMS` | T8001, T8002, T8010, T8025, a camera or doorbell that is its own station | each device's per-mode params (actions 1239/1225/1148–1150, delays 1166–1175); for some cameras on their own only in the cloud's copy |
   | `HB3_TABLES` | T8030 | the devices' params, and the whole table in 1158 Away, 1157 Home, 1159–1161 Custom 1–3, 1177 Disarmed |
   | `PRO_ALARM` | T8020, T8023, T8024, T8026 (and the T8N00/T9000, not supported) | the devices' params, and the whole table in 61301 Away, 61300 Home, 61307–61309 Custom 1–3, 61306 Disarmed |
 

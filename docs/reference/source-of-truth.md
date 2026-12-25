@@ -151,6 +151,11 @@ value changed after the write (and not dated before it by its `update_time`); th
 that cloud value wins. `StationState.cloud_param_ids` lists the ids read from the
 cloud, for diagnostics.
 
+The per-mode actions of a camera that is its own station follow the same order
+(`StationConfig.mode_tables`): the dump, and for a mode it lacks the cloud's copy or the
+library's own write (`ModeTableView.reported` False). A write of such a mode fetches the list
+first and starts from it.
+
 ## Freshness
 
 | value | how it becomes current |

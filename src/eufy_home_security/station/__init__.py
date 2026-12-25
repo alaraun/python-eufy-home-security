@@ -2930,11 +2930,14 @@ class Station:
 
         A camera or doorbell that is its own station (no HomeBase) takes its own serial
         with ``record`` and ``notification`` only, and no delay. Its other bits and the
-        mode's delays are written back as read; a device paired to it, a mode it does not
-        report and a mode with a siren accessory set are refused, and so is a mode whose
-        delay or siren trigger the fresh read lacks while an earlier read or the cloud's
-        copy has it on (the table would turn it off; one no copy has on goes out as 0).
-        Declared: not seen accepted by such a camera.
+        mode's delays are written back as read; a device paired to it, a mode neither it nor
+        the cloud's copy has and a mode with a siren accessory set are refused, and so is a
+        mode whose delay or siren trigger the fresh read lacks while an earlier read or the
+        cloud's copy has it on (the table would turn it off; one no copy has on goes out as
+        0). A mode the camera never reports starts from the cloud's copy: the device list is
+        fetched right before the write, whose typed errors come out with nothing sent, the
+        camera's zero receipt confirms the write where no dump carries the action, and the
+        list is fetched once more. Declared: not seen accepted by such a camera.
 
         The whole mode is read fresh once, every change is applied to it with every other
         bit and value kept, the table is sent once (``SET_ALL_ACTION``) and every value
