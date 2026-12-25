@@ -1517,7 +1517,8 @@ A closed session (`async_close`) never reconnects on its own — build a new
     has no usable session (the write does not log in for it).
   - Nor is anything sent (`UnsupportedError`) while the list lacks a delay or siren trigger
     it had on before: the write would turn it off. The refusal ends when a list or the camera
-    has the value again, on or off.
+    has the value again, on or off. A restart ends it too, and the next write then turns
+    the value off.
   - A change made in the app after the write was sent wins over the written value once the
     cloud lists it, and the next write starts from it. The write's time on this host is
     compared with the cloud's date in whole seconds.
