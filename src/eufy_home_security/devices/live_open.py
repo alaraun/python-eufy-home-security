@@ -24,7 +24,12 @@ from ._live_open_data import (
     LIVE_STOP,
     LIVE_STOP_RTC,
 )
-from .recipes import ConnectType, Recipe, open_live_stream_nvr
+from .recipes import (
+    ConnectType,
+    Recipe,
+    open_live_stream_nvr,
+    open_live_stream_station_rtc,
+)
 
 
 class LiveOpen(StrEnum):
@@ -45,6 +50,10 @@ class LiveOpen(StrEnum):
     """1700 with sub-command 1000 as a handler builds it for the WebRTC live player:
     ``extValue``, stream type 2 and no media key (the call's own keys protect the
     video)."""
+    STATION_RTC = "station_rtc"
+    """1350/1003 command object as a handler builds the station open for the WebRTC live
+    player: its payload carries the player's fields, the view's included, and no media key
+    (:func:`~.recipes.open_live_stream_station_rtc`)."""
     BARE = "bare"
     """Bare 1003 frame carrying the channel (u32le) and the stream key
     (:func:`~.recipes.open_live_stream_bare`). Standalone it stops with a bare 1004 of
@@ -67,6 +76,9 @@ class LiveOpen(StrEnum):
 
 NVR_OPENS: Final = frozenset({LiveOpen.NVR, LiveOpen.NVR_LENS, LiveOpen.NVR_VIEW_MODE})
 """The multi-camera opens."""
+
+RTC_PLAYER_OPENS: Final = NVR_OPENS | {LiveOpen.STATION_RTC}
+"""The 1350/1003 opens built from the WebRTC live player's input (:func:`rtc_player_open`)."""
 
 STATION_OPENS: Final[Mapping[LiveOpen, int]] = MappingProxyType(
     {LiveOpen.STATION: 0, LiveOpen.STATION_V5: 5}
@@ -148,6 +160,15 @@ def multi_camera_open(mode: LiveOpen, *, channel: int, player: Mapping[str, Any]
     )
 
 
+def rtc_player_open(mode: LiveOpen, *, channel: int, player: Mapping[str, Any]) -> Recipe:
+    """The open ``mode`` (one of :data:`RTC_PLAYER_OPENS`) of the camera on ``channel`` for the
+    WebRTC live player's input ``player`` (:func:`~.live_view.rtc_player_input`). Raises
+    :class:`~..exceptions.UnsupportedError` for another open."""
+    if mode is LiveOpen.STATION_RTC:
+        return open_live_stream_station_rtc(channel=channel, player=player)
+    return multi_camera_open(mode, channel=channel, player=player)
+
+
 def app_version() -> str:
     """The eufy app build whose handlers the table was generated from."""
     return APP_VERSION
@@ -211,7 +232,7 @@ def rtc_live_open(
 
 def rtc_live_marks(product_code: str | None, connect: ConnectType) -> tuple[int, int] | None:
     """The handler's ``rtcSendRoute`` of the open and of the stop :func:`rtc_live_open`
-    names (1 the live call, 0 the data channel; the station's command rule,
+    names (1 the live call, 0 the data channel or no call named; the station's command rule,
     :func:`~.rtc_routes.command_route`, decides the call); None where that has none."""
     if product_code is None:
         return None

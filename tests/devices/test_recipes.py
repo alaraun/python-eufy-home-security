@@ -20,6 +20,8 @@ from eufy_home_security.devices.recipes import (
     goto_preset,
     open_live_stream_bare,
     open_live_stream_nvr,
+    open_live_stream_station,
+    open_live_stream_station_rtc,
     parse_preset_positions,
     ptz_rotate,
     query_preset_positions,
@@ -231,6 +233,95 @@ def _nvr_payload(player: Mapping[str, object], **kwargs: bool) -> dict[str, obje
     payload = params["payload"]
     assert isinstance(payload, dict)
     return payload
+
+
+_RTC_LENSES = [
+    {"cameraType": 0, "chn": 3, "index": 0, "sensor": 0},
+    {"cameraType": 0, "chn": 3, "index": 1, "sensor": 1},
+]
+_RTC_PLAYER = {
+    "userId": "u",
+    "ClientOS": "ANDROID",
+    "streamType": 2,
+    "cameraType": 0,
+    "entryType": 0,
+    "extValue": 1000,
+    "chn_list": json.dumps(_RTC_LENSES),
+    "audio_chn": 3,
+    "stitch_mode": 7,
+    "station_video_type": 9,
+    "pip_cord": '{"x1":0.65,"y1":0.7,"x2":0.95,"y2":0.9}',
+    "view_mode": -1,
+    "msg_id": 7,
+}
+"""The WebRTC live player's input for a picture-in-picture view."""
+
+
+def test_the_station_open_of_the_webrtc_player_copies_its_fields() -> None:
+    recipe = open_live_stream_station_rtc(channel=3, player=_RTC_PLAYER)
+    expected = {
+        "cmd": 1350,
+        "subCmd": 1003,
+        "timeout": 15000,
+        "params": {
+            "cmd": 1003,
+            "mChannel": 3,
+            "account_id": "u",
+            "mValue3": 1003,
+            "mValueStrSub": "u",
+            "mValue5": 0,
+            "payload": {
+                "streamtype": 2,
+                "camera_type": 0,
+                "entrytype": 0,
+                "accountId": "u",
+                "chn_list": _RTC_LENSES,
+                "ClientOS": "ANDROID",
+                "extValue": 1000,
+                "audio_chn": 3,
+                "stitch_mode": 7,
+                "station_video_type": 9,
+                "pip_cord": '{"x1":0.65,"y1":0.7,"x2":0.95,"y2":0.9}',
+                "view_mode": -1,
+                "msg_id": 7,
+            },
+        },
+    }
+    # The text compares the key order too: the body goes out as this JSON.
+    assert json.dumps(recipe.as_handler_dict()) == json.dumps(expected)
+
+
+def test_the_station_open_of_the_webrtc_player_takes_the_players_camera_type() -> None:
+    """Not the lens of a one-lens view, as the multi-camera open does."""
+    one_lens = json.dumps(_RTC_LENSES[1:])
+    player = {**_RTC_PLAYER, "chn_list": one_lens, "cameraType": 4, "entryType": 2}
+    params = open_live_stream_station_rtc(channel=3, player=player).params
+    assert params is not None
+    payload = params["payload"]
+    assert (payload["camera_type"], payload["entrytype"]) == (4, 2)
+    assert payload["chn_list"] == _RTC_LENSES[1:]
+
+
+def test_a_paged_view_names_its_channel_in_the_station_open() -> None:
+    player = {**_RTC_PLAYER, "mChannel": 20}
+    params = open_live_stream_station_rtc(channel=3, player=player).params
+    assert params is not None
+    assert (params["mChannel"], params["payload"]["mChannel"]) == (20, 20)
+
+
+def test_the_station_opens_share_one_command_object() -> None:
+    """The handler builds both with one function; the P2P player's input gives the P2P open."""
+    player = {
+        "key": "k",
+        "userId": "u",
+        "ClientOS": "ANDROID",
+        "streamType": 0,
+        "cameraType": 0,
+        "entryType": 0,
+    }
+    over_p2p = open_live_stream_station(channel=3, account_id="u", key_hex="k")
+    over_rtc = open_live_stream_station_rtc(channel=3, player=player)
+    assert over_rtc == over_p2p
 
 
 def test_the_multi_camera_open_defaults_as_the_handler_does() -> None:

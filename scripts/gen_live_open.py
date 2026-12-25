@@ -19,7 +19,7 @@ kind (its view mode as above), the station's firmware at or above every bound th
 handler compares (``RTC_STATION_FIRMWARE``). Where the library builds both its open and
 its close, the same for every firmware version of the device, the open and the stop are
 recorded in ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``, and the call each names
-(``rtcSendRoute``) in ``LIVE_ROUTE_RTC``; the station's command rule
+(``rtcSendRoute``, :func:`route_mark`) in ``LIVE_ROUTE_RTC``; the station's command rule
 (:func:`~eufy_home_security.devices.rtc_routes.command_route`) decides the final route
 from it at runtime. A mark the rule does not take, or a recorded command it does not
 decide, stops the run. Runs on a maintainer host only; nothing at runtime executes
@@ -68,6 +68,7 @@ from eufy_home_security.devices.recipes import (
     open_live_stream_bare,
     open_live_stream_single,
     open_live_stream_station,
+    open_live_stream_station_rtc,
 )
 from eufy_home_security.devices.rtc_routes import HANDLER_MARKS, command_route
 from eufy_home_security.devices.webrtc import RouteDevice
@@ -261,11 +262,13 @@ def _one(values: list[Any]) -> Any:
 
 
 def route_mark(handler_p2p: Mapping[str, Any]) -> int | None:
-    """The handler's ``rtcSendRoute`` for this command; None when it names none. Raises
-    :class:`ValueError` for a value the route rule does not take."""
+    """The handler's ``rtcSendRoute`` for this command. One that names none counts as 0,
+    as the app reads it, where the handler flags the command ``webRtc``; elsewhere it is no
+    WebRTC command (None). Raises :class:`ValueError` for a value the route rule does not
+    take."""
     mark = handler_p2p.get("rtcSendRoute")
     if mark is None:
-        return None
+        return 0 if handler_p2p.get("webRtc") else None
     if isinstance(mark, bool) or mark not in HANDLER_MARKS:
         raise ValueError(f"rtcSendRoute {mark!r}: not a route the rule knows")
     return int(mark)
@@ -278,9 +281,11 @@ def _rtc_library(serial: str, parent: str, version: str) -> dict[LiveOpen, dict[
     single = open_live_stream_single(
         channel=CHANNEL, account_id=ACCOUNT, key_hex=None, stream_type=RTC_STREAM_TYPE
     )
+    station = open_live_stream_station_rtc(channel=CHANNEL, player=player)
     return {
         **{mode: r.as_handler_dict() for mode, r in _nvr_recipes(CHANNEL, player).items()},
         LiveOpen.SINGLE_RTC: single.as_handler_dict(),
+        LiveOpen.STATION_RTC: station.as_handler_dict(),
     }
 
 
@@ -488,7 +493,8 @@ def render(
         "``close_live_stream`` is, or None. ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``: per",
         "product code and station kind, the open and the stop the handler sends over",
         "WebRTC, where the library builds both; ``LIVE_ROUTE_RTC``: the ``rtcSendRoute``",
-        'the handler marks each with (open, stop)."""',
+        "the handler marks each with (open, stop), 0 where it names none on a command it",
+        'flags ``webRtc``."""',
         "",
         "from typing import Final",
         "",
