@@ -11,8 +11,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import random
-from collections.abc import Mapping
-from enum import StrEnum
+from collections.abc import Mapping, Sequence
+from enum import IntEnum, StrEnum
 from typing import Any, Final
 
 from . import codec
@@ -144,6 +144,44 @@ def info_payload(device_request_id: object, payload: Mapping[str, Any]) -> dict[
     if device_request_id in (None, ""):
         return dict(payload)
     return {"request_id": device_request_id, **payload}
+
+
+class CallState(IntEnum):
+    """What a REPORT says of a private call (``c_s``)."""
+
+    CONNECTED = 2
+    CLOSED = 3
+
+
+def call_report(
+    kind: CallKind,
+    state: CallState,
+    *,
+    codes: Sequence[int],
+    connected: bool,
+    age: int,
+    now: int,
+) -> dict[str, Any]:
+    """The JSON of a REPORT on a private call of ``kind``, ``age`` seconds after its CALL.
+    ``channel_status`` has one bit per event of the call: 2 the server's 100, 3 the device's
+    200, 7 an error code, each taken from ``codes``, the answers to the CALL. The eufy app's
+    other fields (the state of its other channels, its packet counters) are left out."""
+    status = 0
+    for code in codes:
+        if code == ResponseCode.TRYING:
+            status |= 1 << 2
+        elif code == ResponseCode.OK:
+            status |= 1 << 3
+        else:
+            status |= 1 << 7
+    value: dict[str, Any] = {"c_s": int(state)}
+    if kind is CallKind.PRIV_MEDIA:
+        value["channel_type"] = "priv_media"
+        if connected:
+            value["ice"] = 2
+    else:
+        value["channel_type"] = "priv1"
+    return value | {"channel_status": f"0x{status:x}", "call_duration": age, "cur": now}
 
 
 class CallEventKind(StrEnum):

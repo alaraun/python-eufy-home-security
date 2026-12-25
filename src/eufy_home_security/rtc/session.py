@@ -587,9 +587,11 @@ class CallAnswer:
 
 
 class InfoSignaling(Protocol):
-    """What the candidate exchange needs of the signaling client."""
+    """What a private call needs of the signaling client beside the CALL."""
 
     def send_info(self, call: Call, payload: Mapping[str, Any]) -> int: ...
+
+    def report_connected(self, call: Call) -> None: ...
 
 
 @dataclass(eq=False)
@@ -858,6 +860,7 @@ async def connect_data_call(
     except TimeoutError as exc:
         raise DeviceTimeoutError("the RTC data channel's ICE did not connect in time") from exc
     parts.pair = selected_pair_of(ice)
+    signaling.report_connected(call)
     on_step(ConnectStep.DATA_CHANNEL, call)
     parts.channel = KcpDataChannel(
         ice, prefixed=answer.sdp_info.data_channel, heartbeat=HEARTBEAT_INTERVAL

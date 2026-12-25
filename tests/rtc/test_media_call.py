@@ -78,6 +78,7 @@ class StubSignaling:
         self.turn = turn
         self.placed: list[tuple[CallKind, int, SdpInfo | None]] = []
         self.infos: list[Mapping[str, Any]] = []
+        self.connected: list[Call] = []
         self.hangups = 0
         self.call_obj: Call | None = None
 
@@ -97,6 +98,9 @@ class StubSignaling:
     def send_info(self, call: Call, payload: Mapping[str, Any]) -> int:
         self.infos.append(payload)
         return len(self.infos)
+
+    def report_connected(self, call: Call) -> None:
+        self.connected.append(call)
 
     def hangup(self, call: Call) -> None:
         call.end()
@@ -834,3 +838,25 @@ async def test_a_480_after_the_answer_closes_the_media() -> None:
         await asyncio.wait({call.relay})
         assert client.closed
         await call.close()
+
+
+async def test_a_live_call_reports_its_connect_once_ice_is_up() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    call = await open_call(signaling, client)
+    assert signaling.connected == [call.call]
+    await call.close()
+
+
+async def test_a_live_call_whose_ice_fails_reports_no_connect() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+
+    async def failing(**_kwargs: Any) -> None:
+        raise OSError("no route")
+
+    client.connect = failing  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="no route"):
+        await open_call(signaling, client)
+    assert signaling.connected == []
+    assert signaling.hangups == 1

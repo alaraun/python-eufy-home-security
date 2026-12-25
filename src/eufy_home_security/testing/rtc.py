@@ -638,7 +638,13 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     def _handle(self, item: Received, reply: Any) -> None:
         header, body = item.header, item.body
         mtype = header.message_type
-        if mtype in (MessageType.CALL, MessageType.INFO, MessageType.ACK, MessageType.HANGUP):
+        if mtype in (
+            MessageType.CALL,
+            MessageType.INFO,
+            MessageType.ACK,
+            MessageType.HANGUP,
+            MessageType.REPORT,
+        ):
             call = CallBody.decode(body)
             item.payload = self._payload(header, call.contact_id, call.attachment)
         elif mtype == MessageType.MESSAGE:
