@@ -28,7 +28,13 @@ from ..rtc.command import decrypt_command_reply, is_sealed, media_key
 from ..rtc.data_channel import DataMsgType, KcpDataChannel
 from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
-from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
+from ..rtc.rtcp_channel import (
+    CLIENT_APP_NAME,
+    CLIENT_APP_SUBTYPE,
+    STATION_APP_NAME,
+    STATION_APP_SUBTYPE,
+    RtcpChannel,
+)
 from ..rtc.sdp import SdpInfo
 from .rtc import is_client_heartbeat, station_heartbeats, wrong_link_header
 
@@ -321,7 +327,7 @@ class _DeviceCall:
 @dataclass(eq=False)
 class FakeLiveDevice:
     """The device end of a live call, and of the station's data call: answers the live
-    open and stop on the call's command route (``AZWC`` RTCP APP, the command channel,
+    open and stop on the call's command route (RTCP APP, the command channel,
     sealed XZYH commands) or as COMMAND messages on the data call's data channel
     (:meth:`attach_data`), and streams synthetic video on the live call between them, each
     frame followed by a forward error correction packet, every packet with an RTP header
@@ -423,7 +429,9 @@ class FakeLiveDevice:
         self._trailer_asked = client is None or client.frame_trailer
 
         async def send_frame(frame: bytes) -> None:
-            await ice.send(RtcpApp(APP_SUBTYPE, DEVICE_AUDIO_SSRC, APP_NAME, frame).encode())
+            await ice.send(
+                RtcpApp(STATION_APP_SUBTYPE, DEVICE_AUDIO_SSRC, STATION_APP_NAME, frame).encode()
+            )
 
         channel = RtcpChannel(send_frame, heartbeat_interval=0)
         self._channels.append(channel)
@@ -500,7 +508,7 @@ class FakeLiveDevice:
                 except ProtocolError:
                     self._take_feedback(datagram)
                     continue
-                if app.name == APP_NAME and app.subtype == APP_SUBTYPE:
+                if app.name == CLIENT_APP_NAME and app.subtype == CLIENT_APP_SUBTYPE:
                     channel.feed(app.data)
 
     async def _commands(self, channel: RtcpChannel, call: _DeviceCall) -> None:

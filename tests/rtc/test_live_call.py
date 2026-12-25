@@ -54,7 +54,7 @@ from eufy_home_security.rtc.live_call import (
 )
 from eufy_home_security.rtc.media import RtcpApp
 from eufy_home_security.rtc.media_command import MediaCommands, command_frame
-from eufy_home_security.rtc.rtcp_channel import APP_NAME, FrameType
+from eufy_home_security.rtc.rtcp_channel import STATION_APP_NAME, FrameType
 from eufy_home_security.rtc.rtcp_channel import decode_frame as decode_cc
 from eufy_home_security.rtc.rtcp_channel import encode_frame as encode_cc
 from eufy_home_security.rtc.sdp import SdpInfo
@@ -520,7 +520,7 @@ def answer(frame_type: int, code: int, *, version: int = 1) -> bytes:
 
 
 def device_data(body: bytes, seq: int = 0, *, subtype: int = 0) -> bytes:
-    return RtcpApp(subtype, 9, APP_NAME, encode_cc(FrameType.DATA, seq, body)).encode()
+    return RtcpApp(subtype, 9, STATION_APP_NAME, encode_cc(FrameType.DATA, seq, body)).encode()
 
 
 async def commands_on(wire: Wire, content_key: str = MEDIA_KEY.decode()) -> MediaCommands:
@@ -546,7 +546,7 @@ async def test_an_empty_call_key_refuses_a_sealed_command_before_sending_it() ->
         await commands.close()
 
 
-async def test_a_command_is_sealed_in_azwc_with_the_clients_audio_ssrc() -> None:
+async def test_a_command_is_sealed_in_anke_with_the_clients_audio_ssrc() -> None:
     wire = Wire()
     commands = await commands_on(wire)
     try:
@@ -555,7 +555,7 @@ async def test_a_command_is_sealed_in_azwc_with_the_clients_audio_ssrc() -> None
         )
         await asyncio.sleep(0.05)
         app = RtcpApp.parse(wire.sent[0])
-        assert (app.name, app.subtype, app.ssrc) == (APP_NAME, 0, 0x11223344)
+        assert (app.name, app.subtype, app.ssrc) == (b"ANKE", 30, 0x11223344)
         sent = decode_cc(app.data)
         assert sent.type == FrameType.DATA
         frame = decode_frame(sent.body)
@@ -2266,3 +2266,28 @@ async def test_a_200_without_an_attachment_ends_a_live_candidates_re_sends(
     lines = [p["candidate"] for p in station.client_candidates if "candidate" in p]
     assert lines
     assert len(lines) == len(set(lines))
+
+
+async def test_every_packet_of_the_command_channel_carries_the_clients_name() -> None:
+    """The heartbeat, the DATA frame, its resend, the ACK and the MTU answer alike."""
+    wire: Any = Wire()
+    commands = MediaCommands(wire, content_key=KEY, ssrc=7, heartbeat_interval=0.05)
+    try:
+        commands.feed(device_data(answer(1004, 0)))
+        commands.feed(
+            RtcpApp(0, 9, STATION_APP_NAME, encode_cc(FrameType.MTU_REQUEST, 3, bytes(40))).encode()
+        )
+        with pytest.raises(DeviceTimeoutError):
+            await commands.request(1700, OPEN_BODY, channel=3, timeout=0.25)
+    finally:
+        await commands.close()
+    sent = [RtcpApp.parse(packet) for packet in wire.sent]
+    assert {(app.name, app.subtype, app.ssrc) for app in sent} == {(b"ANKE", 30, 7)}
+    types = [decode_cc(app.data).type for app in sent]
+    assert set(types) == {
+        FrameType.HEARTBEAT,
+        FrameType.DATA,
+        FrameType.ACK,
+        FrameType.MTU_RESPONSE,
+    }
+    assert types.count(FrameType.DATA) > 1

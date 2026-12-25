@@ -197,7 +197,7 @@ async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
         kind, channel, info = signaling.placed[0]
         assert (kind, channel, call.channel) == (CallKind.PRIV_MEDIA, 0, CHANNEL)
         assert info is not None
-        assert (info.content_key, info.content_iv, info.data_channel) == (KEY, IV, False)
+        assert (info.content_key, info.content_iv, info.data_channel) == (KEY, IV, True)
         assert client.credentials == (info.ice_ufrag, info.ice_pwd)
         assert signaling.infos == [{"candidate": line} for line in client.lines]
         live = call.stream(trailer_channel=CHANNEL, stop=stop)
