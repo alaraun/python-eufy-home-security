@@ -46,8 +46,8 @@ for a packet of 978 bytes or more). A receiver also takes a plain packet.
 
 TCP to 5061 or 15061 carries plain packets back to back, transport flag 0x3b = 0; a
 receiver reads 0x29 bytes, then the rest of the header (extension length at 0x28) and
-the body (`codec.StreamDecoder`) **[app]**. The client uses it for a CALL without any
-answer ([Client](#client)).
+the body **[app]**. The client does not use it: the
+eufy app repeats a CALL over UDP only.
 
 ## Packet
 
@@ -127,13 +127,12 @@ sequence ([Client](#client)).
    answer is sent again: the first wait is 10 s plus 1-10 s, in whole seconds, each
    further wait three times the previous one, at most 270 s (`login_retry_delays`)
    **[app]**.
-3. **MESSAGE ping** every 2 s: channel 0, command type 2, sub type 0x66, JSON
-   `{"to": "device", "account": md5("0" + user id + time), "eufy_client_dynamic_id": n,
-   "content": base64({"eufy_contact_id", "eufy_network_type": 1, "eufy_app_id"})}`
-   (`ping_message`), `n` a random 30-bit id fixed for the client's lifetime **[app]**.
-   Every MESSAGE request from the server or the device is answered 200 with its ids
-   echoed **[verified]**, carrying the same `eufy_client_dynamic_id` (`message_answer`)
-   **[app]**.
+3. **MESSAGE**: every request from the server or the device is answered 200 with its ids
+   echoed **[verified]**, carrying `eufy_client_dynamic_id`, a random 30-bit id fixed for the
+   client's lifetime (`message_answer`) **[app]**. The client sends no MESSAGE itself, as the
+   eufy app beside a private call **[app]**. On a HomeBase 3 the data call then held for the
+   3 hours measured, and a CALL after them was answered on the same login
+   **[verified]**; a login that lapsed is refused with 480 and renewed (§ Session).
 4. **CALL** per channel kind, body type 7 with the call's channel, encrypted JSON
    `{"account": md5(channel + user id + time), "ftv": 20, "call_type",
    "eufy_p2p_type", "to": "device", "eufy_from_contact", "eufy_video_format",
@@ -201,17 +200,19 @@ Which key a call uses: [Command encryption](#command-encryption).
 ## Client
 
 `rtc/client.py` `SignalingClient` runs the sequence on the event loop: one UDP socket per
-client plus one per private call, a TCP connection only to send a CALL again. It
-**[app]**:
+client plus one per private call. It **[app]**:
 
 - logs in with the key exchange, every time ([Sequence](#sequence) step 2). The login
   server's record (address, port, the login's round trip, when it was last used or
   failed) goes to `on_server_info`; `config.merge_server_info` keeps a per-station list
   of them as the eufy app does (a report replaces the record with the same address;
   beyond 8 per server type the slowest is dropped);
-- sends DISCOVER three times, 4 s apart, before giving up, and uses its answer only when
-  it names an IPv4 address (a name would need a DNS lookup on the event loop); the login
-  server and the answer's IPv4 backups are kept as `discovered`;
+- sends DISCOVER again after 4 s (the library's own quick repeat for a lost datagram)
+  and gives up 16 s later. A connect that fails so is repeated after the session's
+  back-off: two per about 21 s at a silent server at first, fewer as the back-off grows
+  (the eufy app: one per 20 s); uses its answer only when it names an IPv4 address (a
+  name would need a DNS lookup on the event loop); the login server and the answer's
+  IPv4 backups are kept as `discovered`;
 - logs in to another server on the session's request (`switch_server`);
 - answers a packet with the re-discover flag with DISCOVER and a new login at once. An
   idle client moves to the server DISCOVER names once it is logged in there; while a
@@ -228,9 +229,6 @@ client plus one per private call, a TCP connection only to send a CALL again. It
   server and with the login it was placed on, also after a login made meanwhile. An error
   code ends the call and its copies; after the device's 200 only a 480 does, any other one
   refuses a late copy and changes nothing;
-- also sends a CALL without any answer over TCP after 5 s, three times at most, to wake a
-  sleeping device (a 100 ends that); the connection stays open until the next one, the end
-  of the private call it answers for, or `close`;
 - drops datagrams from any address but the signaling host and the login server, and
   keeps at most 64 unread events per call (the oldest dropped);
 - reports the first socket error (`on_lost`); `close` ends open calls (as above: a
@@ -247,7 +245,7 @@ kind-5 call).
 
 `rtc/session.py` `RtcSession` holds one station's link, by station serial **[app]**:
 
-1. DISCOVER, LOGIN, the ping. A new client skips DISCOVER and signs in at the server of
+1. DISCOVER, LOGIN. A new client skips DISCOVER and signs in at the server of
    the station's last login when that is at most 23 h old, as the eufy app starts at its
    saved server; the server counts once, so a sign-in that does not succeed there is
    followed by a DISCOVER (`CallFailover.sign_in`, also for the live calls). So is a first
@@ -272,11 +270,13 @@ kind-5 call).
    client's host candidates go out once the TURN server has allocated a relay address,
    refused, or stayed silent for 5 s; its relay candidate goes out later, under the next
    number, and only when no direct path answers ([Direct or relayed](#direct-or-relayed)).
-   They are sent again after 0.3, 0.4, ... s (100 ms steps, 200 ms from the sixth) until
-   the device acknowledges each; the relay candidate starts these waits over. ICE must
-   connect within 20 s, the eufy app's wait. The device does not signal the end of its
-   candidates, and aioice fails ICE only after it, so a failed ICE ends at those 20 s as
-   `DeviceTimeoutError`;
+   Each is sent again until the device acknowledges it, at waits of its own
+   (`candidate_resend_delay`) **[app]**: a host candidate after 0.3 s four times, 0.6 s
+   three times, then every 2 s; a server-reflexive one after 0.5 s four times, 1 s, then
+   every 3 s; the relay candidate after 0.8 s three times, 2 s, then every 4 s. The client
+   stops after 50 re-sends (its own bound; the app has none). ICE must connect within 20 s,
+   the eufy app's wait. The device does not signal the end of its candidates, and aioice
+   fails ICE only after it, so a failed ICE ends at those 20 s as `DeviceTimeoutError`;
 5. the KCP data channel over the ICE connection, framed as the answer's byte 2 says (bit
    0: the 32-byte prefix), with the client's heartbeat ([Data channel](#data-channel)).
 
@@ -290,8 +290,8 @@ remote candidates also gets it for failed checks). A signaling socket error or a
 of the data call during these steps ends them at once with that error (a socket error as
 `CommunicationError`). The first `start` gives up with `DeviceTimeoutError` when no
 connection is up within 180 s, all steps and retries together (the library's bound: it
-covers DISCOVER, both requests of the login, gathering, the CALL's wake re-sends and TCP
-connect, the 60 s answer wait and ICE, with a margin; without it a login against a dead
+covers DISCOVER, both requests of the login, gathering, the 60 s answer wait, ICE and the
+station's first message, with a margin; without it a login against a dead
 server alone waits 7 to 9 minutes through the LOGIN retries). The cleanup after the
 bound runs outside it: closing a TURN allocation on an unreachable TURN server can take
 30 s and more. The eufy app has no such bound on its first connect. After that the
@@ -313,17 +313,19 @@ an unreadable answer wait 1.5 s for their first three failures, then twice the p
 wait, at most 64 s (the library's back-off, which restarted CALLs do not advance); a
 reset that cannot open its socket drops the login, and the session signs in again 1.5 s
 later. Reconnects after a working connection go on until `close`, with no overall bound.
-A station that stays silent is called less often: when three connects in a row ended with
-the server's 100 and nothing from the station (`station_silent`), the session pauses before
-the next CALL, 3 s after the third, then 6, 12, 24, 48 and at most 64 s. This is the
-library's own choice; the eufy app has no such pause. The login stays and pings meanwhile;
-a signaling socket lost in a pause leads to a new login after it. A connection ends the
-count, and so does a 200 whose data channel does not come up, an error code (the 480 too)
-or a hang-up. A connect without a 100, or one that failed at the signaling, leaves the
-count as it is and takes its own wait. The session notices a station that comes back up to
-64 s later. A command does not shorten the pause: it waits for the connection for at most
-60 s, as during the back-off above, so one given shortly before a 64 s pause or in its
-first seconds can fail with `StationUnreachableError` although the station is back.
+A station that stays silent is called less often: when three connects in a row ended
+with the server's 100 and nothing from the station (`station_silent`), or with a data
+channel that came up without a message of the station (`not_connected`, its `link` ended
+by `silent`), the session pauses before the next CALL, 3 s after the third, then 6, 12,
+24, 48 and at most 64 s. This is the library's own choice; the eufy app has no such
+pause. The login stays; a signaling socket lost in a pause leads to a new login after
+it. A connection ends the count, and so does a 200 whose data channel does not come up
+(ICE fails), an error code (the 480 too) or a hang-up. A connect without a 100, or one
+that failed at the signaling, leaves the count as it is and takes its own wait. The
+session notices a station that comes back up to 64 s later. A command does not shorten
+the pause: it waits for the connection for at most 60 s, as during the back-off above,
+so one given shortly before a 64 s pause or in its first seconds can fail with
+`StationUnreachableError` although the station is back.
 The eufy app restarts its private calls only while the station is in use; the session's
 link is wanted as long as it runs, so it restarts until `close`, also when every call
 fails at once: a station that hangs up each CALL before its answer, or a local socket
@@ -378,7 +380,7 @@ identifier or key. The station link hands it to the station session's
 Each has the answers to its newest CALL in order as `[code, milliseconds after the CALL]`
 (at most 8: the first of each code before any other, and no 100 but the first, since every
 copy of a CALL draws one), `trying_first` (whether a 100 came first), `calls` (how many
-CALLs it placed), `copies` (how often those were sent again, over UDP and TCP), `age_s`
+CALLs it placed), `copies` (how often those were sent again), `age_s`
 (whole seconds from its begin to the snapshot), `link` (below) and `end`, one word:
 
 | `end` | the connect |
@@ -392,13 +394,14 @@ CALLs it placed), `copies` (how often those were sent again, over UDP and TCP), 
 | `hung_up` | was hung up before the station's answer |
 | `no_answer` | its CALL got no answer at all |
 | `station_silent` | its CALL got the server's 100 and nothing from the station |
-| `not_connected` | was answered by the station, but the data channel did not come up |
+| `not_connected` | was answered by the station, but the data channel did not come up, or no message of the station came on it (`link` is then set and ended by `silent`) |
 
-`link` says what the data channel of a connect that brought it up saw, up to the snapshot
-while it is up, then as it ended (None for a connect that did not get that far):
+`link` says what the data channel of a connect saw from its ICE connection on, up to the
+snapshot while it is up, then as it ended (None for a connect that did not get that far):
 
 - `up_s`: whole seconds the data channel was up.
-- `ended_by`, for `lost` only: `consent` (the station left the client's ICE consent checks
+- `ended_by`, for a link the client did not close: `silent` (nothing came from the station
+  any more: [Heartbeat](#data-channel) below), `consent` (the station left the client's ICE consent checks
   unanswered), `hung_up` (the call was ended over the signaling: a hang-up, or a 480),
   `kcp` (the station acknowledged a KCP segment in none of its transmissions), `signaling`
   (the signaling socket failed) or `ice` (another failure of the ICE connection or the
@@ -423,11 +426,10 @@ while it is up, then as it ended (None for a connect that did not get that far):
   on a channel that works. Those shorter than a KCP segment are ignored and not counted: a
   HomeBase 3 sent five of them on every channel measured **[verified]**.
 
-A link that ended by `consent` reads as follows: with no answer and no packet, nothing
-came back from the station; with answers and a `since_answer_s` and `since_packet_s` of
-about 30 s, the station answered and then went away; with packets up to the end and no
-answer, or none for the last 30 s, it sent data while the consent checks ended the link;
-with `own_address` true, it never was the station's link. The checks come from `aioice`'s
+A link ended by `silent` with no `messages` never got a message of the station: 5 or fewer
+`packets` were no KCP at all on a HomeBase 3. One with messages is a station that went away.
+A link ended by `consent` got KCP datagrams up to its end, but no answer to its checks for
+about 30 s. With `own_address` true, it never was the station's link. The checks come from `aioice`'s
 public statistics (`IceTransport.link_counts`), read once a second; an injected ICE
 connection without that method leaves its numbers None. A DEBUG line gives the same
 numbers when a link ends.
@@ -455,7 +457,7 @@ The 60 s answer timeout counts from the first CALL and is not extended by a new 
 silent station gets three CALLs per connect of a session, or six per call of a live view,
 before `DeviceTimeoutError`. A session then goes on with the next CALL 0.4 s later, from
 the third such connect in a row on after a pause ([Session](#session)). The
-answer to a CALL given up is not read: its socket and its TCP stream are closed. In the
+answer to a CALL given up is not read: its socket is closed. In the
 eufy app the 20 s of a data call run up to the data channel; here ICE has 20 s of its own
 after the answer.
 
@@ -483,7 +485,8 @@ view](#live-view-app)):
 - the client ends the unanswered CALL (its socket closed, no HANGUP), logs in to the
   chosen server with the key exchange and places the CALL again there. After 30 s of
   failures with no login or 100 in between (at most once per 30 s), it sends DISCOVER to
-  the signaling host instead, logs in to its answer and places the CALL there, unless the
+  the signaling host instead, logs in to its answer (when the answer names a server not known
+  yet, to the best of all known ones by the rule above) and places the CALL there, unless the
   failed server is the host itself. With one server known, this is the only way on: until
   then the session places its CALL anew on that server at the end of each window, so a
   station whose DISCOVER answer lists no backups discovers again 40 s after the login (the
@@ -983,17 +986,18 @@ image (it wakes a battery camera). A live image never places a call beside a liv
 that camera, as the app takes its snapshot from the one player it runs per camera: an
 image asked while a view's call opens waits for it and takes its keyframe there; a view
 asked while an image's own call runs opens after that call ends (waited for at most
-`RTC_IMAGE_CALL_WAIT`, 290 s, then `DeviceTimeoutError`); a view that ends before its
+`RTC_IMAGE_CALL_WAIT`, 310 s, then `DeviceTimeoutError`); a view that ends before its
 keyframe, closed or hung up, leaves the image to the next choice (another open view, else
 its own call). The library bounds the image (`DeviceTimeoutError` past each bound): its
-own call gets `RTC_IMAGE_CALL_TIMEOUT` (270 s) from its start to its keyframe, above the
-sum of its steps' bounds (a slow but working sign-in of 52 s or the re-login after a 480
+own call gets `RTC_IMAGE_CALL_TIMEOUT` (290 s) from its start to its keyframe, above the
+sum of its steps' bounds (a slow but working sign-in of 60 s or the re-login after a 480
 of at most 18 s, the station's data call and the live call at 60 s answer, 5 s candidate
-gather and 20 s ICE each, the 20 s open, the 20 s first frame and the fresh-keyframe
-window), and cuts what has no short bound of its own (the owner id's cloud read, the LOGIN
-retries, another open's sign-in or data call, a second data call the open places when the
-first one ended before it); its live stop follows (5 s at most). The whole image gets
-`RTC_LIVE_IMAGE_TIMEOUT` (540 s): one wait for a view still opening, one keyframe tap on
+gather and 20 s ICE each, the data call's 8 s for its first message, the 20 s open, the
+20 s first frame and the fresh-keyframe window), and cuts what has no short bound of its
+own (the owner id's cloud read, the LOGIN retries, another open's sign-in or data call,
+a second data call the open places when the first one ended before it); its live stop
+follows (5 s at most). The whole image gets
+`RTC_LIVE_IMAGE_TIMEOUT` (580 s): one wait for a view still opening, one keyframe tap on
 an open view and the own call with its stop, each at its own bound, so views that keep
 ending before their keyframe end it too. The hang-up after a bound is local, except that
 closing a TURN allocation on an unreachable TURN server can take 30 s and more; the
@@ -1152,11 +1156,16 @@ second for as long as measured (170 s); one every 45 s did not hold it **[verifi
 the client waits for none. Its own heartbeat is a message of type 0x63 with the 8 bytes
 `heatbeat` on stream 3, one as the channel comes up and one every 2 s **[verified]**; the
 client reads nothing from it. Heartbeats lost in an outage are sent again as soon as the station
-acknowledges newer segments, so they hold up no command after it. The eufy app does end a
-KCP channel on which no message of the station came after about 8 heartbeats **[app]**;
-the library does not: the ICE consent checks end a dead one. A frame of type 0x0473 in the
-station's command messages is taken as an answer to the heartbeat and dropped: it
+acknowledges newer segments, so they hold up no command after it. A frame of type 0x0473 in
+the station's command messages is taken as an answer to the heartbeat and dropped: it
 acknowledges no command.
+
+A channel whose station falls silent ends, and the client places a new CALL, as in the eufy
+app **[app]**: without a message of the station within 8 s of the ICE connection
+(`FIRST_MESSAGE_TIMEOUT`), and later without a KCP datagram on either stream for 11 s
+(`SILENT_AFTER`). An acknowledgement of the client's heartbeat is such a datagram, so an idle
+channel to a station that is there does not end. A command goes out only after the station's
+first message **[app]**. Time in which the event loop was held does not count.
 
 ## Station link
 

@@ -21,7 +21,7 @@
    server and places one CALL of kinds 1, 3 and 4 each, their answer codes only.
 
 No command is sent and no setting or mode is touched; on the wire go only DISCOVER, LOGIN,
-the MESSAGE ping and its answers, the CALLs with their ACK, INFO (ICE candidates) and
+the answers to a MESSAGE, the CALLs with their ACK, INFO (ICE candidates) and
 HANGUP, ICE checks, KCP acknowledgements and the data channel's empty heartbeat, which keeps
 it open while it is watched. A failed step is
 recorded (by error class, and code for a library error) and the steps that need it are
@@ -314,10 +314,14 @@ class DataChannelReport:
     """Sealed frames (subheader version 10) that opened with the call's key; a frame spread
     over several messages counts once."""
     sealed_unread: int = 0
+    packets: int | None = None
+    """Datagrams the station sent on a channel that failed before the watch
+    (:attr:`~.session.RtcLinkRecord.packets`); None for one that was watched."""
     refused: int = 0
     """Datagrams the channel could not read (:class:`~.data_channel.ChannelCounts`)."""
     ended: str | None = None
-    """What ended the link during the watch (its error class), None when it held."""
+    """What ended the link during the watch (its error class), or before it (a
+    :class:`~.session.LinkEnd` word); None when it held or the run's time ended first."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -700,7 +704,6 @@ async def async_diagnose_station(
     reason: str = "asked",
     ice_factory: Callable[[], IceAgent] | None = None,
     signaling_port: int | None = None,
-    tcp_ports: tuple[int, ...] | None = None,
 ) -> RtcStationReport:
     """Run steps 1-6 against ``station`` (its entry in the account's ``devices``) and
     return the report; a station's failure is recorded, never raised.
@@ -708,8 +711,7 @@ async def async_diagnose_station(
     ``user_id`` is the account's user id, ``app_id`` the install id the session sends.
     ``seconds`` (at most :data:`MAX_WATCH`) is how long step 5 listens. Raises
     :class:`~.exceptions.MissingDependencyError` without the ``rtc`` extra, before
-    anything is sent. ``ice_factory``, ``signaling_port`` and ``tcp_ports`` exist for
-    tests.
+    anything is sent. ``ice_factory`` and ``signaling_port`` exist for tests.
     """
     if ice_factory is None:
         require_aioice()
@@ -732,7 +734,7 @@ async def async_diagnose_station(
         return _report(run, station, reason, inputs, probe_kinds)
     try:
         async with asyncio.timeout(station_budget(seconds, probe_kinds)):
-            await _connect_and_watch(run, seconds, ice_factory, signaling_port, tcp_ports)
+            await _connect_and_watch(run, seconds, ice_factory, signaling_port)
             if run.session is not None:  # closed before the probes: it never reconnects
                 run.closing_started = loop.time()
                 await _close(run.session.close())
@@ -740,7 +742,7 @@ async def async_diagnose_station(
                     StepStatus.OK, round(loop.time() - run.closing_started, 3)
                 )
             if probe_kinds:
-                await _probe(run, signaling_port, tcp_ports)
+                await _probe(run, signaling_port)
     except TimeoutError:
         if run.probe_current is not None:
             run.probe_results.append(
@@ -784,13 +786,11 @@ async def _connect_and_watch(
     seconds: float,
     ice_factory: Callable[[], IceAgent] | None,
     signaling_port: int | None,
-    tcp_ports: tuple[int, ...] | None,
 ) -> None:
     session = RtcSession(
         run.config,
         ice_factory=run.ice_factory(ice_factory),
         signaling_port=signaling_port,
-        tcp_ports=tcp_ports,
         on_server_info=run.on_server_info,
         on_step=run.on_step,
     )
@@ -799,6 +799,7 @@ async def _connect_and_watch(
         await session.start()
     except Exception as exc:
         run.fail(exc)
+        run.channel_report = _failed_channel(run, session)
         return
     finally:
         if session.contact_id is not None:
@@ -806,13 +807,38 @@ async def _connect_and_watch(
     run.channel_report = await _watch(run, session, seconds)
 
 
+def _failed_channel(run: _Run, session: RtcSession) -> DataChannelReport | None:
+    """The data channel of a start that failed after ICE connected (the station sent no
+    message); None when the start did not come that far."""
+    attempts = session.stats().last_attempts
+    link = attempts[-1].link if attempts else None
+    if link is None:
+        return None
+    answer = None
+    if run.call is not None and run.call.answer is not None:
+        answer = _parsed(run.call, run.call.answer)
+    return DataChannelReport(
+        outcome=run.outcome("data_channel"),
+        kcp_type=_kcp_type(answer),
+        watched=link.up_s,
+        messages=sum(link.messages.values()),
+        packets=link.packets,
+        refused=link.refused,
+        ended=link.ended_by,
+    )
+
+
+def _kcp_type(answer: CallAnswer | None) -> int | None:
+    if answer is None:
+        return None
+    return KCP_TYPE_MULTI if answer.sdp_info.data_channel else KCP_TYPE_SINGLE
+
+
 async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelReport:
     """Step 5: read what the station sends for ``seconds``; a loss ends it."""
     channel = session.data_channel
     answer = session.answer
-    kcp_type = None
-    if answer is not None:
-        kcp_type = KCP_TYPE_MULTI if answer.sdp_info.data_channel else KCP_TYPE_SINGLE
+    kcp_type = _kcp_type(answer)
     began = run.loop.time()
     messages = heartbeats = heartbeat_answers = dropped = sealed_opened = sealed_unread = 0
     guard_mode_at: float | None = None
@@ -968,7 +994,7 @@ def _frame(message: LinkMessage, at: float) -> FrameRecord:
     )
 
 
-async def _probe(run: _Run, port: int | None, tcp_ports: tuple[int, ...] | None) -> None:
+async def _probe(run: _Run, port: int | None) -> None:
     """Step 6: a fresh client logs in where the session did and CALLs each of
     :data:`PROBE_KINDS` once."""
     server = next((s.ip for s in reversed(run.server_info) if not s.last_fail_timestamp), None)
@@ -977,8 +1003,6 @@ async def _probe(run: _Run, port: int | None, tcp_ports: tuple[int, ...] | None)
     extra: dict[str, Any] = {}
     if port is not None:
         extra["port"] = port
-    if tcp_ports is not None:
-        extra["tcp_ports"] = tcp_ports
     began = run.probe_started = run.loop.time()
     client = SignalingClient(run.config, **extra)
     try:
@@ -1004,7 +1028,7 @@ async def _probe_kind(run: _Run, client: SignalingClient, kind: CallKind) -> Pro
     codes: list[int] = []
     hung_up = False
     try:
-        call = await client.call(kind, wake=False)
+        call = await client.call(kind, repeat=False)
     except Exception as exc:
         error, code = error_fields(exc)
         return ProbeReport(int(kind), StepOutcome(StepStatus.FAILED, None, error, code))

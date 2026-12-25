@@ -30,7 +30,7 @@ from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
 from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
 from ..rtc.sdp import SdpInfo
-from .rtc import is_client_heartbeat, wrong_link_header
+from .rtc import is_client_heartbeat, station_heartbeats, wrong_link_header
 
 MEDIA_KEY: Final = b"KKKKKKKKkkkkkkkk"
 """A synthetic in-frame content key (16 ASCII bytes, as a client's CALL names one)."""
@@ -391,6 +391,8 @@ class FakeLiveDevice:
     makes the next frame a keyframe."""
     data_calls: int = 0
     """Data calls attached."""
+    heartbeat_every: float | None = 2.0
+    """Seconds between the station's HEARTBEAT messages on a data call; None: none."""
     heartbeats: int = 0
     """The client's heartbeats on the data calls; nothing answers them."""
 
@@ -445,6 +447,7 @@ class FakeLiveDevice:
         self.data_calls += 1
         call = _DeviceCall(RtcCommandRoute.DATA_CALL, client, ice, answer)
         self._spawn(self._read_data(channel, call, prefixed))
+        self._spawn(station_heartbeats(channel, self.heartbeat_every))
 
     async def _read_data(self, channel: KcpDataChannel, call: _DeviceCall, prefixed: bool) -> None:
         with contextlib.suppress(CommunicationError):

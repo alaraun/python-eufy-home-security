@@ -1,7 +1,7 @@
 """One station's WebRTC session, from signaling to the data channel's ICE.
 
 :class:`RtcSession` holds the link the eufy app opens to a WebRTC station: DISCOVER and a
-LOGIN with the key exchange, the 2 s ping, then a kind-5 (``priv1``) CALL whose answer
+LOGIN with the key exchange, then a kind-5 (``priv1``) CALL whose answer
 carries the device's ``sdp_info`` (its ICE credentials), ``transport_caps`` and possibly a
 ``crypto_key`` / ``crypto_iv`` that replace the content key and IV of the client's own CALL
 (:class:`CallAnswer`). The client's ICE candidates go out as ``file_candidate`` INFOs,
@@ -28,8 +28,8 @@ socket fails while the data channel is up, the session waits 1 s, closes everyth
 waits 0.5 s and signs in again, as the eufy app does. A failed sign-in, a signaling
 socket error during a connect, a station that picks QUIC and an unreadable answer wait
 1.5 s for their first three failures, then twice the previous wait, at most 64 s (the
-library's back-off). A station that stays silent behind the server's 100 on three
-connects in a row is called again after a pause that grows to 64 s
+library's back-off). A station that stays silent on three connects in a row, behind the
+server's 100 or on a link that came up, is called again after a pause that grows to 64 s
 (:func:`silence_delay`). :meth:`RtcSession.close` stops it. A station's
 :class:`~.link.RtcLink` runs one. When the data CALL's server sends no 100 in time, the
 session fails over to another signaling server it learnt or sends DISCOVER again
@@ -114,10 +114,10 @@ RESTART_DELAY: Final = 2 * CHECK_TICK
 #: :data:`REINIT_DELAY`; later ones double the wait up to :data:`RECONNECT_MAX`.
 RECONNECT_STEADY_FAILURES: Final = 3
 RECONNECT_MAX: Final = 64.0
-#: Connects in a row a station stays silent on (:attr:`AttemptEnd.STATION_SILENT`) before the
+#: Connects in a row a station stays silent on (:func:`silent_connects`) before the
 #: session pauses ahead of the next one (:func:`silence_delay`; the library's choice).
 SILENT_CONNECTS: Final = 3
-#: Candidate re-sends per call; the device acknowledges within the first few.
+#: Re-sends of each own candidate at most (the library's bound; the eufy app has none).
 CANDIDATE_RESENDS: Final = 50
 #: Device candidate numbers taken per connection; more are acknowledged and dropped.
 MAX_DEVICE_CANDIDATES: Final = 16
@@ -216,7 +216,8 @@ class AttemptEnd(StrEnum):
     STATION_SILENT = "station_silent"
     """The CALL got a 100 and nothing after it."""
     NOT_CONNECTED = "not_connected"
-    """The station answered, but the data channel did not come up."""
+    """The station answered, but the data channel did not come up, or no message of the
+    station came on it (its :attr:`RtcAttempt.link` then reads ``silent``)."""
 
 
 def connect_end(exc: BaseException, answers: Sequence[int] | None) -> AttemptEnd:
@@ -249,6 +250,9 @@ class LinkEnd(StrEnum):
     """The station acknowledged a KCP segment in none of its transmissions."""
     SIGNALING = "signaling"
     """The signaling socket failed, which ends the call."""
+    SILENT = "silent"
+    """Nothing came from the station any more
+    (:attr:`~.data_channel.KcpDataChannel.station_silent`)."""
     ICE = "ice"
     """The ICE connection or the data channel failed in another way (a lost socket)."""
 
@@ -375,12 +379,13 @@ def reconnect_delay(failures: int) -> float:
     return min((LOSS_DELAY + REINIT_DELAY) * 2.0**doublings, RECONNECT_MAX)
 
 
-def silent_connects(silent: int, end: AttemptEnd) -> int:
+def silent_connects(silent: int, end: AttemptEnd, link_end: LinkEnd | None = None) -> int:
     """The connects in a row the station stayed silent on, ``silent`` before one that ended
-    as ``end``. A connect without a 100 or that failed at the signaling says nothing about the
-    station and leaves the count; any answer about it (an error code, the server's 480 too, a
-    hang-up or the 200) ends it."""
-    if end is AttemptEnd.STATION_SILENT:
+    as ``end``, its link as ``link_end``: behind the server's 100, or on a link that came up
+    without a message of the station. A connect without a 100 or that failed at the signaling
+    says nothing about the station and leaves the count; any other answer about it (an error
+    code, the server's 480 too, a hang-up, a 200 without a link) ends it."""
+    if end is AttemptEnd.STATION_SILENT or link_end is LinkEnd.SILENT:
         return silent + 1
     return silent if end in (AttemptEnd.NO_ANSWER, AttemptEnd.SIGNALING_FAILED) else 0
 
@@ -392,10 +397,16 @@ def silence_delay(silent: int) -> float:
     return RESTART_DELAY if silent < SILENT_CONNECTS else reconnect_delay(silent + 1)
 
 
-def candidate_resend_delay(count: int) -> float:
-    """The wait before the ``count``-th re-send of unacknowledged candidates, in seconds
-    (the eufy app's schedule: 100 ms steps for the first five, then 200 ms, plus 200 ms)."""
-    return ((100 if count < 6 else 200) * count + 200) / 1000
+def candidate_resend_delay(line: str, count: int) -> float:
+    """The wait before the ``count``-th re-send of the unacknowledged candidate ``line``, in
+    seconds: shortest for a host address, longest for a relay (the eufy app's)."""
+    if "typ host" in line:
+        wait = 0.3 if count < 8 else 1.0
+    elif "typ srflx" in line:
+        wait = 0.5 if count < 6 else 1.5
+    else:
+        wait = 0.8 if count < 4 else 2.0
+    return wait if count < 5 else 2 * wait
 
 
 async def _finish(task: asyncio.Task[Any]) -> None:
@@ -584,8 +595,8 @@ class InfoSignaling(Protocol):
 @dataclass(eq=False)
 class FileCandidates:
     """The candidate exchange of a data call (kind 5): the client's own candidates
-    (:meth:`offer`) go out as ``file_candidate`` INFOs, sent again until the device
-    acknowledges each (with a 200 that repeats it, or an INFO ``file_candidate_ack``); the
+    (:meth:`offer`) go out as ``file_candidate`` INFOs, each sent again until the device
+    acknowledges it (with a 200 that repeats it, or an INFO ``file_candidate_ack``); the
     device's are acknowledged and handed to ICE (at most :data:`MAX_DEVICE_CANDIDATES`
     distinct numbers)."""
 
@@ -596,46 +607,69 @@ class FileCandidates:
     remote_types: Counter[str] = field(default_factory=Counter)
     info_fields: set[str] = field(default_factory=set)
     """Which :data:`INFO_ANSWER_FIELDS` the device's INFOs carried (diagnostics only)."""
-    _resends: int = field(default=0, init=False)
-    """Re-sends since the newest own candidate."""
+    _sends: list[int] = field(default_factory=list, init=False)
+    """How often each own candidate went out."""
+    _due: list[float] = field(default_factory=list, init=False)
+    """When each own candidate goes out next (the loop's clock)."""
     _wait: asyncio.Timeout | None = field(default=None, init=False)
     """The running :meth:`relay`'s wait for the next event or re-send."""
 
     def offer(self, signaling: InfoSignaling, call: Call, lines: list[str]) -> None:
         """Take the client's own candidates ``lines``. Those not taken before get the next
-        numbers and go out at once, with every other one not acknowledged, and the re-send
-        schedule starts over; without a new one, or once the call ended, nothing is sent."""
+        numbers and go out at once; without a new one, or once the call ended, nothing is
+        sent."""
         new = [line for line in lines if line not in self.lines]
         if not new:
             return
         self.lines += new
+        self._sends += [0] * len(new)
+        self._due += [asyncio.get_running_loop().time()] * len(new)
         if call.ended:
             return
-        self._resends = 0
-        if self._wait is not None and not self._wait.expired():
-            due = asyncio.get_running_loop().time() + self.resend_delay(1)
-            self._wait.reschedule(due)
-        self.send(signaling, call)  # last: one that fails is sent again
+        try:
+            self.send_due(signaling, call)
+        finally:  # a send that failed is made again
+            if self._wait is not None and not self._wait.expired():
+                self._wait.reschedule(self._next_due())
 
     @property
     def max_resends(self) -> int:
-        """Re-sends at most since the newest own candidate."""
+        """Re-sends of each own candidate at most."""
         return CANDIDATE_RESENDS
 
-    def resend_delay(self, count: int) -> float:
-        """The wait before the ``count``-th re-send since the newest own candidate."""
-        return candidate_resend_delay(count)
+    def resend_delay(self, line: str, count: int) -> float:
+        """The wait before the ``count``-th re-send of the own candidate ``line``."""
+        return candidate_resend_delay(line, count)
 
     async def other(self, event: CallEvent, ice: IceAgent) -> None:
         """Take an event of the call that is no INFO (nothing here)."""
 
-    def send(self, signaling: InfoSignaling, call: Call) -> None:
-        """Send every own candidate the device has not acknowledged."""
-        for index, line in enumerate(self.lines):
-            if index not in self.acked:
-                signaling.send_info(
-                    call, {"file_candidate": f"a={line}", "file_candidate_num": index}
-                )
+    def _pending(self) -> list[int]:
+        """The own candidates that still go out: not acknowledged, re-sends left."""
+        return [
+            index
+            for index, sends in enumerate(self._sends)
+            if index not in self.acked and sends <= self.max_resends
+        ]
+
+    def _next_due(self) -> float | None:
+        """When the next own candidate goes out; None: none does."""
+        return min((self._due[index] for index in self._pending()), default=None)
+
+    def send_due(self, signaling: InfoSignaling, call: Call) -> None:
+        """Send every own candidate that is due."""
+        now = asyncio.get_running_loop().time()
+        for index in self._pending():
+            if self._due[index] <= now:
+                self._sends[index] += 1
+                self._due[index] = now + self.resend_delay(self.lines[index], self._sends[index])
+                self.send(signaling, call, index)
+
+    def send(self, signaling: InfoSignaling, call: Call, index: int) -> None:
+        """Send own candidate ``index``."""
+        signaling.send_info(
+            call, {"file_candidate": f"a={self.lines[index]}", "file_candidate_num": index}
+        )
 
     async def relay(
         self, signaling: InfoSignaling, call: Call, ice: IceAgent, log_name: str
@@ -644,19 +678,12 @@ class FileCandidates:
         client's own until acknowledged; returns once the call ended (a hang-up, an error
         code or its local end)."""
         while not call.ended:
-            pending = len(self.acked) < len(self.lines)  # acked: own numbers only
-            wait = (
-                self.resend_delay(self._resends + 1)
-                if pending and self._resends < self.max_resends
-                else None
-            )
             try:
-                async with asyncio.timeout(wait) as self._wait:
+                async with asyncio.timeout_at(self._next_due()) as self._wait:
                     event = await call.next_event()
             except TimeoutError:
-                self._resends += 1
                 with contextlib.suppress(SignalingError, OSError):
-                    self.send(signaling, call)
+                    self.send_due(signaling, call)
                 continue
             finally:
                 self._wait = None
@@ -835,6 +862,7 @@ async def connect_data_call(
     parts.channel = KcpDataChannel(
         ice, prefixed=answer.sdp_info.data_channel, heartbeat=HEARTBEAT_INTERVAL
     )
+    await parts.channel.wait_first_message()
     return call, answer, parts.channel
 
 
@@ -863,12 +891,14 @@ class _Attempt(DataCallParts):
 
     def lost_by(self, cause: Exception) -> LinkEnd:
         """What ``cause``, the end of :attr:`lost`, says about the end of the link."""
-        if cause is self.login.lost:
+        if self.login.lost is not None and self.login.lost in (cause, cause.__cause__):
             return LinkEnd.SIGNALING
         if isinstance(cause, SignalingError):
             return LinkEnd.HUNG_UP
         if self.channel is not None and self.channel.peer_dead:
             return LinkEnd.KCP
+        if self.channel is not None and self.channel.station_silent:
+            return LinkEnd.SILENT
         counts = link_counts_of(self.ice)
         return LinkEnd.CONSENT if counts is not None and counts.consent_lost else LinkEnd.ICE
 
@@ -969,7 +999,6 @@ class RtcSession:
         clock: Callable[[], float] = time.time,
         rng: random.Random | None = None,
         signaling_port: int | None = None,
-        tcp_ports: tuple[int, ...] | None = None,
         on_server_info: Callable[[ServerInfo], None] | None = None,
         on_step: Callable[[ConnectStep, Call | None], None] | None = None,
         on_connection: Callable[[Exception | None], None] | None = None,
@@ -980,7 +1009,6 @@ class RtcSession:
         self._crypto = crypto or RtcSignalingCrypto(self._rng)
         self._clock = clock
         self._port = signaling_port
-        self._tcp_ports = tcp_ports
         self._on_server_info = on_server_info
         self._on_step = on_step
         self._on_connection = on_connection
@@ -1006,7 +1034,7 @@ class RtcSession:
 
     @property
     def connected(self) -> bool:
-        """Whether the data channel's ICE is up."""
+        """Whether the data channel is up and the station spoke on it."""
         return self._attempt is not None
 
     @property
@@ -1179,13 +1207,15 @@ class RtcSession:
                     first.set_exception(exc)
                     return
                 self._failed("reconnect", exc)
-                end = self._newest.end if self._newest is not None else AttemptEnd.CONNECTING
-                silent = silent_connects(silent, end)
+                newest = self._newest
+                end = newest.end if newest is not None else AttemptEnd.CONNECTING
+                before = silent
+                silent = silent_connects(silent, end, newest.ended_by if newest else None)
                 plan = restart_plan(exc, login_kept=login.client is not None)
                 if plan is Restart.BACKOFF:
                     failures += 1
                     await asyncio.sleep(reconnect_delay(failures))
-                elif end is AttemptEnd.STATION_SILENT and silent >= SILENT_CONNECTS:
+                elif silent > before and silent >= SILENT_CONNECTS:
                     await self._pause(silent)
                 else:
                     await self._restart(login, plan, exc, self._newest)
@@ -1216,7 +1246,7 @@ class RtcSession:
 
     async def _pause(self, silent: int) -> None:
         """Wait before the next CALL to a station silent on ``silent`` connects in a row. The
-        login stays and pings; one that is lost meanwhile is replaced by the next connect."""
+        login stays; one that is lost meanwhile is replaced by the next connect."""
         delay = silence_delay(silent)
         _LOGGER.debug(
             "%s: RTC station silent on %d connects in a row, calling again in %g s",
@@ -1241,7 +1271,7 @@ class RtcSession:
                 return client
 
             try:
-                client = await self._failover.relogin(
+                await self._failover.relogin(
                     login.client, renew, on_failed=lambda e: self._failed("re-login after a 480", e)
                 )
             except Exception as failure:  # a new socket that failed: typed library or OS error
@@ -1249,7 +1279,6 @@ class RtcSession:
                 await _drop_client(login)
                 await asyncio.sleep(reconnect_delay(1))
                 return
-            client.start_ping()
         sent = attempt.sent if attempt is not None else None
         await asyncio.sleep(restart_delay(exc, sent=sent, now=loop.time()))
 
@@ -1279,8 +1308,6 @@ class RtcSession:
         extra: dict[str, Any] = {}
         if self._port is not None:
             extra["port"] = self._port
-        if self._tcp_ports is not None:
-            extra["tcp_ports"] = self._tcp_ports
         return SignalingClient(
             self._config,
             crypto=self._crypto,
@@ -1307,6 +1334,8 @@ class RtcSession:
 
     def _step(self, attempt: _Attempt, step: ConnectStep, call: Call | None = None) -> None:
         attempt.steps.append(step.value)
+        if step is ConnectStep.DATA_CHANNEL:
+            attempt.up_at = time.monotonic()
         self._notify(self._on_step, step, call)
 
     async def _connect_once(self, login: _Login, *, keep: bool) -> _Attempt:
@@ -1330,6 +1359,8 @@ class RtcSession:
         except BaseException as exc:
             if attempt.end is AttemptEnd.CONNECTING:
                 attempt.end = connect_end(exc, attempt.call.codes if attempt.call else None)
+            if attempt.up_at is not None and isinstance(exc, Exception):
+                attempt.lost_at, attempt.ended_by = time.monotonic(), attempt.lost_by(exc)
             if not keep and attempt.end is AttemptEnd.REFUSED_BY_SERVER:
                 self._failover.servers.forget_last_login()
             await self._close_attempt(attempt, keep_login=keep and _usable(attempt))
@@ -1363,7 +1394,6 @@ class RtcSession:
         if attempt.sign_in:
             await signaling.open()
             await self._failover.sign_in(signaling, lambda step: self._step(attempt, step))
-            signaling.start_ping()
 
         async def relay(exchange: Coroutine[Any, Any, None]) -> None:
             await exchange
@@ -1383,7 +1413,6 @@ class RtcSession:
             log_name=self._log_name,
             on_step=lambda step, call: self._step(attempt, step, call),
         )
-        attempt.up_at = time.monotonic()
         self._spawn(attempt, self._watch(attempt, channel))
         self._seconds_to_connect = round(asyncio.get_running_loop().time() - attempt.began, 3)
         _LOGGER.debug("%s: RTC data channel up", self._log_name)

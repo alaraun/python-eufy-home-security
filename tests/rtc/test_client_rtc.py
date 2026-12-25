@@ -71,7 +71,6 @@ def client(fake: FakeRtcStation) -> Callable[..., EufySecurity]:
             _rtc_options={
                 "ice_factory": fake.ice_factory,
                 "signaling_port": fake.port,
-                "tcp_ports": (fake.tcp_port,),
             },
             **kwargs,
         )
@@ -459,7 +458,6 @@ async def test_a_webrtc_station_link_takes_only_its_own_rtc_options(
         _rtc_options={
             "ice_factory": fake.ice_factory,
             "signaling_port": fake.port,
-            "tcp_ports": (fake.tcp_port,),
             "heartbeat_interval": 0.5,
         },
     )
@@ -470,10 +468,9 @@ async def test_a_webrtc_station_link_takes_only_its_own_rtc_options(
         await eufy.async_close()
     link = stations[0].session._link
     assert isinstance(link, RtcLink)
-    assert (link._rtc._ice_factory, link._rtc._port, link._rtc._tcp_ports) == (
+    assert (link._rtc._ice_factory, link._rtc._port) == (
         fake.ice_factory,
         fake.port,
-        (fake.tcp_port,),
     )
 
 

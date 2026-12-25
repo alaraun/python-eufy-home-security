@@ -163,7 +163,7 @@ _OTHER_ACCOUNT_LOCK: Final = "another eufy account of this process serves the lo
 command here."""
 _LEFT_OUT_LOCK: Final = "its station is left out by the inclusion"
 """Why a lock paired to a station the inclusion leaves out takes no command here."""
-_RTC_LINK_OPTIONS: Final = ("ice_factory", "signaling_port", "tcp_ports")
+_RTC_LINK_OPTIONS: Final = ("ice_factory", "signaling_port")
 """The ``_rtc_options`` seams a WebRTC station link takes; a live-call opener also takes
 ``heartbeat_interval``."""
 

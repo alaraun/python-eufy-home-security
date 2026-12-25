@@ -1030,7 +1030,6 @@ def fake_opener(fake: FakeRtcServer) -> RtcLiveOpener:
         identity,
         ice_factory=fake.ice_factory,
         signaling_port=fake.port,
-        tcp_ports=(fake.tcp_port,),
         heartbeat_interval=0,
     )
 
@@ -1099,18 +1098,6 @@ async def test_a_live_call_after_the_last_one_closed_logs_in_with_the_key_exchan
         BodyType.KEY_EXCHANGE,
     ]
     assert sent(station, MessageType.DISCOVER) == []
-
-
-async def test_a_signed_in_live_client_pings(station: FakeRtcServer) -> None:
-    opener = fake_opener(station)
-    try:
-        stream = await open_live(opener)
-        async with asyncio.timeout(3):
-            while not sent(station, MessageType.MESSAGE):
-                await asyncio.sleep(0.01)
-        await stream.aclose()
-    finally:
-        await opener.close()
 
 
 async def test_a_480_ends_the_other_streams_and_the_next_open_logs_in_again_first(
@@ -1195,7 +1182,6 @@ async def test_a_480_within_the_relogin_interval_resets_the_client(
             assert first._closed
             assert opener._client is not None
             assert opener._client.logged_in
-            assert opener._client._ping_task is not None  # the new client pings
             await stream.aclose()
     finally:
         await opener.close()

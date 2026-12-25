@@ -104,7 +104,6 @@ async def make(fake: FakeRtcStation) -> AsyncIterator[Callable[..., StationSessi
                 identity,
                 ice_factory=fake.ice_factory,
                 signaling_port=fake.port,
-                tcp_ports=(fake.tcp_port,),
             )
 
         kwargs.setdefault("expect_channels", (0,))
@@ -786,7 +785,6 @@ async def test_a_clear_station_gets_clear_commands(
                 _identity,
                 ice_factory=clear.ice_factory,
                 signaling_port=clear.port,
-                tcp_ports=(clear.tcp_port,),
             ),
         )
         try:
@@ -866,7 +864,6 @@ async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
                 _identity,
                 ice_factory=clear.ice_factory,
                 signaling_port=clear.port,
-                tcp_ports=(clear.tcp_port,),
             ),
         )
         try:
@@ -1506,7 +1503,6 @@ async def test_a_close_while_the_identity_loads_starts_no_call(fake: FakeRtcStat
             slow_identity,
             ice_factory=fake.ice_factory,
             signaling_port=fake.port,
-            tcp_ports=(fake.tcp_port,),
         ),
     )
     task = asyncio.create_task(session.async_connect())

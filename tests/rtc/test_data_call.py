@@ -33,7 +33,7 @@ from eufy_home_security.rtc.data_channel import (
 )
 from eufy_home_security.rtc.failover import CallFailover
 from eufy_home_security.rtc.signaling import CallEventKind
-from eufy_home_security.testing.rtc import is_client_heartbeat
+from eufy_home_security.testing.rtc import STATION_HEARTBEAT, is_client_heartbeat
 from eufy_home_security.testing.rtc_media import FakeLiveDevice
 
 from .test__tasks import converts_its_cancel
@@ -54,6 +54,13 @@ async def next_command(station: KcpDataChannel) -> LinkMessage:
     return message
 
 
+def station_end(end: Any) -> KcpDataChannel:
+    """The station's end of the data channel, its first heartbeat on the way."""
+    station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
+    station.send_nowait(STATION_HEARTBEAT, msg_type=DataMsgType.HEARTBEAT)
+    return station
+
+
 async def open_call(signaling: StubSignaling, ice: Any, **kwargs: Any) -> DataCall:
     return await open_data_call(
         signaling,
@@ -69,8 +76,8 @@ async def open_call(signaling: StubSignaling, ice: Any, **kwargs: Any) -> DataCa
 async def data_call(device: FakeLiveDevice, **kwargs: Any) -> tuple[DataCall, StubSignaling]:
     signaling = StubSignaling(offer())
     client, end = pair()
-    call = await open_call(signaling, client, **kwargs)
     device.attach_data(end, prefixed=DEVICE.data_channel)
+    call = await open_call(signaling, client, **kwargs)
     return call, signaling
 
 
@@ -111,8 +118,8 @@ async def test_the_commands_are_sealed_under_the_clients_own_key_or_the_crypto_k
     client, end = pair()
     try:
         async with asyncio.timeout(5):
-            call = await open_call(signaling, client, content_key=own)
             device.attach_data(end, prefixed=OTHER_SDP.data_channel)
+            call = await open_call(signaling, client, content_key=own)
             await call.request(*STOP, channel=3, timeout=2)
             await call.close()
     finally:
@@ -124,12 +131,14 @@ async def test_the_commands_are_sealed_under_the_clients_own_key_or_the_crypto_k
 async def test_a_crypto_key_shorter_than_16_bytes_opens_the_data_call() -> None:
     """A short ``crypto_key`` is the call's key zero-padded to 16 bytes, not refused."""
     signaling = StubSignaling(offer(DEVICE, crypto_key="short"))
-    client, _end = pair()
+    client, end = pair()
+    station = station_end(end)
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
         assert call._cipher._key == b"short" + bytes(11)
         await call.close()
     assert signaling.hangups == 1
+    await station.close()
 
 
 @pytest.mark.parametrize("sealed", [True, False])
@@ -142,8 +151,8 @@ async def test_an_empty_call_key_refuses_only_a_sealed_command(sealed: bool) -> 
     client, end = pair()
     try:
         async with asyncio.timeout(5):
-            call = await open_call(signaling, client, sealed=sealed, content_key="\x00" * 16)
             device.attach_data(end, prefixed=DEVICE.data_channel)
+            call = await open_call(signaling, client, sealed=sealed, content_key="\x00" * 16)
             if sealed:
                 with pytest.raises(ProtocolError, match="call key is empty"):
                     await call.request(*STOP, channel=3, timeout=2)
@@ -187,31 +196,35 @@ async def test_an_error_building_the_data_call_hangs_it_up(
 
     monkeypatch.setattr(data_call_mod, "CommandCipher", refuse)
     signaling = StubSignaling(offer())
-    client, _end = pair()
+    client, end = pair()
+    station = station_end(end)
     before = _pending_tasks()
     with pytest.raises(ValueError, match="refused"):
         await open_call(signaling, client)
     assert signaling.hangups == 1
     assert client.closed
     assert _pending_tasks() <= before
+    await station.close()
 
 
 async def test_a_multi_channel_station_gets_the_flag() -> None:
     signaling = StubSignaling(offer())
-    client, _end = pair()
+    client, end = pair()
+    station = station_end(end)
     async with asyncio.timeout(5):
         call = await open_call(signaling, client, kcp_type=KCP_TYPE_MULTI)
         await call.close()
     assert signaling.placed[0][2] is not None
     assert signaling.placed[0][2].data_channel
+    await station.close()
 
 
 async def test_a_command_is_a_sealed_command_message() -> None:
     signaling = StubSignaling(offer())
     client, end = pair()
     async with asyncio.timeout(5):
+        station = station_end(end)
         call = await open_call(signaling, client)
-        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             request = asyncio.ensure_future(call.request(1700, b'{"x":1}', channel=3, timeout=2))
             message = await next_command(station)
@@ -238,8 +251,8 @@ async def test_only_a_command_message_answers_a_command() -> None:
     signaling = StubSignaling(offer())
     client, end = pair()
     async with asyncio.timeout(5):
+        station = station_end(end)
         call = await open_call(signaling, client)
-        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             request = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
             await next_command(station)
@@ -261,8 +274,8 @@ async def test_each_acknowledgement_answers_one_request_in_order() -> None:
     signaling = StubSignaling(offer())
     client, end = pair()
     async with asyncio.timeout(5):
+        station = station_end(end)
         call = await open_call(signaling, client)
-        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             first = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
             await next_command(station)
@@ -294,8 +307,8 @@ async def test_answers_are_read_across_messages() -> None:
         return b"XZYH" + struct.pack("<HI", 1004, len(code)) + bytes(6) + code
 
     async with asyncio.timeout(5):
+        station = station_end(end)
         call = await open_call(signaling, client)
-        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             first = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
             await next_command(station)
@@ -423,8 +436,8 @@ async def test_a_command_that_comes_back_as_it_was_sent_is_no_success() -> None:
     signaling = StubSignaling(offer())
     client, end = pair()
     async with asyncio.timeout(5):
+        station = station_end(end)
         call = await open_call(signaling, client)
-        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             positive = False
             while not positive:  # a random tag: about every second one
@@ -566,8 +579,8 @@ async def test_an_answer_to_a_heartbeat_is_dropped_silently(
     signaling = StubSignaling(offer())
     client, end = pair()
     async with asyncio.timeout(5):
+        station = station_end(end)
         call = await open_call(signaling, client)
-        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
         try:
             request = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
             await next_command(station)

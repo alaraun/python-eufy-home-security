@@ -18,6 +18,7 @@ import pytest
 from eufy_home_security.exceptions import CommunicationError, ProtocolError, UnsupportedError
 from eufy_home_security.rtc import _ikcp
 from eufy_home_security.rtc.data_channel import (
+    FIRST_MESSAGE_TIMEOUT,
     HEARTBEAT_FRAME,
     HEARTBEAT_INTERVAL,
     KCP_CONV_DATA,
@@ -26,6 +27,7 @@ from eufy_home_security.rtc.data_channel import (
     MAX_FRAME_LEN,
     MAX_QUEUED_MESSAGES,
     OUTER_HEAD_MAGIC,
+    SILENT_AFTER,
     DataMsgType,
     KcpDataChannel,
     LinkMessage,
@@ -434,12 +436,21 @@ async def test_a_peer_that_stops_acknowledging_ends_the_channel() -> None:
         await chan.close()
 
 
+async def test_the_shortest_resend_wait_of_each_stream() -> None:
+    chan = KcpDataChannel(_Pipe(asyncio.Queue(), asyncio.Queue()), prefixed=True)
+    try:
+        assert [(kcp.conv, kcp.rx_minrto) for kcp in chan._streams()] == [(1, 2), (3, 1)]
+    finally:
+        await chan.close()
+
+
 async def test_a_peer_that_acknowledges_keeps_the_channel() -> None:
     a2b: asyncio.Queue[bytes] = asyncio.Queue()
     b2a: asyncio.Queue[bytes] = asyncio.Queue()
     left = KcpDataChannel(_Pipe(a2b, b2a))
     right = KcpDataChannel(_Pipe(b2a, a2b))
     left._kcp.dead_link = 2
+    left._kcp.rx_minrto = 30  # an acknowledgement one tick late is no second transmission
     try:
         for n in range(5):
             await left.send_message(bytes([n]))
@@ -916,5 +927,171 @@ async def test_datagrams_too_short_for_a_segment_are_ignored(prefixed: bool) -> 
         for size in (0, 1, 4, 7, 23):
             chan._feed(bytes(size))
         assert chan.counts().refused == 0
+    finally:
+        await chan.close()
+
+
+# ── a silent station ─────────────────────────────────────────────────────────
+
+
+class _Clock:
+    """The event loop's clock as the channel reads it, moved on by the test."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        loop = asyncio.get_running_loop()
+        real, self.ahead = loop.time, 0.0
+        monkeypatch.setattr(loop, "time", lambda: real() + self.ahead)
+
+
+def silent(chan: KcpDataChannel) -> bool:
+    """:attr:`station_silent`, read afresh (not narrowed by an earlier assert)."""
+    return chan.station_silent
+
+
+def _silent_channel(heartbeat: float | None = 0.5) -> KcpDataChannel:
+    return KcpDataChannel(_Pipe(asyncio.Queue(), asyncio.Queue()), heartbeat=heartbeat)
+
+
+def _pass(chan: KcpDataChannel, clock: _Clock, seconds: float) -> None:
+    """``seconds`` go by in steps of half a second, the channel's tick on time."""
+    for _ in range(round(seconds * 2)):
+        clock.ahead += 0.5
+        chan._check_silence()
+
+
+def _message(msg_type: int = DataMsgType.HEARTBEAT, sn: int = 0) -> bytes:
+    """A station message as bare bytes: prefix, one KCP segment, link header."""
+    frame = encode_link_frame(b"heatbeat", msg_type=msg_type, seq=sn, now=0)
+    head = struct.pack("<II24x", 3, 1) + struct.pack("<IBBHIIII", 3, 81, 0, 128, 0, sn, 0, 32)
+    assert len(frame) == 32
+    return head + frame
+
+
+async def test_a_station_without_a_first_message_ends_the_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Acknowledgements are no message; the wait for one ends with the channel."""
+    clock, chan = _Clock(monkeypatch), _silent_channel()
+    ack = struct.pack("<II24x", 1, 1) + struct.pack("<IBBHIIII", 1, 82, 0, 128, 0, 0, 1, 0)
+    try:
+        waiting = asyncio.create_task(chan.wait_first_message())
+        _pass(chan, clock, 7.5)
+        chan._feed(ack)
+        assert not silent(chan)
+        _pass(chan, clock, 0.5)
+        assert silent(chan)
+        with pytest.raises(CommunicationError):
+            await waiting
+    finally:
+        await chan.close()
+
+
+async def test_a_message_opens_the_channel_and_stays_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock, chan = _Clock(monkeypatch), _silent_channel()
+    try:
+        _pass(chan, clock, 7.5)
+        chan._feed(_message())
+        await chan.wait_first_message()
+        assert (await chan.recv_message()).payload == b"heatbeat"
+        _pass(chan, clock, 10.5)
+        assert not silent(chan)
+        _pass(chan, clock, 0.5)
+        assert silent(chan)
+        with pytest.raises(CommunicationError):
+            await chan.recv_message()
+    finally:
+        await chan.close()
+
+
+@pytest.mark.parametrize(
+    ("datagram", "counts"),
+    [
+        (struct.pack("<II24x", 1, 1) + struct.pack("<IBBHIIII", 1, 82, 0, 128, 0, 0, 1, 0), True),
+        (_message(sn=1), True),
+        (struct.pack("<II24x", 1, 1) + struct.pack("<IBBHIIII", 9, 82, 0, 128, 0, 0, 1, 0), False),
+        (bytes(4), False),
+    ],
+    ids=["an_acknowledgement", "a_message", "a_foreign_segment", "too_short"],
+)
+async def test_which_datagrams_are_a_sign_of_the_station(
+    monkeypatch: pytest.MonkeyPatch, datagram: bytes, counts: bool
+) -> None:
+    clock, chan = _Clock(monkeypatch), _silent_channel()
+    try:
+        chan._feed(_message())
+        _pass(chan, clock, 6)
+        chan._feed(datagram)
+        _pass(chan, clock, 6)
+        assert silent(chan) is not counts
+    finally:
+        await chan.close()
+
+
+async def test_a_held_event_loop_is_no_silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Datagrams wait unread while the loop is held."""
+    clock, chan = _Clock(monkeypatch), _silent_channel()
+    try:
+        clock.ahead += 60
+        chan._check_silence()
+        assert not silent(chan)
+        chan._feed(_message())
+        clock.ahead += 60
+        chan._check_silence()
+        assert not silent(chan)
+        _pass(chan, clock, 11.5)
+        assert silent(chan)
+    finally:
+        await chan.close()
+
+
+async def test_a_channel_without_a_heartbeat_has_no_silence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing is sent on it, so a quiet peer says nothing."""
+    clock, chan = _Clock(monkeypatch), _silent_channel(heartbeat=None)
+    try:
+        _pass(chan, clock, 60)
+        assert not silent(chan)
+    finally:
+        await chan.close()
+
+
+def test_a_silent_station_is_noticed_long_before_the_consent_checks_end_the_link() -> None:
+    """At the real values: several heartbeats fit into each wait."""
+    assert FIRST_MESSAGE_TIMEOUT < SILENT_AFTER < 25
+    assert HEARTBEAT_INTERVAL * 8 < FIRST_MESSAGE_TIMEOUT
+
+
+@pytest.mark.parametrize(("tick", "ends"), [(0.9, True), (1.1, False)])
+async def test_only_a_tick_over_a_second_late_is_a_held_loop(
+    monkeypatch: pytest.MonkeyPatch, tick: float, ends: bool
+) -> None:
+    clock, chan = _Clock(monkeypatch), _silent_channel()
+    try:
+        chan._feed(_message())
+        for _ in range(13):
+            clock.ahead += tick
+            chan._check_silence()
+        assert silent(chan) is ends
+    finally:
+        await chan.close()
+
+
+async def test_a_datagram_read_right_after_a_hold_counts_from_then(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock, chan = _Clock(monkeypatch), _silent_channel()
+    try:
+        chan._feed(_message())
+        chan._check_silence()
+        clock.ahead += 60
+        chan._feed(_message(sn=1))  # it waited unread; the loop reads before the tick
+        chan._check_silence()
+        _pass(chan, clock, 10.5)
+        assert not silent(chan)
+        _pass(chan, clock, 0.5)
+        assert silent(chan)
     finally:
         await chan.close()

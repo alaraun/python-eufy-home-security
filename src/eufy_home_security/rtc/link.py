@@ -133,8 +133,8 @@ class RtcLink:
     ``config`` is the station's :class:`~.config.RtcConfig`, ``identity`` loads who its
     commands name (asked on every connect; a failure ends the connect before any
     socket). ``firmware`` reads the station's current firmware number, which an update
-    changes (default: the one of ``config``). ``ice_factory``, ``signaling_port`` and
-    ``tcp_ports`` are passed to the :class:`~.session.RtcSession` (tests).
+    changes (default: the one of ``config``). ``ice_factory`` and ``signaling_port`` are
+    passed to the :class:`~.session.RtcSession` (tests).
     """
 
     def __init__(
@@ -146,7 +146,6 @@ class RtcLink:
         firmware: Callable[[], int | None] | None = None,
         ice_factory: Callable[[], IceAgent] | None = None,
         signaling_port: int | None = None,
-        tcp_ports: tuple[int, ...] | None = None,
     ) -> None:
         self._session = session
         self._config = config
@@ -160,7 +159,6 @@ class RtcLink:
             config,
             ice_factory=ice_factory,
             signaling_port=signaling_port,
-            tcp_ports=tcp_ports,
             on_connection=self._on_connection,
         )
         self._running = False

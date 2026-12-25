@@ -112,6 +112,36 @@ async def test_a_call_of_any_kind_moves_to_the_next_server_without_a_100(
 
 
 @pytest.mark.parametrize(
+    ("known", "named", "used"),
+    [
+        ((), (FIRST, SECOND), SECOND),  # a new one beside the failed server
+        ((), (SECOND, FIRST), SECOND),
+        ((), (FIRST,), FIRST),
+        ((SECOND,), (FIRST,), FIRST),  # nothing new: the answer's own server, failed or not
+    ],
+)
+async def test_a_rediscover_that_names_a_new_server_leads_to_the_best_known_one(
+    known: tuple[str, ...], named: tuple[str, ...], used: str
+) -> None:
+    failover = CallFailover("198.51.100.1", log_name="station")
+    for address in known:
+        failover.servers.add(address)
+    signaling = TwoServers()
+    signaling.discovered = named
+    failover.servers.mark_failed(FIRST, asyncio.get_running_loop().time())
+
+    async def discover() -> str:
+        signaling.server = named[0]
+        return named[0]
+
+    signaling.discover = discover  # type: ignore[method-assign]
+    steps: list[ConnectStep] = []
+    await failover._move(signaling, servers_mod.Decision.REDISCOVER, steps.append)
+    assert signaling.server == used
+    assert steps == [ConnectStep.DISCOVER, ConnectStep.LOGIN]
+
+
+@pytest.mark.parametrize(
     ("answers", "said"),
     [([(100, 21), (480, 140)], "100 after 21 ms, 480 after 140 ms"), ([], "nothing")],
 )

@@ -172,7 +172,7 @@ async def test_a_call_after_a_login_with_a_saved_session_key_is_refused_at_once(
     """The one-request login with a saved session key and contact is answered 200, as eufy's
     server answers it, but no CALL on it gets through: 480 and no 100."""
     fake = await FakeRtcServer().start()
-    client = SignalingClient(rtc_config(), port=fake.port, tcp_ports=(fake.tcp_port,))
+    client = SignalingClient(rtc_config(), port=fake.port)
     try:
         await client.open()
         await client.login()
@@ -342,7 +342,8 @@ def _scripted_call(fake: FakeRtcServer, packets: list[int]) -> list[tuple[int, i
             serial=SYNTHETIC.station_sn,
             mode=codec.WORK_PROTOCOL,
         )
-        item = Received(header, _call(f"{packet_id:016}"), ADDR, via="tcp")
+        fake._trickled.add(header.request_id)  # no loop runs: no candidate
+        item = Received(header, _call(f"{packet_id:016}"), ADDR)
         fake._handle(item, lambda h, _b: answers.append((h.packet_id, h.code)))
     return answers
 

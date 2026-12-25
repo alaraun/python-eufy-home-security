@@ -1,9 +1,9 @@
 """What the RTC signaling client sends and how it reads a call's packets (pure).
 
-The JSON a CALL, an INFO, the MESSAGE ping and a MESSAGE answer carry, the uuid of a
-private call, the LOGIN retry waits, when a CALL is sent again, and which event a packet on
-a call is. The client that sends them over UDP is not part of this module. See
-``docs/protocol/rtc-signaling.md`` § Sequence.
+The JSON a CALL, an INFO and a MESSAGE answer carry, the uuid of a private call, the LOGIN
+retry waits, when a CALL is sent again, and which event a packet on a call is. The client that
+sends them over UDP is not part of this module. See ``docs/protocol/rtc-signaling.md`` §
+Sequence.
 """
 
 from __future__ import annotations
@@ -125,24 +125,6 @@ def call_attachment(
         if boot_action is not None:
             value["boot_action"] = boot_action
     return value
-
-
-def ping_message(
-    config: RtcConfig, *, contact_id: str, dynamic_id: int, now: int
-) -> dict[str, Any]:
-    """The JSON of a MESSAGE ping at ``now``; ``dynamic_id`` is the client's random id,
-    fixed for its lifetime."""
-    content = {
-        "eufy_contact_id": contact_id,
-        "eufy_network_type": NETWORK_UDP,
-        "eufy_app_id": config.app_id,
-    }
-    return {
-        "to": TO_DEVICE,
-        "account": md5_hex(f"0{config.user_id}{now}"),
-        "eufy_client_dynamic_id": dynamic_id,
-        "content": base64.b64encode(codec.json_bytes(content)).decode(),
-    }
 
 
 def message_answer(dynamic_id: int) -> dict[str, Any]:

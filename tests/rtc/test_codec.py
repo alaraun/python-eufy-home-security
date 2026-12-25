@@ -230,37 +230,9 @@ def test_json_text_refuses_nesting_past_the_bound_and_non_finite_numbers() -> No
     assert codec.json_text(b'{"x": ' + b"[" * 62 + b"]" * 62 + b"}\0")["x"]
 
 
-def test_the_stream_decoder_splits_back_to_back_packets() -> None:
-    first = codec.encode_packet(
-        Header(message_type=2, packet_id=1, serial=SYNTHETIC.station_sn), b"abc", obfuscated=False
-    )
-    second = codec.encode_packet(
-        Header(message_type=4, packet_id=2, serial=SYNTHETIC.station_sn), obfuscated=False
-    )
-    stream = first + second
-    decoder = codec.StreamDecoder()
-    out: list[bytes] = []
-    for i in range(0, len(stream), 7):
-        out += decoder.feed(stream[i : i + 7])
-    assert out == [first, second]
-    assert codec.decode_packet(out[0])[1] == b"abc"
-
-
-@pytest.mark.parametrize(
-    ("data", "message"),
-    [
-        (b"\x08\x00" + bytes(0x27), "tag"),
-        (b"\x03\x00" + bytes(4) + b"\x01\x10" + bytes(0x21), "exceeds"),
-    ],
-)
-def test_the_stream_decoder_refuses_a_stream_out_of_step(data: bytes, message: str) -> None:
-    with pytest.raises(ProtocolError, match=message):
-        codec.StreamDecoder().feed(data)
-
-
-def test_a_body_at_the_limit_is_framed_and_streamed() -> None:
+def test_a_body_at_the_limit_is_framed() -> None:
     packet = codec.encode_packet(GOLDEN[0][0], bytes(codec.MAX_BODY_LEN), obfuscated=False)
-    assert codec.StreamDecoder().feed(packet) == [packet]
+    assert codec.decode_packet(packet)[1] == bytes(codec.MAX_BODY_LEN)
     with pytest.raises(ValueError, match="exceeds"):
         codec.encode_packet(GOLDEN[0][0], bytes(codec.MAX_BODY_LEN + 1))
 

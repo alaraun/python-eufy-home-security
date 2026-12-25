@@ -93,7 +93,9 @@ not stop the others. Then the facts the support needs:
   came (the mode itself is not kept; with encrypted messages it could not open, a missing
   time means unknown, not absent). The station's own heartbeats and answers to the client's
   are only counted (`heartbeats`, `heartbeat_answers`), and so are datagrams the run could not
-  read (`refused`; 0 on a channel that works);
+  read (`refused`; 0 on a channel that works). A station that connects but sends no message
+  within 8 s fails this step: `ended` is then `silent`, `watched` the seconds it was
+  connected and `packets` the datagrams that came from it;
 - how long closing the connection took (the run's time limit can end it there);
 - with `--probe-kinds`, the answer codes of the older channel kinds.
 

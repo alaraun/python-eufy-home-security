@@ -1418,6 +1418,7 @@ def render_rtc_diagnose(stations: Sequence[Mapping[str, Any]]) -> str:
             f"  5 data channel  {_step(channel['outcome'])}, {channel['messages']} messages "
             f"({channel['heartbeats']} heartbeats, {len(channel['frames'])} frames) "
             f"in {channel['watched']:g} s{_guard_mode(channel)}"
+            + (f", ended: {channel['ended']}" if channel.get("ended") else "")
         )
         close = entry.get("close")
         if close is not None and close["status"] not in {"ok", "skipped"}:
