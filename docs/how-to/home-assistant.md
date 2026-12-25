@@ -990,8 +990,8 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   The eufy app takes such a code as success; the library does not for an arm.
   The arm waits for its result up to 20 s (`COMMAND_RESULT_TIMEOUT`), as every command,
   and a busy one (1 to 20, over P2P) is sent once more; after a receipt 0 (or that positive
-  code) the library waits its own 6 s (`COMMAND_TIMEOUT`) for the reply or a report, then
-  reads the mode back. Budget a service call for about 30 s plus the read-back.
+  code) the library waits until 6 s from the send (`COMMAND_TIMEOUT`) for the reply or a
+  report, then reads the mode back. Budget a service call for about 30 s plus the read-back.
 - A mode set to the one already in force sends no report; its result settles it (a
   station that sends no result is read back), so `async_set_guard_mode` still returns
   the applied mode.
