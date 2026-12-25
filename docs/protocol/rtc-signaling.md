@@ -187,15 +187,16 @@ A private call (kind 5, 6) has a uuid `"FF00<kind>"` plus 31 hex digits
 (`private_call_uuid`), a `token` (the station identity sealed with the session key) and
 an `sdp_info`, and travels on a UDP socket of its own **[app]**. `sdp_info` is an
 86-byte little-endian struct (`rtc/sdp.py` `SdpInfo`): 2 reserved, a data-channel flag
-(byte 2, set for kcp_type 2), the crypto type (byte 3, 1), the frame-trailer flag (byte
-4, 1: the device is to end every media frame of the call with a [trailer](#media-plane);
-the client always asks for it, the eufy app on every live call that names a content key),
-a device-config byte, the ICE username (an 8-byte field) and password (24), a content key
+(byte 2, set for kcp_type 2 on a data call; on a live call the app sets it to 1 and the
+client leaves it 0), the crypto type (byte 3, 1), the frame-trailer flag (byte 4, 1: the
+device is to end every media frame of the call with a [trailer](#media-plane); the
+client always asks for it, the eufy app on every live call that names a content key), a
+device-config byte, the ICE username (an 8-byte field) and password (24), a content key
 (20) and IV (20), then the audio and video SSRCs as u32; base64 in the encrypted
 attachment. The device answers kind 5 and kind 6 with an `sdp_info` of the same shape,
-content key 16 bytes and IV 12 **[verified]**. A HomeBase 3's answer to either kind repeats
-the client's own content key, IV, ICE username and password **[verified]**. Which key a
-call uses: [Command encryption](#command-encryption).
+content key 16 bytes and IV 12 **[verified]**. A HomeBase 3's answer to either kind
+repeats the client's own content key, IV, ICE username and password **[verified]**.
+Which key a call uses: [Command encryption](#command-encryption).
 
 ## Client
 
@@ -616,29 +617,30 @@ extended index (the 16-bit sequence number carried on past its wraps, each packe
 one nearest to the highest taken); a duplicate or a packet behind the last one taken is
 dropped (counted as `late`, video packets only), and a packet ahead of a missing one is
 held until the gap fills. The app has a missing packet sent again (RTCP NACK); the
-client does not, so only reordering on the path fills a gap: a gap is given up once the
-first packet held behind it has waited 0.1 s (library choice), or when more than 512
-packets are held (library bound; the app's packet buffer starts at 512), checked as
-packets arrive. A complete keyframe held behind a gap (from a packet that opens an
-access unit, contiguous through the marker bit) gives the gap up at once, as the app
-hands out a complete keyframe; a complete frame of another kind, or a keyframe led by
-another NAL unit, waits. A packet opens an access unit when its first NAL unit (single
-or first of an aggregation) is an SPS or an access unit delimiter in H.264, a VPS or a
-delimiter in H.265. A gap given up drops the packets before it of the frame it cuts, and
-the frame of the packet after the gap when that packet continues a NAL unit (a
-fragment's middle or end: the frame's head is lost); a frame, or the rest of the cut
-one, that goes on from a whole NAL unit is kept, and a keyframe among them is judged as
-below (its parameter sets, its first slice), so a keyframe led by an SEI or a delimiter
-survives a loss before it, an H.264 keyframe that lost only parameter sets gets those
-seen before, and a keyframe whose first slice was lost is not delivered. Every other
-frame is dropped until the next keyframe, as the app's receiver waits for a keyframe
-when a frame's references are lost. An SSRC's first packets (a new call, a sender's new
-SSRC, an SSRC ordered again after it was dropped) are held until the lowest one opens an
-access unit, so a packet that arrives just behind the first one is still taken; when
-none does within 0.1 s (or the 512), or a complete keyframe is held, the order starts at
-the lowest packet, and its frame is dropped as above only when that packet continues a
-NAL unit. A call whose keyframes do not start with an opener (an SEI first, a PPS first)
-so starts at its first keyframe, 0.1 s late. At most 16 SSRCs are ordered; audio is not.
+client does not (it asks for a new keyframe: [Feedback](#feedback-app)), so only
+reordering on the path fills a gap: a gap is given up once the first packet held behind
+it has waited 0.1 s (library choice), or when more than 512 packets are held (library
+bound; the app's packet buffer starts at 512), checked as packets arrive. A complete
+keyframe held behind a gap (from a packet that opens an access unit, contiguous through
+the marker bit) gives the gap up at once, as the app hands out a complete keyframe; a
+complete frame of another kind, or a keyframe led by another NAL unit, waits. A packet
+opens an access unit when its first NAL unit (single or first of an aggregation) is an
+SPS or an access unit delimiter in H.264, a VPS or a delimiter in H.265. A gap given up
+drops the packets before it of the frame it cuts, and the frame of the packet after the
+gap when that packet continues a NAL unit (a fragment's middle or end: the frame's head
+is lost); a frame, or the rest of the cut one, that goes on from a whole NAL unit is
+kept, and a keyframe among them is judged as below (its parameter sets, its first
+slice), so a keyframe led by an SEI or a delimiter survives a loss before it, an H.264
+keyframe that lost only parameter sets gets those seen before, and a keyframe whose
+first slice was lost is not delivered. Every other frame is dropped until the next
+keyframe, as the app's receiver waits for a keyframe when a frame's references are lost.
+An SSRC's first packets (a new call, a sender's new SSRC, an SSRC ordered again after it
+was dropped) are held until the lowest one opens an access unit, so a packet that
+arrives just behind the first one is still taken; when none does within 0.1 s (or the
+512), or a complete keyframe is held, the order starts at the lowest packet, and its
+frame is dropped as above only when that packet continues a NAL unit. A call whose
+keyframes do not start with an opener (an SEI first, a PPS first) so starts at its first
+keyframe, 0.1 s late. At most 16 SSRCs are ordered; audio is not.
 
 A packet more than 3000 numbers ahead of the highest one taken, or more than 256 behind the
 next one due, does not move the order by itself (library rule, after RFC 3550 appendix
@@ -781,31 +783,69 @@ INFO line naming the station and the camera's channel, and `Station.stats().rtc_
 holds the newest call's counts with its camera's channel, one whose live open failed after
 its connection came up included (library rules).
 
-**The live call** (`rtc/media_call.py` `open_media_call`) **[app]**: a kind-6 CALL on the
-station's logged-in signaling client (with the [server failover](#server-failover)), its
-channel the camera's, with a fresh `sdp_info` (data-channel flag clear); the device's
-answer gives its ICE credentials. The key and IV of the in-frame layer are those of the
-client's own `sdp_info`, a non-empty `crypto_key` / `crypto_iv` of the answer over them,
-each on its own, checked before ICE gathers (a key or IV the in-frame layer cannot take
-raises `ProtocolError` with no candidate sent). The call takes its key with the answer, as
-the eufy app does **[app]**: a device INFO changes neither, also one that carries `sdp`,
-`crypto_key` or `crypto_iv` (one DEBUG line per 5 minutes per station names those fields).
-ICE runs as the controlled side, candidates going both ways as INFO `{"candidate": ...}`
-(at most 16 of the device's taken; each of the client's sent once, its relay candidate only
-when no direct path answers: [Direct or relayed](#direct-or-relayed)), within 20 s or
-`DeviceTimeoutError`. A refusal, an
-answer that does not decode or ICE that does not connect hangs the call up and closes the
+### Feedback **[app]**
+
+The client sends RTCP feedback on the video of a live call (`rtc/media_feedback.py`
+`MediaFeedback`) from the connection until the live view closes, fails or loses its
+connection. Each time it is one compound packet with sender SSRC 1 (the app's for a client
+that sends no video), plain as every packet of the call, so there is no SRTCP index:
+
+| part | type | content |
+|---|---|---|
+| receiver report | 201 | a block per video SSRC heard in the last 8 s: fraction and total lost, highest sequence number, jitter (90 kHz), the middle 32 bits of the last sender report's NTP time and its age in 1/65536 s (both 0 without one); no block before the first video packet |
+| picture loss indication | 206, format 1 | only when a keyframe is asked for: the SSRC of the video |
+| extended report | 207 | one receiver reference time block (type 4): the client's NTP time |
+
+- **Reports** go out 0.5 s after the connection, then after a random 0.5 to 1.5 s each; a
+  keyframe request carries a report, and the next one is counted from it.
+- **A keyframe is asked for** when the picture cannot go on without one: at once when a
+  keyframe comes without its parameter sets, does not open or a frame is refused for its
+  trailer, and when lost packets are given up; again every 200 ms while the receiver waits for
+  a keyframe (from the call's start on), and after 3 s without a frame while it does not. Two
+  requests are at least 200 ms apart, and the timers ask only while video packets came in the
+  last 5 s and no packet of a keyframe in the last 200 ms.
+- **Differences from the app**: it asks for lost packets again first (NACK) and for a keyframe
+  when the picture still stands; the client sends no NACK, so it asks as soon as it gives the
+  packets up. After a keyframe that does not open the app waits for its 200 ms timer. The
+  packets of the forward error correction and the stream heartbeat are left out of the report
+  (library choice). The full intra request (FIR), which the SDP names, is not sent by either.
+
+Which of it a station acts on is not known, and none is verified on hardware. The counts are
+`keyframes_requested`, `reports_sent` and `sender_reports` in
+`Station.stats().rtc_live_call`.
+
+### The live call
+
+`rtc/media_call.py` `open_media_call` **[app]**: a kind-6 CALL on the station's
+logged-in signaling client (with the [server failover](#server-failover)), its channel 0
+whatever the camera (as every CALL's, in the call and in its `account` hash: only the
+live open names the camera), with a fresh `sdp_info` (data-channel flag 0, which a
+HomeBase 3 answers **[verified]**; the app sends 1, whose effect is not known); the
+device's answer gives its ICE credentials. The key and IV of the in-frame layer are
+those of the client's own `sdp_info`, a non-empty `crypto_key` / `crypto_iv` of the
+answer over them, each on its own, checked before ICE gathers (a key or IV the in-frame
+layer cannot take raises `ProtocolError` with no candidate sent). The call takes its key
+with the answer, as the eufy app does **[app]**: a device INFO changes neither, also one
+that carries `sdp`, `crypto_key` or `crypto_iv` (one DEBUG line per 5 minutes per
+station names those fields). ICE runs as the controlled side, candidates going both ways
+as INFO `{"candidate": ...}` (at most 16 of the device's taken; each of the client's
+sent again until the station's 200 with its packet counter, first after 500 ms, then 50 ms later
+each time, at most 18 times: the app repeats for 17 s from the CALL on; a new one starts
+the times over here; its relay candidate only when no direct path answers: [Direct or
+relayed](#direct-or-relayed)), within 20 s or `DeviceTimeoutError`. A refusal, an answer
+that does not decode or ICE that does not connect hangs the call up and closes the
 connection before the error is raised. `MediaCall.stream` is the live view
-(`rtc/live_stream.py` `RtcLiveStream`), with the surface of a P2P live stream: iterate it
-for `MediaFrame`s from the first keyframe on; RTCP packets go to the caller's command
-channel; `aclose` (or leaving `async with`) runs the caller's live stop, then hangs the
-call up and closes the connection, once, a failed stop logged rather than raised. It
-raises `DeviceTimeoutError` when no media (a packet of payload type 97, 99, 111, 125, 45
-or 47; the stream heartbeat is none) arrives within 20 s, `ProtocolError` when media
-arrives but no keyframe decodes in that time, `CommunicationError` when the connection is
-lost or the device hangs up (after the frames already queued), and ends after 10 s without
-a frame; a reader that lets 250 frames pile up loses video to the next keyframe. Users
-report a picture behind a HomeBase 3 ([Open](#open)).
+(`rtc/live_stream.py` `RtcLiveStream`), with the surface of a P2P live stream: iterate
+it for `MediaFrame`s from the first keyframe on; RTCP packets go to the caller's command
+channel and the [feedback](#feedback-app); `aclose` (or leaving `async with`) runs the
+caller's live stop, then hangs the call up and closes the connection, once, a failed
+stop logged rather than raised. It raises `DeviceTimeoutError` when no media (a packet
+of payload type 97, 99, 111, 125, 45 or 47; the stream heartbeat is none) arrives within
+20 s of the successful open, `ProtocolError` when media arrives but no keyframe decodes in
+that time, `CommunicationError` when the connection is lost or the device hangs up (after the
+frames already queued), and ends after 10 s without a frame; a reader that lets 250
+frames pile up loses video to the next keyframe. Users report a picture behind a
+HomeBase 3 ([Open](#open)).
 
 ## Live view **[app]**
 
@@ -899,28 +939,41 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   audio SSRC, raw over the call's ICE. The device acknowledges the DATA frame and answers
   with a DATA frame of its own: an XZYH frame of the command's type whose body starts with
   the `int32le` result (an empty body 0), read in clear whatever its header says, as the
-  eufy app reads it. Only that answer completes the command: no answer within 15 s (the
-  handler's open timeout) raises `DeviceTimeoutError`, a non-zero result the typed command
-  error (`CommandRejectedError`), and the call ends without a stop. A HomeBase 3
+  eufy app reads it. Only that answer completes a command; a live open on the live call has
+  two more rules, below. An answer names no send, so one that comes within 10 s of a send
+  nobody waits for any more counts as that send's, not as a later command's. A HomeBase 3
   acknowledges the DATA and answers a live open as DATA **[verified]**; opens that
   succeed are reported by users, who see the picture.
-- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the P2P
-  `MediaStream` is). Closing it sends the stop on its call while the connection is still
-  read, waits at most 5 s for its answer (a library bound), then ends the call (no HANGUP:
-  a private call). A stop on the data call goes only on a data call still up: when it
-  ended, no stop is sent (DEBUG
-  `RTC live stop on channel <n> not sent: the data call is not up`). That is a library
-  bound: the close never places a data call, so it stays within the stop's 5 s, and the
-  station then ends the camera's stream only when it drops the ended live call. The
-  in-frame layer is on for a T8030, T8025, T8223 or T8224 station whatever the firmware,
-  as the app's player decides it.
+- **Success and second send** (an open on the live call) **[app]**: the open succeeds on the
+  answer 0 or on the call's first picture, whichever comes first; with a picture the answer
+  no longer counts, a refusal included. The app looks for either once a second, ten times;
+  with neither it waits 1 s and sends the same open again (the same message id; a 1700 open
+  takes the next stream number) while the view is wanted and less than 20 s passed since the
+  request. So does the library, at 11 s, with the 20 s counted from the first send and as the
+  bound of the whole open (library choice: the app counts them from before the call connects
+  and looks for an answer to the second send for its full 10 s). Then `DeviceTimeoutError`; a
+  refusal raises the typed command error (`CommandRejectedError`) at once, a lost connection
+  `CommunicationError`; the call ends without a stop. Frames that arrive before the open is
+  settled are kept for the reader. An open on the data call succeeds on its answer only,
+  within 15 s (the handler's open timeout), and is sent once.
+- **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
+  P2P `MediaStream` is). Closing it sends the stop on its call while the connection is
+  still read, waits at most 5 s for its answer (a library bound), then ends the call (no
+  HANGUP: a private call). A stop on the data call goes only on a data call still up:
+  when it ended, no stop is sent (DEBUG `RTC live stop on channel <n> not sent: the data
+  call is not up`). That is a library bound: the close never places a data call, so it
+  stays within the stop's 5 s, and the station then ends the camera's stream only when
+  it drops the ended live call. The in-frame layer is on for a T8030, T8025, T8223 or
+  T8224 station whatever the firmware, as the app's player decides it. The app's rule
+  for the rest **[app]**: a T9000 from firmware 4.1.0.0, a T8N00 1.0.8.9-1.1.9.9 and
+  from 1.2.0.9, a T8172 from 1.0.2.1, any other station always. The library reads those
+  as clear: it opens no live view behind them.
 
-Not established: the CALL's channel for a camera behind a station (the camera's channel is
-sent), the station message id's first value after an app start, whether a station other
-than those four seals the frames on its firmware, and whether a T8025 wants the 1700 open
-on a second private data call (the app has a second-channel write for a 1700 open on the
-data channel; the library sends it on the one data call). `wait`, `preset` and the media
-key of `async_open_live` do not apply to a live call (`preset` raises `UnsupportedError`).
+Not established: the station message id's first value after an app start, and whether a T8025
+wants the 1700 open on a second private data call (the app has a second-channel write for a
+1700 open on the data channel; the library sends it on the one data call). `wait`, `preset`
+and the media key of `async_open_live` do not apply to a live call (`preset` raises
+`UnsupportedError`).
 A live image (`ImageSource.LIVE`) comes from the live call. With a live view open on that
 camera, it is the next keyframe of the newest such view, as the app takes its snapshot
 from the open live player (no second call; the view runs on). Without one, the library
@@ -935,7 +988,7 @@ its own call). The library bounds the image (`DeviceTimeoutError` past each boun
 own call gets `RTC_IMAGE_CALL_TIMEOUT` (270 s) from its start to its keyframe, above the
 sum of its steps' bounds (a slow but working sign-in of 52 s or the re-login after a 480
 of at most 18 s, the station's data call and the live call at 60 s answer, 5 s candidate
-gather and 20 s ICE each, the 15 s open, the 20 s first frame and the fresh-keyframe
+gather and 20 s ICE each, the 20 s open, the 20 s first frame and the fresh-keyframe
 window), and cuts what has no short bound of its own (the owner id's cloud read, the LOGIN
 retries, another open's sign-in or data call, a second data call the open places when the
 first one ended before it); its live stop follows (5 s at most). The whole image gets
@@ -987,9 +1040,12 @@ key usable across a key change, so the client tries the current key, then the pr
 
 ## Command channel
 
-Commands travel in RTCP APP packets with name `AZWC` and subtype 0, sent raw over ICE
-(plain RTCP, as every packet of a live call: [No SRTP](#media-plane)) with the client's
-audio SSRC. Inside each packet is a frame of a small reliable protocol
+Commands travel in RTCP APP packets. The client sends name `AZWC`, subtype 0, which a
+HomeBase 3 acknowledges **[verified]** and which is the name the eufy app takes from a
+station; the app's own packets carry the name `ANKE`, subtype 30 **[app]**, which a
+HomeBase 3 acknowledges too **[verified]**. They are
+sent raw over ICE (plain RTCP, as every packet of a live call: [No SRTP](#media-plane))
+with the client's audio SSRC. Inside each packet is a frame of a small reliable protocol
 (`rtc/rtcp_channel.py`), all fields little-endian:
 
 | offset | size | field |
@@ -1001,14 +1057,16 @@ audio SSRC. Inside each packet is a frame of a small reliable protocol
 | 16 | 4 | checksum: byte sum of bytes 0-15 and the body (not checked for 8 and 9) |
 | 20 | n | body |
 
-A DATA frame is acknowledged with an ACK of its sequence number and delivered once
-(the last 1000 sequence numbers are remembered); an unacknowledged DATA is sent again
-after 100, 200 and 500 ms, five resends at most; an MTU request is answered with an MTU
-response; a heartbeat (sequence 0) goes out every second **[app]**. A HomeBase 3
-acknowledges the client's DATA and sends its own replies as DATA **[verified]**. The
-client keeps at most 256 unread DATA bodies (a newer one is dropped unacknowledged, so
-the device sends it again) and runs at most 64 tasks for resends and answers (an inbound
-frame that needs another is dropped).
+A DATA frame is acknowledged with an ACK of its sequence number and delivered once (the
+last 1000 sequence numbers are remembered); an unacknowledged DATA is sent again after
+100, 200 and 500 ms, five resends at most; an MTU request is answered with an MTU
+response of 34 bytes whatever its own size (its sequence number, a zero checksum and the
+first 14 bytes of its body; no station has been seen sending one); a heartbeat (sequence
+0) goes out at once and then every second **[app]**. A HomeBase 3 acknowledges the
+client's DATA and sends its own replies as DATA **[verified]**. The client keeps at most
+256 unread DATA bodies (a newer one is dropped unacknowledged, so the device sends it
+again) and runs at most 64 tasks for resends and answers (an inbound frame that needs
+another is dropped).
 
 ## Data channel
 
@@ -1204,10 +1262,16 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   time maps to the video's; no audio packet of a T8215 failed to open under the call's key
   (reported); none is delivered;
 - rebuilding lost video packets from the forward error correction;
+- the feedback on a live call the eufy app sends and the client does not: NACK (a lost packet
+  asked for again), the bandwidth estimates (REMB, transport-wide congestion control), and
+  receiver reports on the audio; whether a station acts on the feedback the client sends
+  ([Feedback](#feedback-app)) is not known;
 - which form of the frame trailer (with a time, or the channel alone) a device sends; frames
   open with it taken off by the eufy app's rule (reported);
-- which channel number the kind-6 CALL names for a camera behind a station, and whether
-  it carries a `boot_action`;
+- whether the kind-6 CALL carries a `boot_action`;
+- on a live call: whether a station other than a HomeBase 3 takes command packets of only one
+  of the two names (a HomeBase 3 acknowledges both), and what the data-channel flag of the
+  client's `sdp_info` changes;
 - the station link against hardware: a write and an event over the data channel, which
   stations send their frames clear, the acknowledgements of stations other than a HomeBase 3;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
@@ -1217,7 +1281,5 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   station's to either kind, repeats the client's key and IV;
 - the session against a station the eufy app reaches only over WebRTC (a working data channel
   is confirmed with a HomeBase 3 only);
-- which channel number the app's kind-5 CALL names (the client sends 0, as the probe
-  runs did);
 - server failover against hardware, and the app's server-cache terms of the server score
   (see [Server failover](#server-failover)).

@@ -942,6 +942,8 @@ class SignalingClient:
         for call in self._calls:
             if body.uuid and call.uuid == body.uuid:
                 return call
+        if body.uuid:  # of a call that ended
+            return None
         live = [c for c in self._calls if not c.ended and c.channel == body.channel]
         return live[-1] if live else None
 
@@ -980,20 +982,23 @@ class SignalingClient:
         if kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
             call.end()
 
-    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None:
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> int:
         """INFO on ``call``: a candidate or an acknowledgement; the device's request id
-        is added when its 200 carried one."""
+        is added when its 200 carried one. Returns its packet counter, which the 200 to it
+        repeats."""
         if self._contact_id is None:
             raise SignalingError("RTC signaling is not logged in")
         now = int(self._clock())
         value = info_payload(call.device_request_id, payload)
+        header = self._header(
+            MessageType.INFO, packet_id=now, encrypted=True, body_type=BodyType.CALL, sub_id=1
+        )
         self._send(
-            self._header(
-                MessageType.INFO, packet_id=now, encrypted=True, body_type=BodyType.CALL, sub_id=1
-            ),
+            header,
             self._call_body(call, now, value),
             endpoint=self._private.get(call.uuid) if call.private else None,
         )
+        return header.counter
 
     def hangup(self, call: Call) -> None:
         """End ``call`` (once). A private call (:data:`~.codec.PRIVATE_CALL_KINDS`) ends

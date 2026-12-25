@@ -21,7 +21,7 @@ from eufy_home_security.devices import webrtc
 from eufy_home_security.devices.conditions import Condition
 from eufy_home_security.devices.live_open import LiveRoute
 from eufy_home_security.devices.live_view import LensView
-from eufy_home_security.devices.recipes import LIVE_OPEN_TIMEOUT, ConnectType
+from eufy_home_security.devices.recipes import ConnectType
 from eufy_home_security.devices.rtc_routes import RtcCommandRoute
 from eufy_home_security.devices.support import Support
 from eufy_home_security.exceptions import (
@@ -46,6 +46,7 @@ from eufy_home_security.rtc.ice import AIOICE_GATHER_TIMEOUT
 from eufy_home_security.rtc.live_call import STOP_TIMEOUT, RtcLiveOpener
 from eufy_home_security.rtc.live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from eufy_home_security.rtc.media_call import open_media_call
+from eufy_home_security.rtc.media_command import OPEN_TIMEOUT
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import ICE_TIMEOUT
 from eufy_home_security.rtc.signaling import login_retry_delays
@@ -204,7 +205,7 @@ async def test_the_stations_stats_carry_the_last_live_calls_receive_counts(
     assert record is not None
     assert record["channel"] == DOORBELL.channel
     assert record["frames"] >= 3
-    assert record["groups"]["pt99 ssrc#1"]["nal_headers"] > 0
+    assert record["groups"]["pt99 ssrc#2"]["nal_headers"] > 0
     text = json.dumps(record)
     secrets = (SYNTHETIC.station_sn, DOORBELL.device_sn, SYNTHETIC.did, SYNTHETIC.account_id)
     assert server.call_info is not None
@@ -857,7 +858,7 @@ def call_steps() -> tuple[float, float]:
     sign_in = DISCOVER_ATTEMPTS * DISCOVER_TIMEOUT + 2 * first_login_wait
     data_call = session_mod.ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT
     live_call = ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT
-    opened = max(sign_in, 2 * RELOGIN_WAIT) + data_call + live_call + LIVE_OPEN_TIMEOUT
+    opened = max(sign_in, 2 * RELOGIN_WAIT) + data_call + live_call + OPEN_TIMEOUT
     return opened, FIRST_FRAME_TIMEOUT + station_mod.FRESH_KEYFRAME_WINDOW
 
 

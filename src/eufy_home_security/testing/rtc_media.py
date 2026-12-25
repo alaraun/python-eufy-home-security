@@ -276,6 +276,31 @@ class FakeRtcMediaSender:
         ]
 
 
+SENDER_REPORT_NTP: Final = 0xE9000001_40000000
+"""The NTP time every sender report of the fake names."""
+
+
+def sender_report(rtp_time: int, packets: int, octets: int, *, ssrc: int = VIDEO_SSRC) -> bytes:
+    """An RTCP sender report without report blocks (RFC 3550 section 6.4.1)."""
+    counts = (rtp_time & 0xFFFFFFFF, packets & 0xFFFFFFFF, octets & 0xFFFFFFFF)
+    return struct.pack("!BBHIQIII", 0x80, 200, 6, ssrc, SENDER_REPORT_NTP, *counts)
+
+
+def rtcp_packets(datagram: bytes) -> list[tuple[int, int, bytes]]:
+    """The packets of a compound RTCP datagram: type, count or format, and the bytes after the
+    4-byte header. Raises :class:`ValueError` for one that does not parse to its last byte."""
+    out = []
+    at = 0
+    while at < len(datagram):
+        first, kind, words = struct.unpack_from("!BBH", datagram, at)
+        end = at + 4 + 4 * words
+        if first & 0xE0 != 0x80 or end > len(datagram):
+            raise ValueError("not a compound RTCP datagram")
+        out.append((kind, first & 0x1F, datagram[at + 4 : end]))
+        at = end
+    return out
+
+
 #: Frames between two keyframes of the fake's video.
 KEYFRAME_EVERY: Final = 10
 #: The RTP clock step of one frame (90 kHz, 30 fps).
@@ -329,8 +354,21 @@ class FakeLiveDevice:
     """The same for the in-frame IV (:data:`MEDIA_IV`)."""
     open_code: int = 0
     answer_open: bool = True
+    unanswered_opens: int = 0
+    """Live opens, from the first on, that get the transport's acknowledgement only: no answer
+    and no video."""
+    video: bool = True
+    """Whether an open starts the video."""
     answer_stop: bool = True
     frame_interval: float = 0.02
+    keyframe_every: int = KEYFRAME_EVERY
+    """Frames between two keyframes; 0: only the first frame and one per request."""
+    lose: Callable[[int, int], bool] | None = None
+    """Whether packet n of frame m (both from 0) gets lost on the way."""
+    heartbeat_interval: float = 0.3
+    """Seconds between two stream heartbeats, sent from the connection on (0: none)."""
+    sender_report_interval: float = 0.5
+    """Seconds between two sender reports on the video, from its start on (0: none)."""
     routes: dict[int, RtcCommandRoute] | None = None
     sealed: bool = True
     trailer: bool = True
@@ -345,6 +383,12 @@ class FakeLiveDevice:
     """Every command taken: (the call it came on, its live command id)."""
     refused: list[str] = field(default_factory=list)
     frames_sent: int = 0
+    keyframes_sent: int = 0
+    rtcp: list[bytes] = field(default_factory=list)
+    """Every compound RTCP packet of the client but its commands, as received."""
+    keyframe_requests: list[tuple[int, int]] = field(default_factory=list)
+    """Every picture loss indication: (sender SSRC, media SSRC). One for the video's SSRC
+    makes the next frame a keyframe."""
     data_calls: int = 0
     """Data calls attached."""
     heartbeats: int = 0
@@ -359,6 +403,7 @@ class FakeLiveDevice:
         self._tasks: set[asyncio.Task[None]] = set()
         self._video: asyncio.Task[None] | None = None
         self._trailer_asked = True
+        self._keyframe_asked = False
 
     def _key_of(self, call: _DeviceCall) -> bytes:
         named = MEDIA_KEY if call.client is None else call.client.content_key.encode()
@@ -383,6 +428,8 @@ class FakeLiveDevice:
         self._live = _DeviceCall(RtcCommandRoute.LIVE_CALL, client, ice, channel.send_data)
         self._spawn(self._read(ice, channel))
         self._spawn(self._commands(channel, self._live))
+        if self.heartbeat_interval > 0:
+            self._spawn(self._heartbeats(ice))
 
     def attach_data(
         self, ice: Any, client: SdpInfo | None = None, *, prefixed: bool = False
@@ -422,6 +469,21 @@ class FakeLiveDevice:
         for channel in self._channels:
             await channel.close()
 
+    async def _heartbeats(self, ice: Any) -> None:
+        with contextlib.suppress(CommunicationError):
+            while True:
+                await ice.send(STREAM_HEARTBEAT)
+                await asyncio.sleep(self.heartbeat_interval)
+
+    def _take_feedback(self, datagram: bytes) -> None:
+        """Take a compound RTCP packet that begins with a receiver report (RFC 3550 6.1)."""
+        self.rtcp.append(datagram)
+        for kind, count, body in rtcp_packets(datagram):
+            if (kind, count) == (206, 1):
+                sender, media = struct.unpack("!II", body)
+                self.keyframe_requests.append((sender, media))
+                self._keyframe_asked |= media == VIDEO_SSRC
+
     async def _read(self, ice: Any, channel: RtcpChannel) -> None:
         with contextlib.suppress(CommunicationError):
             while True:
@@ -431,6 +493,7 @@ class FakeLiveDevice:
                 try:
                     app = RtcpApp.parse(datagram)
                 except ProtocolError:
+                    self._take_feedback(datagram)
                     continue
                 if app.name == APP_NAME and app.subtype == APP_SUBTYPE:
                     channel.feed(app.data)
@@ -504,9 +567,12 @@ class FakeLiveDevice:
             self.taken.append((route, sub))
         if sub in (START_LIVE, START_SINGLE):
             self.opened.set()
+            if self.unanswered_opens > 0:
+                self.unanswered_opens -= 1
+                return
             if self.answer_open:
                 self._answer(frame.type, channel, self.open_code, call)
-            if self.open_code == 0 and self._video is None:
+            if self.open_code == 0 and self.video and self._video is None:
                 self._video = self._spawn(self._stream(self._frame_channel(frame.type, channel)))
         elif sub == STOP_LIVE:
             if self._video is not None:
@@ -553,20 +619,30 @@ class FakeLiveDevice:
             return
         sender = self._sender(live, frame_channel)
         number = 0
+        packets = octets = 0
+        report_at = asyncio.get_running_loop().time() + self.sender_report_interval
         with contextlib.suppress(CommunicationError):
             while True:
                 if (newest := self._live) is not None and newest is not live:
                     live = newest  # a newer live call: its key, a new sequence
                     sender = self._sender(live, frame_channel)
-                nals = (
-                    keyframe(self.codec, seed=number)
-                    if number % KEYFRAME_EVERY == 0
-                    else delta_frame(self.codec, seed=number)
-                )
+                every = self.keyframe_every
+                key = number % every == 0 if every else number == 0
+                key = key or self._keyframe_asked
+                self._keyframe_asked = False
+                self.keyframes_sent += key
+                make = keyframe if key else delta_frame
+                nals = make(self.codec, seed=number)
                 unit = sender.access_unit(nals, number * FRAME_TICKS)
                 fec = sender.fec_packet(len(unit), number * FRAME_TICKS)
-                for datagram in [*unit, fec]:
-                    await live.ice.send(datagram)
+                for place, datagram in enumerate([*unit, fec]):
+                    packets, octets = packets + 1, octets + len(datagram) - 12
+                    if self.lose is None or not self.lose(number, place):
+                        await live.ice.send(datagram)
+                now = asyncio.get_running_loop().time()
+                if self.sender_report_interval > 0 and now >= report_at:
+                    report_at = now + self.sender_report_interval
+                    await live.ice.send(sender_report(number * FRAME_TICKS, packets, octets))
                 number += 1
                 self.frames_sent = number
                 await asyncio.sleep(self.frame_interval)

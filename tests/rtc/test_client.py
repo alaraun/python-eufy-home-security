@@ -1296,6 +1296,22 @@ async def test_a_call_that_ends_while_tcp_connects_is_not_sent_there(
     assert client._tasks == set()
 
 
+@pytest.mark.parametrize(("named", "ends"), [(True, False), (False, True)])
+async def test_a_hang_up_of_an_unknown_call_does_not_end_the_open_one(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], named: bool, ends: bool
+) -> None:
+    """Every call names channel 0: only a packet without a uuid goes by its channel."""
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV_MEDIA, sdp_info=INFO)
+    await call.wait_answer(3)
+    header = dataclasses.replace(
+        fake.placed_calls()[-1].header, message_type=MessageType.HANGUP, encrypted=False
+    )
+    body = CallBody(0, "f" * codec.UUID_LEN if named else "", CONTACT)
+    client._call_packet(client._private[call.uuid], header, body)
+    assert call.ended is ends
+
+
 async def test_a_late_answer_to_an_abandoned_call_does_not_answer_the_next(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:

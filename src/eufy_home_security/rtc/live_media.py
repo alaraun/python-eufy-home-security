@@ -2,7 +2,7 @@
 
 :class:`RtcMediaReceiver` takes the datagrams of one live call's ICE connection and returns
 :class:`~..p2p.media.MediaFrame` video frames, the type
-:class:`~..p2p.session.media_stream.MediaStream` yields: RTCP ignored, the station's stream
+:class:`~..p2p.session.media_stream.MediaStream` yields: RTCP counted only, the station's stream
 heartbeat (payload type 44 with the marker bit masked, as the eufy app takes it) counted and
 skipped, every other packet read as plain RTP. The eufy app's player does so on every live
 call: the SDP names an SRTP key, but the player neither decrypts a packet nor checks a tag,
@@ -168,6 +168,12 @@ class ReceiverStats(ReorderStats):
     """Whether the call's media is read as sealed by the in-frame encryption."""
     frames: int = 0
     rtcp: int = 0
+    sender_reports: int = 0
+    """The device's RTCP sender reports."""
+    reports_sent: int = 0
+    """The client's RTCP reports (:mod:`.media_feedback`)."""
+    keyframes_requested: int = 0
+    """Those of them that asked for a keyframe."""
     heartbeats: int = 0
     """The station's stream heartbeats (:attr:`~.media.PayloadType.STREAM_HEARTBEAT`)."""
     media_packets: int = 0
@@ -434,6 +440,11 @@ class RtcMediaReceiver:
         self._depacketizers = {codec: kind() for codec, kind in _FORMATS.items()}
         self._h264_sets = _H264Sets()
         self._waiting = True
+        self.breaks = 0
+        """Times the picture could not go on without a new keyframe: packets lost, a frame
+        refused for its trailer, a keyframe dropped."""
+        self.on_video: Callable[[RtpPacket, bool], None] | None = None
+        """Gets every video packet as it arrives, and whether it carries part of a keyframe."""
         self._last_ts: int | None = None
         self._elapsed = 0
         self.stats = ReceiverStats(sealed=cipher is not None, trailer_channel=trailer_channel)
@@ -442,6 +453,16 @@ class RtcMediaReceiver:
         self._ssrcs: dict[int, int] = {}
         """The SSRCs seen, each with its place in arrival order (from 1)."""
         self._groups: dict[tuple[int, int], PacketGroup] = {}
+
+    @property
+    def waiting(self) -> bool:
+        """Whether every frame is dropped until the next keyframe."""
+        return self._waiting
+
+    def _break(self) -> None:
+        """Wait for the next keyframe: the picture cannot go on without it."""
+        self._waiting = True
+        self.breaks += 1
 
     def feed(self, datagram: bytes) -> list[MediaFrame]:
         """Take one datagram; returns the frames it completes."""
@@ -476,6 +497,8 @@ class RtcMediaReceiver:
             group.nal_headers += 1
             for kind in map(str, _FORMATS[codec].begun_types(packet.payload)):
                 group.nal_types[kind] = group.nal_types.get(kind, 0) + 1
+        if self.on_video is not None:
+            self.on_video(packet, _VIDEO_FRAMES.keyframe(packet))
         frames: list[MediaFrame] = []
         for ordered, after_loss in self._ordered(packet):
             frames += self._video(ordered, after_loss=after_loss)
@@ -553,7 +576,7 @@ class RtcMediaReceiver:
         cut = depacketizer.cut_frames
         if after_loss:
             depacketizer.lose()
-            self._waiting = True
+            self._break()
             self._log("lost", "RTC video packets lost: waiting for the next keyframe")
         opened = self._opened(codec, packet)
         units = [] if opened is None else depacketizer.push(opened)
@@ -638,7 +661,7 @@ class RtcMediaReceiver:
             self._lose_keyframe("without its parameter sets")
             return None
         if stripped is None:
-            self._waiting = True
+            self._break()
             self._mismatch("video frame", unit.data)
             if unit.keyframe:
                 self._measure_tag(codec, unit.data)
@@ -693,7 +716,7 @@ class RtcMediaReceiver:
 
     def _lose_keyframe(self, why: str) -> None:
         """Wait for the next keyframe after a lost one."""
-        self._waiting = True
+        self._break()
         self._log("keyframe", "RTC keyframe dropped: %s", why)
 
     def _clock(self, timestamp: int, *, restart: bool) -> int:

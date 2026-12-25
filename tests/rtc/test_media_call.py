@@ -6,6 +6,7 @@ import asyncio
 import base64
 import dataclasses
 import importlib.util
+import itertools
 import logging
 from collections.abc import Mapping
 from typing import Any, cast
@@ -21,12 +22,19 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.rtc import ice as ice_mod
+from eufy_home_security.rtc import media_call as media_call_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call, CallEvent
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
 from eufy_home_security.rtc.failover import CallFailover
 from eufy_home_security.rtc.ice import IceTransport, candidate_type, require_aioice
-from eufy_home_security.rtc.media_call import MediaCall, open_media_call
+from eufy_home_security.rtc.media_call import (
+    MEDIA_CANDIDATE_RESENDS,
+    MediaCall,
+    MediaCandidates,
+    media_candidate_delay,
+    open_media_call,
+)
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import MAX_DEVICE_CANDIDATES
 from eufy_home_security.rtc.signaling import CallEventKind
@@ -86,8 +94,9 @@ class StubSignaling:
         self.call_obj = call
         return call
 
-    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None:
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> int:
         self.infos.append(payload)
+        return len(self.infos)
 
     def hangup(self, call: Call) -> None:
         call.end()
@@ -186,7 +195,7 @@ async def test_a_live_call_streams_and_its_stop_hangs_up() -> None:
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
         kind, channel, info = signaling.placed[0]
-        assert (kind, channel) == (CallKind.PRIV_MEDIA, 3)
+        assert (kind, channel, call.channel) == (CallKind.PRIV_MEDIA, 0, CHANNEL)
         assert info is not None
         assert (info.content_key, info.content_iv, info.data_channel) == (KEY, IV, False)
         assert client.credentials == (info.ice_ufrag, info.ice_pwd)
@@ -307,6 +316,124 @@ async def test_an_ice_connection_without_the_hold_sends_each_candidate_once_at_o
     assert signaling.infos == [{"candidate": line} for line in client.lines]
 
 
+def response(counter: int, code: int = 200, repeats: Mapping[str, Any] | None = None) -> CallEvent:
+    """The station's answer to the client's INFO of packet ``counter``; a HomeBase 3's
+    carries nothing, another may repeat the INFO."""
+    bare = event(CallEventKind.INFO, repeats or {}, code)
+    header = dataclasses.replace(bare.header, is_response=True, counter=counter)
+    return dataclasses.replace(bare, header=header)
+
+
+def test_a_live_calls_candidate_goes_out_again_after_500_ms_then_50_ms_later_each_time() -> None:
+    assert [media_candidate_delay(n) for n in (1, 2, 3, 11)] == [0.5, 0.55, 0.6, 1.0]
+    sent_at = list(itertools.accumulate(media_candidate_delay(n) for n in range(1, 20)))
+    assert sent_at[MEDIA_CANDIDATE_RESENDS - 1] < 18 <= sent_at[MEDIA_CANDIDATE_RESENDS]
+
+
+async def test_an_unanswered_candidate_is_given_up_after_its_re_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(media_call_mod, "media_candidate_delay", lambda count: 0.001)
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    client.lines = ["candidate:a"]
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        await asyncio.sleep(0.2)
+        assert signaling.infos == [{"candidate": "candidate:a"}] * (1 + MEDIA_CANDIDATE_RESENDS)
+        await call.close()
+
+
+async def test_each_candidate_is_sent_again_until_the_stations_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 200 to no INFO of the client, or another code, acknowledges nothing; one to any
+    copy acknowledges its candidate."""
+    waits: list[int] = []
+
+    def delay(count: int) -> float:
+        waits.append(count)
+        return 0.05
+
+    monkeypatch.setattr(media_call_mod, "media_candidate_delay", delay)
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    client.lines = ["candidate:a", "candidate:b"]
+    a, b = ({"candidate": line} for line in client.lines)
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        own = signaling.call_obj
+        assert own is not None
+        while len(signaling.infos) < 6:
+            await asyncio.sleep(0.01)
+        assert signaling.infos[:6] == [a, b] * 3
+        own.push(response(3))  # the second copy of a
+        own.push(response(200))
+        own.push(response(2, code=404))
+        await asyncio.sleep(0.02)
+        sent = len(signaling.infos)
+        while len(signaling.infos) < sent + 2:
+            await asyncio.sleep(0.01)
+        assert signaling.infos[sent : sent + 2] == [b, b]
+        own.push(response(2))
+        await asyncio.sleep(0.02)
+        sent = len(signaling.infos)
+        await asyncio.sleep(0.2)
+        assert len(signaling.infos) == sent
+        assert waits[:3] == [1, 2, 3]
+        assert not client.closed
+        await call.close()
+    assert client.remote_candidates == []
+
+
+async def test_a_hang_up_on_a_quiet_call_closes_the_connection() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        own = signaling.call_obj
+        assert own is not None
+        await asyncio.sleep(0.01)  # the exchange waits for an event
+        own.push(event(CallEventKind.HANGUP, {}))
+        own.end()
+        while not client.closed:
+            await asyncio.sleep(0.01)
+        await call.close()
+
+
+async def test_a_candidate_offered_late_waits_the_live_calls_first_time() -> None:
+    """The relay candidate, held back until no direct path answers."""
+    exchange, own = MediaCandidates(), Call(CallKind.PRIV_MEDIA, 0, "", 1, 1, True)
+    signaling = StubSignaling()
+    client, _device = pair()
+    relay = asyncio.create_task(exchange.relay(signaling, own, client, "station"))
+    await asyncio.sleep(0)
+    began = asyncio.get_running_loop().time()
+    exchange.offer(signaling, own, ["candidate:relay"])
+    assert exchange._wait is not None
+    due = exchange._wait.when()
+    own.end()
+    await relay
+    assert due is not None
+    assert 0.5 <= due - began < 0.6
+
+
+async def test_a_hang_up_queued_behind_a_candidate_closes_the_connection() -> None:
+    signaling = StubSignaling(offer())
+    client, _device = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        own = signaling.call_obj
+        assert own is not None
+        await asyncio.sleep(0)  # the exchange waits for an event
+        own.push(event(CallEventKind.INFO, {"candidate": "candidate:x"}))
+        own.push(event(CallEventKind.HANGUP, {}))
+        own.end()
+        while not client.closed:
+            await asyncio.sleep(0.01)
+        await call.close()
+
+
 class StationSignaling(StubSignaling):
     """Hands every candidate the client sends to the station's ICE connection, unless it is
     not to know the client's hosts."""
@@ -314,13 +441,15 @@ class StationSignaling(StubSignaling):
     station: Any = None
     hosts = True
 
-    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None:
-        super().send_info(call, payload)
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> int:
+        counter = super().send_info(call, payload)
+        call.push(response(counter))
         line = payload["candidate"]
         if self.hosts or candidate_type(line) != "host":
             candidate = require_aioice().Candidate.from_sdp(line.split(":", 1)[1])
             task = asyncio.ensure_future(self.station.add_remote_candidate(candidate))
             self.adds = [*getattr(self, "adds", []), task]
+        return counter
 
 
 @pytest.mark.skipif(importlib.util.find_spec("aioice") is None, reason="needs the rtc extra")
@@ -578,11 +707,8 @@ async def test_the_stations_200_that_repeats_a_candidate_never_reaches_ice() -> 
     async with asyncio.timeout(5):
         call = await open_call(signaling, client)
         assert signaling.call_obj is not None
-        for sent in signaling.infos:
-            echo = event(CallEventKind.INFO, sent)
-            signaling.call_obj.push(
-                dataclasses.replace(echo, header=dataclasses.replace(echo.header, is_response=True))
-            )
+        for counter, sent in enumerate(signaling.infos, 1):
+            signaling.call_obj.push(response(counter, repeats=sent))
         line = "a=candidate:1 1 udp 1 10.0.0.9 1 typ host"
         signaling.call_obj.push(event(CallEventKind.INFO, {"candidate": line}))
         while not client.remote_candidates or not signaling.call_obj.events.empty():

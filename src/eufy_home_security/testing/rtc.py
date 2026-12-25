@@ -793,7 +793,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             self.ack_candidates and (self.ack_only is None or number in self.ack_only)
         )
         if self.echo_infos and acknowledged:
-            echo = self._seal(item.header.packet_id, payload)
+            live = "candidate" in payload  # a HomeBase 3 repeats nothing on a live call
+            echo = b"" if live else self._seal(item.header.packet_id, payload)
             reply(
                 item.header.response(200),
                 CallBody(call.channel, call.uuid, CONTACT, echo).encode(),

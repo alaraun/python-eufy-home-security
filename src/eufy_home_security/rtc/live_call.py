@@ -12,7 +12,7 @@ station's signaling servers with their failover (:class:`~.failover.CallFailover
 for the opener's life; a CALL the station leaves unanswered is placed anew after
 :data:`~.servers.USER_CALL_WINDOW`), sends the device's own live open on the call each
 command names (:attr:`LiveCommand.route`, from :func:`~..devices.rtc_routes.command_route`) and
-returns the stream once the device answered it with success; closing the stream sends
+returns the stream once the open succeeded (:func:`start_live`); closing the stream sends
 the device's live stop the same way, then hangs the call up. A command on the live call
 rides its command route (:class:`~.media_command.MediaCommands`); one on the data call
 rides the station's data call (:func:`~.data_call.open_data_call`) on the same signaling
@@ -56,6 +56,7 @@ from ..exceptions import (
 from ..p2p.messages import device_msg
 from ..p2p.session import CommandIdentity
 from ..p2p.xzyh import FrameType
+from . import media_command
 from ._tasks import cancel_and_reap, log_failure
 from .client import ANSWER_TIMEOUT, SignalingClient
 from .codec import ResponseCode
@@ -85,7 +86,8 @@ it in again, before it closes (library bound; no shorter than the re-login inter
 sign-in after the close keeps the re-login pace)."""
 ENCRYPTING_STATIONS: Final = frozenset({"T8030", "T8025", "T8223", "T8224"})
 """Station product codes whose live calls carry the in-frame encryption whatever the
-firmware, as the eufy app's player decides it (declared, eufy app)."""
+firmware, as the eufy app's player decides it (declared, eufy app). Its rule for every other
+station is in ``docs/protocol/rtc-signaling.md`` § Live view; none of them gets an opener."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +203,7 @@ async def start_live(
     channel: int,
     open_command: LiveCommand,
     stop_command: LiveCommand,
-    open_timeout: float = LIVE_OPEN_TIMEOUT,
+    open_timeout: float | None = None,
     stop_timeout: float = STOP_TIMEOUT,
     first_frame_timeout: float = FIRST_FRAME_TIMEOUT,
     heartbeat_interval: float | None = None,
@@ -216,7 +218,12 @@ async def start_live(
     """Open the live view on an answered, connected ``call``: send ``open_command`` on
     the call it names (:attr:`LiveCommand.route`: the call's command route, or the data
     call ``data_call`` returns), numbered by ``number`` right before it goes out, and
-    return the stream once the device answered it with success. Closing the stream sends
+    return the stream once the open succeeded. On the call's command route that is the
+    device's answer or the call's first picture, whichever comes first, and an open with
+    neither is sent again (:meth:`~.media_command.MediaCommands.open`; ``open_timeout``,
+    :data:`~.media_command.OPEN_TIMEOUT` when None, bounds it all); on the data call it is the
+    answer (within ``open_timeout``, :data:`~..devices.recipes.LIVE_OPEN_TIMEOUT` when None).
+    Frames that arrive before the return are kept for the reader. Closing the stream sends
     ``stop_command`` the same way (waiting at most ``stop_timeout`` for its answer) unless
     ``skip_stop`` says so at the close, then hangs the call up and runs ``on_closed``; a
     stop on the data call goes on the one ``data_call_up`` returns, and none is sent (a
@@ -260,12 +267,23 @@ async def start_live(
             command.frame_type, command.body, channel=channel, timeout=timeout, flag=command.flag
         )
 
+    def numbered() -> LiveCommand:
+        return open_command if number is None else number(open_command)
+
     async def send_open() -> None:
-        sender: CommandSender = commands
         if open_command.route is RtcCommandRoute.DATA_CALL and data_call is not None:
             sender = await data_call()
-        command = open_command if number is None else number(open_command)
-        await send(command, sender, open_timeout)
+            wait = LIVE_OPEN_TIMEOUT if open_timeout is None else open_timeout
+            await send(numbered(), sender, wait)
+            return
+        await commands.open(
+            open_command.frame_type,
+            open_command.body,
+            channel=channel,
+            shown=stream.wait_shown,
+            flag=lambda: numbered().flag,
+            timeout=media_command.OPEN_TIMEOUT if open_timeout is None else open_timeout,
+        )
 
     async def send_stop() -> None:
         sender: CommandSender | None = commands
@@ -300,6 +318,7 @@ async def start_live(
         await stream.aclose()
         raise
     opened = True
+    stream.opened()
     return stream
 
 

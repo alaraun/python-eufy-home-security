@@ -1,14 +1,15 @@
 """A live call's RTP packets put back in sequence order before depacketizing.
 
-As the eufy app's media receiver does, the packets of one SSRC go out in the order of
-their extended index (the 16-bit sequence number carried on past its wraps:
+As the eufy app's media receiver does, the packets of one SSRC go out in the order of their
+extended index (the 16-bit sequence number carried on past its wraps:
 :meth:`RtpReorderBuffer.extend`); a duplicate or a packet behind the last one released is
 dropped, and a packet ahead of a missing one is held until the gap fills. The app has a
-missing packet sent again (RTCP NACK); the client does not, so only reordering on the path
-fills a gap: a gap is given up when the first packet held behind it has waited
-:data:`REORDER_WINDOW`, when more than :data:`REORDER_DEPTH` packets are held, or at once
-when a complete keyframe is held behind it (the frames before a keyframe are of no use
-without the lost one); the packet after it goes out marked as following a loss.
+missing packet sent again (RTCP NACK); the client does not (it asks for a keyframe:
+:mod:`.media_feedback`), so only reordering on the path fills a gap: a gap is given up when
+the first packet held behind it has waited :data:`REORDER_WINDOW`, when more than
+:data:`REORDER_DEPTH` packets are held, or at once when a complete keyframe is held behind
+it (the frames before a keyframe are of no use without the lost one); the packet after it
+goes out marked as following a loss.
 
 A packet far from the others (more than :data:`MAX_DROPOUT` ahead or :data:`MAX_MISORDER`
 behind) does not move the order by itself, as nothing tells a stray one from a sender that

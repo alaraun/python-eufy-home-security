@@ -198,16 +198,20 @@ async def test_an_unacked_data_is_retransmitted_then_given_up() -> None:
     assert len(send.of_type(FrameType.DATA)) == 3
 
 
-async def test_an_mtu_request_is_answered_with_an_mtu_response() -> None:
+@pytest.mark.parametrize("size", [3, 14, 1214])
+async def test_an_mtu_request_is_answered_with_34_bytes(size: int) -> None:
+    """The probe's seq and the first 14 bytes of its body, with a zero checksum."""
+    body = (bytes(range(1, 21)) + b"\xee" * 1200)[:size]
+    probe = bytes.fromhex("785634120300000008000000") + size.to_bytes(4, "little")
     send = _Recorder()
     channel = _channel(send)
     try:
-        channel.feed(encode_frame(FrameType.MTU_REQUEST, 3, b"\x01\x02\x03"))
+        channel.feed(probe + b"\xff" * 4 + body)
         await asyncio.sleep(0)
     finally:
         await channel.close()
-    resp = send.of_type(FrameType.MTU_RESPONSE)
-    assert [f.seq for f in resp] == [3]
+    head = bytes.fromhex("7856341203000000090000000e00000000000000")
+    assert send.sent == [head + body[:14].ljust(14, b"\0")]
 
 
 async def test_a_heartbeat_is_sent_on_its_interval() -> None:
@@ -221,6 +225,19 @@ async def test_a_heartbeat_is_sent_on_its_interval() -> None:
     hb = send.of_type(FrameType.HEARTBEAT)
     assert len(hb) >= 2
     assert all(f.seq == 0 and f.body == b"" for f in hb)
+
+
+async def test_the_first_heartbeat_goes_out_at_once_and_the_next_after_the_interval() -> None:
+    send = _Recorder()
+    channel = _channel(send, heartbeat_interval=0.2)
+    channel.start()
+    try:
+        await asyncio.sleep(0.05)
+        assert len(send.of_type(FrameType.HEARTBEAT)) == 1
+        await asyncio.sleep(0.25)
+        assert len(send.of_type(FrameType.HEARTBEAT)) == 2
+    finally:
+        await channel.close()
 
 
 async def test_the_heartbeat_starts_once() -> None:
