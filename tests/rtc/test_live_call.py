@@ -803,7 +803,7 @@ def test_only_the_webrtc_players_opens_go_over_webrtc() -> None:
     opened = json.loads(nvr.body)
     assert (opened["cmd"], opened["mChannel"], opened["payload"]["msg_id"]) == (1003, 3, 7)
     assert nvr.route is RtcCommandRoute.LIVE_CALL  # without a rule: the live call
-    with pytest.raises(UnsupportedError):
+    with pytest.raises(UnsupportedError, match="not sent over WebRTC"):
         rtc_open_command(LiveOpen.STATION, 3, "a" * 40, view, 7)
 
 
@@ -812,6 +812,8 @@ def test_only_the_webrtc_players_opens_go_over_webrtc() -> None:
     [
         (LiveOpen.NVR, True, 0),
         (LiveOpen.NVR, False, None),
+        (LiveOpen.STATION_RTC, True, 0),
+        (LiveOpen.STATION_RTC, False, None),
         (LiveOpen.SINGLE_RTC, True, None),
     ],
 )
@@ -837,6 +839,41 @@ def test_each_multi_camera_open_keeps_its_form_on_the_live_call(
     payload = json.loads(rtc_open_command(mode, 3, "a" * 40, view, 7).body)["payload"]
     assert payload["camera_type"] == camera_type
     assert payload.get("view_mode") == view_mode
+
+
+def test_the_station_open_carries_the_players_fields_on_the_live_call() -> None:
+    routed: list[tuple[int, int | None]] = []
+
+    def route_of(recipe: Recipe) -> RtcCommandRoute:
+        routed.append((int(recipe.cmd), recipe.sub_cmd))
+        return RtcCommandRoute.LIVE_CALL
+
+    view = live_view(3, (), LensView.SUB)
+    command = rtc_open_command(LiveOpen.STATION_RTC, 3, "a" * 40, view, 7, route_of=route_of)
+    assert (command.frame_type, command.numbered, command.flag) == (1350, False, 0)
+    assert routed == [(1350, 1003)]
+    assert json.loads(command.body) == {
+        "cmd": 1003,
+        "mChannel": 3,
+        "account_id": "a" * 40,
+        "mValue3": 1003,
+        "mValueStrSub": "a" * 40,
+        "mValue5": 0,
+        "payload": {
+            "streamtype": 2,
+            "camera_type": 0,
+            "entrytype": 0,
+            "accountId": "a" * 40,
+            "chn_list": [{"cameraType": 0, "chn": 3, "index": 0, "sensor": 1}],
+            "ClientOS": "ANDROID",
+            "extValue": 1000,
+            "audio_chn": 3,
+            "stitch_mode": 1,
+            "station_video_type": 1,
+            "pip_cord": "",
+            "msg_id": 7,
+        },
+    }
 
 
 def test_the_1700_open_of_the_webrtc_player_and_the_route_its_rule_picks() -> None:

@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, cast
 
 from .._logging import redact_serial
-from ..devices.live_open import NVR_OPENS, LiveOpen, LiveStop, multi_camera_open
+from ..devices.live_open import RTC_PLAYER_OPENS, LiveOpen, LiveStop, rtc_player_open
 from ..devices.live_view import LiveView, rtc_player_input
 from ..devices.recipes import (
     LIVE_OPEN_TIMEOUT,
@@ -144,7 +144,7 @@ def rtc_open_command(
     solo: bool = False,
 ) -> LiveCommand:
     """The live open ``mode`` for the camera on ``channel``, as the handlers build it for
-    the WebRTC live player: a multi-camera open (the command object built from the
+    the WebRTC live player: one of ``RTC_PLAYER_OPENS`` (the command object built from the
     player's input, :func:`~..devices.live_view.rtc_player_input`) as a 1350 frame, or
     the 1700/1000 open of :attr:`~..devices.live_open.LiveOpen.SINGLE_RTC` (``numbered``:
     its header byte 0x0e names the stream); on the call ``route_of`` picks. ``solo``: the
@@ -159,9 +159,9 @@ def rtc_open_command(
             stream_type=RTC_SINGLE_STREAM_TYPE,
         )
         return LiveCommand(single.cmd, single.plaintext(channel), route_of(single), numbered=True)
-    if mode not in NVR_OPENS:
+    if mode not in RTC_PLAYER_OPENS:
         raise UnsupportedError(f"the {mode.value} live open is not sent over WebRTC")
-    recipe = multi_camera_open(
+    recipe = rtc_player_open(
         mode,
         channel=channel,
         player=rtc_player_input(account_id=account_id, view=view, msg_id=msg_id),
