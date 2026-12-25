@@ -1313,8 +1313,13 @@ class EufySecurity:
         identity = self._identity_provider(device.device_sn)
         options = self._rtc_options_of(*_RTC_LINK_OPTIONS)
 
+        def firmware() -> int | None:
+            """The firmware of the newest device list (an update changes it)."""
+            listed = self._rtc_config(self._listed_device(device.device_sn) or device)
+            return config.firmware if listed is None else listed.firmware
+
         def factory(session: LinkHost) -> StationLink:
-            return RtcLink(session, config, identity, **options)
+            return RtcLink(session, config, identity, firmware=firmware, **options)
 
         return factory
 

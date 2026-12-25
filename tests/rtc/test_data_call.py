@@ -275,8 +275,37 @@ async def test_each_acknowledgement_answers_one_request_in_order() -> None:
             await first
             await asyncio.sleep(0.05)
             assert not second.done()
-            refused = encode_frame(1004, struct.pack("<i", 5), bytes(6))
+            refused = encode_frame(1004, struct.pack("<i", -5), bytes(6))
             await station.send_message(refused, msg_type=DataMsgType.COMMAND)
+            with pytest.raises(CommandRejectedError):
+                await second
+        finally:
+            await call.close()
+            await station.close()
+
+
+async def test_answers_are_read_across_messages() -> None:
+    """One message ends a heartbeat's answer, holds one acknowledgement whole and starts
+    the next; bytes that are no frame and an answer too short for a code spoil neither."""
+    signaling = StubSignaling(offer())
+    client, end = pair()
+
+    def ack(code: bytes) -> bytes:
+        return b"XZYH" + struct.pack("<HI", 1004, len(code)) + bytes(6) + code
+
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
+        try:
+            first = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
+            await next_command(station)
+            second = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
+            await next_command(station)
+            beat = b"XZYH" + struct.pack("<HI", 0x0473, 0) + bytes(6)
+            data = beat + b"??" + ack(b"\1\0") + ack(bytes(4)) + ack(struct.pack("<i", -5))
+            for part in (data[:9], data[9:-7], data[-7:]):
+                await station.send_message(part, msg_type=DataMsgType.COMMAND)
+            await first
             with pytest.raises(CommandRejectedError):
                 await second
         finally:
@@ -376,8 +405,42 @@ async def test_a_task_that_turns_the_close_into_an_error_is_read_and_logged(
     ] == ["station: an RTC data call task failed: ValueError('cancel turned into an error')"]
 
 
-@pytest.mark.parametrize("code", [-106, 5])
-async def test_a_non_zero_result_refuses(code: int) -> None:
+@pytest.mark.parametrize("code", [1, 5, 2**31 - 1])
+async def test_a_positive_result_is_success(code: int) -> None:
+    device = FakeLiveDevice(open_code=code)
+    try:
+        async with asyncio.timeout(5):
+            call, _ = await data_call(device)
+            body = b'{"commandType":1000,"data":{"mChannel":3}}'
+            await call.request(1700, body, channel=3, timeout=2, flag=10)
+            await call.close()
+    finally:
+        await device.close()
+
+
+async def test_a_command_that_comes_back_as_it_was_sent_is_no_success() -> None:
+    """Its tag read as a code is mostly not 0 and often positive: no station acted on it."""
+    signaling = StubSignaling(offer())
+    client, end = pair()
+    async with asyncio.timeout(5):
+        call = await open_call(signaling, client)
+        station = KcpDataChannel(end, prefixed=DEVICE.data_channel)
+        try:
+            positive = False
+            while not positive:  # a random tag: about every second one
+                task = asyncio.ensure_future(call.request(*STOP, channel=3, timeout=2))
+                sent = (await next_command(station)).payload
+                positive = struct.unpack_from("<i", sent, 16)[0] > 0
+                await station.send_message(sent, msg_type=DataMsgType.COMMAND)
+                with pytest.raises(CommandRejectedError):
+                    await task
+        finally:
+            await call.close()
+            await station.close()
+
+
+async def test_a_negative_result_refuses() -> None:
+    code = -106
     device = FakeLiveDevice(open_code=code)
     try:
         async with asyncio.timeout(5):

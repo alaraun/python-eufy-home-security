@@ -44,6 +44,7 @@ def _cloud() -> FakeCloud:
         "p2p_license": LICENSE,
         "signaling_servers": ["127.0.0.1", "sig.example.com"],
         "webrtc_sdk_version": "1.0",
+        "main_sw_version": "4.1.0.0",  # seals its commands
     }
     camera = camera_device(RTC_CAMERA_SN, station_sn=RTC_STATION_SN)
     return FakeCloud(devices=[station, camera], owner_ids={RTC_STATION_SN: SYNTHETIC.account_id})
@@ -333,6 +334,7 @@ async def test_a_webrtc_station_answers_its_storage_query(
         "p2p_license": LICENSE,
         "signaling_servers": ["127.0.0.1"],
         "webrtc_sdk_version": "1.0",
+        "main_sw_version": "4.1.0.0",
     }
     eufy = client(FakeCloud(devices=[station], owner_ids={serial: SYNTHETIC.account_id}), rtc=True)
     try:
@@ -473,6 +475,32 @@ async def test_a_webrtc_station_link_takes_only_its_own_rtc_options(
         fake.port,
         (fake.tcp_port,),
     )
+
+
+async def test_a_station_links_first_command_follows_the_newest_listed_firmware(
+    fake: FakeRtcStation, client: Callable[..., EufySecurity]
+) -> None:
+    """A station on old firmware is asked in the clear, with no push of its own first; when
+    a later device list names a firmware that seals, its next connection seals."""
+    cloud = _cloud()
+    cloud.devices[0]["main_sw_version"] = "4.0.9.9"
+    fake.sealed = False
+    eufy = client(cloud, rtc=True)
+    try:
+        await eufy.async_login()
+        (station,) = await eufy.async_discover()
+        assert (await station.session.async_get_params(timeout=3.0)).devices
+        link = station.session._link
+        assert isinstance(link, RtcLink)
+        assert link._firmware() == 4099
+        cloud.devices[0]["main_sw_version"] = "4.1.0.0"
+        await eufy.async_discover(refresh=True)
+        assert link._firmware() == 4100
+        del cloud.devices[0]["main_sw_version"]
+        await eufy.async_discover(refresh=True)
+        assert link._firmware() is None
+    finally:
+        await eufy.async_close()
 
 
 @pytest.mark.parametrize("prefix", ["T9000", "T8N00", "T8040", "T7000"])

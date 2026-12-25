@@ -117,6 +117,27 @@ def test_resync_after_garbage_between_frames() -> None:
     assert out[0].payload == b"ok"
 
 
+@pytest.mark.parametrize(
+    ("chunks", "skipped", "unfinished"),
+    [
+        ([b"ab"], 2, False),
+        ([b"garbage"], 7, False),
+        ([b"garbageXZ"], 7, True),
+        ([b"garbageXZ", b"YZ"], 11, False),
+        ([b"XZYHX"], 0, True),
+        ([MAGIC + struct.pack("<HI", 1, MAX_FRAME_LEN + 1) + b"\0" * 6], 16, False),
+        ([encode_frame(FrameType.CONN_INIT, b"ok", b"\0" * 6) + b"??"], 2, False),
+    ],
+)
+def test_skipped_counts_the_bytes_no_frame_starts_at(
+    chunks: list[bytes], skipped: int, unfinished: bool
+) -> None:
+    dec = StreamDecoder()
+    for i, chunk in enumerate(chunks):
+        dec.feed(i, chunk)
+    assert (dec.skipped, dec.unfinished) == (skipped, unfinished)
+
+
 def test_first_index_none_adopts_the_first_index_seen() -> None:
     frame = encode_frame(FrameType.CONN_INIT, b"adopted", _sub())
     dec = StreamDecoder(first_index=None)
@@ -301,3 +322,12 @@ def test_decode_frame_reads_one_whole_frame() -> None:
 def test_decode_frame_refuses_anything_but_one_frame(data: bytes) -> None:
     with pytest.raises(ProtocolError):
         decode_frame(data)
+
+
+@pytest.mark.parametrize("held", [1, 2, 3])
+def test_a_magic_cut_behind_garbage_is_kept(held: int) -> None:
+    frame = encode_frame(FrameType.CONN_INIT, b"ok", b"\0" * 6)
+    dec = StreamDecoder()
+    assert dec.feed(0, b"garbage" + frame[:held]) == []
+    assert [f.payload for f in dec.feed(1, frame[held:])] == [b"ok"]
+    assert (dec.skipped, dec.unfinished) == (7, False)

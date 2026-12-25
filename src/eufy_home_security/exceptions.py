@@ -546,8 +546,9 @@ class CommandRejectedError(CommandError):
     """The station answered a command with an error code.
 
     ``from_result``: the code is the command's own result on the request channel (a
-    receipt), not a code inside a reply's body; a busy result there (1 to 20) has been
-    sent once more before this is raised, as the eufy app does.
+    receipt), not a code inside a reply's body; after a busy result there (1 to 20)
+    over P2P the command has been sent once more before this is raised, as the eufy app
+    does. Over WebRTC a positive result is success.
     """
 
     def __init__(

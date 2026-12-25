@@ -87,7 +87,8 @@ not stop the others. Then the facts the support needs:
 - the kinds of ICE candidates on each side (host, server-reflexive, relay; the client's
   relay only when it was offered) and the pair that connected;
 - for every message the station sent unasked: its type, length, header bytes and
-  channel; never its content. How many encrypted ones the run could open (with the key
+  channel (a message that goes on with an earlier one's frame has a length only); never its
+  content. How many encrypted ones the run could open (with the key
   of this connection), and after how many seconds the first one naming the guard mode
   came (the mode itself is not kept; with encrypted messages it could not open, a missing
   time means unknown, not absent). The station's own heartbeats and answers to the client's

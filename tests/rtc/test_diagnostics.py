@@ -467,11 +467,37 @@ async def test_answers_to_the_clients_heartbeats_are_counted_apart(
     assert [f.link_type for f in channel.frames] == [DataMsgType.NOTIFY]
 
 
+async def test_a_frame_spread_over_messages_is_read_whole(fake: FakeRtcServer, run: Any) -> None:
+    """Each message keeps its record; the guard mode and the clear or sealed form are read
+    from the whole frame, also one that starts behind an answer to a heartbeat."""
+    beat = encode_frame(0x0473, b"", bytes(6))
+    named = encode_frame(1224, b"\x01" * 40, bytes([10, 0, 0xFF, 1, 0, 0]))
+    fake.unasked = [
+        (DataMsgType.NOTIFY, named[:9]),
+        (DataMsgType.NOTIFY, named[9:]),
+        (DataMsgType.COMMAND, beat + named[:20]),
+        (DataMsgType.COMMAND, named[20:]),
+    ]
+    channel = (await run()).data_channel
+    assert channel.guard_mode_at is not None
+    assert (channel.sealed_opened, channel.sealed_unread) == (0, 2)
+    assert (channel.messages, channel.heartbeat_answers) == (4, 1)
+    assert [(f.link_type, f.xzyh_type) for f in channel.frames] == [
+        (DataMsgType.NOTIFY, None),
+        (DataMsgType.NOTIFY, None),
+        (DataMsgType.COMMAND, None),
+    ]
+
+
 async def test_the_older_link_header_is_recorded(fake: FakeRtcServer, run: Any) -> None:
-    fake.device_old_header = True
+    fake.device_info = dataclasses.replace(DEVICE_INFO, data_channel=False)
     fake.unasked = [(DataMsgType.NOTIFY, encode_frame(0x0514, b"x", bytes(6)))]
     report = await run()
-    assert report.data_channel.header_lens == (LINK_HEADER_LEN_OLD,)
+    assert (report.data_channel.kcp_type, report.data_channel.header_lens) == (
+        1,
+        (LINK_HEADER_LEN_OLD,),
+    )
+    assert fake.heartbeats
 
 
 async def test_frames_beyond_the_cap_are_counted(

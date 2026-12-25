@@ -104,6 +104,9 @@ def record_id_day(record_id: int) -> date | None:
 #: "Get every parameter of every device." Rides a GCM PARAM_NOTIFY (0x044F) frame
 #: whose subheader dev_type byte is 0xFF (the station). Two LE u32s: 0xFF, 0x387.
 PARAM_QUERY_ALL = bytes.fromhex("ff00000087030000")
+#: The same query as the eufy app sends it over WebRTC, there with subheader dev_type
+#: 0: two LE u32s, 0xFF and 0x3A5. A HomeBase 3 answers both forms alike.
+PARAM_QUERY_RTC = bytes.fromhex("ff000000a5030000")
 
 #: Largest image a MEDIA_DOWNLOAD reply may carry (decoded bytes).
 MAX_IMAGE_BYTES = 1024 * 1024

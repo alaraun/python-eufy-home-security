@@ -30,22 +30,23 @@ import logging
 import random
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 
 from ..exceptions import (
     CommunicationError,
     DeviceTimeoutError,
-    ProtocolError,
     SignalingError,
 )
 from ..p2p.session.core import _receipt_error
-from ..p2p.xzyh import decode_frame
+from ..p2p.xzyh import HEADER_LEN, Frame
 from ._tasks import cancel_and_reap
 from .client import Call
 from .command import CommandCipher
-from .data_channel import DataMsgType, KcpDataChannel
+from .data_channel import HEARTBEAT_TYPE, DataMsgType, KcpDataChannel
 from .failover import CallFailover
+from .frame_stream import FrameStream
 from .ice import IceAgent
-from .link import decode_ack
+from .link import command_result, decode_ack, seal_mark
 from .media_command import command_frame
 from .session import (
     DATA_CALL_KIND,
@@ -72,9 +73,10 @@ class DataCall:
     """Whether a command with a body is sealed (:func:`~..devices.rtc_routes.seals_commands`)."""
     log_name: str = ""
     _cipher: CommandCipher = field(init=False, repr=False)
-    _waiting: dict[int, deque[asyncio.Future[int]]] = field(
+    _waiting: dict[int, deque[asyncio.Future[bytes]]] = field(
         default_factory=dict, init=False, repr=False
     )
+    """Per frame type the requests that wait for the body of their acknowledgement."""
     _reader: asyncio.Task[None] = field(init=False, repr=False)
     _closed: bool = field(default=False, init=False)
 
@@ -93,8 +95,8 @@ class DataCall:
     ) -> None:
         """Send one command (``flag``: its header byte 0x0e) and wait for the station's
         acknowledgement. Raises
-        :class:`~..exceptions.CommandRejectedError` (or a subclass) for a non-zero
-        result, :class:`~..exceptions.DeviceTimeoutError` when none comes within
+        :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal
+        (:func:`~.link.command_result`), :class:`~..exceptions.DeviceTimeoutError` when none comes within
         ``timeout``, :class:`~..exceptions.CommunicationError` when the call is no
         longer :attr:`usable` or ends meanwhile, and :class:`~..exceptions.ProtocolError`
         for a command to be sealed under an empty call key (nothing sent)."""
@@ -102,13 +104,13 @@ class DataCall:
             raise CommunicationError("the RTC data call is not up")
         frame = command_frame(frame_type, plaintext, channel, flag)
         data = self._cipher.encrypt(frame) if plaintext and self.sealed else frame
-        answer: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        answer: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
         queue = self._waiting.setdefault(frame_type, deque())
         queue.append(answer)
         try:
             await self.channel.send_message(data, msg_type=DataMsgType.COMMAND)
             async with asyncio.timeout(timeout):
-                code = await answer
+                body = await answer
         except TimeoutError as err:
             raise DeviceTimeoutError(
                 f"no answer to command {frame_type} on the RTC data call within {timeout:g}s"
@@ -117,34 +119,39 @@ class DataCall:
             if answer in queue:
                 queue.remove(answer)
             answer.cancel()
-        if code != 0:
+        code = command_result(body, seal_mark(data[HEADER_LEN:]))
+        if code:
             raise _receipt_error(frame_type, code)
 
     async def _read(self) -> None:
+        loop = asyncio.get_running_loop()
+        stream = FrameStream(partial(_LOGGER.debug, "RTC data-call answer dropped: %s"))
         try:
             while True:
                 message = await self.channel.recv_message()
-                if message.msg_type != DataMsgType.COMMAND or message.heartbeat_answer:
+                if message.msg_type != DataMsgType.COMMAND:
                     continue
-                try:
-                    self._answer(message.payload)
-                except ProtocolError as err:
-                    _LOGGER.debug("RTC data-call answer dropped: %s", err)
+                for frame in stream.feed(message.payload, loop.time()):
+                    if frame.type != HEARTBEAT_TYPE:
+                        self._answer(frame)
         except CommunicationError:
             pass
         finally:
             self._fail_waiting("the RTC data call ended")
 
-    def _answer(self, payload: bytes) -> None:
-        frame = decode_frame(payload)
-        code = decode_ack(frame.payload)  # clear, whatever the header says
-        if code is None:
-            raise ProtocolError(f"a {len(frame.payload)}-byte answer to command {frame.type}")
+    def _answer(self, frame: Frame) -> None:
+        if decode_ack(frame.payload) is None:  # read in clear, whatever the header says
+            _LOGGER.debug(
+                "RTC data-call answer dropped: a %d-byte answer to command %d",
+                len(frame.payload),
+                frame.type,
+            )
+            return
         queue = self._waiting.get(frame.type)
         while queue:
             waiter = queue.popleft()
             if not waiter.done():
-                waiter.set_result(code)
+                waiter.set_result(frame.payload)
                 return
         _LOGGER.debug("RTC data-call answer to command %d without a request", frame.type)
 

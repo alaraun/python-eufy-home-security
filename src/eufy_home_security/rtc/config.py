@@ -68,8 +68,9 @@ def firmware_number(version: str | None) -> int | None:
     return ascii_decimal(version.replace(".", ""), _FIRMWARE_DIGITS)
 
 
-#: Data-channel framing: kcp_type 2 puts a 32-byte prefix before every KCP datagram,
-#: kcp_type 1 sends bare KCP segments.
+#: Data-channel framing: kcp_type 2 puts a 32-byte prefix before every KCP datagram and a
+#: 24-byte link header before every message; kcp_type 1 sends bare KCP segments and the
+#: older 20-byte link header.
 KCP_TYPE_SINGLE: Final = 1
 KCP_TYPE_MULTI: Final = 2
 #: The ``webrtc_sdk_version`` (second and third component; the first is ignored) from

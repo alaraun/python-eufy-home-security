@@ -123,7 +123,8 @@ def _call_key(content_key: str | bytes | None) -> bytes | None:
 
 class CommandCipher:
     """A call's media key for commands, notifications and replies: counts the commands
-    and keeps the previous key usable across a :meth:`rotate`. A call key empty up to its
+    and opens with the station's last call's key what its own does not (:meth:`next_call`).
+    A call key empty up to its
     first NUL is taken: as in the eufy app, only sealing a command under it is refused."""
 
     def __init__(
@@ -151,6 +152,7 @@ class CommandCipher:
         """Open a station command reply payload (current key, then the previous)."""
         return decrypt_command_reply(self._key, payload, previous_key=self._previous)
 
-    def rotate(self, content_key: str | bytes) -> None:
-        """Adopt a new media key, keeping the current one as the fallback."""
-        self._previous, self._key = self._key, _call_key(content_key)
+    def next_call(self, content_key: str | bytes) -> CommandCipher:
+        """The cipher of the station's next call, keyed ``content_key``: this call's key is
+        its fallback, or this one's own fallback when this call's key was empty."""
+        return CommandCipher(content_key, previous_key=self._key or self._previous)

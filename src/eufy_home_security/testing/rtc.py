@@ -36,8 +36,7 @@ never the station's 200), ``refuse_login``, ``drop_logins``, ``drop_discovers``,
 :meth:`~FakeRtcServer.start` a second fake on another loopback address and the first one's
 ports to serve one), ``ice_connects`` False,
 ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
-(messages the station sends once its data channel is up, behind the older link header with
-``device_old_header``), ``idle_close`` (the station ends a silent data channel), and
+(messages the station sends once its data channel is up), ``idle_close`` (the station ends a silent data channel), and
 :meth:`~FakeRtcServer.hang_up`,
 :meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
 :meth:`~FakeRtcServer.send_info` mid-session. Synthetic identities only
@@ -74,6 +73,7 @@ from ..p2p.messages import (
     ECB_STATION_CMDS,
     JSON_TEXT_CALLER_CHANNEL_CMDS,
     JSON_TEXT_CMDS,
+    PARAM_QUERY_RTC,
     STRING_CMDS,
     decode_json_payload,
     is_ecb_scalar,
@@ -96,7 +96,14 @@ from ..rtc.codec import (
 from ..rtc.command import VERSION_GCM, decrypt_command_reply, is_sealed, media_key
 from ..rtc.config import RtcConfig
 from ..rtc.crypto import DEFAULT_SECRET, aes_ecb_decrypt, aes_ecb_encrypt
-from ..rtc.data_channel import HEARTBEAT_FRAME, DataMsgType, KcpDataChannel, LinkMessage
+from ..rtc.data_channel import (
+    HEARTBEAT_FRAME,
+    LINK_HEADER_LEN,
+    LINK_HEADER_LEN_OLD,
+    DataMsgType,
+    KcpDataChannel,
+    LinkMessage,
+)
 from ..rtc.media import TurnServer
 from ..rtc.sdp import SdpInfo
 from ..rtc.session import c_text
@@ -144,6 +151,9 @@ STRING_KEY_FIELD_LEN: Final = 128
 ACK_BODY_LEN: Final = 132
 #: The payload of a station's HEARTBEAT message, as a HomeBase 3 sends it.
 STATION_HEARTBEAT: Final = b"heatbeat"
+#: The most payload bytes the eufy app puts in one data-channel message; the fake station
+#: cuts its frames alike (whether a real one does at this length is not measured).
+MESSAGE_LEN: Final = 120_000
 #: The code a HomeBase 3 refuses a sealed command with that does not open under the call's
 #: key, by frame type; others were not measured and get no answer.
 UNOPENED_CODES: Final = {int(FrameType.PARAM_NOTIFY): -104, int(FrameType.CMD_TRANSFER): -5}
@@ -158,14 +168,30 @@ def is_client_heartbeat(message: LinkMessage) -> bool:
     return message.msg_type == DataMsgType.COMMAND and message.payload == HEARTBEAT_FRAME
 
 
+def wrong_link_header(message: LinkMessage, *, prefixed: bool) -> str | None:
+    """What is off with the link header of the client's ``message`` to a station whose answer
+    said kcp_type 2 (``prefixed``) or 1, None when nothing is: it reads the 24-byte header with
+    the first and the older 20-byte one with the second, whatever length the header names."""
+    want = LINK_HEADER_LEN if prefixed else LINK_HEADER_LEN_OLD
+    if message.header_len == want:
+        return None
+    return f"a message behind the {message.header_len}-byte link header, not {want}"
+
+
 @functools.cache
 def server_key() -> rsa.RSAPrivateKey:
     """The fake server's RSA-1024 key, made once per process."""
     return rsa.generate_private_key(public_exponent=0x10001, key_size=1024)  # noqa: S505 - protocol
 
 
+#: The firmware :func:`rtc_config` names, as :func:`~..rtc.config.firmware_number` reads it.
+FIRMWARE: Final = 3874
+
+
 def rtc_config(host: str = "127.0.0.1", **kwargs: Any) -> RtcConfig:
-    """A config for the fake station (signaling host ``host``)."""
+    """A config for the fake station (signaling host ``host``), by default at a firmware
+    that takes sealed commands; an unknown one (``firmware=None``) takes them clear."""
+    kwargs.setdefault("firmware", FIRMWARE)
     return RtcConfig(
         station_sn=SYNTHETIC.station_sn,
         p2p_did=SYNTHETIC.did,
@@ -326,9 +352,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     a data channel, as a HomeBase 3 does; None: never."""
     unasked: list[tuple[int, bytes]] = field(default_factory=list)
     """``(link type, payload)`` the station sends once a data channel is up."""
-    device_old_header: bool = False
     refused: list[str] = field(default_factory=list)
-    """Packets of the client in a form a station does not take (a header field off)."""
+    """Packets and data-channel messages of the client in a form a station does not take (a
+    header field off, the link header of the other kcp_type)."""
     port: int = 0
     tcp_port: int = 0
     live_device: Any = None
@@ -413,9 +439,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     def _attach(self, device: PipeIce) -> None:
         if self._attach_live(device):
             return
-        channel = KcpDataChannel(
-            device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
-        )
+        channel = KcpDataChannel(device, prefixed=self.device_info.data_channel)
         self.device_channels.append(channel)
         self._spawn(self._echo(channel))
 
@@ -468,7 +492,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 await channel.send_message(message.payload, msg_type=message.msg_type)
 
     async def _next_message(self, channel: KcpDataChannel) -> LinkMessage:
-        """The client's next message other than a heartbeat, recorded. Raises
+        """The client's next message other than a heartbeat, recorded; one behind the wrong
+        link header is refused. Raises
         :class:`~..exceptions.CommunicationError` once the channel ended, also by
         :attr:`idle_close`."""
         while True:
@@ -478,6 +503,9 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             except TimeoutError:
                 await channel.close()  # the client's ICE connection ends with it
                 raise CommunicationError("the client was silent") from None
+            if problem := wrong_link_header(message, prefixed=self.device_info.data_channel):
+                self.refused.append(problem)
+                continue
             if is_client_heartbeat(message):
                 self.heartbeats.append(message)
                 continue
@@ -828,6 +856,7 @@ class _RtcBrain(FakeStation):
     channel, their bodies in clear for the RTC sealing."""
 
     rtc: FakeRtcStation
+    _PARAM_QUERY = PARAM_QUERY_RTC
 
     def _seal(self, plain: bytes) -> bytes:
         return plain
@@ -878,7 +907,8 @@ class FakeRtcStation(FakeRtcServer):
     has no body), every other frame as a NOTIFY
     message sealed with header byte 0x0a 10 (``tag | iv | ciphertext``; with ``sealed``
     False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
-    channel is up. It leaves out the 20-byte outer head a HomeBase 3 puts before its messages.
+    channel is up. A frame longer than ``message_len`` goes out in parts. It leaves out the
+    20-byte outer head a HomeBase 3 puts before its messages.
     """
 
     sealed: bool = True
@@ -894,6 +924,9 @@ class FakeRtcStation(FakeRtcServer):
     """A channel on which nothing acts on commands: each sealed command comes back
     unopened, as an acknowledgement (header byte 0x0a 1) whose body is the command's sealed
     body as it came; nothing else is done with it."""
+    message_len: int = MESSAGE_LEN
+    """The most bytes of a frame the station puts in one data-channel message: a longer
+    frame goes out in parts, each a message of its own."""
     returned: list[int] = field(default_factory=list)
     """The frame type of every sealed command returned unopened."""
     station: FakeStation = field(default_factory=_RtcBrain)
@@ -926,9 +959,7 @@ class FakeRtcStation(FakeRtcServer):
     def _attach(self, device: PipeIce) -> None:
         if self._attach_live(device):
             return
-        channel = KcpDataChannel(
-            device, prefixed=self.device_info.data_channel, old_protocol=self.device_old_header
-        )
+        channel = KcpDataChannel(device, prefixed=self.device_info.data_channel)
         call = self._keyed_call()
         self._call_key = call.content_key if call is not None else ""
         self.device_channels.append(channel)
@@ -992,6 +1023,9 @@ class FakeRtcStation(FakeRtcServer):
                 f"station command {frame.type} with header channel {frame.subheader[2]}"
             )
             return
+        if frame.type == FrameType.PARAM_NOTIFY and plain != PARAM_QUERY_RTC:
+            self.refused.append(f"a parameter query with the body {plain.hex()}")
+            return
         body = _body_channel(frame.type, plain)
         if body is not None and (not isinstance(body, int) or body & 0xFF != frame.subheader[2]):
             self.refused.append(f"1350 body channel {body}, header channel {frame.subheader[2]}")
@@ -1025,11 +1059,13 @@ class FakeRtcStation(FakeRtcServer):
 
     def _station_header(self, ftype: int, plain: bytes) -> int | None:
         """The header channel the eufy app writes on a station-level command, None on a
-        command to a device: :data:`~..p2p.session.STATION_HEADER_CHANNEL` on an empty-body
-        query, a string command, a station scalar and a JSON-text frame other than the
+        command to a device: 0 on the parameter query,
+        :data:`~..p2p.session.STATION_HEADER_CHANNEL` on an empty-body query, a string command, a station scalar and a JSON-text frame other than the
         caller-channel ones; :attr:`command_channel` on a 1350 to the station (its body names
         that channel, or a station sub-command). Compared by its low byte: a body naming -1
         goes with header 255."""
+        if ftype == FrameType.PARAM_NOTIFY:
+            return 0
         if not plain or ftype in STRING_CMDS or ftype in ECB_STATION_CMDS:
             return STATION_HEADER_CHANNEL
         if ftype == FrameType.CMD_TRANSFER:
@@ -1060,7 +1096,9 @@ class FakeRtcStation(FakeRtcServer):
                 frame = _seal_notification(self.key, frame)
         msg_type = DataMsgType.COMMAND if ack else DataMsgType.NOTIFY
         with contextlib.suppress(CommunicationError):
-            self.device_channels[-1].send_nowait(frame, msg_type=msg_type)
+            for start in range(0, len(frame), self.message_len):
+                part = frame[start : start + self.message_len]
+                self.device_channels[-1].send_nowait(part, msg_type=msg_type)
 
 
 #: 1350 sub-commands addressed to the station whatever channel their body names.

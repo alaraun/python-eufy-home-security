@@ -110,11 +110,16 @@ def test_command_cipher_advances_the_counter() -> None:
     assert struct.unpack("<I", second[44:48])[0] == 1
 
 
-def test_command_cipher_rotate_keeps_the_previous_key() -> None:
+@pytest.mark.parametrize("empty_between", [False, True])
+def test_the_next_calls_cipher_opens_what_the_last_key_sealed(empty_between: bool) -> None:
+    """The last key that was not empty: a call with an empty key in between drops none."""
     cipher = CommandCipher("k" * 16)
     sealed = AESGCM(b"k" * 16).encrypt(IV, b"x", GCM_AAD)
     payload = sealed[-16:] + IV + sealed[:-16]
-    cipher.rotate("n" * 16)  # a notification sealed with the old key still opens
+    if empty_between:
+        cipher = cipher.next_call("")
+        assert cipher.decrypt_notification(payload) == b"x"
+    cipher = cipher.next_call("n" * 16)
     assert cipher.decrypt_notification(payload) == b"x"
     # ... and commands are sealed with the new one.
     packet = cipher.encrypt(FRAME, iv=IV)
@@ -155,8 +160,7 @@ def test_an_empty_call_key_refuses_only_the_seal(key: str | bytes) -> None:
     sealed = encrypt_command(KEY, FRAME, 0, iv=IV)[HEADER_LEN:]
     with pytest.raises(ProtocolError, match="did not authenticate"):
         cipher.decrypt_reply(sealed)
-    cipher.rotate(KEY)
-    assert cipher.decrypt_reply(sealed) == FRAME[HEADER_LEN:]
+    assert cipher.next_call(KEY).decrypt_reply(sealed) == FRAME[HEADER_LEN:]
     assert CommandCipher(KEY, previous_key=key).decrypt_reply(sealed) == FRAME[HEADER_LEN:]
 
 

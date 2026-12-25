@@ -63,11 +63,12 @@ from ..p2p._json import MAX_JSON_DEPTH, json_int, loads_json
 from ..p2p.params import GUARD_MODE_PARAM
 from ..p2p.xzyh import HEADER_LEN as XZYH_HEADER_LEN
 from ..p2p.xzyh import MAGIC as XZYH_MAGIC
+from ..p2p.xzyh import Frame
 from . import session as rtc_session
 from ._tasks import log_failure
 from .client import Call, SignalingClient
 from .codec import CALL_TYPES, CallKind, ResponseCode
-from .command import decrypt_notification, is_sealed, media_key
+from .command import VERSION_GCM, decrypt_notification, media_key
 from .config import (
     KCP_TYPE_MULTI,
     KCP_TYPE_SINGLE,
@@ -80,7 +81,8 @@ from .config import (
     signaling_domain,
     signaling_ipv4,
 )
-from .data_channel import DataMsgType, LinkMessage
+from .data_channel import HEARTBEAT_TYPE, DataMsgType, LinkMessage
+from .frame_stream import FrameStream
 from .ice import (
     IceAgent,
     IceLinkCounts,
@@ -272,7 +274,8 @@ class IceReport:
 
 @dataclass(frozen=True, slots=True)
 class FrameRecord:
-    """One message the station sent unasked; never its payload."""
+    """One message the station sent unasked; never its payload. A message that goes on with
+    the frame of an earlier one starts with no XZYH header."""
 
     at: float
     """Seconds after the watch began."""
@@ -308,7 +311,8 @@ class DataChannelReport:
     in a clear body or one opened with the call's key; None when none came
     (unknown, not absent, when :attr:`sealed_unread` is not 0)."""
     sealed_opened: int = 0
-    """Sealed frames (subheader version 10) that opened with the call's key."""
+    """Sealed frames (subheader version 10) that opened with the call's key; a frame spread
+    over several messages counts once."""
     sealed_unread: int = 0
     refused: int = 0
     """Datagrams the channel could not read (:class:`~.data_channel.ChannelCounts`)."""
@@ -813,6 +817,10 @@ async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelR
     messages = heartbeats = heartbeat_answers = dropped = sealed_opened = sealed_unread = 0
     guard_mode_at: float | None = None
     key = _notify_key(answer)
+    streams: dict[int, FrameStream] = {
+        kind: FrameStream(lambda reason: _LOGGER.debug("RTC frame dropped: %s", reason))
+        for kind in (DataMsgType.COMMAND, DataMsgType.NOTIFY)
+    }
     header_lens: set[int] = set()
     frames: list[FrameRecord] = []
     heads: list[str] = []
@@ -839,15 +847,20 @@ async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelR
         if message.msg_type == DataMsgType.HEARTBEAT:
             heartbeats += 1
             continue
+        now = run.loop.time()
+        at = _frame_time(began, now)
+        stream = streams.get(message.msg_type)
+        for frame in stream.feed(message.payload, now) if stream is not None else ():
+            if message.msg_type == DataMsgType.COMMAND and frame.type == HEARTBEAT_TYPE:
+                continue
+            form, names_guard_mode = _names_guard_mode(frame, key)
+            sealed_unread += form == "unread"
+            sealed_opened += form == "opened"
+            if names_guard_mode and guard_mode_at is None:
+                guard_mode_at = round(at, 3)
         if message.heartbeat_answer:
             heartbeat_answers += 1
             continue
-        at = _frame_time(began, run.loop.time())
-        form, names_guard_mode = _names_guard_mode(message.payload, key)
-        sealed_unread += form == "unread"
-        sealed_opened += form == "opened"
-        if names_guard_mode and guard_mode_at is None:
-            guard_mode_at = round(at, 3)
         if len(frames) >= MAX_FRAMES:
             dropped += 1
             continue
@@ -892,17 +905,15 @@ def _notify_key(answer: CallAnswer | None) -> bytes | None:
         return None
 
 
-def _names_guard_mode(payload: bytes, key: bytes | None) -> tuple[str, bool]:
-    """``(form, names the guard-mode parameter)`` of an XZYH frame, its form ``clear``,
+def _names_guard_mode(frame: Frame, key: bytes | None) -> tuple[str, bool]:
+    """``(form, names the guard-mode parameter)`` of an XZYH ``frame``, its form ``clear``,
     ``opened`` (sealed, opened with ``key``) or ``unread`` (sealed, not opened). A frame
     names it by its type (in the clear header, so also when unread) or a ``param_type`` /
     ``commandType`` of :data:`~..p2p.params.GUARD_MODE_PARAM` in its JSON body."""
-    if len(payload) < XZYH_HEADER_LEN or payload[:4] != XZYH_MAGIC:
-        return "clear", False
-    by_type = struct.unpack_from("<H", payload, 4)[0] == GUARD_MODE_PARAM
-    body = payload[XZYH_HEADER_LEN:]
+    by_type = frame.type == GUARD_MODE_PARAM
+    body = frame.payload
     form = "clear"
-    if is_sealed(payload):
+    if frame.cipher == VERSION_GCM:
         opened = _open_sealed(body, key)
         if opened is None:
             return "unread", by_type

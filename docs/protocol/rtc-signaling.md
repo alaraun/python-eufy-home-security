@@ -34,8 +34,8 @@ Per station prefix the app also decides **[app]**:
 
 | decision | rule (`rtc/config.py`) |
 |---|---|
-| data-channel KCP framing | `data_channel_kcp_type`: kcp_type 2 (32-byte datagram prefix) unless the prefix is T8223, T8224, T8030 or T8025 below `webrtc_sdk_version` x.1.3, or T8N00 or T9000 below x.1.2 (the first component is not compared); an unreadable version means 1 for T8030 and T8025, else 2 |
-| sealed commands | `commands_encrypted`: AES-GCM from firmware 4.1.0.0 on a T9000, 1.0.8.9-1.1.9.9 and from 1.2.0.9 on a T8N00, 3.7.4.3 on a T8030, 3.3.7.6 on a T8223, 3.4.7.6 on a T8224, 1.0.2.2 on a T8172; never on a T8025; always on any other prefix |
+| data-channel KCP framing | `data_channel_kcp_type`: kcp_type 2 (32-byte datagram prefix, 24-byte link header; type 1: neither prefix nor second stream, the older 20-byte link header) unless the prefix is T8223, T8224, T8030 or T8025 below `webrtc_sdk_version` x.1.3, or T8N00 or T9000 below x.1.2 (the first component is not compared); an unreadable version means 1 for T8030 and T8025, else 2 |
+| sealed commands | `commands_encrypted`: AES-GCM from firmware 4.1.0.0 on a T9000, 1.0.8.9-1.1.9.9 and from 1.2.0.9 on a T8N00, 3.7.4.3 on a T8030, 3.3.7.6 on a T8223, 3.4.7.6 on a T8224, 1.0.2.2 on a T8172; never on a T8025; always on any other prefix. An unreadable version reads as 0 |
 
 ## Transport
 
@@ -924,8 +924,9 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   subheader, sealed under the data call's key where the station seals commands; a
   body-less one clear), answered by the station's acknowledgement on the COMMAND channel:
   an XZYH frame of the command's type whose body starts with the `int32le` result, read in
-  clear. A refused data call fails the open that placed it before any live call; a 480
-  there marks the client as a live call's does.
+  clear; a negative one refuses, any other is success **[app]**. A refused data call
+  fails the open that placed it before any live call; a 480 there marks the client
+  as a live call's does.
 - **Command route** (live call): each command is an XZYH frame, subheader
   `01 00 <channel> 00 <stream> 00`, sealed under the live call's media key
   ([Command encryption](#command-encryption)) where the station seals commands at its
@@ -1035,8 +1036,9 @@ notification carries `tag | iv | ciphertext` after its frame header; the station
 acknowledgement of a command is not encrypted. A HomeBase 3 acknowledges a query sealed
 under the call key with code 0 in a clear 132-byte body, header byte 0x0a 1; one that does
 not open under the call key it refuses with a clear `int32` code, header byte 0x0a 10: -104
-for the parameter query, -5 for a 1350 query **[verified]**. A station keeps its previous
-key usable across a key change, so the client tries the current key, then the previous one.
+for the parameter query, -5 for a 1350 query **[verified]**. A notification that the
+call's key does not open is tried with the key of the station's last call before it
+whose key was not empty **[app]**; commands go under the call's own key only.
 
 ## Command channel
 
@@ -1083,8 +1085,11 @@ each with its own sequence numbers and acknowledgements, and every datagram star
 | 3 | 2048 | from the station: its parameters, the storage answer and its heartbeat **[verified]**; other command results, events and file data **[app]** |
 
 The client reads and acknowledges both. A station sends what is not acknowledged again
-and again **[verified]**. A kcp_type-1 peer sends bare segments of one stream, conv 1
-**[app]**. Inside KCP every message starts with a link header:
+and again **[verified]**. With a kcp_type-1 peer both sides send bare segments of one
+stream, conv 1 **[app]**. The device's answer decides: byte 2, bit 0 of its `sdp_info` is
+set for kcp_type 2. Inside KCP every message starts with a link header, which has 24 bytes
+with kcp_type 2 and the older 20 bytes with kcp_type 1, for commands and heartbeats alike,
+both ways **[app]**; the client reads either:
 
 | offset | size | field (24-byte header; 20-byte older header) |
 |---|---|---|
@@ -1093,22 +1098,41 @@ and again **[verified]**. A kcp_type-1 peer sends bare segments of one stream, c
 | 4 | u32 | payload length (u16 in the older header) |
 | 8 (6) | u8 | 1 |
 | 12 (8) | u32 | time in seconds |
-| 16 (12) | u8 | message type: 1 command, 2 file data, 3 notification, 4 playback, 0x63 the station's heartbeat |
+| 16 (12) | u8 | message type: 1 command, 2 file data, 3 notification, 4 playback, 0x63 the station's heartbeat; 6, 7 and 0x62 below |
 | 20 (16) | u32 | sequence number |
+
+The eufy app also reads messages of types 7 and 0x62, each into a buffer of its own, and
+sends data of type 6 **[app]**; what they carry is not known. The client reads types 1 and
+3, sends type 1 only, and ignores the others (logged at DEBUG once per 5 minutes and type,
+except the heartbeat).
 
 The payload is an XZYH frame (the station's heartbeat: 8 bytes, below). KCP
 carries a message in at most 127 segments, so a
 message with its link header is at most 149,352 bytes at MTU 1200, and a payload behind
 the older header at most 65,535 bytes; the client refuses a longer one before sending.
-The device may put a 20-byte outer head before a message (`u32 0x585a5948 | u32 flags |
-u32 length | u32 CRC32 | u32 offset`); the client sends none. KCP, both header
-directions and the outer head are **[verified]**. A HomeBase 3 acknowledges a command on
-this channel with a clear frame of the command's type, an `int32le` code first (0, or
-negative for a command it cannot open) **[verified]**. The client keeps at most 256
-unread messages; when KCP has sent a segment 20 times without an acknowledgement (fast
-resends not counted; the peer went away) the channel ends with `CommunicationError`. The
-eufy app can also run this channel over QUIC, chosen per call as [Session](#session)
-says **[app]**; only KCP is implemented.
+The device puts a 20-byte outer head before its messages (`u32 0x585a5948 | u32 flags |
+u32 length | u32 CRC32 | u32 offset`), the client sends none. The eufy app requires it: it
+drops a message without one, or whose length or CRC32 does not match **[app]**. The client
+is more lenient: it takes a message without the head too, and does not check the CRC32.
+KCP, the 24-byte header both ways and the outer head are **[verified]**, kcp_type 1 is
+not. A HomeBase 3 acknowledges a command on this channel with a clear frame of the
+command's type, an `int32le` code first (0, or negative for a command it cannot open)
+**[verified]**. The client keeps at most 256 unread messages; when KCP has sent a segment
+20 times without an acknowledgement (fast resends not counted; the peer went away) the
+channel ends with `CommunicationError`. The eufy app can also run this channel over QUIC,
+chosen per call as [Session](#session) says **[app]**; only KCP is implemented.
+
+**Frames across messages.** The payloads of the station's command messages form one byte
+stream, those of its notifications another, and frames are read from the stream, not from
+the message: a frame may span several messages, and one message may hold several frames, or
+the end of one and the start of the next (`rtc/frame_stream.py`) **[app]**. The eufy app
+cuts its own frames at 120,000 bytes per message; whether and where a station cuts is not
+measured. Each new connection starts with empty streams. A frame whose rest does not come
+within 20 s is given up with everything behind it **[app]** (the client looks when the next
+message of the type comes, and gives up an unfinished header too, which the app waits for
+without a limit). At bytes that start no frame the app drops all it holds of that type; the
+client goes on at the next frame start behind them. A frame declares at most 8 MiB, the
+bound of P2P. The client puts each of its own commands in one message.
 
 **Heartbeat.** The client sends a heartbeat on every data call (a WebRTC station's session,
 the data call beside a live view, `diagnose rtc`): a command message (type 1) whose payload
@@ -1130,9 +1154,9 @@ the client waits for none. Its own heartbeat is a message of type 0x63 with the 
 client reads nothing from it. Heartbeats lost in an outage are sent again as soon as the station
 acknowledges newer segments, so they hold up no command after it. The eufy app does end a
 KCP channel on which no message of the station came after about 8 heartbeats **[app]**;
-the library does not: the ICE consent checks end a dead one. A station's COMMAND
-message of type 0x0473 is taken as an answer to the heartbeat and dropped: it acknowledges
-no command.
+the library does not: the ICE consent checks end a dead one. A frame of type 0x0473 in the
+station's command messages is taken as an answer to the heartbeat and dropped: it
+acknowledges no command.
 
 ## Station link
 
@@ -1169,16 +1193,19 @@ supervisor) is the same as over P2P; only the link differs:
 - **commands** go as XZYH frames in COMMAND messages on the data channel (route 0), the
   subheader `01 00 <channel> 00 <flag> 00` (byte 0x0b stays 0), sealed as
   [Command encryption](#command-encryption) says; a command without a body goes clear.
-  Whether a command is sealed follows the station's NOTIFY frames: sealed until the
-  first one, then as that frame was (a clear frame: clear commands). Once a frame has
-  authenticated under the media key, sealing stays on for the link, across reconnects. A
-  string command (1132, 1215-1217, 1414) carries a 128-byte public-key field after its P2P
-  body, zero-filled; a recording's playback (1025) raises `UnsupportedError`. The other
-  route, commands carried in RTCP APP packets on the media call
-  ([Command channel](#command-channel)), raises `UnsupportedError`: this link places no
+  Until the station's first NOTIFY frame its firmware decides whether a command is sealed
+  (`commands_encrypted`, [Inputs](#inputs), read from the newest device list) **[app]**, so
+  a station on old firmware is asked in the clear. A firmware the device list does not name
+  readably counts as 0 **[app]**: a station with a firmware bound is then asked in the clear
+  too. From the first NOTIFY frame on, commands go as that frame was (a clear frame: clear commands), a
+  library rule. Once a frame has authenticated under the media key, sealing stays on for the
+  link, across reconnects. A string command (1132, 1215-1217, 1414) carries a 128-byte
+  public-key field after its P2P body, zero-filled; a recording's playback (1025) raises
+  `UnsupportedError`. The other route, commands carried in RTCP APP packets on the media
+  call ([Command channel](#command-channel)), raises `UnsupportedError`: this link places no
   media call (a live call is opened only for a device behind a P2P station, [Live
-  view](#live-view-app)). Each command is sent once (KCP retransmits); the P2P resend of a command
-  with neither a receipt nor an ACK does not apply.
+  view](#live-view-app)). Each command is sent once (KCP retransmits); the P2P resend of a
+  command with neither a receipt nor an ACK does not apply.
 - **scalar settings** (the four scalar forms of [commands.md § Frame
   forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each
   goes with frame type = the command id and its P2P body in clear inside the link's seal
@@ -1189,7 +1216,7 @@ supervisor) is the same as over P2P; only the link differs:
   the caller's channel, `u32 value, char[128] owner id`; a channel + value command
   without an owner id (1013, 1202, 1205, 1206) the caller's channel, `u32 channel, u32
   value` (8 bytes). The station's acknowledgement of the command is its result (an empty
-  body 0, else its first `int32le`), as the eufy app reads it.
+  body 0, else its first `int32le`; negative refuses), as the eufy app reads it.
 - **guard mode** (T9000, T8N00, T7000, T8040): declared (eufy app), not verified on
   hardware. The arm goes as the 1350 payload with sub-command 1224 (`mode_type`) on the
   data channel, route 0, sealed as the connection's commands are; the result and the mode
@@ -1204,32 +1231,41 @@ supervisor) is the same as over P2P; only the link differs:
 - **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
   app writes it on both links: a 1350 command to the station itself names the session's
   `command_channel` in subheader byte 2 and in its body's `mChannel` (255 on every
-  WebRTC-only model, all addressed as stations); the parameter query, a JSON-text frame
-  other than 1204 and 1271, a string command and an empty-body query carry 255
+  WebRTC-only model, all addressed as stations); a JSON-text frame other than 1204
+  and 1271, a string command and an empty-body query carry 255
   (`STATION_HEADER_CHANNEL`); a command to a device names the device's channel.
-- **inbound**: a COMMAND message is the station's acknowledgement of a command and
-  reaches the session on its request channel as it came, never decrypted: an empty body
-  is code 0, any other body's first `int32le` is the code; a body of 1 to 3 bytes is no
-  acknowledgement and is dropped. On the request channel a frame only settles a command's
-  receipt (or answers a query whose reply is the acknowledgement's body, such as the
-  SD-card query 1144): it is never read as JSON, a guard-mode report or station state. A
-  NOTIFY message (station state, events, parameter dumps, command results, the storage
-  record) reaches the session on its state channel, opened when header byte 0x0a is 10;
-  its body is then clear (the link holds no static key, and the eufy app reads it as text
-  once opened). A sealed frame is authenticated (`SecurityEvent.authenticated`), a clear
-  one is not, and a clear one on a link that has seen an authenticated frame is dropped.
-  Only the request channel carries receipts. Before the link's first authenticated frame
-  nothing tells a forged clear NOTIFY from a station that sends clear: one that arrives
-  first turns the connection's commands clear and is taken unauthenticated, until a
-  sealed frame authenticates (the eufy app decides it from a per-model list the library
-  does not copy). A frame that does not decode or open is counted
-  (`SessionStats.dropped_undecodable`) and dropped; any other message type is ignored.
-  An acknowledgement whose body has the length of the last sealed command of its frame
-  type and starts with that command's GCM tag is the command as it was sent, which no
-  station acted on: the link counts it (`commands_returned_unopened` in
+- **parameter query** (1103): its form is not that of P2P **[app]**: the
+  body is `u32 255, u32 933` (`PARAM_QUERY_RTC`; 903 over P2P) and the header channel 0. A
+  HomeBase 3 answers both forms alike over WebRTC **[verified]**.
+- **inbound**: frames are read [across messages](#data-channel). A COMMAND frame is the
+  station's acknowledgement of a command and reaches the session on its request channel
+  as it came, never decrypted: an empty body is code 0, any other body's first
+  `int32le` is the code; a body of 1 to 3 bytes is no acknowledgement and is dropped. A
+  negative code is a refusal, any other is success **[app]**: the busy resend of P2P
+  ([commands.md](commands.md), codes 1 to 20) does not apply on this link, and a positive
+  code is logged at DEBUG (`command <type> acknowledged with <code>`).
+  On the request channel a frame only settles a command's receipt (or answers a query
+  whose reply is the acknowledgement's body, such as the SD-card query 1144): it is
+  never read as JSON, a guard-mode report or station state. A NOTIFY frame (station
+  state, events, parameter dumps, command results, the storage record) reaches the
+  session on its state channel, opened when header byte 0x0a is 10; its body is then
+  clear (the link holds no static key, and the eufy app reads it as text once opened).
+  A sealed frame is authenticated (`SecurityEvent.authenticated`), a clear one is not,
+  and a clear one on a link that has seen an authenticated frame is dropped. Only the
+  request channel carries receipts. Before the link's first authenticated frame nothing
+  tells a forged clear NOTIFY from a station that sends clear: one that arrives first
+  turns the connection's commands clear and is taken unauthenticated, until a sealed
+  frame authenticates (the eufy app goes by the firmware alone). A frame that does not
+  decode or open, bytes that start no frame (once per message) and a frame given up
+  unfinished are counted (`SessionStats.dropped_undecodable`) and dropped; any other
+  message type is ignored. An acknowledgement whose body has the length of the last sealed
+  command of its frame type and starts with that command's GCM tag is the command as it
+  was sent, which no station acted on: the link counts it (`commands_returned_unopened` in
   `SessionStats.rtc`; the last sealed command of at most 32 frame types is kept) and logs
-  it at DEBUG, once per 5 minutes, and its code is read as any other (a library
-  diagnostic, no app counterpart).
+  it at DEBUG, once per 5 minutes, and a code read off that tag is a failure whatever its
+  sign (a library rule, no app counterpart). A clear command that comes back as it was sent
+  is a failure too when its first word is a positive code; it is not counted, and one that
+  starts with zeros reads as an acknowledgement with code 0.
 - **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
   of its message; that is transport delivery, never success: only the station's
   acknowledgement or result settles a command, as over P2P.
@@ -1273,7 +1309,9 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   of the two names (a HomeBase 3 acknowledges both), and what the data-channel flag of the
   client's `sdp_info` changes;
 - the station link against hardware: a write and an event over the data channel, which
-  stations send their frames clear, the acknowledgements of stations other than a HomeBase 3;
+  stations send their frames clear, whether and where a station cuts a long frame into
+  messages, a kcp_type-1 station, a station on firmware that takes commands clear, what
+  message types 6, 7 and 0x62 carry, the acknowledgements of stations other than a HomeBase 3;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
 - an answer carrying `crypto_key` or `crypto_iv` on hardware (their format, and which
