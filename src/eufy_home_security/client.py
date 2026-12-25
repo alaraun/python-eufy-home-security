@@ -1179,6 +1179,7 @@ class EufySecurity:
                 cache=self.cache,
                 listed_settings=self._listed_settings,
                 cloud_refresh=self.async_refresh_cloud_state,
+                cloud_record=partial(self._read_station_record, serial),
                 login_country=self._login_country_code,
                 lock_cloud=self.cloud,
                 # listed_devices is replaced on each discovery: read it at call time
@@ -2528,9 +2529,43 @@ class EufySecurity:
             if not self._copy_locks():
                 return 0
         await self._ensure_cache_loaded()
+        news, _ = await self._apply_cloud_state(partial(self.cloud.async_get_devices, refresh=True))
+        return news
+
+    async def _read_station_record(self, serial: str) -> None:
+        """Fetch the device list now and apply it as :meth:`async_refresh_cloud_state` does,
+        for a write that starts from station ``serial``'s cloud copy: returns only when the
+        cloud itself answered with that station's record. No cached list stands in, and no
+        login is spent on it beyond the one a session the cloud ended early costs any call.
+
+        Raises the fetch's typed errors (as :meth:`async_probe_cloud_session` lists them),
+        :class:`~.exceptions.NoCachedSessionError` (nothing sent) without a usable session, and
+        :class:`~.exceptions.CommunicationError` when the answer lacks the station.
+        """
+        await self._ensure_cache_loaded()
+        cloud = self.cloud
+        without = set(cloud.regions_to_list()) - set(cloud.regions_with_session())
+        if without and not cloud.session_replaced:
+            raise NoCachedSessionError(
+                f"no usable cloud session for {', '.join(sorted(without))}; not logging in"
+            )
+        _, answered = await self._apply_cloud_state(cloud.async_fetch_devices)
+        if serial not in answered:
+            raise CommunicationError(
+                f"the cloud's device list has no current record of {redact_serial(serial)}",
+                device_sn=serial,
+            )
+
+    async def _apply_cloud_state(
+        self, fetch: Callable[[], Awaitable[list[CloudDevice]]]
+    ) -> tuple[int, frozenset[str]]:
+        """Apply the device list ``fetch`` returns as :meth:`async_refresh_cloud_state` says.
+        Returns how many station values were news, and the built stations whose record the
+        cloud answered just now: none for a list that is a cached one, and without the ones a
+        scope the cloud refuses listed earlier."""
         asked = time.monotonic()
         try:
-            devices = await self.cloud.async_get_devices(refresh=True)
+            devices = await fetch()
         except CloudError as err:
             self._cloud_failed(err, None)
             raise
@@ -2557,12 +2592,21 @@ class EufySecurity:
         records = {**kept, **fresh, **paired}
         self._set_listed_devices(records, order, devices)  # before any DevicesChanged
         news = self._apply_to_built_stations(candidates, children)
+        refused = self.cloud.refused_regions()
+        current = frozenset(
+            d.device_sn
+            for d in devices
+            if whole
+            and d.region not in refused
+            and (station := self.stations.get(d.device_sn)) is not None
+            and station.device is d
+        )
         self._apply_listed(listed)  # after the stations' DevicesChanged
         if whole:
             self._apply_online(answered, asked)
         await self._save_kept_lock_states()
         _LOGGER.debug("cloud state of %d station(s): %d new value(s)", len(self.stations), news)
-        return news
+        return news, current
 
     async def _start_cloud_state(self) -> None:
         """Start the cloud-state loop once, when there is a station or a lock no station

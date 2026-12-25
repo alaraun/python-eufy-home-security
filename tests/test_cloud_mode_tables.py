@@ -12,8 +12,21 @@ import pytest
 from eufy_home_security import EufySecurity
 from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.detection_delivery import DetectionDelivery
-from eufy_home_security.models import GuardMode, ValueSource
+from eufy_home_security.exceptions import (
+    CommandNotAppliedError,
+    CommandRejectedError,
+    CommunicationError,
+    ConfigChangedError,
+    NoCachedSessionError,
+    RateLimitedError,
+    SessionReplacedError,
+    UnsupportedError,
+)
+from eufy_home_security.models import SIREN_ACTION_PARAMS, GuardMode, ValueSource
 from eufy_home_security.p2p import session as session_module
+from eufy_home_security.p2p.mode_actions import FIELD_PARAMS, MODE_TABLE_MODES, ModeTableField
+from eufy_home_security.p2p.params import ParamDump
+from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.station import Station
 from eufy_home_security.station_config import ModeDeviceAction, StationConfig, build_station_config
 from eufy_home_security.testing import (
@@ -21,6 +34,7 @@ from eufy_home_security.testing import (
     FakeCloud,
     FakeStation,
     build_eufy_security,
+    camera_device,
     station_device,
     warm_store,
 )
@@ -64,6 +78,10 @@ class Rig:
     @property
     def fetches(self) -> int:
         return self.cloud.calls.count("devices")
+
+    async def set(self, mode: str = "home", **flags: bool) -> None:
+        """Turn the camera's own ``flags`` on or off in ``mode``."""
+        await self.station.async_set_mode_actions(mode, {self.station.serial: flags})
 
 
 type Build = Callable[..., Awaitable[Rig]]
@@ -236,3 +254,416 @@ async def test_a_paired_devices_report_is_not_mixed_with_the_cameras_copy(build:
     assert table is not None
     assert [(d.device_sn, d.action) for d in table.devices] == [(paired.device_sn, 9)]
     assert table.reported is True
+
+
+# ── writes ───────────────────────────────────────────────────────────────────
+
+#: Every bit of the app's mask but record and notification, whatever it means here.
+OTHER_BITS = 0b1_1111_0110
+
+
+def _entry(
+    mode: int, action: int, alarm: tuple[list[int], int] = ([], 0), leaving: int = 0
+) -> dict[str, Any]:
+    """The 1255 body of a camera on its own channel 0."""
+    return {
+        "account_id": SYNTHETIC.account_id,
+        "mode_id": mode,
+        "devices": [{"device_channel": 0, "action": action}],
+        "count_down_alarm": {"channel_list": alarm[0], "delay_time": alarm[1]},
+        "count_down_arm": {"channel_list": [0] if leaving else [], "delay_time": leaving},
+        "siren_sensor_action": [{"device_channel": 0, "action": 0}],
+    }
+
+
+async def test_a_write_starts_from_the_clouds_copy(build: Build) -> None:
+    """One device-list fetch before it and one after, no login; the named bit alone changes."""
+    rig = await build({**MODES, 1225: str(OTHER_BITS | 1)})
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, OTHER_BITS | 9)]
+    assert rig.block[1225] == str(OTHER_BITS | 9)
+    assert rig.block[1239] == "9"
+    assert rig.fetches == 2
+    assert set(rig.cloud.calls) == {"devices", "houses"}
+    entry = rig.entry()
+    assert (entry.action, sorted(entry.flags)) == (OTHER_BITS | 9, ["notification", "record"])
+
+
+async def test_the_list_is_fetched_right_before_the_write(build: Build) -> None:
+    """The user set the camera's own alarm in the app since the last list."""
+    rig = await build()
+    rig.block[1225] = "5"
+    rig.cloud.upload_params(rig.fake)
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 13)]
+
+
+async def test_the_clouds_delays_go_back_with_the_table(build: Build) -> None:
+    rig = await build({**MODES, 1166: "30", 1171: "45", 1510: "0"})
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 9, ([0], 30), 45)]
+    assert (rig.entry().alarm_delay, rig.entry().leaving_delay) == (30, 45)
+
+
+async def test_a_reported_delay_wins_over_the_clouds(build: Build) -> None:
+    rig = await build(dump={1166: "15"})
+    rig.cloud.set_station_params(CAM_SN, {1166: "30"}, update_time=time.time() + 60)
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 9, ([0], 15))]
+
+
+async def test_a_siren_trigger_in_the_copy_is_not_cleared(build: Build) -> None:
+    rig = await build({**MODES, 1510: "2"})
+    with pytest.raises(UnsupportedError, match="siren accessory"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_delay_the_dump_dropped_is_not_taken_from_the_copy(build: Build) -> None:
+    """The camera reported 30 before and the cloud says off: neither says what is set."""
+    rig = await build({**MODES}, dump={1166: "30"})
+    rig.fake.cloud_only_params.add(1166)
+    rig.cloud.set_station_params(CAM_SN, {1166: "0"}, update_time=T0)
+    with pytest.raises(UnsupportedError, match=r"entry delay \(param 1166\)"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+@pytest.mark.parametrize("mode", MODE_TABLE_MODES)
+async def test_every_mode_uses_its_own_parameters(build: Build, mode: GuardMode) -> None:
+    action, alarm, leaving = (
+        FIELD_PARAMS[field][mode]
+        for field in (
+            ModeTableField.ACTION,
+            ModeTableField.ALARM_DELAY,
+            ModeTableField.LEAVING_DELAY,
+        )
+    )
+    rig = await build({action: "8", alarm: "15", leaving: "60"})
+    await rig.set(mode.name.lower(), record=True)
+    assert rig.fake.mode_tables_received == [_entry(int(mode), 9, ([0], 15), 60)]
+    assert SIREN_ACTION_PARAMS[mode] not in rig.block
+
+
+async def test_a_flag_already_as_asked_sends_nothing(build: Build) -> None:
+    rig = await build()
+    assert await rig.station.async_set_mode_action("home", "record", True, device_sn=CAM_SN) == 1
+    assert rig.fake.mode_tables_received == []
+    assert rig.fetches == 1
+
+
+async def test_a_mode_the_cloud_has_no_action_for_is_refused(build: Build) -> None:
+    rig = await build({1239: "9"})
+    with pytest.raises(UnsupportedError, match="stores no home mode table"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+    assert rig.fetches == 1  # the mode may be new in the app
+
+
+async def test_an_action_the_fresh_list_no_longer_has_is_refused(build: Build) -> None:
+    rig = await build()
+    rig.cloud.devices[0]["params"] = []
+    with pytest.raises(UnsupportedError, match="stores no home mode table"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+@pytest.mark.parametrize("raw", ["-1", "on"])
+async def test_a_copy_that_is_no_mask_is_refused(build: Build, raw: str) -> None:
+    rig = await build({1225: raw})
+    with pytest.raises(UnsupportedError, match="not an action bitmask"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (CommunicationError("no route"), CommunicationError),
+        (FakeCloud.refusal(429), RateLimitedError),
+        (SessionReplacedError("another client"), SessionReplacedError),
+    ],
+)
+async def test_no_fresh_list_no_write(
+    build: Build, error: Exception, raised: type[Exception]
+) -> None:
+    """Also where a refresh falls back to the cached list."""
+    rig = await build()
+    rig.cloud.call_errors = [error]  # type: ignore[list-item]
+    with pytest.raises(raised):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+    assert rig.block[1225] == "1"
+
+
+async def test_a_write_never_logs_in(build: Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = await build()
+    monkeypatch.setattr(type(rig.client.cloud), "regions_with_session", lambda _self: [])
+    with pytest.raises(NoCachedSessionError, match="not logging in"):
+        await rig.set(notification=True)
+    assert rig.cloud.calls == []
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_list_without_the_camera_is_no_fresh_copy(build: Build) -> None:
+    """The client keeps the station and its old record until the next discovery."""
+    rig = await build()
+    rig.cloud.devices = [station_device()]
+    with pytest.raises(CommunicationError, match="no current record") as err:
+        await rig.set(notification=True)
+    assert err.value.device_sn == CAM_SN
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_record_a_refused_scope_listed_before_is_no_fresh_copy(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = await build()
+    region = rig.station.device.region
+    api = type(rig.client.cloud)
+    monkeypatch.setattr(api, "refused_regions", lambda _self: [region])
+    monkeypatch.setattr(api, "regions_to_list", lambda _self, **_: [region])
+    with pytest.raises(CommunicationError, match="no current record"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_list_that_was_not_sent_is_no_fresh_copy(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = await build()
+    monkeypatch.setattr(type(rig.client.cloud), "regions_to_list", lambda _self, **_: [])
+    with pytest.raises(CommunicationError, match="no current record"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_camera_that_refuses_the_table_raises(build: Build) -> None:
+    rig = await build(mode_table_receipt_code=-1)
+    with pytest.raises(CommandRejectedError):
+        await rig.set(notification=True)
+    assert rig.entry().action == 1
+    assert rig.config.sources["mode_tables.home"] is ValueSource.CLOUD
+    assert rig.fetches == 1
+
+
+async def test_a_dump_that_carries_the_action_must_hold_it(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the second frame of the answer too: the read waits for the action."""
+    monkeypatch.setattr("eufy_home_security.station.READBACK_DELAY", 0.0)
+    rig = await build(apply_settings=False)
+    whole = rig.fake.send_param_dump
+
+    def with_the_action(**kwargs: Any) -> None:
+        whole(**kwargs)
+        if rig.fake.mode_tables_received:
+            rows = [{"dev_type": CAM_TYPE, "param_type": 1225, "param_value": "1"}]
+            rig.fake.send_json(FrameType.PARAM_NOTIFY, {"params": rows}, **kwargs)
+
+    monkeypatch.setattr(rig.fake, "send_param_dump", with_the_action)
+    with pytest.raises(CommandNotAppliedError, match="home mode table not confirmed") as err:
+        await rig.set(notification=True)
+    assert err.value.device_sns == (CAM_SN,)
+    assert rig.entry().action == 1
+    assert rig.fetches == 1
+
+
+async def test_an_acknowledgement_without_a_receipt_confirms_nothing(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_module, "COMMAND_RESULT_TIMEOUT", 0.1)
+    rig = await build()
+    monkeypatch.setattr(rig.fake, "_on_mode_table", lambda _obj, _plain: None)
+    with pytest.raises(CommandNotAppliedError, match="without answering"):
+        await rig.set(notification=True)
+    assert rig.entry().action == 1
+
+
+# ── after a write ────────────────────────────────────────────────────────────
+
+
+async def test_the_old_copy_does_not_flip_the_written_value_back(build: Build) -> None:
+    rig = await build()
+    await rig.set(notification=True)
+    assert rig.config.sources["mode_tables.home"] is ValueSource.P2P
+    for _ in range(2):  # the camera has not uploaded yet
+        await rig.client.async_refresh_cloud_state()
+        await rig.station.async_update()
+        assert rig.entry().action == 9
+    rig.cloud.upload_params(rig.fake)
+    await rig.client.async_refresh_cloud_state()
+    assert rig.entry().action == 9
+    rig.block[1225] = "0"  # changed in the app afterwards
+    rig.cloud.upload_params(rig.fake)
+    await rig.client.async_refresh_cloud_state()
+    assert rig.entry().action == 0
+
+
+async def test_an_undated_old_copy_does_not_flip_it_back_either(build: Build) -> None:
+    rig = await build(dated=None)
+    await rig.set(notification=True)
+    await rig.client.async_refresh_cloud_state()
+    assert rig.entry().action == 9
+
+
+async def test_the_next_write_starts_from_the_last_one(build: Build) -> None:
+    """The cloud still lists the value before both."""
+    rig = await build()
+    await rig.set(notification=True)
+    await rig.set(record=False)
+    assert rig.fake.mode_tables_received == [_entry(1, 9), _entry(1, 8)]
+
+
+async def test_a_newer_copy_replaces_the_last_write(build: Build) -> None:
+    rig = await build()
+    await rig.set(notification=True)
+    rig.block[1225] = "4"
+    rig.cloud.upload_params(rig.fake)
+    await rig.set(record=True)
+    assert rig.fake.mode_tables_received[-1] == _entry(1, 5)
+
+
+async def test_a_written_mode_decides_no_delivery(build: Build) -> None:
+    """The camera reports neither value, so the answer does not come and go with a write."""
+    rig = await build()
+    await rig.set(record=False)
+    report = rig.station.detection_delivery(CAM_SN)
+    assert (report.delivery, report.sending_modes) == (DetectionDelivery.UNKNOWN, ())
+
+
+async def test_a_write_stands_when_the_second_fetch_fails(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = await build()
+    fetch = rig.client.cloud.async_fetch_devices
+    fetched: list[int] = []
+
+    async def once(**kwargs: Any) -> list[CloudDevice]:
+        fetched.append(1)
+        if len(fetched) > 1:
+            raise CommunicationError("no route")
+        return await fetch(**kwargs)
+
+    rig.client.cloud.async_fetch_devices = once  # type: ignore[method-assign]
+    with caplog.at_level("INFO", logger="eufy_home_security.station.configuration"):
+        await rig.set(notification=True)
+    assert len(fetched) == 2
+    assert rig.entry().action == 9
+    assert "was not read again: no route" in caplog.text
+    assert CAM_SN not in caplog.text
+
+
+async def test_a_report_after_the_write_does_not_block_the_next(build: Build) -> None:
+    """The camera sends its new action once, on its own; its dump still lacks it."""
+    rig = await build()
+    await rig.set(notification=True)
+    rows = [{"dev_type": CAM_TYPE, "param_type": 1225, "param_value": "9"}]
+    rig.fake.send_json(FrameType.PARAM_NOTIFY, {"params": rows})
+    await rig.station.async_update()
+    assert rig.station.session.dump_has_carried(0, 1225)
+    await rig.set(record=False)
+    assert rig.fake.mode_tables_received[-1] == _entry(1, 8)
+
+
+# ── a stale revision ─────────────────────────────────────────────────────────
+
+
+async def _with_revision(rig: Rig, revision: int, **flags: bool) -> None:
+    await rig.station.async_set_mode_actions("home", {CAM_SN: flags}, expect_revision=revision)
+
+
+async def test_a_change_in_the_app_is_a_changed_configuration(build: Build) -> None:
+    rig = await build()
+    shown = rig.config.revision
+    rig.block[1239] = "1"  # another mode's action
+    rig.cloud.upload_params(rig.fake)
+    with pytest.raises(ConfigChangedError) as err:
+        await _with_revision(rig, shown, notification=True)
+    assert err.value.config.revision == rig.config.revision != shown
+    assert rig.fake.mode_tables_received == []
+    await _with_revision(rig, err.value.config.revision, notification=True)
+    assert rig.block[1225] == "9"
+
+
+async def test_a_stale_revision_is_refused_before_the_fetch(build: Build) -> None:
+    rig = await build()
+    with pytest.raises(ConfigChangedError):
+        await _with_revision(rig, 1, notification=True)
+    assert rig.fetches == 0
+
+
+async def test_the_copy_catching_up_is_no_changed_configuration(build: Build) -> None:
+    """The upload of the first write arrives between two edits of one configuration card."""
+    rig = await build()
+    await _with_revision(rig, rig.config.revision, notification=True)
+    shown = rig.config.revision
+    rig.cloud.upload_params(rig.fake)
+    await _with_revision(rig, shown, record=False)
+    assert rig.fake.mode_tables_received == [_entry(1, 9), _entry(1, 8)]
+
+
+# ── cameras the rule leaves out ──────────────────────────────────────────────
+
+
+async def test_a_reported_mode_is_written_without_the_cloud(build: Build) -> None:
+    rig = await build({1239: "9"}, dump={1225: "5", 1166: "0", 1171: "0", 1510: "0"})
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 13)]
+    assert rig.cloud.calls == []
+
+
+async def test_a_partial_read_of_a_reported_mode_is_refused(build: Build) -> None:
+    """A dump has carried the action before: the camera reports it, this read lacks it."""
+    rig = await build({1239: "9"}, dump={1225: "5"})
+    rig.fake.cloud_only_params.add(1225)
+    rig.cloud.set_station_params(CAM_SN, {1225: "5"}, update_time=T0)
+    with pytest.raises(UnsupportedError, match="does not report its home actions"):
+        await rig.set(notification=True)
+    assert rig.cloud.calls == []
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_paired_device_with_the_mode_blocks_the_write(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The table would drop it: its action is in the cloud's copy too."""
+    rig = await build()
+    rig.cloud.devices.append(
+        {
+            **camera_device(station_sn=CAM_SN, channel=3),
+            "params": [{"param_type": 1225, "param_value": "7"}],
+        }
+    )
+    await rig.client.async_refresh_cloud_state()
+    dump = ParamDump()
+    dump.devices = {255: {1224: "1"}, 0: {1224: "1"}, 3: {1101: "80"}}
+
+    async def read(**_: object) -> ParamDump:
+        return dump
+
+    monkeypatch.setattr(rig.station.session, "async_get_params", read)
+    with pytest.raises(UnsupportedError, match="does not report its home actions"):
+        await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+    await rig.set("away", record=False)  # the paired device has no action for Away
+    assert rig.fake.mode_tables_received == [_entry(0, 8)]
+
+
+async def test_a_battery_camera_is_written_the_same_way(build: Build) -> None:
+    rig = await build(serial=BATTERY_SN, device_type=BATTERY_TYPE, read=False)
+    rig.block[1225] = "5"
+    rig.cloud.upload_params(rig.fake)
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 13)]
+    await rig.client.async_refresh_cloud_state()
+    assert rig.entry().action == 13
+    assert rig.fetches == 3
+
+
+async def test_a_battery_cameras_undated_copy_is_the_fetched_one(build: Build) -> None:
+    """Its state keeps an undated value it has; the write takes the one just listed."""
+    rig = await build(serial=BATTERY_SN, device_type=BATTERY_TYPE, dated=None, read=False)
+    rig.cloud.set_station_params(BATTERY_SN, {1225: "5"})
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 13)]

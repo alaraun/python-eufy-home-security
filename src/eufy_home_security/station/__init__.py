@@ -1260,6 +1260,7 @@ class Station:
         cache: SessionCache | None = None,
         listed_settings: Callable[[str], Sequence[Setting]] | None = None,
         cloud_refresh: Callable[[], Awaitable[object]] | None = None,
+        cloud_record: Callable[[], Awaitable[None]] | None = None,
         login_country: Callable[[], str | None] | None = None,
         lock_cloud: LockCloud | None = None,
         account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
@@ -1270,6 +1271,9 @@ class Station:
         without a bundled file (the client's model scan); None lists nothing.
         ``cloud_refresh`` reads the cloud device list and applies it
         (:meth:`async_get_config` with ``refresh``); None reads no cloud.
+        ``cloud_record`` does the same for a mode-table write that starts from the cloud's
+        copy (:meth:`async_set_mode_actions`): it raises unless the cloud answered with this
+        station's record just now; None refuses such a write.
         ``login_country`` gives the country the account logs in with (None: unknown).
         ``lock_cloud`` gives lock commands the account's user id, its display name (the
         sender they name) and the locks' public keys (the cloud client); None sends no lock
@@ -1293,6 +1297,7 @@ class Station:
         self._cache = cache
         self._listed_settings = listed_settings
         self._cloud_refresh = cloud_refresh
+        self._cloud_record = cloud_record
         self._login_country = login_country
         self._account_list = account_devices
         self._rtc_live = rtc_live
@@ -2556,6 +2561,20 @@ class Station:
             values[pid] = value
             sources[pid] = ValueSource.P2P if origin is None else origin.value_source
         return values, sources
+
+    def _latest_own_param(self, pid: int) -> str | None:
+        """The latest value of the station's own parameter ``pid`` by the dates, for a write
+        that starts from the cloud's copy: the cloud's, unless the held one (this library's own
+        write, a report of the station) is one the cloud has not replaced since."""
+        key = (STATION_CHANNEL, pid)
+        held = self.session.params.get(key)
+        listed = next((p.value for p in self.device.cloud_params if p.param_id == pid), None)
+        if held is None or self.session.param_origins.get(key) is ParamOrigin.CLOUD:
+            return listed
+        cloud = self._cloud.get(pid)
+        if cloud is not None and cloud.newer_than(self.session.param_time(key) or 0.0):
+            return cloud.value
+        return held
 
     def _unreported_mode_params(
         self, product_code: str | None, sources: Mapping[int, ValueSource]
