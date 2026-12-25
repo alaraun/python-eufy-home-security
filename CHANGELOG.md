@@ -4,6 +4,31 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.30](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.29...v0.4.30) (2026-12-25)
+
+
+### Features
+
+* **p2p:** keep the last 20 connects and commands of each station in its stats (`last_connects`, `last_commands`), with what started them, how they ended, how long they took and their age, so that one diagnostics download shows the order of a failure; they hold no values or identifiers and are emptied by a restart ([#401](https://github.com/alaraun/python-eufy-home-security/issues/401)) ([9c864ad](https://github.com/alaraun/python-eufy-home-security/commit/9c864ad58fc227398cd1120cb0ae2ddbf68824e5))
+* **rtc:** record in last_attempts how long each WebRTC link was up, what ended it and whether the station still answered or sent data ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#403](https://github.com/alaraun/python-eufy-home-security/issues/403)) ([9b2f61e](https://github.com/alaraun/python-eufy-home-security/commit/9b2f61eb933697ed532c3cf625565fc41224c065))
+
+
+### Bug Fixes
+
+* **rtc:** key WebRTC calls with the client's own call key, as the eufy app does, and report whether the station's answer repeats it ([#398](https://github.com/alaraun/python-eufy-home-security/issues/398)) ([53dc4e6](https://github.com/alaraun/python-eufy-home-security/commit/53dc4e6e2485d3db5432804c435566a8abb55f3e))
+* **rtc:** log in with the key exchange before every WebRTC call: removes the 480 refusals of calls placed after a login with a saved session key (every connect after the first one of a process); report how the last connects ended ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#399](https://github.com/alaraun/python-eufy-home-security/issues/399)) ([fafe88d](https://github.com/alaraun/python-eufy-home-security/commit/fafe88d8303a4057d702a2f98dfc2421307c37d2))
+* **rtc:** never take the client's own ICE candidate as the station's, which could connect the client to itself and leave every command unanswered ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#397](https://github.com/alaraun/python-eufy-home-security/issues/397)) ([022bdea](https://github.com/alaraun/python-eufy-home-security/commit/022bdea5b1ae0e661a570ca7345760b3760fefa8))
+* **rtc:** offer the client's own relay ICE candidate only when no direct path answers, 1 to 8 s after its checks begin (the library's own choice; the eufy app always offers it) ([#405](https://github.com/alaraun/python-eufy-home-security/issues/405)) ([63ba166](https://github.com/alaraun/python-eufy-home-security/commit/63ba1661944c5f26b48ff96ee754d97d397f3582))
+* **rtc:** send a WebRTC call again until the station answers it, as the eufy app does, and place a new one after 20 s of silence (10 s for a live view); a station that stays silent is called less often, with pauses of up to 64 s; a live view no longer hangs when another one replaces the signaling login; diagnostics show how many calls and copies each connect took ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#400](https://github.com/alaraun/python-eufy-home-security/issues/400)) ([b800788](https://github.com/alaraun/python-eufy-home-security/commit/b800788c2d49a9d174accdce94e2aeebb1114ff8))
+* **rtc:** send the eufy app's heartbeat on WebRTC data channels, so an idle connection to a HomeBase 3 is no longer lost after about 50 s ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#402](https://github.com/alaraun/python-eufy-home-security/issues/402)) ([86563eb](https://github.com/alaraun/python-eufy-home-security/commit/86563eb24d812fa38edc405238e6f50a71cd7b1b))
+* **rtc:** the sign-in for WebRTC no longer fails when the host's clock differs from eufy's server by a second or more, which also happened now and then with a correct clock ([#399](https://github.com/alaraun/python-eufy-home-security/issues/399)) ([fafe88d](https://github.com/alaraun/python-eufy-home-security/commit/fafe88d8303a4057d702a2f98dfc2421307c37d2))
+* **testing:** `short_timeouts` also shortens the wait for an unanswered storage query ([#395](https://github.com/alaraun/python-eufy-home-security/issues/395)) ([3a4a265](https://github.com/alaraun/python-eufy-home-security/commit/3a4a265d6de465da1c51cda7ab807bd693d3b586))
+
+
+### Documentation
+
+* say that WebRTC connections are set up by eufy's servers and may run over eufy's relay, also on the station's LAN ([#404](https://github.com/alaraun/python-eufy-home-security/issues/404)) ([d4cf7db](https://github.com/alaraun/python-eufy-home-security/commit/d4cf7dbd356cf8a797b43ec3639b45d74f057103))
+
 ## [0.4.29](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.28...v0.4.29) (2026-12-24)
 
 
