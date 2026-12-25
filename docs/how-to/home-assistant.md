@@ -1487,23 +1487,51 @@ A closed session (`async_close`) never reconnects on its own — build a new
   `own_station` defaults to False, the answer for a paired device. Its other bits (its own
   siren, its light) mean something else than on a paired camera: they have no name, show in
   `ModeDeviceAction.action` only and are kept as read on every write. Refused before
-  anything is sent (`UnsupportedError`): any other flag, a delay, a mode the camera does
-  not report in the fresh read (a T8400 without Custom 2, say), a siren accessory set for
+  anything is sent (`UnsupportedError`): any other flag, a delay, a mode neither the camera
+  nor the cloud's copy has (a T8400 without Custom 2, say), a siren accessory set for
   the mode, and a device paired to such a camera. The camera has no `camera_action_<mode>`
   setting, so no raw mask can be written. The write is declared: no camera on its own has
-  been seen accepting it, so one that ignores it ends in `CommandNotAppliedError` from the
-  read-back, and one that refuses it in `CommandRejectedError`.
+  been seen accepting it. One that refuses it ends in `CommandRejectedError`, and one that
+  ignores it in `CommandNotAppliedError` where the camera reports the action or answers with
+  no result.
 
   *Declared* does not say that the camera reports its actions over the local connection.
-  Some do not (users' reports show a T8414 and a T8420): `station.config` then has no
-  table for the mode (or the cloud's copy, on a camera reached on demand), and a write is
-  refused with a text that says so, since it starts from a fresh read only. The write also
-  replaces the mode's entry delay, exit delay and siren trigger. It sends the delays as
-  the camera reports them. When the fresh read lacks one of the three (it waits a second
-  for it) and an earlier read or the cloud's copy has it on, the camera is read again,
-  three reads in all, and the write then refused, naming the parameters. One that no copy
-  has on goes out as 0. Show the message of either refusal as it is: it tells the user to
-  change the action in the eufy app, or to try again first.
+  Some do not (users' reports show a T8400, a T8410, a T8414 and a T8420), and only the
+  cloud's device list has them. The library handles both, per mode, and the calls above stay
+  the same:
+  - `station.config` takes the mode's table from the cloud's copy. On a camera with a held
+    connection `config.sources` then says `CLOUD` and `ModeTableView.reported` is False. A
+    camera reached on demand (battery, `station.connects_on_demand`) has the cloud's snapshot
+    as its state: source `P2P` and `reported` True, whether or not the camera itself ever
+    reported the mode. A change made in the app shows with the next cloud refresh.
+  - A write reads the camera up to three times, fetches the device list right before it
+    sends, and changes the named flag of the action listed there; a value this library
+    wrote, or the camera reported, that the cloud has not replaced since counts first. The
+    camera's zero receipt confirms the write where its dump still lacks the action, and
+    the list is then fetched once more. `station.config` shows the written value (source
+    `P2P`) until the cloud's value changes after the write. Those reads and the confirming
+    one wait a second each: allow for about 4 s on top of the two cloud requests.
+  - Nothing is sent when that fetch fails, and the fetch's own error comes out:
+    `CommunicationError` (also when the list has no current record of the camera),
+    `RateLimitedError`, `SessionReplacedError`, or `NoCachedSessionError` where the account
+    has no usable session (the write does not log in for it).
+  - Nor is anything sent (`UnsupportedError`) while the list lacks a delay or siren trigger
+    it had on before: the write would turn it off. The refusal ends when a list or the camera
+    has the value again, on or off. A restart ends it too, and the next write then turns
+    the value off.
+  - A change made in the app after the write was sent wins over the written value once the
+    cloud lists it, and the next write starts from it. The write's time on this host is
+    compared with the cloud's date in whole seconds.
+  - With `expect_revision`, a value the fetch changed raises `ConfigChangedError`.
+
+  A write also replaces the mode's entry delay, exit delay and siren trigger. It sends the
+  delays as the camera reports them, or as the cloud lists them where the write starts from
+  its copy. When the camera reports the action and the fresh read lacks one of the three (it
+  waits a second for it) while an earlier read or the cloud's copy has it on, the camera is
+  read again, three reads in all, and the write then refused, naming the parameters. So is a
+  write whose fresh read lacks an action the camera reported before. One that no copy has on
+  goes out as 0. Show the message of either refusal as it is: it tells the user to change the
+  action in the eufy app, or to try again first.
 
   The grade follows the route the app takes to the camera: a product it reaches only over
   WebRTC is `UNKNOWN` (T8174, T8180 and T8404 always; a T8170 from its firmware 3.4.0.0,
@@ -4441,7 +4469,9 @@ station.config  # the same, built from the current state, no I/O
   - `ACTION_PARAMS` (T8001, T8002, T8010, T8025): the devices' per-mode parameters only.
     So does a camera or doorbell that is its own station: its table has its own entry
     (`ModeDeviceAction.own_station` is True), whose `flags` hold `record` and
-    `notification` only.
+    `notification` only. A mode it does not report has the cloud's copy of those
+    parameters; `ModeTableView.reported` is then False on a held connection, and True on a
+    camera reached on demand, whose state is that copy.
   - `HB3_TABLES` (T8030): the devices' parameters, else 1157-1161 / 1177.
   - `PRO_ALARM` (T8020, T8023, T8024, T8026): the devices' parameters, as the eufy app
     reads these models, else the station's 61300 Home, 61301 Away, 61307-61309 Custom 1-3
@@ -4551,13 +4581,15 @@ await station.async_set_mode_actions("away", {cam_sn: {"camera_siren": True}})
   `station.config` shows the written value at once (source `P2P`) until the cloud's copy
   changes after the write; the next cloud refresh then carries it. A mode table a
   pro-alarm station keeps only in its stored copy (61300-61309) is confirmed the same
-  way: by the dump where it carries the param, else by the zero receipt.
+  way: by the dump where it carries the param, else by the zero receipt. So is a mode that
+  a camera on its own does not report.
 - **Never blind.** A mode table write replaces the whole mode, so it is refused before
   sending (`UnsupportedError`) when neither the devices' parameters nor the stored copy
   give the current table, when the stored copy does not decode, or when it makes a
   trigger sound a siren accessory (the library's table would clear that). On a camera that
-  is its own station the camera's own fresh parameters are the only source, and a delay or
-  siren trigger they lack while another copy has it on is a refusal too.
+  is its own station the source is the camera's own fresh parameters, or, for a mode it
+  does not report, a device list fetched for the write; a delay or siren trigger the fresh
+  parameters lack while another copy has it on is a refusal too.
 - **Ask first.** `StationFeature.alarm_affecting` names the writes that change how the
   station alarms (schedule, mode tables and delays, guard mode): confirm those with the
   user. Within a mode table, `MODE_ACTION_ALARM_AFFECTING` names the flags that make a
@@ -4638,7 +4670,7 @@ away = station.detection_delivery(device_sn, mode=GuardMode.AWAY)  # a mode not 
 |---|---|---|
 | `SENT` | Notification on in the graded mode (`report.mode`), or no action set for the device in that mode while its own actions are reported: its block in the dump or the stored table (the eufy app reads a missing action as on) | nothing |
 | `NOT_SENT_IN_MODE` | Notification off in the graded mode | tell the user (below); never mark entities unavailable: the device works and records |
-| `UNKNOWN` | no configuration yet, the graded mode unknown, Schedule without a slot mode, Geofencing, a mode whose table the station does not report (on a HomeBase 3 a custom mode no device block carries and no stored table backs); a device no table lists whose own actions are not reported (no block in the dump and no stored table); a device on a channel the cloud lists for several devices; the station itself, a keypad, a device of unknown kind (no Notification action); a device not paired here | nothing |
+| `UNKNOWN` | no configuration yet, the graded mode unknown, Schedule without a slot mode, Geofencing, a mode whose table the station does not report (on a HomeBase 3 a custom mode no device block carries and no stored table backs; on a camera on its own with a held connection a mode only the cloud's copy has, `ModeTableView.reported` False; one reached on demand is judged by the cloud's snapshot, its state); a device no table lists whose own actions are not reported (no block in the dump and no stored table); a device on a channel the cloud lists for several devices; the station itself, a keypad, a device of unknown kind (no Notification action); a device not paired here | nothing |
 
 - **Which mode.** The mode in force: the session's latest (a dump, a `0x047F` mode report,
   a push), else `config.effective_mode`. Off and Disarmed both read the Disarmed table
@@ -5154,6 +5186,10 @@ can prove what a boundary mock cannot:
   `mode_list_params` / `schedule_params` give the same values for the cloud's copy
   (`FakeCloud.set_station_params`), its online status with `FakeCloud.set_online_status`.
   See [testing.md](testing.md#controlling-the-fakes).
+- **A camera on its own whose per-mode actions only the cloud has:**
+  `FakeStation(serial=…, params={30: {1224: "1", 1225: "1"}}, cloud_only_params={1225})` with
+  `station_device(serial, standalone=True)`; `FakeCloud.upload_params(fake)` is the camera's
+  upload. See [testing.md](testing.md#controlling-the-fakes).
 - **A standalone battery camera:** a device-list entry whose `parent_sn` is its own serial
   (build it as `"T8170" + SYNTHETIC.station_sn[5:]`), `device_type` 48, `device_channel` 0,
   a `p2p_did`, and a `params` list (`param_type`, `param_value`, `update_time`) for its

@@ -118,6 +118,11 @@ async def test_warm_start_needs_no_cloud() -> None:
   actions); a mode table (1255) that names its `own_channel` (0) lands there.
   Give the block the mode's delays and siren trigger too (1166, 1171 and 1510 `"0"` for
   Home): a write waits a second for those a camera does not report.
+  `cloud_only_params={1225, 1239}` leaves parameters of that block out of the dump, as some
+  cameras on their own do. List the camera with `station_device(serial, standalone=True)`
+  and call `FakeCloud.upload_params(station)` to put their values into the cloud's copy, at
+  the start and again after a write or a change made "in the app"; until then the copy keeps
+  the old value.
   `mode_table_receipt_code` makes a fake refuse a mode table and `apply_settings=False`
   answer it without applying it; `mode_tables_received` lists every table sent.
   `device_ping_every` has the fake ping each session with 1152 that often, as a T8420 does,
@@ -169,7 +174,7 @@ async def test_warm_start_needs_no_cloud() -> None:
   fake's parameter dump. A HomeBase 3 keeps them in the cloud's copy instead: pass the
   same `{param: value}` to `station_device(params=...)` or
   `FakeCloud.set_station_params(serial, params)`, which the client reads at its next
-  device-list fetch (`async_discover(refresh=True)`).
+  device-list fetch (`async_discover(refresh=True)`); `update_time=` dates them.
 - **Online status.** `station_device` lists its station online (parameter 1140 `"1"`).
   `FakeCloud.set_online_status(serial, hub_status=, device_status=)` changes 1140 and 1131
   of any listed device from the next fetch on (`"0"` offline, None leaves the status out);

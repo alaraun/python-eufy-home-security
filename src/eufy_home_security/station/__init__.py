@@ -9,6 +9,7 @@ import contextlib
 import ipaddress
 import itertools
 import logging
+import math
 import re
 import time
 from collections import Counter
@@ -816,6 +817,13 @@ class StationState:
     this library's own write yields to a cloud value that changed after the write."""
     param_sources: Mapping[int, ValueSource] = field(default_factory=dict, repr=False)
     """Where each value of :attr:`setting_params` came from (P2P, NOTIFY or CLOUD)."""
+    unreported_mode_params: frozenset[int] = field(
+        default_factory=frozenset, repr=False, compare=False
+    )
+    """The per-mode action and delay parameters of a camera that is its own station
+    (:data:`~..p2p.mode_actions.MODE_TABLE_PARAMS`) that :attr:`setting_params` has only from
+    the cloud's copy or from this library's own write: the camera reports none of them. Empty
+    for a hub, and for a camera reached on demand, whose state is the cloud's snapshot."""
 
     @property
     def cloud_param_ids(self) -> tuple[int, ...]:
@@ -1223,11 +1231,15 @@ class _CloudValue:
     seen_at: float
     """When this library first saw the value as it stands (its own clock)."""
 
-    def newer_than(self, written_at: float) -> bool:
+    def newer_than(self, written_at: float, *, whole_second: bool = False) -> bool:
         """Whether this value supersedes one this library wrote at ``written_at``: it
-        changed on a refresh after the write, and the cloud does not date it before."""
+        changed on a refresh after the write, and the cloud does not date it before.
+        ``whole_second`` takes the cloud's dates as the whole seconds they are: a value dated
+        in the second of the write counts as newer, since :attr:`seen_at` already rules out
+        one that was listed before the write."""
+        dated_from = math.floor(written_at) if whole_second else written_at
         return self.seen_at > written_at and (
-            self.updated_at is None or self.updated_at >= written_at
+            self.updated_at is None or self.updated_at >= dated_from
         )
 
 
@@ -1253,6 +1265,7 @@ class Station:
         cache: SessionCache | None = None,
         listed_settings: Callable[[str], Sequence[Setting]] | None = None,
         cloud_refresh: Callable[[], Awaitable[object]] | None = None,
+        cloud_record: Callable[[], Awaitable[None]] | None = None,
         login_country: Callable[[], str | None] | None = None,
         lock_cloud: LockCloud | None = None,
         account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
@@ -1263,6 +1276,9 @@ class Station:
         without a bundled file (the client's model scan); None lists nothing.
         ``cloud_refresh`` reads the cloud device list and applies it
         (:meth:`async_get_config` with ``refresh``); None reads no cloud.
+        ``cloud_record`` does the same for a mode-table write that starts from the cloud's
+        copy (:meth:`async_set_mode_actions`): it raises unless the cloud answered with this
+        station's record just now; None refuses such a write.
         ``login_country`` gives the country the account logs in with (None: unknown).
         ``lock_cloud`` gives lock commands the account's user id, its display name (the
         sender they name) and the locks' public keys (the cloud client); None sends no lock
@@ -1286,6 +1302,7 @@ class Station:
         self._cache = cache
         self._listed_settings = listed_settings
         self._cloud_refresh = cloud_refresh
+        self._cloud_record = cloud_record
         self._login_country = login_country
         self._account_list = account_devices
         self._rtc_live = rtc_live
@@ -1306,6 +1323,9 @@ class Station:
         self._cloud: dict[int, _CloudValue] = {}
         """The cloud list's copy of the station's own parameters (a station reached on
         demand files them in its session instead)."""
+        self._listed_params: dict[int, _CloudValue] = {}
+        """The same on every station, also one reached on demand: when this library first saw
+        each value of the newest list."""
         self._cloud_time_zone: _CloudValue | None = None
         """The station entry's ``time_zone``."""
         self._lens_reads: dict[int, int] = {}
@@ -2285,11 +2305,17 @@ class Station:
             self._settings_memo.clear()
         refirmed = device.firmware_versions != old.firmware_versions
         now = time.time()
-        params = {} if self.connects_on_demand else {p.param_id: p for p in device.cloud_params}
-        cloud = {
-            pid: _cloud_value(self._cloud.get(pid), p.value, p.updated_at, now)
-            for pid, p in params.items()
+        before = self._listed_params
+        listed = self._listed_params = {
+            p.param_id: _cloud_value(before.get(p.param_id), p.value, p.updated_at, now)
+            for p in device.cloud_params
         }
+        self._configuration.note_listed_params(
+            {pid: v.value for pid, v in before.items()},
+            {pid: v.value for pid, v in listed.items()},
+            now,
+        )
+        cloud = {} if self.connects_on_demand else listed
         news = sum(1 for pid, v in cloud.items() if self._cloud.get(pid) != v)
         news += len(self._cloud.keys() - cloud.keys())
         zone = device.time_zone
@@ -2298,8 +2324,16 @@ class Station:
         self._cloud, self._cloud_time_zone = cloud, time_zone
         if self.connects_on_demand:
             dev_type = device.device_type if self.is_standalone else STATION_CHANNEL
+            written = {pid for pid in listed if self._wrote_mode_param(pid)}
+            replaced = {pid for pid in written if self._replaces_held(pid, listed[pid])}
             news += self.session.ingest_cloud_params(
-                dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
+                dev_type,
+                (
+                    (p.param_id, p.value, p.updated_at)
+                    for p in device.cloud_params
+                    if p.param_id not in written - replaced
+                ),
+                replace=replaced,
             )
         self._on_dump_complete()
         news += self._apply_paired_motion_reports(now)
@@ -2505,6 +2539,7 @@ class Station:
             settings=own_settings,
             setting_params=setting_params,
             param_sources=param_sources,
+            unreported_mode_params=self._unreported_mode_params(product_code, param_sources),
             settings_by_serial={
                 serial: self._settings_by_key(serial)
                 for serial in dict.fromkeys((self.serial, *(d.device_sn for d in self.devices)))
@@ -2542,12 +2577,58 @@ class Station:
             if (
                 origin is ParamOrigin.LOCAL_WRITE
                 and pid in cloud
-                and cloud[pid].newer_than(self.session.param_time(key) or 0.0)
+                and self._replaces_held(pid, cloud[pid])
             ):
                 continue
             values[pid] = value
             sources[pid] = ValueSource.P2P if origin is None else origin.value_source
         return values, sources
+
+    def _latest_own_param(self, pid: int) -> str | None:
+        """The latest value of the station's own parameter ``pid`` by the dates, for a write
+        that starts from the cloud's copy: the cloud's, unless the held one (this library's own
+        write, a report of the station) is one the cloud has not replaced since."""
+        key = (STATION_CHANNEL, pid)
+        held = self.session.params.get(key)
+        listed = next((p.value for p in self.device.cloud_params if p.param_id == pid), None)
+        if held is None or self.session.param_origins.get(key) is ParamOrigin.CLOUD:
+            return listed
+        cloud = self._cloud.get(pid)
+        if cloud is not None and self._replaces_held(pid, cloud):
+            return cloud.value
+        return held
+
+    def _wrote_mode_param(self, pid: int) -> bool:
+        """Whether the held value of the station's own ``pid`` is a per-mode parameter this
+        library wrote, dated from the send."""
+        origin = self.session.param_origins.get((STATION_CHANNEL, pid))
+        return origin is ParamOrigin.LOCAL_WRITE and pid in MODE_TABLE_PARAMS
+
+    def _replaces_held(self, pid: int, cloud: _CloudValue) -> bool:
+        """Whether ``cloud`` is newer than the held value of the station's own ``pid``."""
+        return cloud.newer_than(
+            self.session.param_time((STATION_CHANNEL, pid)) or 0.0,
+            whole_second=self._wrote_mode_param(pid),
+        )
+
+    def _unreported_mode_params(
+        self, product_code: str | None, sources: Mapping[int, ValueSource]
+    ) -> frozenset[int]:
+        """:attr:`StationState.unreported_mode_params` of a state with ``sources`` as its
+        :attr:`StationState.param_sources`."""
+        if (
+            self.connects_on_demand
+            or own_channel(self.device) is None
+            or is_station_model(product_code)
+        ):
+            return frozenset()
+        origins = self.session.param_origins
+        return frozenset(
+            pid
+            for pid in MODE_TABLE_PARAMS.keys() & sources.keys()
+            if sources[pid] is ValueSource.CLOUD
+            or origins.get((STATION_CHANNEL, pid)) is ParamOrigin.LOCAL_WRITE
+        )
 
     # ── writes ───────────────────────────────────────────────────────────────
 
@@ -2884,11 +2965,14 @@ class Station:
 
         A camera or doorbell that is its own station (no HomeBase) takes its own serial
         with ``record`` and ``notification`` only, and no delay. Its other bits and the
-        mode's delays are written back as read; a device paired to it, a mode it does not
-        report and a mode with a siren accessory set are refused, and so is a mode whose
-        delay or siren trigger the fresh read lacks while an earlier read or the cloud's
-        copy has it on (the table would turn it off; one no copy has on goes out as 0).
-        Declared: not seen accepted by such a camera.
+        mode's delays are written back as read; a device paired to it, a mode neither it nor
+        the cloud's copy has and a mode with a siren accessory set are refused, and so is a
+        mode whose delay or siren trigger the fresh read lacks while an earlier read or the
+        cloud's copy has it on (the table would turn it off; one no copy has on goes out as
+        0). A mode the camera never reports starts from the cloud's copy: the device list is
+        fetched right before the write, whose typed errors come out with nothing sent, the
+        camera's zero receipt confirms the write where no dump carries the action, and the
+        list is fetched once more. Declared: not seen accepted by such a camera.
 
         The whole mode is read fresh once, every change is applied to it with every other
         bit and value kept, the table is sent once (``SET_ALL_ACTION``) and every value

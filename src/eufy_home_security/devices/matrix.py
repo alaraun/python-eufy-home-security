@@ -180,8 +180,8 @@ def _own_station_section() -> list[str]:
         "",
         "The `mode_tables` grade of a camera or doorbell without a HomeBase. Where it is "
         "*declared*, the library writes the camera's `record` and `notification` actions "
-        "per mode, provided the camera reports them over the local connection (one whose "
-        "actions only the cloud has is refused); no camera has been seen accepting the "
+        "per mode, starting from what the camera reports or, for a mode it does not report, "
+        "from the cloud's copy fetched for the write; no camera has been seen accepting the "
         "write. Every other station configuration feature is *unknown* there.",
         "",
         "The table reads an unknown firmware. A product whose route depends on its firmware "

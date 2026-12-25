@@ -751,6 +751,10 @@ class FakeStation:
     signed_actions: bool = False
     """Report an action mask a 1255 write sets as a signed byte where it has bit 128 and
     fits a byte (137 as -119), as a HomeBase 2 reports one."""
+    cloud_only_params: set[int] = field(default_factory=set)
+    """Parameters of :attr:`params` the dump leaves out, as a camera on its own can leave out
+    its per-mode actions: only the cloud's copy has them (:meth:`.FakeCloud.upload_params`).
+    A write still sets them in :attr:`params`."""
     own_channel: int = 0
     """The ``device_channel`` of a device that is its own station: a 1255 entry for it lands
     in the fake's one block, labelled with the cloud device type (:meth:`_own_label`)."""
@@ -2525,6 +2529,7 @@ class FakeStation:
             params = [
                 {"dev_type": dev_type, "param_type": pid, "param_value": value}
                 for pid, value in self.params[dev_type].items()
+                if pid not in self.cloud_only_params
             ]
             body = {"params": params, "main_sw_version": "3.8.7.4"}
             if dev_type == STATION_CHANNEL:

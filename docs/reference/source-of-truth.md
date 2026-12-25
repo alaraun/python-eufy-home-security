@@ -151,6 +151,15 @@ value changed after the write (and not dated before it by its `update_time`); th
 that cloud value wins. `StationState.cloud_param_ids` lists the ids read from the
 cloud, for diagnostics.
 
+The per-mode actions of a camera that is its own station follow the same order
+(`StationConfig.mode_tables`): the dump, and for a mode it lacks the cloud's copy or the
+library's own write (`ModeTableView.reported` False). A camera reached on demand has the
+cloud's snapshot merged into its state instead, so its table counts as reported (source P2P)
+and `detection_delivery` judges it. A write of a mode the camera does not report fetches the
+list first and starts from it. The written action is dated from its send and compared with the
+cloud's `update_time` in whole seconds: in the same second a value new to the list wins, and a
+value listed before the send never does.
+
 ## Freshness
 
 | value | how it becomes current |
