@@ -132,6 +132,10 @@ async def test_the_reread_goes_out_before_the_stop_so_no_stop_wait(
 
     assert image.source is ImageSource.LIVE
     assert fake.preset_queries_while_streaming == [True]
+    # The job does not wait for the stop it sent: give the datagram the time to arrive.
+    async with asyncio.timeout(3):
+        while len(log) < 2:
+            await asyncio.sleep(0.005)
     assert log == ["query", "stop"]
     # The answer was in before the capture let the camera go.
     order = [type(e) for e in events if isinstance(e, PresetsChanged | CameraBusyChanged)]

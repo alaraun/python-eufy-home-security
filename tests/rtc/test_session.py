@@ -86,6 +86,7 @@ from eufy_home_security.testing.rtc import (
     PipeIce,
     rtc_config,
 )
+from tests.loopback import needs_second_loopback
 
 from .test__tasks import converts_its_cancel
 from .turn_stand_in import TurnStandIn
@@ -888,6 +889,7 @@ async def test_a_reconnect_refused_without_a_100_keeps_the_login_server(
     assert MessageType.DISCOVER not in fake.kinds()
 
 
+@needs_second_loopback
 async def test_a_start_after_a_failover_logs_in_where_the_last_login_succeeded(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2771,6 +2773,7 @@ async def test_a_link_record_tells_what_the_station_did(
         assert packet_s <= 10
 
 
+@needs_second_loopback
 @needs_aioice
 async def test_a_link_record_tells_a_link_to_ourselves(
     make_session: Callable[..., RtcSession], fast_consent: None, monkeypatch: pytest.MonkeyPatch
@@ -2832,6 +2835,7 @@ def _calls(server: FakeRtcServer) -> int:
     return len(server.placed_calls())
 
 
+@needs_second_loopback
 async def test_a_call_without_a_100_moves_to_the_next_server(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2861,6 +2865,7 @@ async def test_a_call_without_a_100_moves_to_the_next_server(
     assert session._servers.rounds == 0  # the second server's 100 starts the waits over
 
 
+@needs_second_loopback
 async def test_when_every_server_stays_silent_the_call_times_out(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2898,6 +2903,7 @@ async def test_a_single_server_keeps_its_login_and_gets_each_call_in_turn(
     assert session._servers.rounds >= 2
 
 
+@needs_second_loopback
 async def test_a_call_answered_in_time_stays_on_its_server(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2910,6 +2916,7 @@ async def test_a_call_answered_in_time_stays_on_its_server(
     assert session.stats().servers_failed == 0
 
 
+@needs_second_loopback
 async def test_every_silent_server_ends_at_the_answer_bound_with_the_rounds_kept(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2929,6 +2936,7 @@ async def test_every_silent_server_ends_at_the_answer_bound_with_the_rounds_kept
     assert session._servers.switches >= 3  # the longest wait still switches
 
 
+@needs_second_loopback
 async def test_a_dead_backup_login_keeps_the_answer_bound(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2949,6 +2957,7 @@ async def test_a_dead_backup_login_keeps_the_answer_bound(
     assert session.stats().servers_tried == 1  # an unanswered login proves nothing
 
 
+@needs_second_loopback
 async def test_a_refused_switch_login_counts_no_server_tried(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2964,6 +2973,7 @@ async def test_a_refused_switch_login_counts_no_server_tried(
     assert session.stats().servers_tried == 1
 
 
+@needs_second_loopback
 async def test_a_switch_drops_the_old_servers_login_while_it_logs_in(
     fake: FakeRtcServer,
     second: FakeRtcServer,
@@ -2985,6 +2995,7 @@ async def test_a_switch_drops_the_old_servers_login_while_it_logs_in(
         await task
 
 
+@needs_second_loopback
 async def test_a_lone_server_discovers_again_after_the_failure_streak(
     fake: FakeRtcServer,
     second: FakeRtcServer,

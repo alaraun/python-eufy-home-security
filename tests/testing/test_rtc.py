@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import struct
 import subprocess
@@ -310,7 +311,7 @@ def _called_from(*ports: int) -> FakeRtcServer:
     return fake
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="reads /dev/fd")
 def test_a_port_another_process_took_is_no_open_call(foreign_port: int) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as own:
         own.bind(("0.0.0.0", 0))  # noqa: S104 - the client's bind
