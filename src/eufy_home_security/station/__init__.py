@@ -360,7 +360,7 @@ FRESH_KEYFRAME_WINDOW: Final = 0.5
 """After a live stream's first keyframe, wait this long for a second one and prefer it:
 a T8170 woken again may first replay its last keyframe of the previous stream (minutes
 old) and follow it with a fresh one about 0.2 s later."""
-RTC_IMAGE_CALL_TIMEOUT: Final = 270.0
+RTC_IMAGE_CALL_TIMEOUT: Final = 290.0
 """Seconds a live call a live image opens for itself may take from its start to its
 keyframe, then :class:`~..exceptions.DeviceTimeoutError` (library bound, above the sum of
 its steps' bounds: a slow but working sign-in or the re-login after a 480, the station's
@@ -369,14 +369,14 @@ the first frame and the fresh-keyframe window). It also cuts the steps without a
 bound of their own: the owner id's cloud read, the LOGIN retries, another open's sign-in
 or data call, and a second data call the open places when the first one ended before it.
 The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
-RTC_IMAGE_CALL_WAIT: Final = 290.0
+RTC_IMAGE_CALL_WAIT: Final = 310.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
 opened for itself on that camera to end (library choice, above
 :data:`RTC_IMAGE_CALL_TIMEOUT` and that call's live stop). The bound covers only that
 wait, not the view's own open after it. That call ends once its connection is closed:
 closing a TURN allocation on an unreachable TURN server can take 30 s and more, which this
 bound does not cover (the view then raises although the call ends later)."""
-RTC_LIVE_IMAGE_TIMEOUT: Final = 540.0
+RTC_LIVE_IMAGE_TIMEOUT: Final = 580.0
 """Seconds one live image of a camera on a WebRTC live call takes at most, from the ask to
 its image or error (:meth:`Station.async_camera_image` with ``LIVE``, a live
 :meth:`Station.async_snapshot`): the wait for a live view still opening there, a keyframe

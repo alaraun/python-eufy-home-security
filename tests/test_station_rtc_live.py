@@ -38,9 +38,10 @@ from eufy_home_security.p2p.session.media_stream import LiveStream
 from eufy_home_security.rtc import live_call as live_call_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
-from eufy_home_security.rtc.client import ANSWER_TIMEOUT, DISCOVER_ATTEMPTS, DISCOVER_TIMEOUT
+from eufy_home_security.rtc.client import ANSWER_TIMEOUT, DISCOVER_WAITS
 from eufy_home_security.rtc.codec import MessageType
 from eufy_home_security.rtc.data_call import open_data_call
+from eufy_home_security.rtc.data_channel import FIRST_MESSAGE_TIMEOUT
 from eufy_home_security.rtc.failover import RELOGIN_WAIT
 from eufy_home_security.rtc.ice import AIOICE_GATHER_TIMEOUT
 from eufy_home_security.rtc.live_call import STOP_TIMEOUT, RtcLiveOpener
@@ -123,7 +124,6 @@ def hub(
             identity,
             ice_factory=(media or server).ice_factory,
             signaling_port=server.port,
-            tcp_ports=(server.tcp_port,),
             heartbeat_interval=0,
         )
     )
@@ -389,7 +389,7 @@ async def test_a_live_call_without_a_100_moves_to_the_next_server(
     monkeypatch.setattr(servers_mod, "SWITCH_GAP", 0.1)
     server.kind_replies = {6: "silent"}
     second = await FakeRtcServer(device_info=DEVICE_INFO, live_device=device).start(
-        SECOND, server.port, server.tcp_port
+        SECOND, server.port
     )
     server.saddrs = [SECOND]
     try:
@@ -852,11 +852,13 @@ async def test_a_live_views_own_open_after_waiting_out_a_live_images_call_is_not
 def call_steps() -> tuple[float, float]:
     """The bounds of a live call's steps up to its open's answer, and the frame steps after:
     a slow but working sign-in or the re-login after a 480 (an open takes one of the two),
-    the station's data call and the live call (each: answer, candidate gather, ICE), the
-    open; then the first frame and the fresh-keyframe window."""
+    the station's data call and the live call (each: answer, candidate gather, ICE; the
+    data call's first message), the open; then the first frame and the fresh-keyframe window."""
     first_login_wait = login_retry_delays(_Largest())[0]  # type: ignore[arg-type]
-    sign_in = DISCOVER_ATTEMPTS * DISCOVER_TIMEOUT + 2 * first_login_wait
-    data_call = session_mod.ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT
+    sign_in = sum(DISCOVER_WAITS) + 2 * first_login_wait
+    data_call = (
+        session_mod.ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT + FIRST_MESSAGE_TIMEOUT
+    )
     live_call = ANSWER_TIMEOUT + AIOICE_GATHER_TIMEOUT + ICE_TIMEOUT
     opened = max(sign_in, 2 * RELOGIN_WAIT) + data_call + live_call + OPEN_TIMEOUT
     return opened, FIRST_FRAME_TIMEOUT + station_mod.FRESH_KEYFRAME_WINDOW

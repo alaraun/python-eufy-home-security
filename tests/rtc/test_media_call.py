@@ -380,7 +380,7 @@ async def test_each_candidate_is_sent_again_until_the_stations_200(
         sent = len(signaling.infos)
         await asyncio.sleep(0.2)
         assert len(signaling.infos) == sent
-        assert waits[:3] == [1, 2, 3]
+        assert waits[:6] == [1, 1, 2, 2, 3, 3]  # each candidate counts its own
         assert not client.closed
         await call.close()
     assert client.remote_candidates == []

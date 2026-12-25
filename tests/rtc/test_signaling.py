@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import itertools
-import json
 import random
 
 import pytest
@@ -107,18 +106,6 @@ def test_a_plain_call_ignores_token_and_sdp_info() -> None:
     )
     assert "token" not in value
     assert "sdp_info" not in value
-
-
-def test_the_ping_wraps_the_contact_in_base64_json() -> None:
-    value = signaling.ping_message(config(), contact_id=CONTACT, dynamic_id=77, now=NOW)
-    assert value["to"] == "device"
-    assert value["account"] == signaling.md5_hex(f"0{USER_ID}{NOW}")
-    assert value["eufy_client_dynamic_id"] == 77
-    assert json.loads(base64.b64decode(value["content"])) == {
-        "eufy_contact_id": CONTACT,
-        "eufy_network_type": 1,
-        "eufy_app_id": APP_ID,
-    }
 
 
 def test_a_message_answer_carries_only_the_dynamic_id() -> None:

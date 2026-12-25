@@ -1,9 +1,9 @@
 """A loopback eufy WebRTC signaling server and station for tests (``rtc`` code).
 
-:class:`FakeRtcServer` answers on UDP and TCP on 127.0.0.1 as eufy's signaling server and a
+:class:`FakeRtcServer` answers on UDP on 127.0.0.1 as eufy's signaling server and a
 station behind it do: DISCOVER (``server_addr: "self"``), LOGIN with a 401 challenge
 carrying the public half of an RSA-1024 key made for the test process, the key exchange and
-the login with a saved session key and contact, the MESSAGE ping, and a CALL with 100 (a TURN
+the login with a saved session key and contact, a MESSAGE, and a CALL with 100 (a TURN
 record) then the device's 200 (a synthetic ``sdp_info`` that repeats the client's secrets, optional
 ``request_id``, ``transport_caps``, ``crypto_key`` and ``crypto_iv``), after which it
 trickles the device's ``file_candidate`` INFOs until the client acknowledges them and
@@ -29,14 +29,16 @@ client's own from its CALL, or the answer's ``crypto_key``.
 
 Scripts: ``call_reply`` (``answer``, ``trying``, ``busy`` (486), ``unavailable`` (480),
 ``declined`` (100, then 480), ``hangup``, ``silent``) and ``kind_replies`` (the same per
-CALL kind), ``answer_extra``, ``udp_calls`` False (only a CALL over TCP is answered: a
-sleeping device), ``lose_calls`` and ``ignore_calls`` (CALLs that get the server's 100 and
-never the station's 200), ``refuse_login``, ``drop_logins``, ``drop_discovers``,
+CALL kind), ``answer_extra``, ``lose_calls`` and ``ignore_calls`` (CALLs that get the
+server's 100 and never the station's 200), ``refuse_login``, ``drop_logins``,
+``drop_discovers``,
 ``answer_repeats``, ``saddrs`` (the DISCOVER answer's backup servers;
 :meth:`~FakeRtcServer.start` a second fake on another loopback address and the first one's
-ports to serve one), ``ice_connects`` False,
+port to serve one), ``ice_connects`` False,
 ``ack_candidates``/``ack_only``/``echo_infos``, ``pbsdp`` (an answer blob), ``unasked``
-(messages the station sends once its data channel is up), ``idle_close`` (the station ends a silent data channel), and
+(messages the station sends once its data channel is up), ``heartbeat_every`` (None: a
+station that sends nothing by itself), ``idle_close`` (the station ends a silent data
+channel), and
 :meth:`~FakeRtcServer.hang_up`,
 :meth:`~FakeRtcServer.break_link`, :meth:`~FakeRtcServer.send_candidate`,
 :meth:`~FakeRtcServer.send_info` mid-session. Synthetic identities only
@@ -210,10 +212,24 @@ class Received:
     header: Header
     body: bytes
     addr: tuple[str, int]
-    via: str = "udp"
     payload: dict[str, Any] | None = None
     at: float = field(default_factory=time.monotonic)
     """When it arrived (``time.monotonic``, the clock of asyncio's default event loop)."""
+
+    @property
+    def key(self) -> tuple[int, tuple[str, int]]:
+        """What a packet and its copies share: number and socket. Another client's packet can
+        carry the same number."""
+        return self.header.request_id, self.addr
+
+
+async def station_heartbeats(channel: KcpDataChannel, every: float | None) -> None:
+    """Send the station's HEARTBEAT on its end ``channel`` of a data channel, the first at
+    once, then one per ``every`` seconds until the channel ends; None: nothing."""
+    with contextlib.suppress(CommunicationError):
+        while every is not None:
+            await channel.send_message(STATION_HEARTBEAT, msg_type=DataMsgType.HEARTBEAT)
+            await asyncio.sleep(every)
 
 
 class PipeIce:
@@ -292,7 +308,6 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     call_reply: str = "answer"
     kind_replies: dict[int, str] = field(default_factory=dict)
     """A ``call_reply`` script per CALL kind; a kind not in it takes ``call_reply``."""
-    udp_calls: bool = True
     refuse_login: bool = False
     drop_logins: int = 0
     drop_discovers: int = 0
@@ -350,13 +365,15 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     idle_close: float | None = None
     """Seconds without a message of the client (heartbeats count) after which the station ends
     a data channel, as a HomeBase 3 does; None: never."""
+    heartbeat_every: float | None = 2.0
+    """Seconds between the station's HEARTBEAT messages, the first as a data channel comes up
+    (a HomeBase 3 does both); None: it sends none."""
     unasked: list[tuple[int, bytes]] = field(default_factory=list)
     """``(link type, payload)`` the station sends once a data channel is up."""
     refused: list[str] = field(default_factory=list)
     """Packets and data-channel messages of the client in a form a station does not take (a
     header field off, the link header of the other kcp_type)."""
     port: int = 0
-    tcp_port: int = 0
     live_device: Any = None
     """A :class:`~.rtc_media.FakeLiveDevice` that serves every live call (a kind-6 CALL)
     once its ICE connects; None: a live call gets the data channel like any other."""
@@ -377,7 +394,6 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def __post_init__(self) -> None:
         self.transport: asyncio.DatagramTransport | None = None
-        self.tcp: asyncio.Server | None = None
         self.client_candidate = asyncio.Event()
         self.answer_info = self.device_info
         """The ``sdp_info`` of the last 200."""
@@ -386,7 +402,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._tasks: set[asyncio.Task[None]] = set()
         self._pipes: list[PipeIce] = []
         self._calls: list[tuple[CallBody, Header, tuple[str, int]]] = []
-        self._trickled: set[int] = set()
+        self._trickled: set[tuple[int, tuple[str, int]]] = set()
         """The CALLs the station sends its candidate for, by request id."""
         self._message_to: set[tuple[str, int]] = set()
         self._call_sub_ids: dict[str, int] = {}
@@ -394,16 +410,12 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
-    async def start(
-        self, host: str = "127.0.0.1", port: int = 0, tcp_port: int = 0
-    ) -> FakeRtcServer:
+    async def start(self, host: str = "127.0.0.1", port: int = 0) -> FakeRtcServer:
         """Listen on ``host`` (a second server: another loopback address, on the first
-        one's ports, as the client reaches every server on the same ports)."""
+        one's port, as the client reaches every server on the same port)."""
         loop = asyncio.get_running_loop()
         transport, _ = await loop.create_datagram_endpoint(lambda: self, local_addr=(host, port))
         self.port = transport.get_extra_info("sockname")[1]
-        self.tcp = await asyncio.start_server(self._tcp_client, host, tcp_port)
-        self.tcp_port = self.tcp.sockets[0].getsockname()[1]
         return self
 
     async def close(self) -> None:
@@ -421,9 +433,6 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             await pipe.close()
         if self.transport is not None:
             self.transport.close()
-        if self.tcp is not None:
-            self.tcp.close()
-            await self.tcp.wait_closed()
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         if isinstance(transport, asyncio.DatagramTransport):
@@ -442,6 +451,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         channel = KcpDataChannel(device, prefixed=self.device_info.data_channel)
         self.device_channels.append(channel)
         self._spawn(self._echo(channel))
+        self._spawn(station_heartbeats(channel, self.heartbeat_every))
 
     def _attach_live(self, device: PipeIce) -> bool:
         """Hand the device end of a live call to :attr:`live_device`, of a data call to
@@ -528,11 +538,11 @@ class FakeRtcServer(asyncio.DatagramProtocol):
 
     def placed_calls(self) -> list[Received]:
         """The first packet of every CALL received, in order; its copies (the same packet
-        again) are left out."""
-        first: dict[int, Received] = {}
+        from the same socket again) are left out."""
+        first: dict[tuple[int, tuple[str, int]], Received] = {}
         for item in self.of_type(MessageType.CALL):
             if not item.header.is_response:
-                first.setdefault(item.header.request_id, item)
+                first.setdefault(item.key, item)
         return list(first.values())
 
     def call_kinds(self) -> list[int]:
@@ -540,7 +550,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         return [_call_kind(r.payload) for r in self.placed_calls()]
 
     def open_call_ports(self) -> list[int]:
-        """The client ports of the private CALLs received over UDP whose socket is still
+        """The client ports of the private CALLs received whose socket is still
         bound, in order; a call the client ended (locally, no HANGUP) has none.
 
         On Linux only this process's sockets count: another process can take the port of
@@ -548,7 +558,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         own = _own_udp_ports()
         ports: list[int] = []
         for item in self.of_type(MessageType.CALL):
-            if item.header.is_response or item.via != "udp":
+            if item.header.is_response:
                 continue
             if not CallBody.decode(item.body).uuid:
                 continue
@@ -615,20 +625,6 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         header, body = codec.decode_packet(codec.deobfuscate(data))
         self._handle(Received(header, body, addr), lambda h, b: self.send(h, b, addr))
 
-    async def _tcp_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        addr = writer.get_extra_info("peername")
-        decoder = codec.StreamDecoder()
-
-        def reply(header: Header, body: bytes) -> None:
-            writer.write(codec.encode_packet(header, body, obfuscated=False))
-
-        with contextlib.suppress(OSError):
-            while data := await reader.read(4096):
-                for packet in decoder.feed(data):
-                    header, body = codec.decode_packet(packet)
-                    self._handle(Received(header, body, addr, "tcp"), reply)
-        writer.close()
-
     def _payload(self, header: Header, contact: str, data: bytes) -> dict[str, Any] | None:
         key = self.sessions.get(contact)
         if not data or key is None:
@@ -667,7 +663,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
             self._login(header, body, reply)
         elif mtype == MessageType.MESSAGE:
             reply(header.response(200), MessageBody.decode(body).encode())
-        elif mtype == MessageType.CALL and (self.udp_calls or item.via == "tcp"):
+        elif mtype == MessageType.CALL:
             self._call(header, CallBody.decode(body), item, reply)
         elif mtype == MessageType.INFO and item.payload is not None:
             self._client_info(CallBody.decode(body), item, reply)
@@ -751,7 +747,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 call.channel, call.uuid, CONTACT, self._seal(header.packet_id, trying)
             ).encode(),
         )
-        if self._lost(header):
+        if self._lost(item):
             return
         if script == "declined":
             reply(header.response(480), call.without_attachment().encode())
@@ -788,18 +784,17 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                     call.channel, call.uuid, CONTACT, self._seal(header.packet_id, answer)
                 ).encode(),
             )
-        if item.via == "udp" and header.request_id not in self._trickled:
-            self._trickled.add(header.request_id)
+        if item.key not in self._trickled:
+            self._trickled.add(item.key)
             self._spawn(self._trickle(call, item.addr))
 
-    def _lost(self, header: Header) -> bool:
+    def _lost(self, item: Received) -> bool:
         """Whether a CALL packet does not get the station's answer (:attr:`lose_calls`,
         :attr:`ignore_calls`)."""
         if self.lose_calls > 0:
             self.lose_calls -= 1
             return True
-        ignored = self.placed_calls()[: self.ignore_calls]
-        return any(item.header.request_id == header.request_id for item in ignored)
+        return item.key in [call.key for call in self.placed_calls()[: self.ignore_calls]]
 
     async def _trickle(self, call: CallBody, addr: tuple[str, int]) -> None:
         """Send the device's candidate until the client acknowledges it."""
@@ -913,9 +908,6 @@ class FakeRtcStation(FakeRtcServer):
 
     sealed: bool = True
     dump_on_connect: bool = False
-    heartbeat_every: float | None = 2.0
-    """Seconds between the station's HEARTBEAT messages, the first as a data channel comes up
-    (a HomeBase 3 does both); None: it sends none."""
     ack_version: int = 1
     """Header byte 0x0a of an acknowledgement (its body is clear either way): 1 on a
     HomeBase 3."""
@@ -964,13 +956,7 @@ class FakeRtcStation(FakeRtcServer):
         self._call_key = call.content_key if call is not None else ""
         self.device_channels.append(channel)
         self._spawn(self._serve(channel))
-        self._spawn(self._beat(channel))
-
-    async def _beat(self, channel: KcpDataChannel) -> None:
-        with contextlib.suppress(CommunicationError):
-            while self.heartbeat_every is not None:
-                await channel.send_message(STATION_HEARTBEAT, msg_type=DataMsgType.HEARTBEAT)
-                await asyncio.sleep(self.heartbeat_every)
+        self._spawn(station_heartbeats(channel, self.heartbeat_every))
 
     async def _serve(self, channel: KcpDataChannel) -> None:
         with contextlib.suppress(CommunicationError):

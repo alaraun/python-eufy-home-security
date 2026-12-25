@@ -7371,7 +7371,6 @@ async def test_the_live_call_opener_takes_the_clients_rtc_options(
     options = {
         "ice_factory": ice,
         "signaling_port": 4242,
-        "tcp_ports": (4243,),
         "heartbeat_interval": 0.5,
     }
     station = station_device() | RTC_INPUTS
@@ -7383,10 +7382,9 @@ async def test_the_live_call_opener_takes_the_clients_rtc_options(
         finally:
             await eufy.async_close()
     assert isinstance(built, RtcLiveOpener)
-    assert (built._ice_factory, built._port, built._tcp_ports, built._heartbeat) == (
+    assert (built._ice_factory, built._port, built._heartbeat) == (
         ice,
         4242,
-        (4243,),
         0.5,
     )
 

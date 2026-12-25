@@ -21,6 +21,7 @@ from eufy_home_security.exceptions import CommunicationError, MissingDependencyE
 from eufy_home_security.p2p._json import MAX_JSON_DEPTH
 from eufy_home_security.p2p.xzyh import encode_frame
 from eufy_home_security.rtc import client as client_mod
+from eufy_home_security.rtc import data_channel as data_channel_mod
 from eufy_home_security.rtc import diagnostics as diag
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
@@ -122,7 +123,6 @@ def run(fake: FakeRtcServer) -> Callable[..., Any]:
             user_id=SYNTHETIC.account_id,
             app_id=APP_ID,
             signaling_port=fake.port,
-            tcp_ports=(fake.tcp_port,),
             **kwargs,
         )
 
@@ -379,7 +379,6 @@ async def test_the_fake_records_what_its_data_channel_receives(fake: FakeRtcServ
         rtc_config(),
         ice_factory=fake.ice_factory,
         signaling_port=fake.port,
-        tcp_ports=(fake.tcp_port,),
     )
     try:
         await session.start()
@@ -404,7 +403,7 @@ async def test_the_probes_log_in_where_the_failover_led(
 ) -> None:
     monkeypatch.setattr(servers_mod, "NOREPLY_WAITS", (0.1, 0.1, 0.1))
     monkeypatch.setattr(servers_mod, "ALIVE_WINDOW", 0.1)
-    second = await FakeRtcServer().start("127.0.0.2", fake.port, fake.tcp_port)
+    second = await FakeRtcServer().start("127.0.0.2", fake.port)
     try:
         fake.saddrs = ["127.0.0.2"]
         fake.call_reply = "silent"
@@ -420,6 +419,7 @@ async def test_unasked_frames_are_recorded_without_their_payload(
     fake: FakeRtcServer, run: Any
 ) -> None:
     subheader = bytes([9, 0, 3, 12, 0, 1])
+    fake.heartbeat_every = None
     fake.unasked = [
         (DataMsgType.HEARTBEAT, encode_frame(0x0473, b"", bytes(6))),
         (DataMsgType.NOTIFY, encode_frame(0x0514, b"\x01" * 40, subheader)),
@@ -456,6 +456,7 @@ async def test_answers_to_the_clients_heartbeats_are_counted_apart(
 ) -> None:
     """They fill no place in the frame list; the same frame type as a NOTIFY stays a frame."""
     answer = encode_frame(0x0473, bytes(8), bytes(6))
+    fake.heartbeat_every = None
     fake.unasked = [
         (DataMsgType.COMMAND, answer),
         (DataMsgType.COMMAND, answer),
@@ -472,6 +473,7 @@ async def test_a_frame_spread_over_messages_is_read_whole(fake: FakeRtcServer, r
     from the whole frame, also one that starts behind an answer to a heartbeat."""
     beat = encode_frame(0x0473, b"", bytes(6))
     named = encode_frame(1224, b"\x01" * 40, bytes([10, 0, 0xFF, 1, 0, 0]))
+    fake.heartbeat_every = None  # the station's four messages alone
     fake.unasked = [
         (DataMsgType.NOTIFY, named[:9]),
         (DataMsgType.NOTIFY, named[9:]),
@@ -504,6 +506,7 @@ async def test_frames_beyond_the_cap_are_counted(
     fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(diag, "MAX_FRAMES", 2)
+    fake.heartbeat_every = None
     fake.unasked = [(DataMsgType.NOTIFY, encode_frame(0x0514, b"x", bytes(6)))] * 3
     report = await run()
     assert len(report.data_channel.frames) == 2
@@ -544,11 +547,9 @@ async def test_per_kind_replies_are_recorded(
     fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(diag, "PROBE_TIMEOUT", 0.3)
-    monkeypatch.setattr(client_mod, "CALL_REPLY_TIMEOUT", 0.05)
     fake.kind_replies = {1: "busy", 3: "silent", 4: "hangup"}
     async with asyncio.timeout(3):
         report = await run(probe_kinds=True)
-    assert all(r.via == "udp" for r in fake.received)  # no TCP wake re-send
     probes = {p.kind: p for p in report.probes.kinds}
     assert probes[1].codes == (486,)
     assert probes[3].outcome.status is StepStatus.TIMEOUT
@@ -1200,7 +1201,7 @@ async def test_a_session_close_that_fails_is_logged_at_debug_not_left_unread(
 
 async def test_a_probe_whose_client_closes_under_it_fails_at_once(fake: FakeRtcServer) -> None:
     fake.kind_replies = {1: "silent"}
-    client = client_mod.SignalingClient(rtc_config(), port=fake.port, tcp_ports=(fake.tcp_port,))
+    client = client_mod.SignalingClient(rtc_config(), port=fake.port)
     await client.open()
     await client.switch_server("127.0.0.1")
     probe_run = diag._Run(rtc_config(), asyncio.get_running_loop(), {})
@@ -1226,3 +1227,42 @@ async def test_the_recording_ice_counts_a_held_relay_whose_first_send_fails() ->
     with pytest.raises(CommunicationError):
         takers[0](["candidate:2 typ relay"])
     assert run.local_candidates == ["candidate:2 typ relay"]
+
+
+@pytest.mark.parametrize("multi", [True, False])
+async def test_a_station_that_connects_but_never_speaks_keeps_its_numbers(
+    fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch, multi: bool
+) -> None:
+    monkeypatch.setattr(data_channel_mod, "FIRST_MESSAGE_TIMEOUT", 0.3)
+    fake.device_info = dataclasses.replace(DEVICE_INFO, data_channel=multi)
+    fake.heartbeat_every = None
+    report = await run()
+    channel = report.data_channel
+    assert channel.outcome.status is StepStatus.FAILED
+    assert (channel.ended, channel.kcp_type) == ("silent", 2 if multi else 1)
+    assert (channel.messages, channel.refused) == (0, 0)
+    assert json.loads(json.dumps(report.as_dict()))["data_channel"]["ended"] == "silent"
+
+
+async def test_a_start_that_fails_before_ice_has_no_channel_numbers(
+    fake: FakeRtcServer, run: Any
+) -> None:
+    fake.call_reply = "busy"
+    channel = (await run()).data_channel
+    assert channel.outcome.status is StepStatus.SKIPPED
+    assert (channel.ended, channel.kcp_type) == (None, None)
+
+
+async def test_a_failed_channel_reports_what_its_link_counted(
+    fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(data_channel_mod, "FIRST_MESSAGE_TIMEOUT", 1.2)
+    fake.heartbeat_every = None
+
+    def counted() -> Any:
+        ice: Any = fake.ice_factory()
+        ice.link_counts = lambda: IceLinkCounts(packets=5)
+        return ice
+
+    channel = (await run(ice_factory=counted)).data_channel
+    assert (channel.ended, channel.packets, channel.watched) == ("silent", 5, 1)

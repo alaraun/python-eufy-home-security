@@ -32,6 +32,7 @@ from eufy_home_security.exceptions import (
 )
 from eufy_home_security.rtc import _ikcp
 from eufy_home_security.rtc import client as client_mod
+from eufy_home_security.rtc import data_channel as data_channel_mod
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc import servers as servers_mod
@@ -80,6 +81,7 @@ from eufy_home_security.testing.rtc import (
     CONTACT,
     DEVICE_CANDIDATE,
     DEVICE_INFO,
+    STATION_HEARTBEAT,
     FakeRtcServer,
     PipeIce,
     rtc_config,
@@ -115,7 +117,7 @@ async def make_session(
     def make(**kwargs: Any) -> RtcSession:
         config = kwargs.pop("config", rtc_config())
         kwargs.setdefault("ice_factory", fake.ice_factory)
-        session = RtcSession(config, signaling_port=fake.port, tcp_ports=(fake.tcp_port,), **kwargs)
+        session = RtcSession(config, signaling_port=fake.port, **kwargs)
         made.append(session)
         return session
 
@@ -288,24 +290,34 @@ class _Largest:
 
 
 def test_the_first_start_bound_covers_a_slow_but_working_connect() -> None:
-    """DISCOVER, the wait of each of the login's two requests, gathering, the CALL's wake
-    re-sends and TCP connect, the answer and ICE."""
+    """DISCOVER, the wait of each of the login's two requests, gathering, the
+    answer, ICE and the station's first message."""
     first_login_wait = login_retry_delays(_Largest())[0]  # type: ignore[arg-type]
     steps = (
-        client_mod.DISCOVER_ATTEMPTS * client_mod.DISCOVER_TIMEOUT
+        sum(client_mod.DISCOVER_WAITS)
         + 2 * first_login_wait
         + ice_mod.AIOICE_GATHER_TIMEOUT
-        + client_mod.CALL_REPLY_TIMEOUT * client_mod.WAKE_ATTEMPTS
-        + client_mod.TCP_CONNECT_TIMEOUT
         + session_mod.ANSWER_TIMEOUT
         + session_mod.ICE_TIMEOUT
+        + data_channel_mod.FIRST_MESSAGE_TIMEOUT
     )
-    assert steps == 157.0
+    assert steps == 153.0
     assert steps + 20 < session_mod.START_TIMEOUT == 180.0
 
 
 def test_candidates_are_resent_on_the_apps_schedule() -> None:
-    assert [candidate_resend_delay(n) for n in (1, 5, 6, 7)] == [0.3, 0.7, 1.4, 1.6]
+    waits = {
+        kind: [
+            candidate_resend_delay(f"candidate:1 1 udp 1 192.0.2.1 7 typ {kind}", n)
+            for n in range(1, 10)
+        ]
+        for kind in ("host", "srflx", "relay")
+    }
+    assert waits == {
+        "host": [0.3] * 4 + [0.6] * 3 + [2.0] * 2,
+        "srflx": [0.5] * 4 + [1.0] + [3.0] * 4,
+        "relay": [0.8] * 3 + [2.0] + [4.0] * 5,
+    }
 
 
 RAW_INFO = base64.b64encode(DEVICE_INFO.encode()).decode()
@@ -716,6 +728,7 @@ async def test_start_brings_the_data_channel_up(
     assert channel is not None
     await channel.send_message(b"ping", msg_type=DataMsgType.HEARTBEAT)
     async with asyncio.timeout(3):
+        assert (await channel.recv_message()).payload == STATION_HEARTBEAT
         echo = await channel.recv_message()
     assert (echo.payload, echo.msg_type) == (b"ping", DataMsgType.HEARTBEAT)
 
@@ -1071,6 +1084,7 @@ async def test_the_framing_follows_the_devices_answer(
     assert channel is not None
     await channel.send_message(b"bare")
     async with asyncio.timeout(3):
+        assert (await channel.recv_message()).payload == STATION_HEARTBEAT
         assert (await channel.recv_message()).payload == b"bare"
 
 
@@ -1078,7 +1092,7 @@ async def test_candidate_resends_stop_at_their_bound(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(session_mod, "CANDIDATE_RESENDS", 2)
-    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.02)
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _line, _n: 0.02)
     fake.ack_candidates = False
     session = make_session()
     await session.start()
@@ -1089,7 +1103,7 @@ async def test_candidate_resends_stop_at_their_bound(
 async def test_acks_of_numbers_the_client_never_sent_do_not_stop_its_resends(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.05)
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _line, _n: 0.05)
     fake.ack_candidates = False
     session = make_session()
     await session.start()
@@ -1125,7 +1139,7 @@ async def test_device_candidates_are_capped_per_connection(
 async def test_an_acknowledged_candidate_is_not_sent_again(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.05)
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _line, _n: 0.05)
     fake.ack_only = {0}
     two = ["candidate:1 1 udp 1 127.0.0.1 7 typ host", "candidate:2 1 udp 1 127.0.0.1 8 typ host"]
 
@@ -1148,7 +1162,7 @@ async def test_real_ice_that_times_out_leaves_nothing_running(
 ) -> None:
     """The device's candidate never answers the checks."""
     server = await FakeRtcServer(turn=None).start()
-    session = RtcSession(rtc_config(), signaling_port=server.port, tcp_ports=(server.tcp_port,))
+    session = RtcSession(rtc_config(), signaling_port=server.port)
     try:
         with pytest.raises(DeviceTimeoutError):
             await session.start()
@@ -1167,7 +1181,7 @@ async def test_close_during_real_ice_checks_leaves_nothing_running(
 ) -> None:
     monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 30.0)
     server = await FakeRtcServer(turn=None).start()
-    session = RtcSession(rtc_config(), signaling_port=server.port, tcp_ports=(server.tcp_port,))
+    session = RtcSession(rtc_config(), signaling_port=server.port)
     before = set(ice_checks())
     start = asyncio.create_task(session.start())
     try:
@@ -1239,8 +1253,10 @@ async def test_a_lost_relay_candidate_is_sent_again_on_a_schedule_of_its_own(
     turn: TurnStandIn,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The waits start over with the relay candidate, and an acknowledged host stays out."""
-    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda n: 0.01 if n < 6 else 9.0)
+    """Its waits start with it, and it does not bring the host candidate back."""
+    monkeypatch.setattr(
+        session_mod, "candidate_resend_delay", lambda _line, n: 0.01 if n < 6 else 9.0
+    )
     monkeypatch.setattr(fake, "_trickle", lambda *_args: asyncio.sleep(0))
     fake.ack_candidates = False
     session = make_session(ice_factory=IceTransport)
@@ -1250,7 +1266,7 @@ async def test_a_lost_relay_candidate_is_sent_again_on_a_schedule_of_its_own(
     with pytest.raises(DeviceTimeoutError):
         await start
     kinds = [kind for _number, kind, _at in sent_candidates(fake)]
-    assert kinds == ["host"] * 7 + ["relay"] * 6
+    assert kinds == ["host"] * 6 + ["relay"] * 6
 
 
 @needs_aioice
@@ -1263,6 +1279,8 @@ async def test_a_data_channel_comes_up_over_the_relay_when_the_direct_path_is_bl
     monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 5.0)
 
     class RelayedIce(PeerIce):
+        hosts_known = False
+
         async def gather(self, **kwargs: Any) -> list[str]:
             lines = await super().gather(**kwargs)
             take_check = self.device.request_received
@@ -1294,24 +1312,72 @@ async def test_an_ice_connection_without_the_hold_sends_every_candidate_at_once(
     ice.lines = [*ice.lines, "candidate:2 1 udp 1 203.0.113.9 5 typ relay"]
     inner = fake.ice_factory()
     ice.peer, inner.peer = inner.peer, None
+    assert ice.peer is not None
+    ice.peer.peer = ice
     session = make_session(ice_factory=lambda: ice)
     await session.start()
     assert [c[:2] for c in sent_candidates(fake)] == [(0, "host"), (1, "relay")]
 
 
 async def test_an_exchange_numbers_new_candidates_after_the_old_ones() -> None:
-    """A candidate offered again keeps its number and sends nothing; an acknowledged one is
-    not sent with a new one."""
+    """A candidate offered again keeps its number and sends nothing; a new one goes out
+    alone."""
     sent: list[Any] = []
     signaling = cast("Any", SimpleNamespace(send_info=lambda _call, info: sent.append(info)))
     exchange, call = FileCandidates(), client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
     exchange.offer(signaling, call, ["candidate:a", "candidate:b"])
     exchange.offer(signaling, call, ["candidate:b"])
     assert [i["file_candidate_num"] for i in sent] == [0, 1]
-    exchange.acked.add(0)
     exchange.offer(signaling, call, ["candidate:c", "candidate:a"])
     assert exchange.lines == ["candidate:a", "candidate:b", "candidate:c"]
-    assert [i["file_candidate_num"] for i in sent] == [0, 1, 1, 2]
+    assert [i["file_candidate_num"] for i in sent] == [0, 1, 2]
+
+
+async def test_each_candidate_goes_out_again_at_its_own_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relay candidate waits longer than a host one, and each stops at its own bound."""
+    monkeypatch.setattr(session_mod, "CANDIDATE_RESENDS", 3)
+    monkeypatch.setattr(
+        session_mod, "candidate_resend_delay", lambda line, _n: 0.02 if "host" in line else 0.1
+    )
+    sent: list[int] = []
+    signaling = cast(
+        "Any",
+        SimpleNamespace(send_info=lambda _call, info: sent.append(info["file_candidate_num"])),
+    )
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    exchange.offer(signaling, call, ["a typ relay", "a typ host"])
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await until(lambda: len(sent) == 8)
+    assert sent == [0, 1, 1, 1, 1, 0, 0, 0]
+    assert exchange._wait is not None
+    assert exchange._wait.when() is None
+    call.end()
+    await relay
+
+
+async def test_a_candidate_whose_sends_fail_keeps_its_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _line, _n: 0.05)
+    tries: list[object] = []
+
+    def send_info(_call: object, info: object) -> None:
+        tries.append(info)
+        raise SignalingError("not logged in")
+
+    signaling = cast("Any", SimpleNamespace(send_info=send_info))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    with pytest.raises(SignalingError):
+        exchange.offer(signaling, call, ["candidate:a"])
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await asyncio.sleep(0.12)
+    call.end()
+    await relay
+    assert 2 <= len(tries) <= 3
 
 
 async def test_a_new_candidate_is_sent_again_after_the_first_wait() -> None:
@@ -1329,13 +1395,13 @@ async def test_a_new_candidate_is_sent_again_after_the_first_wait() -> None:
     call.end()
     await relay
     assert due is not None
-    assert 0 <= due - begin - session_mod.candidate_resend_delay(1) < 0.1
+    assert 0 <= due - begin - session_mod.candidate_resend_delay("candidate:a", 1) < 0.1
 
 
 async def test_a_new_candidate_whose_first_send_fails_is_sent_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.01)
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _line, _n: 0.01)
     sent: list[int] = []
     errors: list[Exception] = [SignalingError("not logged in")]
 
@@ -1361,7 +1427,7 @@ async def test_a_candidate_offered_as_a_resend_falls_due_does_not_break_the_exch
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The wait has run out, but the exchange has not resumed yet."""
-    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.01)
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _line, _n: 0.01)
     sent: list[int] = []
     signaling = cast(
         "Any",
@@ -1872,9 +1938,7 @@ async def test_close_right_after_a_loss_during_a_real_ice_reconnect_ends_the_ses
         made.append(server.ice_factory() if not made else IceTransport())
         return made[-1]
 
-    session = RtcSession(
-        rtc_config(), signaling_port=server.port, tcp_ports=(server.tcp_port,), ice_factory=factory
-    )
+    session = RtcSession(rtc_config(), signaling_port=server.port, ice_factory=factory)
     try:
         await session.start()
         await server.break_link()
@@ -2328,6 +2392,7 @@ async def test_a_link_record_is_current_while_up_and_kept_as_it_ended(
         since_packet_s=1,
         pair=("host", "srflx"),
         own_address=False,
+        messages={"heartbeat": 1},
     )
     assert [a.link for a in session.stats().last_attempts] == [record]
     now += 1.0
@@ -2342,7 +2407,8 @@ async def test_a_link_record_is_current_while_up_and_kept_as_it_ended(
             logging.DEBUG,
             f"{redact_serial(SYNTHETIC.station_sn)}: RTC link ended (closed): up_s=21, "
             "ended_by=None, checks_sent=4, checks_answered=3, since_answer_s=11, packets=70, "
-            "since_packet_s=2, pair=host/srflx, own_address=False, messages={}, refused=0",
+            "since_packet_s=2, pair=host/srflx, own_address=False, messages={'heartbeat': 1}, "
+            "refused=0",
         )
     ]
 
@@ -2353,7 +2419,7 @@ async def test_an_ice_connection_without_counts_leaves_those_numbers_out(
 ) -> None:
     session = make_session(ice_factory=counting(fake, counts))
     await session.start()
-    record = RtcLinkRecord(up_s=0, pair=("host", "host"))
+    record = RtcLinkRecord(up_s=0, pair=("host", "host"), messages={"heartbeat": 1})
     assert session.stats().last_attempts[-1].link == record
     await session.close()
     assert session.stats().last_attempts[-1].link == record
@@ -2434,6 +2500,7 @@ async def test_a_lost_links_times_end_at_the_loss_not_at_the_later_close(
         packets=1,
         since_packet_s=0,
         pair=("host", "host"),
+        messages={"heartbeat": 1},
     )
     assert session.stats().last_attempts[-1].link == record
     await session.close()
@@ -2444,6 +2511,7 @@ async def test_a_link_record_counts_the_stations_messages(
     fake: FakeRtcServer, make_session: Callable[..., RtcSession]
 ) -> None:
     """By type and also after the link closed, with the datagrams on a stream nobody runs."""
+    fake.heartbeat_every = None
     fake.unasked = [(DataMsgType.NOTIFY, b"n"), (DataMsgType.HEARTBEAT, b"h"), (77, b"?")] * 2
     session = make_session()
     await session.start()
@@ -2459,6 +2527,78 @@ async def test_a_link_record_counts_the_stations_messages(
     link = session.stats().last_attempts[-1].link
     assert link is not None
     assert (link.messages, link.refused) == expected
+
+
+async def test_a_station_that_never_speaks_is_called_again(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start fails, its record tells the silent link; the running session calls again."""
+    monkeypatch.setattr(data_channel_mod, "FIRST_MESSAGE_TIMEOUT", 0.3)
+    fake.heartbeat_every = None
+    session = make_session()
+    with pytest.raises(CommunicationError):
+        await session.start()
+    [attempt] = session.stats().last_attempts
+    assert attempt.link is not None
+    assert (attempt.end, attempt.link.ended_by) == (AttemptEnd.NOT_CONNECTED, LinkEnd.SILENT)
+    assert attempt.link.messages == {}
+
+
+async def test_a_start_on_a_silent_station_says_so(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(data_channel_mod, "FIRST_MESSAGE_TIMEOUT", 0.3)
+    fake.heartbeat_every = None
+    with pytest.raises(CommunicationError, match="no message from the station within"):
+        await make_session().start()
+
+
+async def test_a_signaling_loss_before_the_first_message_names_the_signaling(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.heartbeat_every = None
+    session = make_session()
+    start = asyncio.create_task(session.start())
+    await until(lambda: bool(fake.device_channels))
+    session._newest.signaling._on_lost(OSError("gone"))  # type: ignore[union-attr,misc]
+    with pytest.raises(CommunicationError):
+        await start
+    [attempt] = session.stats().last_attempts
+    assert attempt.link is not None
+    assert (attempt.end, attempt.link.ended_by) == (AttemptEnd.NOT_CONNECTED, LinkEnd.SIGNALING)
+
+
+async def test_a_close_before_the_first_message_is_no_loss(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    fake.heartbeat_every = None
+    session = make_session()
+    start = asyncio.create_task(session.start())
+    await until(lambda: bool(fake.device_channels))
+    await session.close()
+    with contextlib.suppress(CommunicationError, asyncio.CancelledError):
+        await start
+    [attempt] = session.stats().last_attempts
+    assert attempt.link is not None
+    assert (attempt.end, attempt.link.ended_by) == (AttemptEnd.CLOSED, None)
+
+
+async def test_a_station_that_falls_silent_is_called_again(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(data_channel_mod, "SILENT_AFTER", 0.9)
+    session = make_session()
+    await session.start()
+    await asyncio.sleep(1.3)  # acknowledgements of the heartbeat alone keep the link
+    assert (session.connected, session.link_generation) == (True, 1)
+    calls = len(fake.call_kinds())
+    device = fake.device_channels[0]
+    device._transport.drop_outbound = True  # type: ignore[attr-defined]
+    await until(lambda: session.link_generation == 2)
+    assert len(fake.call_kinds()) == calls + 1
+    lost = session.stats().last_attempts[0]
+    assert lost.link is not None
+    assert (lost.end, lost.link.ended_by) == (AttemptEnd.LOST, LinkEnd.SILENT)
 
 
 async def test_no_address_reaches_an_attempts_record_or_its_log_line(
@@ -2500,6 +2640,9 @@ class PeerIce(IceTransport):
     """The client's ICE connection with a device's aioice connection opposite it, which has
     the credentials the fake server's answer repeats."""
 
+    hosts_known = True
+    """Whether the device knows the client's host addresses, and so can use the direct path."""
+
     def __init__(self) -> None:
         super().__init__()
         self.device: Any = None
@@ -2517,7 +2660,7 @@ class PeerIce(IceTransport):
         )
         device.remote_username, device.remote_password = local_ufrag, local_pwd
         await device.gather_candidates()
-        for line in lines:
+        for line in lines if self.hosts_known else ():
             await device.add_remote_candidate(aioice.Candidate.from_sdp(line.split(":", 1)[1]))
         for candidate in device.local_candidates:
             self.add_remote_candidate(f"candidate:{candidate.to_sdp()}")
@@ -2529,6 +2672,7 @@ class PeerIce(IceTransport):
         assert self.answering is not None
         await self.answering
         self.channel = KcpDataChannel(self.device)
+        self.channel.send_nowait(STATION_HEARTBEAT, msg_type=DataMsgType.HEARTBEAT)
 
     async def device_leaves(self) -> None:
         assert self.channel is not None
@@ -2675,7 +2819,7 @@ def fast_failover(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def second(fake: FakeRtcServer) -> AsyncIterator[FakeRtcServer]:
     """A second signaling server on another loopback address, named as a backup."""
-    server = await FakeRtcServer().start(SECOND, fake.port, fake.tcp_port)
+    server = await FakeRtcServer().start(SECOND, fake.port)
     fake.saddrs = [SECOND]
     yield server
     await server.close()
@@ -2983,7 +3127,6 @@ async def test_a_480_logs_in_again_before_the_next_call_at_the_apps_pace(
     refused_second, reset = requests[3], requests[4]
     assert reset.at - refused_second.at >= 0.4 - 0.02  # the re-login was too soon: reset
     assert reset.addr[1] != requests[1].addr[1]  # on a new socket
-    assert any(r.addr == reset.addr for r in fake.of_type(MessageType.MESSAGE))  # it pings
     assert requests[1].addr[1] == requests[2].addr[1]  # the first re-login on the same one
     assert MessageType.DISCOVER not in fake.kinds()
     assert session.stats().answer_codes["480"] >= 2
@@ -3518,6 +3661,13 @@ def test_only_an_answer_about_the_station_ends_its_silence(end: AttemptEnd, coun
     assert session_mod.silent_connects(5, end) == count
 
 
+@pytest.mark.parametrize(
+    ("link_end", "count"), [(LinkEnd.SILENT, 6), (LinkEnd.CONSENT, 0), (LinkEnd.HUNG_UP, 0)]
+)
+def test_only_a_link_that_ended_silent_counts_as_silence(link_end: LinkEnd, count: int) -> None:
+    assert session_mod.silent_connects(5, AttemptEnd.NOT_CONNECTED, link_end) == count
+
+
 @pytest.fixture
 def pauses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Connects that give up after 0.1 s and restart at once; the failures each wait of the
@@ -3599,7 +3749,25 @@ async def test_what_ends_the_count_of_silent_connects(  # noqa: PLR0917
     assert pauses == asked
 
 
-async def test_the_login_pings_through_a_pause_and_a_lapsed_one_is_renewed(
+async def test_links_without_a_message_count_as_silent_connects(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    pauses: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station that answers and connects but never speaks is called less often too."""
+    session = make_session()
+    await session.start()
+    monkeypatch.setattr(data_channel_mod, "FIRST_MESSAGE_TIMEOUT", 0.1)
+    fake.heartbeat_every = None
+    fake.hang_up()
+    await until(lambda: len(pauses) >= 3)
+    fake.heartbeat_every = 2.0
+    await until(lambda: session.link_generation == 2 and session.connected)
+    assert pauses[:3] == [4, 5, 6]
+
+
+async def test_a_login_that_lapsed_in_a_pause_is_renewed(
     fake: FakeRtcServer,
     make_session: Callable[..., RtcSession],
     pauses: list[int],
@@ -3610,17 +3778,13 @@ async def test_the_login_pings_through_a_pause_and_a_lapsed_one_is_renewed(
     session = make_session()
     await session.start()
     client = session._attempt.signaling  # type: ignore[union-attr]
-    client._ping_task.cancel()  # type: ignore[union-attr]
-    client._ping_task = None
-    client.start_ping(0.05)
     fake.received.clear()
     answer_in_turn(fake, monkeypatch, "trying", "trying", "trying", "unavailable")
     fake.hang_up()
     await until(lambda: session.link_generation == 2 and session.connected)
     _, _, silent, refused, answered = fake.placed_calls()
-    pings = [r for r in fake.of_type(MessageType.MESSAGE) if silent.at < r.at < refused.at]
     assert refused.at - silent.at >= 0.45
-    assert len(pings) >= 5
+    assert fake.of_type(MessageType.MESSAGE) == []
     logins = fake.of_type(MessageType.LOGIN)
     assert len(logins) == 2
     assert refused.at < logins[0].at < logins[1].at < answered.at
@@ -3695,14 +3859,14 @@ async def test_the_first_of_two_causes_names_the_end_of_a_link(
     assert link.ended_by is LinkEnd.ICE
 
 
-async def test_the_waits_start_over_with_a_new_candidate_whose_first_send_fails(
+async def test_a_new_candidate_whose_first_send_fails_has_waits_of_its_own(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    waits: list[int] = []
+    waits: list[tuple[str, int]] = []
 
-    def delay(count: int) -> float:
-        waits.append(count)
-        return 9.0 if count == 5 else 0.01
+    def delay(line: str, count: int) -> float:
+        waits.append((line, count))
+        return 9.0 if line == "candidate:a" and count == 5 else 0.01
 
     monkeypatch.setattr(session_mod, "candidate_resend_delay", delay)
     errors: list[Exception] = []
@@ -3716,7 +3880,7 @@ async def test_the_waits_start_over_with_a_new_candidate_whose_first_send_fails(
     exchange = FileCandidates()
     exchange.offer(signaling, call, ["candidate:a"])
     relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
-    await until(lambda: 5 in waits)  # a long wait
+    await until(lambda: ("candidate:a", 5) in waits)  # a long wait
     waits.clear()
     errors.append(SignalingError("not logged in"))
     with pytest.raises(SignalingError):
@@ -3724,4 +3888,4 @@ async def test_the_waits_start_over_with_a_new_candidate_whose_first_send_fails(
     await until(lambda: len(waits) >= 3)
     call.end()
     await relay
-    assert waits[:3] == [1, 2, 3]
+    assert waits[:3] == [("candidate:b", 1), ("candidate:b", 2), ("candidate:b", 3)]

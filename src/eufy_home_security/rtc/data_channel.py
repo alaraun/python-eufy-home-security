@@ -34,7 +34,7 @@ from collections import Counter, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 from .._logging import LogThrottle
 from ..exceptions import CommunicationError, ProtocolError, UnsupportedError
@@ -67,6 +67,14 @@ HEARTBEAT_FRAME: Final = encode_frame(HEARTBEAT_TYPE, b"", bytes(6))
 _HEARTBEAT_HEAD: Final = HEARTBEAT_FRAME[:6]
 #: How often the client sends its heartbeat, in seconds (the eufy app's interval).
 HEARTBEAT_INTERVAL: Final = 0.5
+
+#: How long a channel with a heartbeat waits for the station's first message, and how long an
+#: open one goes on without a KCP datagram from it, in seconds (the eufy app's bounds).
+FIRST_MESSAGE_TIMEOUT: Final = 8.0
+SILENT_AFTER: Final = 11.0
+#: A channel tick later than this, in seconds, means the event loop was held: datagrams may
+#: wait unread, so that time is no silence of the station.
+_LOOP_HELD: Final = 1.0
 
 #: The KCP datagram prefix of a kcp_type-2 peer.
 KCP_PREFIX_LEN: Final = 32
@@ -220,6 +228,10 @@ _KCP_INTERVAL_MS: Final = 2
 _KCP_RESEND: Final = 2
 _KCP_WINDOW: Final = 512
 _KCP_DATA_WINDOW: Final = 2048
+#: The shortest wait before a segment is sent again, in ms, for commands and for data (the
+#: eufy app's; a tick is 10 ms).
+_KCP_MIN_RTO: Final = 2
+_KCP_DATA_MIN_RTO: Final = 1
 _KCP_MTU: Final = 1200
 #: How often the channel drives KCP's timers, in seconds.
 KCP_TICK: Final = 0.01
@@ -271,6 +283,9 @@ class KcpDataChannel:
     message: the first before any other message, then one per ``heartbeat`` until the channel
     ends, none while an earlier message still waits for KCP's window. Nothing waits for an
     answer to it. A channel to a HomeBase 3 is lost when the client sends nothing on it.
+    Such a channel also stops when the station falls silent: no message within
+    :data:`FIRST_MESSAGE_TIMEOUT`, or later no KCP datagram (an acknowledgement of a
+    heartbeat is one) for :data:`SILENT_AFTER`; :attr:`station_silent` tells it.
 
     When the transport fails, or KCP gives up on a segment the peer never acknowledges
     (a dead link: 20 transmissions, fast resends not counted), the channel stops:
@@ -289,8 +304,10 @@ class KcpDataChannel:
     ) -> None:
         self._transport = transport
         self._prefixed = prefixed
-        self._kcp = self._stream(KCP_CONV_COMMAND, _KCP_WINDOW)
-        self._data_kcp = self._stream(KCP_CONV_DATA, _KCP_DATA_WINDOW) if prefixed else None
+        self._kcp = self._stream(KCP_CONV_COMMAND, _KCP_WINDOW, _KCP_MIN_RTO)
+        self._data_kcp = (
+            self._stream(KCP_CONV_DATA, _KCP_DATA_WINDOW, _KCP_DATA_MIN_RTO) if prefixed else None
+        )
         self._messages: Counter[str] = Counter()
         self._refused = 0
         self._outbound: deque[bytes] = deque()
@@ -303,13 +320,16 @@ class KcpDataChannel:
         self._ended: asyncio.Future[BaseException | None] = loop.create_future()
         self._kicker: asyncio.Task[None] | None = None
         self._heartbeat = heartbeat
-        self._heartbeat_due = loop.time()
+        self._heartbeat_due = self._ticked = self._began = self._heard = loop.time()
+        self._first: asyncio.Future[None] = loop.create_future()
+        self._silent = False
         self._beat()
         self._tasks = [loop.create_task(self._read_loop()), loop.create_task(self._tick())]
 
-    def _stream(self, conv: int, window: int) -> _ikcp.KCP:
+    def _stream(self, conv: int, window: int, min_rto: int) -> _ikcp.KCP:
         kcp = _ikcp.KCP(conv)
         kcp.set_performance_options(True, _KCP_INTERVAL_MS, _KCP_RESEND, True)
+        kcp.rx_minrto = min_rto
         kcp.set_window_size(window, window)
         kcp.set_maximum_transmission(_KCP_MTU)
         # Fast resend without a limit (the eufy app keeps KCP's 5): heartbeats lost in an outage
@@ -365,6 +385,22 @@ class KcpDataChannel:
     def peer_dead(self) -> bool:
         """Whether KCP gave up on a segment the peer never acknowledged."""
         return any(kcp.state == _KCP_DEAD for kcp in self._streams())
+
+    @property
+    def station_silent(self) -> bool:
+        """Whether the channel stopped because nothing came from the station any more."""
+        return self._silent
+
+    async def wait_first_message(self) -> None:
+        """Wait until the station sent a first message (it stays queued for
+        :meth:`recv_message`). Raises :class:`~.exceptions.CommunicationError` when the channel
+        stops before one."""
+        either: set[asyncio.Future[Any]] = {self._first, self._ended}
+        await asyncio.wait(either, return_when=asyncio.FIRST_COMPLETED)
+        if not self._first.done():
+            if self._silent:
+                raise CommunicationError(str(self._failure)) from self._failure
+            self._check_open()
 
     def counts(self) -> ChannelCounts:
         """What the channel received so far."""
@@ -450,6 +486,8 @@ class KcpDataChannel:
             self._refused += 1
             if self._throttle.should_log("refused"):
                 _LOGGER.debug("RTC data-channel datagram not taken by KCP (%d)", code)
+        elif len(segment) >= _ikcp.IKCP_OVERHEAD:
+            self._heard = asyncio.get_running_loop().time()
         while kcp.next_packet_available:
             raw = bytes(kcp.get_received())
             try:
@@ -458,6 +496,8 @@ class KcpDataChannel:
                 _LOGGER.debug("RTC data-channel message dropped: %s", exc)
                 continue
             self._messages[_type_name(message.msg_type)] += 1
+            if not self._first.done():
+                self._first.set_result(None)
             if self._received.qsize() >= MAX_QUEUED_MESSAGES:
                 if self._throttle.should_log("full"):
                     _LOGGER.debug(
@@ -474,9 +514,30 @@ class KcpDataChannel:
         except Exception as exc:  # the transport's own errors end the channel
             self._fail(exc)
 
+    def _check_silence(self) -> None:
+        """End a channel whose station fell silent (only one with a heartbeat)."""
+        now = asyncio.get_running_loop().time()
+        if (held := now - self._ticked) > _LOOP_HELD:
+            self._began += held
+            self._heard = min(now, self._heard + held)  # one read since then counts from now
+        self._ticked = now
+        if self._heartbeat is None:
+            return
+        if not self._first.done() and now - self._began >= FIRST_MESSAGE_TIMEOUT:
+            reason = f"no message from the station within {FIRST_MESSAGE_TIMEOUT:g} s"
+        elif now - self._heard >= SILENT_AFTER:
+            reason = f"nothing from the station for {SILENT_AFTER:g} s"
+        else:
+            return
+        self._silent = True
+        self._fail(CommunicationError(f"RTC data channel: {reason}"))
+
     async def _tick(self) -> None:
         try:
             while True:
+                self._check_silence()
+                if self._failure is not None:
+                    return
                 self._beat()
                 for kcp in self._streams():
                     kcp.update()

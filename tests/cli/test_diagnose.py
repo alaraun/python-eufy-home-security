@@ -60,7 +60,6 @@ async def station(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeRtcServe
             diag.async_diagnose_station,
             ice_factory=server.ice_factory,
             signaling_port=server.port,
-            tcp_ports=(server.tcp_port,),
         ),
     )
     yield server
@@ -348,6 +347,13 @@ def test_the_summary_tells_an_unknown_guard_mode_from_an_absent_one(
     }
     line = render_rtc_diagnose([summary_entry(data_channel=channel)]).splitlines()[5]
     assert line.endswith(" s" + expected)
+
+
+def test_the_summary_says_what_ended_the_data_channel() -> None:
+    channel = {**summary_entry()["data_channel"], "ended": "silent"}
+    line = render_rtc_diagnose([summary_entry(data_channel=channel)]).splitlines()[5]
+    assert line.endswith(", ended: silent")
+    assert "ended" not in render_rtc_diagnose([summary_entry()])
 
 
 def test_the_summary_names_a_close_that_timed_out() -> None:

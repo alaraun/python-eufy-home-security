@@ -2883,10 +2883,10 @@ no `width` or `height`. A live snapshot (`async_snapshot` without `recording`) i
 keyframe too, as the eufy app's live player takes its snapshot from the call. A live image
 never places a call beside a live view of that camera: an image asked while a view opens
 takes its keyframe from that view, and a view asked while an image's own call runs opens
-after that call ends (a few seconds; `RTC_IMAGE_CALL_WAIT`, 290 s, at most, then
-`DeviceTimeoutError`). The image's own call ends at `RTC_IMAGE_CALL_TIMEOUT` (270 s)
+after that call ends (a few seconds; `RTC_IMAGE_CALL_WAIT`, 310 s, at most, then
+`DeviceTimeoutError`). The image's own call ends at `RTC_IMAGE_CALL_TIMEOUT` (290 s)
 without a keyframe, and one live image takes
-`eufy_home_security.station.RTC_LIVE_IMAGE_TIMEOUT` (540 s) at most from the ask to its
+`eufy_home_security.station.RTC_LIVE_IMAGE_TIMEOUT` (580 s) at most from the ask to its
 image or `DeviceTimeoutError`, its waits for views, taps and own call together (also where
 views keep ending before their keyframe): cap a live image job with that one name. Unlike
 a P2P live snapshot, a live snapshot of such a camera is a capture as the
@@ -5288,8 +5288,8 @@ connect: `DeviceTimeoutError` ([rtc-signaling.md § Unanswered
 CALL](../protocol/rtc-signaling.md#unanswered-call)).
 
 A held session whose station stays silent on three connects in a row (`last_attempts` ends
-with three or more `station_silent`) pauses before each further one: 3 s, then twice as
-long each time, at most 64 s. The pause is the library's own choice. The WebRTC
+with three or more `station_silent`, or `not_connected` with a `link` ended by `silent`)
+pauses before each further one: 3 s, then twice as long each time, at most 64 s. The pause is the library's own choice. The WebRTC
 session notices a station that comes back up to 64 s later; the station session follows
 with the supervisor's next connect. A command waits for the connection for at most 60 s,
 then raises `StationUnreachableError`, so one given shortly before a long pause or in its

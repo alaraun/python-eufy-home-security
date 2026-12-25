@@ -326,8 +326,8 @@ class RtcLiveOpener:
     """Live calls to the cameras behind one station, over the station's WebRTC identity.
 
     ``identity`` loads who the station's commands name (its owner's account id goes into
-    the open and stop). ``ice_factory``, ``signaling_port``, ``tcp_ports``, ``crypto``,
-    ``rng`` and ``heartbeat_interval`` exist for tests.
+    the open and stop). ``ice_factory``, ``signaling_port``, ``crypto``, ``rng`` and
+    ``heartbeat_interval`` exist for tests.
 
     :meth:`close` (run by the station's close) cancels the opens under way, ends the open
     streams without the live stop (their calls are hung up) and closes the signaling
@@ -360,7 +360,6 @@ class RtcLiveOpener:
         *,
         ice_factory: Callable[[], IceAgent] | None = None,
         signaling_port: int | None = None,
-        tcp_ports: tuple[int, ...] | None = None,
         crypto: RtcSignalingCrypto | None = None,
         rng: random.Random | None = None,
         heartbeat_interval: float | None = None,
@@ -369,7 +368,6 @@ class RtcLiveOpener:
         self._identity = identity
         self._ice_factory = ice_factory
         self._port = signaling_port
-        self._tcp_ports = tcp_ports
         self._rng = rng or random.SystemRandom()
         self._crypto = crypto or RtcSignalingCrypto(self._rng)
         self._heartbeat = heartbeat_interval
@@ -712,7 +710,6 @@ class RtcLiveOpener:
                 await dropped.close()
             raise
         self._relogin = False
-        client.start_ping()
         return client
 
     async def _hang_up(self, client: SignalingClient) -> None:
@@ -733,8 +730,6 @@ class RtcLiveOpener:
         extra: dict[str, Any] = {}
         if self._port is not None:
             extra["port"] = self._port
-        if self._tcp_ports is not None:
-            extra["tcp_ports"] = self._tcp_ports
         return SignalingClient(
             self._config,
             crypto=self._crypto,
@@ -749,7 +744,6 @@ class RtcLiveOpener:
         try:
             await client.open()
             await self._failover.sign_in(client)
-            client.start_ping()
         except BaseException:
             await client.close()
             raise

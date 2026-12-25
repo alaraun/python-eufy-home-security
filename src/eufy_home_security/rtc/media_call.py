@@ -172,13 +172,11 @@ class MediaCandidates(FileCandidates):
     def max_resends(self) -> int:
         return MEDIA_CANDIDATE_RESENDS
 
-    def resend_delay(self, count: int) -> float:
+    def resend_delay(self, line: str, count: int) -> float:
         return media_candidate_delay(count)
 
-    def send(self, signaling: InfoSignaling, call: Call) -> None:
-        for index, line in enumerate(self.lines):
-            if index not in self.acked:
-                self._sent[signaling.send_info(call, {MEDIA_CANDIDATE: line})] = index
+    def send(self, signaling: InfoSignaling, call: Call, index: int) -> None:
+        self._sent[signaling.send_info(call, {MEDIA_CANDIDATE: self.lines[index]})] = index
 
     def take_response(self, header: Header, payload: Mapping[str, Any]) -> None:
         if header.code == ResponseCode.OK and (index := self._sent.get(header.counter)) is not None:

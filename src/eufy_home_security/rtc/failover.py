@@ -218,9 +218,13 @@ class CallFailover:
         decision: Decision,
         on_step: Callable[[ConnectStep], None],
     ) -> None:
-        """Log in where ``decision`` leads: DISCOVER's answer or the pool's next server."""
+        """Log in where ``decision`` leads: the pool's next server, or DISCOVER's answer; when
+        that names a server not known yet, the best of the pool, as the eufy app does."""
         if decision is Decision.REDISCOVER:
+            known = len(self.servers)
             address = await self._discover(signaling, on_step)
+            if len(self.servers) > known:
+                address = self.servers.choose(asyncio.get_running_loop().time()) or address
         else:
             address = cast("str", self.servers.next_server)
         on_step(ConnectStep.LOGIN)
