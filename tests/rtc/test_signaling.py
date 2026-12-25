@@ -9,6 +9,7 @@ import random
 import pytest
 
 from eufy_home_security.rtc import signaling
+from eufy_home_security.rtc import signaling as signaling_mod
 from eufy_home_security.rtc.codec import CallKind, Header, MessageType
 from eufy_home_security.rtc.config import RtcConfig
 from eufy_home_security.rtc.sdp import SdpInfo
@@ -208,3 +209,23 @@ def test_a_late_copy_is_followed_by_one_interval_and_no_burst() -> None:
     assert signaling.next_call_copy(3.7, spaced=False) == 4.7
     assert signaling.next_call_copy(14.2, spaced=False) is None
     assert signaling.next_call_copy(14.0, spaced=False) is None  # younger than 15 s only
+
+
+@pytest.mark.parametrize(
+    ("kind", "connected", "codes", "expected"),
+    [
+        (CallKind.PRIV1, True, [100, 200], {"channel_type": "priv1", "bits": "0xc"}),
+        (CallKind.PRIV1, False, [100], {"channel_type": "priv1", "bits": "0x4"}),
+        (CallKind.PRIV1, False, [100, 480], {"channel_type": "priv1", "bits": "0x84"}),
+        (CallKind.PRIV_MEDIA, True, [200], {"channel_type": "priv_media", "ice": 2, "bits": "0x8"}),
+        (CallKind.PRIV_MEDIA, False, [100], {"channel_type": "priv_media", "bits": "0x4"}),
+    ],
+)
+def test_a_report_names_only_what_the_client_knows(
+    kind: CallKind, connected: bool, codes: list[int], expected: dict[str, object]
+) -> None:
+    value = signaling_mod.call_report(
+        kind, signaling_mod.CallState.CLOSED, codes=codes, connected=connected, age=7, now=99
+    )
+    bits = expected.pop("bits")
+    assert value == expected | {"c_s": 3, "channel_status": bits, "call_duration": 7, "cur": 99}

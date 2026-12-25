@@ -365,6 +365,7 @@ async def test_a_run_sends_only_the_allowed_messages(fake: FakeRtcServer, run: A
         MessageType.ACK,
         MessageType.INFO,
         MessageType.HANGUP,
+        MessageType.REPORT,
     }
     assert set(fake.kinds()) <= allowed
     assert fake.call_kinds() == [CallKind.PRIV1]

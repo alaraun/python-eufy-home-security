@@ -171,8 +171,21 @@ sequence ([Client](#client)).
    repeats the client's ICE credentials. A response on a media call is not read either
    **[app]**; a HomeBase 3's 200 there carries no candidate **[verified]**.
 6. **HANGUP** ends a call of a kind that is not private. A private call (kinds 5 and 6)
-   ends without one: the client closes the call's own socket and forgets the call, as the
-   eufy app does **[app]**.
+   ends without one: the client sends a REPORT, closes the call's own socket and forgets
+   the call, as the eufy app does **[app]**.
+7. **REPORT** on a private call tells the server that the call connected (`c_s` 2, once
+   its ICE is up) and that it ends (`c_s` 3, before its socket closes) **[app]**. It is
+   encrypted JSON on the call's own socket (body type 7, mode 0, sub id 0), sent twice,
+   the second time with `"repeat": 1`, and nothing waits for an answer. The client sends
+   `c_s`, `channel_type` (`priv1` or `priv_media`), `ice` 2 on a connected live call,
+   `channel_status` (`0x` and one bit per event: 2 the server's 100, 3 the device's 200,
+   7 an error code), `call_duration` in seconds and `cur`, the time (`call_report`); the
+   state of the app's other channels, its packet counters and error times are left out.
+   None goes out for a call without any answer or after a socket error. The connect
+   reports of a data call and of a live call to a HomeBase 3 drew 480 or 200, and both
+   calls went on **[verified]**; the client reads no answer to a REPORT. Whether the
+   server or a station acts on it is not known: after a call dropped before it
+   connected, a HomeBase 3 answers the next CALL as fast without it **[verified]**.
 
 | kind | `call_type` | `eufy_p2p_type` | used for |
 |---|---|---|---|

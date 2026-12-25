@@ -21,7 +21,7 @@
    server and places one CALL of kinds 1, 3 and 4 each, their answer codes only.
 
 No command is sent and no setting or mode is touched; on the wire go only DISCOVER, LOGIN,
-the answers to a MESSAGE, the CALLs with their ACK, INFO (ICE candidates) and
+the answers to a MESSAGE, the CALLs with their ACK, INFO (ICE candidates), REPORT and
 HANGUP, ICE checks, KCP acknowledgements and the data channel's empty heartbeat, which keeps
 it open while it is watched. A failed step is
 recorded (by error class, and code for a library error) and the steps that need it are

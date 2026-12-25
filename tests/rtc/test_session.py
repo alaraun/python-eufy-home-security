@@ -3889,3 +3889,30 @@ async def test_a_new_candidate_whose_first_send_fails_has_waits_of_its_own(
     call.end()
     await relay
     assert waits[:3] == [("candidate:b", 1), ("candidate:b", 2), ("candidate:b", 3)]
+
+
+async def test_a_data_call_reports_its_connect_and_its_end(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    def states() -> list[Any]:
+        return [(r.payload or {}).get("c_s") for r in fake.of_type(MessageType.REPORT)]
+
+    session = make_session()
+    await session.start()
+    await until(lambda: len(states()) == 2)
+    assert states() == [2, 2]
+    await session.close()
+    await until(lambda: len(states()) == 4)
+    assert states() == [2, 2, 3, 3]
+
+
+async def test_a_link_without_a_message_of_the_station_reports_its_connect_too(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(data_channel_mod, "FIRST_MESSAGE_TIMEOUT", 0.2)
+    fake.heartbeat_every = None
+    with pytest.raises(CommunicationError):
+        await make_session().start()
+    await until(lambda: len(fake.of_type(MessageType.REPORT)) == 4)
+    states = [(r.payload or {}).get("c_s") for r in fake.of_type(MessageType.REPORT)]
+    assert states == [2, 2, 3, 3]

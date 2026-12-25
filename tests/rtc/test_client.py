@@ -1409,3 +1409,176 @@ async def test_a_close_leaves_no_second_answer_behind(
     await client.close()
     assert timer.cancelled()
     assert not client._repeats
+
+
+def reports(fake: FakeRtcServer) -> list[dict[str, Any]]:
+    return [r.payload or {} for r in fake.of_type(MessageType.REPORT)]
+
+
+async def test_a_private_call_reports_its_connect_and_its_end_twice_each(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    client.report_connected(call)
+    client.hangup(call)
+    client.hangup(call)
+    await until(lambda: len(reports(fake)) >= 4)
+    await asyncio.sleep(0.05)
+    assert [(r["c_s"], r.get("repeat")) for r in reports(fake)] == [
+        (2, None),
+        (2, 1),
+        (3, None),
+        (3, 1),
+    ]
+    sent = fake.of_type(MessageType.REPORT)
+    [placed] = fake.of_type(MessageType.CALL)
+    assert {r.addr for r in sent} == {placed.addr}  # the call's own socket
+    assert {codec.CallBody.decode(r.body).uuid for r in sent} == {call.uuid}
+    assert {(r.header.mode, r.header.sub_id, r.header.encrypted) for r in sent} == {(0, 0, True)}
+
+
+@pytest.mark.parametrize("script", ["silent", "busy"])
+async def test_only_a_call_with_an_answer_reports_its_end(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], script: str
+) -> None:
+    fake.call_reply = script
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO, repeat=False)
+    if script == "busy":
+        await until(lambda: bool(call.codes))
+    client.hangup(call)
+    await asyncio.sleep(0.1)
+    assert [r["channel_status"] for r in reports(fake)] == (
+        ["0x80", "0x80"] if script == "busy" else []
+    )
+
+
+async def test_a_close_reports_the_end_and_a_lost_socket_does_not(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    for lost in (False, True):
+        client = await logged_in(make_client)
+        call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+        await call.wait_answer(3)
+        client._lost = lost
+        await client.close()
+    await asyncio.sleep(0.05)
+    assert [r["c_s"] for r in reports(fake)] == [3, 3]
+
+
+async def test_a_report_that_cannot_be_sent_still_ends_the_call(
+    make_client: Callable[..., SignalingClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+
+    def failing(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("network is unreachable")
+
+    monkeypatch.setattr(client, "_send", failing)
+    client.report_connected(call)
+    client.hangup(call)
+    assert call.ended
+    assert client._private == {}
+
+
+async def test_a_report_names_its_calls_kind_and_age(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV_MEDIA, sdp_info=INFO)
+    await call.wait_answer(3)
+    call.placed_at -= 7
+    client.report_connected(call)
+    await until(lambda: len(reports(fake)) == 2)
+    assert {(r["channel_type"], r["ice"]) for r in reports(fake)} == {("priv_media", 2)}
+    assert {r["call_duration"] for r in reports(fake)} <= {7, 8}
+    sent = fake.of_type(MessageType.REPORT)
+    assert {r.header.body_type for r in sent} == {codec.BodyType.CALL}
+
+
+async def test_a_report_the_socket_refuses_is_no_loss_of_the_signaling(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    """asyncio hands a failed send to the protocol instead of raising it."""
+    lost: list[Exception] = []
+    client = await logged_in(make_client, on_lost=lost.append)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO, repeat=False)
+    await call.wait_answer(3)
+    endpoint = client._private[call.uuid]
+    refused: list[bytes] = []
+
+    class Refusing:
+        def sendto(self, data: bytes, _addr: object) -> None:
+            refused.append(data)
+            endpoint.error_received(OSError("network is unreachable"))
+
+        def close(self) -> None:
+            real.close()
+
+    real: Any = endpoint.transport
+    endpoint.transport = cast("Any", Refusing())
+    client.report_connected(call)
+    client.hangup(call)
+    assert (len(refused), lost) == (4, [])
+    other = await client.call(CallKind.PRIV1, sdp_info=INFO, repeat=False)
+    await other.wait_answer(3)
+    client.report_connected(other)
+    client._private[other.uuid].error_received(OSError("network is unreachable"))
+    assert len(lost) == 1  # any other failure is one, also on a socket that reported
+
+
+async def test_a_call_that_ended_reports_no_connect(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO)
+    await call.wait_answer(3)
+    call.end()
+    client.report_connected(call)
+    client.hangup(call)
+    await until(lambda: len(reports(fake)) >= 2)
+    await asyncio.sleep(0.05)
+    assert [r["c_s"] for r in reports(fake)] == [3, 3]
+
+
+async def test_a_close_reports_the_end_of_a_refused_call(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    fake.call_reply = "busy"
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO, repeat=False)
+    await until(lambda: call.ended)
+    await client.close()
+    await until(lambda: len(reports(fake)) == 2)
+    assert [r["c_s"] for r in reports(fake)] == [3, 3]
+
+
+async def test_an_end_report_that_fails_from_the_write_buffer_is_no_loss(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    lost: list[Exception] = []
+    client = await logged_in(make_client, on_lost=lost.append)
+    call = await client.call(CallKind.PRIV1, sdp_info=INFO, repeat=False)
+    await call.wait_answer(3)
+    endpoint = client._private[call.uuid]
+    transport: Any = endpoint.transport
+    real = transport._sock
+    errors: list[OSError] = [BlockingIOError(), OSError("network is unreachable")]
+
+    class Busy:
+        def sendto(self, *args: Any) -> int:
+            if errors:
+                raise errors.pop(0)
+            return int(real.sendto(*args))
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    transport._sock = Busy()
+    client.hangup(call)
+    await until(lambda: endpoint.transport is None)
+    assert (errors, lost) == ([], [])

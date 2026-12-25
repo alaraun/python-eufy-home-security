@@ -17,7 +17,8 @@
    TURN relay), the device 200 with its answer; the client acknowledges every 200 with
    ACK. INFO carries the ICE candidates both ways; an INFO on a private call is answered
    200 echoing its attachment. HANGUP ends a call; a private call ends locally instead
-   (its socket closes, nothing is sent), as the eufy app ends one.
+   (its socket closes), as the eufy app ends one. REPORT tells the server when a private
+   call connected and that it ends.
 
 A LOGIN without an answer is sent again after 11-20 s, then at three times the previous
 wait, up to 270 s. A packet with the re-discover flag starts DISCOVER and a re-login, once
@@ -64,8 +65,10 @@ from .crypto import RtcSignalingCrypto
 from .sdp import SdpInfo
 from .signaling import (
     CallEventKind,
+    CallState,
     call_attachment,
     call_event,
+    call_report,
     info_payload,
     login_retry_delays,
     message_answer,
@@ -145,6 +148,8 @@ class Call:
     """Set by the first answer to the CALL (100, 200 or an error code) and by its end."""
     settled: asyncio.Event = field(default_factory=asyncio.Event)
     """Set by the device's 200, an error code, a hang-up and the call's local end."""
+    connected: bool = False
+    """Whether the call's connection came up (:meth:`SignalingClient.report_connected`)."""
     copies: int = 0
     """How often the CALL was sent again."""
     dropped: int = 0
@@ -220,6 +225,8 @@ class _Endpoint(asyncio.DatagramProtocol):
         self.name = name
         self.transport: asyncio.DatagramTransport | None = None
         self.closing = False
+        self.expendable = False
+        """Whether what is sent now may fail without a loss of the socket."""
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         if isinstance(transport, asyncio.DatagramTransport):
@@ -229,7 +236,8 @@ class _Endpoint(asyncio.DatagramProtocol):
         self._client._received(self, data, addr)
 
     def error_received(self, exc: Exception) -> None:
-        self._client._socket_error(self, exc)
+        if not (self.expendable or self.closing):
+            self._client._socket_error(self, exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.transport = None
@@ -360,7 +368,7 @@ class SignalingClient:
         while self._repeats:
             self._repeats.popleft().cancel()
         for call in list(self._calls):
-            if not call.ended:
+            if call.private or not call.ended:
                 with contextlib.suppress(OSError, SignalingError):
                     self.hangup(call)
         for endpoint in (self._main, *self._private.values()):
@@ -903,14 +911,51 @@ class SignalingClient:
         )
         return header.counter
 
+    def report_connected(self, call: Call) -> None:
+        """Tell the server that the private ``call``'s connection came up; nothing once the
+        call ended."""
+        if call.ended:
+            return
+        call.connected = True
+        self._report(call, CallState.CONNECTED)
+
+    def _report(self, call: Call, state: CallState) -> None:
+        """REPORT ``state`` of the private ``call`` twice on its own socket, as the eufy app
+        does; nothing for a call without any answer or after a socket error. One that cannot
+        be sent is left out: nothing waits for it."""
+        endpoint = self._private.get(call.uuid)
+        if endpoint is None or not call.codes or self._lost:
+            return
+        now = int(self._clock())
+        age = asyncio.get_running_loop().time() - call.placed_at
+        value = call_report(
+            call.kind, state, codes=call.codes, connected=call.connected, age=int(age), now=now
+        )
+        endpoint.expendable = True
+        try:
+            for extra in ({}, {"repeat": 1}):
+                self._send(
+                    self._header(
+                        MessageType.REPORT, packet_id=now, encrypted=True, body_type=BodyType.CALL
+                    ),
+                    self._call_body(call, now, value | extra),
+                    endpoint=endpoint,
+                )
+        except (SignalingError, OSError) as exc:
+            _LOGGER.debug("%s: RTC REPORT not sent: %s", self._log_name, exc)
+        finally:
+            endpoint.expendable = False
+
     def hangup(self, call: Call) -> None:
         """End ``call`` (once). A private call (:data:`~.codec.PRIVATE_CALL_KINDS`) ends
-        locally, as the eufy app ends one: its socket closes (also after the call was
-        refused), and no HANGUP is sent. Any other kind gets a HANGUP on the main
+        locally, as the eufy app ends one: a REPORT goes out, its socket closes (also after
+        the call was refused), and no HANGUP is sent. Any other kind gets a HANGUP on the main
         socket."""
         if call.private:
             call.end()
-            if (endpoint := self._private.pop(call.uuid, None)) is not None:
+            if (endpoint := self._private.get(call.uuid)) is not None:
+                self._report(call, CallState.CLOSED)
+                del self._private[call.uuid]
                 endpoint.close()
             return
         if call.ended:
