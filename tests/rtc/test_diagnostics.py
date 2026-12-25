@@ -36,7 +36,7 @@ from eufy_home_security.rtc.diagnostics import (
     placeholder,
     rtc_stations,
 )
-from eufy_home_security.rtc.ice import IceLinkCounts, link_counts_of
+from eufy_home_security.rtc.ice import IceLinkCounts, hold_relay, link_counts_of
 from eufy_home_security.rtc.sdp import read_pbsdp
 from eufy_home_security.rtc.session import ConnectStep, RtcSession
 from eufy_home_security.testing import SYNTHETIC
@@ -286,6 +286,28 @@ def test_the_recording_ice_passes_on_the_counts_of_the_connection_it_wraps() -> 
     for inner, read in ((SimpleNamespace(link_counts=lambda: counts), counts), (object(), None)):
         recording = diag._RecordingIce(cast(Any, inner), cast(Any, None))
         assert link_counts_of(recording) is read
+
+
+@pytest.mark.parametrize("holds", [True, False], ids=["holds-its-relay", "cannot-hold-it"])
+async def test_the_recording_ice_notes_a_held_relay_when_it_goes_out(holds: bool) -> None:
+    host, relay = "candidate:1 typ host", "candidate:2 typ relay"
+    takers: list[Any] = []
+
+    async def gather(**_kw: Any) -> list[str]:
+        return [host] if holds else [host, relay]
+
+    inner = SimpleNamespace(gather=gather)
+    if holds:
+        inner.on_relay_candidate = takers.append
+    run = SimpleNamespace(local_candidates=[])
+    recording = diag._RecordingIce(cast(Any, inner), cast(Any, run))
+    taken: list[str] = []
+    hold_relay(recording, taken.extend)
+    await recording.gather(local_ufrag="", local_pwd="", turn=None)
+    assert run.local_candidates == ([host] if holds else [host, relay])
+    for release in takers:
+        release([relay])
+    assert (run.local_candidates, taken) == ([host, relay], [relay] if holds else [])
 
 
 @pytest.mark.usefixtures("own_secrets")
@@ -1144,3 +1166,18 @@ async def test_a_probe_whose_client_closes_under_it_fails_at_once(fake: FakeRtcS
         await client.close()
         report = await probe
     assert report.outcome.status is StepStatus.FAILED
+
+
+async def test_the_recording_ice_counts_a_held_relay_whose_first_send_fails() -> None:
+    """The data call sends it again by itself, past the recording connection."""
+    takers: list[Any] = []
+    run = SimpleNamespace(local_candidates=[])
+    inner = SimpleNamespace(on_relay_candidate=takers.append)
+
+    def failing(_lines: list[str]) -> None:
+        raise CommunicationError("not sent")
+
+    hold_relay(diag._RecordingIce(cast(Any, inner), cast(Any, run)), failing)
+    with pytest.raises(CommunicationError):
+        takers[0](["candidate:2 typ relay"])
+    assert run.local_candidates == ["candidate:2 typ relay"]

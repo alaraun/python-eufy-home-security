@@ -7,6 +7,7 @@ import gc
 import importlib.util
 import inspect
 import logging
+import os
 import socket
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -16,7 +17,12 @@ from typing import Any
 
 import pytest
 
-from eufy_home_security.exceptions import CommunicationError, MissingDependencyError, ProtocolError
+from eufy_home_security.exceptions import (
+    CommunicationError,
+    MissingDependencyError,
+    ProtocolError,
+    SignalingError,
+)
 from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc.ice import (
     MAX_REMOTE_CANDIDATES,
@@ -24,12 +30,15 @@ from eufy_home_security.rtc.ice import (
     IceLinkCounts,
     IceTransport,
     candidate_type,
+    hold_relay,
     link_counts_of,
     require_aioice,
     selected_pair_of,
 )
+from eufy_home_security.rtc.session import ICE_TIMEOUT
 
 from .test__tasks import converts_its_cancel
+from .turn_stand_in import TurnStandIn, make_station
 
 needs_aioice = pytest.mark.skipif(
     importlib.util.find_spec("aioice") is None, reason="needs the rtc extra"
@@ -287,6 +296,447 @@ def test_remote_candidates_are_capped() -> None:
     for port in range(MAX_REMOTE_CANDIDATES + 3):
         client.add_remote_candidate(f"candidate:1 1 udp 1 127.0.0.1 {port + 1} typ host")
     assert len(client._pending) == MAX_REMOTE_CANDIDATES
+
+
+# ── the relay candidate only when no direct path answers ─────────────────────
+
+HOLD, LAST = 0.2, 0.7
+
+
+@pytest.fixture
+def short_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ice_mod, "RELAY_HOLD", HOLD)
+    monkeypatch.setattr(ice_mod, "RELAY_LAST", LAST)
+
+
+def sockets() -> int:
+    """The process's open sockets."""
+    count = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            count += os.readlink(f"/proc/self/fd/{fd}").startswith("socket:")
+        except OSError:
+            continue  # the listing's own descriptor
+    return count
+
+
+class Call:
+    """A client whose relay candidate is held back, its TURN server and its station."""
+
+    def __init__(self, turn: TurnStandIn) -> None:
+        self.turn = turn
+        self.client = IceTransport()
+        self.station = make_station()
+        self.loop = asyncio.get_running_loop()
+        self.offered: list[tuple[str, float]] = []
+        """The relay candidate's type and time, as it is handed over."""
+        self.began = 0.0
+        self.sockets = sockets()
+
+    def take(self, lines: list[str]) -> None:
+        assert lines
+        assert self.turn.passed_on == 0  # silent until now
+        self.offered += [(candidate_type(line), self.loop.time()) for line in lines]
+        self.tell_station(lines)
+
+    def tell_station(self, lines: list[str]) -> None:
+        for line in lines:
+            candidate = require_aioice().Candidate.from_sdp(line[len("candidate:") :])
+            self._told = self.loop.create_task(self.station.add_remote_candidate(candidate))
+
+    async def gather(self, *, hold: bool = True) -> list[str]:
+        if hold:
+            hold_relay(self.client, self.take)
+        await self.station.gather_candidates()
+        for candidate in self.station.local_candidates:
+            self.client.add_remote_candidate(f"candidate:{candidate.to_sdp()}")
+        lines = await self.client.gather(**OWN, turn=self.turn.server)
+        self.station.relayed = self.turn.made
+        return lines
+
+    async def connect(self, lines: list[str]) -> None:
+        """Both sides; the station knows ``lines``."""
+        self.tell_station(lines)
+        self.began = self.loop.time()
+        station = self.loop.create_task(self.station.connect())
+        try:
+            async with asyncio.timeout(5):
+                await self.start()
+                await station
+        finally:
+            station.cancel()
+
+    def start(self) -> Any:
+        return self.client.connect(
+            remote_ufrag=self.station.local_username, remote_pwd=self.station.local_password
+        )
+
+    @property
+    def held_for(self) -> float:
+        """Seconds from the begin of the checks to the relay candidate."""
+        assert [kind for kind, _at in self.offered] == ["relay"]
+        return self.offered[0][1] - self.began
+
+    async def end(self) -> None:
+        await self.client.close()
+        await self.station.close()
+
+    async def gone(self) -> None:
+        """No task, socket or allocation is left."""
+        await until(lambda: not self.turn.open and not running())
+        self.turn.close()
+        await until(lambda: sockets() < self.sockets)  # counted with the TURN server's
+
+
+OWN = {"local_ufrag": "abcd", "local_pwd": "p" * 22}
+
+
+@pytest.fixture
+async def make_call(
+    loopback_only: None, short_hold: None, loop_errors: list[dict[str, Any]]
+) -> AsyncIterator[Callable[..., Any]]:
+    """Every call made ends with no task, socket or allocation left."""
+    made: list[Call] = []
+
+    async def make(*args: Any, **kwargs: Any) -> Call:
+        made.append(Call(await TurnStandIn(*args, **kwargs).start()))
+        return made[-1]
+
+    yield make
+    for call in made:
+        await call.end()
+        await call.gone()
+    await settled(loop_errors)
+
+
+def running() -> list[str]:
+    """The tasks of aioice and of the transport."""
+    names = [getattr(t.get_coro(), "__qualname__", "") for t in asyncio.all_tasks()]
+    owners = ("Connection.", "IceTransport.", "Turn", "relayed_candidate", "StunProtocol.")
+    return [n for n in names if n.startswith(owners) and not n.startswith("TurnStandIn.")]
+
+
+@needs_aioice
+def test_the_hold_leaves_the_relay_time_within_the_sessions_bound() -> None:
+    assert (ice_mod.RELAY_HOLD, ice_mod.RELAY_LAST) == (1.0, 8.0)
+    assert ice_mod.RELAY_HOLD < ice_mod.RELAY_LAST < ICE_TIMEOUT / 2
+
+
+@needs_aioice
+async def test_a_working_direct_path_leaves_the_relay_unsent_and_silent(make_call: Any) -> None:
+    """The allocation goes with the connect; the direct link stays."""
+    call = await make_call()
+    lines = await call.gather()
+    assert [candidate_type(line) for line in lines] == ["host"]
+    assert call.turn.open == 1
+    await call.connect(lines)
+    assert call.client.selected_pair() == ("host", "host")
+    await until(lambda: not call.turn.open)
+    await asyncio.sleep(HOLD + 0.05)
+    assert (call.offered, call.turn.passed_on, set(call.station.heard)) == ([], 0, {"direct"})
+    await call.station.send(b"direct")
+    assert await call.client.recv() == b"direct"
+
+
+@needs_aioice
+async def test_the_hosts_are_known_only_once_the_turn_server_answered(make_call: Any) -> None:
+    call = await make_call(delay=0.2)
+    gather = asyncio.create_task(call.gather())
+    await until(lambda: call.turn.asked_at)
+    await asyncio.sleep(0.1)
+    assert not gather.done()
+    assert len(await gather) == 1
+    assert len(call.turn.made) == 1
+
+
+@needs_aioice
+async def test_a_blocked_direct_path_gets_the_relay_after_the_hold(make_call: Any) -> None:
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    await call.gather()
+    await call.connect([])
+    assert HOLD <= call.held_for < LAST
+    assert call.client.selected_pair()[0] == "relay"
+    await call.station.send(b"to client")
+    assert await call.client.recv() == b"to client"
+    await call.client.send(b"to station")
+    assert await call.station.recv() == b"to station"
+    counts = counts_of(call.client)
+    assert (counts.packets, counts.pair, counts.own_address) == (1, ("relay", "host"), False)
+    heard = call.station.heard.count("direct")
+    await asyncio.sleep(0.6)  # past aioice's first retry of a check
+    assert call.station.heard.count("direct") == heard  # the direct side is closed
+
+
+@needs_aioice
+async def test_a_direct_path_that_answers_holds_the_relay_longer(make_call: Any) -> None:
+    """The station answers the direct checks and never nominates that pair."""
+    call = await make_call()
+    call.station.passive_to = {"direct"}
+    await call.gather()
+    await call.connect([])
+    assert LAST <= call.held_for < LAST + HOLD
+    assert call.client.selected_pair()[0] == "relay"
+
+
+@needs_aioice
+async def test_a_direct_path_nominated_late_leaves_the_relay_unsent(make_call: Any) -> None:
+    call = await make_call()
+    call.station.passive_to = {"direct"}
+    lines = await call.gather()
+    call.loop.call_later(HOLD + 0.1, call.station.passive_to.clear)
+    call.loop.call_later(HOLD + 0.1, call.tell_station, lines)
+    await call.connect([])
+    assert call.loop.time() - call.began > HOLD + 0.05
+    assert call.client.selected_pair()[0] == "host"
+    assert (call.offered, call.turn.passed_on) == ([], 0)
+
+
+@needs_aioice
+async def test_a_direct_path_nominated_after_the_release_wins(make_call: Any) -> None:
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    call.station.passive_to = {"relay"}
+    lines = await call.gather()
+
+    def take(relay: list[str]) -> None:
+        call.offered += [(candidate_type(line), call.loop.time()) for line in relay]
+        call.station.deaf_to.clear()
+        call.tell_station(lines)
+
+    hold_relay(call.client, take)
+    await call.connect([])
+    assert call.held_for >= HOLD
+    assert call.client.selected_pair()[0] == "host"
+    await until(lambda: not call.turn.open)
+    await call.station.send(b"direct")
+    assert await call.client.recv() == b"direct"
+
+
+@needs_aioice
+@pytest.mark.parametrize("script", ["silent", "refuses"])
+async def test_a_turn_server_that_gives_no_relay_leaves_the_hosts(
+    make_call: Any, aioice: Any, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    """No error, nothing handed over, however long the direct path takes."""
+    call = await make_call(script)
+    call.station.deaf_to = {"direct"}
+    with monkeypatch.context() as patched:
+        patched.setattr(aioice.stun, "RETRY_RTO", 0.003)  # a silent server: given up in 0.4 s
+        lines = await call.gather()
+    assert [candidate_type(line) for line in lines] == ["host"]
+    call.loop.call_later(HOLD + 0.1, call.station.deaf_to.clear)
+    await call.connect(lines)
+    assert call.client.selected_pair() == ("host", "host")
+    assert call.offered == []
+
+
+@needs_aioice
+async def test_without_the_hook_the_relay_goes_out_with_the_hosts(
+    make_call: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is held back: the relay's checks start with the others."""
+    monkeypatch.setattr(ice_mod, "RELAY_HOLD", 60.0)
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    lines = await call.gather(hold=False)
+    assert [candidate_type(line) for line in lines] == ["host", "relay"]
+    await call.connect(lines)
+    assert call.client.selected_pair()[0] == "relay"
+    assert call.offered == []
+
+
+@needs_aioice
+@pytest.mark.parametrize("path", ["direct", "relay"])
+async def test_data_that_arrives_before_connect_returns_is_kept(make_call: Any, path: str) -> None:
+    call = await make_call()
+    if path == "relay":
+        call.station.deaf_to = {"direct"}
+    lines = await call.gather()
+    call.tell_station(lines if path == "direct" else [])
+
+    async def station() -> None:
+        await call.station.connect()
+        await call.station.send(b"early")
+
+    sending = asyncio.create_task(station())
+    async with asyncio.timeout(5):
+        await call.start()
+        assert await call.client.recv() == b"early"
+        await sending
+
+
+@needs_aioice
+@pytest.mark.parametrize("known", ["before the gather", "after the release"])
+async def test_a_station_candidate_reaches_the_relay_whenever_it_comes(
+    make_call: Any, known: str
+) -> None:
+    """The station checks nothing by itself, so only our own pairs can connect."""
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    await call.station.gather_candidates()
+    theirs = f"candidate:{call.station.local_candidates[0].to_sdp()}"
+
+    def take(_lines: list[str]) -> None:
+        if known == "after the release":
+            call.loop.call_later(0.05, call.client.add_remote_candidate, theirs)
+
+    hold_relay(call.client, take)
+    if known == "before the gather":
+        call.client.add_remote_candidate(theirs)
+    await call.client.gather(**OWN, turn=call.turn.server)
+    call.station.relayed = call.turn.made
+    await call.connect([])
+    assert call.client.selected_pair() == ("relay", "host")
+
+
+STAGES = ["allocating", "held", "released", "up", "up over the relay"]
+
+
+@needs_aioice
+@pytest.mark.parametrize("ended_by", ["close", "cancel", "a cancelled close"])
+@pytest.mark.parametrize("stage", STAGES)
+async def test_an_end_at_any_stage_leaves_nothing(
+    make_call: Any, loop_errors: list[dict[str, Any]], stage: str, ended_by: str
+) -> None:
+    """The close waits for no allocation under way; one made after it is deleted."""
+    call = await make_call(delay=0.3 if stage == "allocating" else 0.0)
+    if stage != "up":
+        call.station.deaf_to = {"direct"}
+    if stage == "released":
+        call.station.deaf_to.add("relay")
+
+    async def run() -> None:
+        lines = await call.gather()
+        await call.connect(lines if stage == "up" else [])
+
+    task = asyncio.create_task(run())
+    if stage == "allocating":
+        await until(lambda: call.turn.asked_at)
+    elif stage == "held":
+        await until(lambda: call.station.heard)
+    elif stage == "released":
+        await until(lambda: call.turn.passed_on)
+    else:
+        await task
+    if ended_by == "cancel":
+        task.cancel()
+        await asyncio.wait({task})
+    elif ended_by == "a cancelled close":
+        for turns in range(4):
+            closing = asyncio.create_task(call.client.close())
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            closing.cancel()
+            await asyncio.wait({closing})
+    await call.client.close()
+    assert (call.turn.open, check_tasks()) == (0, [])
+    if stage == "allocating":
+        assert call.turn.made == []
+    await asyncio.wait({task})
+    if not stage.startswith("up") and ended_by != "cancel":
+        assert isinstance(task.exception(), CommunicationError)
+    del task  # with what its error holds
+    await call.end()
+    await call.gone()
+    await settled(loop_errors)
+
+
+@needs_aioice
+async def test_a_relayed_link_that_loses_consent_ends_as_a_direct_one(
+    make_call: Any, quick_consent: None
+) -> None:
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    await call.gather()
+    await call.connect([])
+    await call.station.close()
+    with pytest.raises(CommunicationError):
+        async with asyncio.timeout(5):
+            await call.client.recv()
+    counts = counts_of(call.client)
+    assert (counts.consent_lost, counts.pair) == (True, ("relay", "host"))
+
+
+@needs_aioice
+@pytest.mark.parametrize("error", [SignalingError("not logged in"), OSError("no route")])
+@pytest.mark.parametrize("path", ["relay", "direct"])
+async def test_a_relay_candidate_that_could_not_be_sent_leaves_both_paths_open(
+    make_call: Any, error: Exception, path: str
+) -> None:
+    """The station learns the relay's address from the client's checks."""
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    lines = await call.gather()
+
+    def failing(_lines: list[str]) -> None:
+        if path == "direct":
+            call.station.deaf_to = {"relay"}
+            call.tell_station(lines)
+        raise error
+
+    hold_relay(call.client, failing)
+    await call.connect([])
+    assert call.client.selected_pair()[0] == {"relay": "relay", "direct": "host"}[path]
+
+
+@needs_aioice
+async def test_any_other_error_of_the_taker_ends_the_connect(make_call: Any) -> None:
+    call = await make_call()
+    call.station.deaf_to = {"direct"}
+    await call.gather()
+
+    def failing(_lines: list[str]) -> None:
+        raise RuntimeError("a fault")
+
+    hold_relay(call.client, failing)
+    with pytest.raises(RuntimeError, match="a fault"):
+        await call.connect([])
+    assert call.turn.passed_on == 0
+
+
+@needs_aioice
+async def test_a_gather_that_failed_as_its_caller_was_cancelled_is_read(
+    aioice: Any, loop_errors: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(**_kw: Any) -> list[str]:
+        raise OSError("no interfaces")
+
+    monkeypatch.setattr(aioice.ice, "get_host_addresses", failing)
+    client = IceTransport()
+    gather = asyncio.create_task(client.gather(**OWN, turn=None))
+    await asyncio.sleep(0)  # the caller waits
+    await asyncio.sleep(0)  # the gather failed; its caller has not run since
+    assert not gather.done()
+    gather.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await gather
+    del gather
+    await client.close()
+    await settled(loop_errors)
+
+
+@needs_aioice
+async def test_a_failed_gather_of_the_hosts_is_raised_before_the_turn_server_answers(
+    make_call: Any, aioice: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(**_kw: Any) -> list[str]:
+        raise OSError("no interfaces")
+
+    call = await make_call(delay=0.3)
+    await call.station.gather_candidates()
+    monkeypatch.setattr(aioice.ice, "get_host_addresses", failing)
+    hold_relay(call.client, call.take)
+    with pytest.raises(OSError, match="no interfaces"):
+        await call.client.gather(**OWN, turn=call.turn.server)
+    assert call.turn.made == []
+
+
+def test_an_agent_that_cannot_hold_its_relay_is_left_alone() -> None:
+    taken: list[Any] = []
+    hold_relay(object(), print)
+    hold_relay(SimpleNamespace(on_relay_candidate=taken.append), print)
+    assert taken == [print]
 
 
 class _InstantConnection:
@@ -666,6 +1116,96 @@ async def test_nothing_reads_the_statistics_after_the_link_ended(
     await client.close()
 
 
+class _RacingConnection(_ScriptedConnection):
+    """One side of a held relay whose checks end when ``ends`` does, with its error if any."""
+
+    def __init__(self, ends: asyncio.Future[None], *own: Any) -> None:
+        super().__init__(*own)
+        self.ends = ends
+
+    async def connect(self) -> None:
+        await asyncio.shield(self.ends)
+
+
+@pytest.fixture
+async def racing(
+    aioice: Any, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[IceTransport, _RacingConnection, _RacingConnection]]:
+    """A gathered client over a scripted host side and a scripted relay side."""
+    monkeypatch.setattr(ice_mod, "RELAY_HOLD", 0.0)
+    loop = asyncio.get_running_loop()
+    hosts = _RacingConnection(loop.create_future(), candidate(aioice, "192.0.2.1", 7000))
+    relay = _RacingConnection(loop.create_future(), candidate(aioice, "203.0.113.9", 1, "relay"))
+    client = IceTransport()
+    client._connection, client._relay = hosts, relay  # type: ignore[assignment]
+    yield client, hosts, relay
+    await client.close()
+    assert (hosts.closed, relay.closed) == (True, True)
+
+
+async def released(client: IceTransport) -> asyncio.Task[None]:
+    """The client's connect, once it handed its relay candidate over."""
+    taken: list[str] = []
+    hold_relay(client, taken.extend)
+    connect = asyncio.create_task(client.connect(remote_ufrag="wxyz", remote_pwd="q" * 22))
+    await until(lambda: taken)
+    await asyncio.sleep(0.01)  # the relay's checks run
+    return connect
+
+
+@needs_aioice
+async def test_the_direct_side_wins_when_both_are_nominated_at_once(racing: Any) -> None:
+    client, hosts, relay = racing
+    connect = await released(client)
+    relay.ends.set_result(None)
+    hosts.ends.set_result(None)
+    await connect
+    assert client._connection is hosts
+
+
+@needs_aioice
+async def test_checks_fail_only_when_both_sides_do(racing: Any) -> None:
+    client, hosts, relay = racing
+    connect = await released(client)
+    hosts.ends.set_exception(ConnectionError("ICE negotiation failed"))
+    await asyncio.sleep(0.01)
+    assert not connect.done()
+    relay.ends.set_exception(ConnectionError("ICE negotiation failed"))
+    with pytest.raises(CommunicationError, match="did not connect"):
+        await connect
+
+
+@needs_aioice
+async def test_failed_direct_checks_release_the_relay_at_once(
+    racing: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, hosts, relay = racing
+    monkeypatch.setattr(ice_mod, "RELAY_HOLD", 60.0)
+    hosts.ends.set_exception(ConnectionError("ICE negotiation failed"))
+    connect = await released(client)
+    relay.ends.set_result(None)
+    await connect
+    assert client._connection is relay
+
+
+@needs_aioice
+async def test_a_relayed_link_to_one_of_our_host_addresses_is_to_our_own(
+    racing: Any, aioice: Any
+) -> None:
+    client, _hosts, relay = racing
+    connect = await released(client)
+    relay.pairs.append(
+        aioice.ice.CandidatePairStats(
+            local_candidate=relay.local_candidates[0],
+            remote_candidate=candidate(aioice, "192.0.2.1", 7000),
+            selected=True,
+        )
+    )
+    relay.ends.set_result(None)
+    await connect
+    assert counts_of(client).own_address is True
+
+
 def test_an_agent_without_counts_or_with_failing_ones_has_none() -> None:
     def failing() -> Any:
         raise RuntimeError("192.0.2.1")
@@ -727,3 +1267,62 @@ async def test_the_answers_to_the_connects_own_checks_are_no_consent_answers(aio
     counts = counts_of(client)
     assert (counts.checks_sent, counts.checks_answered) == (2, 1)
     await client.close()
+
+
+@needs_aioice
+async def test_the_losing_sides_checks_end_before_it_closes(
+    racing: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """aioice leaves its consent task behind when it closes beside a running connect."""
+    client, hosts, relay = racing
+    checking: list[bool] = []
+    at_close: list[bool] = []
+
+    async def connect() -> None:
+        checking.append(True)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            checking.clear()
+
+    close = relay.close
+
+    async def closing() -> None:
+        at_close.append(bool(checking))
+        await close()
+
+    monkeypatch.setattr(relay, "connect", connect)
+    monkeypatch.setattr(relay, "close", closing)
+    connecting = await released(client)
+    assert checking
+    hosts.ends.set_result(None)
+    await connecting
+    await until(lambda: at_close)
+    assert at_close == [False]
+
+
+@needs_aioice
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failing_closes_of_both_sides_are_raised_once_and_all_read(
+    aioice: Any, loop_errors: list[dict[str, Any]], cancelled: bool
+) -> None:
+    class Failing(_ScriptedConnection):
+        async def close(self) -> None:
+            await asyncio.sleep(0.01)
+            raise OSError("not closed")
+
+    client = IceTransport()
+    hosts: Any = Failing(candidate(aioice, "192.0.2.1", 7000))
+    relay: Any = Failing(candidate(aioice, "203.0.113.9", 1, "relay"))
+    client._connection, client._relay = hosts, relay
+    closing = asyncio.create_task(client.close())
+    await asyncio.sleep(0)
+    if cancelled:
+        closing.cancel()
+    await asyncio.wait({closing})
+    assert closing.cancelled() is cancelled
+    if not cancelled:
+        assert isinstance(closing.exception(), OSError)
+    await asyncio.sleep(0.03)
+    del client, closing
+    await settled(loop_errors)

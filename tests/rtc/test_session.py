@@ -36,11 +36,17 @@ from eufy_home_security.rtc import ice as ice_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import SignalingClient
-from eufy_home_security.rtc.codec import BodyType, CallBody, Header, MessageType
+from eufy_home_security.rtc.codec import BodyType, CallBody, CallKind, Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, ServerInfo
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
 from eufy_home_security.rtc.data_channel import HEARTBEAT_INTERVAL, DataMsgType, KcpDataChannel
-from eufy_home_security.rtc.ice import IceAgent, IceLinkCounts, IceTransport, require_aioice
+from eufy_home_security.rtc.ice import (
+    IceAgent,
+    IceLinkCounts,
+    IceTransport,
+    candidate_type,
+    require_aioice,
+)
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.session import (
     FLAG_QUIC,
@@ -48,6 +54,7 @@ from eufy_home_security.rtc.session import (
     CallAnswer,
     ConnectStep,
     DataTransport,
+    FileCandidates,
     LinkEnd,
     Restart,
     RtcAttempt,
@@ -73,6 +80,7 @@ from eufy_home_security.testing.rtc import (
 )
 
 from .test__tasks import converts_its_cancel
+from .turn_stand_in import TurnStandIn
 
 
 @pytest.fixture
@@ -1167,6 +1175,226 @@ async def test_close_during_real_ice_checks_leaves_nothing_running(
         await session.close()
         await server.close()
         asyncio.get_running_loop().set_exception_handler(None)
+
+
+# ── the relay candidate only when no direct path answers ─────────────────────
+
+HOLD = 0.1
+
+
+@pytest.fixture
+async def turn(
+    real_ice: None, fake: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[TurnStandIn]:
+    """The call's TURN server; the client's ICE is real, the station's answers no check."""
+    monkeypatch.setattr(ice_mod, "RELAY_HOLD", HOLD)
+    monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 0.6)
+    server = await TurnStandIn(delay=0.1).start()
+    fake.turn = server.record
+    yield server
+    await until(lambda: not server.open)
+    server.close()
+
+
+def sent_candidates(fake: FakeRtcServer) -> list[tuple[int, str, float]]:
+    """``(number, type, when)`` of every candidate the client sent."""
+    return [
+        (r.payload["file_candidate_num"], candidate_type(r.payload["file_candidate"]), r.at)
+        for r in fake.of_type(MessageType.INFO)
+        if r.payload is not None and "file_candidate" in r.payload and not r.header.is_response
+    ]
+
+
+@needs_aioice
+async def test_the_relay_goes_out_under_the_next_number_after_the_hold(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession], turn: TurnStandIn
+) -> None:
+    """The hosts once the relay is allocated, the relay after the hold, each once when
+    acknowledged; the record counts what is out so far."""
+    session = make_session(ice_factory=IceTransport)
+    start = asyncio.create_task(session.start())
+    await until(lambda: fake.client_candidates)
+    stats = session.stats()
+    assert (stats.local_candidates, stats.last_steps[-1]) == ({"host": 1}, "ice")
+    with pytest.raises(DeviceTimeoutError):
+        await start
+    (host, relay) = sent_candidates(fake)
+    assert (host[:2], relay[:2]) == ((0, "host"), (1, "relay"))
+    assert turn.allocated_at is not None
+    assert turn.allocated_at < host[2]
+    assert relay[2] - host[2] > HOLD - 0.02
+    assert session.stats().local_candidates == {"host": 1, "relay": 1}
+
+
+@needs_aioice
+async def test_a_lost_relay_candidate_is_sent_again_on_a_schedule_of_its_own(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    turn: TurnStandIn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The waits start over with the relay candidate, and an acknowledged host stays out."""
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda n: 0.01 if n < 6 else 9.0)
+    monkeypatch.setattr(fake, "_trickle", lambda *_args: asyncio.sleep(0))
+    fake.ack_candidates = False
+    session = make_session(ice_factory=IceTransport)
+    start = asyncio.create_task(session.start())
+    await until(lambda: len(fake.client_candidates) == 6)  # the host's waits are used up
+    fake.ack_candidates, fake.ack_only = True, {0}
+    with pytest.raises(DeviceTimeoutError):
+        await start
+    kinds = [kind for _number, kind, _at in sent_candidates(fake)]
+    assert kinds == ["host"] * 7 + ["relay"] * 6
+
+
+@needs_aioice
+async def test_a_data_channel_comes_up_over_the_relay_when_the_direct_path_is_blocked(
+    fake: FakeRtcServer,
+    make_session: Callable[..., RtcSession],
+    turn: TurnStandIn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_mod, "ICE_TIMEOUT", 5.0)
+
+    class RelayedIce(PeerIce):
+        async def gather(self, **kwargs: Any) -> list[str]:
+            lines = await super().gather(**kwargs)
+            take_check = self.device.request_received
+
+            def request_received(message: Any, addr: Any, protocol: Any) -> None:
+                if addr in turn.made:
+                    take_check(message, addr, protocol)
+
+            self.device.request_received = request_received
+            return lines
+
+    ice = RelayedIce()
+    session = make_session(ice_factory=lambda: ice)
+    await session.start()
+    link = session.stats().last_attempts[-1].link
+    assert link is not None
+    assert link.pair == ("relay", "host")
+    assert session.stats().local_candidates == {"host": 1, "relay": 1}
+    assert turn.open == 1
+    await session.close()
+    await ice.device_leaves()
+    assert turn.open == 0
+
+
+async def test_an_ice_connection_without_the_hold_sends_every_candidate_at_once(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    ice = PipeIce(fake)
+    ice.lines = [*ice.lines, "candidate:2 1 udp 1 203.0.113.9 5 typ relay"]
+    inner = fake.ice_factory()
+    ice.peer, inner.peer = inner.peer, None
+    session = make_session(ice_factory=lambda: ice)
+    await session.start()
+    assert [c[:2] for c in sent_candidates(fake)] == [(0, "host"), (1, "relay")]
+
+
+async def test_an_exchange_numbers_new_candidates_after_the_old_ones() -> None:
+    """A candidate offered again keeps its number and sends nothing; an acknowledged one is
+    not sent with a new one."""
+    sent: list[Any] = []
+    signaling = cast("Any", SimpleNamespace(send_info=lambda _call, info: sent.append(info)))
+    exchange, call = FileCandidates(), client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange.offer(signaling, call, ["candidate:a", "candidate:b"])
+    exchange.offer(signaling, call, ["candidate:b"])
+    assert [i["file_candidate_num"] for i in sent] == [0, 1]
+    exchange.acked.add(0)
+    exchange.offer(signaling, call, ["candidate:c", "candidate:a"])
+    assert exchange.lines == ["candidate:a", "candidate:b", "candidate:c"]
+    assert [i["file_candidate_num"] for i in sent] == [0, 1, 1, 2]
+
+
+async def test_a_new_candidate_is_sent_again_after_the_first_wait() -> None:
+    """An exchange that waits without a bound gets the schedule's first wait."""
+    signaling = cast("Any", SimpleNamespace(send_info=lambda _call, _info: None))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await asyncio.sleep(0)  # it waits for an event
+    assert exchange._wait is not None
+    assert exchange._wait.when() is None
+    begin = asyncio.get_running_loop().time()
+    exchange.offer(signaling, call, ["candidate:a"])
+    due = exchange._wait.when()
+    call.end()
+    await relay
+    assert due is not None
+    assert 0 <= due - begin - session_mod.candidate_resend_delay(1) < 0.1
+
+
+async def test_a_new_candidate_whose_first_send_fails_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.01)
+    sent: list[int] = []
+    errors: list[Exception] = [SignalingError("not logged in")]
+
+    def send_info(_call: object, info: dict[str, Any]) -> None:
+        if errors:
+            raise errors.pop()
+        sent.append(info["file_candidate_num"])
+
+    signaling = cast("Any", SimpleNamespace(send_info=send_info))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await asyncio.sleep(0)  # it waits for an event
+    with pytest.raises(SignalingError):
+        exchange.offer(signaling, call, ["candidate:a"])
+    await until(lambda: sent)
+    call.end()
+    await relay
+    assert sent[0] == 0
+
+
+async def test_a_candidate_offered_as_a_resend_falls_due_does_not_break_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait has run out, but the exchange has not resumed yet."""
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", lambda _n: 0.01)
+    sent: list[int] = []
+    signaling = cast(
+        "Any",
+        SimpleNamespace(send_info=lambda _call, info: sent.append(info["file_candidate_num"])),
+    )
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    exchange.offer(signaling, call, ["candidate:a"])
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await asyncio.sleep(0)
+    failed: list[Exception] = []
+
+    def offer() -> None:
+        assert exchange._wait is not None
+        assert exchange._wait.expired()
+        try:
+            exchange.offer(signaling, call, ["candidate:b"])
+        except RuntimeError as exc:
+            failed.append(exc)
+
+    time.sleep(0.02)  # noqa: ASYNC251 - both timers fire in one turn of the loop
+    asyncio.get_running_loop().call_later(0, offer)
+    await until(lambda: sent.count(1) >= 2)
+    call.end()
+    await relay
+    assert failed == []
+
+
+async def test_a_candidate_offered_after_the_call_ended_is_not_sent() -> None:
+    sent: list[Any] = []
+    signaling = cast("Any", SimpleNamespace(send_info=lambda _call, info: sent.append(info)))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await asyncio.sleep(0)  # it waits for an event
+    call.end()
+    await relay
+    exchange.offer(signaling, call, ["candidate:a"])
+    assert sent == []
 
 
 async def test_a_first_start_against_a_dead_server_gives_up_at_its_bound(
@@ -3438,3 +3666,35 @@ async def test_the_first_of_two_causes_names_the_end_of_a_link(
     link = session.stats().last_attempts[-1].link
     assert link is not None
     assert link.ended_by is LinkEnd.ICE
+
+
+async def test_the_waits_start_over_with_a_new_candidate_whose_first_send_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits: list[int] = []
+
+    def delay(count: int) -> float:
+        waits.append(count)
+        return 9.0 if count == 5 else 0.01
+
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", delay)
+    errors: list[Exception] = []
+
+    def send_info(_call: object, _info: dict[str, Any]) -> None:
+        if errors:
+            raise errors.pop()
+
+    signaling = cast("Any", SimpleNamespace(send_info=send_info))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    exchange.offer(signaling, call, ["candidate:a"])
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await until(lambda: 5 in waits)  # a long wait
+    waits.clear()
+    errors.append(SignalingError("not logged in"))
+    with pytest.raises(SignalingError):
+        exchange.offer(signaling, call, ["candidate:b"])
+    await until(lambda: len(waits) >= 3)
+    call.end()
+    await relay
+    assert waits[:3] == [1, 2, 3]
