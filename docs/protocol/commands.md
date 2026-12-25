@@ -71,10 +71,11 @@ with the id at the command object's top level.
   counted as results: they cannot be attributed to a command.
 - GCM settings commands send **no** command result. Only read-back confirms them.
 - **A busy result is sent once more** **[declared, app]**, over P2P only (a WebRTC link
-  takes a positive result as success, [rtc-signaling.md § Station
-  link](rtc-signaling.md#station-link)): a command whose channel-0 result (receipt) is 1
-  to 20 is sent again at once, once, if that result came within 10 s of the command's
-  start; the second answer is final. A code in a `0x0547` reply's body is not resent on.
+  takes a positive result as success, an [arm sent as a scalar](#arming-1224-verified)
+  excepted, [rtc-signaling.md § Station link](rtc-signaling.md#station-link)): a command
+  whose channel-0 result (receipt) is 1 to 20 is sent again at once, once, if that result
+  came within 10 s of the command's start; the second answer is final. A code in a
+  `0x0547` reply's body is not resent on.
   The library does this for every command it sends this way (1700 recipes, `0x0546`
   command objects and 1350 notify commands, the guard-mode write, ECB scalars, string
   commands and JSON frames), raising the final code as `CommandRejectedError` with
@@ -157,7 +158,8 @@ that serves reads, and do not resend into a stall — each resend queues again.
   [session-crypto.md](session-crypto.md#command-results-on-an-rsa-session-declared-app)):
   the `int32le` code in clear at bytes 0..3, the bytes after it ignored; a body shorter
   than 4 bytes gives the code's low bytes, the rest 0 (an empty body: 0).
-  Receipts are counted by code in `SessionStats.receipts_by_code` and never in
+  Receipts are counted by code in `SessionStats.receipts_by_code` (over WebRTC a positive
+  one as `"0"`, its code in `commands_answered_positive` of `SessionStats.rtc`) and never in
   `dropped_undecodable`; each is logged at DEBUG with its frame type, channel,
   encryption type, payload length, code and whether its tail is zero.
 - `async_send_command` takes a `0x0546` receipt that arrives while it is in flight as
@@ -239,7 +241,8 @@ that serves reads, and do not resend into a stall — each resend queues again.
   - `0x01`, AES-128-ECB under the static key: a 16-byte block holding four u32le
     values `mode, 0, <constant marker>, 0`. The first is the applied mode.
 - **Result [declared, eufy app].** The arm's own result is final, as the eufy app
-  takes it: code 0 (a `0x0547` naming 1224, the scalar's reply, on an RSA session the
+  takes it, with one exception over WebRTC (next point): code 0 (a `0x0547` naming 1224,
+  the scalar's reply, on an RSA session the
   channel-0 result of the arm's own send) means applied. The library files the mode (1224; 1151 the same
   outside Schedule) as its own write and returns it, without waiting for a mode report.
   A non-zero code is a rejection: −108 and −103 `CommandUnsupportedError`, −104
@@ -248,6 +251,13 @@ that serves reads, and do not resend into a stall — each resend queues again.
   neither, the mode is read back: the station is silent when asked for the mode it is
   in, and any other mode raises `CommandNotAppliedError` (a transport ACK alone is no
   success).
+- **Positive code to the scalar over WebRTC (a library rule).** The eufy app takes any
+  code that is not negative as success there. The library does not for an arm: the code
+  only says the station took it, so the arm waits for the `0x047F` (6 s from the send) and
+  else reads the mode back. Schedule is always read back, as its report names the slot's
+  mode. Another mode, or parameters without one, raises `CommandNotAppliedError` naming the
+  code. It is sent once. Code 0 stays final, a negative code stays a refusal, and every
+  other command keeps the app's rule. No device is known to answer an arm this way.
 - The `0x047F` follows every change, whoever made it: a P2P client, the eufy app, or a
   schedule slot starting or ending, and every open session on the station receives it
   (fw 3.8.7.4; see [events.md](events.md#guard-mode-announcements)). Keypad changes are
@@ -274,8 +284,9 @@ that serves reads, and do not resend into a stall — each resend queues again.
   local value wins again. A station whose dump carries the mode keeps the dump's.
 - Resend once if neither a receipt, a result nor a report comes back. The library
   resends after 1.5 s. It waits for the arm's channel-0 result (its receipt, or the
-  scalar's result) up to 20 s from the send, as for every command; after a receipt 0, its
-  own 6 s from the send for the `0x0547` or the report, then reads the mode back
+  scalar's result) up to 20 s from the send, as for every command; after a receipt 0, or
+  over WebRTC a positive code to the scalar or the Away scalar come back as it was sent,
+  its own 6 s from the send for the `0x0547` or the report, then reads the mode back
   ([What counts as success](#what-counts-as-success)).
 - GET commands do **not** read guard mode on this firmware: `1107`, `1108` and
   `1151` are rejected with receipt −108

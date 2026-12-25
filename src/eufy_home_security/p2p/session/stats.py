@@ -131,8 +131,9 @@ class SessionStats:
     :func:`~..messages.decode_command_receipt`), on an RSA session each channel-0 reply
     to a send of its type (:func:`~..messages.decode_command_result`).
     ``"0"`` taken (on an RSA session: done), ``"-108"`` a command the station does not
-    handle. The SD-card query's answer (1144) is its data, not a result, and is not
-    counted."""
+    handle. Over WebRTC a positive code counts as ``"0"``; :attr:`rtc` has the code
+    (``commands_answered_positive``). The SD-card query's answer (1144) is its data, not a
+    result, and is not counted."""
     wrong_port_drops: int
     """Datagrams from the station's host but not its session port, summed over every
     connection (the transport counts per connection)."""
@@ -265,7 +266,8 @@ class SessionStats:
     their answers and how each ended, candidate types, selected pair, time to connect,
     last error class and code, how the answer carried ``crypto_key`` / ``crypto_iv`` and
     whether its ``sdp_info`` repeats the client's key and IV, plus the link's
-    ``commands_returned_unopened``); None on P2P."""
+    ``commands_returned_unopened`` and ``commands_answered_positive``, positive answer codes
+    by ``"<frame type>:<code>"``); None on P2P."""
     rtc_live_call: Mapping[str, Any] | None = None
     """What the newest WebRTC live call of a camera behind this station received, open or ended, a
     call whose live open failed after its connection came up included: ``channel``, the camera's

@@ -548,7 +548,8 @@ class CommandRejectedError(CommandError):
     ``from_result``: the code is the command's own result on the request channel (a
     receipt), not a code inside a reply's body; after a busy result there (1 to 20)
     over P2P the command has been sent once more before this is raised, as the eufy app
-    does. Over WebRTC a positive result is success.
+    does. Over WebRTC a positive result is success, except to an arm sent as a scalar,
+    which is then confirmed or raises :class:`CommandNotAppliedError`.
     """
 
     def __init__(
