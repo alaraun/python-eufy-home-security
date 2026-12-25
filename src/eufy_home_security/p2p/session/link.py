@@ -288,10 +288,11 @@ class StationLink(Protocol):
         RSA session); None for any other frame."""
         ...
 
-    def positive_code(self, frame: Frame) -> int | None:
-        """The positive code of the command acknowledgement ``frame`` where
-        :meth:`decode_receipt` reads it as 0 (WebRTC), else None: always None on P2P, whose
-        receipts keep their codes."""
+    def unproven_code(self, frame: Frame) -> int | None:
+        """The code of the command acknowledgement ``frame`` where :meth:`decode_receipt`
+        reads success that the station did not say (WebRTC): a positive one, or 0 when the
+        command came back as it was sent. Else None: always None on P2P, whose receipts keep
+        their codes."""
         ...
 
     def decode_json(self, frame: Frame) -> dict[str, Any] | None:
@@ -1229,7 +1230,7 @@ class P2PLink:
             return None
         return code, slot
 
-    def positive_code(self, frame: Frame) -> int | None:
+    def unproven_code(self, frame: Frame) -> int | None:
         """None: :meth:`decode_receipt` gives a positive code as it came."""
         return None
 

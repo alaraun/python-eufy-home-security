@@ -1496,9 +1496,10 @@ class StationSession:
         - a GCM receipt 0 only says the station took the command off its queue: it stops
           the resend, and the arm waits on for its result, a report or the read-back. On
           the WebRTC link the station's acknowledgement 0 of the payload object reads the
-          same way, and so does a positive one of the scalar: the app takes that as
-          success, but no other word says the station armed (a library rule, for arming
-          only; :meth:`StationLink.positive_code`);
+          same way, and so does a positive one of the scalar, or one that is the scalar
+          itself come back: the app takes those as success, but no other word says the
+          station armed (a library rule, for arming only;
+          :meth:`StationLink.unproven_code`);
         - a guard-mode report (0x047F) that comes first answers it, under any encryption
           (:meth:`_take_state`); another mode than asked raises
           :class:`CommandRejectedError`. While :attr:`GuardMode.SCHEDULE` is asked for,
@@ -1583,8 +1584,8 @@ class StationSession:
             if code is not None:
                 if code != 0:
                     raise _receipt_error(CMD_SET_ARMING, code, from_result=from_result)
-                if scalar and (positive := self._link.positive_code(inbound.frame)) is not None:
-                    taken, taken_code = True, positive  # the station's word, not that it armed
+                if scalar and (unproven := self._link.unproven_code(inbound.frame)) is not None:
+                    taken, taken_code = True, unproven  # the station's word, not that it armed
                     receipt.set()
                     return None
                 applied = True

@@ -436,7 +436,7 @@ class RtcLink:
                 self._check_returned(frame)
                 if (
                     frame.type not in _DATA_ANSWER_TYPES
-                    and (code := self.positive_code(frame)) is not None
+                    and (code := self._positive_code(frame)) is not None
                 ):
                     self._note_positive(frame.type, code)
             else:
@@ -523,7 +523,15 @@ class RtcLink:
         sent = self._sent_tags.get(frame.type) or self._sent_clear.get(frame.type)
         return command_result(frame.payload, sent)
 
-    def positive_code(self, frame: Frame) -> int | None:
+    def unproven_code(self, frame: Frame) -> int | None:
+        """A positive code (:meth:`_positive_code`), or 0 for a clear command that came back as
+        it was sent and starts with a 0, as the scalar arm for Away does."""
+        if decode_ack(frame.payload) == 0:
+            sent = self._sent_clear.get(frame.type)
+            return 0 if seal_mark(frame.payload) == sent else None
+        return self._positive_code(frame)
+
+    def _positive_code(self, frame: Frame) -> int | None:
         """The positive code of the acknowledgement ``frame``, which :meth:`decode_receipt`
         reads as 0; None for any other code, also that of a command that came back as it was
         sent."""

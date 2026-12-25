@@ -284,9 +284,9 @@ that serves reads, and do not resend into a stall — each resend queues again.
   local value wins again. A station whose dump carries the mode keeps the dump's.
 - Resend once if neither a receipt, a result nor a report comes back. The library
   resends after 1.5 s. It waits for the arm's channel-0 result (its receipt, or the
-  scalar's result) up to 20 s from the send, as for every command; after a receipt 0, or a
-  positive code to the scalar over WebRTC, its own 6 s from the send for the `0x0547` or
-  the report, then reads the mode back
+  scalar's result) up to 20 s from the send, as for every command; after a receipt 0, or
+  over WebRTC a positive code to the scalar or the Away scalar come back as it was sent,
+  its own 6 s from the send for the `0x0547` or the report, then reads the mode back
   ([What counts as success](#what-counts-as-success)).
 - GET commands do **not** read guard mode on this firmware: `1107`, `1108` and
   `1151` are rejected with receipt −108

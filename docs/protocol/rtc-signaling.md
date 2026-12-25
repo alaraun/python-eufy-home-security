@@ -1292,7 +1292,8 @@ supervisor) is the same as over P2P; only the link differs:
   it at DEBUG, once per 5 minutes, and a code read off that tag is a failure whatever its
   sign (a library rule, no app counterpart). A clear command that comes back as it was sent
   is a failure too when its first word is a positive code; it is not counted, and one that
-  starts with zeros reads as an acknowledgement with code 0.
+  starts with zeros reads as an acknowledgement with code 0. For the scalar arm, whose
+  Away is 0, that is a receipt: a mode report or a read-back decides.
 - **acknowledgement**: a command counts as delivered once KCP acknowledges every segment
   of its message; that is transport delivery, never success: only the station's
   acknowledgement or result settles a command, as over P2P.

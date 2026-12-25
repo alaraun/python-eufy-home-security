@@ -2115,6 +2115,19 @@ async def test_a_read_back_after_a_positive_code_confirms_the_arm(
     assert session.stats().last_commands[-1].result is CommandResult.APPLIED
 
 
+async def _arm_that_comes_back(
+    fake: FakeRtcStation, session: StationSession, mode: GuardMode
+) -> asyncio.Task[int]:
+    """The clear scalar arm for ``mode``, which the station gets and which then comes back as
+    it was sent."""
+    task = asyncio.create_task(session.async_set_guard_mode(mode, scalar=True, timeout=0.3))
+    await _wait_until(lambda: any(t == 1224 for t, _, _ in fake.commands))
+    body = next(p for t, _, p in fake.commands if t == 1224)
+    head = b"XZYH" + struct.pack("<HI", 1224, len(body)) + bytes([1, 0, 0xFF, 0, 0, 0])
+    _send_bare(fake, DataMsgType.COMMAND, head + body)
+    return task
+
+
 async def test_a_scalar_arm_that_comes_back_as_it_was_sent_is_refused(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
@@ -2124,18 +2137,42 @@ async def test_a_scalar_arm_that_comes_back_as_it_was_sent_is_refused(
     fake.station.ecb_apply_late = True  # taken, never answered
     session = make(firmware=CLEAR_FIRMWARE)
     await session.async_get_params(timeout=3.0)
-    task = asyncio.create_task(
-        session.async_set_guard_mode(GuardMode.DISARMED, scalar=True, timeout=0.3)
-    )
-    await _wait_until(lambda: any(t == 1224 for t, _, _ in fake.commands))
-    body = next(p for t, _, p in fake.commands if t == 1224)
-    head = b"XZYH" + struct.pack("<HI", 1224, len(body)) + bytes([1, 0, 0xFF, 0, 0, 0])
-    _send_bare(fake, DataMsgType.COMMAND, head + body)
+    task = await _arm_that_comes_back(fake, session, GuardMode.DISARMED)
 
     async with asyncio.timeout(5):
         with pytest.raises(CommandRejectedError):
             await task
 
+    assert (session.stats().rtc or {})["commands_answered_positive"] == {}
+
+
+@pytest.mark.parametrize("applied", [False, True])
+async def test_an_away_arm_that_comes_back_as_it_was_sent_is_read_back(
+    fake: FakeRtcStation, make: Callable[..., StationSession], applied: bool
+) -> None:
+    """Its first word, Away, reads as the code 0: the station's parameters decide."""
+    fake.sealed = False
+    station = fake.station
+    station.ecb_apply_late = True  # taken, never answered, applied at the next dump
+    station.guard_mode = int(GuardMode.HOME)
+    station.params[255] = {1224: "1", 1151: "1"}
+    station.mode_reports = False
+    session = make(firmware=CLEAR_FIRMWARE)
+    await session.async_get_params(timeout=3.0)
+    queries = station.param_queries
+    task = await _arm_that_comes_back(fake, session, GuardMode.AWAY)
+    if not applied:
+        station._late_writes.clear()
+
+    async with asyncio.timeout(5):
+        if applied:
+            assert await task == GuardMode.AWAY
+        else:
+            with pytest.raises(CommandNotAppliedError, match=r"\(receipt 0\).*GuardMode\.HOME"):
+                await task
+
+    assert station.param_queries == queries + 1
+    assert session.guard_mode == (GuardMode.AWAY if applied else GuardMode.HOME)
     assert (session.stats().rtc or {})["commands_answered_positive"] == {}
 
 
