@@ -313,6 +313,40 @@ def open_live_stream_station(
     carries no T8030 fields; ``m_value5`` is its ``mValue5``
     (:data:`~.live_open.STATION_OPENS`).
     """
+    return _station_open(channel, account_id, station_live_payload(account_id, key_hex), m_value5)
+
+
+def open_live_stream_station_rtc(*, channel: int, player: Mapping[str, Any]) -> Recipe:
+    """The station open as a handler builds it for the WebRTC live player
+    (:attr:`~.live_open.LiveOpen.STATION_RTC`): the command object of
+    :func:`open_live_stream_station` whose payload is ``player``
+    (:func:`~.live_view.rtc_player_input`), its stream, camera and entry type and its account
+    under the payload's names, its lens list parsed, every other field as given. ``channel`` is
+    the camera's; a ``mChannel`` of the player wins.
+    """
+    account_id = player["userId"]
+    payload = {
+        "streamtype": player["streamType"],
+        "camera_type": player["cameraType"],
+        "entrytype": player["entryType"],
+        "accountId": account_id,
+        "chn_list": _json_list(player.get("chn_list")),
+        **{k: v for k, v in player.items() if k not in _STATION_INPUT_KEYS},
+    }
+    return _station_open(_coalesce(player.get("mChannel"), channel), account_id, payload)
+
+
+_STATION_INPUT_KEYS: Final = frozenset(
+    {"streamType", "cameraType", "entryType", "userId", "chn_list"}
+)
+"""Live-player input keys the station open maps to its own fields; every other key is
+copied into its payload as given."""
+
+
+def _station_open(
+    channel: int, account_id: str, payload: Mapping[str, Any], m_value5: int = 0
+) -> Recipe:
+    """The command object of cmd 1003 of the station opens, around ``payload``."""
     return Recipe(
         identifier="open_live_stream",
         cmd=RecipeCommand.SET_PAYLOAD,
@@ -326,7 +360,7 @@ def open_live_stream_station(
                 "mValue3": int(SubCommand.START_LIVE_STREAM),
                 "mValueStrSub": account_id,
                 "mValue5": m_value5,
-                "payload": station_live_payload(account_id, key_hex),
+                "payload": payload,
             }
         ),
     )

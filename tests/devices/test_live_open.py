@@ -25,8 +25,12 @@ from eufy_home_security.devices.live_open import (
     library_live_open,
     live_stop,
 )
-from eufy_home_security.devices.recipes import PARENT_CONNECT_TYPES, ConnectType
-from eufy_home_security.devices.rtc_routes import HANDLER_MARKS
+from eufy_home_security.devices.recipes import (
+    PARENT_CONNECT_TYPES,
+    ConnectType,
+    open_live_stream_station_rtc,
+)
+from eufy_home_security.devices.rtc_routes import HANDLER_MARKS, RtcCommandRoute, command_route
 from eufy_home_security.devices.webrtc import RouteDevice, app_uses_webrtc, app_webrtc_only
 from eufy_home_security.exceptions import UnsupportedError
 
@@ -254,6 +258,29 @@ def test_each_multi_camera_open_is_built_by_its_own_rule(mode: LiveOpen) -> None
     assert payload.get("view_mode") == (-1 if mode is LiveOpen.NVR_VIEW_MODE else None)
 
 
+@pytest.mark.parametrize("mode", sorted(live_open.RTC_PLAYER_OPENS))
+def test_the_webrtc_players_1350_open_is_built_by_its_own_rule(mode: LiveOpen) -> None:
+    player = {
+        "userId": "u",
+        "streamType": 2,
+        "cameraType": 4,
+        "entryType": 0,
+        "chn_list": '[{"cameraType":0,"sensor":1}]',
+    }
+    recipe = live_open.rtc_player_open(mode, channel=3, player=player)
+    if mode in live_open.NVR_OPENS:
+        assert recipe == live_open.multi_camera_open(mode, channel=3, player=player)
+        return
+    assert mode is LiveOpen.STATION_RTC
+    assert recipe == open_live_stream_station_rtc(channel=3, player=player)
+
+
+@pytest.mark.parametrize("mode", [LiveOpen.STATION, LiveOpen.SINGLE_RTC])
+def test_no_other_open_is_built_from_the_webrtc_players_input(mode: LiveOpen) -> None:
+    with pytest.raises(UnsupportedError, match=mode.value):
+        live_open.rtc_player_open(mode, channel=3, player={})
+
+
 def test_only_a_multi_camera_open_is_built_with_the_view() -> None:
     with pytest.raises(UnsupportedError, match="single"):
         live_open.multi_camera_open(LiveOpen.SINGLE, channel=3, player={})
@@ -295,6 +322,62 @@ def test_the_handlers_open_and_stop_over_webrtc() -> None:
     assert live_open.rtc_live_marks(None, ConnectType.HB3) is None
 
 
+RTC_ONLY_KINDS = (ConnectType.T9000, ConnectType.NVR, ConnectType.T7000, ConnectType.HB4)
+"""The station kinds the app reaches over WebRTC alone."""
+
+
+@pytest.mark.parametrize(
+    ("code", "want", "marks"),
+    [
+        # the plain payload, only the stop marked
+        ("T8416", (LiveOpen.STATION_RTC, LiveStop.STATION), (0, 1)),
+        ("T8417", (LiveOpen.STATION_RTC, LiveStop.STATION), (0, 1)),
+        ("T8160", (LiveOpen.STATION_RTC, LiveStop.STATION), (0, 1)),
+        # neither marked
+        ("T8790", (LiveOpen.STATION_RTC, LiveStop.STATION), (0, 0)),
+        ("T8200", (LiveOpen.NVR, LiveStop.STATION), (0, 0)),
+    ],
+)
+def test_the_open_of_a_handler_that_names_no_call(
+    code: str, want: tuple[LiveOpen, LiveStop], marks: tuple[int, int]
+) -> None:
+    for kind in RTC_ONLY_KINDS:
+        assert live_open.rtc_live_open(code, kind) == want
+        assert live_open.rtc_live_marks(code, kind) == marks
+    # Behind a P2P station such a handler builds no WebRTC command.
+    assert live_open.rtc_live_open(code, ConnectType.HB3) is None
+
+
+def test_every_product_with_a_live_open_has_one_behind_a_webrtc_only_station() -> None:
+    missing = {
+        (code, kind)
+        for code in live_open._TABLE
+        for kind in RTC_ONLY_KINDS
+        if live_open.rtc_live_open(code, kind) is None
+    }
+    # The handler takes these two for no station and builds its own-session open.
+    assert missing == {("T8115", ConnectType.T7000), ("T8115", ConnectType.HB4)}
+
+
+def test_every_live_command_behind_a_webrtc_only_station_rides_the_live_call() -> None:
+    """Whatever the handler's mark: the station's command rule takes both 1350 forms there."""
+    for prefix, kind in PARENT_CONNECT_TYPES.items():
+        if kind not in RTC_ONLY_KINDS:
+            continue
+        for code in live_open._TABLE:
+            for sub, mark in zip(
+                (1003, 1004), live_open.rtc_live_marks(code, kind) or (), strict=False
+            ):
+                route = command_route(
+                    station_sn=f"{prefix}P0000000001",
+                    firmware=None,
+                    cmd=1350,
+                    sub_cmd=sub,
+                    mark=mark,
+                )
+                assert route is RtcCommandRoute.LIVE_CALL, (code, kind)
+
+
 def test_every_recorded_rtc_command_has_a_route() -> None:
     gen = _generator()
     for code, opens in LIVE_OPEN_RTC.items():
@@ -302,6 +385,9 @@ def test_every_recorded_rtc_command_has_a_route() -> None:
         for kind, marks in LIVE_ROUTE_RTC[code].items():
             assert set(marks) <= HANDLER_MARKS, (code, kind)
     assert gen.route_mark({"cmd": 1004}) is None
+    assert gen.route_mark({"cmd": 1004, "webRtc": False}) is None
+    assert gen.route_mark({"cmd": 1004, "webRtc": True}) == 0
+    assert gen.route_mark({"cmd": 1004, "webRtc": True, "rtcSendRoute": 1}) == 1
 
 
 def _reached_over_webrtc(code: str, kind: str) -> bool:
@@ -335,7 +421,7 @@ def test_of_the_rows_a_handler_marks_for_the_data_channel_only_t8223_t8224_are_r
     }
     read = {row for row in marked if _reached_over_webrtc(*row)}
     assert read == {(code, kind) for code in ("T8223", "T8224") for kind in ("HB3", "M8025")}
-    assert {kind for _, kind in marked - read} == {"HB3", "NVR", "T9000"}
+    assert {kind for _, kind in marked - read} == {"HB3", "HB4", "NVR", "T7000", "T9000"}
 
 
 def test_every_rtc_open_has_its_stop() -> None:
@@ -345,13 +431,59 @@ def test_every_rtc_open_has_its_stop() -> None:
 
 
 def _rtc_rows(
-    route_open: Any = 1, route_close: Any = 1, mode: LiveOpen = LiveOpen.NVR, **close: Any
+    route_open: Any = 1,
+    route_close: Any = 1,
+    mode: LiveOpen = LiveOpen.NVR,
+    *,
+    flagged: bool = True,
+    **close: Any,
 ) -> list[dict[str, Any]]:
+    """A handler's open and stop; ``flagged``: it flags both ``webRtc``."""
     gen = _generator()
     library = gen._rtc_library("T8215P2", "T8030P0000000001", gen.VERSIONS[0])
-    opened = {**library[mode], "rtcSendRoute": route_open, "webRtc": True}
-    closed = {"cmd": 1004, "rtcSendRoute": route_close, **close}
+    flag = {"webRtc": True} if flagged else {}
+    opened = {**library[mode], "rtcSendRoute": route_open, **flag}
+    closed = {"cmd": 1004, "rtcSendRoute": route_close, **flag, **close}
     return [opened, closed]
+
+
+def test_the_generator_tells_the_webrtc_players_station_open() -> None:
+    """A handler's recipe written out, not taken from the builder it is compared with."""
+    gen = _generator()
+    lens = {"cameraType": 0, "chn": gen.CHANNEL, "index": 0, "sensor": 0}
+    handler: dict[str, Any] = {
+        "cmd": 1350,
+        "subCmd": 1003,
+        "timeout": 15000,
+        "params": {
+            "cmd": 1003,
+            "mChannel": gen.CHANNEL,
+            "account_id": gen.ACCOUNT,
+            "mValue3": 1003,
+            "mValueStrSub": gen.ACCOUNT,
+            "mValue5": 0,
+            "payload": {
+                "streamtype": 2,
+                "camera_type": 0,
+                "entrytype": 0,
+                "accountId": gen.ACCOUNT,
+                "chn_list": [lens],
+                "ClientOS": "ANDROID",
+                "extValue": 1000,
+                "audio_chn": gen.CHANNEL,
+                "stitch_mode": 1,
+                "station_video_type": 0,
+                "pip_cord": "",
+                "view_mode": -1,
+                "msg_id": gen.RTC_MSG_ID,
+            },
+        },
+        "webRtc": True,
+    }
+    library = gen._rtc_library("T8416P1000054321", "T9000P0000000001", gen.VERSIONS[0])
+    assert gen.classify(handler, library, over_rtc=True) is LiveOpen.STATION_RTC
+    handler["params"]["mValue5"] = 5
+    assert gen.classify(handler, library, over_rtc=True) is None
 
 
 OPEN_ID = "open_live_stream"
@@ -392,8 +524,11 @@ class _Harness:
         (_rtc_rows(route_open=0), (), ("nvr", "bare", (0, 1))),
         (_rtc_rows(route_close=0), (), ("nvr", "bare", (1, 0))),
         (_rtc_rows(0, 0, LiveOpen.SINGLE_RTC), (), ("single_rtc", "bare", (0, 0))),
-        (_rtc_rows(route_open=None), (), None),
-        (_rtc_rows(route_close=None), (), None),
+        (_rtc_rows(0, 1, LiveOpen.STATION_RTC), (), ("station_rtc", "bare", (0, 1))),
+        (_rtc_rows(route_open=None), (), ("nvr", "bare", (0, 1))),
+        (_rtc_rows(route_close=None), (), ("nvr", "bare", (1, 0))),
+        (_rtc_rows(route_open=None, flagged=False), (), None),
+        (_rtc_rows(route_close=None, flagged=False), (), None),
         (_rtc_rows(), (OPEN_ID, CLOSE_ID), None),
         (_rtc_rows(), (OPEN_ID,), None),
         (_rtc_rows(), (CLOSE_ID,), None),
@@ -404,8 +539,11 @@ class _Harness:
         "open-on-data",
         "close-on-data",
         "single-on-data",
+        "station",
         "open-unmarked",
         "close-unmarked",
+        "open-unmarked-unflagged",
+        "close-unmarked-unflagged",
         "by-firmware",
         "open-by-firmware",
         "close-by-firmware",

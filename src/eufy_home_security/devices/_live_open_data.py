@@ -5,7 +5,8 @@ where the handler sends an open, the library stop (``LiveStop`` value) its
 ``close_live_stream`` is, or None. ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``: per
 product code and station kind, the open and the stop the handler sends over
 WebRTC, where the library builds both; ``LIVE_ROUTE_RTC``: the ``rtcSendRoute``
-the handler marks each with (open, stop)."""
+the handler marks each with (open, stop), 0 where it names none on a command it
+flags ``webRtc``."""
 
 from typing import Final
 
@@ -2844,6 +2845,18 @@ LIVE_STOP: Final[dict[str, dict[str, str | None]]] = {
 }
 
 LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
+    "T6310": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T7000": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
     "T7100": {
         "T7000": "nvr",
         "HB4": "nvr",
@@ -2868,11 +2881,93 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8111": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8112": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8113": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8114": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8115": {
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
     "T8119": {
         "T7000": "nvr",
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8122": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8123": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8124": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8124R": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8130": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8131": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8134": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8140": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8142": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T8144": {
         "T7000": "nvr",
@@ -2892,6 +2987,48 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8150": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8151": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8152": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8160": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8160C": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8161": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8162": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
     "T8170": {
         "T7000": "nvr",
         "HB4": "nvr",
@@ -2903,6 +3040,12 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8171": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T8172": {
         "T7000": "nvr",
@@ -2933,6 +3076,12 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8173": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T8174": {
         "T7000": "nvr",
@@ -2976,6 +3125,42 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8200": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8200X": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8201": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8201X": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8202": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8203": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
     "T8210": {
         "T7000": "nvr",
         "HB4": "nvr",
@@ -2987,6 +3172,12 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8213": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T8214": {
         "T7000": "nvr",
@@ -3030,6 +3221,24 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8220": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8221": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8222": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
     "T8223": {
         "T7000": "nvr",
         "M8025": "single_rtc",
@@ -3045,6 +3254,18 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8352": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8354": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T8400": {
         "T7000": "nvr",
@@ -3079,6 +3300,12 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8410C": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
     "T8411": {
         "T7000": "nvr",
         "HB4": "nvr",
@@ -3090,6 +3317,18 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8416": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8417": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T8419": {
         "T7000": "nvr",
@@ -3127,7 +3366,19 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8425": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
     "T8426": {
+        "T7000": "nvr",
+        "HB4": "nvr",
+        "NVR": "nvr",
+        "T9000": "nvr",
+    },
+    "T8440": {
         "T7000": "nvr",
         "HB4": "nvr",
         "NVR": "nvr",
@@ -3236,6 +3487,18 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "nvr",
         "T9000": "nvr",
     },
+    "T8790": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
+    "T8B00": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
+    },
     "T8E00": {
         "T7000": "nvr",
         "HB4": "nvr",
@@ -3286,6 +3549,12 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
         "HB4": "nvr",
         "NVR": "nvr",
         "T9000": "nvr",
+    },
+    "T8W11C": {
+        "T7000": "station_rtc",
+        "HB4": "station_rtc",
+        "NVR": "station_rtc",
+        "T9000": "station_rtc",
     },
     "T9000": {
         "T7000": "nvr",
@@ -3296,6 +3565,18 @@ LIVE_OPEN_RTC: Final[dict[str, dict[str, str | None]]] = {
 }
 
 LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
+    "T6310": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T7000": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T7100": {
         "T7000": "station",
         "HB4": "station",
@@ -3320,7 +3601,89 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8111": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8112": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8113": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8114": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8115": {
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8119": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8122": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8123": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8124": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8124R": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8130": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8131": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8134": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8140": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8142": {
         "T7000": "station",
         "HB4": "station",
         "NVR": "station",
@@ -3344,6 +3707,48 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8150": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8151": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8152": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8160": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8160C": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8161": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8162": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8170": {
         "T7000": "station",
         "HB4": "station",
@@ -3351,6 +3756,12 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "T9000": "station",
     },
     "T8170E": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8171": {
         "T7000": "station",
         "HB4": "station",
         "NVR": "station",
@@ -3382,6 +3793,12 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "M8024": "bare",
         "M8025": "station",
         "HB3": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8173": {
+        "T7000": "station",
         "HB4": "station",
         "NVR": "station",
         "T9000": "station",
@@ -3428,6 +3845,42 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8200": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8200X": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8201": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8201X": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8202": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8203": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8210": {
         "T7000": "station",
         "HB4": "station",
@@ -3435,6 +3888,12 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "T9000": "station",
     },
     "T8210C": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8213": {
         "T7000": "station",
         "HB4": "station",
         "NVR": "station",
@@ -3482,6 +3941,24 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8220": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8221": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8222": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8223": {
         "T7000": "station",
         "M8025": "bare",
@@ -3494,6 +3971,18 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "T7000": "station",
         "M8025": "bare",
         "HB3": "bare",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8352": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8354": {
+        "T7000": "station",
         "HB4": "station",
         "NVR": "station",
         "T9000": "station",
@@ -3531,6 +4020,12 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8410C": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8411": {
         "T7000": "station",
         "HB4": "station",
@@ -3538,6 +4033,18 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "T9000": "station",
     },
     "T8414": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8416": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8417": {
         "T7000": "station",
         "HB4": "station",
         "NVR": "station",
@@ -3579,7 +4086,19 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8425": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8426": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8440": {
         "T7000": "station",
         "HB4": "station",
         "NVR": "station",
@@ -3688,6 +4207,18 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "NVR": "station",
         "T9000": "station",
     },
+    "T8790": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8B00": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
     "T8E00": {
         "T7000": "station",
         "HB4": "station",
@@ -3734,6 +4265,12 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
         "T9000": "station",
     },
     "T8W11": {
+        "T7000": "station",
+        "HB4": "station",
+        "NVR": "station",
+        "T9000": "station",
+    },
+    "T8W11C": {
         "T7000": "station",
         "HB4": "station",
         "NVR": "station",
@@ -3748,6 +4285,18 @@ LIVE_STOP_RTC: Final[dict[str, dict[str, str | None]]] = {
 }
 
 LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
+    "T6310": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T7000": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
     "T7100": {
         "T7000": (1, 1),
         "HB4": (1, 1),
@@ -3772,9 +4321,91 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
+    "T8111": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8112": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8113": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8114": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8115": {
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
     "T8119": {
         "T7000": (1, 1),
         "HB4": (1, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8122": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8123": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8124": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8124R": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8130": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8131": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8134": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8140": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8142": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
@@ -3796,6 +4427,48 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
+    "T8150": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8151": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8152": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8160": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8160C": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8161": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8162": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
     "T8170": {
         "T7000": (1, 1),
         "HB4": (1, 1),
@@ -3805,6 +4478,12 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
     "T8170E": {
         "T7000": (1, 1),
         "HB4": (1, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8171": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
@@ -3837,6 +4516,12 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "HB4": (1, 1),
         "NVR": (1, 1),
         "T9000": (1, 1),
+    },
+    "T8173": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
     },
     "T8174": {
         "T7000": (1, 1),
@@ -3880,6 +4565,42 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
+    "T8200": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8200X": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8201": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8201X": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8202": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8203": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
     "T8210": {
         "T7000": (1, 1),
         "HB4": (1, 1),
@@ -3889,6 +4610,12 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
     "T8210C": {
         "T7000": (1, 1),
         "HB4": (1, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8213": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
@@ -3934,6 +4661,24 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (1, 1),
         "T9000": (1, 1),
     },
+    "T8220": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8221": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8222": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
     "T8223": {
         "T7000": (1, 1),
         "M8025": (0, 0),
@@ -3949,6 +4694,18 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "HB4": (1, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
+    },
+    "T8352": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8354": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
     },
     "T8400": {
         "T7000": (1, 1),
@@ -3983,6 +4740,12 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
+    "T8410C": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
     "T8411": {
         "T7000": (1, 1),
         "HB4": (1, 1),
@@ -3992,6 +4755,18 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
     "T8414": {
         "T7000": (1, 1),
         "HB4": (1, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8416": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8417": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
@@ -4031,11 +4806,23 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
+    "T8425": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
     "T8426": {
         "T7000": (1, 1),
         "HB4": (1, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
+    },
+    "T8440": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
     },
     "T8441": {
         "T7000": (1, 1),
@@ -4140,6 +4927,18 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
+    "T8790": {
+        "T7000": (0, 0),
+        "HB4": (0, 0),
+        "NVR": (0, 0),
+        "T9000": (0, 0),
+    },
+    "T8B00": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
     "T8E00": {
         "T7000": (1, 1),
         "HB4": (1, 1),
@@ -4188,6 +4987,12 @@ LIVE_ROUTE_RTC: Final[dict[str, dict[str, tuple[int, int]]]] = {
     "T8W11": {
         "T7000": (1, 1),
         "HB4": (1, 1),
+        "NVR": (0, 1),
+        "T9000": (0, 1),
+    },
+    "T8W11C": {
+        "T7000": (0, 1),
+        "HB4": (0, 1),
         "NVR": (0, 1),
         "T9000": (0, 1),
     },
