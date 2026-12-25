@@ -380,6 +380,44 @@ async def test_the_tags_kept_for_returned_commands_are_bounded_by_frame_type(
     assert bound in link._sent_tags
 
 
+async def test_the_stations_messages_are_counted_in_the_stats(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A receipt, a dump of two frames and the station's heartbeats; nothing goes unread."""
+    fake.heartbeat_every = 0.05
+    session = make()
+    await session.async_get_params()
+
+    def link() -> dict[str, Any]:
+        record = _link(session).stats().rtc
+        assert record is not None
+        link: dict[str, Any] = record["last_attempts"][-1]["link"]
+        return link
+
+    await _wait_until(lambda: link()["messages"].get("heartbeat", 0) >= 3)
+    messages = link()["messages"]
+    assert (messages["command"], messages["notify"], link()["refused"]) == (1, 2, 0)
+
+
+async def test_the_stations_heartbeats_do_not_hold_an_on_demand_link(
+    monkeypatch: pytest.MonkeyPatch, fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """The station's own heartbeats are no use of it: the idle window runs on under them."""
+    monkeypatch.setattr(session_mod, "_IDLE_CHECK_EVERY", 0.05)
+    fake.heartbeat_every = 0.02
+    session = make(on_demand=True, idle_close=0.3)
+    await session.async_start()
+    await session.async_get_params()
+    used = session._last_used
+    channel = _link(session)._rtc.data_channel
+    assert channel is not None
+    before = channel.counts().messages["heartbeat"]
+    await _wait_until(lambda: channel.counts().messages["heartbeat"] >= before + 3)
+    assert session._last_used == used
+    await _wait_until(lambda: not session.connected)
+    assert len(fake.device_channels) == 1
+
+
 async def test_an_unasked_dump_updates_the_parameters(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:

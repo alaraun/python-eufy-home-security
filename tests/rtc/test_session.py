@@ -11,6 +11,7 @@ import importlib.util
 import json
 import logging
 import random
+import struct
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -39,7 +40,12 @@ from eufy_home_security.rtc.client import SignalingClient
 from eufy_home_security.rtc.codec import BodyType, CallBody, CallKind, Header, MessageType
 from eufy_home_security.rtc.config import KCP_TYPE_MULTI, KCP_TYPE_SINGLE, ServerInfo
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
-from eufy_home_security.rtc.data_channel import HEARTBEAT_INTERVAL, DataMsgType, KcpDataChannel
+from eufy_home_security.rtc.data_channel import (
+    HEARTBEAT_INTERVAL,
+    DataMsgType,
+    KcpDataChannel,
+    encode_kcp_prefix,
+)
 from eufy_home_security.rtc.ice import (
     IceAgent,
     IceLinkCounts,
@@ -2336,7 +2342,7 @@ async def test_a_link_record_is_current_while_up_and_kept_as_it_ended(
             logging.DEBUG,
             f"{redact_serial(SYNTHETIC.station_sn)}: RTC link ended (closed): up_s=21, "
             "ended_by=None, checks_sent=4, checks_answered=3, since_answer_s=11, packets=70, "
-            "since_packet_s=2, pair=host/srflx, own_address=False",
+            "since_packet_s=2, pair=host/srflx, own_address=False, messages={}, refused=0",
         )
     ]
 
@@ -2432,6 +2438,27 @@ async def test_a_lost_links_times_end_at_the_loss_not_at_the_later_close(
     assert session.stats().last_attempts[-1].link == record
     await session.close()
     assert session.stats().last_attempts[-1].link == record
+
+
+async def test_a_link_record_counts_the_stations_messages(
+    fake: FakeRtcServer, make_session: Callable[..., RtcSession]
+) -> None:
+    """By type and also after the link closed, with the datagrams on a stream nobody runs."""
+    fake.unasked = [(DataMsgType.NOTIFY, b"n"), (DataMsgType.HEARTBEAT, b"h"), (77, b"?")] * 2
+    session = make_session()
+    await session.start()
+    channel = session.data_channel
+    assert channel is not None
+    await until(lambda: sum(channel.counts().messages.values()) == 6)
+    channel._feed(encode_kcp_prefix(struct.pack("<IBBHIIII", 9, 81, 0, 128, 0, 0, 0, 0), conv=9))
+    expected = ({"notify": 2, "heartbeat": 2, "other": 2}, 1)
+    link = session.stats().last_attempts[-1].link
+    assert link is not None
+    assert (link.messages, link.refused) == expected
+    await session.close()
+    link = session.stats().last_attempts[-1].link
+    assert link is not None
+    assert (link.messages, link.refused) == expected
 
 
 async def test_no_address_reaches_an_attempts_record_or_its_log_line(

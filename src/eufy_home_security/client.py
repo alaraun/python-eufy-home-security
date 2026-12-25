@@ -536,7 +536,8 @@ class EufySecurity:
         operation). Otherwise it is skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``);
         a lock that is such a station and takes MQTT on its own (a T8532 or T85M1 from firmware
         2.0.0.0) still has its lock served over MQTT (:class:`SkippedDevice`). The WebRTC link is
-        declared from the eufy app and not verified on hardware: opt in to try it.
+        declared from the eufy app and verified on a HomeBase 3 for reading parameters and storage
+        only: opt in to try it.
 
         ``_cloud_factory``, ``_discovery_port`` and ``_rtc_options`` are private seams for
         :mod:`eufy_home_security.testing` only: the factory is called like

@@ -68,7 +68,7 @@ from .client import Call, SignalingClient
 from .codec import CallKind, Header, ResponseCode
 from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
-from .data_channel import HEARTBEAT_INTERVAL, KcpDataChannel
+from .data_channel import HEARTBEAT_INTERVAL, ChannelCounts, KcpDataChannel
 from .failover import CallFailover, FailoverSignaling, notable_answers
 from .failover import ConnectStep as ConnectStep  # noqa: PLC0414 - this module's API
 from .ice import (
@@ -278,6 +278,11 @@ class RtcLinkRecord:
     """The candidate types of the ICE pair, local first."""
     own_address: bool | None = None
     """Whether the pair's remote address is the client's own: it is linked to itself."""
+    messages: Mapping[str, int] = field(default_factory=dict)
+    """The station's data-channel messages by type (:class:`~.data_channel.ChannelCounts`): its
+    receipts are ``command``, its state and results ``notify``."""
+    refused: int = 0
+    """Datagrams the data channel could not read: on a stream it does not run, or malformed."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -862,8 +867,13 @@ class _Attempt(DataCallParts):
         def since(at: float | None) -> int | None:
             return None if at is None else max(0, int(end - at))
 
+        received = self.channel.counts() if self.channel is not None else ChannelCounts()
         record = RtcLinkRecord(
-            up_s=max(0, int(end - self.up_at)), ended_by=self.ended_by, pair=self.pair
+            up_s=max(0, int(end - self.up_at)),
+            ended_by=self.ended_by,
+            pair=self.pair,
+            messages=received.messages,
+            refused=received.refused,
         )
         counts = link_counts_of(self.ice)
         if counts is None:

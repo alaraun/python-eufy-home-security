@@ -413,6 +413,14 @@ while it is up, then as it ended (None for a connect that did not get that far):
 - `own_address`: whether the pair's remote address and port are one of the client's own
   candidates: the client is connected to itself. An own address seen through a NAT is not
   recognised.
+- `messages`: the station's messages by type: `command` (its receipts), `notify` (its state
+  and results), `heartbeat`, `file_data`, `playback`, `other`. On a link that asked
+  for the station's state, receipts without a `notify` mean that it took the query and its
+  state did not arrive. On a two-stream channel a HomeBase 3 sends a
+  `heartbeat` every 2 s, also when no command is sent.
+- `refused`: datagrams KCP did not take, on a stream the client does not run or malformed; 0
+  on a channel that works. Those shorter than a KCP segment are ignored and not counted: a
+  HomeBase 3 sent five of them on every channel measured **[verified]**.
 
 A link that ended by `consent` reads as follows: with no answer and no packet, nothing
 came back from the station; with answers and a `since_answer_s` and `since_packet_s` of
@@ -1005,12 +1013,20 @@ frame that needs another is dropped).
 ## Data channel
 
 The media of a kind-5 call is a KCP connection over its own ICE connection, on which the
-device is the ICE-controlling side **[verified]**. KCP runs with conv 1, nodelay, fast
-resend after 2, no congestion window, windows of 512 and MTU 1200 **[verified]**
-(`rtc/data_channel.py`, over the KCP port in `rtc/_ikcp.py`, MIT). For a kcp_type-2
-peer every datagram starts with a 32-byte prefix `u32 stream | u32 1 | 24 zero`, stream
-1 for commands and 3 for downloads; kcp_type 1 sends bare segments. Inside KCP every
-message starts with a link header:
+device is the ICE-controlling side **[verified]**. KCP runs with nodelay, fast resend after
+2, no congestion window and MTU 1200 **[verified]** (`rtc/data_channel.py`, over the KCP
+port in `rtc/_ikcp.py`, MIT). With a kcp_type-2 peer the channel carries two KCP streams,
+each with its own sequence numbers and acknowledgements, and every datagram starts with a
+32-byte prefix `u32 stream | u32 1 | 24 zero`:
+
+| stream (= KCP conv) | window | carries |
+|---|---|---|
+| 1 | 512 | commands and the client's heartbeat; back: the station's receipts **[verified]** |
+| 3 | 2048 | from the station: its parameters, the storage answer and its heartbeat **[verified]**; other command results, events and file data **[app]** |
+
+The client reads and acknowledges both. A station sends what is not acknowledged again
+and again **[verified]**. A kcp_type-1 peer sends bare segments of one stream, conv 1
+**[app]**. Inside KCP every message starts with a link header:
 
 | offset | size | field (24-byte header; 20-byte older header) |
 |---|---|---|
@@ -1022,7 +1038,8 @@ message starts with a link header:
 | 16 (12) | u8 | message type: 1 command, 2 file data, 3 notification, 4 playback, 0x63 the station's heartbeat |
 | 20 (16) | u32 | sequence number |
 
-The payload is an XZYH frame. KCP carries a message in at most 127 segments, so a
+The payload is an XZYH frame (the station's heartbeat: 8 bytes, below). KCP
+carries a message in at most 127 segments, so a
 message with its link header is at most 149,352 bytes at MTU 1200, and a payload behind
 the older header at most 65,535 bytes; the client refuses a longer one before sending.
 The device may put a 20-byte outer head before a message (`u32 0x585a5948 | u32 flags |
@@ -1049,11 +1066,13 @@ came up **[verified]**: the client's ICE closes the connection (`RTC ICE connect
 closed`), which it does about half a minute after the last answer to its consent checks.
 With a heartbeat every 0.5 s an idle channel stayed up for 15 minutes, with one every
 second for as long as measured (170 s); one every 45 s did not hold it **[verified]**
-(other stations: not measured). It answers no heartbeat **[verified]**, so the client
-waits for no answer. Heartbeats lost in an outage are sent again as soon as the station
+(other stations: not measured). It gives the client's heartbeat no answer **[verified]**, so
+the client waits for none. Its own heartbeat is a message of type 0x63 with the 8 bytes
+`heatbeat` on stream 3, one as the channel comes up and one every 2 s **[verified]**; the
+client reads nothing from it. Heartbeats lost in an outage are sent again as soon as the station
 acknowledges newer segments, so they hold up no command after it. The eufy app does end a
 KCP channel on which no message of the station came after about 8 heartbeats **[app]**;
-the library does not, since that would end an idle channel that works. A station's COMMAND
+the library does not: the ICE consent checks end a dead one. A station's COMMAND
 message of type 0x0473 is taken as an answer to the heartbeat and dropped: it acknowledges
 no command.
 
@@ -1118,11 +1137,11 @@ supervisor) is the same as over P2P; only the link differs:
   data channel, route 0, sealed as the connection's commands are; the result and the mode
   come back as over P2P. The 1224 station scalar (`scalar=True`) goes as **scalar
   settings** above says.
-- **storage** (T9000, T8N00, T7000, T8040): declared (eufy app), not verified on
-  hardware. The query goes as over P2P on the data channel, header channel 255: the 1350
-  payload with sub-command 1307 and the 11001 query, and on a T8040 the 11020 disk list
-  the eufy app asks it ([commands.md § Disk
-  list](commands.md#disk-list-1307--11020-declared-app)); the answer comes back as a
+- **storage** (T9000, T8N00, T7000, T8040): declared (eufy app); the 11001 query and its
+  answer verified on a HomeBase 3 over WebRTC, not on these stations. The query goes as over
+  P2P on the data channel, header channel 255: the 1350 payload with sub-command 1307 and
+  the 11001 query, and on a T8040 the 11020 disk list the eufy app asks it ([commands.md §
+  Disk list](commands.md#disk-list-1307--11020-declared-app)); the answer comes back as a
   NOTIFY `0x0547` JSON frame on the state channel, as over P2P.
 - **header channel**: as over P2P ([p2p-transport.md](p2p-transport.md)) and as the eufy
   app writes it on both links: a 1350 command to the station itself names the session's
@@ -1171,7 +1190,9 @@ supervisor) is the same as over P2P; only the link differs:
 The station's parameter dump is asked after link-up, as over P2P; the session waits for
 no unasked frame. A device ping (a 1152 NOTIFY) is answered with the client's 1152 scalar,
 as over P2P ([commands.md § Device ping](commands.md#device-ping-1152-declared-app)). The
-station link is declared from the eufy app and not verified on hardware.
+station link is declared from the eufy app. On a HomeBase 3 the parameter dump, the storage
+answer and a link held for two minutes are verified; settings, guard mode, history and events
+over it, and any station the eufy app reaches only over WebRTC, are not.
 
 ## Open
 
@@ -1187,8 +1208,8 @@ station link is declared from the eufy app and not verified on hardware.
   open with it taken off by the eufy app's rule (reported);
 - which channel number the kind-6 CALL names for a camera behind a station, and whether
   it carries a `boot_action`;
-- the station link against hardware: a notification over the data channel, which stations
-  send their frames clear, the acknowledgements of stations other than a HomeBase 3;
+- the station link against hardware: a write and an event over the data channel, which
+  stations send their frames clear, the acknowledgements of stations other than a HomeBase 3;
 - the QUIC data channel, and the fields of the `pbsdp` answer other than
   `transport_caps`;
 - an answer carrying `crypto_key` or `crypto_iv` on hardware (their format, and which

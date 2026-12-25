@@ -127,7 +127,8 @@ Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040,
 camera or doorbell on its own such as the eufyCam S4 T8172 or the Video Doorbell S4
 T8215)? With the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its
 commands, settings, guard mode, parameters, history and events over the library's WebRTC
-link: declared from the eufy app, not verified on hardware, no media yet. A camera the
+link: declared from the eufy app, no media yet; reading parameters and storage over it is
+verified on a HomeBase 3, nothing yet on a station of that list. A camera the
 eufy app streams over WebRTC behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on
 HomeBase 3 firmware 3.7.4.3 to 4.1.9.999, or a Video Doorbell T8223/T8224 there or behind
 a T8025, for example) opens its live view, and takes its live image, over a WebRTC live

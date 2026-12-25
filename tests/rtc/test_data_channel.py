@@ -20,7 +20,7 @@ from eufy_home_security.rtc import _ikcp
 from eufy_home_security.rtc.data_channel import (
     HEARTBEAT_FRAME,
     HEARTBEAT_INTERVAL,
-    KCP_DOWNLOAD_CONV,
+    KCP_CONV_DATA,
     KCP_PREFIX_LEN,
     LINK_HEADER_LEN,
     LINK_HEADER_LEN_OLD,
@@ -142,9 +142,11 @@ def test_kcp_prefix_round_trips() -> None:
     assert out == seg
 
 
-def test_kcp_prefix_download_conv() -> None:
-    conv, _ = strip_kcp_prefix(encode_kcp_prefix(b"x" * 40, conv=KCP_DOWNLOAD_CONV))
-    assert conv == KCP_DOWNLOAD_CONV
+def test_kcp_prefix_names_the_second_stream() -> None:
+    assert (
+        encode_kcp_prefix(b"s", conv=KCP_CONV_DATA).hex() == "0300000001000000" + "00" * 24 + "73"
+    )
+    assert strip_kcp_prefix(encode_kcp_prefix(b"x" * 40, conv=3)) == (3, b"x" * 40)
 
 
 def test_kcp_strip_short_datagram_is_bare() -> None:
@@ -191,8 +193,8 @@ class _Pipe:
 async def test_kcp_data_channel_round_trips_messages_both_ways() -> None:
     a2b: asyncio.Queue[bytes] = asyncio.Queue()
     b2a: asyncio.Queue[bytes] = asyncio.Queue()
-    left = KcpDataChannel(_Pipe(a2b, b2a), conv=1)
-    right = KcpDataChannel(_Pipe(b2a, a2b), conv=1)
+    left = KcpDataChannel(_Pipe(a2b, b2a))
+    right = KcpDataChannel(_Pipe(b2a, a2b))
     try:
         await left.send_message(b'{"cmd":1307}', msg_type=DataMsgType.COMMAND)
         msg = await asyncio.wait_for(right.recv_message(), 2)
@@ -208,7 +210,7 @@ async def test_kcp_data_channel_round_trips_messages_both_ways() -> None:
 async def test_kcp_data_channel_strips_an_inbound_outer_head() -> None:
     chan_in: asyncio.Queue[bytes] = asyncio.Queue()
     chan_out: asyncio.Queue[bytes] = asyncio.Queue()
-    chan = KcpDataChannel(_Pipe(chan_out, chan_in), conv=1)
+    chan = KcpDataChannel(_Pipe(chan_out, chan_in))
     # A bare KCP peer sends a reply behind an outer head, as the device may.
     peer = _ikcp.KCP(1)
     peer.set_performance_options(True, 2, 2, True)
@@ -244,8 +246,8 @@ async def test_an_unprefixed_kcp_data_channel_sends_and_reads_bare_segments() ->
             sent.append(data)
             await super().send(data)
 
-    left = KcpDataChannel(Recording(a2b, b2a), conv=1, prefixed=False)
-    right = KcpDataChannel(_Pipe(b2a, a2b), conv=1, prefixed=False)
+    left = KcpDataChannel(Recording(a2b, b2a), prefixed=False)
+    right = KcpDataChannel(_Pipe(b2a, a2b), prefixed=False)
     try:
         payload = b"x" * 64  # longer than the prefix, so a stray strip would corrupt it
         await left.send_message(payload)
@@ -476,8 +478,8 @@ async def test_unread_messages_are_capped(caplog: pytest.LogCaptureFixture) -> N
 async def test_send_nowait_tokens_are_acknowledged_in_order() -> None:
     a2b: asyncio.Queue[bytes] = asyncio.Queue()
     b2a: asyncio.Queue[bytes] = asyncio.Queue()
-    left = KcpDataChannel(_Pipe(a2b, b2a), conv=1)
-    right = KcpDataChannel(_Pipe(b2a, a2b), conv=1)
+    left = KcpDataChannel(_Pipe(a2b, b2a))
+    right = KcpDataChannel(_Pipe(b2a, a2b))
     try:
         small = left.send_nowait(b"one", msg_type=DataMsgType.COMMAND)
         big = left.send_nowait(bytes(3000), msg_type=DataMsgType.COMMAND)  # three segments
@@ -499,7 +501,7 @@ async def test_send_nowait_tokens_are_acknowledged_in_order() -> None:
 async def test_send_nowait_refuses_like_send_message() -> None:
     a2b: asyncio.Queue[bytes] = asyncio.Queue()
     b2a: asyncio.Queue[bytes] = asyncio.Queue()
-    channel = KcpDataChannel(_Pipe(a2b, b2a), conv=1)
+    channel = KcpDataChannel(_Pipe(a2b, b2a))
     with pytest.raises(UnsupportedError):
         channel.send_nowait(bytes(MAX_FRAME_LEN))
     await channel.close()
@@ -722,3 +724,189 @@ async def test_a_command_after_an_outage_does_not_wait_for_the_lost_heartbeats()
     finally:
         await client.close()
         await peer.close()
+
+
+# ── the station's two KCP streams ────────────────────────────────────────────
+
+
+class _TwoStreams:
+    """A kcp_type-2 station built from bare KCP: its receipts leave on conv 1, everything
+    else on conv 3, each datagram behind its stream's prefix."""
+
+    def __init__(self, *, heartbeat: float | None = None, prefixed: bool = True) -> None:
+        self.to_client: asyncio.Queue[bytes] = asyncio.Queue()
+        self.from_client: asyncio.Queue[bytes] = asyncio.Queue()
+        self.prefixed = prefixed
+        self.out: list[bytes] = []
+        self.kcp = {conv: self._stream(conv) for conv in (1, 3)}
+        self.client = KcpDataChannel(
+            _Pipe(self.from_client, self.to_client), prefixed=prefixed, heartbeat=heartbeat
+        )
+
+    def _stream(self, conv: int) -> _ikcp.KCP:
+        kcp = _ikcp.KCP(conv)
+        kcp.set_performance_options(True, 10, 2, True)
+        kcp.set_window_size(2048, 2048)
+        kcp.rmt_wnd = 2048
+        kcp.set_maximum_transmission(1200)
+        head = struct.pack("<II", conv, 1) + bytes(24) if self.prefixed else b""
+        kcp.include_outbound_handler(lambda _kcp, data: self.out.append(head + bytes(data)))
+        return kcp
+
+    def queue(self, conv: int, msg_type: int, payload: bytes) -> None:
+        self.kcp[conv].enqueue(encode_link_frame(payload, msg_type=msg_type, seq=0, now=0))
+
+    def flush(self, *, reverse: bool = False) -> int:
+        """Send what is queued; returns the datagram count."""
+        for kcp in self.kcp.values():
+            kcp.flush()
+        sent, self.out = self.out, []
+        for datagram in reversed(sent) if reverse else sent:
+            self.to_client.put_nowait(datagram)
+        return len(sent)
+
+    async def settle(self) -> None:
+        """Take the client's datagrams until it acknowledged both streams."""
+        async with asyncio.timeout(2):
+            while any(kcp.snd_buf for kcp in self.kcp.values()):
+                datagram = await self.from_client.get()
+                conv, segment = struct.unpack_from("<I", datagram)[0], datagram[32:]
+                assert self.kcp[conv].receive(segment) == 0
+
+    async def read(self) -> tuple[int, bytes]:
+        async with asyncio.timeout(2):
+            message = await self.client.recv_message()
+        return message.msg_type, message.payload
+
+
+async def test_both_streams_of_the_station_are_read_and_acknowledged() -> None:
+    """A receipt on stream 1, a parameter dump of 43 segments and a heartbeat on stream 3."""
+    station = _TwoStreams()
+    dump = bytes(range(256)) * 190
+    try:
+        station.queue(1, DataMsgType.COMMAND, b"receipt")
+        station.flush()
+        assert await station.read() == (DataMsgType.COMMAND, b"receipt")
+        station.queue(3, DataMsgType.NOTIFY, dump)
+        station.queue(3, DataMsgType.HEARTBEAT, b"beat")
+        assert station.flush() > 40
+        assert await station.read() == (DataMsgType.NOTIFY, dump)
+        assert await station.read() == (DataMsgType.HEARTBEAT, b"beat")
+        await station.settle()
+        counts = station.client.counts()
+    finally:
+        await station.client.close()
+    assert counts.refused == 0
+    assert counts.messages == {"command": 1, "notify": 1, "heartbeat": 1}
+
+
+async def test_the_second_stream_takes_2048_segments_out_of_order() -> None:
+    station = _TwoStreams()
+    size = 126 * 1176
+    try:
+        for n in range(16):
+            station.queue(3, DataMsgType.NOTIFY, bytes([n]) * size)
+        assert station.flush(reverse=True) > 2000
+        got = [await station.read() for _ in range(16)]
+    finally:
+        await station.client.close()
+    assert got == [(DataMsgType.NOTIFY, bytes([n]) * size) for n in range(16)]
+
+
+async def test_the_client_sends_its_commands_on_the_first_stream_only() -> None:
+    station = _TwoStreams(heartbeat=0.02)
+    try:
+        await station.client.send_message(b"command")
+        await asyncio.sleep(0.1)
+        sent = [station.from_client.get_nowait() for _ in range(station.from_client.qsize())]
+    finally:
+        await station.client.close()
+    assert len(sent) >= 3
+    assert {struct.unpack_from("<II", datagram) for datagram in sent} == {(1, 1)}
+
+
+async def test_a_bare_channel_has_one_stream_and_counts_what_it_refuses(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """kcp_type 1: a segment of conv 3 belongs to no stream; one log line says so."""
+    caplog.set_level(logging.DEBUG, logger="eufy_home_security.rtc.data_channel")
+    station = _TwoStreams(prefixed=False)
+    try:
+        for n in range(4):
+            station.queue(3, DataMsgType.NOTIFY, bytes([n]) * 1100)
+        assert station.flush() == 4
+        station.queue(1, DataMsgType.COMMAND, b"receipt")
+        station.flush()
+        assert await station.read() == (DataMsgType.COMMAND, b"receipt")
+        counts = station.client.counts()
+    finally:
+        await station.client.close()
+    assert (counts.refused, counts.messages) == (4, {"command": 1})
+    assert len([r for r in caplog.records if "not taken by KCP" in r.getMessage()]) == 1
+
+
+async def test_a_message_of_an_unknown_type_counts_as_other() -> None:
+    station = _TwoStreams()
+    try:
+        station.queue(3, 200, b"x")
+        station.queue(3, 201, b"x")
+        station.queue(3, DataMsgType.FILE_DATA, b"x")
+        station.flush()
+        for _ in range(3):
+            await station.read()
+        assert station.client.counts().messages == {"other": 2, "file_data": 1}
+    finally:
+        await station.client.close()
+
+
+@pytest.mark.parametrize("stream", ["_kcp", "_data_kcp"])
+async def test_either_stream_left_unacknowledged_ends_the_channel(stream: str) -> None:
+    chan = KcpDataChannel(_Pipe(asyncio.Queue(), asyncio.Queue()))
+    try:
+        getattr(chan, stream).state = 0xFFFFFFFF
+        async with asyncio.timeout(2):
+            assert isinstance(await chan.wait_closed(), CommunicationError)
+    finally:
+        await chan.close()
+
+
+async def test_a_station_end_sends_like_a_station() -> None:
+    """The fakes run this class as the station: receipts on stream 1, the rest on stream 3."""
+    out: asyncio.Queue[bytes] = asyncio.Queue()
+    chan = KcpDataChannel(_Pipe(out, asyncio.Queue()))
+    try:
+        for msg_type in (DataMsgType.COMMAND, DataMsgType.NOTIFY, DataMsgType.HEARTBEAT):
+            await chan.send_message(b"x", msg_type=msg_type)
+            assert strip_kcp_prefix(out.get_nowait())[0] == (
+                1 if msg_type == DataMsgType.COMMAND else 3
+            )
+            while not out.empty():
+                out.get_nowait()
+    finally:
+        await chan.close()
+
+
+@pytest.mark.parametrize(("prefix", "conv"), [(1, 3), (3, 1)])
+async def test_the_prefix_selects_the_stream_not_the_segment(prefix: int, conv: int) -> None:
+    """A segment behind the other stream's prefix belongs to neither."""
+    frame = encode_link_frame(b"x", msg_type=DataMsgType.NOTIFY, seq=0, now=0)
+    segment = struct.pack("<IBBHIIII", conv, 81, 0, 128, 0, 0, 0, len(frame)) + frame
+    chan = KcpDataChannel(_Pipe(asyncio.Queue(), asyncio.Queue()))
+    try:
+        chan._feed(encode_kcp_prefix(segment, conv=prefix))
+        counts = chan.counts()
+    finally:
+        await chan.close()
+    assert (counts.refused, counts.messages) == (1, {})
+
+
+@pytest.mark.parametrize("prefixed", [True, False])
+async def test_datagrams_too_short_for_a_segment_are_ignored(prefixed: bool) -> None:
+    """A HomeBase 3 sends five of under 8 bytes on every data channel: no sign of a fault."""
+    chan = KcpDataChannel(_Pipe(asyncio.Queue(), asyncio.Queue()), prefixed=prefixed)
+    try:
+        for size in (0, 1, 4, 7, 23):
+            chan._feed(bytes(size))
+        assert chan.counts().refused == 0
+    finally:
+        await chan.close()

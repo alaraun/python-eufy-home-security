@@ -13,11 +13,12 @@ application message is::
   (:func:`strip_outer_head`); the client sends none.
 - For a kcp_type-2 peer (:func:`~.config.data_channel_kcp_type`) every KCP datagram
   carries a 32-byte prefix selecting the KCP stream (:func:`encode_kcp_prefix` /
-  :func:`strip_kcp_prefix`); a kcp_type-1 peer sends bare segments.
+  :func:`strip_kcp_prefix`): one for commands and their receipts, one for everything else
+  the station sends. A kcp_type-1 peer sends bare segments of one stream.
 
 The eufy app can also run this channel over QUIC, chosen per call from the device's
-answer; only KCP is implemented. Verified on a HomeBase 3 (KCP, both prefixes' framing,
-the link header both ways, the outer head); see
+answer; only KCP is implemented. Verified on a HomeBase 3 (both KCP streams, the link
+header both ways, the outer head); see
 ``docs/protocol/rtc-signaling.md`` § Data channel.
 """
 
@@ -28,8 +29,9 @@ import logging
 import struct
 import time
 import zlib
-from collections import deque
-from dataclasses import dataclass
+from collections import Counter, deque
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Final, Protocol, runtime_checkable
 
@@ -66,8 +68,9 @@ HEARTBEAT_INTERVAL: Final = 0.5
 KCP_PREFIX_LEN: Final = 32
 #: The first u32 of the command stream's prefix (the KCP conv).
 KCP_CONV_COMMAND: Final = 1
-#: The first u32 of the download stream's prefix.
-KCP_DOWNLOAD_CONV: Final = 3
+#: The first u32 of the data stream's prefix (its KCP conv): the station's notifications, its
+#: heartbeat and file data. Only a kcp_type-2 peer has this stream.
+KCP_CONV_DATA: Final = 3
 
 
 class DataMsgType(IntEnum):
@@ -180,7 +183,7 @@ def strip_outer_head(buf: bytes, *, verify_crc: bool = False) -> bytes:
 
 def encode_kcp_prefix(segment: bytes, *, conv: int = KCP_CONV_COMMAND) -> bytes:
     """A KCP ``segment`` behind the kcp_type-2 prefix ``u32 conv | u32 1 | 24 zero
-    bytes``; ``conv`` is :data:`KCP_CONV_COMMAND` or :data:`KCP_DOWNLOAD_CONV`."""
+    bytes``; ``conv`` is :data:`KCP_CONV_COMMAND` or :data:`KCP_CONV_DATA`."""
     return struct.pack("<II", conv & 0xFFFFFFFF, 1) + bytes(KCP_PREFIX_LEN - 8) + segment
 
 
@@ -206,12 +209,13 @@ class PacketTransport(Protocol):
     async def close(self) -> None: ...
 
 
-#: KCP settings of the command data channel: nodelay, a 2 ms interval (ikcp raises it
-#: to its 10 ms floor), fast resend after 2 skips, no congestion window, windows of 512
-#: segments, MTU 1200.
+#: KCP settings of both streams: nodelay, a 2 ms interval (ikcp raises it to its 10 ms
+#: floor), fast resend after 2 skips, no congestion window, MTU 1200, and windows of 512
+#: segments for commands and 2048 for data.
 _KCP_INTERVAL_MS: Final = 2
 _KCP_RESEND: Final = 2
 _KCP_WINDOW: Final = 512
+_KCP_DATA_WINDOW: Final = 2048
 _KCP_MTU: Final = 1200
 #: How often the channel drives KCP's timers, in seconds.
 KCP_TICK: Final = 0.01
@@ -227,6 +231,24 @@ MAX_QUEUED_MESSAGES: Final = 256
 _KCP_DEAD: Final = 0xFFFFFFFF
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ChannelCounts:
+    """What a :class:`KcpDataChannel` received so far, for diagnostics."""
+
+    messages: Mapping[str, int] = field(default_factory=dict)
+    """Messages by type: the :class:`DataMsgType` names in lower case, ``other`` for the
+    rest."""
+    refused: int = 0
+    """Datagrams KCP did not take: of no stream of this channel, or malformed."""
+
+
+def _type_name(msg_type: int) -> str:
+    try:
+        return DataMsgType(msg_type).name.lower()
+    except ValueError:
+        return "other"
+
+
 class KcpDataChannel:
     """The data channel over a :class:`PacketTransport`.
 
@@ -235,6 +257,10 @@ class KcpDataChannel:
     both ways). Inbound datagrams lose their prefix and any outer head and come out of
     :meth:`recv_message` as :class:`LinkMessage`. A task drives KCP's timers. Construct
     it inside a running event loop.
+
+    A prefixed channel runs two KCP streams: COMMAND messages on :data:`KCP_CONV_COMMAND`,
+    all others on :data:`KCP_CONV_DATA`. Both are read and acknowledged, and
+    :meth:`recv_message` returns the messages of both; their order holds within a stream.
 
     With ``heartbeat`` (seconds) the channel sends :data:`HEARTBEAT_FRAME` as a COMMAND
     message: the first before any other message, then one per ``heartbeat`` until the channel
@@ -253,23 +279,17 @@ class KcpDataChannel:
         self,
         transport: PacketTransport,
         *,
-        conv: int = KCP_CONV_COMMAND,
         old_protocol: bool = False,
         prefixed: bool = True,
         heartbeat: float | None = None,
     ) -> None:
         self._transport = transport
-        self._conv = conv
         self._old = old_protocol
         self._prefixed = prefixed
-        self._kcp = _ikcp.KCP(conv)
-        self._kcp.set_performance_options(True, _KCP_INTERVAL_MS, _KCP_RESEND, True)
-        self._kcp.set_window_size(_KCP_WINDOW, _KCP_WINDOW)
-        self._kcp.set_maximum_transmission(_KCP_MTU)
-        # Fast resend without a limit (the eufy app keeps KCP's 5): heartbeats lost in an outage
-        # would else hold up the next command until their own timers, which grow with every resend.
-        self._kcp.fastlimit = 0
-        self._kcp.include_outbound_handler(self._on_segment)
+        self._kcp = self._stream(KCP_CONV_COMMAND, _KCP_WINDOW)
+        self._data_kcp = self._stream(KCP_CONV_DATA, _KCP_DATA_WINDOW) if prefixed else None
+        self._messages: Counter[str] = Counter()
+        self._refused = 0
         self._outbound: deque[bytes] = deque()
         self._received: asyncio.Queue[LinkMessage | None] = asyncio.Queue()
         self._seq = 0
@@ -284,10 +304,24 @@ class KcpDataChannel:
         self._beat()
         self._tasks = [loop.create_task(self._read_loop()), loop.create_task(self._tick())]
 
-    def _on_segment(self, _kcp: _ikcp.KCP, data: bytes) -> None:
+    def _stream(self, conv: int, window: int) -> _ikcp.KCP:
+        kcp = _ikcp.KCP(conv)
+        kcp.set_performance_options(True, _KCP_INTERVAL_MS, _KCP_RESEND, True)
+        kcp.set_window_size(window, window)
+        kcp.set_maximum_transmission(_KCP_MTU)
+        # Fast resend without a limit (the eufy app keeps KCP's 5): heartbeats lost in an outage
+        # would else hold up the next command until their own timers, which grow with every resend.
+        kcp.fastlimit = 0
+        kcp.include_outbound_handler(self._on_segment)
+        return kcp
+
+    def _streams(self) -> tuple[_ikcp.KCP, ...]:
+        return (self._kcp,) if self._data_kcp is None else (self._kcp, self._data_kcp)
+
+    def _on_segment(self, kcp: _ikcp.KCP, data: bytes) -> None:
         segment = bytes(data)
         self._outbound.append(
-            encode_kcp_prefix(segment, conv=self._conv) if self._prefixed else segment
+            encode_kcp_prefix(segment, conv=kcp.conv) if self._prefixed else segment
         )
 
     async def _drain(self) -> None:
@@ -320,18 +354,22 @@ class KcpDataChannel:
         return token
 
     def delivered(self, token: int) -> bool:
-        """Whether the peer acknowledged every KCP segment of the message ``token``
+        """Whether the peer acknowledged every KCP segment of the COMMAND message ``token``
         (:meth:`send_nowait`) names; a transport acknowledgement, not an answer."""
         return _ikcp._itimediff(self._kcp.snd_una, token) > 0
 
     @property
     def peer_dead(self) -> bool:
         """Whether KCP gave up on a segment the peer never acknowledged."""
-        return self._kcp.state == _KCP_DEAD
+        return any(kcp.state == _KCP_DEAD for kcp in self._streams())
+
+    def counts(self) -> ChannelCounts:
+        """What the channel received so far."""
+        return ChannelCounts(messages=dict(self._messages), refused=self._refused)
 
     def _queue(self, payload: bytes, msg_type: int) -> int:
-        """Frame ``payload`` into KCP; returns the KCP sequence number of its last
-        segment (segments are numbered in the order they are queued)."""
+        """Frame ``payload`` into its type's KCP stream; returns the KCP sequence number of its
+        last segment there (segments are numbered in the order they are queued)."""
         self._check_open()
         limit = MAX_FRAME_LEN - (LINK_HEADER_LEN_OLD if self._old else LINK_HEADER_LEN)
         if self._old:
@@ -342,9 +380,11 @@ class KcpDataChannel:
             )
         frame = encode_link_frame(payload, msg_type=msg_type, seq=self._seq, old=self._old)
         self._seq = (self._seq + 1) & 0xFFFFFFFF
-        self._kcp.enqueue(frame)
-        token = (self._kcp.snd_nxt + len(self._kcp.snd_queue) - 1) & 0xFFFFFFFF
-        self._kcp.flush()
+        data = self._data_kcp if msg_type != DataMsgType.COMMAND else None
+        kcp = data or self._kcp
+        kcp.enqueue(frame)
+        token = (kcp.snd_nxt + len(kcp.snd_queue) - 1) & 0xFFFFFFFF
+        kcp.flush()
         return token
 
     def _beat(self) -> None:
@@ -397,16 +437,23 @@ class KcpDataChannel:
             self._end(exc)
 
     def _feed(self, datagram: bytes) -> None:
-        segment = strip_kcp_prefix(datagram)[1] if self._prefixed else datagram
-        if (code := self._kcp.receive(segment)) < 0:
-            _LOGGER.debug("RTC data-channel datagram not taken by KCP (%d)", code)
-        while self._kcp.next_packet_available:
-            raw = bytes(self._kcp.get_received())
+        kcp, segment = self._kcp, datagram
+        if self._data_kcp is not None:
+            conv, segment = strip_kcp_prefix(datagram)
+            if conv == KCP_CONV_DATA:
+                kcp = self._data_kcp
+        if (code := kcp.receive(segment)) < 0:
+            self._refused += 1
+            if self._throttle.should_log("refused"):
+                _LOGGER.debug("RTC data-channel datagram not taken by KCP (%d)", code)
+        while kcp.next_packet_available:
+            raw = bytes(kcp.get_received())
             try:
                 message = decode_link_frame(strip_outer_head(raw))
             except ProtocolError as exc:
                 _LOGGER.debug("RTC data-channel message dropped: %s", exc)
                 continue
+            self._messages[_type_name(message.msg_type)] += 1
             if self._received.qsize() >= MAX_QUEUED_MESSAGES:
                 if self._throttle.should_log("full"):
                     _LOGGER.debug(
@@ -427,7 +474,8 @@ class KcpDataChannel:
         try:
             while True:
                 self._beat()
-                self._kcp.update()
+                for kcp in self._streams():
+                    kcp.update()
                 if self.peer_dead:
                     self._fail(CommunicationError("RTC data channel peer stopped acknowledging"))
                     return
