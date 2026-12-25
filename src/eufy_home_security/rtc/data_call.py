@@ -18,7 +18,8 @@ subheader is ``01 00 <channel> 00 <flag> 00``, sealed under the call's key
 without a body goes clear), and waits for the station's acknowledgement on the COMMAND
 channel: an XZYH frame of the command's type whose body starts with the ``int32le`` result
 (an empty body: 0), read in clear. A failure before the call is up hangs it up and closes
-the connection. Declared (eufy app); not run against a device yet.
+the connection. Declared (eufy app); users report the live view of a T8223 behind a
+HomeBase 3, which places this call first (``docs/reference/hardware-verification.md``).
 """
 
 from __future__ import annotations

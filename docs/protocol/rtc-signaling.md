@@ -1180,8 +1180,8 @@ station link is declared from the eufy app and not verified on hardware.
   users](../reference/hardware-verification.md#reported-by-users)); other products, a
   T8025 and a call that is not encrypted are not reported;
 - the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
-  time maps to the video's; a T8215's audio opens under the call's key (reported), and none
-  is delivered;
+  time maps to the video's; no audio packet of a T8215 failed to open
+  under the call's key (reported); none is delivered;
 - rebuilding lost video packets from the forward error correction;
 - which form of the frame trailer (with a time, or the channel alone) a device sends; frames
   open with it taken off by the eufy app's rule (reported);
@@ -1194,7 +1194,8 @@ station link is declared from the eufy app and not verified on hardware.
 - an answer carrying `crypto_key` or `crypto_iv` on hardware (their format, and which
   stations send them), and whether a HomeBase 3's answer to a kind-6 CALL, or another
   station's to either kind, repeats the client's key and IV;
-- this client and session against hardware (only a probe client has run the sequence);
+- the session against a station the eufy app reaches only over WebRTC (it has run against a
+  HomeBase 3 only);
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
   runs did);
 - server failover against hardware, and the app's server-cache terms of the server score
