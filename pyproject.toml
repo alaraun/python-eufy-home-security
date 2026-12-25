@@ -112,6 +112,9 @@ docstring-code-format = true
 
 [tool.mypy]
 python_version = "3.13"
+# The platform the library reads interfaces on (p2p/netif.py): checked as Linux on any host,
+# so a macOS or Windows checkout reports no unreachable code there.
+platform = "linux"
 strict = true
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]

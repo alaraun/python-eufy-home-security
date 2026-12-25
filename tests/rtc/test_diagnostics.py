@@ -56,6 +56,7 @@ from eufy_home_security.testing.rtc import (
     rtc_config,
 )
 from tests.json_depth import nested_lists
+from tests.loopback import needs_second_loopback
 
 NVR_SN = "T8N00" + SYNTHETIC.station_sn[5:]
 """A synthetic NVR serial (the eufy app reaches a T8N00 only over WebRTC)."""
@@ -399,6 +400,7 @@ async def test_probe_kinds_add_only_calls_of_kinds_1_3_4(fake: FakeRtcServer, ru
     assert fake.device_received == []
 
 
+@needs_second_loopback
 async def test_the_probes_log_in_where_the_failover_led(
     fake: FakeRtcServer, run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

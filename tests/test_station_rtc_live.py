@@ -64,6 +64,7 @@ from eufy_home_security.testing.rtc_media import (
     annex_b,
     keyframe,
 )
+from tests.loopback import needs_second_loopback
 from tests.rtc.test_live_stream import Stops, pair, send
 from tests.rtc.test_live_stream import stream as rtc_stream
 from tests.rtc.test_session import _Largest
@@ -377,6 +378,7 @@ async def test_a_cancelled_open_leaves_nothing_running(
 SECOND = "127.0.0.2"
 
 
+@needs_second_loopback
 async def test_a_live_call_without_a_100_moves_to_the_next_server(
     server: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
 ) -> None:

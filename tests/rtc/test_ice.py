@@ -9,6 +9,7 @@ import inspect
 import logging
 import os
 import socket
+import stat
 import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, replace
@@ -312,9 +313,9 @@ def short_hold(monkeypatch: pytest.MonkeyPatch) -> None:
 def sockets() -> int:
     """The process's open sockets."""
     count = 0
-    for fd in os.listdir("/proc/self/fd"):
+    for fd in os.listdir("/dev/fd"):  # Linux and macOS both list the descriptors there
         try:
-            count += os.readlink(f"/proc/self/fd/{fd}").startswith("socket:")
+            count += stat.S_ISSOCK(os.fstat(int(fd)).st_mode)
         except OSError:
             continue  # the listing's own descriptor
     return count

@@ -23,9 +23,6 @@ import sys
 from ipaddress import IPv4Interface, IPv4Network
 from typing import Final
 
-if sys.platform == "linux":
-    import fcntl
-
 SIOCGIFADDR: Final = 0x8915
 SIOCGIFNETMASK: Final = 0x891B
 _IFREQ_SIZE: Final = 40
@@ -73,6 +70,8 @@ async def async_local_networks() -> tuple[IPv4Network, ...] | None:
 def _ioctl_ipv4(sock: socket.socket, request: int, name: str) -> str:
     """The IPv4 address an ``ifreq`` ioctl returns for interface ``name``, sent as the
     bytes the kernel listed (``os.fsencode``) and cut to its 15-byte limit."""
+    import fcntl  # noqa: PLC0415 - POSIX only; reached on Linux alone
+
     request_buffer = os.fsencode(name)[: _IFNAMSIZ - 1].ljust(_IFREQ_SIZE, b"\0")
     reply = fcntl.ioctl(sock.fileno(), request, request_buffer)
     return socket.inet_ntoa(reply[20:24])

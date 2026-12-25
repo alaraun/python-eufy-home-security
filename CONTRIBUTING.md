@@ -23,6 +23,14 @@ out for a single test, `--pdb`, or the live tests.
 rather than add a `# noqa: C901`. The existing `# noqa: C901` marks are functions
 still to split.
 
+The suite runs on Linux and macOS. macOS has one loopback address, so the tests that run two
+servers on one port skip there (`tests/loopback.py`) unless a bind to these addresses works:
+
+```
+sudo ifconfig lo0 alias 127.0.0.2 up
+sudo ifconfig lo0 alias 127.0.0.3 up
+```
+
 Live tests talk to a real station or the eufy cloud and are opt-in:
 `EUFY_LIVE=1 uv run pytest -m live`, without `-n`: they share one real station.
 

@@ -553,8 +553,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         """The client ports of the private CALLs received whose socket is still
         bound, in order; a call the client ended (locally, no HANGUP) has none.
 
-        On Linux only this process's sockets count: another process can take the port of
-        an ended call. Elsewhere any holder of the port does."""
+        Only this process's sockets count where the host lists them (``/dev/fd``): another
+        process can take the port of an ended call. Elsewhere any holder of the port does."""
         own = _own_udp_ports()
         ports: list[int] = []
         for item in self.of_type(MessageType.CALL):
@@ -1140,9 +1140,10 @@ def _seal_notification(key: bytes, frame: bytes) -> bytes:
 
 
 def _own_udp_ports() -> frozenset[int] | None:
-    """The IPv4 UDP ports this process has bound; None where ``/proc`` does not tell."""
+    """The IPv4 UDP ports this process has bound; None where the host lists no descriptors
+    (``/dev/fd``: Linux, macOS and the BSDs have it)."""
     try:
-        fds = [int(name) for name in os.listdir("/proc/self/fd")]
+        fds = [int(name) for name in os.listdir("/dev/fd")]
     except OSError:
         return None
     ports = set()

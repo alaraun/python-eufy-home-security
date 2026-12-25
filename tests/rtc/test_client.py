@@ -39,6 +39,7 @@ from eufy_home_security.testing.rtc import (
     Received,
     rtc_config,
 )
+from tests.loopback import needs_second_loopback
 
 from .test__tasks import converts_its_cancel
 
@@ -322,6 +323,7 @@ async def test_a_device_message_on_a_call_socket_is_answered_there(
     assert _responses(fake, MessageType.MESSAGE)[0].addr == addr
 
 
+@needs_second_loopback
 async def test_a_datagram_from_another_address_is_dropped(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -454,6 +456,7 @@ async def rediscover(fake: FakeRtcServer, client: SignalingClient) -> None:
     await until(lambda: len(fake.of_type(MessageType.DISCOVER)) > asked)
 
 
+@needs_second_loopback
 async def test_a_rediscover_moves_an_idle_client_once_it_is_logged_in_there(
     fake: FakeRtcServer, other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -468,6 +471,7 @@ async def test_a_rediscover_moves_an_idle_client_once_it_is_logged_in_there(
     assert len(fake.of_type(MessageType.CALL)) == 1
 
 
+@needs_second_loopback
 async def test_a_rediscover_whose_login_fails_leaves_the_client_where_it_is(
     fake: FakeRtcServer, other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -482,6 +486,7 @@ async def test_a_rediscover_whose_login_fails_leaves_the_client_where_it_is(
     assert other.of_type(MessageType.CALL) == []
 
 
+@needs_second_loopback
 async def test_a_rediscover_during_a_call_logs_in_again_on_its_server(
     fake: FakeRtcServer, other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -523,6 +528,7 @@ def flag_every_answer(fake: FakeRtcServer, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(fake, "send", flagged)
 
 
+@needs_second_loopback
 @pytest.mark.parametrize("refused", [False, True])
 async def test_a_server_that_keeps_asking_during_a_call_is_answered_once(
     fake: FakeRtcServer,
@@ -593,6 +599,7 @@ async def test_a_flag_answered_for_two_calls_is_not_answered_again_for_the_secon
     assert await ask(fake, client) == 2
 
 
+@needs_second_loopback
 async def test_a_server_that_asks_again_during_a_rediscover_starts_no_second_one(
     fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -606,6 +613,7 @@ async def test_a_server_that_asks_again_during_a_rediscover_starts_no_second_one
     assert len(fake.of_type(MessageType.DISCOVER)) == 2  # the first login's and one more
 
 
+@needs_second_loopback
 async def test_a_call_placed_during_a_rediscovers_login_stays_on_its_server(
     fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -621,6 +629,7 @@ async def test_a_call_placed_during_a_rediscovers_login_stays_on_its_server(
     await until(lambda: any(e.kind is CallEventKind.INFO for e in drain(call)))
 
 
+@needs_second_loopback
 async def test_a_login_made_meanwhile_wins_over_a_rediscovers(
     fake: FakeRtcServer, slow_other: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -633,6 +642,7 @@ async def test_a_login_made_meanwhile_wins_over_a_rediscovers(
     assert client._session_key == fake.sessions[CONTACT]
 
 
+@needs_second_loopback
 @pytest.mark.parametrize("address", ["127.0.0.1", "127.0.0.2"])
 async def test_a_call_whose_login_is_gone_once_its_socket_is_open_is_not_sent(
     fake: FakeRtcServer,
@@ -668,6 +678,7 @@ async def test_discover_keeps_the_login_server_and_its_ipv4_backups(
     assert client.discovered == ("127.0.0.1", "192.0.2.7", "192.0.2.8")
 
 
+@needs_second_loopback
 async def test_switch_server_logs_in_on_the_other_server(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
 ) -> None:
@@ -1047,6 +1058,7 @@ async def test_the_copies_of_an_ignored_call_end_with_the_schedule(
     assert client._tasks == set()
 
 
+@needs_second_loopback
 async def test_the_copies_keep_the_server_and_the_login_of_their_call(
     fake: FakeRtcServer, make_client: Callable[..., SignalingClient], quick_copies: None
 ) -> None:
