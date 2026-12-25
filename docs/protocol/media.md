@@ -422,9 +422,9 @@ handlers (104 products with a live open):
 Behind a HomeBase 1 and the T8021–T8024 the handlers send what they send behind a
 HomeBase 2; behind a T8020 one product sends its 1700 open instead of the station open.
 
-Behind a NVR, a T9000, a T7000 or a HomeBase 4 most handlers send the multi-camera open
-with fields the library does not build, or flag the request `webRtc`; the app streams
-every device there over WebRTC in any case.
+Behind a NVR, a T9000, a T7000 or a HomeBase 4 the app streams every device over WebRTC,
+and the library sends no P2P open there; the opens the handlers build for WebRTC are in
+[rtc-signaling.md § Live view](rtc-signaling.md#live-view-app).
 
 The library sends the recorded open: on the device's own session every one; behind a
 station of any kind `station` and `station_v5`, and a 1700, bare 1003 or multi-camera

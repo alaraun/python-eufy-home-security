@@ -911,9 +911,19 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   (`rtcSendRoute`: 1 the live call, 0 the data channel), is generated data
   (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`, `LIVE_ROUTE_RTC`): where
   the handler sends a form the library does not build, the device keeps its `UNKNOWN`
-  grade and its refusal. The multi-camera open is the 1350/1003 command object; a T8223 or
-  T8224 sends the 1700/1000 open in the WebRTC player's form (`single_rtc`: `extValue`
-  1000, `streamtype` 2, no `encryptkey`), body `{"commandType":1000,"data":{...}}`.
+  grade and its refusal. A command a handler builds for WebRTC without naming a call is
+  marked 0, as the app reads it. The forms of the open:
+
+  | form | sent by | body |
+  |---|---|---|
+  | multi-camera (`nvr`) | most products | the 1350/1003 command object of [media.md § Multi-camera open](media.md#multi-camera-open-13501003-with-the-view) |
+  | station (`station_rtc`) | 34 products behind a T9000, T8N00, T7000 or T8040, among them the T8160, T8416 and T8417 | the 1350/1003 command object of the [station open](media.md#which-open-a-device-gets-declared) (`mValueStrSub` included). Its `payload` is `streamtype` 2, `camera_type` and `entrytype` 0, `accountId`, the parsed `chn_list`, then the player's other fields as given: `ClientOS`, `extValue`, `audio_chn`, `stitch_mode`, `station_video_type`, `pip_cord` (text), `view_mode`, `msg_id` |
+  | 1700/1000 (`single_rtc`) | T8223 and T8224 behind a T8030 or T8025 | `{"commandType":1000,"data":{...}}` with `extValue` 1000, `streamtype` 2 and no `encryptkey` |
+
+  Behind a T9000 and a T8N00 the table holds the open and stop of every product with a
+  live open; behind a T7000 and a T8040 of every one but the T8115, whose handler builds
+  the open of a camera on its own there. Declared, and not used yet: the library opens no
+  live view behind these stations.
 - **Which call carries each command** (`devices/rtc_routes.py`): the app's command sender
   decides per command and per station (the RTC client), from the handler's mark:
 

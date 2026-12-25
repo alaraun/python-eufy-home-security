@@ -232,7 +232,7 @@ def rtc_live_open(
 
 def rtc_live_marks(product_code: str | None, connect: ConnectType) -> tuple[int, int] | None:
     """The handler's ``rtcSendRoute`` of the open and of the stop :func:`rtc_live_open`
-    names (1 the live call, 0 the data channel; the station's command rule,
+    names (1 the live call, 0 the data channel or no call named; the station's command rule,
     :func:`~.rtc_routes.command_route`, decides the call); None where that has none."""
     if product_code is None:
         return None
