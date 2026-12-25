@@ -2869,7 +2869,8 @@ picks: the live call or the station's data call, opened beside it on the same lo
 `EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
 `async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
 `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
-the client's close ends it, no live stop sent). A WebRTC live view is not authenticated:
+the client's close ends it, no live stop sent). Users report a picture from a T8215 and a
+T8223 behind a HomeBase 3, no other model yet. A WebRTC live view is not authenticated:
 someone on the network path can watch parts of it and replace the picture. That path may
 include eufy's relay server, also for a station on the same LAN
 ([rtc-signaling.md § Direct or relayed](../protocol/rtc-signaling.md#direct-or-relayed)). Do

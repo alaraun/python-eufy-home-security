@@ -10,6 +10,7 @@ the data channel's framing over KCP (:mod:`.data_channel`) and the RTP depacketi
 (:mod:`.ice`, the ``rtc`` extra), the session that brings a station's data channel up
 (:mod:`.session`) and the read-only report of one station's link (:mod:`.diagnostics`).
 
-Internal: nothing here is part of the public API yet, and no station uses it. See
+Internal: a client opened with ``rtc=True`` uses it for the stations the eufy app reaches only
+over WebRTC and for the live views it streams that way behind a P2P station. See
 ``docs/protocol/rtc-signaling.md``.
 """

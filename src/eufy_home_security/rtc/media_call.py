@@ -12,7 +12,8 @@ INFO changes neither) when the station encrypts, each frame's trailer checked an
 because the client's own ``sdp_info`` asks for it (:attr:`~.sdp.SdpInfo.frame_trailer`; the
 answer's flag is not read). Closing the stream runs the caller's stop and
 hangs the call up. A failure before the call is up hangs it up and closes the connection.
-Declared (eufy app); no frame has been decoded from a device yet.
+Declared (eufy app); users report a picture behind a HomeBase 3
+(``docs/reference/hardware-verification.md``).
 """
 
 from __future__ import annotations

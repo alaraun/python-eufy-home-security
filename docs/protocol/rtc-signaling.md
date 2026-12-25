@@ -796,8 +796,8 @@ raises `DeviceTimeoutError` when no media (a packet of payload type 97, 99, 111,
 or 47; the stream heartbeat is none) arrives within 20 s, `ProtocolError` when media
 arrives but no keyframe decodes in that time, `CommunicationError` when the connection is
 lost or the device hangs up (after the frames already queued), and ends after 10 s without
-a frame; a reader that lets 250 frames pile up loses video to the next keyframe. No frame
-has been decoded from a device yet.
+a frame; a reader that lets 250 frames pile up loses video to the next keyframe. Users
+report a picture behind a HomeBase 3 ([Open](#open)).
 
 ## Live view **[app]**
 
@@ -894,8 +894,8 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   eufy app reads it. Only that answer completes the command: no answer within 15 s (the
   handler's open timeout) raises `DeviceTimeoutError`, a non-zero result the typed command
   error (`CommandRejectedError`), and the call ends without a stop. A HomeBase 3
-  acknowledges the DATA and answers a live open as DATA **[verified]**; an open that
-  succeeds has not been seen.
+  acknowledges the DATA and answers a live open as DATA **[verified]**; opens that
+  succeed are reported by users, who see the picture.
 - **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the P2P
   `MediaStream` is). Closing it sends the stop on its call while the connection is still
   read, waits at most 5 s for its answer (a library bound), then ends the call (no HANGUP:
@@ -1175,15 +1175,16 @@ station link is declared from the eufy app and not verified on hardware.
 
 ## Open
 
-- the live call's media against a device: users' calls behind a HomeBase 3 connected and
-  received video as plain RTP, but no frame has been decoded from one, so the in-frame
-  layer (key, sealed parts, trailer), H.264 and H.265 depacketizing and the stream are not
-  proven;
+- the live call's media on own hardware: users report a picture from a T8215 and a T8223
+  behind a HomeBase 3 ([hardware-verification.md § Reported by
+  users](../reference/hardware-verification.md#reported-by-users)); other products, a
+  T8025 and a call that is not encrypted are not reported;
 - the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
-  time maps to the video's; it is not delivered;
+  time maps to the video's; no audio packet of a T8215 failed to open under the call's key
+  (reported); none is delivered;
 - rebuilding lost video packets from the forward error correction;
-- the frame trailer against a device: its form and channel are the eufy app's rule, and no
-  trailer of a device's frame has been read yet;
+- which form of the frame trailer (with a time, or the channel alone) a device sends; frames
+  open with it taken off by the eufy app's rule (reported);
 - which channel number the kind-6 CALL names for a camera behind a station, and whether
   it carries a `boot_action`;
 - the station link against hardware: a notification over the data channel, which stations
@@ -1193,7 +1194,8 @@ station link is declared from the eufy app and not verified on hardware.
 - an answer carrying `crypto_key` or `crypto_iv` on hardware (their format, and which
   stations send them), and whether a HomeBase 3's answer to a kind-6 CALL, or another
   station's to either kind, repeats the client's key and IV;
-- this client and session against hardware (only a probe client has run the sequence);
+- the session against a station the eufy app reaches only over WebRTC (a working data channel
+  is confirmed with a HomeBase 3 only);
 - which channel number the app's kind-5 CALL names (the client sends 0, as the probe
   runs did);
 - server failover against hardware, and the app's server-cache terms of the server score
