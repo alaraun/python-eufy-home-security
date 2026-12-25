@@ -4,6 +4,40 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.31](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.30...v0.4.31) (2026-12-25)
+
+
+### Features
+
+* **rtc:** ask the camera for a new keyframe after a loss in a WebRTC live view, and send receiver reports ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#409](https://github.com/alaraun/python-eufy-home-security/issues/409)) ([7fc09fd](https://github.com/alaraun/python-eufy-home-security/commit/7fc09fdea539be38e5bb1574ec51d6ff8f156f65))
+* **rtc:** tell the signaling server when a WebRTC call connects and ends, as the eufy app does ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#414](https://github.com/alaraun/python-eufy-home-security/issues/414)) ([6f83c4e](https://github.com/alaraun/python-eufy-home-security/commit/6f83c4ea8d81ea07bf7572152a7e0c28eb5118fa))
+
+
+### Bug Fixes
+
+* **cli:** keep the numbers of a silent WebRTC link in diagnose rtc ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#412](https://github.com/alaraun/python-eufy-home-security/issues/412)) ([7aa1e58](https://github.com/alaraun/python-eufy-home-security/commit/7aa1e582def66495dd3b0be1c876dd968b183a34))
+* **rtc:** answer an MTU probe on a live call with 34 bytes ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#409](https://github.com/alaraun/python-eufy-home-security/issues/409)) ([7fc09fd](https://github.com/alaraun/python-eufy-home-security/commit/7fc09fdea539be38e5bb1574ec51d6ff8f156f65))
+* **rtc:** ask a WebRTC station for its parameters in the eufy app's form ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#410](https://github.com/alaraun/python-eufy-home-security/issues/410)) ([4f69738](https://github.com/alaraun/python-eufy-home-security/commit/4f697386b5789521aac6bcb4e9832004347632b8))
+* **rtc:** name channel 0 in a live call, as the eufy app does ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#409](https://github.com/alaraun/python-eufy-home-security/issues/409)) ([7fc09fd](https://github.com/alaraun/python-eufy-home-security/commit/7fc09fdea539be38e5bb1574ec51d6ff8f156f65))
+* **rtc:** open a notification encrypted with the last call's key after a reconnect ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#410](https://github.com/alaraun/python-eufy-home-security/issues/410)) ([4f69738](https://github.com/alaraun/python-eufy-home-security/commit/4f697386b5789521aac6bcb4e9832004347632b8))
+* **rtc:** pace the WebRTC signaling as the eufy app does, without a ping ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#412](https://github.com/alaraun/python-eufy-home-security/issues/412)) ([7aa1e58](https://github.com/alaraun/python-eufy-home-security/commit/7aa1e582def66495dd3b0be1c876dd968b183a34))
+* **rtc:** pause between calls to a WebRTC station that connects but never sends anything ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#412](https://github.com/alaraun/python-eufy-home-security/issues/412)) ([7aa1e58](https://github.com/alaraun/python-eufy-home-security/commit/7aa1e582def66495dd3b0be1c876dd968b183a34))
+* **rtc:** read a WebRTC station's long answers when they come in several messages ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#410](https://github.com/alaraun/python-eufy-home-security/issues/410)) ([4f69738](https://github.com/alaraun/python-eufy-home-security/commit/4f697386b5789521aac6bcb4e9832004347632b8))
+* **rtc:** read the station's second data-channel stream, so the state of a station served over WebRTC arrives ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#408](https://github.com/alaraun/python-eufy-home-security/issues/408)) ([24410c7](https://github.com/alaraun/python-eufy-home-security/commit/24410c7f51288e79122472708a29581f7f8b9294))
+* **rtc:** replace a WebRTC data link the station went silent on after about 11 s ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#412](https://github.com/alaraun/python-eufy-home-security/issues/412)) ([7aa1e58](https://github.com/alaraun/python-eufy-home-security/commit/7aa1e582def66495dd3b0be1c876dd968b183a34))
+* **rtc:** send a live call's candidates again until the station acknowledges them ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#409](https://github.com/alaraun/python-eufy-home-security/issues/409)) ([7fc09fd](https://github.com/alaraun/python-eufy-home-security/commit/7fc09fdea539be38e5bb1574ec51d6ff8f156f65))
+* **rtc:** send a WebRTC live view's commands in the eufy app's form ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#413](https://github.com/alaraun/python-eufy-home-security/issues/413)) ([f140bd2](https://github.com/alaraun/python-eufy-home-security/commit/f140bd2d5f37d489419407ff36fd695bb94cd0a7))
+* **rtc:** send commands unencrypted to a WebRTC station on firmware for which the eufy app does ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#410](https://github.com/alaraun/python-eufy-home-security/issues/410)) ([4f69738](https://github.com/alaraun/python-eufy-home-security/commit/4f697386b5789521aac6bcb4e9832004347632b8))
+* **rtc:** send the first command-channel heartbeat of a live call at once ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#409](https://github.com/alaraun/python-eufy-home-security/issues/409)) ([7fc09fd](https://github.com/alaraun/python-eufy-home-security/commit/7fc09fdea539be38e5bb1574ec51d6ff8f156f65))
+* **rtc:** take a positive command result as success over WebRTC, as the eufy app does ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#410](https://github.com/alaraun/python-eufy-home-security/issues/410)) ([4f69738](https://github.com/alaraun/python-eufy-home-security/commit/4f697386b5789521aac6bcb4e9832004347632b8))
+* **rtc:** take the first picture as a successful live open, and send an unanswered open again ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#409](https://github.com/alaraun/python-eufy-home-security/issues/409)) ([7fc09fd](https://github.com/alaraun/python-eufy-home-security/commit/7fc09fdea539be38e5bb1574ec51d6ff8f156f65))
+* **rtc:** use the older message header with a station on older WebRTC software ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#410](https://github.com/alaraun/python-eufy-home-security/issues/410)) ([4f69738](https://github.com/alaraun/python-eufy-home-security/commit/4f697386b5789521aac6bcb4e9832004347632b8))
+
+
+### Documentation
+
+* **rtc:** record the live view picture users report from a T8215 and a T8223 behind a HomeBase 3 over WebRTC ([#406](https://github.com/alaraun/python-eufy-home-security/issues/406)) ([7caa83a](https://github.com/alaraun/python-eufy-home-security/commit/7caa83aa11d8dd070923fb92fd64f0224e4df50d))
+
 ## [0.4.30](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.29...v0.4.30) (2026-12-25)
 
 
