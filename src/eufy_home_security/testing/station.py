@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -1352,13 +1352,16 @@ class FakeStation:
             )
             await asyncio.sleep(every)
 
+    _PARAM_QUERY: ClassVar[bytes] = PARAM_QUERY_ALL
+    """The parameter query's body on this station's link."""
+
     def _on_session_frame(self, ftype: int, subheader: bytes, plain: bytes) -> None:  # noqa: C901
         """A client frame under the session's cipher (GCM, or an RSA session's ECB)."""
         self.received_frame_headers.append((ftype, subheader[2]))
         self._request_channel = subheader[2]
         if self._on_talkback(ftype, subheader, plain):
             return
-        if ftype == FrameType.PARAM_NOTIFY and plain[: len(PARAM_QUERY_ALL)] == PARAM_QUERY_ALL:
+        if ftype == FrameType.PARAM_NOTIFY and plain.startswith(self._PARAM_QUERY):
             self.param_queries += 1
             for channel, command, value in self._late_writes:
                 self.params.setdefault(channel, {})[command] = str(value)

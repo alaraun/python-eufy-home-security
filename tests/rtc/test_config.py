@@ -297,6 +297,12 @@ def test_data_channel_kcp_type_follows_model_and_sdk(
         ("T8172", 1021, False),
         ("T8025", 9999, False),
         ("T8410", None, True),
+        ("T8N00", None, False),
+        ("T8030", None, False),
+        ("T8223", None, False),
+        ("T8224", None, False),
+        ("T8172", None, False),
+        ("T8025", None, False),
     ],
 )
 def test_commands_are_encrypted_per_model_and_firmware(

@@ -149,6 +149,7 @@ class StreamDecoder:
         "_pending",
         "_pending_bytes",
         "_throttle",
+        "skipped",
     )
 
     def __init__(
@@ -172,6 +173,13 @@ class StreamDecoder:
         self._pending_bytes = 0
         self._buf = bytearray()
         self._throttle = LogThrottle()
+        self.skipped = 0
+        """Bytes dropped so far because no frame starts at them."""
+
+    @property
+    def unfinished(self) -> bool:
+        """Whether the start of a frame waits for the rest of it."""
+        return bool(self._buf)
 
     def reset(self) -> None:
         """Drop all buffered state (a new session restarts channel indices)."""
@@ -235,10 +243,8 @@ class StreamDecoder:
     def _extract(self) -> list[Frame]:
         out: list[Frame] = []
         buf = self._buf
-        while True:
-            if len(buf) < 4:
-                break
-            if bytes(buf[:4]) != MAGIC:
+        while buf:
+            if not MAGIC.startswith(bytes(buf[:4])):
                 if not self._resync():
                     break
                 continue
@@ -256,6 +262,7 @@ class StreamDecoder:
                         self._max_frame_len,
                     )
                 del buf[:1]
+                self.skipped += 1
                 continue
             if len(buf) < HEADER_LEN + length:
                 break
@@ -271,10 +278,9 @@ class StreamDecoder:
         nxt = buf.find(MAGIC, 1)
         if self._throttle.should_log("resync"):
             _LOGGER.warning("XZYH stream desync; scanning for the next frame boundary")
-        if nxt == -1:
-            # No magic anywhere; keep only a possible split-magic tail.
-            if len(buf) > 3:
-                del buf[: len(buf) - 3]
-            return False
-        del buf[:nxt]
-        return True
+        # No magic anywhere: keep only the start of one at the very end.
+        split = next((n for n in (3, 2, 1) if buf.endswith(MAGIC[:n])), 0)
+        drop = len(buf) - split if nxt == -1 else nxt
+        self.skipped += drop
+        del buf[:drop]
+        return nxt != -1

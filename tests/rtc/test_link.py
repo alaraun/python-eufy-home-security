@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import json
 import logging
 import struct
+import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import eufy_home_security.p2p.session as session_mod
 from eufy_home_security.devices.device_alarm import USER_NAME_SLOT
@@ -43,14 +46,20 @@ from eufy_home_security.p2p.session.core import Inbound
 from eufy_home_security.p2p.session.link import CommandRoute, LinkHost, StationLink
 from eufy_home_security.p2p.session.recorder import ConnectResult, LinkKind, Purpose
 from eufy_home_security.p2p.xzyh import Frame, FrameType, encode_frame
+from eufy_home_security.rtc import frame_stream as frame_stream_mod
 from eufy_home_security.rtc import link as link_mod
 from eufy_home_security.rtc import session as rtc_session_mod
 from eufy_home_security.rtc.command import encrypt_command, is_sealed
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
-from eufy_home_security.rtc.data_channel import DataMsgType
+from eufy_home_security.rtc.data_channel import DataMsgType, LinkMessage
 from eufy_home_security.rtc.link import RtcLink
 from eufy_home_security.testing import SYNTHETIC
-from eufy_home_security.testing.rtc import FakeRtcStation, rtc_config
+from eufy_home_security.testing.rtc import (
+    DEVICE_INFO,
+    FakeRtcStation,
+    rtc_config,
+    wrong_link_header,
+)
 
 IDENTITY = CommandIdentity(SYNTHETIC.account_id, "user")
 
@@ -71,11 +80,14 @@ def fast_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rtc_session_mod, "RESTART_DELAY", 0.05)
 
 
+CLEAR_FIRMWARE, SEALING_FIRMWARE = 3742, 3743
+
+
 @pytest.fixture
 async def make(fake: FakeRtcStation) -> AsyncIterator[Callable[..., StationSession]]:
     made: list[StationSession] = []
 
-    def build(**kwargs: Any) -> StationSession:
+    def build(*, firmware: int | None = SEALING_FIRMWARE, **kwargs: Any) -> StationSession:
         identities: list[CommandIdentity] = []
 
         async def identity() -> CommandIdentity:
@@ -88,7 +100,7 @@ async def make(fake: FakeRtcStation) -> AsyncIterator[Callable[..., StationSessi
         def factory(host: LinkHost) -> StationLink:
             return RtcLink(
                 host,
-                rtc_config(),
+                rtc_config(firmware=firmware),
                 identity,
                 ice_factory=fake.ice_factory,
                 signaling_port=fake.port,
@@ -137,7 +149,8 @@ async def test_a_parameter_dump_comes_back_over_the_data_channel(
     assert fake.station.param_queries == 1
     assert session.state_authenticated is True  # sealed: the media key's tag
     # Every command the station took was sealed (the fixture asserts nothing refused).
-    assert [t for t, _, _ in fake.commands] == [FrameType.PARAM_NOTIFY]
+    # Its form is this link's own: 255 and 933 (903 over P2P), header channel 0.
+    assert fake.commands == [(FrameType.PARAM_NOTIFY, 0, struct.pack("<II", 255, 933))]
     assert session.stats().connects_by_path == {link_mod.CONNECT_PATH: 1}
 
 
@@ -338,6 +351,38 @@ async def test_a_command_returned_unopened_is_counted_and_logged_once(
     assert len(lines) == 1
 
 
+async def test_a_positive_acknowledgement_is_success_and_sent_once(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """Over P2P 5 is busy: sent once more, then an error."""
+    fake.station.unanswered_commands = {1132}
+    session = make()
+    await session.async_get_params()
+    ack = b"XZYH" + struct.pack("<HI", 1132, 132) + bytes([1, 0, 0xFF, 0, 0, 0])
+    ack += struct.pack("<i", 5) + bytes(128)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(session.async_send_string_command(1132, "x", timeout=3.0))
+        await _wait_until(lambda: any(t == 1132 for t, _, _ in fake.commands))
+        _send_bare(fake, DataMsgType.COMMAND, ack)
+        await task
+    assert [t for t, _, _ in fake.commands].count(1132) == 1
+
+
+async def test_a_returned_command_keeps_its_code_whatever_its_sign(
+    make: Callable[..., StationSession],
+) -> None:
+    """A code read off the command's own tag is no success; the same code of a station is."""
+    link = _link(make())
+    body = struct.pack("<i", 77) + bytes(60)
+    link._keep_sent(1132, body, sealed=True)
+    returned = Frame(1132, bytes(6), body)
+    assert link.decode_receipt(link_mod.COMMAND_CHANNEL, returned) == (77, None)
+    for other in (body + b"\0", body[:15] + b"\1" + body[16:]):
+        frame = Frame(1132, bytes(6), other)
+        assert link.decode_receipt(link_mod.COMMAND_CHANNEL, frame) == (0, None)
+    assert link.decode_receipt(link_mod.COMMAND_CHANNEL, Frame(1133, bytes(6), body)) == (0, None)
+
+
 async def test_only_the_sealed_commands_own_tag_and_length_count_as_returned(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:
@@ -370,10 +415,10 @@ async def test_the_tags_kept_for_returned_commands_are_bounded_by_frame_type(
     link = _link(make())
     bound = link_mod.MAX_SENT_TAGS
     for frame_type in range(bound - 1):
-        link._keep_tag(frame_type, bytes([frame_type]) * 40)
-    link._keep_tag(0, b"\xff" * 40)  # type 0 again: now the newest
-    link._keep_tag(bound - 1, b"\xee" * 40)  # full
-    link._keep_tag(bound, b"\xee" * 40)
+        link._keep_sent(frame_type, bytes([frame_type]) * 40, sealed=True)
+    link._keep_sent(0, b"\xff" * 40, sealed=True)  # type 0 again: now the newest
+    link._keep_sent(bound - 1, b"\xee" * 40, sealed=True)  # full
+    link._keep_sent(bound, b"\xee" * 40, sealed=True)
     assert len(link._sent_tags) == bound
     assert 1 not in link._sent_tags
     assert link._sent_tags[0][:16] == b"\xff" * 16
@@ -757,11 +802,58 @@ async def test_a_clear_station_gets_clear_commands(
     assert session.state_authenticated is False  # nothing authenticates a clear frame
 
 
+@pytest.mark.parametrize("firmware", [CLEAR_FIRMWARE, None])
+@pytest.mark.parametrize("empty_key", [False, True], ids=["own-key", "empty-key"])
+async def test_a_station_on_old_firmware_is_asked_in_the_clear_before_it_sent_anything(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    empty_key: bool,
+    firmware: int | None,
+) -> None:
+    """It refuses a sealed query and sends nothing unasked: only the firmware tells. An
+    unknown one counts as old."""
+    fake.sealed = False
+    if empty_key:
+        empty_own_key(monkeypatch)
+    session = make(firmware=firmware)
+
+    assert (await session.async_get_params(timeout=3.0)).devices
+    assert session.state_authenticated is False
+
+
+@pytest.mark.usefixtures("fake")
+async def test_a_station_on_current_firmware_is_asked_sealed(
+    make: Callable[..., StationSession],
+) -> None:
+    session = make(firmware=SEALING_FIRMWARE)
+    assert (await session.async_get_params(timeout=3.0)).devices  # the fake takes sealed only
+    assert session.state_authenticated is True
+
+
+@pytest.mark.parametrize("firmware", [CLEAR_FIRMWARE, None])
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_the_stations_sealed_frames_overrule_its_firmware_for_good(
+    fake: FakeRtcStation, make: Callable[..., StationSession], firmware: int | None
+) -> None:
+    fake.dump_on_connect = True
+    session = make(firmware=firmware)
+    await session.async_connect()
+    await _wait_until(lambda: (255, 1216) in session.params)
+    assert (await session.async_get_params(timeout=3.0)).devices
+
+    fake.dump_on_connect = False
+    await fake.break_link()
+    await _wait_until(lambda: not session.connected)
+    await session.async_connect()
+    assert (await session.async_get_params(timeout=3.0)).devices  # sealed at once
+
+
 async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
     make: Callable[..., StationSession],
 ) -> None:
-    """Only sealed commands are kept: an acknowledgement on a clear station that starts
-    with the clear command's own bytes is no command returned unopened."""
+    """Only sealed commands count: an acknowledgement on a clear station that starts with
+    the clear command's own bytes is no command returned unopened."""
     clear = FakeRtcStation(sealed=False, dump_on_connect=True)
     await clear.start()
     try:
@@ -797,6 +889,84 @@ async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
         await clear.close()
 
 
+async def test_a_clear_command_that_comes_back_as_it_was_sent_is_no_success(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """Its first bytes read as a positive code; no station acted on it."""
+    fake.sealed = False
+    fake.station.unanswered_commands = {1234}
+    session = make(firmware=CLEAR_FIRMWARE)
+    await session.async_get_params(timeout=3.0)
+    task = asyncio.create_task(session.async_send_command(1234, channel=0, timeout=1.0))
+    await _wait_until(lambda: any(t == FrameType.CMD_TRANSFER for t, _, _ in fake.commands))
+    body = next(p for t, _, p in fake.commands if t == FrameType.CMD_TRANSFER)
+    head = b"XZYH" + struct.pack("<HI", FrameType.CMD_TRANSFER, len(body))
+    _send_bare(fake, DataMsgType.COMMAND, head + bytes([1, 0, 0, 0, 0, 0]) + body)
+    with pytest.raises(CommandRejectedError):
+        async with asyncio.timeout(5):
+            await task
+
+
+async def test_the_newest_command_of_a_type_is_the_one_that_can_come_back(
+    make: Callable[..., StationSession],
+) -> None:
+    session = make()
+    await session.async_connect()
+    link = _link(session)
+    first, second = b"\x07\0\0\0" + b"a" * 20, b"\x07\0\0\0" + b"b" * 20
+
+    def code(body: bytes) -> tuple[int, int | None] | None:
+        return link.decode_receipt(link_mod.COMMAND_CHANNEL, Frame(9, bytes(6), body))
+
+    link._keep_sent(9, first, sealed=True)
+    link._keep_sent(9, second, sealed=False)
+    assert (code(first), code(second)) == ((0, None), (7, None))
+    link._keep_sent(9, first, sealed=True)
+    assert (code(first), code(second)) == ((7, None), (0, None))
+    bound = link_mod.MAX_SENT_TAGS
+    for n in range(100, 101 + bound):
+        link._keep_sent(n, first, sealed=False)
+    assert len(link._sent_clear) == bound
+    assert 100 not in link._sent_clear
+
+
+async def test_a_positive_acknowledgement_is_logged_with_its_code(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The result reads as 0 from there on: only this line names the station's code."""
+    caplog.set_level(logging.DEBUG, link_mod.__name__)
+    session = make()
+    await session.async_get_params()
+    caplog.clear()
+    for code in (0, 5):
+        ack = b"XZYH" + struct.pack("<HI", 1132, 4) + bytes([1, 0, 0xFF, 0, 0, 0])
+        _send_bare(fake, DataMsgType.COMMAND, ack + struct.pack("<i", code))
+    await _wait_until(lambda: "acknowledged with" in caplog.text)
+    lines = [r.getMessage() for r in caplog.records if "acknowledged with" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].endswith("command 1132 acknowledged with 5")
+
+
+async def test_only_a_command_message_answers_the_heartbeat(
+    make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A frame of the heartbeat's type reaches the session from a NOTIFY message only."""
+    session = make()
+    await session.async_get_params()
+    link = _link(session)
+    assert link._conn is not None
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(session, "_dispatch", lambda i: seen.append((i.channel, i.type)))
+    beat = Frame(0x0473, bytes([1, 0, 0, 0, 0, 0]), b"")
+    sealed, link._conn.sealed = link._conn.sealed, False
+    link._on_frame(link._conn, link_mod.COMMAND_CHANNEL, beat)
+    link._on_frame(link._conn, link_mod.NOTIFY_CHANNEL, beat)
+    link._conn.sealed = sealed
+    assert seen == [(link_mod.NOTIFY_CHANNEL, 0x0473)]
+
+
 async def test_the_rtcp_route_is_refused(make: Callable[..., StationSession]) -> None:
     session = make()
     await session.async_connect()
@@ -827,6 +997,217 @@ async def test_an_undecodable_station_frame_is_counted_and_dropped(
     await _wait_until(lambda: session.stats().dropped_undecodable > before)
 
     assert session.connected
+
+
+async def test_a_station_of_kcp_type_1_is_served_behind_the_older_link_header(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """Its answer leaves the data-channel flag clear: it reads the older header only, on
+    commands and heartbeats alike (the fixture asserts nothing refused)."""
+    fake.device_info = dataclasses.replace(DEVICE_INFO, data_channel=False)
+    fake.station.reply_to_settings = True
+    session = make()
+    await session.async_get_params(timeout=3.0)
+    outcome = await session.async_send_command(
+        1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}
+    )
+    assert outcome is CommandOutcome.APPLIED
+    assert fake.heartbeats
+
+
+@pytest.mark.parametrize("kcp_type_2", [True, False])
+async def test_the_fake_refuses_the_link_header_of_the_other_kcp_type(kcp_type_2: bool) -> None:
+    message = LinkMessage(DataMsgType.COMMAND, 0, b"", 20 if kcp_type_2 else 24)
+    assert wrong_link_header(message, prefixed=kcp_type_2)
+    assert not wrong_link_header(message, prefixed=not kcp_type_2)
+
+
+# ── frames across link messages ──────────────────────────────────────────────
+
+
+def _bare_message(msg_type: int, payload: bytes, seq: int = 0) -> bytes:
+    """A station's message written out: outer head, 24-byte link header, ``payload``."""
+    link = struct.pack("<HHIIIII", 9, 24, len(payload), 1, 0, msg_type, seq) + payload
+    return struct.pack("<IIIII", 0x585A5948, 0x01000001, len(link), zlib.crc32(link), 0) + link
+
+
+def _send_bare(fake: FakeRtcStation, msg_type: int, *payloads: bytes) -> None:
+    """Send each payload as one message, on the stream a station sends its type on."""
+    channel = fake.device_channels[-1]
+    kcp = channel._kcp if msg_type == DataMsgType.COMMAND else channel._data_kcp
+    assert kcp is not None
+    for payload in payloads:
+        kcp.enqueue(_bare_message(msg_type, payload))
+    kcp.flush()
+
+
+def _bare_notify(key: bytes | None, obj: object) -> bytes:
+    """A NOTIFY frame of ``obj``: ``tag | iv | ciphertext`` under ``key``, clear without."""
+    body = json.dumps(obj).encode()
+    if key is not None:
+        sealed = AESGCM(key).encrypt(bytes(12), body, b"eufy security")
+        body = sealed[-16:] + bytes(12) + sealed[:-16]
+    sub = bytes([1 if key is None else 10, 0, 0xFF, key is not None, 0, 0])
+    return b"XZYH" + struct.pack("<HI", 0x0547, len(body)) + sub + body
+
+
+async def test_a_dump_sent_in_parts_comes_back_whole(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.message_len = 200
+    fake.station.params[255][1224] = "1"
+    session = make()
+
+    dump = await session.async_get_params(timeout=3.0)
+
+    assert dump.devices[255][1224] == "1"
+    assert session.stats().dropped_undecodable == 0
+    channel = _link(session)._rtc.data_channel
+    assert channel is not None
+    assert channel.counts().messages["notify"] > 1
+
+
+async def test_a_dump_longer_than_a_message_can_be_comes_back(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.params[0] |= {20_000 + n: "x" * 100 for n in range(2_000)}
+    session = make()
+
+    dump = await session.async_get_params(timeout=5.0)
+
+    assert dump.devices[0][21_999] == "x" * 100  # over 240,000 bytes in one frame
+
+
+@pytest.mark.parametrize("cut", [0, 3, 9, 15, 16, 17, 60])
+async def test_notifications_are_read_across_messages(
+    fake: FakeRtcStation, make: Callable[..., StationSession], cut: int
+) -> None:
+    """Bare messages: the first frame ends in the message that starts the second, cut in
+    its header or its body; the third message ends it and holds a whole one."""
+    session = make()
+    await session.async_get_params()
+    seen: list[object] = []
+    session.add_notify_listener(lambda obj, _cipher: seen.append(obj))
+    first, second, third = (_bare_notify(fake.key, {"cmd": 9000, "n": n}) for n in range(3))
+
+    _send_bare(
+        fake, DataMsgType.NOTIFY, first[:30], first[30:] + second[:cut], second[cut:] + third
+    )
+    await _wait_until(lambda: len(seen) >= 3)
+
+    assert seen == [{"cmd": 9000, "n": n} for n in range(3)]
+    assert session.stats().dropped_undecodable == 0
+
+
+async def test_each_frame_of_a_message_is_opened_or_refused_by_itself(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """A frame under another key, a clear one and bytes that are no frame, in one message:
+    each is dropped and counted, the good ones around them arrive."""
+    session = make()
+    await session.async_get_params()
+    seen: list[object] = []
+    session.add_notify_listener(lambda obj, _cipher: seen.append(obj))
+    good = [_bare_notify(fake.key, {"cmd": 9000, "n": n}) for n in range(2)]
+    other, clear = _bare_notify(b"o" * 16, {"cmd": 1}), _bare_notify(None, {"cmd": 2})
+
+    _send_bare(fake, DataMsgType.NOTIFY, other + good[0] + clear + b"junk" + good[1])
+    await _wait_until(lambda: len(seen) >= 2)
+
+    assert seen == [{"cmd": 9000, "n": 0}, {"cmd": 9000, "n": 1}]
+    assert session.stats().dropped_undecodable == 3
+
+
+async def test_an_acknowledgement_is_read_across_messages(
+    fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command channel is a stream of its own: a heartbeat's answer and the start of an
+    acknowledgement in one message, a notification's part in between, the rest in the next."""
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 0.2)
+    fake.station.unanswered_commands = {1234}
+    session = make()
+    await session.async_get_params()
+    task = asyncio.create_task(session.async_send_command(1234, channel=0, timeout=3.0))
+    await _wait_until(lambda: any(t == FrameType.CMD_TRANSFER for t, _, _ in fake.commands))
+    beat = b"XZYH" + struct.pack("<HI", 0x0473, 0) + bytes(6)
+    ack = b"XZYH" + struct.pack("<HI", 0x0546, 132) + bytes([1, 0, 0, 0, 0, 0])
+    ack += struct.pack("<i", -108) + bytes(128)
+    notify = _bare_notify(fake.key, {"cmd": 9000})
+
+    _send_bare(fake, DataMsgType.COMMAND, beat + ack[:11])
+    _send_bare(fake, DataMsgType.NOTIFY, notify[:40])
+    _send_bare(fake, DataMsgType.COMMAND, ack[11:])
+
+    with pytest.raises(CommandUnsupportedError):
+        async with asyncio.timeout(5):
+            await task
+    assert session.stats().dropped_undecodable == 0
+
+
+async def test_an_unfinished_frame_does_not_hold_the_link_for_good(
+    fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = make()
+    await session.async_get_params()
+    monkeypatch.setattr(frame_stream_mod, "FRAME_TIMEOUT", 0.05)
+    half = b"XZYH" + struct.pack("<HI", 0x0547, 1_000_000) + bytes(6) + b"half"
+    _send_bare(fake, DataMsgType.NOTIFY, half)
+    await asyncio.sleep(0.2)
+
+    dump = await session.async_get_params(timeout=3.0)
+
+    assert dump.devices
+    assert session.stats().dropped_undecodable == 1
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_new_connection_starts_with_no_bytes_of_the_last_one(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    session = make()
+    await session.async_get_params()
+    half = b"XZYH" + struct.pack("<HI", 0x0547, 1_000_000) + bytes(6) + b"half"
+    before = fake.device_channels[-1]
+    _send_bare(fake, DataMsgType.NOTIFY, half)
+    _send_bare(fake, DataMsgType.COMMAND, half)
+    await asyncio.sleep(0.1)
+
+    await fake.break_link()
+    await _wait_until(lambda: not session.connected)
+    await session.async_connect()
+    assert fake.device_channels[-1] is not before
+
+    assert (await session.async_get_params(timeout=3.0)).devices
+    assert session.stats().dropped_undecodable == 0
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_notification_under_the_last_calls_key_is_opened(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    """The key of the call before is tried after the call's own, an older one is not."""
+    session = make()
+    await session.async_get_params()
+    keys = [fake.key]
+    for _ in range(2):
+        await fake.break_link()
+        await _wait_until(lambda: not session.connected)
+        await session.async_connect()
+        await session.async_get_params(timeout=3.0)
+        keys.append(fake.key)
+    assert len(set(keys)) == 3
+    seen: list[object] = []
+    session.add_notify_listener(lambda obj, _cipher: seen.append(obj))
+
+    _send_bare(
+        fake,
+        DataMsgType.NOTIFY,
+        *(_bare_notify(k, {"cmd": 9000, "n": n}) for n, k in enumerate(keys)),
+    )
+    await _wait_until(lambda: len(seen) >= 2)
+
+    assert seen == [{"cmd": 9000, "n": 1}, {"cmd": 9000, "n": 2}]
+    assert session.stats().dropped_undecodable == 1
 
 
 async def test_a_delivered_command_is_acknowledged_by_its_token(
@@ -1274,6 +1655,20 @@ async def test_a_station_setting_write_names_the_station_channel_in_its_header(
     assert outcome is CommandOutcome.APPLIED
     assert fake.command_headers[-1][0x0C] == 255
     assert json.loads(fake.commands[-1][2].rstrip(b"\0"))["mChannel"] == 255
+
+
+@pytest.mark.parametrize(("second", "header"), [(903, 0), (933, 255)])
+async def test_the_fake_refuses_the_parameter_query_of_the_p2p_link(
+    fake: FakeRtcStation, make: Callable[..., StationSession], second: int, header: int
+) -> None:
+    session = make()
+    await session.async_get_params()
+    _link(session).send_command(
+        struct.pack("<II", 255, second), frame_type=FrameType.PARAM_NOTIFY, dev_type=header
+    )
+    await _wait_until(lambda: fake.refused)
+    fake.refused.clear()
+    assert fake.station.param_queries == 1
 
 
 async def test_the_fake_refuses_a_1350_whose_body_names_another_channel(

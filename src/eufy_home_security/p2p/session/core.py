@@ -178,7 +178,8 @@ def _receipt_error(command: int, code: int, *, from_result: bool = True) -> Comm
 
 RESULT_RESEND_CODES: Final = range(1, 21)
 """Result codes on which a command is sent once more at once: the eufy app resends a
-request whose channel-0 result is 1 to 20 (busy), once (declared, eufy app)."""
+request whose channel-0 result is 1 to 20 (busy), once (declared, eufy app). A P2P rule: a
+WebRTC link reports a positive result as 0."""
 RESULT_RESEND_WINDOW: Final = 10.0
 """Seconds from a command's start within which that resend is still sent (the app's)."""
 

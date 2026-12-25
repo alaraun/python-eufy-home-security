@@ -146,6 +146,7 @@ from ..messages import (
     DB_QUERY,
     ECB_RESULT_CODES,
     PARAM_QUERY_ALL,
+    PARAM_QUERY_RTC,
     RECEIPT_CODES,
     RECEIPT_TAKEN,
     RESULT_DEV_BUSY,
@@ -283,8 +284,8 @@ STILL_FETCH_TIMEOUT = 12.0
 """A still (1308) download's wait."""
 COMMAND_RESEND_AFTER = 1.5
 #: The subheader channel (byte 2) the eufy app always writes on a JSON-text frame other
-#: than 1204/1271, a string command, the parameter query and an empty-body query, to
-#: every station. A 1350 command to the station itself names the session's
+#: than 1204/1271, a string command, an empty-body query and (over P2P; 0 over WebRTC)
+#: the parameter query, to every station. A 1350 command to the station itself names the session's
 #: :attr:`StationSession.command_channel` instead (see docs/protocol/p2p-transport.md).
 STATION_HEADER_CHANNEL: Final = STATION_CHANNEL
 RSA_RESULT_WINDOW = LONG_COMMAND_RESULT_TIMEOUT
@@ -1427,11 +1428,13 @@ class StationSession:
             collect(inbound)
             return True if complete() else None
 
+        rtc = self._p2p_link is None
+
         def send() -> None:
             self._send_secure(
-                PARAM_QUERY_ALL,
+                PARAM_QUERY_RTC if rtc else PARAM_QUERY_ALL,
                 frame_type=FrameType.PARAM_NOTIFY,
-                dev_type=STATION_HEADER_CHANNEL,
+                dev_type=0 if rtc else STATION_HEADER_CHANNEL,
             )
 
         async with self._op("parameter read"):

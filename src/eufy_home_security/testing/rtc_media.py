@@ -30,7 +30,7 @@ from ..rtc.live_call import STREAM_NUMBER_FIRST, STREAM_NUMBER_LAST
 from ..rtc.media import PayloadType, RtcpApp, is_rtcp
 from ..rtc.rtcp_channel import APP_NAME, APP_SUBTYPE, RtcpChannel
 from ..rtc.sdp import SdpInfo
-from .rtc import is_client_heartbeat
+from .rtc import is_client_heartbeat, wrong_link_header
 
 MEDIA_KEY: Final = b"KKKKKKKKkkkkkkkk"
 """A synthetic in-frame content key (16 ASCII bytes, as a client's CALL names one)."""
@@ -444,13 +444,15 @@ class FakeLiveDevice:
         self._channels.append(channel)
         self.data_calls += 1
         call = _DeviceCall(RtcCommandRoute.DATA_CALL, client, ice, answer)
-        self._spawn(self._read_data(channel, call))
+        self._spawn(self._read_data(channel, call, prefixed))
 
-    async def _read_data(self, channel: KcpDataChannel, call: _DeviceCall) -> None:
+    async def _read_data(self, channel: KcpDataChannel, call: _DeviceCall, prefixed: bool) -> None:
         with contextlib.suppress(CommunicationError):
             while True:
                 message = await channel.recv_message()
-                if is_client_heartbeat(message):
+                if problem := wrong_link_header(message, prefixed=prefixed):
+                    self.refused.append(problem)
+                elif is_client_heartbeat(message):
                     self.heartbeats += 1
                 elif message.msg_type == DataMsgType.COMMAND:
                     self._take(message.payload, call)

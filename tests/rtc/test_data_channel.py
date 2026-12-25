@@ -21,7 +21,6 @@ from eufy_home_security.rtc.data_channel import (
     HEARTBEAT_FRAME,
     HEARTBEAT_INTERVAL,
     KCP_CONV_DATA,
-    KCP_PREFIX_LEN,
     LINK_HEADER_LEN,
     LINK_HEADER_LEN_OLD,
     MAX_FRAME_LEN,
@@ -253,7 +252,7 @@ async def test_an_unprefixed_kcp_data_channel_sends_and_reads_bare_segments() ->
         await left.send_message(payload)
         datagram = sent[0]
         assert struct.unpack_from("<I", datagram, 0)[0] == 1  # the KCP conv, no prefix
-        assert len(datagram) == 24 + 24 + len(payload)  # KCP header + link header + payload
+        assert len(datagram) == 24 + 20 + len(payload)  # KCP header + link header + payload
         msg = await asyncio.wait_for(right.recv_message(), 2)
         assert msg.payload == payload
     finally:
@@ -333,29 +332,36 @@ async def test_a_bad_message_inside_kcp_is_dropped() -> None:
         await chan.close()
 
 
-async def test_the_old_layout_channel_sends_the_short_header() -> None:
-    a2b: asyncio.Queue[bytes] = asyncio.Queue()
-    b2a: asyncio.Queue[bytes] = asyncio.Queue()
-    sent: list[bytes] = []
-
-    class Recording(_Pipe):
-        async def send(self, data: bytes) -> None:
-            sent.append(data)
-            await super().send(data)
-
-    left = KcpDataChannel(Recording(a2b, b2a), old_protocol=True)
-    right = KcpDataChannel(_Pipe(b2a, a2b))
+async def test_a_kcp_type_1_channel_speaks_the_older_link_header() -> None:
+    """The heartbeat and a command as they leave, a notification as a station writes it:
+    bare KCP segments, the 20-byte link header."""
+    sent: asyncio.Queue[bytes] = asyncio.Queue()
+    received: asyncio.Queue[bytes] = asyncio.Queue()
+    chan = KcpDataChannel(_Pipe(sent, received), prefixed=False, heartbeat=10)
     try:
-        await left.send_message(b"p")
-        link = sent[0][KCP_PREFIX_LEN + 24 :]  # past the prefix and the KCP header
-        assert struct.unpack_from("<HH", link, 0) == (9, LINK_HEADER_LEN_OLD)
-        await left.send_message(b"q")
-        first = await asyncio.wait_for(right.recv_message(), 2)
-        second = await asyncio.wait_for(right.recv_message(), 2)
-        assert (first.payload, first.seq, second.seq) == (b"p", 0, 1)
+        await chan.send_message(b"command")
+        link = struct.pack("<HHHBBI4BI", 9, 20, 7, 1, 0, 0, 1, 0, 0, 0, 1) + b"command"
+        segments: list[tuple[int, bytes]] = []
+        while len(segments) < 2:
+            async with asyncio.timeout(2):
+                data = await sent.get()
+            while data:  # a datagram may hold both
+                conv, size = data[0], struct.unpack_from("<I", data, 20)[0]
+                segments.append((conv, data[24 : 24 + size]))
+                data = data[24 + size :]
+        ((_, beat), (conv, command)) = segments
+        assert conv == 1
+        assert command[:8] + bytes(4) + command[12:] == link
+        assert struct.unpack_from("<HHHB", beat) == (9, 20, 16, 1)
+        assert (beat[12], beat[16:]) == (1, bytes(4) + b"XZYH\x73\x04" + bytes(10))
+
+        note = struct.pack("<HHHBBI4BI", 9, 20, 4, 1, 0, 0x6AD77131, 3, 7, 7, 7, 5) + b"note"
+        received.put_nowait(struct.pack("<IBBHIIII", 1, 81, 0, 128, 0, 0, 0, len(note)) + note)
+        async with asyncio.timeout(2):
+            message = await chan.recv_message()
+        assert message == LinkMessage(DataMsgType.NOTIFY, 5, b"note", LINK_HEADER_LEN_OLD)
     finally:
-        await left.close()
-        await right.close()
+        await chan.close()
 
 
 def test_the_message_bound_is_127_kcp_segments() -> None:
@@ -368,8 +374,8 @@ def test_the_message_bound_is_127_kcp_segments() -> None:
 async def test_an_oversize_message_is_refused_before_it_takes_a_seq(old: bool, bound: int) -> None:
     a2b: asyncio.Queue[bytes] = asyncio.Queue()
     b2a: asyncio.Queue[bytes] = asyncio.Queue()
-    left = KcpDataChannel(_Pipe(a2b, b2a), old_protocol=old)
-    right = KcpDataChannel(_Pipe(b2a, a2b))
+    left = KcpDataChannel(_Pipe(a2b, b2a), prefixed=not old)
+    right = KcpDataChannel(_Pipe(b2a, a2b), prefixed=not old)
     try:
         with pytest.raises(UnsupportedError, match=f"exceeds {bound}"):
             await left.send_message(bytes(bound + 1))
@@ -521,8 +527,9 @@ class _Ends:
     def __init__(self, *, heartbeat: float | None = BEAT, old: bool = False) -> None:
         self._a2b: asyncio.Queue[bytes] = asyncio.Queue()
         self._b2a: asyncio.Queue[bytes] = asyncio.Queue()
+        self._prefixed = not old
         self.client = KcpDataChannel(
-            _Pipe(self._a2b, self._b2a), heartbeat=heartbeat, old_protocol=old
+            _Pipe(self._a2b, self._b2a), heartbeat=heartbeat, prefixed=self._prefixed
         )
         self._station: KcpDataChannel | None = None
 
@@ -530,7 +537,7 @@ class _Ends:
     def station(self) -> KcpDataChannel:
         """The station's end, reading from its first use on."""
         if self._station is None:
-            self._station = KcpDataChannel(_Pipe(self._b2a, self._a2b))
+            self._station = KcpDataChannel(_Pipe(self._b2a, self._a2b), prefixed=self._prefixed)
         return self._station
 
     async def next(self) -> LinkMessage:
@@ -556,6 +563,7 @@ async def test_heartbeats_go_out_as_command_messages(old: bool) -> None:
         await ends.close()
     assert [(b.msg_type, b.payload) for b in beats] == [(DataMsgType.COMMAND, HEARTBEAT_FRAME)] * 4
     assert [b.seq for b in beats] == [0, 1, 2, 3]
+    assert {b.header_len for b in beats} == {LINK_HEADER_LEN_OLD if old else LINK_HEADER_LEN}
 
 
 async def test_the_first_heartbeat_goes_before_any_command() -> None:

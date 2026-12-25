@@ -985,9 +985,9 @@ origin=GuardModeOrigin.REPORT)`, with no cloud and no push opt-in. What is cover
   result) raises `CommandNotAppliedError`. The request takes the form the eufy app uses
   for the station's model (`commands.md` § Arming); nothing to choose in the integration.
   The arm waits for its result up to 20 s (`COMMAND_RESULT_TIMEOUT`), as every command,
-  and a busy one (1 to 20) is sent once more; after a receipt 0 the library waits its own
-  6 s (`COMMAND_TIMEOUT`) for the reply or a report, then reads the mode back. Budget a
-  service call for about 30 s plus the read-back.
+  and a busy one (1 to 20, over P2P) is sent once more; after a receipt 0 the
+  library waits its own 6 s (`COMMAND_TIMEOUT`) for the reply or a report, then
+  reads the mode back. Budget a service call for about 30 s plus the read-back.
 - A mode set to the one already in force sends no report; its result settles it (a
   station that sends no result is read back), so `async_set_guard_mode` still returns
   the applied mode.
@@ -3934,11 +3934,13 @@ whose picture the camera does not have returns `None`; show a placeholder, not a
 Do not present it as a live view — stamp it with the stored capture time or a "saved
 view" label.
 
-**A camera that is still moving rejects the next command** with code 1. The library
-sends any command whose result is 1 to 20 once more at once, as the eufy app does, and
-raises the second answer's `CommandRejectedError`; it does not wait for the camera to
-stop. An edit issued right after a turn can therefore fail with code 1: retry it after
-the turn (about 1 s for a pan/tilt step).
+**A camera that is still moving rejects the next command** with code 1. Over P2P the
+library sends any command whose result is 1 to 20 once more at once, as the eufy app
+does, and raises the second answer's `CommandRejectedError`; it does not wait for the
+camera to stop. An edit issued right after a turn can therefore fail with code 1: retry it
+after the turn (about 1 s for a pan/tilt step). Over WebRTC a positive code reads as
+success, as in the eufy app, so a busy camera's code 1 raises nothing: wait for the turn
+to end before an edit, and trust the read-back.
 
 #### Saving the current view
 

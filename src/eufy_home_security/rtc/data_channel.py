@@ -8,17 +8,18 @@ application message is::
 
 - The **link header** (:func:`encode_link_frame` / :func:`decode_link_frame`) carries the
   message type (:class:`DataMsgType`), the payload length, a timestamp and a sequence
-  counter; 24 bytes, or 20 for a peer on the older layout.
-- The device may wrap a message in a 20-byte **outer head** with a length and a CRC32
-  (:func:`strip_outer_head`); the client sends none.
+  counter; 24 bytes, or the older 20 bytes for a kcp_type-1 peer.
+- The device wraps its messages in a 20-byte **outer head** with a length and a CRC32
+  (:func:`strip_outer_head`); the client sends none. The eufy app drops a message without
+  it or with a wrong CRC32; this channel takes both.
 - For a kcp_type-2 peer (:func:`~.config.data_channel_kcp_type`) every KCP datagram
   carries a 32-byte prefix selecting the KCP stream (:func:`encode_kcp_prefix` /
   :func:`strip_kcp_prefix`): one for commands and their receipts, one for everything else
-  the station sends. A kcp_type-1 peer sends bare segments of one stream.
+  the station sends. A kcp_type-1 peer sends bare segments of one stream, and takes them.
 
 The eufy app can also run this channel over QUIC, chosen per call from the device's
-answer; only KCP is implemented. Verified on a HomeBase 3 (both KCP streams, the link
-header both ways, the outer head); see
+answer; only KCP is implemented. Verified on a HomeBase 3 (both KCP streams, the 24-byte
+link header both ways, the outer head), a kcp_type-1 peer declared (eufy app); see
 ``docs/protocol/rtc-signaling.md`` § Data channel.
 """
 
@@ -46,7 +47,7 @@ _LOGGER = logging.getLogger(__name__)
 LINK_VERSION: Final = 9
 #: Length of the current link header.
 LINK_HEADER_LEN: Final = 24
-#: Length of the older link header (a peer on the older layout).
+#: Length of the older link header (a kcp_type-1 peer).
 LINK_HEADER_LEN_OLD: Final = 20
 #: Constant at link-header byte 8 (current) / 6 (older).
 _LINK_CONST: Final = 1
@@ -56,9 +57,12 @@ OUTER_HEAD_MAGIC: Final = 0x585A5948
 #: Outer-head length: magic, flags, body length, CRC32, offset, then the body.
 OUTER_HEAD_LEN: Final = 20
 
-#: The client's heartbeat, the payload of a COMMAND message: an empty frame of type 0x0473,
-#: its subheader zero, never sealed.
-HEARTBEAT_FRAME: Final = encode_frame(FrameType.DEV_STATUS, b"", bytes(6))
+#: The frame type of the client's heartbeat, and of a station's answer to it: that one
+#: acknowledges no command, as the client sends none of this type on the channel.
+HEARTBEAT_TYPE: Final = FrameType.DEV_STATUS
+#: The client's heartbeat, the payload of a COMMAND message: an empty frame, its subheader
+#: zero, never sealed.
+HEARTBEAT_FRAME: Final = encode_frame(HEARTBEAT_TYPE, b"", bytes(6))
 #: Its magic and frame type.
 _HEARTBEAT_HEAD: Final = HEARTBEAT_FRAME[:6]
 #: How often the client sends its heartbeat, in seconds (the eufy app's interval).
@@ -74,7 +78,8 @@ KCP_CONV_DATA: Final = 3
 
 
 class DataMsgType(IntEnum):
-    """The link header's message type."""
+    """The link header's message type. The eufy app also reads types 7 and 0x62 and sends
+    type 6, their use unknown; none is handled here."""
 
     COMMAND = 1
     """A command, a command reply or receipt (an XZYH frame)."""
@@ -101,8 +106,7 @@ class LinkMessage:
     @property
     def heartbeat_answer(self) -> bool:
         """Whether a station's message answers (or returns) the client's heartbeat: a COMMAND
-        message with a frame of its type. It acknowledges no command: the client sends none of
-        that type on this channel."""
+        message that starts with a frame of :data:`HEARTBEAT_TYPE`."""
         return self.msg_type == DataMsgType.COMMAND and self.payload.startswith(_HEARTBEAT_HEAD)
 
 
@@ -252,11 +256,12 @@ def _type_name(msg_type: int) -> str:
 class KcpDataChannel:
     """The data channel over a :class:`PacketTransport`.
 
-    An outbound message gets a link header and travels as reliable KCP segments, each
-    behind the kcp_type-2 prefix unless ``prefixed`` is False (kcp_type 1: bare segments
-    both ways). Inbound datagrams lose their prefix and any outer head and come out of
-    :meth:`recv_message` as :class:`LinkMessage`. A task drives KCP's timers. Construct
-    it inside a running event loop.
+    An outbound message gets a link header and travels as reliable KCP segments.
+    ``prefixed`` is the peer's kcp_type: True for 2 (each segment behind the 32-byte
+    prefix, the 24-byte link header), False for 1 (bare segments both ways, the older
+    20-byte link header). Inbound datagrams lose their prefix and any outer head and come
+    out of :meth:`recv_message` as :class:`LinkMessage`, read by the length their link header
+    names. A task drives KCP's timers. Construct it inside a running event loop.
 
     A prefixed channel runs two KCP streams: COMMAND messages on :data:`KCP_CONV_COMMAND`,
     all others on :data:`KCP_CONV_DATA`. Both are read and acknowledged, and
@@ -279,12 +284,10 @@ class KcpDataChannel:
         self,
         transport: PacketTransport,
         *,
-        old_protocol: bool = False,
         prefixed: bool = True,
         heartbeat: float | None = None,
     ) -> None:
         self._transport = transport
-        self._old = old_protocol
         self._prefixed = prefixed
         self._kcp = self._stream(KCP_CONV_COMMAND, _KCP_WINDOW)
         self._data_kcp = self._stream(KCP_CONV_DATA, _KCP_DATA_WINDOW) if prefixed else None
@@ -371,14 +374,15 @@ class KcpDataChannel:
         """Frame ``payload`` into its type's KCP stream; returns the KCP sequence number of its
         last segment there (segments are numbered in the order they are queued)."""
         self._check_open()
-        limit = MAX_FRAME_LEN - (LINK_HEADER_LEN_OLD if self._old else LINK_HEADER_LEN)
-        if self._old:
+        old = not self._prefixed
+        limit = MAX_FRAME_LEN - (LINK_HEADER_LEN_OLD if old else LINK_HEADER_LEN)
+        if old:
             limit = min(limit, MAX_PAYLOAD_LEN_OLD)
         if len(payload) > limit:
             raise UnsupportedError(
                 f"RTC data-channel payload of {len(payload)} bytes exceeds {limit}"
             )
-        frame = encode_link_frame(payload, msg_type=msg_type, seq=self._seq, old=self._old)
+        frame = encode_link_frame(payload, msg_type=msg_type, seq=self._seq, old=old)
         self._seq = (self._seq + 1) & 0xFFFFFFFF
         data = self._data_kcp if msg_type != DataMsgType.COMMAND else None
         kcp = data or self._kcp
