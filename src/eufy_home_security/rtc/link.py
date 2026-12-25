@@ -17,8 +17,8 @@ authenticated under the media key, sealing stays on for the link, across reconne
 clear NOTIFY frame is dropped. A command without a body is
 sent clear. The link carries no media and not the RTCP route (commands carried on the media
 call): a camera's live view has a live call of its own on the session's login
-(:class:`~.station_live.StationLiveOpener`). Declared (eufy app); parameters and storage verified on a HomeBase 3. See
-``docs/protocol/rtc-signaling.md`` § Station link.
+(:class:`~.station_live.StationLiveOpener`). Declared (eufy app); parameters and storage
+verified on a HomeBase 3. See ``docs/protocol/rtc-signaling.md`` § Station link.
 """
 
 from __future__ import annotations

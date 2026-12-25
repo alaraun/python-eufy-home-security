@@ -944,6 +944,32 @@ async def test_a_socket_error_is_reported_once(make_client: Callable[..., Signal
     assert len(lost) == 1
 
 
+@pytest.mark.parametrize("ticks", range(8))
+@pytest.mark.parametrize("socket", ["main", "private"])
+async def test_a_socket_cancelled_while_it_opens_is_not_a_lost_one(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient], socket: str, ticks: int
+) -> None:
+    opening: asyncio.Future[Any]
+    lost: list[Exception] = []
+    client = make_client(on_lost=lost.append)
+    if socket == "private":
+        await client.open()
+        await client.login()
+        opening = asyncio.ensure_future(client.call(CallKind.PRIV1, sdp_info=INFO, repeat=False))
+    else:
+        opening = asyncio.ensure_future(client.open())
+    for _ in range(ticks):
+        await asyncio.sleep(0)
+    opening.cancel()
+    await asyncio.wait({opening})
+    await asyncio.sleep(0.02)  # the loop closes the half-made socket
+    assert lost == []
+    if socket == "main":
+        await client.open()
+    await client.login()
+    assert client.logged_in
+
+
 async def test_close_fails_a_pending_request_and_is_final(
     fake: FakeRtcServer,
     make_client: Callable[..., SignalingClient],

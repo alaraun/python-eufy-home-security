@@ -11,6 +11,6 @@ the data channel's framing over KCP (:mod:`.data_channel`) and the RTP depacketi
 (:mod:`.session`) and the read-only report of one station's link (:mod:`.diagnostics`).
 
 Internal: a client opened with ``rtc=True`` uses it for the stations the eufy app reaches only
-over WebRTC and for the live views it streams that way behind a P2P station. See
+over WebRTC and for the live views it streams that way, behind them and behind a P2P station. See
 ``docs/protocol/rtc-signaling.md``.
 """

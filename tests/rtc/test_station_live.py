@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import gc
 import json
 from collections.abc import AsyncIterator, Callable
 from functools import partial
+from typing import Any, cast
 
 import pytest
 
@@ -30,10 +32,11 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.images import ImageSource
 from eufy_home_security.p2p.media import VideoCodec
 from eufy_home_security.p2p.session.media_stream import LiveStream
+from eufy_home_security.rtc import client as client_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc import station_live as station_live_mod
-from eufy_home_security.rtc.client import ANSWER_TIMEOUT
+from eufy_home_security.rtc.client import ANSWER_TIMEOUT, SignalingClient
 from eufy_home_security.rtc.codec import BodyType, MessageType
 from eufy_home_security.rtc.ice import AIOICE_GATHER_TIMEOUT
 from eufy_home_security.rtc.link import RECONNECT_WAIT
@@ -226,6 +229,92 @@ async def test_a_480_to_the_data_call_ends_the_live_view_too(
         await shows(station)
     assert logins(fake) == 2
     assert [t for t, _, _ in device.commands] == [1350, 1350, 1350]  # no stop for the first
+
+
+async def ends_by_error(stream: LiveStream) -> None:
+    with pytest.raises(CommunicationError):
+        await read_out(stream)
+
+
+async def test_a_480_to_an_open_live_call_ends_both_calls(
+    fake: FakeRtcStation, device: FakeLiveDevice, station: Station
+) -> None:
+    before = station.session.link_generation
+    async with asyncio.timeout(15):
+        stream = await station.async_open_live(CAMERA)
+        await anext(stream)
+        fake.refuse(LIVE)
+        await ends_by_error(stream)
+        await dropped_and_back(station, before)
+        await shows(station)
+    assert logins(fake) == 2
+    assert [t for t, _, _ in device.commands] == [1350, 1350, 1350]  # no stop for the first
+
+
+async def test_a_480_to_an_answered_live_call_that_connects_ends_both_calls(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    before = station.session.link_generation
+    fake.ice_connects = False
+    async with asyncio.timeout(15):
+        opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+        await until(lambda: len({r.key for r in fake.of_type(MessageType.ACK)}) == 2)
+        fake.refuse(LIVE)
+        with pytest.raises(CommunicationError):
+            await opening
+        fake.ice_connects = True
+        await dropped_and_back(station, before)
+        await shows(station)
+    assert logins(fake) == 2
+
+
+async def test_a_480_to_the_live_call_between_two_data_calls_signs_in_for_the_next(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    before = station.session.link_generation
+    rtc = opener_of(station)._link.rtc
+    fake.kind_replies = {LIVE: "trying"}
+    async with asyncio.timeout(15):
+        opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+        await until(lambda: LIVE in fake.call_kinds())
+        fake.hang_up(DATA)
+        await until(lambda: rtc._newest is not None and rtc._newest.login.current is None)
+        fake.refuse(LIVE)
+        with pytest.raises(CommunicationError):
+            await opening
+        fake.kind_replies = {}
+        await dropped_and_back(station, before)
+        await shows(station)
+    assert logins(fake) == 2
+
+
+@pytest.mark.parametrize("order", [(DATA, LIVE), (LIVE, DATA)], ids=["data-first", "live-first"])
+@pytest.mark.parametrize("live", ["placed", "open"])
+async def test_a_480_to_both_calls_at_once_logs_in_again_once(
+    fake: FakeRtcStation, station: Station, order: tuple[int, int], live: str
+) -> None:
+    before = station.session.link_generation
+    if live == "placed":
+        fake.kind_replies = {LIVE: "trying"}
+    async with asyncio.timeout(15):
+        opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+        if live == "placed":
+            await until(lambda: LIVE in fake.call_kinds())
+        else:
+            stream = await opening
+            await anext(stream)
+        for kind in order:
+            fake.refuse(kind)
+        if live == "placed":
+            with pytest.raises(CommunicationError):
+                await opening
+        else:
+            await ends_by_error(stream)
+        fake.kind_replies = {}
+        await dropped_and_back(station, before)
+        await shows(station)
+    assert logins(fake) == 2
+    assert fake.call_kinds() == [DATA, LIVE, DATA, LIVE]
 
 
 async def test_a_480_to_the_data_call_ends_a_live_open_under_way(
@@ -425,6 +514,166 @@ async def test_a_move_whose_login_fails_ends_both_calls_and_signs_in_anew(
         await dropped_and_back(station, before)
         await shows(station)
     assert logins(fake) == 2
+
+
+async def cancelled_in_its_move(fake: FakeRtcStation, station: Station) -> SignalingClient:
+    """A live open cancelled while its server move logs in at :data:`SECOND`, where nothing
+    answers yet; the client that logs in."""
+    client, _ = opener_of(station)._link.rtc.shared_login()
+    fake.kind_replies = {LIVE: "silent"}
+    opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+    await until(lambda: not client.logged_in)
+    opening.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await opening
+    assert opener_of(station).slot.holder is None
+    return client
+
+
+def move_of(station: Station) -> asyncio.Task[None]:
+    move = opener_of(station)._moving
+    assert move is not None
+    return move
+
+
+@pytest.fixture
+def repeats_logins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A LOGIN without an answer goes out again soon."""
+    monkeypatch.setattr(client_mod, "login_retry_delays", lambda _rng: [0.1] * 100)
+
+
+@pytest.fixture
+async def second(
+    fake: FakeRtcStation, device: FakeLiveDevice, station: Station, repeats_logins: None
+) -> AsyncIterator[FakeRtcStation]:
+    """The server at :data:`SECOND`, started by the test; every call from now on is its."""
+    server = FakeRtcStation(serial=STATION, live_device=device)
+    server.station.params[255][1224] = "1"
+    opener_of(station)._ice_factory = server.ice_factory
+    opener_of(station)._link.rtc._ice_factory = server.ice_factory
+    yield server
+    await server.close()
+
+
+@needs_second_loopback
+@pytest.mark.usefixtures("moves")
+async def test_a_cancel_during_the_server_move_leaves_the_link_up_and_the_next_open_waits(
+    fake: FakeRtcStation, second: FakeRtcStation, station: Station
+) -> None:
+    before = station.session.link_generation
+    async with asyncio.timeout(15):
+        client = await cancelled_in_its_move(fake, station)
+        following = asyncio.ensure_future(station.async_open_live(OTHER))
+        await held(station, before)
+        assert not client.logged_in
+        assert not following.done()
+        await second.start(SECOND, fake.port)
+        async with await following as stream:
+            assert (await anext(stream)).is_keyframe
+            await held(station, before)
+    assert (logins(fake), logins(second)) == (1, 1)
+    assert (fake.call_kinds(), second.call_kinds()) == ([DATA, LIVE], [LIVE])
+
+
+@needs_second_loopback
+@pytest.mark.usefixtures("moves")
+async def test_a_relogin_ends_the_server_move_of_a_cancelled_open(
+    fake: FakeRtcStation, second: FakeRtcStation, station: Station
+) -> None:
+    """One login at a time on the client: the re-login's."""
+    before = station.session.link_generation
+    async with asyncio.timeout(15):
+        await cancelled_in_its_move(fake, station)
+        move = move_of(station)
+        fake.refuse(DATA)
+        await until(move.done)
+        assert move.cancelled()
+        await second.start(SECOND, fake.port)
+        await dropped_and_back(station, before)
+        await shows(station)
+    assert logins(second) == 1
+    assert second.call_kinds() == [DATA, LIVE]
+
+
+@pytest.mark.usefixtures("moves", "repeats_logins")
+async def test_a_server_move_that_fails_after_the_cancel_ends_the_link_and_is_read(
+    fake: FakeRtcStation, station: Station, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(station_live_mod, "RELOGIN_WAIT", 0.3)
+    before = station.session.link_generation
+    async with asyncio.timeout(15):
+        await cancelled_in_its_move(fake, station)
+        move = move_of(station)
+        fake.kind_replies = {}
+        await asyncio.wait({move})
+        await dropped_and_back(station, before)
+        await shows(station)
+    assert cast(Any, move)._log_traceback is False  # its error was read
+    assert logins(fake) == 2
+
+
+@pytest.mark.usefixtures("moves", "repeats_logins")
+async def test_closing_the_opener_ends_the_server_move_of_a_cancelled_open(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    async with asyncio.timeout(3):
+        await cancelled_in_its_move(fake, station)
+        move = move_of(station)
+        await opener_of(station).close()
+    assert move.cancelled()
+
+
+@pytest.mark.parametrize("live", ["placed", "open"])
+async def test_a_480_read_after_the_session_ended_the_call_is_not_reported_again(
+    fake: FakeRtcStation, station: Station, monkeypatch: pytest.MonkeyPatch, live: str
+) -> None:
+    """The session logs in already: another report would sign it in once more."""
+    opener = opener_of(station)
+    reported: list[object] = []
+    monkeypatch.setattr(opener._link.rtc, "call_refused", lambda *what: reported.append(what))
+    client, _ = opener._link.rtc.shared_login()
+    if live == "placed":
+        fake.kind_replies = {LIVE: "trying"}
+    async with asyncio.timeout(5):
+        opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+        if live == "placed":
+            await until(lambda: LIVE in fake.call_kinds())
+        else:
+            stream = await opening
+        client.calls[-1].answers.append((480, 0))
+        opener.end_calls(CommunicationError("the login ends"))
+        if live == "placed":
+            with pytest.raises(CommunicationError, match="the login ends"):
+                await opening
+        else:
+            await ends_by_error(stream)
+        await asyncio.sleep(0.05)
+    assert reported == []
+
+
+@pytest.mark.parametrize("closes", ["station", "session"])
+@pytest.mark.usefixtures("moves", "repeats_logins")
+async def test_a_close_during_the_server_move_of_a_cancelled_open_leaves_no_task(
+    fake: FakeRtcStation, station: Station, closes: str
+) -> None:
+    seen: list[object] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+    async with asyncio.timeout(3):
+        await cancelled_in_its_move(fake, station)
+        move = move_of(station)
+        await (station.async_close() if closes == "station" else station.session.async_close())
+        await asyncio.sleep(0)
+    assert move.done()
+    assert opener_of(station)._moving is None
+    left = [t.get_coro() for t in asyncio.all_tasks()]
+    names = [getattr(coro, "__qualname__", "") for coro in left]
+    assert [
+        n for n in names if n.startswith(("StationLiveOpener", "RtcSession", "Signaling"))
+    ] == []
+    del move
+    gc.collect()
+    await asyncio.sleep(0)
+    assert seen == []
 
 
 async def test_closing_the_station_ends_its_live_view_without_a_stop(

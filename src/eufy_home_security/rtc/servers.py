@@ -23,6 +23,9 @@ data CALL gets no answer from its server (no 100):
   signaling host again instead of switching; with one server known this is the only way
   on.
 
+A server whose logins fail is left (:meth:`ServerPool.leave`, the library's rule): the next
+new clients try the other servers, then DISCOVER, until a login succeeds.
+
 Pure: every method takes the time (any monotonic clock, in seconds) it acts at. See
 ``docs/protocol/rtc-signaling.md`` § Server failover. Declared (eufy app); not verified on
 hardware.
@@ -131,6 +134,10 @@ class ServerPool:
         self._failed: set[str] = set()
         self._last_login: tuple[str, float] | None = None
         """The server of the last login and when, until :meth:`take_last_login`."""
+        self.searching = False
+        """Whether the last server was left and no login succeeded since (:meth:`leave`): each
+        sign-in is then bounded, and one that fails goes on to another server."""
+        self._standby: str | None = None
         self.next_server: str | None = None
         """The server :meth:`no_trying` chose last."""
         self.rounds = 0
@@ -202,6 +209,7 @@ class ServerPool:
             self._servers[address].rtt_ms = rtt_ms
         self._tried.add(address)
         self._last_login = (address, now)
+        self.searching, self._standby = False, None
         self._alive(now)
 
     def take_last_login(self, now: float) -> str | None:
@@ -214,6 +222,27 @@ class ServerPool:
     def forget_last_login(self) -> None:
         """The next new client asks DISCOVER: the server took a login, but refused its CALL."""
         self._last_login = None
+
+    def leave(self, address: str, now: float) -> None:
+        """The logins on ``address`` failed: mark it failed and search on from the best other
+        server that has not failed within :data:`FAIL_WINDOW`, or from DISCOVER when there is
+        none (:meth:`search`)."""
+        self.mark_failed(address, now)
+        other = self.choose(now, exclude=address)
+        known = other is not None and not self._servers[other].failed_recently(now)
+        self.search(other if known else None)
+
+    def search(self, address: str | None) -> None:
+        """The next new clients look for a server that takes a login, ``address`` first (None:
+        where DISCOVER leads), until one does."""
+        self._last_login = None
+        self.searching = True
+        self._standby = address
+
+    def take_standby(self) -> str | None:
+        """The server to try next while :attr:`searching`, once; None: ask DISCOVER."""
+        address, self._standby = self._standby, None
+        return address
 
     def trying(self, now: float) -> None:
         """A CALL got its 100: alive, and the no-reply wait starts over."""

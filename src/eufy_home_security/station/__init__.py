@@ -3311,7 +3311,7 @@ class Station:
         (:func:`~..devices.live_view.default_lens_view`). Only a HomeBase 3 is sent the
         layout, as the app does; other stations and cameras ignore it.
 
-        A device the eufy app streams over WebRTC behind this (P2P) station opens on a
+        A device the eufy app streams over WebRTC behind this station opens on a
         WebRTC live call where the library sends its handler's open and stop there
         (:meth:`live_support`; needs ``EufySecurity(..., rtc=True)`` and the ``rtc``
         extra), its open carrying the layout as above (from the lens list the station
@@ -3323,7 +3323,10 @@ class Station:
         or raises :class:`~..exceptions.DeviceTimeoutError` when that call outlasts
         :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`), which also counts the
         close of that call's connection (a TURN allocation on an unreachable TURN server
-        can take 30 s and more to close).
+        can take 30 s and more to close). A station the eufy app reaches only over WebRTC
+        carries one live call at a time: while another view is open or opening there, of any
+        camera, the open raises :class:`~..exceptions.LiveCallBusyError` at once, and it
+        waits as above for a live image's call of any camera.
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
@@ -3521,11 +3524,11 @@ class Station:
         a WebRTC live call (:meth:`_rtc_route`), else
         :attr:`~..devices.live_open.LiveRoute.P2P` on this station's session.
         :attr:`~..devices.live_open.LiveRoute.NONE` where it opens none: a device not
-        paired here, an open the library refuses (:meth:`live_support` then says why) or a
-        session whose link carries no media (a WebRTC station link). A paired device with
-        no live stream of its own (a sensor, the station itself) reads ``P2P``, as
-        :meth:`live_support` treats a model without a recorded open: the library still
-        tries its open."""
+        paired here, an open the library refuses (:meth:`live_support` then says why) or,
+        without a live call, a session whose link carries no media (a WebRTC station link).
+        A paired device with no live stream of its own (a sensor, the station itself) reads
+        ``P2P``, as :meth:`live_support` treats a model without a recorded open: the library
+        still tries its open."""
         if not self._is_paired(device_sn) or self._live_refusal(device_sn, rtc=True) is not None:
             return LiveRoute.NONE
         if self._rtc_route(device_sn) is not None:
@@ -4255,7 +4258,8 @@ class Station:
         :class:`~..exceptions.LiveStreamLimitError`; a standalone camera with its stream
         open raises :class:`~..exceptions.CommunicationError`. With ``wait`` it waits for
         a stream to end instead. On a station whose session carries no media (a WebRTC
-        station link, :attr:`~..p2p.session.StationSession.carries_media`) both forms raise
+        station link, :attr:`~..p2p.session.StationSession.carries_media`) the form with
+        ``recording``, and the live one of a camera without a WebRTC live call, raise
         :class:`~..exceptions.UnsupportedError` before anything is sent.
 
         A camera streamed over a WebRTC live call (:meth:`live_route`) gives its live
@@ -4268,7 +4272,9 @@ class Station:
         :class:`~..exceptions.DeviceBusyError` while it runs, and a live view asked
         meanwhile opens after its own call ends. A cancel of the caller does not stop it:
         it runs on up to :data:`RTC_LIVE_IMAGE_TIMEOUT`, so cap such a snapshot with that
-        bound, not a P2P snapshot's.
+        bound, not a P2P snapshot's. Behind a station reached only over WebRTC it raises
+        :class:`~..exceptions.LiveCallBusyError` at once while a live view of another camera
+        is open or opening there.
         """
         ch = self._media_channel(device_sn, channel)
         if recording is not None:
@@ -4472,10 +4478,10 @@ class Station:
         no recordings (no trigger frame). ``LIVE`` only where the library sends the device
         a live open: not where the open is refused (:meth:`live_support` is then
         ``UNKNOWN`` with the reason). On a station whose session link carries no media (a
-        WebRTC station link, :attr:`~..p2p.session.StationSession.carries_media`) neither
-        ``TRIGGER_FRAME`` nor ``LIVE`` (:attr:`~..images.ImageSourceInfo.needs_media`):
-        ``THUMBNAIL`` alone. Offer only these; the others raise
-        :class:`~..exceptions.UnsupportedError` before anything is sent."""
+        WebRTC station link, :attr:`~..p2p.session.StationSession.carries_media`) no
+        ``TRIGGER_FRAME`` (:attr:`~..images.ImageSourceInfo.needs_media`), and ``LIVE`` only
+        for a camera with a WebRTC live call (:meth:`live_route`). Offer only these; the
+        others raise :class:`~..exceptions.UnsupportedError` before anything is sent."""
         self.channel_for(device_sn)  # raises for a device not paired here
         return tuple(s for s in ImageSource if self._source_refusal(device_sn, s) is None)
 
@@ -4549,7 +4555,10 @@ class Station:
         live view of that camera: an image asked while a view opens waits for that view, and
         a view asked while the image's own call runs opens after it ends. Its frames carry
         no picture size: no ``width`` and ``height``, and ``wait`` and ``full_resolution``
-        do not apply. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
+        do not apply. Behind a station reached only over WebRTC, which carries one live call
+        at a time, it raises :class:`~..exceptions.LiveCallBusyError` at once while a live
+        view of another camera is open or opening there, and waits its turn behind another
+        camera's live image. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
         :class:`~..exceptions.DeviceTimeoutError` (:meth:`live_route` names the route).
 
         Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a

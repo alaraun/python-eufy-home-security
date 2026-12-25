@@ -112,9 +112,19 @@ class CallFailover:
     ) -> None:
         """Log a new client in: at the server of the station's last login, as the eufy app
         starts at its saved one, else (none, too old, or the last sign-in there failed) at
-        the server DISCOVER names. ``on_step`` receives each step. Raises what
+        the server DISCOVER names. After a server was left
+        (:attr:`~.servers.ServerPool.searching`): at the pool's next one, else after DISCOVER
+        as a server switch does, for :data:`RELOGIN_WAIT`; a login that fails there leaves
+        that server too. ``on_step`` receives each step. Raises what
         :meth:`~.client.SignalingClient.discover` and
         :meth:`~.client.SignalingClient.login` raise."""
+        if self.servers.searching:
+            to = self.servers.take_standby() or await self._rediscover(signaling, on_step)
+            on_step(ConnectStep.LOGIN)
+            if (failure := await self._login_again(signaling, to)) is not None:
+                self.servers.leave(to, asyncio.get_running_loop().time())
+                raise failure
+            return
         address = self.servers.take_last_login(asyncio.get_running_loop().time())
         if address is None:
             address = await self._discover(signaling, on_step)
@@ -129,6 +139,17 @@ class CallFailover:
         await signaling.discover()
         self.add_discovered(signaling)
         return signaling.server
+
+    async def _rediscover(
+        self, signaling: FailoverSignaling, on_step: Callable[[ConnectStep], None]
+    ) -> str:
+        """The server to go on at after DISCOVER: the one it names; when the answer holds a
+        server not known yet, the best of the pool, as the eufy app does."""
+        known = len(self.servers)
+        address = await self._discover(signaling, on_step)
+        if len(self.servers) > known:
+            address = self.servers.choose(asyncio.get_running_loop().time()) or address
+        return address
 
     async def call(
         self,
@@ -218,13 +239,9 @@ class CallFailover:
         decision: Decision,
         on_step: Callable[[ConnectStep], None],
     ) -> None:
-        """Log in where ``decision`` leads: the pool's next server, or DISCOVER's answer; when
-        that names a server not known yet, the best of the pool, as the eufy app does."""
+        """Log in where ``decision`` leads: the pool's next server, or DISCOVER's answer."""
         if decision is Decision.REDISCOVER:
-            known = len(self.servers)
-            address = await self._discover(signaling, on_step)
-            if len(self.servers) > known:
-                address = self.servers.choose(asyncio.get_running_loop().time()) or address
+            address = await self._rediscover(signaling, on_step)
         else:
             address = cast("str", self.servers.next_server)
         on_step(ConnectStep.LOGIN)
@@ -293,9 +310,7 @@ class CallFailover:
         except (DeviceTimeoutError, SignalingError, ProtocolError) as exc:
             return exc
         except TimeoutError:  # the wait above, before the OSError it is a subclass of
-            return DeviceTimeoutError(
-                f"RTC re-login after a 480 got no answer within {RELOGIN_WAIT:g} s"
-            )
+            return DeviceTimeoutError(f"RTC login got no answer within {RELOGIN_WAIT:g} s")
         except OSError as exc:
             return exc
         return None

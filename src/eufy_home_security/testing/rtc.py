@@ -238,6 +238,7 @@ class PipeIce:
     def __init__(self, server: FakeRtcServer | None = None) -> None:
         self._server = server
         self._inbox: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._ended = asyncio.Event()
         self.peer: PipeIce | None = None
         self.credentials: tuple[str, str] | None = None
         self.remote_candidates: list[str] = []
@@ -262,7 +263,8 @@ class PipeIce:
         if server is None:
             return
         if not server.ice_connects:
-            await asyncio.Event().wait()
+            await self._ended.wait()
+            raise CommunicationError("RTC ICE closed while it connected")
         await server.client_candidate.wait()
         device = server.answer_info
         call = server.call_info
@@ -294,6 +296,7 @@ class PipeIce:
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
+            self._ended.set()
             self._inbox.put_nowait(None)
             if self.peer is not None:
                 self.peer._inbox.put_nowait(None)

@@ -624,7 +624,7 @@ the T8172 and T8172E), which get none. A device whose `is_support_multi_live_str
 true (a thing-description property, read as the WebRTC route properties are: the T8172,
 T8172E and T8174 behind a T8N00, T9000, T7000 or T8040, the T8404 behind a T8N00 or T9000,
 the T8172, T8172E and T8404 from firmware 0.0.6.0; stations the eufy app reaches only over
-WebRTC, behind which the library opens no live view) opens its layout as one lens
+WebRTC) opens its layout as one lens
 (`stitch_mode` 1, `chn_list` kept) named by `view_mode`: the fixed lens alone 0, the
 moving lens alone 1, stacked with the fixed lens on top 12 (the moving lens on top 13),
 picture in picture by `station_video_type` (0: 0, 1: 1, 5: 9, 9: 5, else -1); an empty

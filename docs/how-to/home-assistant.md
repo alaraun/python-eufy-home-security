@@ -2810,16 +2810,16 @@ image.
 **Other rules:**
 - **Offer what `station.image_sources(device_sn)` lists.** Behind a station reached
   over P2P it is all three, behind a station served over WebRTC `THUMBNAIL` and `LIVE` (its
-  link carries no media, the live image rides a live call); a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
-  (its newest event still, through the event-count query) and `LIVE`, and
-  `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
-  per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
-  event history and stills*); the verb the app sends it and every station outside the
-  HomeBase 3 group, 10017 (`history_query_verb`), is declared from the app, answered by
-  a HomeBase 2 and not observed on a standalone camera. An unanswered 10017 query ends
-  after one resend with `DeviceTimeoutError`, a reply without rows ends the listing
-  empty; `THUMBNAIL` stays a standalone camera's only still until a log shows 10017
-  rows. Its stills come in the V1
+  link carries no media, the live image rides a live call); a standalone camera (T8170)
+  lists no recordings, so it offers `THUMBNAIL` (its newest event still, through the
+  event-count query) and `LIVE`, and `TRIGGER_FRAME` raises `UnsupportedError` at once.
+  Its history listing is graded per verb: 10011 measured unanswered on a standalone
+  T8170 (verification log, *T8170 event history and stills*); the verb the app sends it
+  and every station outside the HomeBase 3 group, 10017 (`history_query_verb`), is
+  declared from the app, answered by a HomeBase 2 and not observed on a standalone
+  camera. An unanswered 10017 query ends after one resend with `DeviceTimeoutError`, a
+  reply without rows ends the listing empty; `THUMBNAIL` stays a standalone camera's
+  only still until a log shows 10017 rows. Its stills come in the V1
   `eufysecurity` format, which the library decodes: the integration gets a JPEG.
   `LIVE` is listed only where the library sends the camera a live open: not where the
   open is refused (`live_support` is then `UNKNOWN` with the reason), such as a camera
@@ -2896,15 +2896,15 @@ those opens, and the app streams some devices over WebRTC from a firmware on (mo
 units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the app's
 rule), which the library does not implement, except the live view of a camera behind a
 HomeBase 3, T8025, T9000, T8N00, T7000 or T8040 whose handler's open and stop the library
-builds (the T8215, the T8223/T8224 doorbells and others; the library sends each on the WebRTC call the eufy app
-picks: the live call or the station's data call, opened beside it on the same login): with
-`EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
-`async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
-`MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
-the client's close ends it, no live stop sent). Users report a picture from a T8215 and a
-T8223 behind a HomeBase 3, no other model yet. A WebRTC live view is not authenticated:
-someone on the network path can watch parts of it and replace the picture. That path may
-include eufy's relay server, also for a station on the same LAN
+builds (the T8215, the T8223/T8224 doorbells and others; the library sends each on the
+WebRTC call the eufy app picks: the live call or the station's data call, opened beside it
+on the same login): with `EufySecurity(..., rtc=True)` and the `rtc` extra that one is
+`DECLARED` and `async_open_live` returns a `RtcLiveStream` (iterate and close it as the
+P2P `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both
+satisfy; the client's close ends it, no live stop sent). Users report a picture from a
+T8215 and a T8223 behind a HomeBase 3, no other model yet. A WebRTC live view is not
+authenticated: someone on the network path can watch parts of it and replace the picture.
+That path may include eufy's relay server, also for a station on the same LAN
 ([rtc-signaling.md § Direct or relayed](../protocol/rtc-signaling.md#direct-or-relayed)). Do
 not base a security decision on it, and say both where the user turns the option on
 ([rtc-signaling.md § Media plane](../protocol/rtc-signaling.md#media-plane)). Its live

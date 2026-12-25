@@ -130,6 +130,10 @@ MAX_ANSWER_CODES: Final = 16
 #: The newest connects :attr:`RtcSessionStats.last_attempts` keeps, and the answers of each.
 MAX_ATTEMPTS: Final = 10
 MAX_ATTEMPT_ANSWERS: Final = 8
+#: The resets of a re-login after a 480 that ended a call (:func:`relogin_resets`) before the
+#: session leaves the server. The library's bound: the eufy app logs in there every 9 s for as
+#: long as it is in use, and starts anew when it is opened again; the session never closes.
+RELOGIN_RESETS: Final = 1
 
 
 #: The errors a live call on the session's login ends with.
@@ -163,6 +167,15 @@ def restart_plan(exc: BaseException, *, login_kept: bool) -> Restart:
 
 def _is_480(exc: BaseException) -> bool:
     return isinstance(exc, CallRefusedError) and exc.code == ResponseCode.UNAVAILABLE
+
+
+def relogin_resets(answers: Sequence[int]) -> int | None:
+    """How often the re-login after a 480 is reset, by the codes the newest data CALL was
+    answered with: without a bound when the server refused that CALL itself, so that a station
+    refused for long gets about one CALL per 9 s; :data:`RELOGIN_RESETS` when the 480 ended a
+    call that was answered or came to a live call."""
+    placing = ResponseCode.UNAVAILABLE in answers and ResponseCode.OK not in answers
+    return None if placing else RELOGIN_RESETS
 
 
 def restart_delay(exc: BaseException, *, sent: float | None, now: float) -> float:
@@ -1104,16 +1117,19 @@ class RtcSession:
             return
         if attempt.login.current is None:  # between two data calls: sign in for the next
             attempt.login.lost = exc
+            self._servers.search(client.server)
         else:
             attempt.login.current.lose(exc)
 
     def login_lost(self, client: SignalingClient, exc: Exception) -> None:
         """A server move of a live CALL left ``client`` without a login: its calls end and the
-        session signs in on a new socket. Nothing on another client."""
+        session signs in on a new socket, at another server than that one. Nothing on another
+        client."""
         attempt = self._newest
         if attempt is None or attempt.login.client is not client:
             return
         attempt.login.lost = exc
+        self._servers.leave(client.server, asyncio.get_running_loop().time())
         if attempt.login.current is not None:
             attempt.login.current.lose(exc)
 
@@ -1320,23 +1336,36 @@ class RtcSession:
         self, login: _Login, plan: Restart, exc: BaseException, attempt: _Attempt | None
     ) -> None:
         """Wait for the next CALL on the kept login; after a 480 log in again first. A
-        re-login that cannot renew the client drops it: the next connect signs in."""
+        re-login that cannot renew the client, or whose resets (:func:`relogin_resets`) are
+        used up, drops it: the next connect signs in, after used-up resets at another server
+        (:meth:`~.servers.ServerPool.leave`)."""
         loop = asyncio.get_running_loop()
         if plan is Restart.RELOGIN and login.client is not None:
             login.end_calls(CommunicationError(RELOGIN_ENDS_CALLS))
+            if login.lost is not None and _is_480(login.lost):
+                login.lost = None  # a live call's, while the data call closed: one login for both
+            server, renewed = login.client.server, False
 
             async def renew() -> SignalingClient:
+                nonlocal renewed
+                renewed = False
                 await _drop_client(login)
                 client = self._new_client(login)
                 await client.open()
+                renewed = True
                 return client
 
             try:
                 await self._failover.relogin(
-                    login.client, renew, on_failed=lambda e: self._failed("re-login after a 480", e)
+                    login.client,
+                    renew,
+                    resets=relogin_resets(attempt.call.codes if attempt and attempt.call else ()),
+                    on_failed=lambda e: self._failed("re-login after a 480", e),
                 )
-            except Exception as failure:  # a new socket that failed: typed library or OS error
+            except Exception as failure:  # the socket or the last login: typed library or OS error
                 self._failed("signaling reset", failure)
+                if renewed:  # the socket opened: the server did not take the login
+                    self._servers.leave(server, loop.time())
                 await _drop_client(login)
                 await asyncio.sleep(reconnect_delay(1))
                 return

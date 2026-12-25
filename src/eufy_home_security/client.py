@@ -527,18 +527,18 @@ class EufySecurity:
         A station the eufy app reaches only over WebRTC
         (:func:`~.devices.webrtc.app_webrtc_only`) is built only with ``rtc`` True and the
         ``rtc`` extra installed: its session runs over a :class:`~.rtc.link.RtcLink`
-        (commands, settings, parameters, history, notifications; no media yet), its
-        devices are built with it, and its P2P id is taken as given. It is held like a mains
-        station, or reached on demand by the rule of a P2P station (a battery camera, doorbell or
-        lock as its own station): its link connects for an operation and closes after the
-        model's keep-alive window idle (:func:`~.devices.model_settings.keepalive_window`: the
-        window the eufy app keeps the link of a product on its keep-alive list alive after a
-        command; for any other product, which the app lets drop, at the first idle check after the
-        operation). Otherwise it is skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``);
-        a lock that is such a station and takes MQTT on its own (a T8532 or T85M1 from firmware
-        2.0.0.0) still has its lock served over MQTT (:class:`SkippedDevice`). The WebRTC link is
-        declared from the eufy app and verified on a HomeBase 3 for reading parameters and storage
-        only: opt in to try it.
+        (commands, settings, parameters, history, notifications; no recordings), its
+        cameras' live view over a live call beside it, its devices are built with it, and its
+        P2P id is taken as given. It is held like a mains station, or reached on demand by the
+        rule of a P2P station (a battery camera, doorbell or lock as its own station): its link
+        connects for an operation and closes after the model's keep-alive window idle
+        (:func:`~.devices.model_settings.keepalive_window`: the window the eufy app keeps the link
+        of a product on its keep-alive list alive after a command; for any other product, which
+        the app lets drop, at the first idle check after the operation). Otherwise it is skipped
+        (:attr:`skipped_devices`, reason ``"rtc_unavailable"``); a lock that is such a station and
+        takes MQTT on its own (a T8532 or T85M1 from firmware 2.0.0.0) still has its lock served
+        over MQTT (:class:`SkippedDevice`). The WebRTC link is declared from the eufy app and
+        verified on a HomeBase 3 for reading parameters and storage only: opt in to try it.
 
         ``_cloud_factory``, ``_discovery_port`` and ``_rtc_options`` are private seams for
         :mod:`eufy_home_security.testing` only: the factory is called like

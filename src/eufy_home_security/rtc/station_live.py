@@ -8,14 +8,14 @@ session's data link (:meth:`~.link.RtcLink.request`).
 A station carries one live call at a time (:class:`LiveSlot`). What ends one call and what
 ends both, as in the eufy app:
 
-- a 480 to either CALL ends both; the client logs in again and the session places its data
-  call anew (:meth:`~.session.RtcSession.call_refused`);
+- a 480 to either call, placed or up, ends both; the client logs in again and the session
+  places its data call anew (:meth:`~.session.RtcSession.call_refused`);
 - a server move of the live CALL whose login fails or takes longer than
   :data:`~.failover.RELOGIN_WAIT` ends both, and the session signs in on a new socket
   (:meth:`~.session.RtcSession.login_lost`);
 - the end of the login (its socket failed, the session closed) ends the live call;
-- any other end of the live call leaves the data call up, and a data call that ends by itself
-  leaves the live call up.
+- any other end of the live call, a cancel included, leaves the data call up, and a data call
+  that ends by itself leaves the live call up.
 
 Declared (eufy app), not seen on hardware. See ``docs/protocol/rtc-signaling.md`` § Live view.
 """
@@ -67,6 +67,8 @@ BUSY_TEXT: Final = (
 
 
 CLOSED_TEXT: Final = "the RTC live opener closed while the live view opened"
+LIVE_480_TEXT: Final = "the RTC live call was refused with 480"
+LOGIN_ENDED_TEXT: Final = "the RTC login of the live call ended"
 
 
 def seals_frames(station_sn: str, firmware: str | None) -> bool:
@@ -145,11 +147,13 @@ class LiveSlot:
 
 @dataclass(eq=False)
 class _SharedClient:
-    """The session's signaling client as a live call uses it: a login of its server move that
-    fails is reported to the session, whose login it was."""
+    """The session's signaling client as a live call uses it."""
 
     client: SignalingClient
-    login_lost: Callable[[SignalingClient, Exception], None]
+    move: Callable[[SignalingClient, str], Awaitable[None]]
+    """Logs the client in at another server (:meth:`StationLiveOpener._move`)."""
+    placed: Call | None = None
+    """The newest CALL."""
 
     @property
     def discovered(self) -> tuple[str, ...]:
@@ -166,7 +170,8 @@ class _SharedClient:
     async def call(
         self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
     ) -> Call:
-        return await self.client.call(kind, channel=channel, sdp_info=sdp_info)
+        self.placed = await self.client.call(kind, channel=channel, sdp_info=sdp_info)
+        return self.placed
 
     def hangup(self, call: Call) -> None:
         self.client.hangup(call)
@@ -175,17 +180,7 @@ class _SharedClient:
         return await self.client.discover()
 
     async def switch_server(self, address: str) -> None:
-        """Log in at ``address`` within :data:`~.failover.RELOGIN_WAIT`."""
-        try:
-            async with asyncio.timeout(RELOGIN_WAIT):
-                await self.client.switch_server(address)
-        except BaseException as exc:
-            if not self.client.logged_in:
-                lost = exc if isinstance(exc, Exception) else None
-                self.login_lost(
-                    self.client, lost or CommunicationError("RTC login ended with its live open")
-                )
-            raise
+        await self.move(self.client, address)
 
     def send_info(self, call: Call, payload: Mapping[str, Any]) -> int:
         return self.client.send_info(call, payload)
@@ -245,6 +240,8 @@ class StationLiveOpener:
         self._ended: Exception | None = None
         """What ended the open under way, when the login did."""
         self._closing: set[asyncio.Task[None]] = set()
+        self._moving: asyncio.Task[None] | None = None
+        """The login of a server move, which outlives a cancel of its open."""
         self._closed = False
         self._last_call: tuple[int, ReceiverStats] | None = None
         link.rtc.on_calls_end = self.end_calls
@@ -338,15 +335,24 @@ class StationLiveOpener:
         first_frame_timeout: float,
         hold: LiveHold,
     ) -> RtcLiveStream:
+        if self._moving is not None:  # of an open that was cancelled
+            await asyncio.wait({self._moving})
         client, failover = self._link.rtc.shared_login()
         command = open_command(self.next_msg_id())
+        shared = _SharedClient(client, self._move)
         try:
-            call = await self._place(client, failover, channel, encrypted)
-        except CallRefusedError as exc:
-            if exc.code == ResponseCode.UNAVAILABLE:
-                self._link.rtc.call_refused(client, exc)
+            call = await self._place(shared, failover, channel, encrypted)
+        except BaseException:
+            if self._ended is None:
+                self._report_480(client, shared.placed)
             raise
         live = self._live = _Live(client, call, hold)
+
+        def signaling_ended(_relay: asyncio.Task[None]) -> None:
+            if self._live is live:
+                self._report_480(client, call.call)
+
+        call.relay.add_done_callback(signaling_ended)
 
         def on_stream(stream: RtcLiveStream) -> None:
             live.stream = hold.stream = stream
@@ -372,8 +378,42 @@ class StationLiveOpener:
             on_stream=on_stream,
         )
 
+    def _report_480(self, client: SignalingClient, call: Call | None) -> None:
+        """Tell the session of a 480 to the live ``call``, whether it refused the CALL or came
+        after its answer."""
+        if call is not None and ResponseCode.UNAVAILABLE in call.codes:
+            self._link.rtc.call_refused(
+                client, CallRefusedError(LIVE_480_TEXT, code=ResponseCode.UNAVAILABLE)
+            )
+
+    async def _move(self, client: SignalingClient, address: str) -> None:
+        """Log ``client`` in at ``address``. The data call needs that login too, so a cancel of
+        the live open leaves it to finish; :meth:`end_calls` and :meth:`close` end it."""
+        task = self._moving = asyncio.get_running_loop().create_task(self._log_in(client, address))
+        task.add_done_callback(self._moved)
+        await asyncio.wait({task})
+        if task.cancelled():
+            raise SignalingError(LOGIN_ENDED_TEXT)
+        task.result()
+
+    async def _log_in(self, client: SignalingClient, address: str) -> None:
+        """Log in at ``address`` within :data:`~.failover.RELOGIN_WAIT`; a failure that leaves
+        ``client`` without a login is reported to the session, whose login it was."""
+        try:
+            async with asyncio.timeout(RELOGIN_WAIT):
+                await client.switch_server(address)
+        except Exception as exc:
+            if not client.logged_in:
+                self._link.rtc.login_lost(client, exc)
+            raise
+
+    def _moved(self, task: asyncio.Task[None]) -> None:
+        if self._moving is task:
+            self._moving = None
+        log_failure(_LOGGER, f"{self._log_name}: moving the RTC login of a live call")(task)
+
     async def _place(
-        self, client: SignalingClient, failover: CallFailover, channel: int, encrypted: bool
+        self, signaling: _SharedClient, failover: CallFailover, channel: int, encrypted: bool
     ) -> MediaCall:
         """The live CALL through the session's servers, with the shorter window of a call a
         user waits for."""
@@ -381,7 +421,7 @@ class StationLiveOpener:
         servers.user_waits = True
         try:
             return await open_media_call(
-                _SharedClient(client, self._link.rtc.login_lost),
+                signaling,
                 failover,
                 channel=channel,
                 ice=self._ice_factory() if self._ice_factory else IceTransport(),
@@ -404,7 +444,10 @@ class StationLiveOpener:
 
     def end_calls(self, cause: Exception) -> None:
         """End the open under way and the live call with ``cause``, without the live stop:
-        the call is hung up at once, its connection closes in a task."""
+        the call is hung up at once, its connection closes in a task. A server move still
+        logging in ends first: the session logs in next."""
+        if self._moving is not None:
+            self._moving.cancel()
         if self._opening is not None:
             self._ended = cause
             cancel_reaped(self._opening, _LOGGER, self._opening_what)
@@ -425,6 +468,9 @@ class StationLiveOpener:
         """End the open under way and the live call, no live stop, and wait for their
         connections to close (idempotent). The login stays the session's."""
         self._closed = True
+        if self._moving is not None:
+            self._moving.cancel()
+            await asyncio.wait({self._moving})
         if self._opening is not None:
             await cancel_and_reap([self._opening], _LOGGER, self._opening_what)
         live, self._live = self._live, None
