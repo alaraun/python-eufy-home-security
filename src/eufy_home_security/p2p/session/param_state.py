@@ -162,7 +162,11 @@ class ParamState:
         return unsubscribe
 
     def ingest_cloud_params(
-        self, dev_type: int, params: Iterable[tuple[int, str, float | None]]
+        self,
+        dev_type: int,
+        params: Iterable[tuple[int, str, float | None]],
+        *,
+        replace: Collection[int] = (),
     ) -> int:
         """Merge a cloud snapshot of one device (see :meth:`StationSession.ingest_cloud_params`)."""
         targets = tuple(self._block_aliases.get(dev_type, (dev_type,)))
@@ -170,7 +174,9 @@ class ParamState:
         stamps: dict[int, float] = {}
         for param_id, value, updated_at in params:
             keys = [(block, param_id) for block in targets]
-            if updated_at is None:
+            if param_id in replace:
+                pass
+            elif updated_at is None:
                 if any(key in self._params for key in keys):
                     continue
             elif updated_at <= max((self._param_at.get(key, 0.0) for key in keys), default=0.0):
@@ -193,12 +199,14 @@ class ParamState:
         self.complete_dump(None)
         return len(fresh)
 
-    def apply_local_params(self, channel: int, values: Mapping[int, str]) -> None:
+    def apply_local_params(
+        self, channel: int, values: Mapping[int, str], *, at: float | None = None
+    ) -> None:
         """Merge the values a write set (see :meth:`StationSession.apply_local_params`)."""
         block = next(
             (dev for dev, targets in self._block_aliases.items() if channel in targets), channel
         )
-        self._apply_values(block, values, "local write", ParamOrigin.LOCAL_WRITE)
+        self._apply_values(block, values, "local write", ParamOrigin.LOCAL_WRITE, at)
 
     def apply_notify(self, channel: int, values: Mapping[int, str]) -> None:
         """Merge the values of a parameter notify about ``channel`` (the frame's device).
@@ -216,9 +224,15 @@ class ParamState:
         self._apply_values(block, values, "notify", ParamOrigin.NOTIFY)
 
     def _apply_values(
-        self, block: int, values: Mapping[int, str], origin: str, kind: ParamOrigin
+        self,
+        block: int,
+        values: Mapping[int, str],
+        origin: str,
+        kind: ParamOrigin,
+        at: float | None = None,
     ) -> None:
-        """Merge ``values`` of the dump block labelled ``block``; signal the listeners."""
+        """Merge ``values`` of the dump block labelled ``block``, dated ``at`` (default now);
+        signal the listeners."""
         if not values:
             return
         dump = ParamDump()
@@ -231,7 +245,7 @@ class ParamState:
             },
             aliases=self._block_aliases,
         )
-        self.merge_dump(dump, origin, time.time(), origin_kind=kind)
+        self.merge_dump(dump, origin, time.time() if at is None else at, origin_kind=kind)
         self.notify_dump_listeners()
 
     def ingest_dump(self, dump: ParamDump, obj: Mapping[str, Any]) -> None:

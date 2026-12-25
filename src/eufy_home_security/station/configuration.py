@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
@@ -55,6 +56,7 @@ from ..p2p.mode_actions import (
 )
 from ..p2p.params import ParamDump
 from ..p2p.session import CommandOutcome, StationSession
+from ..p2p.session.param_state import ParamOrigin
 from ..p2p.station_config_codecs import (
     CMD_CUSTOM_MODES,
     CMD_SCHEDULE,
@@ -200,6 +202,9 @@ class StationConfiguration:
         """:meth:`_shared_lock` per shared parameter group."""
         self._written_from_cloud: set[GuardMode] = set()
         """The modes a write started from the cloud's copy for (:meth:`_async_cloud_entry`)."""
+        self._delisted: dict[int, float] = {}
+        """When the cloud's list lost a delay or siren trigger it had on, by param: only those
+        of :data:`_CLEARED_FIELDS` (:meth:`note_listed_params`)."""
 
     def _shared_lock(self, group: str) -> asyncio.Lock:
         """The lock that serialises read-modify-writes of the shared parameter ``group``
@@ -604,19 +609,54 @@ class StationConfiguration:
             and any(json_int(value) != 0 for value in self._copies(channel, param))
         }
 
-    def _require_whole_entry(self, dump: ParamDump, channel: int, mode: GuardMode) -> None:
+    def note_listed_params(
+        self, before: Mapping[int, str], after: Mapping[int, str], now: float
+    ) -> None:
+        """Keep which delays and siren triggers the cloud's list had on ``before`` and lacks
+        ``after`` (the next list), until a list has the parameter again with any value; a
+        later report of the station settles it too (:meth:`_delisted_params`)."""
+        for _, params in _CLEARED_FIELDS:
+            for param in params.values():
+                if after.get(param):
+                    self._delisted.pop(param, None)
+                elif (value := before.get(param)) and json_int(value) != 0:
+                    self._delisted[param] = now
+
+    def _delisted_params(self) -> set[int]:
+        """The delays and siren triggers the cloud's list had on and lost, with no report of
+        the station since: nothing says whether they are still on."""
+        session = self._station.session
+        return {
+            param
+            for param, at in self._delisted.items()
+            if session.param_origins.get((STATION_CHANNEL, param)) is ParamOrigin.CLOUD
+            or (session.param_time((STATION_CHANNEL, param)) or 0.0) <= at
+        }
+
+    def _require_whole_entry(
+        self, dump: ParamDump, channel: int, mode: GuardMode, delisted: Collection[int] = ()
+    ) -> None:
         """On a station that is no hub: ``UnsupportedError`` when the fresh read ``dump``
         lacks a delay or the siren trigger of ``mode`` on ``channel`` that another copy has
-        set: the table would turn it off."""
+        set, or that is one of ``delisted``: the table would turn it off."""
         if self._is_hub:
             return
-        lost = self._lost_params(dump, channel, (params[mode] for _, params in _CLEARED_FIELDS))
+        cleared = {params[mode] for _, params in _CLEARED_FIELDS}
+        gone = cleared.intersection(delisted) - dump.devices.get(channel, {}).keys()
+        lost = gone or self._lost_params(dump, channel, cleared)
         if lost:
             names = ", ".join(
                 f"{name} (param {params[mode]})"
                 for name, params in _CLEARED_FIELDS
                 if params[mode] in lost
             )
+            if gone:
+                raise UnsupportedError(
+                    f"the cloud's device list had the {mode.name.lower()} {names} on and has it "
+                    "no longer, nor does the device report it; the write would turn it off, so "
+                    "nothing was sent. Change the action in the eufy app",
+                    device_sns=self._serials_on((channel,)),
+                )
             raise UnsupportedError(
                 f"the device did not report its {mode.name.lower()} {names}, which an earlier "
                 "read or the cloud's copy has on; the write would turn it off, so nothing was "
@@ -677,10 +717,12 @@ class StationConfiguration:
         if any(self._copies(channel, action) for channel in station.channels - {own}):
             return None
         reported = dump.devices.get(own, {})
+        delisted = self._delisted_params()
         values = {
             param: value
             for param in (action, *(params[mode] for _, params in _CLEARED_FIELDS))
             if param not in reported
+            and param not in delisted
             and (started or not session.dump_has_carried(own, param))
             and (value := station._latest_own_param(param))
         }
@@ -703,6 +745,7 @@ class StationConfiguration:
             station._log_name,
             table.mode.name,
         )
+        sent_at = time.time()
         answered = await station.session.async_send_json_frame(CMD_SET_ALL_ACTION, table.encode)
         self._written_from_cloud.add(table.mode)
         try:
@@ -712,6 +755,7 @@ class StationConfiguration:
                 lambda raw: action_mask(raw) == mask,
                 answered,
                 expect_params={own: {action}},
+                sent_at=sent_at,
             )
         except CommandNotAppliedError as err:
             raise CommandNotAppliedError(
@@ -787,6 +831,7 @@ class StationConfiguration:
         answered: bool,
         *,
         expect_params: Mapping[int, Collection[int]] | None = None,
+        sent_at: float | None = None,
     ) -> None:
         """Confirm a write of the station's own ``param`` and show it in :attr:`Station.state`.
 
@@ -798,6 +843,8 @@ class StationConfiguration:
         :attr:`Station.state` shows until the cloud copy changes after it. Raises
         :class:`CommandNotAppliedError` when neither confirms the write. ``expect_params``
         are parameters each read waits for (:meth:`~..p2p.session.StationSession.async_get_params`).
+        ``sent_at`` dates the filed value (default now): a cloud value from after the send
+        is then newer.
         """
         for attempt in range(self._station._config_rules().readback_attempts):
             dump = await self._station.session.async_get_params(expect_params=expect_params)
@@ -819,7 +866,7 @@ class StationConfiguration:
                 f"the station acknowledged command {param} without answering it, and its "
                 "parameter dump does not carry it: nothing confirms the write",
             )
-        self._station.session.apply_local_params(STATION_CHANNEL, {param: stored})
+        self._station.session.apply_local_params(STATION_CHANNEL, {param: stored}, at=sent_at)
 
     def _defined_mode(self, mode: GuardMode) -> ModeInfo:
         """``mode`` as :attr:`config` lists it after a write."""
@@ -949,7 +996,9 @@ class StationConfiguration:
                 )
             for channel in new.actions:
                 self._require_no_siren_trigger(dump.devices[channel], mode)
-                self._require_whole_entry(dump, channel, mode)
+                self._require_whole_entry(
+                    dump, channel, mode, self._delisted_params() if from_cloud else ()
+                )
             new.request("")  # refuses a delay the table cannot carry, before any traffic
             if stored_param is not None:
                 await self._async_write_stored_mode_table(new, stored_param)

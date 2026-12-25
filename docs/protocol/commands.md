@@ -1289,7 +1289,8 @@ by a receipt (code 0) and no `0x0547`.
   the library then fetches that list right before the write, starts from the action, delays
   and siren trigger there, takes the camera's zero receipt as the confirmation where no dump
   carries the action, and fetches the list again. It sends nothing without a fresh record of
-  the camera, or with a siren trigger on.
+  the camera, with a siren trigger on, or while the list lacks a delay or siren trigger it
+  had on before.
 - The delay ids run Home first: alarm 1166 Home, 1167 Away, 1168–1170 Custom 1–3;
   leaving 1171 Home, 1172 Away, 1173–1175 Custom 1–3 **[app]**.
   The app reads a count-down back from the dump as "the channels whose delay for this

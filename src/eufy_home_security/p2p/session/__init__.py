@@ -1005,27 +1005,35 @@ class StationSession:
         self._param_state.file_modes("push")
 
     def ingest_cloud_params(
-        self, dev_type: int, params: Iterable[tuple[int, str, float | None]]
+        self,
+        dev_type: int,
+        params: Iterable[tuple[int, str, float | None]],
+        *,
+        replace: Collection[int] = (),
     ) -> int:
         """Merge the cloud's snapshot of a device's parameters; returns how many were news.
 
         ``params`` are ``(param_id, value, updated_at)`` of one device, ``dev_type`` the
         block they belong to (a standalone device's ``device_type``, filed through
         :attr:`block_aliases`). A value is taken only when it is newer than the one held
-        (by P2P arrival or an earlier snapshot); an undated one only fills a gap. News
+        (by P2P arrival or an earlier snapshot); an undated one only fills a gap. Those of
+        ``replace`` are taken whatever their date: the caller has compared them. News
         emits ``ParamChanged`` (and ``GuardModeChanged``, as a cloud report) and completes
         a dump, so the station's state follows.
         """
-        return self._param_state.ingest_cloud_params(dev_type, params)
+        return self._param_state.ingest_cloud_params(dev_type, params, replace=replace)
 
-    def apply_local_params(self, channel: int, values: Mapping[int, str]) -> None:
-        """Merge parameter values a successful write just set on ``channel``, as one dump.
+    def apply_local_params(
+        self, channel: int, values: Mapping[int, str], *, at: float | None = None
+    ) -> None:
+        """Merge parameter values a successful write just set on ``channel``, as one dump
+        dated ``at`` (epoch seconds; default now).
 
         The device does not report them back at once; the next real dump overrides them.
         A standalone device's values are filed under every alias of its block. Emits
         ``ParamChanged`` for each change and notifies the dump listeners.
         """
-        self._param_state.apply_local_params(channel, values)
+        self._param_state.apply_local_params(channel, values, at=at)
 
     def apply_reported_params(self, channel: int, values: Mapping[int, str]) -> None:
         """Merge parameter values a device reported in another notify than a parameter

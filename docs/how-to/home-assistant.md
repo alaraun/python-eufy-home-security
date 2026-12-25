@@ -1499,9 +1499,11 @@ A closed session (`async_close`) never reconnects on its own — build a new
   Some do not (users' reports show a T8400, a T8410, a T8414 and a T8420), and only the
   cloud's device list has them. The library handles both, per mode, and the calls above stay
   the same:
-  - `station.config` takes the mode's table from the cloud's copy (`config.sources` says
-    `CLOUD`, `ModeTableView.reported` is False). A change made in the app shows with the next
-    cloud refresh.
+  - `station.config` takes the mode's table from the cloud's copy. On a camera with a held
+    connection `config.sources` then says `CLOUD` and `ModeTableView.reported` is False. A
+    camera reached on demand (battery, `station.connects_on_demand`) has the cloud's snapshot
+    as its state: source `P2P` and `reported` True, whether or not the camera itself ever
+    reported the mode. A change made in the app shows with the next cloud refresh.
   - A write reads the camera up to three times, fetches the device list right before it
     sends, and changes the named flag of the action listed there; a value this library
     wrote, or the camera reported, that the cloud has not replaced since counts first. The
@@ -1513,6 +1515,12 @@ A closed session (`async_close`) never reconnects on its own — build a new
     `CommunicationError` (also when the list has no current record of the camera),
     `RateLimitedError`, `SessionReplacedError`, or `NoCachedSessionError` where the account
     has no usable session (the write does not log in for it).
+  - Nor is anything sent (`UnsupportedError`) while the list lacks a delay or siren trigger
+    it had on before: the write would turn it off. The refusal ends when a list or the camera
+    has the value again, on or off.
+  - A change made in the app after the write was sent wins over the written value once the
+    cloud lists it, and the next write starts from it. The write's time on this host is
+    compared with the cloud's date in whole seconds.
   - With `expect_revision`, a value the fetch changed raises `ConfigChangedError`.
 
   A write also replaces the mode's entry delay, exit delay and siren trigger. It sends the
@@ -4461,7 +4469,8 @@ station.config  # the same, built from the current state, no I/O
     So does a camera or doorbell that is its own station: its table has its own entry
     (`ModeDeviceAction.own_station` is True), whose `flags` hold `record` and
     `notification` only. A mode it does not report has the cloud's copy of those
-    parameters, and `ModeTableView.reported` is False.
+    parameters; `ModeTableView.reported` is then False on a held connection, and True on a
+    camera reached on demand, whose state is that copy.
   - `HB3_TABLES` (T8030): the devices' parameters, else 1157-1161 / 1177.
   - `PRO_ALARM` (T8020, T8023, T8024, T8026): the devices' parameters, as the eufy app
     reads these models, else the station's 61300 Home, 61301 Away, 61307-61309 Custom 1-3
@@ -4660,7 +4669,7 @@ away = station.detection_delivery(device_sn, mode=GuardMode.AWAY)  # a mode not 
 |---|---|---|
 | `SENT` | Notification on in the graded mode (`report.mode`), or no action set for the device in that mode while its own actions are reported: its block in the dump or the stored table (the eufy app reads a missing action as on) | nothing |
 | `NOT_SENT_IN_MODE` | Notification off in the graded mode | tell the user (below); never mark entities unavailable: the device works and records |
-| `UNKNOWN` | no configuration yet, the graded mode unknown, Schedule without a slot mode, Geofencing, a mode whose table the station does not report (on a HomeBase 3 a custom mode no device block carries and no stored table backs; on a camera on its own a mode only the cloud's copy has, `ModeTableView.reported` False); a device no table lists whose own actions are not reported (no block in the dump and no stored table); a device on a channel the cloud lists for several devices; the station itself, a keypad, a device of unknown kind (no Notification action); a device not paired here | nothing |
+| `UNKNOWN` | no configuration yet, the graded mode unknown, Schedule without a slot mode, Geofencing, a mode whose table the station does not report (on a HomeBase 3 a custom mode no device block carries and no stored table backs; on a camera on its own with a held connection a mode only the cloud's copy has, `ModeTableView.reported` False; one reached on demand is judged by the cloud's snapshot, its state); a device no table lists whose own actions are not reported (no block in the dump and no stored table); a device on a channel the cloud lists for several devices; the station itself, a keypad, a device of unknown kind (no Notification action); a device not paired here | nothing |
 
 - **Which mode.** The mode in force: the session's latest (a dump, a `0x047F` mode report,
   a push), else `config.effective_mode`. Off and Disarmed both read the Disarmed table

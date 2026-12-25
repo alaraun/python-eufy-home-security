@@ -178,9 +178,12 @@ class ModeTableView:
     devices: tuple[ModeDeviceAction, ...]
     """One entry per device of the table, by channel."""
     reported: bool = field(default=True, compare=False)
-    """False for the table of a camera that is its own station which no report of the camera
-    carries: the cloud's copy, or this library's own write. It can be older than what the
-    camera does (:func:`~.detection_delivery.detection_delivery` does not judge by it)."""
+    """False for the table of a camera that is its own station, on a held connection, which no
+    report of the camera carries: the cloud's copy, or this library's own write. It can be
+    older than what the camera does, and :func:`~.detection_delivery.detection_delivery` does
+    not judge by it. A camera reached on demand (battery) has the cloud's snapshot as its
+    state: its table is True here and judged, also where the camera itself never reported
+    it."""
 
     def device(self, device_sn: str) -> ModeDeviceAction | None:
         """The entry of the device with cloud serial ``device_sn``, if the table has it."""

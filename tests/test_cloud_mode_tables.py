@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -43,6 +44,13 @@ CAM_SN = "T8400P2000067890"
 CAM_TYPE = 30
 BATTERY_SN = "T8134P2000067890"
 BATTERY_TYPE = 9
+#: ``build`` options of a camera on a held connection, and of one reached on demand.
+KINDS = [
+    pytest.param({}, id="held"),
+    pytest.param(
+        {"serial": BATTERY_SN, "device_type": BATTERY_TYPE, "read": False}, id="on-demand"
+    ),
+]
 #: Home: record; Away: record and notification; Custom 1: record. The dump has none of them.
 MODES = {1225: "1", 1239: "9", 1148: "1"}
 T0 = 1_700_000_000.0
@@ -589,6 +597,180 @@ async def test_a_report_after_the_write_does_not_block_the_next(build: Build) ->
     assert rig.station.session.dump_has_carried(0, 1225)
     await rig.set(record=False)
     assert rig.fake.mode_tables_received[-1] == _entry(1, 8)
+
+
+# ── a write against the dates of the cloud ───────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("listed_during", [False, True])
+async def test_a_change_in_the_app_right_after_the_send_wins(
+    build: Build, monkeypatch: pytest.MonkeyPatch, kind: dict[str, Any], listed_during: bool
+) -> None:
+    """Uploaded, and in one case listed, while the write is still being confirmed."""
+    rig = await build(**kind)
+    session = rig.station.session
+    take, read = rig.fake._on_mode_table, session.async_get_params
+
+    def then_the_app(*args: Any) -> None:
+        take(*args)
+        if len(rig.fake.mode_tables_received) == 1:
+            for block in rig.fake.params.values():  # the write can add one for channel 0
+                block[1225] = "13"
+            rig.cloud.upload_params(rig.fake, at=float(int(time.time())))
+
+    async def read_after_a_list(**kwargs: Any) -> ParamDump:
+        if listed_during and len(rig.fake.mode_tables_received) == 1:
+            await rig.client.async_refresh_cloud_state()
+        return await read(**kwargs)
+
+    monkeypatch.setattr(rig.fake, "_on_mode_table", then_the_app)
+    monkeypatch.setattr(session, "async_get_params", read_after_a_list)
+    await rig.set(notification=True)
+    assert rig.entry().action == 13
+    await rig.set(record=False)
+    assert rig.fake.mode_tables_received[-1] == _entry(1, 12)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(("seconds", "shown"), [(-1, 9), (0, 13), (1, 13)])
+async def test_a_value_new_to_the_list_is_dated_against_the_send(
+    build: Build, kind: dict[str, Any], seconds: int, shown: int
+) -> None:
+    """The cloud dates in whole seconds; in the second of the send it wins."""
+    rig = await build(**kind)
+    await rig.set(notification=True)
+    sent = rig.station.session.param_time((255, 1225))
+    assert sent is not None
+    rig.cloud.set_station_params(
+        rig.station.serial, {1225: "13"}, update_time=float(int(sent) + seconds)
+    )
+    await rig.client.async_refresh_cloud_state()
+    assert rig.entry().action == shown
+    await rig.set(record=False)
+    assert rig.fake.mode_tables_received[-1] == _entry(1, shown - 1)
+
+
+async def test_a_slow_answer_does_not_date_the_write(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changed in the app 2 s after the send, answered 5 s after it."""
+    rig = await build()
+    clock = SimpleNamespace(time=lambda: time.time() - (0 if rig.fake.mode_tables_received else 5))
+    monkeypatch.setattr("eufy_home_security.station.configuration.time", clock)
+    await rig.set(notification=True)
+    rig.cloud.set_station_params(CAM_SN, {1225: "13"}, update_time=time.time() - 3)
+    await rig.client.async_refresh_cloud_state()
+    assert rig.entry().action == 13
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_value_listed_before_the_send_never_wins(
+    build: Build, kind: dict[str, Any]
+) -> None:
+    """Whatever its date: the write started from it."""
+    rig = await build(dated=float(int(time.time()) + 60), **kind)
+    await rig.set(notification=True)
+    for _ in range(2):
+        await rig.client.async_refresh_cloud_state()
+        assert rig.entry().action == 9
+    await rig.set(record=False)
+    assert rig.fake.mode_tables_received[-1] == _entry(1, 8)
+
+
+# ── a delay or siren trigger the list lost ───────────────────────────────────
+
+
+def _delist(rig: Rig, param: int) -> None:
+    entry = rig.cloud.devices[0]
+    entry["params"] = [p for p in entry["params"] if p["param_type"] != param]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("refreshed", [False, True])
+@pytest.mark.parametrize(
+    "lost",
+    [(1166, "30", "entry delay"), (1171, "45", "exit delay"), (1510, "2", "siren trigger")],
+)
+async def test_a_value_the_list_lost_is_not_turned_off(
+    build: Build, kind: dict[str, Any], refreshed: bool, lost: tuple[int, str, str]
+) -> None:
+    """Lost with the write's own fetch or with a refresh before it, and on every retry."""
+    param, value, name = lost
+    rig = await build({**MODES, param: value}, **kind)
+    _delist(rig, param)
+    if refreshed:
+        await rig.client.async_refresh_cloud_state()
+    for _ in range(2):
+        with pytest.raises(UnsupportedError, match=rf"home {name} \(param {param}\) on") as err:
+            await rig.set(notification=True)
+        assert err.value.device_sns == (rig.station.serial,)
+    assert rig.fake.mode_tables_received == []
+    await rig.set("away", record=False)  # another mode has lost nothing
+    rig.cloud.set_station_params(rig.station.serial, {param: "0"}, update_time=time.time())
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(0, 8), _entry(1, 9)]
+
+
+async def test_a_value_the_list_had_off_is_none_to_lose(build: Build) -> None:
+    rig = await build({**MODES, 1166: "0", 1510: "0"})
+    _delist(rig, 1166)
+    _delist(rig, 1510)
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 9)]
+
+
+async def test_an_emptied_value_is_a_lost_one(build: Build) -> None:
+    rig = await build({**MODES, 1166: "30"})
+    rig.cloud.set_station_params(CAM_SN, {1166: ""}, update_time=time.time())
+    for _ in range(2):
+        with pytest.raises(UnsupportedError, match="param 1166"):
+            await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == []
+
+
+@pytest.mark.parametrize("value", ["0", "30"])
+async def test_a_value_listed_again_goes_back(build: Build, value: str) -> None:
+    rig = await build({**MODES, 1166: "30"})
+    _delist(rig, 1166)
+    await rig.client.async_refresh_cloud_state()
+    rig.cloud.set_station_params(CAM_SN, {1166: value}, update_time=time.time())
+    await rig.set(notification=True)
+    alarm = ([0], 30) if value == "30" else ([], 0)
+    assert rig.fake.mode_tables_received == [_entry(1, 9, alarm)]
+
+
+async def test_a_later_report_settles_a_lost_value(build: Build) -> None:
+    rig = await build({**MODES, 1166: "30"})
+    _delist(rig, 1166)
+    await rig.client.async_refresh_cloud_state()
+    rig.block[1166] = "0"
+    rig.fake.cloud_only_params.discard(1166)
+    await rig.station.async_update()
+    rig.fake.cloud_only_params.add(1166)  # the write's own read lacks it again
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 9)]
+
+
+async def test_an_earlier_report_does_not_settle_it(build: Build) -> None:
+    """Reported off, then on in the list, then lost: on is the last that was known."""
+    rig = await build(dump={1166: "0"})
+    await rig.set(notification=True)
+    rig.fake.cloud_only_params.add(1166)
+    rig.cloud.set_station_params(CAM_SN, {1166: "30"}, update_time=time.time() + 60)
+    await rig.client.async_refresh_cloud_state()
+    _delist(rig, 1166)
+    with pytest.raises(UnsupportedError, match="param 1166"):
+        await rig.set(record=False)
+    assert len(rig.fake.mode_tables_received) == 1
+
+
+async def test_a_reported_mode_does_not_ask_the_list(build: Build) -> None:
+    rig = await build({1239: "9", 1166: "30"}, dump={1225: "5"})
+    _delist(rig, 1166)
+    await rig.client.async_refresh_cloud_state()
+    await rig.set(notification=True)
+    assert rig.fake.mode_tables_received == [_entry(1, 13)]
 
 
 # ── a stale revision ─────────────────────────────────────────────────────────

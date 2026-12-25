@@ -9,6 +9,7 @@ import contextlib
 import ipaddress
 import itertools
 import logging
+import math
 import re
 import time
 from collections import Counter
@@ -1230,11 +1231,15 @@ class _CloudValue:
     seen_at: float
     """When this library first saw the value as it stands (its own clock)."""
 
-    def newer_than(self, written_at: float) -> bool:
+    def newer_than(self, written_at: float, *, whole_second: bool = False) -> bool:
         """Whether this value supersedes one this library wrote at ``written_at``: it
-        changed on a refresh after the write, and the cloud does not date it before."""
+        changed on a refresh after the write, and the cloud does not date it before.
+        ``whole_second`` takes the cloud's dates as the whole seconds they are: a value dated
+        in the second of the write counts as newer, since :attr:`seen_at` already rules out
+        one that was listed before the write."""
+        dated_from = math.floor(written_at) if whole_second else written_at
         return self.seen_at > written_at and (
-            self.updated_at is None or self.updated_at >= written_at
+            self.updated_at is None or self.updated_at >= dated_from
         )
 
 
@@ -1318,6 +1323,9 @@ class Station:
         self._cloud: dict[int, _CloudValue] = {}
         """The cloud list's copy of the station's own parameters (a station reached on
         demand files them in its session instead)."""
+        self._listed_params: dict[int, _CloudValue] = {}
+        """The same on every station, also one reached on demand: when this library first saw
+        each value of the newest list."""
         self._cloud_time_zone: _CloudValue | None = None
         """The station entry's ``time_zone``."""
         self._lens_reads: dict[int, int] = {}
@@ -2297,11 +2305,17 @@ class Station:
             self._settings_memo.clear()
         refirmed = device.firmware_versions != old.firmware_versions
         now = time.time()
-        params = {} if self.connects_on_demand else {p.param_id: p for p in device.cloud_params}
-        cloud = {
-            pid: _cloud_value(self._cloud.get(pid), p.value, p.updated_at, now)
-            for pid, p in params.items()
+        before = self._listed_params
+        listed = self._listed_params = {
+            p.param_id: _cloud_value(before.get(p.param_id), p.value, p.updated_at, now)
+            for p in device.cloud_params
         }
+        self._configuration.note_listed_params(
+            {pid: v.value for pid, v in before.items()},
+            {pid: v.value for pid, v in listed.items()},
+            now,
+        )
+        cloud = {} if self.connects_on_demand else listed
         news = sum(1 for pid, v in cloud.items() if self._cloud.get(pid) != v)
         news += len(self._cloud.keys() - cloud.keys())
         zone = device.time_zone
@@ -2310,8 +2324,16 @@ class Station:
         self._cloud, self._cloud_time_zone = cloud, time_zone
         if self.connects_on_demand:
             dev_type = device.device_type if self.is_standalone else STATION_CHANNEL
+            written = {pid for pid in listed if self._wrote_mode_param(pid)}
+            replaced = {pid for pid in written if self._replaces_held(pid, listed[pid])}
             news += self.session.ingest_cloud_params(
-                dev_type, ((p.param_id, p.value, p.updated_at) for p in device.cloud_params)
+                dev_type,
+                (
+                    (p.param_id, p.value, p.updated_at)
+                    for p in device.cloud_params
+                    if p.param_id not in written - replaced
+                ),
+                replace=replaced,
             )
         self._on_dump_complete()
         news += self._apply_paired_motion_reports(now)
@@ -2555,7 +2577,7 @@ class Station:
             if (
                 origin is ParamOrigin.LOCAL_WRITE
                 and pid in cloud
-                and cloud[pid].newer_than(self.session.param_time(key) or 0.0)
+                and self._replaces_held(pid, cloud[pid])
             ):
                 continue
             values[pid] = value
@@ -2572,9 +2594,22 @@ class Station:
         if held is None or self.session.param_origins.get(key) is ParamOrigin.CLOUD:
             return listed
         cloud = self._cloud.get(pid)
-        if cloud is not None and cloud.newer_than(self.session.param_time(key) or 0.0):
+        if cloud is not None and self._replaces_held(pid, cloud):
             return cloud.value
         return held
+
+    def _wrote_mode_param(self, pid: int) -> bool:
+        """Whether the held value of the station's own ``pid`` is a per-mode parameter this
+        library wrote, dated from the send."""
+        origin = self.session.param_origins.get((STATION_CHANNEL, pid))
+        return origin is ParamOrigin.LOCAL_WRITE and pid in MODE_TABLE_PARAMS
+
+    def _replaces_held(self, pid: int, cloud: _CloudValue) -> bool:
+        """Whether ``cloud`` is newer than the held value of the station's own ``pid``."""
+        return cloud.newer_than(
+            self.session.param_time((STATION_CHANNEL, pid)) or 0.0,
+            whole_second=self._wrote_mode_param(pid),
+        )
 
     def _unreported_mode_params(
         self, product_code: str | None, sources: Mapping[int, ValueSource]
