@@ -1,0 +1,439 @@
+"""The live view of a camera behind a station the eufy app reaches only over WebRTC.
+
+:class:`StationLiveOpener` places a camera's live call on the login of the station's own
+session (:class:`~.session.RtcSession`), beside its data call: one signaling client carries
+both, as in the eufy app, and there is no second login. A live command of route 0 goes on the
+session's data link (:meth:`~.link.RtcLink.request`).
+
+A station carries one live call at a time (:class:`LiveSlot`). What ends one call and what
+ends both, as in the eufy app:
+
+- a 480 to either CALL ends both; the client logs in again and the session places its data
+  call anew (:meth:`~.session.RtcSession.call_refused`);
+- a server move of the live CALL whose login fails or takes longer than
+  :data:`~.failover.RELOGIN_WAIT` ends both, and the session signs in on a new socket
+  (:meth:`~.session.RtcSession.login_lost`);
+- the end of the login (its socket failed, the session closed) ends the live call;
+- any other end of the live call leaves the data call up, and a data call that ends by itself
+  leaves the live call up.
+
+Declared (eufy app), not seen on hardware. See ``docs/protocol/rtc-signaling.md`` § Live view.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import random
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any, Final, NoReturn
+
+from .._logging import redact_serial
+from ..devices.rtc_routes import seals_commands
+from ..exceptions import (
+    CallRefusedError,
+    CommunicationError,
+    LiveCallBusyError,
+    SignalingError,
+)
+from ..p2p.session import CommandIdentity
+from ._tasks import cancel_and_reap, cancel_reaped, log_failure
+from .client import Call, SignalingClient
+from .codec import CallKind, ResponseCode
+from .config import RtcConfig
+from .crypto import RtcSignalingCrypto
+from .failover import RELOGIN_WAIT, CallFailover
+from .ice import IceAgent, IceTransport, require_aioice
+from .link import RtcLink
+from .live_call import (
+    ENCRYPTING_STATIONS,
+    MAX_MSG_ID,
+    LiveCommand,
+    next_stream_number,
+    start_live,
+)
+from .live_media import ReceiverStats
+from .live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
+from .media_call import MediaCall, open_media_call
+from .sdp import CONTENT_IV_LEN, CONTENT_KEY_LEN, SdpInfo
+
+_LOGGER = logging.getLogger(__name__)
+
+BUSY_TEXT: Final = (
+    "the station carries one live view at a time and one is open; close it, then ask again"
+)
+
+
+CLOSED_TEXT: Final = "the RTC live opener closed while the live view opened"
+
+
+def seals_frames(station_sn: str, firmware: str | None) -> bool:
+    """Whether the frames of a live call through ``station_sn`` at ``firmware`` carry the
+    in-frame encryption: on :data:`~.live_call.ENCRYPTING_STATIONS` always, elsewhere where
+    the station seals commands (declared, eufy app: the two bounds are the same)."""
+    return station_sn[:5] in ENCRYPTING_STATIONS or seals_commands(station_sn, firmware)
+
+
+@dataclass(eq=False)
+class LiveHold:
+    """One holder of a :class:`LiveSlot`, from before its open to the end of its call."""
+
+    slot: LiveSlot
+    channel: int
+    image: bool
+    """Whether a live image holds it for its own call; else a live view."""
+    stream: RtcLiveStream | None = None
+
+    @property
+    def ending(self) -> bool:
+        """Whether the holder's stream was closed and its call is being stopped."""
+        return self.stream is not None and self.stream.closed
+
+    def release(self) -> None:
+        """Free the slot, once."""
+        if self.slot.holder is self:
+            self.slot.holder = None
+            self.slot.freed()
+
+
+@dataclass(eq=False)
+class LiveSlot:
+    """The one live call a station carries at a time."""
+
+    holder: LiveHold | None = None
+    _waiters: list[asyncio.Future[None]] = field(default_factory=list, init=False)
+
+    def take(self, channel: int, *, image: bool) -> LiveHold:
+        """Hold the slot for the camera on ``channel``; raises
+        :class:`~..exceptions.LiveCallBusyError` while it is held."""
+        if self.holder is not None:
+            self.refuse()
+        self.holder = LiveHold(self, channel, image)
+        return self.holder
+
+    @property
+    def viewing(self) -> bool:
+        """Whether a live view holds the slot and is not being closed."""
+        return self.holder is not None and not (self.holder.image or self.holder.ending)
+
+    def refuse(self) -> NoReturn:
+        """Raise :class:`~..exceptions.LiveCallBusyError`."""
+        raise LiveCallBusyError(BUSY_TEXT)
+
+    async def wait_freed(self) -> None:
+        """Wait until the holder of now frees the slot (at once when nobody holds it). The
+        waiters go on in the order they came."""
+        if self.holder is None:
+            return
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            await waiter
+        finally:
+            with contextlib.suppress(ValueError):
+                self._waiters.remove(waiter)
+
+    def freed(self) -> None:
+        """Wake every waiter, the longest waiting one first."""
+        waiters, self._waiters = self._waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+
+@dataclass(eq=False)
+class _SharedClient:
+    """The session's signaling client as a live call uses it: a login of its server move that
+    fails is reported to the session, whose login it was."""
+
+    client: SignalingClient
+    login_lost: Callable[[SignalingClient, Exception], None]
+
+    @property
+    def discovered(self) -> tuple[str, ...]:
+        return self.client.discovered
+
+    @discovered.setter
+    def discovered(self, servers: tuple[str, ...]) -> None:
+        self.client.discovered = servers
+
+    @property
+    def server(self) -> str:
+        return self.client.server
+
+    async def call(
+        self, kind: CallKind, *, channel: int = 0, sdp_info: SdpInfo | None = None
+    ) -> Call:
+        return await self.client.call(kind, channel=channel, sdp_info=sdp_info)
+
+    def hangup(self, call: Call) -> None:
+        self.client.hangup(call)
+
+    async def discover(self) -> str:
+        return await self.client.discover()
+
+    async def switch_server(self, address: str) -> None:
+        """Log in at ``address`` within :data:`~.failover.RELOGIN_WAIT`."""
+        try:
+            async with asyncio.timeout(RELOGIN_WAIT):
+                await self.client.switch_server(address)
+        except BaseException as exc:
+            if not self.client.logged_in:
+                lost = exc if isinstance(exc, Exception) else None
+                self.login_lost(
+                    self.client, lost or CommunicationError("RTC login ended with its live open")
+                )
+            raise
+
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> int:
+        return self.client.send_info(call, payload)
+
+    def report_connected(self, call: Call) -> None:
+        self.client.report_connected(call)
+
+
+@dataclass(eq=False)
+class _Live:
+    """The station's live call once it is connected."""
+
+    client: SignalingClient
+    call: MediaCall
+    hold: LiveHold
+    stream: RtcLiveStream | None = None
+
+    def end(self) -> None:
+        """Hang the call up and free the slot, at once and any number of times; the
+        connection is closed by the stream."""
+        with contextlib.suppress(SignalingError, OSError):
+            self.client.hangup(self.call.call)
+        self.hold.release()
+
+
+class StationLiveOpener:
+    """Live calls to the cameras behind one WebRTC-only station, on its session's login.
+
+    ``link`` is the station session's link, ``identity`` loads who the station's commands
+    name. ``ice_factory``, ``crypto``, ``rng`` and ``heartbeat_interval`` exist for tests.
+    The link must be up when a live view opens; the caller connects it.
+    """
+
+    def __init__(
+        self,
+        config: RtcConfig,
+        link: RtcLink,
+        identity: Callable[[], Awaitable[CommandIdentity]],
+        *,
+        ice_factory: Callable[[], IceAgent] | None = None,
+        crypto: RtcSignalingCrypto | None = None,
+        rng: random.Random | None = None,
+        heartbeat_interval: float | None = None,
+    ) -> None:
+        self._link = link
+        self._identity = identity
+        self._ice_factory = ice_factory
+        self._rng = rng or random.SystemRandom()
+        self._crypto = crypto or RtcSignalingCrypto(self._rng)
+        self._heartbeat = heartbeat_interval
+        self.slot = LiveSlot()
+        self._log_name = redact_serial(config.station_sn)
+        self._msg_id = 0
+        self._stream_number: tuple[SignalingClient | None, int] = (None, 0)
+        self._opening: asyncio.Task[RtcLiveStream] | None = None
+        self._live: _Live | None = None
+        self._ended: Exception | None = None
+        """What ended the open under way, when the login did."""
+        self._closing: set[asyncio.Task[None]] = set()
+        self._closed = False
+        self._last_call: tuple[int, ReceiverStats] | None = None
+        link.rtc.on_calls_end = self.end_calls
+
+    def last_call_stats(self) -> dict[str, Any] | None:
+        """As :meth:`~.live_call.RtcLiveOpener.last_call_stats`."""
+        if self._last_call is None:
+            return None
+        channel, received = self._last_call
+        return {"channel": channel, **received.as_dict()}
+
+    async def account_id(self) -> str:
+        """The station owner's account id the open and stop name."""
+        return (await self._identity()).account_id
+
+    def next_msg_id(self) -> int:
+        """The next message id of a live open (1 to :data:`~.live_call.MAX_MSG_ID`, then 1)."""
+        self._msg_id = self._msg_id + 1 if self._msg_id < MAX_MSG_ID else 1
+        return self._msg_id
+
+    async def open(
+        self,
+        *,
+        channel: int,
+        open_command: Callable[[int], LiveCommand],
+        stop_command: LiveCommand,
+        encrypted: bool,
+        sealed: bool = True,
+        first_frame_timeout: float = FIRST_FRAME_TIMEOUT,
+        hold: LiveHold,
+    ) -> RtcLiveStream:
+        """Open the live view of the camera on ``channel`` under ``hold``, the slot taken for
+        it; the arguments are those of :meth:`~.live_call.RtcLiveOpener.open`. The hold is
+        released when the call ends; the caller releases it when this raises. Raises
+        :class:`~..exceptions.StationUnreachableError` while the station's link is down, what
+        :func:`~.media_call.open_media_call` and :func:`~.live_call.start_live` raise,
+        :class:`~..exceptions.MissingDependencyError` without the ``rtc`` extra, and
+        :class:`~..exceptions.CommunicationError` when the login ends meanwhile or once
+        :meth:`close` ran."""
+        if self._ice_factory is None:
+            require_aioice()
+        if self._closed:
+            raise CommunicationError("the RTC live opener is closed")
+        self._ended = None
+        self._opening = task = asyncio.get_running_loop().create_task(
+            self._open(
+                channel,
+                open_command=open_command,
+                stop_command=stop_command,
+                encrypted=encrypted,
+                sealed=sealed,
+                first_frame_timeout=first_frame_timeout,
+                hold=hold,
+            )
+        )
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            await cancel_and_reap([task], _LOGGER, self._opening_what)
+            await self._discard(task)
+            raise
+        finally:
+            self._opening = None
+        if (ended := self._ended_by()) is not None or task.cancelled():
+            await self._discard(task)
+            raise ended or CommunicationError(CLOSED_TEXT)
+        return task.result()
+
+    def _ended_by(self) -> Exception | None:
+        """What ended the open under way: the login's end, or :meth:`close`."""
+        return CommunicationError(CLOSED_TEXT) if self._closed else self._ended
+
+    @property
+    def _opening_what(self) -> str:
+        return f"{self._log_name}: opening the RTC live view"
+
+    @staticmethod
+    async def _discard(task: asyncio.Task[RtcLiveStream]) -> None:
+        """Close the stream of an open that completed although it was ended."""
+        if not task.cancelled() and task.exception() is None:
+            await task.result().aclose()
+
+    async def _open(
+        self,
+        channel: int,
+        *,
+        open_command: Callable[[int], LiveCommand],
+        stop_command: LiveCommand,
+        encrypted: bool,
+        sealed: bool,
+        first_frame_timeout: float,
+        hold: LiveHold,
+    ) -> RtcLiveStream:
+        client, failover = self._link.rtc.shared_login()
+        command = open_command(self.next_msg_id())
+        try:
+            call = await self._place(client, failover, channel, encrypted)
+        except CallRefusedError as exc:
+            if exc.code == ResponseCode.UNAVAILABLE:
+                self._link.rtc.call_refused(client, exc)
+            raise
+        live = self._live = _Live(client, call, hold)
+
+        def on_stream(stream: RtcLiveStream) -> None:
+            live.stream = hold.stream = stream
+            self._last_call = (channel, stream.receive_stats)
+            stream.on_connection_end(live.end)
+
+        async def data_link() -> RtcLink:
+            return self._link
+
+        return await start_live(
+            call,
+            channel=channel,
+            open_command=command,
+            stop_command=stop_command,
+            first_frame_timeout=first_frame_timeout,
+            heartbeat_interval=self._heartbeat,
+            on_closed=live.end,
+            skip_stop=lambda: self._closed or (live.stream is not None and live.stream.aborted),
+            data_call=data_link,
+            data_call_up=lambda: self._link if self._link.connected else None,
+            number=lambda command: self._number(command, client),
+            sealed=sealed,
+            on_stream=on_stream,
+        )
+
+    async def _place(
+        self, client: SignalingClient, failover: CallFailover, channel: int, encrypted: bool
+    ) -> MediaCall:
+        """The live CALL through the session's servers, with the shorter window of a call a
+        user waits for."""
+        servers = failover.servers
+        servers.user_waits = True
+        try:
+            return await open_media_call(
+                _SharedClient(client, self._link.rtc.login_lost),
+                failover,
+                channel=channel,
+                ice=self._ice_factory() if self._ice_factory else IceTransport(),
+                content_key=self._crypto.new_media_secret(CONTENT_KEY_LEN),
+                content_iv=self._crypto.new_media_secret(CONTENT_IV_LEN),
+                encrypted=encrypted,
+                rng=self._rng,
+            )
+        finally:
+            servers.user_waits = False
+
+    def _number(self, command: LiveCommand, client: SignalingClient) -> LiveCommand:
+        """``command`` with ``client``'s next stream number, when it is numbered."""
+        if not command.numbered:
+            return command
+        owner, previous = self._stream_number
+        number = next_stream_number(previous if owner is client else 0)
+        self._stream_number = (client, number)
+        return replace(command, flag=number)
+
+    def end_calls(self, cause: Exception) -> None:
+        """End the open under way and the live call with ``cause``, without the live stop:
+        the call is hung up at once, its connection closes in a task."""
+        if self._opening is not None:
+            self._ended = cause
+            cancel_reaped(self._opening, _LOGGER, self._opening_what)
+        live, self._live = self._live, None
+        if live is None:
+            return
+        live.end()
+        if live.stream is not None:
+            error = (
+                cause if isinstance(cause, CommunicationError) else CommunicationError(str(cause))
+            )
+            task = asyncio.get_running_loop().create_task(live.stream.abort(error))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+            task.add_done_callback(log_failure(_LOGGER, "closing the RTC live call"))
+
+    async def close(self) -> None:
+        """End the open under way and the live call, no live stop, and wait for their
+        connections to close (idempotent). The login stays the session's."""
+        self._closed = True
+        if self._opening is not None:
+            await cancel_and_reap([self._opening], _LOGGER, self._opening_what)
+        live, self._live = self._live, None
+        if live is not None:
+            live.end()
+            if live.stream is not None:
+                await live.stream.aclose()
+        if self._closing:
+            await asyncio.wait(self._closing)
+
+
+__all__ = ["LiveHold", "LiveSlot", "StationLiveOpener", "seals_frames"]

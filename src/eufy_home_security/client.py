@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     from .mqtt.locks import MqttLocks
     from .push.fcm import PushListener
     from .rtc.live_call import RtcLiveOpener
+    from .rtc.station_live import StationLiveOpener
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1184,7 +1185,7 @@ class EufySecurity:
                 lock_cloud=self.cloud,
                 # listed_devices is replaced on each discovery: read it at call time
                 account_devices=lambda: self.listed_devices.values(),  # noqa: PLW0108
-                rtc_live=self._rtc_live_opener(device),
+                rtc_live=self._rtc_live_opener(device, session),
                 online_reading=partial(self.device_online, serial)
                 if serial in on_demand_stations and is_graded_lock(device)
                 else None,
@@ -1289,15 +1290,29 @@ class EufySecurity:
             return "rtc_unavailable"
         return None
 
-    def _rtc_live_opener(self, device: CloudDevice) -> RtcLiveOpener | None:
-        """The WebRTC live-call opener of a P2P station (``device``), for the devices the
+    def _rtc_live_opener(
+        self, device: CloudDevice, session: StationSession
+    ) -> RtcLiveOpener | StationLiveOpener | None:
+        """The WebRTC live-call opener of a station (``device``), for the devices the
         eufy app streams over WebRTC behind it: with ``rtc`` True, the ``rtc`` extra and
-        the station's WebRTC inputs; else None. Opens nothing until a live open asks."""
-        if app_webrtc_only(route_device(device)) or not self._rtc or not _rtc_extra_installed():
+        the station's WebRTC inputs; else None. A station reached only over WebRTC places
+        the calls on the login of its own ``session``, a P2P station on one of their own.
+        Opens nothing until a live open asks."""
+        if not self._rtc or not _rtc_extra_installed():
             return None
         config = self._rtc_config(device)
         if config is None:
             return None
+        if app_webrtc_only(route_device(device)):
+            from .rtc.link import RtcLink  # noqa: PLC0415 - the rtc package, for RTC stations only
+            from .rtc.station_live import StationLiveOpener  # noqa: PLC0415 - as above
+
+            if not isinstance(session.link, RtcLink):
+                return None
+            options = self._rtc_options_of("ice_factory", "heartbeat_interval")
+            return StationLiveOpener(
+                config, session.link, self._identity_provider(device.device_sn), **options
+            )
         from .rtc.live_call import RtcLiveOpener  # noqa: PLC0415 - the rtc package, on use
 
         options = self._rtc_options_of(*_RTC_LINK_OPTIONS, "heartbeat_interval")

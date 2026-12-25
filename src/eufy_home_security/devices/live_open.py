@@ -102,7 +102,7 @@ class LiveRoute(StrEnum):
     P2P = "p2p"
     """On the station's own session (its P2P link)."""
     RTC_CALL = "rtc_call"
-    """On a WebRTC live call to the camera, beside the station's P2P link."""
+    """On a WebRTC live call to the camera, beside the station's own link."""
     NONE = "none"
     """No live stream: the library sends the device no live open there."""
 

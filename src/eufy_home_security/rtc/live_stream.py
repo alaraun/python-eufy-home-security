@@ -175,6 +175,11 @@ class RtcLiveStream:
         then skips the live stop)."""
         return self._aborted
 
+    def on_connection_end(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` once the call's connection is no longer read: it was lost, the
+        station hung up, or the stream was closed."""
+        self._pump.add_done_callback(lambda _task: callback())
+
     @property
     def end_frame(self) -> bool:
         """Always False: a live call sends no end frame."""

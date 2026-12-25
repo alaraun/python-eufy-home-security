@@ -125,7 +125,7 @@ class ServerPool:
     ``user_waits``: whether a user action waits for every CALL (:attr:`call_window`)."""
 
     def __init__(self, *, user_waits: bool = False) -> None:
-        self._user_waits = user_waits
+        self.user_waits = user_waits
         self._servers: dict[str, _Server] = {}
         self._tried: set[str] = set()
         self._failed: set[str] = set()
@@ -235,7 +235,7 @@ class ServerPool:
     def call_window(self) -> float:
         """How long a CALL waits for the device's 200: :data:`USER_CALL_WINDOW` when a user
         action waits for it, else :data:`CALL_WINDOW`."""
-        return USER_CALL_WINDOW if self._user_waits else CALL_WINDOW
+        return USER_CALL_WINDOW if self.user_waits else CALL_WINDOW
 
     def noreply_wait(self) -> float:
         """How long a CALL waits for its 100 before :meth:`no_trying` applies."""
