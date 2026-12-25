@@ -403,7 +403,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         self._pipes: list[PipeIce] = []
         self._calls: list[tuple[CallBody, Header, tuple[str, int]]] = []
         self._trickled: set[tuple[int, tuple[str, int]]] = set()
-        """The CALLs the station sends its candidate for, by request id."""
+        """The CALLs the station sends its candidate for, by :attr:`Received.key`."""
         self._message_to: set[tuple[str, int]] = set()
         self._call_sub_ids: dict[str, int] = {}
         self._counter = 0

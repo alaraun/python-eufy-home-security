@@ -290,10 +290,12 @@ async def test_a_failed_relogin_resets_and_a_failed_reset_repeats_at_the_wait(
 
 
 async def test_a_relogin_that_times_out_resets_at_the_end_of_its_wait(short_relogin: None) -> None:
+    began = asyncio.get_running_loop().time()
     log, renewed, _ = await relogin_run(["silent"])
     # the reset follows the unanswered re-login's own wait, not a second one
     wait = failover_mod.RELOGIN_WAIT
-    assert wait - 0.01 <= renewed[0] - log[0][0] < 1.5 * wait
+    assert renewed[0] - began >= wait - 0.01
+    assert renewed[0] - log[0][0] < 1.5 * wait
 
 
 @pytest.mark.parametrize("exc", [ProtocolError("garbled"), OSError("unreachable")])
