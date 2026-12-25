@@ -229,6 +229,7 @@ three 6 s discovery attempts. A test that meets such a wait on purpose shortens 
 | preset turn, pan/tilt step settle | `station.PRESET_SETTLE_SECONDS`, `PTZ_SETTLE_SECONDS` | 0.05 s each |
 | default-preset write result | `station.DEFAULT_PRESET_RESULT_WAIT` | 0.1 s |
 | full-resolution live image, live open (1700) | `station.FULL_RESOLUTION_TIMEOUT`, `devices.recipes.LIVE_OPEN_TIMEOUT` | 1 s, 2 s |
+| live open on a WebRTC live call: all, before the second send | `rtc.media_command.OPEN_TIMEOUT`, `ANSWER_WINDOW` + `RESEND_PAUSE` | 2 s, 1.1 s |
 | LAN search (`async_probe_lan`, `async_station_choices`) | `p2p.pppp.LAN_DISCOVERY_TIMEOUT` | 0.5 s |
 | rendezvous probe of `async_station_choices`: per station, all | `client.RENDEZVOUS_PROBE_TIMEOUT`, `RENDEZVOUS_PROBE_BUDGET` | 0.5 s, 2 s |
 

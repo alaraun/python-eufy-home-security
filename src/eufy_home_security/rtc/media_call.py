@@ -1,19 +1,19 @@
 """A live call: the kind-6 CALL that carries a camera's live media.
 
 :func:`open_media_call` places the private media CALL on a logged-in signaling client
-(channel = the camera's channel), reads the device's answer (the ICE credentials of its
-``sdp_info``), runs ICE as the controlled side with the candidates
-exchanged as INFO ``{"candidate": ...}`` (the client's relay candidate only when no direct
-path answers, :mod:`.ice`), and returns a :class:`MediaCall` whose
+(channel 0, :data:`CALL_CHANNEL`: only the live open names the camera), reads the device's
+answer (the ICE credentials of its ``sdp_info``), runs ICE as the controlled side with the
+candidates exchanged as INFO ``{"candidate": ...}`` (each of the client's sent again until
+the station acknowledges it, :class:`MediaCandidates`; its relay candidate only when no
+direct path answers, :mod:`.ice`), and returns a :class:`MediaCall` whose
 :meth:`MediaCall.stream` is the live view (:class:`~.live_stream.RtcLiveStream`): plain RTP,
 the in-frame layer under the call's key and IV, the client's own unless the answer replaces
 them (:attr:`~.session.CallAnswer.call_key`, :attr:`~.session.CallAnswer.call_iv`; a device
 INFO changes neither) when the station encrypts, each frame's trailer checked and taken off
 because the client's own ``sdp_info`` asks for it (:attr:`~.sdp.SdpInfo.frame_trailer`; the
-answer's flag is not read). Closing the stream runs the caller's stop and
-hangs the call up. A failure before the call is up hangs it up and closes the connection.
-Declared (eufy app); users report a picture behind a HomeBase 3
-(``docs/reference/hardware-verification.md``).
+answer's flag is not read). Closing the stream runs the caller's stop and hangs the call up.
+A failure before the call is up hangs it up and closes the connection. Declared (eufy app);
+users report a picture behind a HomeBase 3 (``docs/reference/hardware-verification.md``).
 """
 
 from __future__ import annotations
@@ -33,28 +33,38 @@ from ..exceptions import (
     SignalingError,
 )
 from ._tasks import cancel_and_wait
-from .client import ANSWER_TIMEOUT, Call
-from .codec import CallKind
+from .client import ANSWER_TIMEOUT, Call, CallEvent
+from .codec import CallKind, Header, ResponseCode
 from .failover import CallFailover, FailoverSignaling
 from .frame_crypto import MediaCipher
 from .ice import IceAgent, hold_relay
 from .live_media import RtcMediaReceiver
 from .live_stream import FIRST_FRAME_TIMEOUT, IDLE_TIMEOUT, RtcLiveStream
 from .media import TurnServer
+from .media_feedback import MediaFeedback
 from .sdp import SdpInfo
-from .session import ICE_TIMEOUT, MAX_DEVICE_CANDIDATES, CallAnswer, log_answer, note_info_fields
+from .session import (
+    ICE_TIMEOUT,
+    MAX_DEVICE_CANDIDATES,
+    CallAnswer,
+    FileCandidates,
+    InfoSignaling,
+    log_answer,
+    note_info_fields,
+)
 from .signaling import CallEventKind
 
 _LOGGER = logging.getLogger(__name__)
 
+CALL_CHANNEL: Final = 0
+"""The channel a live CALL names, in the call and in its ``account`` hash, whatever camera it is
+for (the eufy app's, for every kind of call)."""
 MEDIA_CANDIDATE: Final = "candidate"
 """The INFO key of a candidate on a media call (both directions)."""
 
 
-class MediaSignaling(FailoverSignaling, Protocol):
+class MediaSignaling(FailoverSignaling, InfoSignaling, Protocol):
     """What a live call needs of the signaling client (:class:`~.client.SignalingClient`)."""
-
-    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None: ...
 
 
 @dataclass(eq=False)
@@ -108,6 +118,7 @@ class MediaCall:
             idle_timeout=idle_timeout,
             log_name=self.log_name,
             channel=self.channel,
+            feedback=MediaFeedback(self.ice.send, receiver),
         )
 
     async def close(self) -> None:
@@ -135,27 +146,78 @@ def media_cipher(answer: CallAnswer, *, encrypted: bool) -> MediaCipher | None:
         raise ProtocolError(f"the call's media key does not fit: {err}") from err
 
 
-async def _relay(signaling: MediaSignaling, call: Call, ice: IceAgent, log_name: str) -> None:
-    """Feed the device's candidates to ICE (an INFO's answer fields are only noted:
-    :func:`~.session.note_info_fields`); the station's hang-up or error code closes the
-    connection. A call that ends locally leaves it as it is: the media needs no signaling."""
-    seen = 0
-    fields: set[str] = set()
-    while (event := await call.next_event()) is not None:
-        if event.kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
-            await ice.close()
+MEDIA_CANDIDATE_RESENDS: Final = 18
+"""Re-sends of a live call's candidate at most: those of :func:`media_candidate_delay` that fit
+in the 17 full seconds the eufy app repeats one for."""
+
+
+def media_candidate_delay(count: int) -> float:
+    """The wait before the ``count``-th re-send of an unacknowledged candidate of a live call,
+    in seconds: 0.5, then 0.05 longer each time (the eufy app's)."""
+    return (450 + 50 * count) / 1000
+
+
+@dataclass(eq=False)
+class MediaCandidates(FileCandidates):
+    """The candidate exchange of a live call: as a data call's, with the live call's INFO
+    ``{"candidate": <line>}``, acknowledged by the station's 200 to it (which repeats the
+    INFO's packet counter; a HomeBase 3's carries no candidate), and its own re-send times
+    (:func:`media_candidate_delay`). The device's candidates get no acknowledgement but the
+    200 of their INFO; at most :data:`~.session.MAX_DEVICE_CANDIDATES` are taken."""
+
+    _sent: dict[int, int] = field(default_factory=dict, init=False)
+    """The own candidate each INFO carried, by the INFO's packet counter."""
+
+    @property
+    def max_resends(self) -> int:
+        return MEDIA_CANDIDATE_RESENDS
+
+    def resend_delay(self, count: int) -> float:
+        return media_candidate_delay(count)
+
+    def send(self, signaling: InfoSignaling, call: Call) -> None:
+        for index, line in enumerate(self.lines):
+            if index not in self.acked:
+                self._sent[signaling.send_info(call, {MEDIA_CANDIDATE: line})] = index
+
+    def take_response(self, header: Header, payload: Mapping[str, Any]) -> None:
+        if header.code == ResponseCode.OK and (index := self._sent.get(header.counter)) is not None:
+            self.acked.add(index)
+
+    def take(
+        self,
+        signaling: InfoSignaling,
+        call: Call,
+        ice: IceAgent,
+        payload: Mapping[str, Any],
+        log_name: str,
+    ) -> None:
+        note_info_fields(self.info_fields, payload, log_name=log_name, call="live call")
+        line = payload.get(MEDIA_CANDIDATE)
+        if not isinstance(line, str) or not line or len(self.seen) >= MAX_DEVICE_CANDIDATES:
             return
-        if event.kind is not CallEventKind.INFO or event.header.is_response:
-            continue  # a response repeats the client's own INFO
-        note_info_fields(fields, event.payload, log_name=log_name, call="live call")
-        line = event.payload.get(MEDIA_CANDIDATE)
-        if not isinstance(line, str) or not line or seen >= MAX_DEVICE_CANDIDATES:
-            continue
-        seen += 1
+        self.seen.add(len(self.seen))
         try:
             ice.add_remote_candidate(line)
         except ProtocolError as err:
             _LOGGER.debug("RTC media candidate ignored: %s", err)
+
+    async def other(self, event: CallEvent, ice: IceAgent) -> None:
+        """The station's hang-up or error code closes the connection."""
+        if event.kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
+            await ice.close()
+
+    async def relay(
+        self, signaling: InfoSignaling, call: Call, ice: IceAgent, log_name: str
+    ) -> None:
+        """Run the exchange until the call ends. One that ends locally leaves the connection
+        as it is: the media needs no signaling."""
+        await super().relay(signaling, call, ice, log_name)
+        while (event := await call.next_event()) is not None:  # queued before the end
+            if event.kind is not CallEventKind.INFO:
+                await self.other(event, ice)
+            elif not event.header.is_response:
+                self.take(signaling, call, ice, event.payload, log_name)
 
 
 async def open_media_call(
@@ -171,7 +233,8 @@ async def open_media_call(
     answer_timeout: float = ANSWER_TIMEOUT,
     ice_timeout: float = ICE_TIMEOUT,
 ) -> MediaCall:
-    """Place the live call for the camera on ``channel`` through ``failover`` (the
+    """Place a live call (its CALL names :data:`CALL_CHANNEL`; ``channel``, the camera's, is
+    the returned call's :attr:`MediaCall.channel`) through ``failover`` (the
     station's signaling servers, :meth:`~.failover.CallFailover.call`) and connect it.
 
     ``content_key``/``content_iv`` are the client's own call secrets (16 and 12 characters),
@@ -185,7 +248,10 @@ async def open_media_call(
     ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
     """
     info = SdpInfo.generate(
-        content_key=content_key, content_iv=content_iv, data_channel=False, rng=rng
+        content_key=content_key,
+        content_iv=content_iv,
+        data_channel=False,  # the eufy app sets it; a HomeBase 3 answers without
+        rng=rng,
     )
     deadline = asyncio.get_running_loop().time() + answer_timeout
     placed: list[Call] = []
@@ -194,7 +260,7 @@ async def open_media_call(
         call = await failover.call(
             signaling,
             CallKind.PRIV_MEDIA,
-            channel=channel,
+            channel=CALL_CHANNEL,
             sdp_info=info,
             deadline=deadline,
             on_call=placed.append,
@@ -203,16 +269,17 @@ async def open_media_call(
         log_answer(answer, log_name=failover.log_name, call="live call")
         cipher = media_cipher(answer, encrypted=encrypted)  # before ICE: the call's key
 
+        exchange = MediaCandidates()
+
         def send(lines: list[str]) -> None:
-            for line in lines:
-                signaling.send_info(call, {MEDIA_CANDIDATE: line})
+            exchange.offer(signaling, call, lines)
 
         hold_relay(ice, send)
         lines = await ice.gather(
             local_ufrag=info.ice_ufrag, local_pwd=info.ice_pwd, turn=TurnServer.from_json(call.turn)
         )
         relay = asyncio.get_running_loop().create_task(
-            _relay(signaling, call, ice, failover.log_name)
+            exchange.relay(signaling, call, ice, failover.log_name)
         )
         send(lines)
         try:

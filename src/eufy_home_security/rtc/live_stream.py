@@ -1,7 +1,8 @@
 """A live view over an RTC media call, with the surface of a P2P live stream.
 
 :class:`RtcLiveStream` reads one live call's ICE connection, hands RTCP packets to the
-call's command channel and the rest to an :class:`~.live_media.RtcMediaReceiver`, and is
+call's command channel and the rest to an :class:`~.live_media.RtcMediaReceiver`, sends the
+client's reports and keyframe requests (:class:`~.media_feedback.MediaFeedback`), and is
 iterated for :class:`~..p2p.media.MediaFrame` like
 :class:`~..p2p.session.media_stream.MediaStream`: video from the first keyframe on, closed
 with :meth:`aclose` (or ``async with``), which stops the call (the caller's ``stop``: the
@@ -32,10 +33,11 @@ from typing import Final
 
 from ..exceptions import CommunicationError, DeviceTimeoutError, EufySecurityError, ProtocolError
 from ..p2p.media import MediaFrame
-from ._tasks import cancel_and_wait
+from ._tasks import cancel_and_reap, cancel_and_wait
 from .ice import IceAgent
 from .live_media import ReceiverStats, RtcMediaReceiver
 from .media import is_rtcp
+from .media_feedback import MediaFeedback
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -120,9 +122,12 @@ class RtcLiveStream:
         queue_frames: int = QUEUE_FRAMES,
         log_name: str = "RTC",
         channel: int | None = None,
+        feedback: MediaFeedback | None = None,
     ) -> None:
-        """``log_name`` (the station) and ``channel`` (the camera's) name the call in the
-        receive counts logged when it ends."""
+        """``feedback`` sends the client's reports and keyframe requests on ``receiver``'s
+        video until the stream ends, fails or is closed. ``log_name`` (the station) and
+        ``channel`` (the camera's) name the call in the receive counts logged when it
+        ends."""
         self._ice = ice
         self._receiver = receiver
         self._stop = stop
@@ -147,7 +152,12 @@ class RtcLiveStream:
         self.dropped = 0
         """Video frames dropped because the reader fell behind."""
         self._taps: set[KeyframeTap] = set()
-        self._pump = asyncio.get_running_loop().create_task(self._read())
+        self._shown = asyncio.Event()
+        """Set at the first frame, or when the stream closed or failed."""
+        self._feedback = feedback
+        loop = asyncio.get_running_loop()
+        self._pump = loop.create_task(self._read())
+        self._reports = None if feedback is None else loop.create_task(feedback.run())
 
     @property
     def closed(self) -> bool:
@@ -189,15 +199,32 @@ class RtcLiveStream:
                 if not self._closed:
                     self._fail(CommunicationError("RTC media connection lost"))
                 return
-            if is_rtcp(datagram) and self._on_rtcp is not None:
-                self._on_rtcp(datagram)
-            for frame in self._receiver.feed(datagram):
+            frames = self._receiver.feed(datagram)
+            if is_rtcp(datagram):
+                if self._feedback is not None:
+                    self._feedback.rtcp(datagram)
+                if self._on_rtcp is not None:
+                    self._on_rtcp(datagram)
+            elif self._feedback is not None:
+                self._feedback.fed(frames=bool(frames))
+            for frame in frames:
                 self._queue(frame)
 
     def keyframes(self, timeout: float = FIRST_FRAME_TIMEOUT) -> KeyframeTap:
         """A tap on the video keyframes arriving from now on (use it as ``with``), each
         wait bounded by ``timeout``; see :class:`KeyframeTap`."""
         return KeyframeTap(self, timeout)
+
+    async def wait_shown(self) -> None:
+        """Wait for the stream's first frame (it stays queued for the reader). Raises
+        :class:`~..exceptions.CommunicationError` when the stream ends before it."""
+        await self._shown.wait()
+        if self._last_frame is None:
+            raise CommunicationError("the live call ended before its first picture")
+
+    def opened(self) -> None:
+        """The live open succeeded: the wait for the first frame starts now."""
+        self._opened_at = time.monotonic()
 
     def _queue(self, frame: MediaFrame) -> None:
         if self._closed:
@@ -215,13 +242,20 @@ class RtcLiveStream:
         self._skipping = False
         self._frames.append(frame)
         self._last_frame = time.monotonic()
+        self._shown.set()
         self._wake.set()
 
     def _fail(self, error: EufySecurityError) -> None:
         self._error = error
         self._closed = True
+        self._end_reports()
+        self._shown.set()
         self._wake.set()
         self._wake_taps()
+
+    def _end_reports(self) -> None:
+        if self._reports is not None:
+            self._reports.cancel()
 
     def _wake_taps(self) -> None:
         for tap in self._taps:
@@ -286,7 +320,9 @@ class RtcLiveStream:
         discarded. The stop runs while the connection is still read (its answer
         arrives there). A stop that fails is logged, not raised."""
         self._closed = True
+        self._end_reports()
         self._frames.clear()
+        self._shown.set()
         self._wake.set()
         self._wake_taps()
         if self._stopped:
@@ -298,6 +334,10 @@ class RtcLiveStream:
             _LOGGER.debug("RTC live stop failed: %s", err)
         finally:
             try:
+                if self._reports is not None:
+                    await cancel_and_reap(
+                        [self._reports], _LOGGER, f"{self._log_name}: the RTC reports task"
+                    )
                 await cancel_and_wait(self._pump)
             finally:
                 _LOGGER.info(

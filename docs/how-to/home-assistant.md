@@ -5016,7 +5016,9 @@ up included), None before one: `channel` (the camera's; a call that fails before
 the CALL or ICE step, leaves the record of the call before it, which may be another camera's),
 `media_packets`, `heartbeats` (the station's stream heartbeat, payload type 44, which is not media),
 `frames`, `sealed` (whether the client read the media as encrypted), `late`, `lost`,
-`order_restarts`, `audio` (counted, not delivered: a WebRTC live view has no sound),
+`order_restarts`, `sender_reports` (the station's), `reports_sent` and `keyframes_requested`
+(the client's RTCP reports, and those that asked the camera for a new keyframe), `audio`
+(counted, not delivered: a WebRTC live view has no sound),
 `audio_failed`, `audio_mismatched`, `fec`, `video_span_ms` (first to last video packet),
 `parameter_sets_opened`, `parameter_sets_short`, `parameter_sets_failed`, `keyframes_failed`,
 `bytes_after_tag` (of the first keyframe that did not open or was refused for its trailer: `"9"`,
@@ -5024,7 +5026,7 @@ the CALL or ICE step, leaves the record of the call before it, which may be anot
 `trailers_mismatched` (the bytes the station puts behind each frame), `trailer_channel` and
 `trailer_channel_seen` (the channel they must name and the last other one seen), `dropped` by reason
 (`short`, `version`, `extension`, `header`, `padding`) and `groups` by payload type and SSRC arrival
-order (`"pt99 ssrc#1"`: `packets`, `dropped`, `nal_headers`, `nal_types`, `min_size`, `max_size`):
+order (`"pt99 ssrc#2"`: `packets`, `dropped`, `nal_headers`, `nal_types`, `min_size`, `max_size`):
 channel numbers, counts and that one label only (from a station that sends no trailer,
 `trailer_channel_seen` is the last byte of a frame). For "the WebRTC live view decodes no keyframe",
 look there (the same counts are logged at INFO when each live view closes, with the station and the

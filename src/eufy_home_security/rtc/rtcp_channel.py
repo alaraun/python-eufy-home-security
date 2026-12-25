@@ -16,10 +16,10 @@ Frame, little-endian, 20-byte header + body::
     0x10  u32 checksum        (byte sum of bytes 0-15 and the body; not checked for 8/9)
     0x14  body
 
-A DATA frame is acknowledged with an ACK of its seq and delivered once; an
-unacknowledged DATA is sent again after 100, 200 and 500 ms, five times at most; an
-MTU request is answered with an MTU response; a heartbeat (seq 0) goes out every
-second. Bodies are plaintext here: the command itself is sealed by :mod:`.command`.
+A DATA frame is acknowledged with an ACK of its seq and delivered once; an unacknowledged
+DATA is sent again after 100, 200 and 500 ms, five times at most; an MTU request is answered
+with a 34-byte MTU response (:func:`mtu_response`); a heartbeat (seq 0) goes out at once and
+every second. Bodies are plaintext here: the command itself is sealed by :mod:`.command`.
 
 Declared (eufy app); a HomeBase 3 acknowledges the client's DATA and sends its replies
 as DATA (verified). See ``docs/protocol/rtc-signaling.md`` § Command channel.
@@ -46,7 +46,9 @@ _LOGGER = logging.getLogger(__name__)
 FRAME_MAGIC: Final = 0x12345678
 #: Length of the frame header before the body.
 FRAME_HEADER_LEN: Final = 20
-#: RTCP APP name and subtype of the command channel.
+#: RTCP APP name and subtype of the command channel, both ways: the name the eufy app takes
+#: from a station, and a HomeBase 3 acknowledges it. The app's own packets have another name
+#: (see the docs).
 APP_NAME: Final = b"AZWC"
 APP_SUBTYPE: Final = 0
 
@@ -66,6 +68,8 @@ MAX_TASKS: Final = 64
 _HEADER = struct.Struct("<IIBxxxI")  # magic, seq, type, 3 unused, body length
 #: The MTU frame types share every bit but the lowest (8 and 9).
 _MTU_MASK: Final = 0xFE
+#: The body length of an MTU response: that much of the probe's body, whatever its size.
+_MTU_RESPONSE_LEN: Final = 14
 
 
 class FrameType(IntEnum):
@@ -95,6 +99,14 @@ def encode_frame(frame_type: int, seq: int, body: bytes = b"") -> bytes:
     """One frame: the 20-byte header (checksum computed) and ``body``."""
     header16 = _HEADER.pack(FRAME_MAGIC, seq & 0xFFFFFFFF, frame_type & 0xFF, len(body))
     return header16 + struct.pack("<I", _checksum(header16, body)) + body
+
+
+def mtu_response(probe: Frame) -> bytes:
+    """The answer to an MTU request, 34 bytes whatever the probe's size: its seq, a zero
+    checksum and the first 14 bytes of its body (zero-filled when that is shorter)."""
+    header16 = _HEADER.pack(FRAME_MAGIC, probe.seq, FrameType.MTU_RESPONSE, _MTU_RESPONSE_LEN)
+    body = probe.body[:_MTU_RESPONSE_LEN].ljust(_MTU_RESPONSE_LEN, b"\0")
+    return header16 + bytes(4) + body
 
 
 def decode_frame(packet: bytes) -> Frame:
@@ -203,7 +215,7 @@ class RtcpChannel:
             if self._remember(frame.seq):
                 self._inbound.put_nowait(frame.body)
         elif frame.type == FrameType.MTU_REQUEST and not self._busy("MTU request"):
-            self._spawn(self._send_one(encode_frame(FrameType.MTU_RESPONSE, frame.seq, frame.body)))
+            self._spawn(self._send_one(mtu_response(frame)))
         # A heartbeat and an MTU response need no answer.
 
     async def close(self) -> None:
@@ -266,10 +278,9 @@ class RtcpChannel:
             self._acks.pop(seq, None)
 
     async def _heartbeat_loop(self) -> None:
-        """One heartbeat per interval; a failed send is logged (WARNING once per five
-        minutes, DEBUG in between) and the next tick tries again."""
+        """A heartbeat at once, then one per interval; a failed send is logged (WARNING once
+        per five minutes, DEBUG in between) and the next tick tries again."""
         while True:
-            await asyncio.sleep(self._heartbeat_interval)
             try:
                 await self._send(encode_frame(FrameType.HEARTBEAT, 0))
             except Exception as exc:  # the caller's send: any failure, next tick retries
@@ -277,3 +288,4 @@ class RtcpChannel:
                     logging.WARNING if self._heartbeat_warning.should_log("send") else logging.DEBUG
                 )
                 _LOGGER.log(level, "RTC command-channel heartbeat not sent: %s", exc)
+            await asyncio.sleep(self._heartbeat_interval)

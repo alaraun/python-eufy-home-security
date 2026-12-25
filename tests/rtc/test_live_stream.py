@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
+from typing import Any, cast
 
 import pytest
 
@@ -70,6 +72,35 @@ def stream(
 async def send(device: PipeIce, datagrams: list[bytes]) -> None:
     for d in datagrams:
         await device.send(d)
+
+
+async def test_the_wait_for_the_first_frame_starts_over_once_the_open_succeeded() -> None:
+    client, _device = pair()
+    live = stream(client, Stops(), first=0.4)
+    try:
+        await asyncio.sleep(0.3)
+        live.opened()
+        began = time.monotonic()
+        with pytest.raises(DeviceTimeoutError):
+            await anext(live)
+        assert time.monotonic() - began >= 0.38
+    finally:
+        await live.aclose()
+
+
+async def test_a_failed_reports_task_does_not_leave_the_close() -> None:
+    class Failing:
+        async def run(self) -> None:
+            raise ValueError("report")
+
+    client, _device = pair()
+    stop = Stops()
+    receiver = RtcMediaReceiver(MediaCipher(MEDIA_KEY, MEDIA_IV), trailer_channel=0)
+    live = RtcLiveStream(client, receiver, stop=stop, feedback=cast(Any, Failing()))
+    await asyncio.sleep(0)
+    await live.aclose()
+    assert live._ice is client
+    assert client.closed
 
 
 async def test_frames_arrive_with_the_codec_keyframe_first_and_stop_hangs_up() -> None:

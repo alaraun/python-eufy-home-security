@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import gc
+import hashlib
 import json
 import logging
 import struct
@@ -33,6 +34,7 @@ from eufy_home_security.p2p.session import CommandIdentity
 from eufy_home_security.p2p.xzyh import decode_frame, encode_frame
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import live_call as live_call_mod
+from eufy_home_security.rtc import media_command as media_command_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import CallEvent, SignalingClient
@@ -57,7 +59,7 @@ from eufy_home_security.rtc.rtcp_channel import decode_frame as decode_cc
 from eufy_home_security.rtc.rtcp_channel import encode_frame as encode_cc
 from eufy_home_security.rtc.sdp import SdpInfo
 from eufy_home_security.rtc.signaling import CallEventKind
-from eufy_home_security.testing import SYNTHETIC
+from eufy_home_security.testing import SYNTHETIC, short_timeouts
 from eufy_home_security.testing.rtc import FakeRtcServer, PipeIce, rtc_config
 from eufy_home_security.testing.rtc_media import (
     MEDIA_IV,
@@ -191,16 +193,262 @@ async def test_frames_that_do_not_end_with_the_opens_channel_are_never_shown(
 
 
 async def test_an_acknowledgement_alone_is_no_open() -> None:
-    device = FakeLiveDevice(answer_open=False)
+    device = FakeLiveDevice(unanswered_opens=1)
     closed: list[str] = []
     try:
-        with pytest.raises(DeviceTimeoutError, match="no answer to command 1350"):
-            await live(device, open_timeout=0.4, on_closed=lambda: closed.append("x"))
+        async with asyncio.timeout(3):  # the bound ends the open before a second send is due
+            with pytest.raises(DeviceTimeoutError, match="command 1350 and no picture"):
+                await live(device, open_timeout=0.4, on_closed=lambda: closed.append("x"))
     finally:
         await device.close()
     assert device.opened.is_set()
     assert [t for t, _, _ in device.commands] == [1350]  # no stop after a failed open
     assert closed == ["x"]
+
+
+@pytest.fixture
+def quick_resend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unanswered open is sent again 0.3 s after it."""
+    monkeypatch.setattr(media_command_mod, "ANSWER_WINDOW", 0.2)
+    monkeypatch.setattr(media_command_mod, "RESEND_PAUSE", 0.1)
+
+
+def test_the_open_is_sent_again_once_within_its_bound() -> None:
+    window, pause = media_command_mod.ANSWER_WINDOW, media_command_mod.RESEND_PAUSE
+    assert (window, pause, media_command_mod.OPEN_TIMEOUT) == (10, 1, 20)
+    assert window + pause < media_command_mod.OPEN_TIMEOUT <= 2 * (window + pause)
+
+
+@pytest.mark.parametrize("codec", list(VideoCodec))
+async def test_a_picture_without_an_answer_is_a_successful_open(codec: VideoCodec) -> None:
+    """The frames that came before the open returned reach the reader, the first keyframe
+    first, and the stop goes out at the close."""
+    device = FakeLiveDevice(codec, answer_open=False)
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device)
+            frames = [await anext(stream) for _ in range(3)]
+            await stream.aclose()
+    finally:
+        await device.close()
+    assert [f.data for f in frames] == [
+        annex_b(keyframe(codec, seed=0)),
+        *(annex_b(delta_frame(codec, seed=n)) for n in (1, 2)),
+    ]
+    assert [t for t, _, _ in device.commands] == [1350, 1004]
+
+
+async def test_packets_without_a_picture_are_no_open() -> None:
+    """Media whose frames never open (another call's trailer) does not settle the open."""
+    device = FakeLiveDevice(answer_open=False, trailer_channel=9)
+    try:
+        with pytest.raises(DeviceTimeoutError, match="no picture"):
+            await live(device, open_timeout=0.4)
+    finally:
+        await device.close()
+
+
+@pytest.mark.usefixtures("quick_resend")
+async def test_an_open_answered_late_leaves_the_whole_wait_for_the_first_frame() -> None:
+    device = FakeLiveDevice(unanswered_opens=1, video=False)
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device, first_frame_timeout=0.5)
+            opened = loop.time()
+            with pytest.raises(DeviceTimeoutError):
+                await anext(stream)
+            assert loop.time() - opened >= 0.48
+    finally:
+        await device.close()
+
+
+@pytest.mark.usefixtures("quick_resend")
+@pytest.mark.parametrize("answered", [True, False], ids=["answered", "picture"])
+async def test_an_open_with_neither_is_sent_again(answered: bool) -> None:
+    device = FakeLiveDevice(unanswered_opens=1, answer_open=answered)
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(device)
+            took = loop.time() - began
+            assert (await anext(stream)).is_keyframe
+            await stream.aclose()
+    finally:
+        await device.close()
+    assert 0.3 <= took < 1
+    assert [t for t, _, _ in device.commands] == [1350, 1350, 1004]
+    assert device.commands[0] == device.commands[1]  # the same open, its message id too
+
+
+@pytest.mark.usefixtures("quick_resend")
+async def test_an_open_is_not_sent_again_past_its_bound() -> None:
+    device = FakeLiveDevice(unanswered_opens=9)
+    try:
+        with pytest.raises(DeviceTimeoutError, match=r"within 0\.7s"):
+            await live(device, open_timeout=0.7)
+    finally:
+        await device.close()
+    assert [t for t, _, _ in device.commands] == [1350] * 3
+
+
+@pytest.mark.usefixtures("quick_resend")
+async def test_each_send_of_a_numbered_open_takes_the_next_stream_number() -> None:
+    device = FakeLiveDevice(unanswered_opens=1)
+    numbers = iter((10, 11))
+    try:
+        async with asyncio.timeout(5):
+            stream, _signaling, _client = await live(
+                device,
+                open_command=LiveCommand(1700, SINGLE_BODY, numbered=True),
+                number=lambda command: dataclasses.replace(command, flag=next(numbers)),
+            )
+            await stream.aclose()
+    finally:
+        await device.close()
+    assert device.refused == []
+    assert device.flags[:2] == [10, 11]
+
+
+@pytest.mark.usefixtures("quick_resend")
+async def test_a_refusal_of_the_second_send_ends_the_open() -> None:
+    device = FakeLiveDevice(unanswered_opens=1, open_code=-106)
+    try:
+        with pytest.raises(CommandRejectedError):
+            await live(device)
+    finally:
+        await device.close()
+    assert len(device.commands) == 2
+
+
+@pytest.mark.usefixtures("quick_resend")
+async def test_a_cancel_between_two_sends_hangs_up_and_sends_nothing_more() -> None:
+    device = FakeLiveDevice(unanswered_opens=9)
+    signaling = StubSignaling(offer())
+    closed: list[str] = []
+    opening = asyncio.ensure_future(
+        live(device, signaling=signaling, on_closed=lambda: closed.append("x"))
+    )
+    try:
+        async with asyncio.timeout(5):
+            await device.opened.wait()
+            await asyncio.sleep(0.25)  # the answer window is over, the pause runs
+            opening.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+            await asyncio.sleep(0.2)
+    finally:
+        await device.close()
+    assert [t for t, _, _ in device.commands] == [1350]
+    assert signaling.hangups == 1
+    assert closed == ["x"]
+
+
+async def test_a_connection_lost_during_the_open_ends_it_at_once() -> None:
+    device = FakeLiveDevice(unanswered_opens=9)
+    signaling = StubSignaling(offer())
+    client, end = pair()
+    call = await open_call(signaling, client, content_key=KEY, content_iv=IV)
+    device.attach(end, call.offer)
+    opening = asyncio.ensure_future(
+        start_live(call, channel=3, heartbeat_interval=0, open_command=OPEN, stop_command=STOP)
+    )
+    try:
+        async with asyncio.timeout(2):
+            await device.opened.wait()
+            await client.close()
+            with pytest.raises(CommunicationError, match="before its first picture"):
+                await opening
+    finally:
+        await device.close()
+    assert signaling.hangups == 1
+
+
+async def never() -> None:
+    await asyncio.Event().wait()
+
+
+async def shown_now() -> None:
+    return None
+
+
+async def test_a_late_answer_to_the_open_is_not_the_stops() -> None:
+    """A picture settled the open; its answer comes after the stop went out, whose own
+    answer is the next one (both are 1350 commands)."""
+    wire = Wire()
+    commands = await commands_on(wire)
+    stop_body = json.dumps({"cmd": 1004, "mChannel": 3}).encode()
+    try:
+        await commands.open(1350, OPEN_BODY, channel=3, shown=shown_now)
+        stop = asyncio.ensure_future(commands.request(1350, stop_body, channel=3, timeout=2))
+        await asyncio.sleep(0.05)
+        commands.feed(device_data(answer(1350, -106), seq=0))
+        await asyncio.sleep(0.05)
+        assert not stop.done()
+        commands.feed(device_data(answer(1350, 0), seq=1))
+        await asyncio.wait_for(stop, 1)
+    finally:
+        await commands.close()
+
+
+async def test_an_open_that_never_got_its_answer_costs_a_later_stop_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the answer window the first answer is the stop's."""
+    monkeypatch.setattr(media_command_mod, "ANSWER_WINDOW", 0.1)
+    wire = Wire()
+    commands = await commands_on(wire)
+    try:
+        await commands.open(1350, OPEN_BODY, channel=3, shown=shown_now)
+        await asyncio.sleep(0.15)
+        stop = asyncio.ensure_future(commands.request(1350, b"{}", channel=3, timeout=2))
+        await asyncio.sleep(0.05)
+        commands.feed(device_data(answer(1350, 0)))
+        await asyncio.wait_for(stop, 1)
+    finally:
+        await commands.close()
+
+
+@pytest.mark.usefixtures("quick_resend")
+async def test_an_answer_in_the_pause_before_the_second_send_settles_the_open() -> None:
+    wire = Wire()
+    commands = await commands_on(wire)
+    opening = asyncio.ensure_future(commands.open(1350, OPEN_BODY, channel=3, shown=never))
+    try:
+        await asyncio.sleep(0.25)
+        commands.feed(device_data(answer(1350, 0)))
+        await asyncio.wait_for(opening, 0.04)
+    finally:
+        await commands.close()
+
+
+async def test_a_picture_wins_over_a_refusal_that_came_with_it() -> None:
+    wire = Wire()
+    commands = await commands_on(wire)
+    shown = asyncio.Event()
+
+    async def picture() -> None:
+        await shown.wait()
+
+    opening = asyncio.ensure_future(commands.open(1350, OPEN_BODY, channel=3, shown=picture))
+    try:
+        await asyncio.sleep(0.02)
+        shown.set()
+        next(iter(commands._waiting[1350])).answer.set_result(-106)
+        await asyncio.wait_for(opening, 1)
+    finally:
+        await commands.close()
+
+
+async def test_closing_the_route_ends_a_waiting_open() -> None:
+    wire = Wire()
+    commands = await commands_on(wire)
+    opening = asyncio.ensure_future(commands.open(1350, OPEN_BODY, channel=3, shown=never))
+    await asyncio.sleep(0.02)
+    await commands.close()
+    with pytest.raises(CommunicationError, match="commands closed"):
+        await opening
 
 
 @pytest.mark.parametrize("code", [-106, 5])
@@ -1895,6 +2143,59 @@ async def test_a_login_that_times_out_by_itself_keeps_its_error_on_the_second_st
         await opener.close()
 
 
+async def test_every_call_names_channel_0_and_the_open_the_camera(
+    station: FakeRtcServer, device: FakeLiveDevice
+) -> None:
+    """In the call's first four bytes and in the ``account`` hash."""
+    station.data_device = device
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_with_data_call(opener)
+            await anext(stream)
+            await stream.aclose()
+    finally:
+        await opener.close()
+    calls = station.placed_calls()
+    assert station.call_kinds() == [5, 6]
+    assert [call.body[:4] for call in calls] == [bytes(4)] * 2
+    user = rtc_config().user_id
+    for call in calls:
+        account = hashlib.md5(f"0{user}{call.header.packet_id}".encode()).hexdigest()  # noqa: S324
+        assert call.payload is not None
+        assert call.payload["account"] == account
+    assert [channel for _, channel, _ in device.commands] == [3, 3]
+
+
+@pytest.mark.parametrize("ended", [0, 1], ids=["data", "live"])
+async def test_a_hang_up_ends_the_call_it_names_not_the_other_on_its_channel(
+    station: FakeRtcServer, device: FakeLiveDevice, ended: int
+) -> None:
+    """The data call and the live call share channel 0; the uuid tells them apart."""
+    station.data_device = device
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_with_data_call(opener)
+            data = opener._data
+            assert data is not None
+            body, _, addr = station._calls[ended]
+            station._device_packet(MessageType.HANGUP, body, None, addr)
+            if ended == 0:
+                while data.usable:
+                    await asyncio.sleep(0.01)
+                stream._frames.clear()
+                assert (await anext(stream)).data
+            else:
+                while not stream.closed:
+                    await asyncio.sleep(0)
+                assert data.usable  # until the view is closed too
+                assert isinstance(await drain(stream), CommunicationError)
+            await stream.aclose()
+    finally:
+        await opener.close()
+
+
 async def test_the_data_call_beside_a_live_view_beats_until_the_view_closes(
     station: FakeRtcServer, device: FakeLiveDevice, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1915,3 +2216,67 @@ async def test_the_data_call_beside_a_live_view_beats_until_the_view_closes(
             assert device.heartbeats <= seen + 1
     finally:
         await opener.close()
+
+
+@pytest.mark.parametrize("route", list(RtcCommandRoute))
+async def test_an_open_without_a_bound_takes_its_routes_own(
+    route: RtcCommandRoute, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live call's bound holds the second send; the data call's is the handler's."""
+    bounds: list[float] = []
+
+    async def bounded(*_args: Any, timeout: float, **_kwargs: Any) -> None:
+        bounds.append(timeout)
+
+    class Data:
+        request = staticmethod(bounded)
+
+    async def data_call() -> Any:
+        return Data()
+
+    monkeypatch.setattr(MediaCommands, "open", bounded)
+    client, _end = pair()
+    call = await open_call(StubSignaling(offer()), client)
+    stream = await live_call_mod.start_live(
+        call,
+        channel=3,
+        heartbeat_interval=0,
+        open_command=dataclasses.replace(OPEN, route=route),
+        stop_command=STOP,
+        skip_stop=lambda: True,
+        data_call=data_call,
+    )
+    await stream.aclose()
+    assert bounds == [15.0 if route is RtcCommandRoute.DATA_CALL else 20.0]
+
+
+async def test_short_timeouts_bounds_a_silent_live_open() -> None:
+    device = FakeLiveDevice(unanswered_opens=99, video=False)
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    try:
+        with short_timeouts(OPEN_TIMEOUT=0.3), pytest.raises(DeviceTimeoutError):
+            async with asyncio.timeout(5):
+                await live(device)
+    finally:
+        await device.close()
+    assert loop.time() - began < 3
+
+
+async def test_a_200_without_an_attachment_ends_a_live_candidates_re_sends(
+    station: FakeRtcServer,
+    device: FakeLiveDevice,
+) -> None:
+    """A HomeBase 3's 200 to a live call's INFO repeats nothing; its counter names the INFO."""
+    station.data_device = device
+    opener = fake_opener(station)
+    try:
+        async with asyncio.timeout(5):
+            stream = await open_with_data_call(opener)
+            await asyncio.sleep(1.2)  # two re-sends would be due
+            await stream.aclose()
+    finally:
+        await opener.close()
+    lines = [p["candidate"] for p in station.client_candidates if "candidate" in p]
+    assert lines
+    assert len(lines) == len(set(lines))

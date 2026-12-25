@@ -64,7 +64,7 @@ from ..exceptions import (
     UnsupportedError,
 )
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
-from .client import Call, SignalingClient
+from .client import Call, CallEvent, SignalingClient
 from .codec import CallKind, Header, ResponseCode
 from .config import KCP_TYPE_MULTI, RtcConfig, ServerInfo, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
@@ -578,7 +578,7 @@ class CallAnswer:
 class InfoSignaling(Protocol):
     """What the candidate exchange needs of the signaling client."""
 
-    def send_info(self, call: Call, payload: Mapping[str, Any]) -> None: ...
+    def send_info(self, call: Call, payload: Mapping[str, Any]) -> int: ...
 
 
 @dataclass(eq=False)
@@ -613,9 +613,21 @@ class FileCandidates:
             return
         self._resends = 0
         if self._wait is not None and not self._wait.expired():
-            due = asyncio.get_running_loop().time() + candidate_resend_delay(1)
+            due = asyncio.get_running_loop().time() + self.resend_delay(1)
             self._wait.reschedule(due)
         self.send(signaling, call)  # last: one that fails is sent again
+
+    @property
+    def max_resends(self) -> int:
+        """Re-sends at most since the newest own candidate."""
+        return CANDIDATE_RESENDS
+
+    def resend_delay(self, count: int) -> float:
+        """The wait before the ``count``-th re-send since the newest own candidate."""
+        return candidate_resend_delay(count)
+
+    async def other(self, event: CallEvent, ice: IceAgent) -> None:
+        """Take an event of the call that is no INFO (nothing here)."""
 
     def send(self, signaling: InfoSignaling, call: Call) -> None:
         """Send every own candidate the device has not acknowledged."""
@@ -634,8 +646,8 @@ class FileCandidates:
         while not call.ended:
             pending = len(self.acked) < len(self.lines)  # acked: own numbers only
             wait = (
-                candidate_resend_delay(self._resends + 1)
-                if pending and self._resends < CANDIDATE_RESENDS
+                self.resend_delay(self._resends + 1)
+                if pending and self._resends < self.max_resends
                 else None
             )
             try:
@@ -648,9 +660,11 @@ class FileCandidates:
                 continue
             finally:
                 self._wait = None
-            if event is None or event.kind is not CallEventKind.INFO:
+            if event is None:
                 continue
-            if event.header.is_response:
+            if event.kind is not CallEventKind.INFO:
+                await self.other(event, ice)
+            elif event.header.is_response:
                 self.take_response(event.header, event.payload)
             else:
                 self.take(signaling, call, ice, event.payload, log_name)
