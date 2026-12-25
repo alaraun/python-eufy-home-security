@@ -142,6 +142,8 @@ STRING_KEY_FIELD_LEN: Final = 128
 #: The body length of an acknowledgement on the data channel (a code, then zero bytes), as a
 #: HomeBase 3 sends it.
 ACK_BODY_LEN: Final = 132
+#: The payload of a station's HEARTBEAT message, as a HomeBase 3 sends it.
+STATION_HEARTBEAT: Final = b"heatbeat"
 #: The code a HomeBase 3 refuses a sealed command with that does not open under the call's
 #: key, by frame type; others were not measured and get no answer.
 UNOPENED_CODES: Final = {int(FrameType.PARAM_NOTIFY): -104, int(FrameType.CMD_TRANSFER): -5}
@@ -875,11 +877,14 @@ class FakeRtcStation(FakeRtcServer):
     has no body), every other frame as a NOTIFY
     message sealed with header byte 0x0a 10 (``tag | iv | ciphertext``; with ``sealed``
     False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
-    channel is up.
+    channel is up. It leaves out the 20-byte outer head a HomeBase 3 puts before its messages.
     """
 
     sealed: bool = True
     dump_on_connect: bool = False
+    heartbeat_every: float | None = 2.0
+    """Seconds between the station's HEARTBEAT messages, the first as a data channel comes up
+    (a HomeBase 3 does both); None: it sends none."""
     ack_version: int = 1
     """Header byte 0x0a of an acknowledgement (its body is clear either way): 1 on a
     HomeBase 3."""
@@ -927,6 +932,13 @@ class FakeRtcStation(FakeRtcServer):
         self._call_key = call.content_key if call is not None else ""
         self.device_channels.append(channel)
         self._spawn(self._serve(channel))
+        self._spawn(self._beat(channel))
+
+    async def _beat(self, channel: KcpDataChannel) -> None:
+        with contextlib.suppress(CommunicationError):
+            while self.heartbeat_every is not None:
+                await channel.send_message(STATION_HEARTBEAT, msg_type=DataMsgType.HEARTBEAT)
+                await asyncio.sleep(self.heartbeat_every)
 
     async def _serve(self, channel: KcpDataChannel) -> None:
         with contextlib.suppress(CommunicationError):

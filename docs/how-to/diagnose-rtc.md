@@ -1,16 +1,17 @@
 # Help test WebRTC stations: `eufy-security diagnose rtc`
 
-The eufy app reaches some stations only over WebRTC: by its routing data the T8N00, T9000,
-T7000 and T8040 stations and some cameras and doorbells on their own (the eufyCam S4 T8172
-or the Video Doorbell S4 T8215, for example), and on some firmware it streams cameras
-behind other stations the same way (a T8215, T8223 or T8224 behind a HomeBase 3, for
-example). The library serves a station reached only over WebRTC on request (`--rtc`, the
-`rtc` extra; not verified on hardware, no media), and opens the live view of a camera
-streamed over WebRTC behind a HomeBase 3 or T8025 on the same opt-in (declared; users
-report a picture from a T8215 and a T8223 behind a HomeBase 3). `eufy-security diagnose
-rtc` checks, on your own station, how far the library's WebRTC client gets and what the
-station answers, so that support can be built on facts rather than guesses. It changes
-nothing.
+The eufy app reaches some stations only over WebRTC: by its routing data the T8N00,
+T9000, T7000 and T8040 stations and some cameras and doorbells on their own (the eufyCam
+S4 T8172 or the Video Doorbell S4 T8215, for example), and on some firmware it streams
+cameras behind other stations the same way (a T8215, T8223 or T8224 behind a HomeBase 3,
+for example). The library serves a station reached only over WebRTC on request (`--rtc`,
+the `rtc` extra; verified on a HomeBase 3 for reading parameters and storage only, no
+media), and opens the live view of a camera streamed over WebRTC behind a HomeBase 3 or
+T8025 on the same
+opt-in (declared; users report a picture from a T8215 and a T8223 behind a HomeBase 3).
+`eufy-security diagnose rtc` checks, on your own station, how far the library's WebRTC
+client gets and what the station answers, so that support can be built on facts rather
+than guesses. It changes nothing.
 
 ## Run it
 
@@ -89,8 +90,9 @@ not stop the others. Then the facts the support needs:
   channel; never its content. How many encrypted ones the run could open (with the key
   of this connection), and after how many seconds the first one naming the guard mode
   came (the mode itself is not kept; with encrypted messages it could not open, a missing
-  time means unknown, not absent). Answers to the heartbeat are only counted
-  (`heartbeat_answers`);
+  time means unknown, not absent). The station's own heartbeats and answers to the client's
+  are only counted (`heartbeats`, `heartbeat_answers`), and so are datagrams the run could not
+  read (`refused`; 0 on a channel that works);
 - how long closing the connection took (the run's time limit can end it there);
 - with `--probe-kinds`, the answer codes of the older channel kinds.
 

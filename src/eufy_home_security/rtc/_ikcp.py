@@ -263,7 +263,8 @@ class KCP:
 
     # ── wire input ──────────────────────────────────────────────────────────────
     def receive(self, data: bytes) -> int:
-        """Feed a datagram of one or more KCP segments; returns 0 on success."""
+        """Feed a datagram of one or more KCP segments; returns 0 on success, a negative code
+        for one it does not take. One too short for a segment is ignored (0)."""
         prev_una = self.snd_una
         maxack = 0
         latest_ts = 0

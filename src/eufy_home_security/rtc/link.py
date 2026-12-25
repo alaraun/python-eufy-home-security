@@ -15,7 +15,7 @@ one, then as that frame was (the eufy app decides it from a per-model list the l
 does not copy). Once a frame authenticated under the media key, sealing stays on for the
 link, across reconnects, and a clear NOTIFY frame is dropped. A command without a body is
 sent clear. Media and the RTCP route (commands carried on the media call) are not
-implemented. Declared (eufy app); not verified on hardware. See
+implemented. Declared (eufy app); parameters and storage verified on a HomeBase 3. See
 ``docs/protocol/rtc-signaling.md`` § Station link.
 """
 

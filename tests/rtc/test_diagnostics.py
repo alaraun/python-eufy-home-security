@@ -27,7 +27,12 @@ from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.client import Call
 from eufy_home_security.rtc.codec import CallKind, MessageType
 from eufy_home_security.rtc.crypto import RtcSignalingCrypto
-from eufy_home_security.rtc.data_channel import LINK_HEADER_LEN, LINK_HEADER_LEN_OLD, DataMsgType
+from eufy_home_security.rtc.data_channel import (
+    LINK_HEADER_LEN,
+    LINK_HEADER_LEN_OLD,
+    DataMsgType,
+    encode_kcp_prefix,
+)
 from eufy_home_security.rtc.diagnostics import (
     RtcStationReport,
     StepStatus,
@@ -430,6 +435,20 @@ async def test_unasked_frames_are_recorded_without_their_payload(
         (DataMsgType.NOTIFY, 0x0514, 40, subheader.hex(), 3),
         (DataMsgType.COMMAND, None, 17, None, None),
     ]
+
+
+async def test_datagrams_the_channel_could_not_read_are_counted(
+    fake: FakeRtcServer, run: Any
+) -> None:
+    async def stray() -> None:
+        while not fake.device_channels:
+            await asyncio.sleep(0.005)
+        segment = struct.pack("<IBBHIIII", 9, 81, 0, 128, 0, 0, 0, 0)
+        for _ in range(2):
+            await fake.device_channels[0]._transport.send(encode_kcp_prefix(segment, conv=9))
+
+    report, _ = await asyncio.gather(run(), stray())
+    assert report.data_channel.refused == 2
 
 
 async def test_answers_to_the_clients_heartbeats_are_counted_apart(

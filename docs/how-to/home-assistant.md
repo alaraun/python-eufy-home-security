@@ -5210,9 +5210,10 @@ integration opts in: `EufySecurity(..., rtc=True)` with the `rtc` extra installe
 then a `Station` like any other: its session runs over the WebRTC data channel instead of
 P2P (commands, settings, parameters, history, events, the storage record). A held one
 is kept up while idle by the eufy app's heartbeat, which the library sends on the data
-channel twice a second (about 430 bytes per second in all; seen to hold on a HomeBase 3),
-and reconnects on its own after a loss; a battery camera, doorbell or lock on its own is reached on
-demand, as over P2P (`station.connects_on_demand`; a T8532's or T85M1's lock and unlock go
+channel twice a second (about 530 bytes per second in all, with the station's own
+heartbeat; seen to hold on a HomeBase 3), and reconnects on its own after a loss; a
+battery camera, doorbell or lock on its own is reached on demand, as over P2P
+(`station.connects_on_demand`; a T8532's or T85M1's lock and unlock go
 over MQTT at every firmware: `eufy.lock_control`): its link comes
 up for an operation and closes after the model's keep-alive window idle (60 s or 300 s on
 a product the eufy app keeps a link alive for after a command; on the T8170, T8215, T8223
@@ -5231,8 +5232,8 @@ list](../protocol/commands.md#disk-list-1307--11020-declared-app)) and returns t
 station's record. A setting whose write is a scalar (ECB-form) command, of the station or
 a paired device, goes as its body inside the link's seal, as the eufy app sends it. Its
 guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
-data channel. The link is declared from the eufy app and not verified on hardware: offer
-it as an experimental option, off by default. The same option opens the WebRTC live views
+data channel. The link is declared from the eufy app and verified on a HomeBase 3 for reading
+parameters and storage only: offer it as an experimental option, off by default. The same option opens the WebRTC live views
 of cameras behind a HomeBase 3 or T8025, which are not authenticated
 ([Which cameras stream](#which-cameras-stream)). Both need eufy's signaling server for every
 connect and may run over eufy's relay, also on the station's LAN: do not call them local.
@@ -5253,8 +5254,10 @@ were sent again (`copies`), its age in seconds (`age_s`), one word for its `end`
 tells a refusal by the signaling server, one by the station and silence apart, and for one
 that came up a `link` record, kept after it ended: how long it was up, what ended it, the
 ICE consent checks sent and answered, the packets received, how long before the end the last
-answer and the last packet came, the pair's candidate types and whether the client was
-connected to its own address:
+answer and the last packet came, the pair's candidate types, whether the client was
+connected to its own address, the station's messages by type (`messages`; after a
+parameter read, receipts without `notify` mean its state did not arrive) and the
+datagrams it could not read (`refused`):
 [rtc-signaling.md § Session](../protocol/rtc-signaling.md#session)), the ICE
 candidate types on each side (the client's own as they go out: its `relay` only when no
 direct path was up in time) and of the selected pair (`host`, `srflx`, `prflx`,

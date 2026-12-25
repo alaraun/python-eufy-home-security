@@ -38,8 +38,9 @@ or doorbell on its own such as the eufyCam S4 T8172 or the Video Doorbell S4 T82
 served only on request: install the `rtc` extra (`uv add "eufy-home-security[rtc]"`) and
 pass `EufySecurity(..., rtc=True)` (CLI `--rtc`). Its commands, settings, guard mode,
 parameters, history and events then run over the library's WebRTC link (no media yet);
-that link is declared from the eufy app and not verified on hardware. eufy's signaling
-server sets it up, and it
+that link is declared from the eufy app; reading parameters and storage over it is verified
+on a HomeBase 3, nothing yet on a station of that list. eufy's signaling server sets it up,
+and it
 [may run over eufy's relay](protocol/rtc-signaling.md#direct-or-relayed). Without the extra
 and the opt-in the station is skipped (`eufy.skipped_devices`, reason `rtc_unavailable`);
 [how-to/diagnose-rtc.md](how-to/diagnose-rtc.md) shows how to help test it.

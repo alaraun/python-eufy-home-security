@@ -310,6 +310,8 @@ class DataChannelReport:
     sealed_opened: int = 0
     """Sealed frames (subheader version 10) that opened with the call's key."""
     sealed_unread: int = 0
+    refused: int = 0
+    """Datagrams the channel could not read (:class:`~.data_channel.ChannelCounts`)."""
     ended: str | None = None
     """What ended the link during the watch (its error class), None when it held."""
 
@@ -871,6 +873,7 @@ async def _watch(run: _Run, session: RtcSession, seconds: float) -> DataChannelR
         guard_mode_at=guard_mode_at,
         sealed_opened=sealed_opened,
         sealed_unread=sealed_unread,
+        refused=channel.counts().refused if channel is not None else 0,
         ended=type(ended).__name__ if ended is not None else None,
     )
 
