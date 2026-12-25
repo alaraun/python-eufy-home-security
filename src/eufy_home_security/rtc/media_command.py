@@ -10,7 +10,7 @@ a DATA frame of its own: an XZYH frame of the command's type whose body starts w
 ``int32le`` result (an empty body: 0), read in clear whatever its header says, as the eufy
 app reads it. Only that answer completes a command; the command channel's acknowledgement
 does not. Declared (eufy app); a HomeBase 3 acknowledges the client's DATA and answers a
-live open as DATA (verified), a live open that succeeds has not been seen. See
+live open as DATA (verified), and users report opens that succeed. See
 ``docs/protocol/rtc-signaling.md`` § Live view.
 """
 

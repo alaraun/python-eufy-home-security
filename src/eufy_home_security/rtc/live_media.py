@@ -32,7 +32,8 @@ frame. Forward error correction is counted and dropped (nothing is rebuilt; it t
 in the video's order). Audio loses its trailer (a payload that names another channel is
 refused), is opened, counted by its framing and dropped. Every packet but RTCP is also
 counted by payload type and SSRC (:attr:`ReceiverStats.groups`), and each drop reason is
-logged once per call. Declared (eufy app); no frame has been decoded from a device yet.
+logged once per call. Declared (eufy app); users report a picture behind a HomeBase 3
+(``docs/reference/hardware-verification.md``).
 """
 
 from __future__ import annotations
