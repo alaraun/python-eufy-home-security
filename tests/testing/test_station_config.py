@@ -7,6 +7,7 @@ from datetime import time
 
 import pytest
 
+from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.models import GuardMode, ValueSource
 from eufy_home_security.p2p.station_config_codecs import (
     Schedule,
@@ -26,6 +27,7 @@ from eufy_home_security.testing import (
     warm_store,
 )
 
+CAMERA_ALONE = "T8400P2000067890"
 AWAY_AT_WORK = ScheduleSlot(Weekday.MONDAY, time(8), time(17, 30), GuardMode.AWAY)
 NIGHT = ScheduleSlot(Weekday.FRIDAY, time(22), time(0), GuardMode.CUSTOM_1)
 
@@ -126,3 +128,30 @@ def test_cloud_params_go_into_the_stations_entry() -> None:
     assert {p["param_type"]: p["param_value"] for p in entry["params"]}[1140] == "1"
     with pytest.raises(KeyError, match="no station"):
         cloud.set_station_params(SYNTHETIC.camera_sn, {1254: ""})
+
+
+def test_a_standalone_station_names_itself_as_its_parent() -> None:
+    assert CloudDevice.from_api(station_device(CAMERA_ALONE, standalone=True)).is_standalone
+    assert not CloudDevice.from_api(station_device(CAMERA_ALONE)).is_standalone
+
+
+def test_an_upload_dates_what_changed_and_keeps_the_rest() -> None:
+    """Only the parameters the camera leaves out of its dump; the others stay as listed."""
+    fake = FakeStation(
+        serial=CAMERA_ALONE,
+        params={30: {1224: "1", 1225: "1", 1239: "9"}},
+        cloud_only_params={1225, 1239, 1148},
+    )
+    cloud = FakeCloud(devices=[station_device(CAMERA_ALONE, params={1224: "0"})])
+    cloud.upload_params(fake, at=100.0)
+    fake.params[30][1225] = "9"
+    cloud.upload_params(fake, at=200.0)
+    listed = CloudDevice.from_api(cloud.devices[0]).cloud_params
+    assert {p.param_id: (p.value, p.updated_at) for p in listed} == {
+        1140: ("1", None),
+        1224: ("0", None),
+        1225: ("9", 200.0),
+        1239: ("9", 100.0),
+    }
+    with pytest.raises(KeyError):
+        cloud.upload_params(FakeStation())

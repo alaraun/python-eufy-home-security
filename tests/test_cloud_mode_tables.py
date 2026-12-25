@@ -310,6 +310,9 @@ async def test_a_reported_delay_wins_over_the_clouds(build: Build) -> None:
     rig.cloud.set_station_params(CAM_SN, {1166: "30"}, update_time=time.time() + 60)
     await rig.set(notification=True)
     assert rig.fake.mode_tables_received == [_entry(1, 9, ([0], 15))]
+    rig.cloud.set_station_params(CAM_SN, {1166: "45"}, update_time=time.time() + 60)
+    await rig.set(record=False)
+    assert rig.fake.mode_tables_received[-1] == _entry(1, 8, ([0], 15))
 
 
 async def test_a_siren_trigger_in_the_copy_is_not_cleared(build: Build) -> None:
@@ -402,6 +405,28 @@ async def test_a_write_never_logs_in(build: Build, monkeypatch: pytest.MonkeyPat
     with pytest.raises(NoCachedSessionError, match="not logging in"):
         await rig.set(notification=True)
     assert rig.cloud.calls == []
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_a_session_taken_over_is_named_as_such(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not as a missing session, which an ordinary call would restore."""
+    rig = await build()
+    rig.cloud.call_errors = [SessionReplacedError("another client")]
+    with pytest.raises(SessionReplacedError):
+        await rig.set(notification=True)
+    monkeypatch.setattr(type(rig.client.cloud), "regions_with_session", lambda _self: [])
+    with pytest.raises(SessionReplacedError):
+        await rig.set(notification=True)
+
+
+async def test_a_record_the_client_does_not_apply_is_no_fresh_copy(build: Build) -> None:
+    """Listed without a P2P id, the camera is no station of this client any more."""
+    rig = await build()
+    del rig.cloud.devices[0]["p2p_did"]
+    with pytest.raises(CommunicationError, match="no current record"):
+        await rig.set(notification=True)
     assert rig.fake.mode_tables_received == []
 
 
