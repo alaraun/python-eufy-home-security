@@ -1166,3 +1166,18 @@ async def test_a_probe_whose_client_closes_under_it_fails_at_once(fake: FakeRtcS
         await client.close()
         report = await probe
     assert report.outcome.status is StepStatus.FAILED
+
+
+async def test_the_recording_ice_counts_a_held_relay_whose_first_send_fails() -> None:
+    """The data call sends it again by itself, past the recording connection."""
+    takers: list[Any] = []
+    run = SimpleNamespace(local_candidates=[])
+    inner = SimpleNamespace(on_relay_candidate=takers.append)
+
+    def failing(_lines: list[str]) -> None:
+        raise CommunicationError("not sent")
+
+    hold_relay(diag._RecordingIce(cast(Any, inner), cast(Any, run)), failing)
+    with pytest.raises(CommunicationError):
+        takers[0](["candidate:2 typ relay"])
+    assert run.local_candidates == ["candidate:2 typ relay"]

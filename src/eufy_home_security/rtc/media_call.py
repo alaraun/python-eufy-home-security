@@ -180,8 +180,8 @@ async def open_media_call(
     :class:`~..exceptions.ProtocolError` for an answer that does not decode or for a key or IV
     the in-frame cipher cannot take (before ICE gathers, :func:`media_cipher`), and
     :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect within ``ice_timeout``;
-    the call is then hung up and ``ice`` closed. ``answer_timeout`` bounds the CALL step from
-    the first CALL to the device's answer.
+    the call is then hung up and ``ice`` closed, as after an :class:`OSError` or a cancel.
+    ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
     """
     info = SdpInfo.generate(
         content_key=content_key, content_iv=content_iv, data_channel=False, rng=rng

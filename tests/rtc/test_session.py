@@ -3666,3 +3666,35 @@ async def test_the_first_of_two_causes_names_the_end_of_a_link(
     link = session.stats().last_attempts[-1].link
     assert link is not None
     assert link.ended_by is LinkEnd.ICE
+
+
+async def test_the_waits_start_over_with_a_new_candidate_whose_first_send_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waits: list[int] = []
+
+    def delay(count: int) -> float:
+        waits.append(count)
+        return 9.0 if count == 5 else 0.01
+
+    monkeypatch.setattr(session_mod, "candidate_resend_delay", delay)
+    errors: list[Exception] = []
+
+    def send_info(_call: object, _info: dict[str, Any]) -> None:
+        if errors:
+            raise errors.pop()
+
+    signaling = cast("Any", SimpleNamespace(send_info=send_info))
+    call = client_mod.Call(CallKind.PRIV1, 0, "", 1, 1, True)
+    exchange = FileCandidates()
+    exchange.offer(signaling, call, ["candidate:a"])
+    relay = asyncio.create_task(exchange.relay(signaling, call, cast("Any", None), "station"))
+    await until(lambda: 5 in waits)  # a long wait
+    waits.clear()
+    errors.append(SignalingError("not logged in"))
+    with pytest.raises(SignalingError):
+        exchange.offer(signaling, call, ["candidate:b"])
+    await until(lambda: len(waits) >= 3)
+    call.end()
+    await relay
+    assert waits[:3] == [1, 2, 3]
