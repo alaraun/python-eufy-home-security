@@ -269,20 +269,20 @@ class CallFailover:
         signaling: S,
         renew: Callable[[], Awaitable[S]],
         *,
-        resets: int | None = None,
         on_failed: Callable[[Exception], None] | None = None,
     ) -> S:
         """Log in again after a CALL refused with 480, before the next CALL: on the same
         server and socket at once, unless the station's last re-login began less than
         :data:`RELOGIN_INTERVAL` ago. A skipped or failed re-login is followed, at
         :data:`RELOGIN_WAIT` after it, by a reset: ``renew`` closes the client and returns a
-        new one on a new socket, which logs in to the same server; a failed reset is
-        repeated at the same pace, at most ``resets`` times (1 or more; None: until one
-        logs in). Each failed login is handed to ``on_failed`` (without it, logged at
-        DEBUG), except the last allowed reset's, which is raised
-        (:class:`~..exceptions.DeviceTimeoutError`, :class:`~..exceptions.SignalingError`,
-        :class:`~..exceptions.ProtocolError` or :class:`OSError`). Returns the client that
-        logged in; raises what ``renew`` raises."""
+        new one on a new socket, which logs in to the same server. One reset is the
+        library's bound: the eufy app repeats it at the same pace for as long as it is in
+        use, and starts anew when it is opened again; a session of the library never does.
+        The re-login's failure is handed to ``on_failed`` (without it, logged at DEBUG), the
+        reset's is raised (:class:`~..exceptions.DeviceTimeoutError`,
+        :class:`~..exceptions.SignalingError`, :class:`~..exceptions.ProtocolError` or
+        :class:`OSError`). Returns the client that logged in; raises what ``renew``
+        raises."""
         loop = asyncio.get_running_loop()
         began = loop.time()
         address = signaling.server
@@ -291,17 +291,12 @@ class CallFailover:
             if (failure := await self._login_again(signaling, address)) is None:
                 return signaling
             self._failed(failure, on_failed)
-        done = 0
-        while True:
-            await asyncio.sleep(max(0.0, began + RELOGIN_WAIT - loop.time()))
-            signaling = await renew()
-            began = self._relogin_at = loop.time()
-            if (failure := await self._login_again(signaling, address)) is None:
-                return signaling
-            done += 1
-            if resets is not None and done >= resets:
-                raise failure
-            self._failed(failure, on_failed)
+        await asyncio.sleep(max(0.0, began + RELOGIN_WAIT - loop.time()))
+        signaling = await renew()
+        self._relogin_at = loop.time()
+        if (failure := await self._login_again(signaling, address)) is not None:
+            raise failure
+        return signaling
 
     async def _login_again(self, signaling: FailoverSignaling, address: str) -> Exception | None:
         """One login at ``address``, bounded by :data:`RELOGIN_WAIT`; its failure, or

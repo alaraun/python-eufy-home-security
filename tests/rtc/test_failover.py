@@ -275,17 +275,13 @@ async def test_a_resets_login_starts_the_interval(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize("outcome", ["refused", "silent"])
-async def test_a_failed_relogin_resets_and_a_failed_reset_repeats_at_the_wait(
-    short_relogin: None, outcome: str
-) -> None:
+async def test_a_failed_relogin_is_reset_after_the_wait(short_relogin: None, outcome: str) -> None:
     began = asyncio.get_running_loop().time()
-    log, renewed, clients = await relogin_run([outcome, outcome])
-    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1), (FIRST, 2)]
-    assert len(renewed) == 2
-    # From before each login: a loop held as it goes out shortens the time after it.
-    wait = failover_mod.RELOGIN_WAIT - 0.01
-    assert renewed[0] - began >= wait
-    assert renewed[1] - renewed[0] >= wait
+    log, renewed, clients = await relogin_run([outcome])
+    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1)]
+    assert len(renewed) == 1
+    # From before the login: a loop held as it goes out shortens the time after it.
+    assert renewed[0] - began >= failover_mod.RELOGIN_WAIT - 0.01
     assert clients[-1].server == FIRST
 
 
@@ -318,14 +314,6 @@ async def test_a_relogin_failing_on_the_wire_resets(
     assert [(address, n) for _, address, n in log] == [(FIRST, 1)]
 
 
-async def test_each_failed_relogin_is_reported(short_relogin: None) -> None:
-    failed: list[Exception] = []
-    log, _, _ = await relogin_run(["refused", "silent"], on_failed=failed.append)
-    assert len(log) == 3
-    assert [type(e) for e in failed] == [SignalingError, DeviceTimeoutError]
-    assert "no answer within" in str(failed[1])
-
-
 async def test_a_failed_relogin_without_a_callback_logs_at_debug(
     short_relogin: None, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -335,14 +323,10 @@ async def test_a_failed_relogin_without_a_callback_logs_at_debug(
     assert [r.levelno for r in lines] == [logging.DEBUG]
 
 
-@pytest.mark.parametrize("resets", [1, 2])
-async def test_a_bounded_relogin_raises_the_last_resets_failure(
-    short_relogin: None, resets: int
-) -> None:
-    """With ``resets``, a re-login whose logins all fail raises the last reset's failure
-    after that many resets; each failure before it is handed on."""
+async def test_a_relogin_ends_with_the_failure_of_its_one_reset(short_relogin: None) -> None:
+    """The re-login's own failure is handed on, the reset's is raised."""
     log: list[tuple[float, str, int]] = []
-    outcomes = ["refused"] * resets + ["silent"]
+    outcomes = ["refused", "silent"]
     clients = [Relogins(log, 0, outcomes)]
 
     async def renew() -> Relogins:
@@ -353,9 +337,9 @@ async def test_a_bounded_relogin_raises_the_last_resets_failure(
     failover = CallFailover("198.51.100.1", log_name="station")
     async with asyncio.timeout(5):
         with pytest.raises(DeviceTimeoutError, match="no answer within"):
-            await failover.relogin(clients[0], renew, resets=resets, on_failed=failed.append)
-    assert [n for _, _, n in log] == list(range(resets + 1))  # at once, then each reset
-    assert [type(e) for e in failed] == [SignalingError] * resets
+            await failover.relogin(clients[0], renew, on_failed=failed.append)
+    assert [n for _, _, n in log] == [0, 1]
+    assert [type(e) for e in failed] == [SignalingError]
 
 
 # ── a CALL the station leaves unanswered ─────────────────────────────────────
