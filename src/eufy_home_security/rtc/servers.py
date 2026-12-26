@@ -24,7 +24,8 @@ data CALL gets no answer from its server (no 100):
   on.
 
 A server whose logins fail is left (:meth:`ServerPool.leave`, the library's rule): the next
-new clients try the other servers, then DISCOVER, until a login succeeds.
+new clients try another known server that has not failed lately, then DISCOVER and the known
+servers in turn, until a login succeeds.
 
 Pure: every method takes the time (any monotonic clock, in seconds) it acts at. See
 ``docs/protocol/rtc-signaling.md`` § Server failover. Declared (eufy app); not verified on
@@ -136,8 +137,11 @@ class ServerPool:
         """The server of the last login and when, until :meth:`take_last_login`."""
         self.searching = False
         """Whether the last server was left and no login succeeded since (:meth:`leave`): each
-        sign-in is then bounded, and one that fails goes on to another server."""
-        self._standby: str | None = None
+        sign-in is then bounded, and the next one goes elsewhere (:meth:`next_try`)."""
+        self._first: str | None = None
+        """The server the search begins at, until it was tried."""
+        self._ask_next = True
+        """Whether it is DISCOVER's turn, not a known server's."""
         self.next_server: str | None = None
         """The server :meth:`no_trying` chose last."""
         self.rounds = 0
@@ -209,7 +213,7 @@ class ServerPool:
             self._servers[address].rtt_ms = rtt_ms
         self._tried.add(address)
         self._last_login = (address, now)
-        self.searching, self._standby = False, None
+        self.searching, self._first = False, None
         self._alive(now)
 
     def take_last_login(self, now: float) -> str | None:
@@ -234,15 +238,22 @@ class ServerPool:
 
     def search(self, address: str | None) -> None:
         """The next new clients look for a server that takes a login, ``address`` first (None:
-        where DISCOVER leads), until one does."""
+        where DISCOVER leads), until one does (:meth:`next_try`)."""
         self._last_login = None
         self.searching = True
-        self._standby = address
+        self._first = address
+        self._ask_next = True
 
-    def take_standby(self) -> str | None:
-        """The server to try next while :attr:`searching`, once; None: ask DISCOVER."""
-        address, self._standby = self._standby, None
-        return address
+    def next_try(self, now: float) -> str | None:
+        """Where the next sign-in goes while :attr:`searching`: a server, or None to ask
+        DISCOVER. After the first server DISCOVER and the best known server take turns. The
+        turn passes here, so a try that ends in any way (a cancel, a lost socket) is followed
+        by the other kind."""
+        first, self._first = self._first, None
+        if first is not None:
+            return first
+        ask, self._ask_next = self._ask_next, not self._ask_next
+        return None if ask else self.choose(now)
 
     def trying(self, now: float) -> None:
         """A CALL got its 100: alive, and the no-reply wait starts over."""

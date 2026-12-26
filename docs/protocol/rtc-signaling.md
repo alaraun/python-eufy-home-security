@@ -322,12 +322,14 @@ a 480 to the CALL itself the reset is repeated every 9 s until one succeeds, so 
 station that refuses every CALL with 480 gets about one CALL per 9 s. After a 480 that
 ended an answered call, or came to a live call ([Behind a WebRTC-only
 station](#behind-a-webrtc-only-station-app)), there is one reset; when the server does
-not take its login either, the session leaves the server: it is marked failed, and 1.5 s
-later the session signs in at the best other server it knows that has not failed within
-60 s, else where DISCOVER leads (as after a failure streak, [Server
-failover](#server-failover)). Until a login succeeds, each of these sign-ins waits 9 s
-at most, and the server it fails at is left the same way, at the back-off below. That is
-the library's rule; the eufy app stays with the server for as long as it is in use.
+not take its login either, or the reset's socket does not open, the session leaves the
+server: it is marked failed, and 1.5 s later the session signs in at the best other
+server it knows that has not failed within 60 s, else where DISCOVER leads (as after a
+failure streak, [Server failover](#server-failover)). From then on DISCOVER and the best
+known server take turns, at the back-off below and with 9 s for each login, until a
+login succeeds, so a DISCOVER without an answer never hides a known server that is back.
+That is the library's rule; the eufy app stays with the server for as long as it is in
+use.
 When the signaling socket fails while the data channel is up, the session waits 1 s,
 closes everything, waits 0.5 s and signs in again (step 1), as the eufy app does. A
 failed sign-in, a signaling socket error during a connect, a station that picks QUIC and

@@ -113,16 +113,18 @@ class CallFailover:
         """Log a new client in: at the server of the station's last login, as the eufy app
         starts at its saved one, else (none, too old, or the last sign-in there failed) at
         the server DISCOVER names. After a server was left
-        (:attr:`~.servers.ServerPool.searching`): at the pool's next one, else after DISCOVER
-        as a server switch does, for :data:`RELOGIN_WAIT`; a login that fails there leaves
-        that server too. ``on_step`` receives each step. Raises what
+        (:attr:`~.servers.ServerPool.searching`): at a known server or after DISCOVER, as a
+        server switch does, in turn (:meth:`~.servers.ServerPool.next_try`), each login
+        bounded by :data:`RELOGIN_WAIT`. ``on_step`` receives each step. Raises what
         :meth:`~.client.SignalingClient.discover` and
         :meth:`~.client.SignalingClient.login` raise."""
         if self.servers.searching:
-            to = self.servers.take_standby() or await self._rediscover(signaling, on_step)
+            to = self.servers.next_try(asyncio.get_running_loop().time())
+            if to is None:
+                to = await self._rediscover(signaling, on_step)
             on_step(ConnectStep.LOGIN)
             if (failure := await self._login_again(signaling, to)) is not None:
-                self.servers.leave(to, asyncio.get_running_loop().time())
+                self.servers.mark_failed(to, asyncio.get_running_loop().time())
                 raise failure
             return
         address = self.servers.take_last_login(asyncio.get_running_loop().time())

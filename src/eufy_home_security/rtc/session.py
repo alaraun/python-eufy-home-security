@@ -1003,7 +1003,8 @@ class _Login:
     client: SignalingClient | None = None
     """None before a sign-in and after the client was dropped."""
     lost: Exception | None = None
-    """The socket error :attr:`client` reported; it is not used again."""
+    """Why :attr:`client` is not used again: its socket's error, a live CALL's 480 that came
+    between two data calls, or the failed login of a live CALL's server move."""
     current: _Attempt | None = None
     """The attempt a signaling loss ends: the one connecting or up."""
 
@@ -1337,34 +1338,33 @@ class RtcSession:
     ) -> None:
         """Wait for the next CALL on the kept login; after a 480 log in again first. A
         re-login that cannot renew the client, or whose resets (:func:`relogin_resets`) are
-        used up, drops it: the next connect signs in, after used-up resets at another server
+        used up, drops it: the next connect signs in. With a bound on the resets, one whose
+        socket does not open counts as failed too, and the session leaves the server
         (:meth:`~.servers.ServerPool.leave`)."""
         loop = asyncio.get_running_loop()
         if plan is Restart.RELOGIN and login.client is not None:
             login.end_calls(CommunicationError(RELOGIN_ENDS_CALLS))
             if login.lost is not None and _is_480(login.lost):
                 login.lost = None  # a live call's, while the data call closed: one login for both
-            server, renewed = login.client.server, False
+            server = login.client.server
+            resets = relogin_resets(attempt.call.codes if attempt and attempt.call else ())
 
             async def renew() -> SignalingClient:
-                nonlocal renewed
-                renewed = False
                 await _drop_client(login)
                 client = self._new_client(login)
                 await client.open()
-                renewed = True
                 return client
 
             try:
                 await self._failover.relogin(
                     login.client,
                     renew,
-                    resets=relogin_resets(attempt.call.codes if attempt and attempt.call else ()),
+                    resets=resets,
                     on_failed=lambda e: self._failed("re-login after a 480", e),
                 )
             except Exception as failure:  # the socket or the last login: typed library or OS error
                 self._failed("signaling reset", failure)
-                if renewed:  # the socket opened: the server did not take the login
+                if resets is not None:
                     self._servers.leave(server, loop.time())
                 await _drop_client(login)
                 await asyncio.sleep(reconnect_delay(1))
