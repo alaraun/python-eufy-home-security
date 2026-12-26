@@ -20,6 +20,11 @@ API. From 0.1.0 on, release-please writes the entries from the conventional comm
 * **rtc:** confirm an arm over WebRTC that the station answers with a positive code before it counts as armed ([#415](https://github.com/alaraun/python-eufy-home-security/issues/415)) ([1a7efd2](https://github.com/alaraun/python-eufy-home-security/commit/1a7efd25269126f8114984600638774f1ee298a4))
 * **rtc:** send the live open over WebRTC as the eufy app does: its message id at the top level too, and the moving lens named for the T8172, T8172E, T8174 and T8115 (declared, not tested on hardware) ([issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#421](https://github.com/alaraun/python-eufy-home-security/issues/421)) ([231f4bf](https://github.com/alaraun/python-eufy-home-security/commit/231f4bf338ed06c8bfb613ef4df093965636f6b3))
 
+
+### New contributors
+
+* [@TanelVari](https://github.com/TanelVari) made their first contribution in [PR 411](https://github.com/alaraun/python-eufy-home-security/pull/411)
+
 ## [0.4.31](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.30...v0.4.31) (2026-12-25)
 
 
