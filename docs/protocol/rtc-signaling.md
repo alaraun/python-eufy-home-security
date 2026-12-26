@@ -317,17 +317,20 @@ out 20 s after the refused one (the data channel's connect window). A call refus
 480, one that was answered before too, logs the client in again before the next CALL: at
 once, on the same socket and server, unless the last re-login began less than 9 s
 before. A skipped or failed re-login (refused, or unanswered within 9 s) is followed, 9
-s after it, by one reset: a new socket and a key-exchange login at the same server. The
+s after it, by a reset: a new socket and a key-exchange login at the same server. The
 session stays with a server that takes the login, whatever that answers to the CALLs, so
-a station that refuses every CALL with 480 gets about one CALL per 9 s. When the server
-does not take the reset's login either, or the reset's socket does not open, the session
-leaves the server: it is marked failed, and 1.5 s later the session signs in at the best
-other server it knows that has not failed within 60 s, else where DISCOVER leads (as
-after a failure streak, [Server failover](#server-failover)). From then on DISCOVER and
-the known servers take turns, the one tried longest ago first, at the back-off below and
-with 9 s for each login, until a login succeeds, so a DISCOVER without an answer never
-hides a known server that is back. That is the library's rule, for a 480 to the CALL, to
-an answered call and to a live call ([Behind a WebRTC-only
+a station that refuses every CALL with 480 gets about one CALL per 9 s. When two of
+these logins in a row fail (a reset whose socket does not open counts as one; after a
+skipped re-login there is a second reset), the session leaves the server: it is marked
+failed, and 1.5 s later, 19.5 s after the 480 or 28.5 s when the re-login was skipped,
+the session signs in at the best other server it knows that has not failed within 60 s,
+else where DISCOVER leads (as after a failure streak, [Server
+failover](#server-failover)). From then on DISCOVER and the known servers take turns,
+the one tried longest ago first, at the back-off below and with 9 s for each login,
+until the station answers a CALL with 200. A DISCOVER without an answer therefore never
+hides a known server that is back, and a server that takes the login but not the CALL
+(480, another refusal, no answer) does not end the search. That is the library's rule,
+for a 480 to the CALL, to an answered call and to a live call ([Behind a WebRTC-only
 station](#behind-a-webrtc-only-station-app)) alike; the eufy app repeats the reset at
 the same server every 9 s for as long as it is in use.
 When the signaling socket fails while the data channel is up, the session waits 1 s,

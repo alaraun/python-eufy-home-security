@@ -131,6 +131,9 @@ MAX_ANSWER_CODES: Final = 16
 #: The newest connects :attr:`RtcSessionStats.last_attempts` keeps, and the answers of each.
 MAX_ATTEMPTS: Final = 10
 MAX_ATTEMPT_ANSWERS: Final = 8
+#: The failed logins in a row after which a session leaves its server. One is not enough:
+#: within 9 s a login sends each of its packets once, so a single lost one fails it.
+LEAVE_AFTER: Final = 2
 
 
 #: The errors a live call on the session's login ends with.
@@ -1106,7 +1109,7 @@ class RtcSession:
             return
         if attempt.login.current is None:  # between two data calls: sign in for the next
             attempt.login.lost = exc
-            self._servers.search(client.server)
+            self._servers.search(client.server, stay=True)
         else:
             attempt.login.current.lose(exc)
 
@@ -1324,10 +1327,10 @@ class RtcSession:
     async def _restart(
         self, login: _Login, plan: Restart, exc: BaseException, attempt: _Attempt | None
     ) -> None:
-        """Wait for the next CALL on the kept login; after a 480 log in again first. A
-        re-login whose reset fails too, by its login or because its socket does not open,
-        drops the client and leaves the server (:meth:`~.servers.ServerPool.leave`): the next
-        connect signs in elsewhere."""
+        """Wait for the next CALL on the kept login; after a 480 log in again first. When
+        :data:`LEAVE_AFTER` tries in a row fail, by the login or because the socket does not
+        open, the client is dropped and the server left
+        (:meth:`~.servers.ServerPool.leave`): the next connect signs in elsewhere."""
         loop = asyncio.get_running_loop()
         if plan is Restart.RELOGIN and login.client is not None:
             login.end_calls(CommunicationError(RELOGIN_ENDS_CALLS))
@@ -1345,6 +1348,7 @@ class RtcSession:
                 await self._failover.relogin(
                     login.client,
                     renew,
+                    failures=LEAVE_AFTER,
                     on_failed=lambda e: self._failed("re-login after a 480", e),
                 )
             except Exception as failure:  # the socket or the last login: typed library or OS error
@@ -1414,8 +1418,10 @@ class RtcSession:
 
     async def _connect_once(self, login: _Login, *, keep: bool) -> _Attempt:
         """One connect: a sign-in unless ``login`` keeps a client, then the data call. A
-        failure keeps the login when ``keep`` and it still works; without ``keep`` (the
-        first connect) everything is closed before the error is raised."""
+        failure keeps the login when ``keep`` and it still works, except in a search for a
+        server (:attr:`~.servers.ServerPool.searching`), which goes on elsewhere when the CALL
+        was not taken; without ``keep`` (the first connect) everything is closed before the
+        error is raised."""
         if login.lost is not None:
             await _drop_client(login)
         loop = asyncio.get_running_loop()
@@ -1437,7 +1443,8 @@ class RtcSession:
                 attempt.lost_at, attempt.ended_by = time.monotonic(), attempt.lost_by(exc)
             if not keep and attempt.end is AttemptEnd.REFUSED_BY_SERVER:
                 self._failover.servers.forget_last_login()
-            await self._close_attempt(attempt, keep_login=keep and _usable(attempt))
+            kept = keep and _usable(attempt) and not self._servers.searching
+            await self._close_attempt(attempt, keep_login=kept)
             raise
         attempt.end = AttemptEnd.UP
         return attempt
@@ -1455,6 +1462,8 @@ class RtcSession:
                 await _finish(steps)  # a cancel meanwhile is the run's own: raised after
             if not steps.cancelled():
                 steps.exception()  # read: a cancel of the run skips the result() below
+            if attempt.call is not None and ResponseCode.OK in attempt.call.codes:
+                self._servers.found()
         if not steps.cancelled():
             steps.result()
             return

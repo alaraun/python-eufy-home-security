@@ -3226,11 +3226,12 @@ async def test_a_relogin_that_cannot_open_a_new_socket_signs_in_again(
     await until(lambda: session.connected and session.link_generation == 2, timeout=5)
     # the first data call, then two refused restarts: re-login on the socket, then the reset
     assert calls_at_failure == 3
-    assert opens == 2  # the failed reset, then a sign-in on a new client
-    # the first connect, two refused calls, the sign-in: no CALL on the unopened client
+    assert opens == 2  # the reset without a socket, then the second one on a new client
+    # the first connect, two refused calls, the taken one: no CALL on the unopened client
     assert session.stats().connect_attempts == 4
     assert len(fake.open_call_ports()) == 1
-    assert any("RTC signaling reset failed: no socket" in r.getMessage() for r in caplog.records)
+    failed = "RTC re-login after a 480 failed: no socket"
+    assert any(failed in r.getMessage() for r in caplog.records)
 
 
 async def test_restarts_leave_the_sign_in_back_off_at_its_first_step(

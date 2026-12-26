@@ -14,7 +14,7 @@ from eufy_home_security.exceptions import CallRefusedError, DeviceTimeoutError
 from eufy_home_security.rtc import failover as failover_mod
 from eufy_home_security.rtc import servers as servers_mod
 from eufy_home_security.rtc import session as session_mod
-from eufy_home_security.rtc.client import DISCOVER_WAITS, Call
+from eufy_home_security.rtc.client import ANSWER_TIMEOUT, DISCOVER_WAITS, Call
 from eufy_home_security.rtc.config import RtcConfig, ServerInfo
 from eufy_home_security.rtc.data_channel import ChannelCounts
 from eufy_home_security.rtc.session import ConnectStep, DataCallParts, RtcSession
@@ -42,6 +42,12 @@ class World:
         """How many sockets from now on do not open."""
         self.host_unreachable = False
         """Whether a packet to the signaling host fails the socket it is sent on."""
+        self.lost_logins: list[bool] = []
+        """Whether each of the next logins gets no answer although its server lives."""
+        self.refusing: set[str] = set()
+        """The servers that take a login and refuse every CALL with 480."""
+        self.unanswering: set[str] = set()
+        """The servers that take a login and send nothing to a CALL."""
         self.unreachable: str | None = None
         """The server a packet to which fails the socket it is sent on."""
 
@@ -110,7 +116,8 @@ class Client:
         self.server, self.contact_id = address, None
         if address == self._world.unreachable:
             self._lost(OSError("network is unreachable"))
-        if address not in self._world.alive:
+        lost = self._world.lost_logins.pop(0) if self._world.lost_logins else False
+        if lost or address not in self._world.alive:
             await asyncio.sleep(400)
             raise DeviceTimeoutError("no answer")
         self.contact_id = "contact"
@@ -160,6 +167,12 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         if (placing := world.placing) is not None:
             world.placing = None
             await placing(call)
+        if signaling.server in world.refusing:
+            call.answers.append((480, 1))
+            raise CallRefusedError("refused", code=480)
+        if signaling.server in world.unanswering:
+            await asyncio.sleep(ANSWER_TIMEOUT)
+            raise DeviceTimeoutError("no answer")
         call.answers += [(100, 1), (200, 2)]
         ended = asyncio.Event()
         world.ends.append((call, ended))
@@ -680,6 +693,211 @@ def test_a_server_that_takes_the_login_but_refuses_every_call_is_not_left(world:
         assert max(gaps) <= failover_mod.RELOGIN_WAIT + 1
 
 
+async def refused_from_now(world: World, *known: str) -> RtcSession:
+    """A session that knows ``known`` and whose server refuses every CALL from now on."""
+    session = RtcSession(config(world))
+    await session.start()
+    for address in known:
+        session._servers.add(address)
+    world.epoch = asyncio.get_running_loop().time()
+    world.done.clear()
+    world.refusing = {FIRST}
+    world.ends[-1][1].set()
+    return session
+
+
+@pytest.mark.parametrize("lost", [[False] * 4 + [True], [False, True] * 200], ids=["one", "half"])
+def test_a_lost_login_between_good_ones_never_leaves_the_server(
+    world: World, lost: list[bool]
+) -> None:
+    """The re-login before it was skipped: its reset is one failed login, not two."""
+
+    async def main() -> None:
+        session = await refused_from_now(world, SECOND)
+        world.lost_logins = lost
+        await asyncio.sleep(1800)
+        world.lost_logins = []
+        world.refusing = set()
+        await back(session, 2, 3 * failover_mod.RELOGIN_WAIT)
+        await session.close()
+
+    run_virtual(main())
+    assert {address for _, _, address in world.done} == {FIRST}
+
+
+def test_a_reset_without_a_socket_after_a_skipped_relogin_does_not_leave_the_server(
+    world: World,
+) -> None:
+    async def main() -> None:
+        session = await refused_from_now(world, SECOND)
+        await asyncio.sleep(1)  # the first re-login took place, the next one is skipped
+        world.closed_sockets = 1
+        world.refusing = set()
+        await back(session, 2, 3 * failover_mod.RELOGIN_WAIT)
+        await session.close()
+
+    run_virtual(main())
+    assert {address for _, _, address in world.done} == {FIRST}
+    logins = [at for at, what, _ in world.done if what == "login"]
+    assert logins[-1] - logins[-2] >= 2 * failover_mod.RELOGIN_WAIT  # the socket's try, then it
+
+
+def test_a_dead_server_is_left_after_two_resets_when_the_relogin_was_skipped(world: World) -> None:
+    """The longest time to leave a server: the skipped wait, two unanswered logins, a pause."""
+
+    async def main() -> None:
+        session = await refused_from_now(world, SECOND)
+        await asyncio.sleep(1)
+        refused = [at for at, what, _ in world.done if what == "call"][-1]
+        epoch = world.epoch + refused
+        world.gone()
+        world.epoch = epoch
+        await back(session, 2, 60)
+        await session.close()
+
+    run_virtual(main())
+    wait = failover_mod.RELOGIN_WAIT
+    longest = 3 * wait + session_mod.reconnect_delay(1)
+    assert rounded(world) == [
+        (wait, "login", FIRST),
+        (2 * wait, "login", FIRST),
+        (longest, "login", SECOND),
+        (longest, "call", SECOND),
+    ]
+
+
+@pytest.mark.parametrize("silent", [False, True], ids=["discover", "no-discover"])
+@pytest.mark.parametrize("call", ["refused", "unanswered"])
+def test_a_server_that_takes_the_login_but_not_the_call_does_not_end_the_search(
+    world: World, call: str, silent: bool
+) -> None:
+    """The first server is gone for 30 s, the second one takes no CALL."""
+    (world.refusing if call == "refused" else world.unanswering).add(SECOND)
+
+    async def main() -> float:
+        session = RtcSession(config(world))
+        await session.start()
+        session._servers.add(SECOND)
+        if silent:
+            world.alive.discard(HOST)
+        world.refuse()
+        await asyncio.sleep(30)
+        world.alive.add(FIRST)
+        await back(session, 2, 3600)
+        took = asyncio.get_running_loop().time() - world.epoch - 30
+        await session.close()
+        return took
+
+    took = run_virtual(main())
+    # at most a CALL or login under way, DISCOVER, one more turn of the second server, pauses
+    pauses = sum(session_mod.reconnect_delay(n) for n in (3, 4, 5))
+    turns = 2 * (ANSWER_TIMEOUT if call == "unanswered" else failover_mod.RELOGIN_WAIT)
+    assert took <= sum(DISCOVER_WAITS) + turns + pauses
+    assert next(address for _, what, address in world.done if what == "call") == SECOND
+    assert world.done[-1][1:] == ("call", FIRST)
+
+
+@pytest.mark.parametrize("silent", [False, True], ids=["discover", "no-discover"])
+@pytest.mark.parametrize("taker", [FIRST, SECOND])
+def test_a_station_offline_for_an_hour_during_the_search_is_called_at_the_back_off(
+    world: World, taker: str, silent: bool
+) -> None:
+    """Every server takes logins and refuses every CALL; then one of them takes it."""
+
+    async def main() -> float:
+        session = RtcSession(config(world))
+        await session.start()
+        session._servers.add(SECOND)
+        world.refusing = {FIRST, SECOND}
+        if silent:
+            world.alive.discard(HOST)
+        world.refuse()
+        await asyncio.sleep(30)
+        world.alive.add(FIRST)
+        await asyncio.sleep(3570)
+        world.refusing.discard(taker)
+        await back(session, 2, 3600)
+        took = asyncio.get_running_loop().time() - world.epoch - 3600
+        await session.close()
+        return took
+
+    took = run_virtual(main())
+    assert took <= 2 * ROUND
+    for kind in ("login", "call"):
+        times = [at for at, what, _ in world.done if what == kind and at < 3600]
+        assert len(times) <= 65
+        gaps = [b - a for a, b in itertools.pairwise(times) if a > 600]
+        assert min(gaps) >= session_mod.RECONNECT_MAX
+
+
+def test_an_answered_call_ends_the_search_also_when_its_link_fails(world: World) -> None:
+    """The server did its part: the next CALL goes out on the same login."""
+
+    async def no_link(call: Call) -> None:
+        call.answers += [(100, 1), (200, 2)]
+        raise DeviceTimeoutError("the RTC data channel's ICE did not connect in time")
+
+    async def main() -> None:
+        world.placing = None
+        session = RtcSession(config(world))
+        await session.start()
+        session._servers.add(SECOND)
+        world.placing = no_link
+        world.refuse()
+        await back(session, 2, 60)
+        await session.close()
+
+    run_virtual(main())
+    assert [(what, address) for _, what, address in world.done[2:]] == [
+        ("login", SECOND),
+        ("call", SECOND),
+        ("call", SECOND),
+    ]
+
+
+def test_a_live_480_between_two_data_calls_does_not_leave_a_server_that_takes_the_login(
+    world: World,
+) -> None:
+    """No login failed there, so the server keeps its login and CALL every 9 s."""
+
+    async def main() -> None:
+        session = RtcSession(config(world))
+        await session.start()
+        session._servers.add(SECOND)
+        client = session.shared_login()[0]
+        world.ends[-1][1].set()
+        while session._newest is None or session._newest.login.current is not None:
+            await asyncio.sleep(0.01)
+        world.refusing = {FIRST}
+        world.done.clear()
+        session.call_refused(client, CallRefusedError("refused", code=480))
+        await asyncio.sleep(600)
+        world.refusing = set()
+        await back(session, 2, 2 * failover_mod.RELOGIN_WAIT)
+        await session.close()
+
+    run_virtual(main())
+    assert {address for _, _, address in world.done} == {FIRST}
+
+
+def test_the_server_discover_led_to_has_had_its_turn() -> None:
+    servers = servers_mod.ServerPool()
+    servers.leave(FIRST, 100.0)
+    assert servers.next_try(101.0) is None
+    servers.logged_in(SECOND, 102.0)  # it refuses the CALL
+    assert servers.next_try(103.0) == FIRST
+
+
+def test_only_the_first_login_at_a_server_that_was_not_left_ends_the_search() -> None:
+    servers = servers_mod.ServerPool()
+    for tries, searching in ((1, False), (3, True)):
+        servers.logged_in(FIRST, 50.0)
+        servers.search(FIRST, stay=True)
+        assert [servers.next_try(100.0 + n) for n in range(tries)] == [FIRST, None, FIRST][:tries]
+        servers.logged_in(FIRST, 110.0)
+        assert servers.searching is searching
+
+
 @pytest.mark.parametrize(
     ("other_failed", "expected"), [(None, SECOND), (59.0, None), (60.0, SECOND)]
 )
@@ -687,7 +905,7 @@ def test_a_server_that_is_left_names_the_next_sign_in(
     other_failed: float | None, expected: str | None
 ) -> None:
     """``other_failed``: seconds since the other server's failure; a recent one is no way out,
-    but has its turn after DISCOVER. A login ends the search."""
+    but has its turn after DISCOVER. A taken CALL ends the search, a login does not."""
     servers = servers_mod.ServerPool()
     servers.add(SECOND)
     if other_failed is not None:
@@ -702,5 +920,7 @@ def test_a_server_that_is_left_names_the_next_sign_in(
     assert (servers.searching, servers.failed) == (True, 1 if other_failed is None else 2)
     servers.leave(SECOND, 200.0)
     servers.logged_in(SECOND, 201.0)
-    assert (servers.searching, servers.failed) == (False, 2)
+    assert (servers.searching, servers.failed) == (True, 2)
+    servers.found()
+    assert not servers.searching
     assert servers.take_last_login(202.0) == SECOND
