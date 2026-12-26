@@ -15,9 +15,10 @@ Whether commands are sealed is decided by the station's firmware until its first
 frame (:func:`~.config.commands_encrypted`), then as that frame was. Once a frame
 authenticated under the media key, sealing stays on for the link, across reconnects, and a
 clear NOTIFY frame is dropped. A command without a body is
-sent clear. Media and the RTCP route (commands carried on the media call) are not
-implemented. Declared (eufy app); parameters and storage verified on a HomeBase 3. See
-``docs/protocol/rtc-signaling.md`` § Station link.
+sent clear. The link carries no media and not the RTCP route (commands carried on the media
+call): a camera's live view has a live call of its own on the session's login
+(:class:`~.station_live.StationLiveOpener`). Declared (eufy app); parameters and storage
+verified on a HomeBase 3. See ``docs/protocol/rtc-signaling.md`` § Station link.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from .._logging import HexDump, LogThrottle, Payload, wire_logger
 from ..exceptions import (
@@ -43,7 +44,7 @@ from ..models import FrameCipher
 from ..p2p.crypto import FRAME_PLAIN
 from ..p2p.messages import decode_json_payload
 from ..p2p.session import _DATA_ANSWER_TYPES, CommandIdentity
-from ..p2p.session.core import Inbound
+from ..p2p.session.core import Inbound, _receipt_error
 from ..p2p.session.keys import SessionKeys
 from ..p2p.session.link import CommandRoute, LinkHost, LinkStats
 from ..p2p.session.stats import count_capped
@@ -199,6 +200,12 @@ class RtcLink:
     def link_generation(self) -> int:
         """Connections the RTC session brought up, the current one included."""
         return self._rtc.link_generation
+
+    @property
+    def rtc(self) -> RtcSession:
+        """The RTC session, whose login a live call shares
+        (:class:`~.station_live.StationLiveOpener`)."""
+        return self._rtc
 
     @property
     def keys(self) -> SessionKeys:
@@ -387,6 +394,30 @@ class RtcLink:
             return conn.channel.send_nowait(data, msg_type=DataMsgType.COMMAND)
         except CommunicationError as exc:
             raise StationUnreachableError(f"WebRTC data channel: {exc}") from exc
+
+    async def request(
+        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
+    ) -> None:
+        """Send one live command on the data channel (:meth:`send_command`; ``flag``: its
+        header byte 0x0e) and wait for the station's acknowledgement of that frame type.
+        Raises :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal,
+        :class:`~..exceptions.DeviceTimeoutError` when none comes within ``timeout`` and
+        :class:`~..exceptions.StationUnreachableError` without a connection or when it is
+        lost meanwhile."""
+
+        def match(inbound: Inbound) -> int | None:
+            return inbound.receipt() if inbound.type == frame_type else None
+
+        code = await self._session._request(
+            lambda: self.send_command(
+                plaintext, frame_type=frame_type, dev_type=channel, flag=flag
+            ),
+            match,
+            timeout=timeout,
+            label=f"live command {frame_type}",
+        )
+        if code:
+            raise _receipt_error(frame_type, cast(int, code))
 
     def _seals(self, conn: _Connection) -> bool:
         """Whether a command with a body is sealed on ``conn`` now."""

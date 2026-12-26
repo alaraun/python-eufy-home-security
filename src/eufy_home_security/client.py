@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     from .mqtt.locks import MqttLocks
     from .push.fcm import PushListener
     from .rtc.live_call import RtcLiveOpener
+    from .rtc.station_live import StationLiveOpener
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -526,18 +527,18 @@ class EufySecurity:
         A station the eufy app reaches only over WebRTC
         (:func:`~.devices.webrtc.app_webrtc_only`) is built only with ``rtc`` True and the
         ``rtc`` extra installed: its session runs over a :class:`~.rtc.link.RtcLink`
-        (commands, settings, parameters, history, notifications; no media yet), its
-        devices are built with it, and its P2P id is taken as given. It is held like a mains
-        station, or reached on demand by the rule of a P2P station (a battery camera, doorbell or
-        lock as its own station): its link connects for an operation and closes after the
-        model's keep-alive window idle (:func:`~.devices.model_settings.keepalive_window`: the
-        window the eufy app keeps the link of a product on its keep-alive list alive after a
-        command; for any other product, which the app lets drop, at the first idle check after the
-        operation). Otherwise it is skipped (:attr:`skipped_devices`, reason ``"rtc_unavailable"``);
-        a lock that is such a station and takes MQTT on its own (a T8532 or T85M1 from firmware
-        2.0.0.0) still has its lock served over MQTT (:class:`SkippedDevice`). The WebRTC link is
-        declared from the eufy app and verified on a HomeBase 3 for reading parameters and storage
-        only: opt in to try it.
+        (commands, settings, parameters, history, notifications; no recordings), its
+        cameras' live view over a live call beside it, its devices are built with it, and its
+        P2P id is taken as given. It is held like a mains station, or reached on demand by the
+        rule of a P2P station (a battery camera, doorbell or lock as its own station): its link
+        connects for an operation and closes after the model's keep-alive window idle
+        (:func:`~.devices.model_settings.keepalive_window`: the window the eufy app keeps the link
+        of a product on its keep-alive list alive after a command; for any other product, which
+        the app lets drop, at the first idle check after the operation). Otherwise it is skipped
+        (:attr:`skipped_devices`, reason ``"rtc_unavailable"``); a lock that is such a station and
+        takes MQTT on its own (a T8532 or T85M1 from firmware 2.0.0.0) still has its lock served
+        over MQTT (:class:`SkippedDevice`). The WebRTC link is declared from the eufy app and
+        verified on a HomeBase 3 for reading parameters and storage only: opt in to try it.
 
         ``_cloud_factory``, ``_discovery_port`` and ``_rtc_options`` are private seams for
         :mod:`eufy_home_security.testing` only: the factory is called like
@@ -1184,7 +1185,7 @@ class EufySecurity:
                 lock_cloud=self.cloud,
                 # listed_devices is replaced on each discovery: read it at call time
                 account_devices=lambda: self.listed_devices.values(),  # noqa: PLW0108
-                rtc_live=self._rtc_live_opener(device),
+                rtc_live=self._rtc_live_opener(device, session),
                 online_reading=partial(self.device_online, serial)
                 if serial in on_demand_stations and is_graded_lock(device)
                 else None,
@@ -1289,15 +1290,29 @@ class EufySecurity:
             return "rtc_unavailable"
         return None
 
-    def _rtc_live_opener(self, device: CloudDevice) -> RtcLiveOpener | None:
-        """The WebRTC live-call opener of a P2P station (``device``), for the devices the
+    def _rtc_live_opener(
+        self, device: CloudDevice, session: StationSession
+    ) -> RtcLiveOpener | StationLiveOpener | None:
+        """The WebRTC live-call opener of a station (``device``), for the devices the
         eufy app streams over WebRTC behind it: with ``rtc`` True, the ``rtc`` extra and
-        the station's WebRTC inputs; else None. Opens nothing until a live open asks."""
-        if app_webrtc_only(route_device(device)) or not self._rtc or not _rtc_extra_installed():
+        the station's WebRTC inputs; else None. A station reached only over WebRTC places
+        the calls on the login of its own ``session``, a P2P station on one of their own.
+        Opens nothing until a live open asks."""
+        if not self._rtc or not _rtc_extra_installed():
             return None
         config = self._rtc_config(device)
         if config is None:
             return None
+        if app_webrtc_only(route_device(device)):
+            from .rtc.link import RtcLink  # noqa: PLC0415 - the rtc package, for RTC stations only
+            from .rtc.station_live import StationLiveOpener  # noqa: PLC0415 - as above
+
+            if not isinstance(session.link, RtcLink):
+                return None
+            options = self._rtc_options_of("ice_factory", "heartbeat_interval")
+            return StationLiveOpener(
+                config, session.link, self._identity_provider(device.device_sn), **options
+            )
         from .rtc.live_call import RtcLiveOpener  # noqa: PLC0415 - the rtc package, on use
 
         options = self._rtc_options_of(*_RTC_LINK_OPTIONS, "heartbeat_interval")

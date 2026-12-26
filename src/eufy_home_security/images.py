@@ -69,7 +69,8 @@ class ImageSourceInfo:
     needs_media: bool
     """Whether it rides the link's media (live video, a recording's playback): a station
     whose session link carries none (:attr:`~.p2p.session.StationSession.carries_media`,
-    a WebRTC station link) cannot serve it."""
+    a WebRTC station link) cannot serve it, except live video on a WebRTC live call
+    (:meth:`~.station.Station.live_route`)."""
     typical_seconds: float
     """Time to the image on a HomeBase 3 over LAN, without decoding (order of magnitude:
     thumbnail 0.4 s, trigger frame 1.1-1.4 s)."""

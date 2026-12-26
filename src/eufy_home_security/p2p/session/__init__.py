@@ -809,6 +809,11 @@ class StationSession:
         return self._link.connected
 
     @property
+    def link(self) -> StationLink:
+        """The link this session runs over."""
+        return self._link
+
+    @property
     def link_generation(self) -> int:
         """The number of transports this session has brought up, the current one
         included: a value read on one connection never matches on a later one."""
@@ -884,8 +889,9 @@ class StationSession:
     def carries_media(self) -> bool:
         """Whether this session's link carries media: live video, a recording's download
         or playback, and so a recording's trigger frame. True on the P2P link; False on a
-        WebRTC station link, whose media call is not implemented (its media requests raise
-        :class:`UnsupportedError` before anything is sent)."""
+        WebRTC station link, whose media requests raise :class:`UnsupportedError` before
+        anything is sent: a camera's live view there is a WebRTC live call beside the
+        session (:meth:`~...station.Station.live_route`)."""
         return self._p2p_link is not None
 
     @property

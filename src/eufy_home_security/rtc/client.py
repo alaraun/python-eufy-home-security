@@ -383,10 +383,15 @@ class SignalingClient:
 
     async def _open_endpoint(self, name: str) -> _Endpoint:
         loop = asyncio.get_running_loop()
-        _, protocol = await loop.create_datagram_endpoint(
-            lambda: _Endpoint(self, name),
-            local_addr=("0.0.0.0", 0),  # noqa: S104 - answers arrive on any interface
-        )
+        protocol = _Endpoint(self, name)
+        try:
+            await loop.create_datagram_endpoint(
+                lambda: protocol,
+                local_addr=("0.0.0.0", 0),  # noqa: S104 - answers arrive on any interface
+            )
+        except BaseException:
+            protocol.closing = True  # the loop closes a half-made socket: not a lost one
+            raise
         if self._closed:  # closed while the socket opened
             protocol.close()
             raise SignalingError("RTC signaling client is closed")

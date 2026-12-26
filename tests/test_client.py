@@ -7092,11 +7092,13 @@ async def test_a_p2p_station_gets_a_live_call_opener_only_with_rtc(
         assert built._closed  # the client's close closes it with the station
 
 
-async def test_a_webrtc_only_station_gets_no_live_call_opener(
+async def test_a_webrtc_only_station_gets_the_opener_on_its_own_login(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A station the eufy app reaches only over WebRTC is served by its RTC link; it gets
-    no live-call opener even with ``rtc`` True, the extra and its WebRTC inputs."""
+    """A station the eufy app reaches only over WebRTC places live calls on the login of
+    its RTC link, never on a second one."""
+    from eufy_home_security.rtc.station_live import StationLiveOpener  # noqa: PLC0415
+
     monkeypatch.setattr(client_module, "_rtc_extra_installed", lambda: True)
     station = station_device(WEBRTC_STATION_SN, name="Pro") | RTC_INPUTS
     async with aiohttp.ClientSession() as http:
@@ -7106,7 +7108,10 @@ async def test_a_webrtc_only_station_gets_no_live_call_opener(
             built = eufy.stations[WEBRTC_STATION_SN]
         finally:
             await eufy.async_close()
-    assert built._rtc_live is None
+    opener = built._rtc_live
+    assert isinstance(opener, StationLiveOpener)
+    assert opener._link is built.session.link
+    assert opener._closed
 
 
 async def test_a_webrtc_only_standalone_camera_is_built_on_a_p2p_id_local_p2p_refuses(

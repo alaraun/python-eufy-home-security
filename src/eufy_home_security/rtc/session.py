@@ -61,6 +61,7 @@ from ..exceptions import (
     EufySecurityError,
     ProtocolError,
     SignalingError,
+    StationUnreachableError,
     UnsupportedError,
 )
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
@@ -129,6 +130,17 @@ MAX_ANSWER_CODES: Final = 16
 #: The newest connects :attr:`RtcSessionStats.last_attempts` keeps, and the answers of each.
 MAX_ATTEMPTS: Final = 10
 MAX_ATTEMPT_ANSWERS: Final = 8
+#: The resets of a re-login after a 480 that ended a call (:func:`relogin_resets`) before the
+#: session leaves the server. The library's bound: the eufy app logs in there every 9 s for as
+#: long as it is in use, and starts anew when it is opened again; the session never closes.
+RELOGIN_RESETS: Final = 1
+
+
+#: The errors a live call on the session's login ends with.
+RELOGIN_ENDS_CALLS: Final = (
+    "RTC live call hung up: a call on the station's login was refused with 480"
+)
+LOGIN_ENDS_CALLS: Final = "RTC live call hung up: the station's WebRTC login ended"
 
 
 class Restart(StrEnum):
@@ -150,9 +162,20 @@ def restart_plan(exc: BaseException, *, login_kept: bool) -> Restart:
     call."""
     if not login_kept or isinstance(exc, (UnsupportedError, ProtocolError)):
         return Restart.BACKOFF
-    if isinstance(exc, CallRefusedError) and exc.code == ResponseCode.UNAVAILABLE:
-        return Restart.RELOGIN
-    return Restart.CALL
+    return Restart.RELOGIN if _is_480(exc) else Restart.CALL
+
+
+def _is_480(exc: BaseException) -> bool:
+    return isinstance(exc, CallRefusedError) and exc.code == ResponseCode.UNAVAILABLE
+
+
+def relogin_resets(answers: Sequence[int]) -> int | None:
+    """How often the re-login after a 480 is reset, by the codes the newest data CALL was
+    answered with: without a bound when the server refused that CALL itself, so that a station
+    refused for long gets about one CALL per 9 s; :data:`RELOGIN_RESETS` when the 480 ended a
+    call that was answered or came to a live call."""
+    placing = ResponseCode.UNAVAILABLE in answers and ResponseCode.OK not in answers
+    return None if placing else RELOGIN_RESETS
 
 
 def restart_delay(exc: BaseException, *, sent: float | None, now: float) -> float:
@@ -967,14 +990,21 @@ class _AnswerRecord:
     info_fields: tuple[str, ...] = ()
 
 
+type CallsEnd = Callable[[Exception], None]
+"""Ends the calls another user placed on a session's login, with the cause (no wait)."""
+
+
 @dataclass(eq=False)
 class _Login:
     """The signaling login one run of the session keeps across its data calls."""
 
+    end_calls: CallsEnd = field(default=lambda _cause: None)
+    """Runs before the login's client closes or logs in again after a 480."""
     client: SignalingClient | None = None
     """None before a sign-in and after the client was dropped."""
     lost: Exception | None = None
-    """The socket error :attr:`client` reported; it is not used again."""
+    """Why :attr:`client` is not used again: its socket's error, a live CALL's 480 that came
+    between two data calls, or the failed login of a live CALL's server move."""
     current: _Attempt | None = None
     """The attempt a signaling loss ends: the one connecting or up."""
 
@@ -1032,6 +1062,9 @@ class RtcSession:
         self._failover = CallFailover(config.signaling_host, log_name=self._log_name)
         self._servers = self._failover.servers
         self._warned = LogThrottle()
+        self.on_calls_end: CallsEnd | None = None
+        """Ends the live call that shares the login (:meth:`shared_login`): called with the
+        cause when a 480 or the end of the login ends every call on it."""
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -1064,6 +1097,46 @@ class RtcSession:
     def contact_id(self) -> str | None:
         """The contact id of the newest connect's login; None without one."""
         return self._newest.signaling.contact_id if self._newest is not None else None
+
+    # ── the login's other calls ──────────────────────────────────────────────
+
+    def shared_login(self) -> tuple[SignalingClient, CallFailover]:
+        """The logged-in client of the connection that is up and the session's failover, for
+        a live call beside the data call. Raises
+        :class:`~.exceptions.StationUnreachableError` while not connected."""
+        attempt = self._attempt
+        if attempt is None or not _usable(attempt):
+            raise StationUnreachableError("the station's WebRTC session is not connected")
+        return attempt.signaling, self._failover
+
+    def call_refused(self, client: SignalingClient, exc: CallRefusedError) -> None:
+        """A live CALL on ``client`` was refused with 480: as the eufy app does, the data call
+        ends too, the client logs in again and the data call is placed anew. Nothing on a
+        client that is not the session's any more."""
+        attempt = self._newest
+        if attempt is None or attempt.login.client is not client:
+            return
+        if attempt.login.current is None:  # between two data calls: sign in for the next
+            attempt.login.lost = exc
+            self._servers.search(client.server)
+        else:
+            attempt.login.current.lose(exc)
+
+    def login_lost(self, client: SignalingClient, exc: Exception) -> None:
+        """A server move of a live CALL left ``client`` without a login: its calls end and the
+        session signs in on a new socket, at another server than that one. Nothing on another
+        client."""
+        attempt = self._newest
+        if attempt is None or attempt.login.client is not client:
+            return
+        attempt.login.lost = exc
+        self._servers.leave(client.server, asyncio.get_running_loop().time())
+        if attempt.login.current is not None:
+            attempt.login.current.lose(exc)
+
+    def _end_calls(self, cause: Exception) -> None:
+        if self.on_calls_end is not None:
+            self.on_calls_end(cause)
 
     def stats(self) -> RtcSessionStats:
         """What the connects so far reached (:class:`RtcSessionStats`)."""
@@ -1193,7 +1266,7 @@ class RtcSession:
         return f"{self._log_name}: running the RTC session"
 
     async def _run_loop(self, first: asyncio.Future[None]) -> None:
-        login = _Login()
+        login = _Login(self._end_calls)
         try:
             await self._connections(first, login)
         finally:
@@ -1245,7 +1318,8 @@ class RtcSession:
             if login.client is None:
                 await asyncio.sleep(REINIT_DELAY)
             else:
-                await self._restart(login, Restart.CALL, cause, attempt)
+                plan = Restart.RELOGIN if _is_480(cause) else Restart.CALL
+                await self._restart(login, plan, cause, attempt)
 
     async def _pause(self, silent: int) -> None:
         """Wait before the next CALL to a station silent on ``silent`` connects in a row. The
@@ -1263,9 +1337,17 @@ class RtcSession:
         self, login: _Login, plan: Restart, exc: BaseException, attempt: _Attempt | None
     ) -> None:
         """Wait for the next CALL on the kept login; after a 480 log in again first. A
-        re-login that cannot renew the client drops it: the next connect signs in."""
+        re-login that cannot renew the client, or whose resets (:func:`relogin_resets`) are
+        used up, drops it: the next connect signs in. With a bound on the resets, one whose
+        socket does not open counts as failed too, and the session leaves the server
+        (:meth:`~.servers.ServerPool.leave`)."""
         loop = asyncio.get_running_loop()
         if plan is Restart.RELOGIN and login.client is not None:
+            login.end_calls(CommunicationError(RELOGIN_ENDS_CALLS))
+            if login.lost is not None and _is_480(login.lost):
+                login.lost = None  # a live call's, while the data call closed: one login for both
+            server = login.client.server
+            resets = relogin_resets(attempt.call.codes if attempt and attempt.call else ())
 
             async def renew() -> SignalingClient:
                 await _drop_client(login)
@@ -1275,10 +1357,15 @@ class RtcSession:
 
             try:
                 await self._failover.relogin(
-                    login.client, renew, on_failed=lambda e: self._failed("re-login after a 480", e)
+                    login.client,
+                    renew,
+                    resets=resets,
+                    on_failed=lambda e: self._failed("re-login after a 480", e),
                 )
-            except Exception as failure:  # a new socket that failed: typed library or OS error
+            except Exception as failure:  # the socket or the last login: typed library or OS error
                 self._failed("signaling reset", failure)
+                if resets is not None:
+                    self._servers.leave(server, loop.time())
                 await _drop_client(login)
                 await asyncio.sleep(reconnect_delay(1))
                 return
@@ -1401,7 +1488,10 @@ class RtcSession:
         async def relay(exchange: Coroutine[Any, Any, None]) -> None:
             await exchange
             # The station's hang-up or 480; a local end comes after this task's cancel.
-            attempt.lose(SignalingError("the station ended the RTC data call"))
+            ended = "the station ended the RTC data call"
+            if attempt.call is not None and ResponseCode.UNAVAILABLE in attempt.call.codes:
+                attempt.lose(CallRefusedError(ended, code=ResponseCode.UNAVAILABLE))
+            attempt.lose(SignalingError(ended))
 
         _call, _answer, channel = await connect_data_call(
             attempt,
@@ -1483,6 +1573,7 @@ class RtcSession:
                     attempt.signaling.hangup(attempt.call)  # a private call: no HANGUP
             return
         if attempt.signaling is login.client:
+            login.end_calls(CommunicationError(LOGIN_ENDS_CALLS))
             login.client, login.lost = None, None
         await attempt.signaling.close()  # ends the call (no HANGUP: a private call)
 
@@ -1498,6 +1589,7 @@ async def _drop_client(login: _Login) -> None:
     close is logged at DEBUG, not raised."""
     client, login.client, login.lost = login.client, None, None
     if client is not None:
+        login.end_calls(CommunicationError(LOGIN_ENDS_CALLS))
         task = asyncio.get_running_loop().create_task(client.close())
         task.add_done_callback(log_failure(_LOGGER, "closing the RTC signaling client"))
         await _finish(task)

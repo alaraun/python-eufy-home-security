@@ -263,7 +263,8 @@ verification status). `Station.image_sources(device_sn)` lists the sources the s
 serves for the camera, from one decision that also refuses the others before anything is
 sent: no `TRIGGER_FRAME` on a standalone device, no `LIVE` where the live open is
 refused, and neither of the two (`needs_media`) where the session's link carries no media
-(`StationSession.carries_media`: False on a WebRTC station link).
+(`StationSession.carries_media`: False on a WebRTC station link), except a `LIVE` that
+comes from a WebRTC live call.
 
 - `Station.async_event_image(event, source)` → `CameraImage`: the thumbnail
   (`async_event_thumbnail`, JPEG only: an obfuscated still raises `UnsupportedError`,
@@ -439,11 +440,13 @@ routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` befor
 anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
 reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`),
 `Station.preset_image_support` and `Station.live_route` (`NONE`). The exception is a
-device behind a P2P station whose handler's open and stop over WebRTC the library builds,
+device behind a station whose handler's open and stop over WebRTC the library builds,
 with the consumer's opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live
 view opens over WebRTC, each command on the call the station's command rule picks
 (`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its
 live image and live snapshot are taken there too (`Station.live_route` reads `RTC_CALL`).
+Behind a station reached only over WebRTC that call shares the station's login, one at a
+time ([rtc-signaling.md](rtc-signaling.md#behind-a-webrtc-only-station-app)).
 A product the table does not list gets the defaults: `single` standalone, `station`
 behind a station.
 
@@ -527,7 +530,8 @@ on their own the T8172 and T8172E (eufyCam S4), T8174 (eufyCam E52), T8180 (Solo
 T8215 (Video Doorbell S4), T8217 (Video doorbell C45), T8223 (C31), T8224 (C30), T8404
 (Window Camera E10), T8L60 (TrackLight Cam S1), the T8532 and T85M1 locks from their
 firmware 2.0.0.0, and the T8170 in its window above. The library serves such a station
-over its WebRTC link with the opt-in (no media yet), its P2P id taken as given
+over its WebRTC link with the opt-in (no media but its cameras' live video), its P2P id
+taken as given
 ([rtc-signaling.md § Station link](rtc-signaling.md#station-link)), else leaves it out
 with every device paired to it (`SkippedDevice` reason `rtc_unavailable`, or `webrtc_only`
 without the signaling inputs); the T8532 or T85M1 left out this way still has its lock
@@ -620,7 +624,7 @@ the T8172 and T8172E), which get none. A device whose `is_support_multi_live_str
 true (a thing-description property, read as the WebRTC route properties are: the T8172,
 T8172E and T8174 behind a T8N00, T9000, T7000 or T8040, the T8404 behind a T8N00 or T9000,
 the T8172, T8172E and T8404 from firmware 0.0.6.0; stations the eufy app reaches only over
-WebRTC, behind which the library opens no live view) opens its layout as one lens
+WebRTC) opens its layout as one lens
 (`stitch_mode` 1, `chn_list` kept) named by `view_mode`: the fixed lens alone 0, the
 moving lens alone 1, stacked with the fixed lens on top 12 (the moving lens on top 13),
 picture in picture by `station_video_type` (0: 0, 1: 1, 5: 9, 9: 5, else -1); an empty

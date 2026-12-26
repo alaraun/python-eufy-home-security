@@ -282,6 +282,7 @@ from .quick_response import StationQuickResponse
 if TYPE_CHECKING:
     from ..devices.online import OnlineReading
     from ..rtc.live_call import LiveCommand, RtcLiveOpener
+    from ..rtc.station_live import LiveHold, LiveSlot, StationLiveOpener
     from ..storage import SessionCache
 
 _LOGGER = logging.getLogger(__name__)
@@ -1269,7 +1270,7 @@ class Station:
         login_country: Callable[[], str | None] | None = None,
         lock_cloud: LockCloud | None = None,
         account_devices: Callable[[], Iterable[CloudDevice]] | None = None,
-        rtc_live: RtcLiveOpener | None = None,
+        rtc_live: RtcLiveOpener | StationLiveOpener | None = None,
         online_reading: Callable[[], OnlineReading | None] | None = None,
     ) -> None:
         """``listed_settings`` gives the read-only settings listed for a product code
@@ -2115,6 +2116,8 @@ class Station:
         states and cancel their expiry and the held garage doors' and locks' expiry."""
         await self._managed.close()
         try:
+            if self._rtc_live is not None and self._rtc_slot is not None:
+                await self._rtc_live.close()  # its call is on the session's login
             await self.session.async_close()
         finally:
             if self._rtc_live is not None:
@@ -3308,7 +3311,7 @@ class Station:
         (:func:`~..devices.live_view.default_lens_view`). Only a HomeBase 3 is sent the
         layout, as the app does; other stations and cameras ignore it.
 
-        A device the eufy app streams over WebRTC behind this (P2P) station opens on a
+        A device the eufy app streams over WebRTC behind this station opens on a
         WebRTC live call where the library sends its handler's open and stop there
         (:meth:`live_support`; needs ``EufySecurity(..., rtc=True)`` and the ``rtc``
         extra), its open carrying the layout as above (from the lens list the station
@@ -3320,7 +3323,10 @@ class Station:
         or raises :class:`~..exceptions.DeviceTimeoutError` when that call outlasts
         :data:`RTC_IMAGE_CALL_WAIT` (:meth:`async_camera_image`), which also counts the
         close of that call's connection (a TURN allocation on an unreachable TURN server
-        can take 30 s and more to close).
+        can take 30 s and more to close). A station the eufy app reaches only over WebRTC
+        carries one live call at a time: while another view is open or opening there, of any
+        camera, the open raises :class:`~..exceptions.LiveCallBusyError` at once, and it
+        waits as above for a live image's call of any camera.
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
@@ -3518,11 +3524,11 @@ class Station:
         a WebRTC live call (:meth:`_rtc_route`), else
         :attr:`~..devices.live_open.LiveRoute.P2P` on this station's session.
         :attr:`~..devices.live_open.LiveRoute.NONE` where it opens none: a device not
-        paired here, an open the library refuses (:meth:`live_support` then says why) or a
-        session whose link carries no media (a WebRTC station link). A paired device with
-        no live stream of its own (a sensor, the station itself) reads ``P2P``, as
-        :meth:`live_support` treats a model without a recorded open: the library still
-        tries its open."""
+        paired here, an open the library refuses (:meth:`live_support` then says why) or,
+        without a live call, a session whose link carries no media (a WebRTC station link).
+        A paired device with no live stream of its own (a sensor, the station itself) reads
+        ``P2P``, as :meth:`live_support` treats a model without a recorded open: the library
+        still tries its open."""
         if not self._is_paired(device_sn) or self._live_refusal(device_sn, rtc=True) is not None:
             return LiveRoute.NONE
         if self._rtc_route(device_sn) is not None:
@@ -3555,6 +3561,13 @@ class Station:
             "on its own" if connect is ConnectType.SINGLE else f"behind a {connect.value} station"
         )
 
+    @property
+    def _rtc_slot(self) -> LiveSlot | None:
+        """The one live call of a station reached only over WebRTC
+        (:class:`~..rtc.station_live.LiveSlot`); None where live calls have no such limit."""
+        slot: LiveSlot | None = getattr(self._rtc_live, "slot", None)
+        return slot
+
     def _rtc_route(self, device_sn: str) -> tuple[LiveOpen, LiveStop] | None:
         """The open and stop the library sends ``device_sn`` on a WebRTC live call: where
         the eufy app streams it over WebRTC behind this station (:meth:`app_uses_webrtc`,
@@ -3576,22 +3589,36 @@ class Station:
         opened for itself on ``channel`` ends first (waited for at most
         :data:`RTC_IMAGE_CALL_WAIT`, then :class:`~..exceptions.DeviceTimeoutError`), and a
         live image asked while this open is under way waits for it and takes its keyframe
-        from this call (:meth:`_rtc_live_image`)."""
+        from this call (:meth:`_rtc_live_image`).
+
+        A station with one live call (:attr:`_rtc_slot`) raises
+        :class:`~..exceptions.LiveCallBusyError` at once while another view is open or
+        opening there; the wait is then for a live image's call of any camera, or for the
+        stop of a view being closed."""
+        slot = self._rtc_slot
+        if slot is not None and (self._rtc_view_opens or slot.viewing):
+            slot.refuse()
+        hold: LiveHold | None = None
         opened = asyncio.Event()
         opens = self._rtc_view_opens.setdefault(channel, [])
         opens.append(opened)
         try:
             try:
                 async with asyncio.timeout(RTC_IMAGE_CALL_WAIT):
-                    while (image_call := self._rtc_image_calls.get(channel)) is not None:
-                        await image_call.wait()
+                    if slot is not None:
+                        while slot.holder is not None:
+                            await slot.wait_freed()
+                        hold = slot.take(channel, image=False)
+                    else:
+                        while (image_call := self._rtc_image_calls.get(channel)) is not None:
+                            await image_call.wait()
             except TimeoutError:
                 raise DeviceTimeoutError(
                     f"a live image's call on channel {channel} did not end within "
                     f"{RTC_IMAGE_CALL_WAIT:g}s",
                     device_sn=device.device_sn,
                 ) from None
-            return await self._rtc_open(device, channel, lens_view)
+            return await self._rtc_open(device, channel, lens_view, hold)
         finally:
             opened.set()
             opens.remove(opened)
@@ -3599,11 +3626,34 @@ class Station:
                 del self._rtc_view_opens[channel]
 
     async def _rtc_open(
-        self, device: CloudDevice, channel: int, lens_view: LensView | None
+        self,
+        device: CloudDevice,
+        channel: int,
+        lens_view: LensView | None,
+        hold: LiveHold | None = None,
     ) -> LiveStream:
         """The live view of ``device`` on a WebRTC live call (:meth:`_rtc_route`), in the
         layout ``lens_view`` of its lenses as :meth:`_session_live` opens it, from the lens
-        list the station holds (no parameter read)."""
+        list the station holds (no parameter read). ``hold``: the station's one live call,
+        taken for this open (:attr:`_rtc_slot`); the station's session connects first, and
+        the hold is released when this raises."""
+        try:
+            if hold is not None:
+                await self.session.async_connect()
+            return await self._rtc_placed(device, channel, lens_view, hold)
+        except BaseException:
+            if hold is not None:
+                hold.release()
+            raise
+
+    async def _rtc_placed(
+        self,
+        device: CloudDevice,
+        channel: int,
+        lens_view: LensView | None,
+        hold: LiveHold | None,
+    ) -> LiveStream:
+        """:meth:`_rtc_open` on the login as it is."""
         from ..rtc.live_call import (  # noqa: PLC0415 - the rtc package, on use only
             ENCRYPTING_STATIONS,
             rtc_open_command,
@@ -3653,13 +3703,21 @@ class Station:
                 solo=is_solo(self.serial, firmware),
             )
 
+        encrypted = self.serial[:5] in ENCRYPTING_STATIONS
+        on_slot: dict[str, Any] = {}
+        if hold is not None:
+            from ..rtc.station_live import seals_frames  # noqa: PLC0415 - as above
+
+            encrypted = seals_frames(self.serial, firmware)
+            on_slot["hold"] = hold
         order = next(self._open_order)
         stream = await opener.open(
             channel=channel,
             open_command=open_command,
             stop_command=rtc_stop_command(stop, channel, account_id, route_of=route_of(marks[1])),
-            encrypted=self.serial[:5] in ENCRYPTING_STATIONS,
+            encrypted=encrypted,
             sealed=seals_commands(self.serial, firmware),
+            **on_slot,
         )
         self._record_view(channel, order, stream, view.view)
         return stream
@@ -3672,6 +3730,12 @@ class Station:
         behind :meth:`live_support`'s ``UNKNOWN`` and every refused live open."""
         if rtc and self._rtc_route(device_sn) is not None:
             return None
+        if self._rtc_slot is not None and self.app_uses_webrtc(device_sn):
+            return (
+                f"the eufy app streams a {self._product_code(device_sn)} "
+                f"{self._where(device_sn)} over WebRTC with a live open this library does "
+                "not send"
+            )
         routed = self._over_webrtc(device_sn, "streams")
         if routed is not None:
             return routed
@@ -4194,7 +4258,8 @@ class Station:
         :class:`~..exceptions.LiveStreamLimitError`; a standalone camera with its stream
         open raises :class:`~..exceptions.CommunicationError`. With ``wait`` it waits for
         a stream to end instead. On a station whose session carries no media (a WebRTC
-        station link, :attr:`~..p2p.session.StationSession.carries_media`) both forms raise
+        station link, :attr:`~..p2p.session.StationSession.carries_media`) the form with
+        ``recording``, and the live one of a camera without a WebRTC live call, raise
         :class:`~..exceptions.UnsupportedError` before anything is sent.
 
         A camera streamed over a WebRTC live call (:meth:`live_route`) gives its live
@@ -4207,7 +4272,9 @@ class Station:
         :class:`~..exceptions.DeviceBusyError` while it runs, and a live view asked
         meanwhile opens after its own call ends. A cancel of the caller does not stop it:
         it runs on up to :data:`RTC_LIVE_IMAGE_TIMEOUT`, so cap such a snapshot with that
-        bound, not a P2P snapshot's.
+        bound, not a P2P snapshot's. Behind a station reached only over WebRTC it raises
+        :class:`~..exceptions.LiveCallBusyError` at once while a live view of another camera
+        is open or opening there.
         """
         ch = self._media_channel(device_sn, channel)
         if recording is not None:
@@ -4411,10 +4478,10 @@ class Station:
         no recordings (no trigger frame). ``LIVE`` only where the library sends the device
         a live open: not where the open is refused (:meth:`live_support` is then
         ``UNKNOWN`` with the reason). On a station whose session link carries no media (a
-        WebRTC station link, :attr:`~..p2p.session.StationSession.carries_media`) neither
-        ``TRIGGER_FRAME`` nor ``LIVE`` (:attr:`~..images.ImageSourceInfo.needs_media`):
-        ``THUMBNAIL`` alone. Offer only these; the others raise
-        :class:`~..exceptions.UnsupportedError` before anything is sent."""
+        WebRTC station link, :attr:`~..p2p.session.StationSession.carries_media`) no
+        ``TRIGGER_FRAME`` (:attr:`~..images.ImageSourceInfo.needs_media`), and ``LIVE`` only
+        for a camera with a WebRTC live call (:meth:`live_route`). Offer only these; the
+        others raise :class:`~..exceptions.UnsupportedError` before anything is sent."""
         self.channel_for(device_sn)  # raises for a device not paired here
         return tuple(s for s in ImageSource if self._source_refusal(device_sn, s) is None)
 
@@ -4432,7 +4499,8 @@ class Station:
             (reason := self._live_refusal(device_sn, rtc=True)) is not None
         ):
             return reason
-        if IMAGE_SOURCES[source].needs_media and not self.session.carries_media:
+        on_call = source is ImageSource.LIVE and self._rtc_route(device_sn) is not None
+        if IMAGE_SOURCES[source].needs_media and not (self.session.carries_media or on_call):
             return f"a {source} image needs media, which this station's WebRTC link does not carry"
         return None
 
@@ -4487,7 +4555,10 @@ class Station:
         live view of that camera: an image asked while a view opens waits for that view, and
         a view asked while the image's own call runs opens after it ends. Its frames carry
         no picture size: no ``width`` and ``height``, and ``wait`` and ``full_resolution``
-        do not apply. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
+        do not apply. Behind a station reached only over WebRTC, which carries one live call
+        at a time, it raises :class:`~..exceptions.LiveCallBusyError` at once while a live
+        view of another camera is open or opening there, and waits its turn behind another
+        camera's live image. Such an image takes at most :data:`RTC_LIVE_IMAGE_TIMEOUT`, then
         :class:`~..exceptions.DeviceTimeoutError` (:meth:`live_route` names the route).
 
         Raises :class:`~..exceptions.UnsupportedError` for a device not paired here or a
@@ -4724,6 +4795,7 @@ class Station:
                 device_sn=device.device_sn,
             )
 
+        slot = self._rtc_slot
         frame: MediaFrame | None = None
         while frame is None:
             views = [
@@ -4734,6 +4806,10 @@ class Station:
                     frame = await _within(deadline, anext(tap, None), late)
             elif opens := self._rtc_view_opens.get(channel):
                 await _within(deadline, opens[0].wait(), late)
+            elif slot is not None and (self._rtc_view_opens or slot.viewing):
+                slot.refuse()
+            elif slot is not None and slot.holder is not None:
+                await _within(deadline, slot.wait_freed(), late)
             else:
                 frame = await self._rtc_own_call_keyframe(device, channel, deadline, late)
         _LOGGER.debug(
@@ -4769,9 +4845,11 @@ class Station:
 
         if call_deadline < deadline:
             deadline, late = call_deadline, call_late
+        slot = self._rtc_slot
+        hold = None if slot is None else slot.take(channel, image=True)
         ended = self._rtc_image_calls[channel] = asyncio.Event()
         try:
-            stream = await _within(deadline, self._rtc_open(device, channel, None), late)
+            stream = await _within(deadline, self._rtc_open(device, channel, None, hold), late)
             async with stream:
                 return await _within(deadline, _fresh_keyframe_frame(stream), late)
         finally:

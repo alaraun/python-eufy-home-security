@@ -238,6 +238,7 @@ class PipeIce:
     def __init__(self, server: FakeRtcServer | None = None) -> None:
         self._server = server
         self._inbox: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._ended = asyncio.Event()
         self.peer: PipeIce | None = None
         self.credentials: tuple[str, str] | None = None
         self.remote_candidates: list[str] = []
@@ -262,7 +263,8 @@ class PipeIce:
         if server is None:
             return
         if not server.ice_connects:
-            await asyncio.Event().wait()
+            await self._ended.wait()
+            raise CommunicationError("RTC ICE closed while it connected")
         await server.client_candidate.wait()
         device = server.answer_info
         call = server.call_info
@@ -294,6 +296,7 @@ class PipeIce:
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
+            self._ended.set()
             self._inbox.put_nowait(None)
             if self.peer is not None:
                 self.peer._inbox.put_nowait(None)
@@ -401,6 +404,8 @@ class FakeRtcServer(asyncio.DatagramProtocol):
         """The kind of the newest CALL received."""
         self._tasks: set[asyncio.Task[None]] = set()
         self._pipes: list[PipeIce] = []
+        self._pipe_kinds: dict[PipeIce, int] = {}
+        """The kind of the CALL each connected device end serves."""
         self._calls: list[tuple[CallBody, Header, tuple[str, int]]] = []
         self._trickled: set[tuple[int, tuple[str, int]]] = set()
         """The CALLs the station sends its candidate for, by :attr:`Received.key`."""
@@ -456,6 +461,7 @@ class FakeRtcServer(asyncio.DatagramProtocol):
     def _attach_live(self, device: PipeIce) -> bool:
         """Hand the device end of a live call to :attr:`live_device`, of a data call to
         :attr:`data_device`; False for any other call."""
+        self._pipe_kinds[device] = self.last_call_kind
         if self.data_device is not None and self.last_call_kind == DATA_CALL_KIND:
             self.data_device.attach_data(
                 device, self._keyed_call(), prefixed=self.device_info.data_channel
@@ -567,15 +573,33 @@ class FakeRtcServer(asyncio.DatagramProtocol):
                 ports.append(port)
         return ports
 
-    def hang_up(self) -> None:
-        """The station hangs up the last call."""
-        body, _, addr = self._calls[-1]
+    def _last_call(self, kind: int | None) -> tuple[CallBody, Header, tuple[str, int]]:
+        """The last CALL received, or the last one of ``kind``."""
+        if kind is None:
+            return self._calls[-1]
+        uuids = {
+            CallBody.decode(item.body).uuid
+            for item in self.placed_calls()
+            if _call_kind(item.payload) == kind
+        }
+        return next(call for call in reversed(self._calls) if call[0].uuid in uuids)
+
+    def hang_up(self, kind: int | None = None) -> None:
+        """The station hangs up the last call (of ``kind``, when given)."""
+        body, _, addr = self._last_call(kind)
         self._device_packet(MessageType.HANGUP, body, None, addr)
 
-    async def break_link(self) -> None:
-        """The station's side of every ICE connection goes away."""
+    def refuse(self, kind: int, code: int = 480) -> None:
+        """Answer the last CALL of ``kind``, already answered, with the error ``code``."""
+        body, header, addr = self._last_call(kind)
+        self.send(header.response(code), body.without_attachment().encode(), addr)
+
+    async def break_link(self, kind: int | None = None) -> None:
+        """The station's side of every ICE connection goes away (of the calls of ``kind``,
+        when given)."""
         for pipe in self._pipes:
-            await pipe.close()
+            if kind is None or self._pipe_kinds.get(pipe) == kind:
+                await pipe.close()
 
     def send_candidate(self, number: int = 0, line: str = DEVICE_CANDIDATE) -> None:
         """The station sends a candidate INFO on the last call (again, for a seen number)."""
@@ -910,6 +934,10 @@ class FakeRtcStation(FakeRtcServer):
     False, clear). ``dump_on_connect`` sends the parameter dump unasked once a data
     channel is up. A frame longer than ``message_len`` goes out in parts. It leaves out the
     20-byte outer head a HomeBase 3 puts before its messages.
+
+    With :attr:`live_device` set it also serves a camera's live call (kind 6) beside its data
+    link, as a station the eufy app reaches only over WebRTC does; :meth:`hang_up`,
+    :meth:`refuse` and :meth:`break_link` with a call kind end one of the two.
     """
 
     sealed: bool = True

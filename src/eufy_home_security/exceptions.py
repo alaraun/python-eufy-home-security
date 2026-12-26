@@ -367,6 +367,15 @@ class DeviceBusyError(CommunicationError):
     """
 
 
+class LiveCallBusyError(DeviceBusyError):
+    """The station's one WebRTC live call is taken by a live view; nothing was sent.
+
+    A station reached only over WebRTC carries one live call at a time. Raised at once for
+    a live view while another one is open or opening there, and for a live image or
+    snapshot of another camera than the open view's. Close that view, then ask again.
+    """
+
+
 class LiveStreamLimitError(CommunicationError):
     """The station already carries this library's maximum of extra sessions; nothing was sent.
 

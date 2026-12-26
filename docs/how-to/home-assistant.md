@@ -2716,7 +2716,7 @@ A camera has three image sources, described as data in `IMAGE_SOURCES`
 and descriptions from it rather than restating them, and offer for a camera only the
 sources `station.image_sources(device_sn)` lists: a standalone device has no
 `TRIGGER_FRAME`, a camera without a live open no `LIVE`, and a station whose session
-carries no media (a WebRTC station link) neither of the two (`needs_media`). Another
+carries no media (a WebRTC station link) no `TRIGGER_FRAME`. Another
 source raises `UnsupportedError` before anything is sent.
 
 | `ImageSource` | what | size | camera | typical |
@@ -2809,17 +2809,17 @@ image.
 
 **Other rules:**
 - **Offer what `station.image_sources(device_sn)` lists.** Behind a station reached
-  over P2P it is all three, behind a station served over WebRTC `THUMBNAIL` alone (its
-  link carries no media); a standalone camera (T8170) lists no recordings, so it offers `THUMBNAIL`
-  (its newest event still, through the event-count query) and `LIVE`, and
-  `TRIGGER_FRAME` raises `UnsupportedError` at once. Its history listing is graded
-  per verb: 10011 measured unanswered on a standalone T8170 (verification log, *T8170
-  event history and stills*); the verb the app sends it and every station outside the
-  HomeBase 3 group, 10017 (`history_query_verb`), is declared from the app, answered by
-  a HomeBase 2 and not observed on a standalone camera. An unanswered 10017 query ends
-  after one resend with `DeviceTimeoutError`, a reply without rows ends the listing
-  empty; `THUMBNAIL` stays a standalone camera's only still until a log shows 10017
-  rows. Its stills come in the V1
+  over P2P it is all three, behind a station served over WebRTC `THUMBNAIL` and `LIVE` (its
+  link carries no media, the live image rides a live call); a standalone camera (T8170)
+  lists no recordings, so it offers `THUMBNAIL` (its newest event still, through the
+  event-count query) and `LIVE`, and `TRIGGER_FRAME` raises `UnsupportedError` at once.
+  Its history listing is graded per verb: 10011 measured unanswered on a standalone
+  T8170 (verification log, *T8170 event history and stills*); the verb the app sends it
+  and every station outside the HomeBase 3 group, 10017 (`history_query_verb`), is
+  declared from the app, answered by a HomeBase 2 and not observed on a standalone
+  camera. An unanswered 10017 query ends after one resend with `DeviceTimeoutError`, a
+  reply without rows ends the listing empty; `THUMBNAIL` stays a standalone camera's
+  only still until a log shows 10017 rows. Its stills come in the V1
   `eufysecurity` format, which the library decodes: the integration gets a JPEG.
   `LIVE` is listed only where the library sends the camera a live open: not where the
   open is refused (`live_support` is then `UNKNOWN` with the reason), such as a camera
@@ -2895,16 +2895,16 @@ opened differently from the same camera on its own, the library implements only 
 those opens, and the app streams some devices over WebRTC from a firmware on (most T8170
 units on their own from 3.4.0.0; `station.app_uses_webrtc(device_sn)` evaluates the app's
 rule), which the library does not implement, except the live view of a camera behind a
-HomeBase 3 or T8025 whose handler's open and stop the library builds (the T8215, the
-T8223/T8224 doorbells and others; the library sends each on the WebRTC call the eufy app
-picks: the live call or the station's data call, opened beside it on the same login): with
-`EufySecurity(..., rtc=True)` and the `rtc` extra that one is `DECLARED` and
-`async_open_live` returns a `RtcLiveStream` (iterate and close it as the P2P
-`MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both satisfy;
-the client's close ends it, no live stop sent). Users report a picture from a T8215 and a
-T8223 behind a HomeBase 3, no other model yet. A WebRTC live view is not authenticated:
-someone on the network path can watch parts of it and replace the picture. That path may
-include eufy's relay server, also for a station on the same LAN
+HomeBase 3, T8025, T9000, T8N00, T7000 or T8040 whose handler's open and stop the library
+builds (the T8215, the T8223/T8224 doorbells and others; the library sends each on the
+WebRTC call the eufy app picks: the live call or the station's data call, opened beside it
+on the same login): with `EufySecurity(..., rtc=True)` and the `rtc` extra that one is
+`DECLARED` and `async_open_live` returns a `RtcLiveStream` (iterate and close it as the
+P2P `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both
+satisfy; the client's close ends it, no live stop sent). Users report a picture from a
+T8215 and a T8223 behind a HomeBase 3, no other model yet. A WebRTC live view is not
+authenticated: someone on the network path can watch parts of it and replace the picture.
+That path may include eufy's relay server, also for a station on the same LAN
 ([rtc-signaling.md § Direct or relayed](../protocol/rtc-signaling.md#direct-or-relayed)). Do
 not base a security decision on it, and say both where the user turns the option on
 ([rtc-signaling.md § Media plane](../protocol/rtc-signaling.md#media-plane)). Its live
@@ -2934,7 +2934,10 @@ how the library carries a device's live stream (`LiveRoute.P2P`, `RTC_CALL` on a
 call, `NONE`); use it rather than `app_uses_webrtc`, which is the app's route. The eufy
 app runs one WebRTC live player per station (opening one releases the previous), so it
 never places two live calls to one station at once; whether a station takes more than one
-is not measured. Two live views of one camera still place two calls. Where the stop or the
+is not measured. Behind a HomeBase 3 or T8025 two live views of one camera still place two
+calls; behind a T9000, T8N00, T7000 or T8040 the library keeps to one live call, and another
+open raises `LiveCallBusyError` ([rtc-signaling.md § Behind a WebRTC-only
+station](../protocol/rtc-signaling.md#behind-a-webrtc-only-station-app)). Where the stop or the
 open rides the data call, the open places that call first and fails with its error (as a
 live call's below); closing the last stream that needs it hangs it up, and a stream closed
 after its data call ended sends no stop. That is a library bound: the close never places a
@@ -2983,9 +2986,8 @@ adds.
 A live-call (WebRTC) open of a camera that lists lenses opens the same way: every lens
 stacked unless `lens_view` asks another layout, so the picture keeps the same 8:9 shape.
 The products whose data declares a lens list (T7100, T8E00, T8E00E, T8P10) send their
-open on the live call only behind a T7000 or T8040, stations the eufy app reaches only
-over WebRTC, behind which the library opens no live view: none of them opens this way.
-Not verified on hardware.
+open on the live call only behind a station the eufy app reaches only over WebRTC. Not
+verified on hardware.
 
 #### What the library gives you
 
@@ -4722,6 +4724,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `CommandNotAppliedError` | surface to the user; usually a wrong owner id or an unpaired channel |
 | `InviteCodeError` (from `async_accept_invite`) | not a reauth: the invitation needs the code its inviter shared. Show the form again with an error: `missing` → "enter the code", otherwise "wrong code". Nothing was sent |
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
+| `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open behind a station that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
 | `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it by itself; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too. For every `cause` but `unwrap_failed` the repair can offer a key override as a second choice ([§ A key filed under another cipher](#a-key-filed-under-another-cipher)) |
@@ -5268,11 +5271,24 @@ a product the eufy app keeps a link alive for after a command; on the T8170, T82
 and T8224, whose link the app lets drop, within 5 s), so its state between operations
 comes from the cloud's device list and pushes. Its `SessionStats.connects_by_path` counts
 `webrtc`, and its session carries no media (`station.session.carries_media` is False):
-live view, recordings (download, playback and its 1025 command), a recording's trigger
+recordings (download, playback and its 1025 command), a recording's trigger
 frame and the snapshot trigger raise `UnsupportedError` before anything is sent, as does a
-feature its model's data grades unknown. `station.image_sources(device_sn)` lists
-`THUMBNAIL` alone for its cameras (the history and the station's still ride the data
-channel), so a refresh source picked from it never lands on a refused one.
+feature its model's data grades unknown. The live view of a camera behind a T9000, T8N00,
+T7000 or T8040 rides a WebRTC live call beside the session (`station.live_route(device_sn)`
+is `RTC_CALL`, `live_support` `DECLARED`; not seen on hardware), and so do its live image
+and live snapshot. `station.image_sources(device_sn)` lists `THUMBNAIL` and `LIVE` for such a
+camera (the history and the station's still ride the data channel), so a refresh source
+picked from it never lands on a refused one.
+
+Such a station carries one live call at a time. A live view asked while another is open there,
+and a live image or snapshot of another camera than the open view's, raise `LiveCallBusyError`
+(a `DeviceBusyError`) at once, nothing sent: say that another camera's live view is open, and
+keep the last picture. Share one library stream among the viewers of a camera
+(`StreamBroadcast`). Live images of several cameras asked together take turns, each within
+`RTC_LIVE_IMAGE_TIMEOUT`. When the signaling server refuses a call with 480, the live view and
+the station's link both end, as in the eufy app: `ConnectionChanged` says so, the link comes
+back by itself, and the consumer opens the view again.
+
 `async_get_storage()` sends the storage query the eufy app sends the model (the 1307
 record, on a T8040 the 11020 disk list, whose `StorageInfo` leaves the fields that reply
 lacks None: [commands.md § Disk
@@ -5282,7 +5298,7 @@ a paired device, goes as its body inside the link's seal, as the eufy app sends 
 guard mode is declared (eufy app): the arm goes as the 1350 payload with 1224 over the
 data channel. The link is declared from the eufy app and verified on a HomeBase 3 for reading
 parameters and storage only: offer it as an experimental option, off by default. The same option opens the WebRTC live views
-of cameras behind a HomeBase 3 or T8025, which are not authenticated
+of its cameras and of those behind a HomeBase 3 or T8025, which are not authenticated
 ([Which cameras stream](#which-cameras-stream)). Both need eufy's signaling server for every
 connect and may run over eufy's relay, also on the station's LAN: do not call them local.
 Without the opt-in or the extra the station

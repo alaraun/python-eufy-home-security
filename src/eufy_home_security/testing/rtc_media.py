@@ -410,6 +410,8 @@ class FakeLiveDevice:
         self._channels: list[RtcpChannel | KcpDataChannel] = []
         self._tasks: set[asyncio.Task[None]] = set()
         self._video: asyncio.Task[None] | None = None
+        self._shown_channel: int | None = None
+        """The channel the frames of the newest open end with."""
         self._trailer_asked = True
         self._keyframe_asked = False
 
@@ -585,8 +587,10 @@ class FakeLiveDevice:
                 return
             if self.answer_open:
                 self._answer(frame.type, channel, self.open_code, call)
-            if self.open_code == 0 and self.video and self._video is None:
-                self._video = self._spawn(self._stream(self._frame_channel(frame.type, channel)))
+            self._shown_channel = self._frame_channel(frame.type, channel)
+            streaming = self._video is not None and not self._video.done()
+            if self.open_code == 0 and self.video and not streaming:
+                self._video = self._spawn(self._stream())
         elif sub == STOP_LIVE:
             if self._video is not None:
                 self._video.cancel()
@@ -626,18 +630,21 @@ class FakeLiveDevice:
             trailer_time=TRAILER_TIME if self.trailer_timed else None,
         )
 
-    async def _stream(self, frame_channel: int | None) -> None:
+    async def _stream(self) -> None:
         live = self._live
         if live is None:
             return
+        frame_channel = self._shown_channel
         sender = self._sender(live, frame_channel)
         number = 0
         packets = octets = 0
         report_at = asyncio.get_running_loop().time() + self.sender_report_interval
         with contextlib.suppress(CommunicationError):
             while True:
-                if (newest := self._live) is not None and newest is not live:
-                    live = newest  # a newer live call: its key, a new sequence
+                newest = self._live or live
+                if newest is not live or self._shown_channel != frame_channel:
+                    live = newest  # a newer live call: its key, its camera, a new sequence
+                    frame_channel = self._shown_channel
                     sender = self._sender(live, frame_channel)
                 every = self.keyframe_every
                 key = number % every == 0 if every else number == 0

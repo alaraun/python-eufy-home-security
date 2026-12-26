@@ -249,12 +249,12 @@ async def test_a_scalar_setting_is_written_over_webrtc_and_reads_back(  # noqa: 
     assert dump.devices[channel][command] == str(wire)
 
 
-async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_only(
+async def test_a_camera_behind_a_webrtc_station_offers_its_thumbnail_and_live_image(
     fake: FakeRtcStation, client: Callable[..., EufySecurity]
 ) -> None:
-    """The WebRTC link carries no media: the trigger frame and the live image are not
-    offered and refused before anything is sent; the thumbnail (history and still over
-    the data channel) is offered and served."""
+    """The WebRTC link carries no media: the trigger frame is not offered and refused before
+    anything is sent; the thumbnail (history and still over the data channel) is served; the
+    live image rides a live call beside the link (``test_station_live.py``)."""
     today = datetime.now().astimezone()
     record_id = int(today.strftime("%Y%m%d") + "00034")  # a record of today
     fake.station.rows = [
@@ -292,7 +292,7 @@ async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_
     finally:
         await eufy.async_close()
 
-    assert sources == (ImageSource.THUMBNAIL,)
+    assert sources == (ImageSource.THUMBNAIL, ImageSource.LIVE)
     # the station's own refusal (it names the camera), not the session's
     assert (on_demand.value.device_sn, for_event.value.device_sn) == (RTC_CAMERA_SN,) * 2
     assert refused_sent == []
@@ -306,14 +306,15 @@ async def test_a_camera_behind_a_webrtc_station_offers_and_serves_its_thumbnail_
 async def test_a_station_link_without_media_offers_no_live_image_whatever_the_live_open(
     client: Callable[..., EufySecurity], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``LIVE`` needs media: on a link that carries none it is not offered even where
-    the device's live open would be sent."""
+    """``LIVE`` needs media: on a link that carries none it is offered only on a live
+    call, not where another live open would be sent."""
     eufy = client(rtc=True)
     try:
         await eufy.async_login()
         await eufy.async_discover()
         station = eufy.stations[RTC_STATION_SN]
         monkeypatch.setattr(station, "_live_refusal", lambda _device_sn, **_: None)
+        monkeypatch.setattr(station, "_rtc_route", lambda _device_sn: None)
         sources = station.image_sources(RTC_CAMERA_SN)
     finally:
         await eufy.async_close()

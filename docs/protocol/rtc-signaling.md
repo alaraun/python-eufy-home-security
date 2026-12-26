@@ -313,12 +313,23 @@ session restarts the data call by itself, as the eufy app restarts a private cal
 or ICE gone, the device's hang-up) ends locally, and the next CALL goes out on the same
 login 0.4 s later (two of the app's 0.2 s channel checks), with no growth and no end. A
 call refused with another code than 480 (486, busy) ends at once, and the next CALL goes
-out 20 s after the refused one (the data channel's connect window). A CALL refused with
-480 logs the client in again before the next CALL: at once, on the same socket and
-server, unless the last re-login began less than 9 s before. A skipped or failed
-re-login (refused, or unanswered within 9 s) is followed, 9 s after it, by a reset: a
-new socket and a key-exchange login at the same server, repeated every 9 s until one
-succeeds, so a station that refuses every CALL with 480 gets about one CALL per 9 s.
+out 20 s after the refused one (the data channel's connect window). A call refused with
+480, one that was answered before too, logs the client in again before the next CALL: at
+once, on the same socket and server, unless the last re-login began less than 9 s
+before. A skipped or failed re-login (refused, or unanswered within 9 s) is followed, 9
+s after it, by a reset: a new socket and a key-exchange login at the same server. After
+a 480 to the CALL itself the reset is repeated every 9 s until one succeeds, so a
+station that refuses every CALL with 480 gets about one CALL per 9 s. After a 480 that
+ended an answered call, or came to a live call ([Behind a WebRTC-only
+station](#behind-a-webrtc-only-station-app)), there is one reset; when the server does
+not take its login either, or the reset's socket does not open, the session leaves the
+server: it is marked failed, and 1.5 s later the session signs in at the best other
+server it knows that has not failed within 60 s, else where DISCOVER leads (as after a
+failure streak, [Server failover](#server-failover)). From then on DISCOVER and the best
+known server take turns, at the back-off below and with 9 s for each login, until a
+login succeeds, so a DISCOVER without an answer never hides a known server that is back.
+That is the library's rule; the eufy app stays with the server for as long as it is in
+use.
 When the signaling socket fails while the data channel is up, the session waits 1 s,
 closes everything, waits 0.5 s and signs in again (step 1), as the eufy app does. A
 failed sign-in, a signaling socket error during a connect, a station that picks QUIC and
@@ -872,34 +883,32 @@ on a live call when the consumer opts in (`EufySecurity(..., rtc=True)` and the 
 extra; `rtc/live_call.py` `RtcLiveOpener`):
 
 - **Signaling**: the station's own WebRTC identity (its device-list entry), one logged-in
-  client per station shared by its live calls (signed in as in [Session](#session)
-  step 1), closed with the last stream. The live CALL takes the
-  [server failover](#server-failover) over the servers the station's live calls learnt, and
-  one the station leaves unanswered for 10 s is [placed anew](#unanswered-call). When
-  another open replaces the signaling client under an open that still waits for the station
-  (a lost socket, the reset after a 480), or logs it in again just as that open's next CALL
-  is due, the waiting open starts again on the new login: once, and within what is left of
-  its 60 s answer timeout. A second such change raises `SignalingError`.
-  A live CALL refused with **480** raises `CallRefusedError` to its open and, as the eufy
-  app hangs up every call of the login on a 480, ends the other open streams on that
-  client with `CommunicationError` (no live stop, also for a stream that already failed
-  unread, whose reader gets its own error; their calls end locally). A WebRTC station's own
-  data call ([Session](#session)) has its own login and failover and is not ended by a live
-  480; the data call the live view places beside the live calls (below) shares their client
-  and is refused and ended with them. The client stays open, and the
+  client per station shared by its live calls (signed in as in [Session](#session) step 1),
+  closed with the last stream. The live CALL takes the [server failover](#server-failover)
+  over the servers the station's live calls learnt, and one the station leaves unanswered
+  for 10 s is [placed anew](#unanswered-call). When another open replaces the signaling
+  client under an open that still waits for the station (a lost socket, the reset after a
+  480), or logs it in again just as that open's next CALL is due, the waiting open starts
+  again on the new login: once, and within what is left of its 60 s answer timeout. A
+  second such change raises `SignalingError`. A live CALL refused with **480** raises
+  `CallRefusedError` to its open and, as the eufy app hangs up every call of the login on a
+  480, ends the other open streams on that client with `CommunicationError` (no live stop,
+  also for a stream that already failed unread, whose reader gets its own error; their
+  calls end locally). The data call the live view places beside the live calls (below)
+  shares their client and is refused and ended with them. The client stays open, and the
   next open first ends any stream opened on it since, then logs it in again at the data
   call's pace ([Session](#session): at once on the same socket unless the live calls' last
   re-login began less than 9 s before, else a reset 9 s after it), with one reset at most:
-  a reset that fails (its socket, or its login refused or unanswered within 9 s) raises
-  its failure to that open (`DeviceTimeoutError`, `SignalingError` or `ProtocolError`;
+  a reset that fails (its socket, or its login refused or unanswered within 9 s) raises its
+  failure to that open (`DeviceTimeoutError`, `SignalingError` or `ProtocolError`;
   `OSError` for the socket) and drops the client, so the open after it signs in. That open
   waits at most about 18 s for the re-login (9 s, then one login of at most 9 s), and the
-  opens of the station behind it wait for it. With no stream on it and no open for 9 s,
-  the marked client closes; the next open then signs in, still at least 9 s after the last
+  opens of the station behind it wait for it. With no stream on it and no open for 9 s, the
+  marked client closes; the next open then signs in, still at least 9 s after the last
   re-login began. The eufy app then restarts the hung-up calls by itself; the library
-  leaves the reopen to the consumer.
-  Closing the station (or the client) cancels a live open under way, ends the open
-  streams without the live stop (their calls end) and closes the signaling.
+  leaves the reopen to the consumer. Closing the station (or the client) cancels a live
+  open under way, ends the open streams without the live stop (their calls end) and closes
+  the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and
   `close_live_stream`, as run under the WebRTC player's input (stream type 2, `extValue`
   1000, the view's fields and view mode, no media key, the station's message id 1 to 255
@@ -922,8 +931,9 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
 
   Behind a T9000 and a T8N00 the table holds the open and stop of every product with a
   live open; behind a T7000 and a T8040 of every one but the T8115, whose handler builds
-  the open of a camera on its own there. Declared, and not used yet: the library opens no
-  live view behind these stations.
+  the open of a camera on its own there: its live view stays refused, with that reason.
+  Declared, not seen on hardware ([Behind a WebRTC-only
+  station](#behind-a-webrtc-only-station-app)).
 - **Which call carries each command** (`devices/rtc_routes.py`): the app's command sender
   decides per command and per station (the RTC client), from the handler's mark:
 
@@ -994,8 +1004,9 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   it drops the ended live call. The in-frame layer is on for a T8030, T8025, T8223 or
   T8224 station whatever the firmware, as the app's player decides it. The app's rule
   for the rest **[app]**: a T9000 from firmware 4.1.0.0, a T8N00 1.0.8.9-1.1.9.9 and
-  from 1.2.0.9, a T8172 from 1.0.2.1, any other station always. The library reads those
-  as clear: it opens no live view behind them.
+  from 1.2.0.9, a T8172 from 1.0.2.1, any other station always. The library follows it
+  behind a station reached only over WebRTC (`rtc/station_live.py` `seals_frames`); behind
+  any other P2P station it reads the frames as clear.
 
 Not established: the station message id's first value after an app start, and whether a T8025
 wants the 1700 open on a second private data call (the app has a second-channel write for a
@@ -1033,6 +1044,49 @@ station (opening one releases the previous) **[app]**, so it places no two live 
 one station at once; whether a station accepts more than one is not measured. Two live
 views of one camera still place two calls. A live call's frames carry no picture size, so
 that image has no `width` or `height`, and `full_resolution` does not apply.
+
+### Behind a WebRTC-only station **[app]**
+
+A camera behind a station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040)
+opens its live view, live image and live snapshot on a live call beside the station's data
+call (`rtc/station_live.py` `StationLiveOpener`). Declared, not seen on hardware (a live
+call placed and hung up beside the data call of a HomeBase 3, without a live open, left that
+call and its login alone). The open, the stop, the call each command rides and the stream
+are those above; these points differ:
+
+- **One login.** The live CALL goes out on the signaling client of the station's
+  [Session](#session), with its server pool and re-login pace; there is no second login. An
+  open connects the station's session first when it is down. A command the rule puts on the
+  data call goes on the session's data link and waits for the station's acknowledgement (every
+  open and stop listed for these stations rides the live call).
+- **One live call at a time**, as the app has one slot for it. A live view asked while another
+  one is open or opening there raises `LiveCallBusyError` (a `DeviceBusyError`) at once and
+  leaves the open one alone, for the same camera too: several viewers read one stream. A live
+  image or snapshot behind another camera's open view raises the same error; of the view's own
+  camera it is that view's next keyframe. Images of several cameras take turns, each inside
+  its `RTC_LIVE_IMAGE_TIMEOUT`. A view asked while an image's call runs opens after that call
+  (at most `RTC_IMAGE_CALL_WAIT`), before the images that wait. Which camera goes first is a
+  library choice. The next call may start once the last one is hung up; it does not wait for
+  the release of its TURN allocation.
+- **What ends which call**:
+
+  | event | live call | data link | login |
+  |---|---|---|---|
+  | 480 to either call, to its CALL or once it is up | ends | ends | logs in again at the pace of [Session](#session), at another server when that one takes no login; the data call is placed anew |
+  | 486 or another code, no answer, the station's hang-up, a lost or silent live connection, a refused open, a close, a cancel | ends | stays | stays |
+  | no 100 for the live CALL | placed again on the next server | stays | moves to that server |
+  | that move's login fails or takes more than 9 s, also after a cancel of the open | ends | ends | a new sign-in on a new socket, at another server |
+  | the data call ends by itself (hang-up, silence, lost connection) | stays | the session places it again | stays |
+  | the signaling socket fails, the station's session closes | ends | ends | ends |
+
+  A live view ended from outside gets `CommunicationError` and sends no stop. After a lost
+  data link the station reads as after any other loss, and comes back by itself. A live open
+  cancelled during a server move leaves the move's login to finish, as the data call needs it;
+  the next live open waits for it.
+
+Not ported: after a server move the app tells the calls that stay the client's new contact.
+Which event starts the app's live call, and how the app ends it after a stop, are not
+established; the library calls when a view is asked and ends the call after the stop.
 
 ## Command encryption
 
@@ -1234,10 +1288,11 @@ supervisor) is the same as over P2P; only the link differs:
   link, across reconnects. A string command (1132, 1215-1217, 1414) carries a 128-byte
   public-key field after its P2P body, zero-filled; a recording's playback (1025) raises
   `UnsupportedError`. The other route, commands carried in RTCP APP packets on the media
-  call ([Command channel](#command-channel)), raises `UnsupportedError`: this link places no
-  media call (a live call is opened only for a device behind a P2P station, [Live
-  view](#live-view-app)). Each command is sent once (KCP retransmits); the P2P resend of a
-  command with neither a receipt nor an ACK does not apply.
+  call ([Command channel](#command-channel)), raises `UnsupportedError` on this link: only a
+  camera's live view uses it, on its own live call ([Behind a WebRTC-only
+  station](#behind-a-webrtc-only-station-app)). Each command is sent once (KCP
+  retransmits); the P2P resend of a command with neither a receipt nor an ACK does not
+  apply.
 - **scalar settings** (the four scalar forms of [commands.md § Frame
   forms](commands.md#frame-forms)): declared (eufy app), not verified on hardware. Each
   goes with frame type = the command id and its P2P body in clear inside the link's seal
@@ -1312,10 +1367,12 @@ supervisor) is the same as over P2P; only the link differs:
   reconnects on its own schedule, and the session's next connect adopts the new
   connection and reads the parameters again.
 - **not applicable**: the link carries no media (`StationSession.carries_media` is
-  False): live view, recording download and playback with its 1025 string command, a
+  False): recording download and playback with its 1025 string command, a
   recording's trigger frame and the snapshot trigger raise `UnsupportedError` before
-  anything is sent, and `Station.image_sources` lists `THUMBNAIL` alone (the history
-  query and the station's still, 1306 and 1308, are 1350 commands on the data channel);
+  anything is sent. A camera's live view rides a live call beside the link ([Behind a
+  WebRTC-only station](#behind-a-webrtc-only-station-app)), so `Station.image_sources` lists
+  `THUMBNAIL` and `LIVE` (the history query and the station's still, 1306 and 1308, are 1350
+  commands on the data channel), `THUMBNAIL` alone where no live open is sent;
   the session's P2P fields (host, DID, connect path) read None.
   `SessionStats.connects_by_path` counts its connects under `webrtc`.
 
