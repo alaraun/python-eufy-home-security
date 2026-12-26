@@ -115,7 +115,8 @@ class CallFailover:
         the server DISCOVER names. After a server was left
         (:attr:`~.servers.ServerPool.searching`): at a known server or after DISCOVER, as a
         server switch does, in turn (:meth:`~.servers.ServerPool.next_try`), each login
-        bounded by :data:`RELOGIN_WAIT`. ``on_step`` receives each step. Raises what
+        bounded by :data:`RELOGIN_WAIT`, until a CALL is taken
+        (:meth:`~.servers.ServerPool.found`). ``on_step`` receives each step. Raises what
         :meth:`~.client.SignalingClient.discover` and
         :meth:`~.client.SignalingClient.login` raise."""
         if self.servers.searching:
@@ -269,37 +270,45 @@ class CallFailover:
         signaling: S,
         renew: Callable[[], Awaitable[S]],
         *,
-        resets: int | None = None,
+        failures: int = 1,
         on_failed: Callable[[Exception], None] | None = None,
     ) -> S:
         """Log in again after a CALL refused with 480, before the next CALL: on the same
         server and socket at once, unless the station's last re-login began less than
         :data:`RELOGIN_INTERVAL` ago. A skipped or failed re-login is followed, at
         :data:`RELOGIN_WAIT` after it, by a reset: ``renew`` closes the client and returns a
-        new one on a new socket, which logs in to the same server; a failed reset is
-        repeated at the same pace, at most ``resets`` times (1 or more; None: until one
-        logs in). Each failed login is handed to ``on_failed`` (without it, logged at
-        DEBUG), except the last allowed reset's, which is raised
-        (:class:`~..exceptions.DeviceTimeoutError`, :class:`~..exceptions.SignalingError`,
-        :class:`~..exceptions.ProtocolError` or :class:`OSError`). Returns the client that
-        logged in; raises what ``renew`` raises."""
+        new one on a new socket, which logs in to the same server. A reset is repeated at
+        the same pace until ``failures`` tries in a row have failed, the re-login's among
+        them; a socket that does not open is one. That is the library's bound: the eufy app
+        repeats the reset for as long as it is in use, and starts anew when it is opened
+        again; a session of the library never does. The last failure is raised, what
+        ``renew`` raised or :class:`~..exceptions.DeviceTimeoutError`,
+        :class:`~..exceptions.SignalingError`, :class:`~..exceptions.ProtocolError` or
+        :class:`OSError`; those before it are handed to ``on_failed`` (without it, logged at
+        DEBUG). Returns the client that logged in."""
         loop = asyncio.get_running_loop()
         began = loop.time()
         address = signaling.server
+        failed = 0
         if relogin_due(self._relogin_at, began):
             self._relogin_at = began
             if (failure := await self._login_again(signaling, address)) is None:
                 return signaling
             self._failed(failure, on_failed)
-        done = 0
+            failed = 1
         while True:
             await asyncio.sleep(max(0.0, began + RELOGIN_WAIT - loop.time()))
-            signaling = await renew()
-            began = self._relogin_at = loop.time()
-            if (failure := await self._login_again(signaling, address)) is None:
-                return signaling
-            done += 1
-            if resets is not None and done >= resets:
+            began = loop.time()
+            try:
+                signaling = await renew()
+            except Exception as exc:  # the new socket: a typed library or an OS error
+                failure = exc
+            else:
+                began = self._relogin_at = loop.time()
+                if (failure := await self._login_again(signaling, address)) is None:
+                    return signaling
+            failed += 1
+            if failed >= failures:
                 raise failure
             self._failed(failure, on_failed)
 

@@ -702,7 +702,7 @@ class RtcLiveOpener:
 
         try:
             await self._hang_up(client)
-            client = await self._failover.relogin(client, renew, resets=1)
+            client = await self._failover.relogin(client, renew)
         except BaseException:
             self._relogin = False
             dropped, self._client, self._users = self._client, None, 0

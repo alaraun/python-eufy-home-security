@@ -3150,7 +3150,7 @@ async def test_a_480_logs_in_again_before_the_next_call_at_the_apps_pace(
     assert [r.levelno for r in failed if r.levelno >= logging.WARNING] == [logging.WARNING]
 
 
-async def test_a_failing_relogin_is_the_last_error_and_warns_with_the_reconnects(
+async def test_a_failing_login_after_a_480_is_the_last_error_and_warns_with_the_reconnects(
     fake: FakeRtcServer,
     make_session: Callable[..., RtcSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -3160,6 +3160,7 @@ async def test_a_failing_relogin_is_the_last_error_and_warns_with_the_reconnects
     monkeypatch.setattr(session_mod, "RESTART_DELAY", 0.01)
     monkeypatch.setattr(failover_mod, "RELOGIN_INTERVAL", 0.6)
     monkeypatch.setattr(failover_mod, "RELOGIN_WAIT", 0.05)
+    monkeypatch.setattr(session_mod, "reconnect_delay", lambda _n: 0.05)
     session = make_session()
     await session.start()
     fake.call_reply = "unavailable"
@@ -3170,18 +3171,21 @@ async def test_a_failing_relogin_is_the_last_error_and_warns_with_the_reconnects
         return [
             r
             for r in caplog.records
-            if r.name == session_mod.__name__
-            and "RTC re-login after a 480 failed" in r.getMessage()
+            if r.name == session_mod.__name__ and " failed: " in r.getMessage()
         ]
 
-    await until(lambda: len(failed()) >= 3, timeout=5)
+    await until(lambda: len(failed()) >= 5, timeout=5)
+    whats = [r.getMessage().split(" failed: ")[0].split(": RTC ")[1] for r in failed()]
+    # the 480, the re-login, its one reset, then sign-ins at the back-off
+    assert whats[:3] == ["reconnect", "re-login after a 480", "signaling reset"]
+    assert set(whats[3:]) == {"reconnect"}
     error = session.last_error
     assert isinstance(error, (SignalingError, DeviceTimeoutError))
     assert not isinstance(error, CallRefusedError)  # the refused login, not the 480
     warnings = [
         r for r in caplog.records if r.name == session_mod.__name__ and r.levelno >= logging.WARNING
     ]
-    assert len(warnings) == 1  # the 480's, then the re-logins share its 5 minutes
+    assert len(warnings) == 1  # the 480's, then the logins share its 5 minutes
     assert "RTC reconnect failed" in warnings[0].getMessage()
     session._warned = LogThrottle(0.25)  # the 5 minutes pass
     caplog.clear()
@@ -3222,11 +3226,12 @@ async def test_a_relogin_that_cannot_open_a_new_socket_signs_in_again(
     await until(lambda: session.connected and session.link_generation == 2, timeout=5)
     # the first data call, then two refused restarts: re-login on the socket, then the reset
     assert calls_at_failure == 3
-    assert opens == 2  # the failed reset, then a sign-in on a new client
-    # the first connect, two refused calls, the sign-in: no CALL on the unopened client
+    assert opens == 2  # the reset without a socket, then the second one on a new client
+    # the first connect, two refused calls, the taken one: no CALL on the unopened client
     assert session.stats().connect_attempts == 4
     assert len(fake.open_call_ports()) == 1
-    assert any("RTC signaling reset failed: no socket" in r.getMessage() for r in caplog.records)
+    failed = "RTC re-login after a 480 failed: no socket"
+    assert any(failed in r.getMessage() for r in caplog.records)
 
 
 async def test_restarts_leave_the_sign_in_back_off_at_its_first_step(

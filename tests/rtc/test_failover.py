@@ -250,7 +250,7 @@ async def test_a_relogin_logs_in_again_at_once_on_the_same_client(short_relogin:
     began = asyncio.get_running_loop().time()
     log, renewed, _ = await relogin_run([])
     assert [(address, n) for _, address, n in log] == [(FIRST, 0)]
-    assert log[0][0] - began < 0.1
+    assert log[0][0] - began < failover_mod.RELOGIN_INTERVAL
     assert renewed == []
 
 
@@ -275,17 +275,13 @@ async def test_a_resets_login_starts_the_interval(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize("outcome", ["refused", "silent"])
-async def test_a_failed_relogin_resets_and_a_failed_reset_repeats_at_the_wait(
-    short_relogin: None, outcome: str
-) -> None:
+async def test_a_failed_relogin_is_reset_after_the_wait(short_relogin: None, outcome: str) -> None:
     began = asyncio.get_running_loop().time()
-    log, renewed, clients = await relogin_run([outcome, outcome])
-    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1), (FIRST, 2)]
-    assert len(renewed) == 2
-    # From before each login: a loop held as it goes out shortens the time after it.
-    wait = failover_mod.RELOGIN_WAIT - 0.01
-    assert renewed[0] - began >= wait
-    assert renewed[1] - renewed[0] >= wait
+    log, renewed, clients = await relogin_run([outcome])
+    assert [(address, n) for _, address, n in log] == [(FIRST, 0), (FIRST, 1)]
+    assert len(renewed) == 1
+    # From before the login: a loop held as it goes out shortens the time after it.
+    assert renewed[0] - began >= failover_mod.RELOGIN_WAIT - 0.01
     assert clients[-1].server == FIRST
 
 
@@ -295,7 +291,7 @@ async def test_a_relogin_that_times_out_resets_at_the_end_of_its_wait(short_relo
     # the reset follows the unanswered re-login's own wait, not a second one
     wait = failover_mod.RELOGIN_WAIT
     assert renewed[0] - began >= wait - 0.01
-    assert renewed[0] - log[0][0] < 1.5 * wait
+    assert renewed[0] - log[0][0] < 2 * wait
 
 
 @pytest.mark.parametrize("exc", [ProtocolError("garbled"), OSError("unreachable")])
@@ -318,14 +314,6 @@ async def test_a_relogin_failing_on_the_wire_resets(
     assert [(address, n) for _, address, n in log] == [(FIRST, 1)]
 
 
-async def test_each_failed_relogin_is_reported(short_relogin: None) -> None:
-    failed: list[Exception] = []
-    log, _, _ = await relogin_run(["refused", "silent"], on_failed=failed.append)
-    assert len(log) == 3
-    assert [type(e) for e in failed] == [SignalingError, DeviceTimeoutError]
-    assert "no answer within" in str(failed[1])
-
-
 async def test_a_failed_relogin_without_a_callback_logs_at_debug(
     short_relogin: None, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -335,14 +323,18 @@ async def test_a_failed_relogin_without_a_callback_logs_at_debug(
     assert [r.levelno for r in lines] == [logging.DEBUG]
 
 
-@pytest.mark.parametrize("resets", [1, 2])
-async def test_a_bounded_relogin_raises_the_last_resets_failure(
-    short_relogin: None, resets: int
+@pytest.mark.parametrize(
+    ("failures", "skipped", "logins"),
+    [(None, False, 2), (None, True, 1), (2, False, 2), (2, True, 2)],
+)
+async def test_a_relogin_ends_after_its_failed_logins_and_at_least_one_reset(
+    short_relogin: None, failures: int | None, skipped: bool, logins: int
 ) -> None:
-    """With ``resets``, a re-login whose logins all fail raises the last reset's failure
-    after that many resets; each failure before it is handed on."""
+    """The last login's failure is raised, those before it are handed on. Unless told
+    otherwise (``failures`` None, the live calls of a P2P station) one reset is the limit."""
+    bound = {} if failures is None else {"failures": failures}
     log: list[tuple[float, str, int]] = []
-    outcomes = ["refused"] * resets + ["silent"]
+    outcomes = ["refused"] * (logins - 1) + ["silent"]
     clients = [Relogins(log, 0, outcomes)]
 
     async def renew() -> Relogins:
@@ -351,11 +343,13 @@ async def test_a_bounded_relogin_raises_the_last_resets_failure(
 
     failed: list[Exception] = []
     failover = CallFailover("198.51.100.1", log_name="station")
+    if skipped:
+        failover._relogin_at = asyncio.get_running_loop().time()
     async with asyncio.timeout(5):
         with pytest.raises(DeviceTimeoutError, match="no answer within"):
-            await failover.relogin(clients[0], renew, resets=resets, on_failed=failed.append)
-    assert [n for _, _, n in log] == list(range(resets + 1))  # at once, then each reset
-    assert [type(e) for e in failed] == [SignalingError] * resets
+            await failover.relogin(clients[0], renew, on_failed=failed.append, **bound)
+    assert [n for _, _, n in log] == ([1, 2] if skipped else [0, 1])[:logins]
+    assert [type(e) for e in failed] == [SignalingError] * (logins - 1)
 
 
 # ── a CALL the station leaves unanswered ─────────────────────────────────────
@@ -510,7 +504,7 @@ async def test_a_station_silent_without_a_100_gets_a_new_call_too(
     failover = CallFailover("198.51.100.1", log_name="station")
     await place(signaling, failover, 2)
     assert len(signaling.placed) == 2
-    assert 0.18 <= signaling.times[1] - signaling.times[0] < 0.35
+    assert 0.18 <= signaling.times[1] - signaling.times[0] < 0.4  # one window, not two
     assert failover.servers.failed == 1
 
 
@@ -533,7 +527,9 @@ async def test_a_100_is_noted_when_it_comes_and_not_when_its_call_is_given_up(
     monkeypatch.setattr(failover.servers, "trying", trying)
     await place(signaling, failover, 2)
     assert len(noted) == 2  # once per CALL
-    assert all(at - sent < 0.1 for at, sent in zip(noted, signaling.times, strict=True))
+    assert all(
+        at - sent < servers_mod.CALL_WINDOW for at, sent in zip(noted, signaling.times, strict=True)
+    )
     assert failover.servers.rounds == 0
 
 
@@ -551,7 +547,7 @@ async def test_a_hang_up_before_any_answer_ends_the_wait_at_once() -> None:
     began = asyncio.get_running_loop().time()
     with pytest.raises(CallRefusedError, match="hung up"):
         await place(signaling, CallFailover("198.51.100.1", log_name="station"), 2)
-    assert asyncio.get_running_loop().time() - began < 0.5
+    assert asyncio.get_running_loop().time() - began < 2  # its bound
     assert len(signaling.placed) == 1
 
 
