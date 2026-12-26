@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -309,7 +310,10 @@ def test_the_table_is_what_the_generator_writes() -> None:
 def test_the_handlers_open_and_stop_over_webrtc() -> None:
     assert live_open.rtc_live_open("t8215", ConnectType.HB3) == (LiveOpen.NVR, LiveStop.BARE)
     assert live_open.rtc_live_marks("t8215", ConnectType.HB3) == (1, 1)
-    assert live_open.rtc_live_open("T8174", ConnectType.M8025) == (LiveOpen.NVR, LiveStop.STATION)
+    # Names the moving lens of a one-lens view, as over P2P.
+    assert live_open.live_open("T8174", ConnectType.HB3) is LiveOpen.NVR_LENS
+    for kind in (ConnectType.HB3, ConnectType.M8025, ConnectType.T9000):
+        assert live_open.rtc_live_open("T8174", kind) == (LiveOpen.NVR_LENS, LiveStop.STATION)
     # Both marked for the data channel: the station's rule picks the call.
     for kind in (ConnectType.HB3, ConnectType.M8025):
         assert live_open.rtc_live_open("T8223", kind) == (LiveOpen.SINGLE_RTC, LiveStop.BARE)
@@ -438,11 +442,10 @@ def _rtc_rows(
     flagged: bool = True,
     **close: Any,
 ) -> list[dict[str, Any]]:
-    """A handler's open and stop; ``flagged``: it flags both ``webRtc``."""
-    gen = _generator()
-    library = gen._rtc_library("T8215P2", "T8030P0000000001", gen.VERSIONS[0])
+    """A handler's open and stop; ``flagged``: it flags both ``webRtc``. The open names its form
+    (``mode``), which :class:`_Harness` builds for the layout of each request."""
     flag = {"webRtc": True} if flagged else {}
-    opened = {**library[mode], "rtcSendRoute": route_open, **flag}
+    opened = {"mode": mode, "rtcSendRoute": route_open, **flag}
     closed = {"cmd": 1004, "rtcSendRoute": route_close, **flag, **close}
     return [opened, closed]
 
@@ -480,7 +483,10 @@ def test_the_generator_tells_the_webrtc_players_station_open() -> None:
         },
         "webRtc": True,
     }
-    library = gen._rtc_library("T8416P1000054321", "T9000P0000000001", gen.VERSIONS[0])
+    (player, *_) = gen.rtc_players(
+        gen.CHANNEL, "T8416P1000054321", "T9000P0000000001", gen.VERSIONS[0]
+    )
+    library = gen._rtc_library(player)
     assert gen.classify(handler, library, over_rtc=True) is LiveOpen.STATION_RTC
     handler["params"]["mValue5"] = 5
     assert gen.classify(handler, library, over_rtc=True) is None
@@ -491,10 +497,19 @@ CLOSE_ID = "close_live_stream"
 
 
 class _Harness:
-    """Stands in for the Node harness: every request gets the row of its identifier."""
+    """Stands in for the Node harness: every request gets the row of its identifier, an open
+    that names a ``mode`` built for the request's layout."""
 
-    def __init__(self, rows: list[dict[str, Any]], *, vary: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        vary: tuple[str, ...] = (),
+        odd: tuple[int, int] | None = None,
+    ) -> None:
         self.rows = rows
+        self.odd = odd
+        """The ``stitch_mode`` and lens count of the layout whose open is of no known form."""
         self.vary = vary
         """The identifiers whose mark flips at the first firmware version."""
 
@@ -513,8 +528,16 @@ class _Harness:
                 and request["device"]["main_sw_version"] == "1.0.0.0"
             ):
                 row = {**row, "rtcSendRoute": 1 - row["rtcSendRoute"]}
+            if "mode" in row:
+                row = self._built(row, request["payload"])
             out.append(row)
         return out
+
+    def _built(self, row: dict[str, Any], player: dict[str, Any]) -> dict[str, Any]:
+        built: dict[str, Any] = _generator()._rtc_library(player)[row["mode"]]
+        if self.odd == (player["stitch_mode"], len(json.loads(player["chn_list"]))):
+            built["params"]["payload"]["camera_type"] = 9
+        return built | {k: v for k, v in row.items() if k != "mode"}
 
 
 @pytest.mark.parametrize(
@@ -525,6 +548,7 @@ class _Harness:
         (_rtc_rows(route_close=0), (), ("nvr", "bare", (1, 0))),
         (_rtc_rows(0, 0, LiveOpen.SINGLE_RTC), (), ("single_rtc", "bare", (0, 0))),
         (_rtc_rows(0, 1, LiveOpen.STATION_RTC), (), ("station_rtc", "bare", (0, 1))),
+        (_rtc_rows(1, 1, LiveOpen.NVR_LENS), (), ("nvr_lens", "bare", (1, 1))),
         (_rtc_rows(route_open=None), (), ("nvr", "bare", (0, 1))),
         (_rtc_rows(route_close=None), (), ("nvr", "bare", (1, 0))),
         (_rtc_rows(route_open=None, flagged=False), (), None),
@@ -540,6 +564,7 @@ class _Harness:
         "close-on-data",
         "single-on-data",
         "station",
+        "moving-lens-named",
         "open-unmarked",
         "close-unmarked",
         "open-unmarked-unflagged",
@@ -560,6 +585,19 @@ def test_the_generator_records_the_built_commands_and_their_marks(
     )
     got = (opens["HB3"], stops["HB3"], marks["HB3"]) if opens else None
     assert got == want
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [(1, 1), (5, 1), (5, 2), (7, 1), (7, 2)],
+    ids=["one-lens", "stacked-unlisted", "stacked", "pip-unlisted", "pip"],
+)
+def test_the_generator_records_no_open_that_differs_in_one_layout(odd: tuple[int, int]) -> None:
+    """The library can be asked for every layout, of a camera with or without a lens list."""
+    gen = _generator()
+    ctxs = {ConnectType.SINGLE: None, ConnectType.HB3: "T8030P0000000001"}
+    found = gen.generate_rtc(_Harness(_rtc_rows(), odd=odd), Path("x"), "T8215", "T8215P2", ctxs)
+    assert found == ({}, {}, {})
 
 
 @pytest.mark.parametrize(

@@ -614,7 +614,8 @@ builds it as the app does, in three steps (`devices.live_view`,
    payload also carries `extValue` 1000, `audio_chn` (the channel) and `pip_cord` (`""`
    outside picture in picture), as the app's player adds them there; elsewhere `stitch_mode`
    is 1 and `chn_list` empty. `camera_type` is 0, except for a one-lens view of the moving
-   lens on products whose handler names it (`nvr_lens`: 1).
+   lens on products whose handler names it (`nvr_lens`: 1), to a HomeBase 3 and on a live
+   call ([which products](rtc-signaling.md#live-view-app)).
 
 **View mode.** Wherever the payload carries the view's fields (to a HomeBase 3, and on
 every live call), the app's player also adds `view_mode`

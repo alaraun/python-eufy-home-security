@@ -931,6 +931,7 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   | form | sent by | body |
   |---|---|---|
   | multi-camera (`nvr`) | most products | the 1350/1003 command object of [media.md § Multi-camera open](media.md#multi-camera-open-13501003-with-the-view) |
+  | multi-camera naming the lens (`nvr_lens`) | T8172, T8172E and T8174; T8115 behind a T9000 or T8N00 | the same, with `camera_type` 1 in a view of the moving lens alone |
   | station (`station_rtc`) | 34 products behind a T9000, T8N00, T7000 or T8040, among them the T8160, T8416 and T8417 | the 1350/1003 command object of the [station open](media.md#which-open-a-device-gets-declared) (`mValueStrSub` included). Its `payload` is `streamtype` 2, `camera_type` and `entrytype` 0, `accountId`, the parsed `chn_list`, then the player's other fields as given: `ClientOS`, `extValue`, `audio_chn`, `stitch_mode`, `station_video_type`, `pip_cord` (text), `view_mode`, `msg_id` |
   | 1700/1000 (`single_rtc`) | T8223 and T8224 behind a T8030 or T8025 | `{"commandType":1000,"data":{...}}` with `extValue` 1000, `streamtype` 2 and no `encryptkey` |
 
