@@ -1462,7 +1462,8 @@ class RtcSession:
                 await _finish(steps)  # a cancel meanwhile is the run's own: raised after
             if not steps.cancelled():
                 steps.exception()  # read: a cancel of the run skips the result() below
-            if attempt.call is not None and ResponseCode.OK in attempt.call.codes:
+            answered = attempt.call is not None and ResponseCode.OK in attempt.call.codes
+            if answered and attempt.login.lost is None:  # a lost login may have begun a search
                 self._servers.found()
         if not steps.cancelled():
             steps.result()

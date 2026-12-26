@@ -855,6 +855,35 @@ def test_an_answered_call_ends_the_search_also_when_its_link_fails(world: World)
     ]
 
 
+def test_an_answered_call_does_not_end_the_search_its_lost_login_began(world: World) -> None:
+    """A live call's failed server move ends a data call that has its answer but no link yet:
+    the server left by that move is not the one to go on at."""
+
+    async def main() -> None:
+        session = RtcSession(config(world))
+        await session.start()
+        session._servers.add(SECOND)
+        answered = asyncio.Event()
+
+        async def link_pending(call: Call) -> None:
+            call.answers += [(100, 1), (200, 2)]
+            answered.set()
+            await asyncio.sleep(ANSWER_TIMEOUT)
+
+        world.placing = link_pending
+        world.ends[-1][1].set()
+        await answered.wait()
+        assert session._newest is not None
+        client = cast("Client", session._newest.login.client)
+        world.gone()
+        session.login_lost(cast("Any", client), DeviceTimeoutError("no answer"))
+        await back(session, 2, LONGEST)
+        await session.close()
+
+    run_virtual(main())
+    assert [step[1:] for step in rounded(world)] == [("login", SECOND), ("call", SECOND)]
+
+
 def test_a_live_480_between_two_data_calls_does_not_leave_a_server_that_takes_the_login(
     world: World,
 ) -> None:
