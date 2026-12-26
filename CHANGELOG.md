@@ -4,6 +4,22 @@ All notable changes to this project. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change the
 API. From 0.1.0 on, release-please writes the entries from the conventional commits.
 
+## [0.4.32](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.31...v0.4.32) (2026-12-26)
+
+
+### Features
+
+* read and change Record and Notification per guard mode on a camera without a HomeBase that has them only in the cloud's copy (declared, not tested on hardware) ([integration issue 310](https://github.com/alaraun/homeassistant-eufy-home-security/issues/310)) ([#418](https://github.com/alaraun/python-eufy-home-security/issues/418)) ([33b180d](https://github.com/alaraun/python-eufy-home-security/commit/33b180dd68e0d12ccad8446f24b87db640d8c452))
+* **rtc:** build the live open of 45 more products behind a T9000, T8N00, T7000 or T8040, the T8416 and T8417 among them (declared, not tested on hardware) ([integration issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#416](https://github.com/alaraun/python-eufy-home-security/issues/416)) ([8bb7552](https://github.com/alaraun/python-eufy-home-security/commit/8bb755271bd31d8eadde5f128612e7e92c86a0d8))
+* **rtc:** live view, live image and live snapshot of cameras behind a T9000, T8N00, T7000 or T8040, one live view at a time (declared, not tested on hardware, [issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#419](https://github.com/alaraun/python-eufy-home-security/issues/419)) ([15595f0](https://github.com/alaraun/python-eufy-home-security/commit/15595f02763a3c8ff103baf1d5dfb5a78653e8dc))
+
+
+### Bug Fixes
+
+* **rtc:** a station reached only over WebRTC is no longer held at a signaling server that is gone after refusing a call ([issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#420](https://github.com/alaraun/python-eufy-home-security/issues/420)) ([a1a7f7d](https://github.com/alaraun/python-eufy-home-security/commit/a1a7f7d3c17ccf6d0b83ca38f74986bd89ffdfcb))
+* **rtc:** confirm an arm over WebRTC that the station answers with a positive code before it counts as armed ([#415](https://github.com/alaraun/python-eufy-home-security/issues/415)) ([1a7efd2](https://github.com/alaraun/python-eufy-home-security/commit/1a7efd25269126f8114984600638774f1ee298a4))
+* **rtc:** send the live open over WebRTC as the eufy app does: its message id at the top level too, and the moving lens named for the T8172, T8172E, T8174 and T8115 (declared, not tested on hardware) ([issue 266](https://github.com/alaraun/homeassistant-eufy-home-security/issues/266)) ([#421](https://github.com/alaraun/python-eufy-home-security/issues/421)) ([231f4bf](https://github.com/alaraun/python-eufy-home-security/commit/231f4bf338ed06c8bfb613ef4df093965636f6b3))
+
 ## [0.4.31](https://github.com/alaraun/python-eufy-home-security/compare/v0.4.30...v0.4.31) (2026-12-25)
 
 
