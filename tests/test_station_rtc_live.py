@@ -455,7 +455,7 @@ async def test_each_live_open_names_the_stations_next_message_id(
             await stream.aclose()
         await station.async_close()
     opens = [json.loads(body) for kind, _, body in device.commands if kind == 1350]
-    assert [o["payload"]["msg_id"] for o in opens] == [1, 2]
+    assert [(o["msg_id"], o["payload"]["msg_id"]) for o in opens] == [(1, 1), (2, 2)]
 
 
 def live_calls(server: FakeRtcServer) -> int:

@@ -149,8 +149,9 @@ def rtc_open_command(
     the 1700/1000 open of :attr:`~..devices.live_open.LiveOpen.SINGLE_RTC` (``numbered``:
     its header byte 0x0e names the stream); on the call ``route_of`` picks. ``solo``: the
     station is its own camera (:func:`~..devices.rtc_routes.is_solo`), and the frames of a
-    1350 open end with channel 0 there whatever ``channel`` the open names. Raises
-    :class:`~..exceptions.UnsupportedError` for another open."""
+    1350 open end with channel 0 there whatever ``channel`` the open names. A 1350 body
+    repeats its payload's ``msg_id``, when not 0, as its last field, as the eufy app sends
+    it. Raises :class:`~..exceptions.UnsupportedError` for another open."""
     if mode is LiveOpen.SINGLE_RTC:
         single = open_live_stream_single(
             channel=channel,
@@ -166,7 +167,10 @@ def rtc_open_command(
         channel=channel,
         player=rtc_player_input(account_id=account_id, view=view, msg_id=msg_id),
     )
-    body = json.dumps(dict(recipe.params or {}), separators=(",", ":")).encode()
+    params = dict(recipe.params or {})
+    if numbered := params["payload"].get("msg_id"):
+        params["msg_id"] = numbered
+    body = json.dumps(params, separators=(",", ":")).encode()
     return LiveCommand(
         FrameType.CMD_TRANSFER, body, route_of(recipe), trailer_channel=0 if solo else None
     )

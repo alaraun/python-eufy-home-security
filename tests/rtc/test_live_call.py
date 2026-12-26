@@ -16,8 +16,13 @@ from typing import Any, cast
 import pytest
 
 from eufy_home_security._logging import redact_serial
-from eufy_home_security.devices.live_open import LiveOpen, LiveStop
-from eufy_home_security.devices.live_view import LensView, live_view
+from eufy_home_security.devices.live_open import (
+    RTC_PLAYER_OPENS,
+    LiveOpen,
+    LiveStop,
+    rtc_player_open,
+)
+from eufy_home_security.devices.live_view import LensView, live_view, rtc_player_input
 from eufy_home_security.devices.recipes import Recipe
 from eufy_home_security.devices.rtc_routes import RtcCommandRoute
 from eufy_home_security.exceptions import (
@@ -873,7 +878,26 @@ def test_the_station_open_carries_the_players_fields_on_the_live_call() -> None:
             "pip_cord": "",
             "msg_id": 7,
         },
+        "msg_id": 7,
     }
+
+
+@pytest.mark.parametrize("mode", sorted(RTC_PLAYER_OPENS))
+def test_a_1350_open_repeats_its_payloads_message_id_as_the_last_field(mode: LiveOpen) -> None:
+    view = live_view(3, (), LensView.MAIN)
+    player = rtc_player_input(account_id="a" * 40, view=view, msg_id=7)
+    params = rtc_player_open(mode, channel=3, player=player).params
+    assert params is not None
+    text = rtc_open_command(mode, 3, "a" * 40, view, 7).body.decode()
+    assert text == json.dumps(dict(params), separators=(",", ":"))[:-1] + ',"msg_id":7}'
+    assert json.loads(text)["payload"]["msg_id"] == 7
+
+
+def test_a_message_id_of_0_stays_in_the_payload_only() -> None:
+    view = live_view(3, (), LensView.MAIN)
+    sent = json.loads(rtc_open_command(LiveOpen.NVR, 3, "a" * 40, view, 0).body)
+    assert "msg_id" not in sent
+    assert sent["payload"]["msg_id"] == 0
 
 
 def test_the_1700_open_of_the_webrtc_player_and_the_route_its_rule_picks() -> None:
