@@ -65,8 +65,8 @@ class LiveOpen(StrEnum):
     :mod:`.live_view`)."""
     NVR_LENS = "nvr_lens"
     """:attr:`NVR` whose ``camera_type`` names the moving lens of a one-lens view. Told
-    apart from :attr:`NVR` behind a HomeBase 3 only, where the view reaches the handler;
-    elsewhere the two send the same body and the table records :attr:`NVR`."""
+    apart from :attr:`NVR` where the view reaches the handler: behind a HomeBase 3 and over
+    WebRTC; elsewhere the two send the same body and the table records :attr:`NVR`."""
     NVR_VIEW_MODE = "nvr_view_mode"
     """:attr:`NVR` whose payload names view mode -1 where the live player's input names
     none (or 0). Told apart from :attr:`NVR` where the player sends no view (behind a

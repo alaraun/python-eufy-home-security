@@ -169,6 +169,8 @@ async def test_a_live_view_runs_on_the_sessions_login_beside_its_data_link(
     assert logins(fake) == 1
     assert station.session.link_generation == generation
     assert [(t, ch) for t, ch, _ in device.commands] == [(1350, 1), (1350, 1)]
+    opened, stopped = (json.loads(body) for _, _, body in device.commands)
+    assert (opened["msg_id"], opened["payload"]["msg_id"], "msg_id" in stopped) == (1, 1, False)
     assert device.refused == []
     assert opener_of(station).slot.holder is None
 

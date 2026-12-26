@@ -913,21 +913,25 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   the signaling.
 - **Open and stop**: the device's own handler's `open_live_stream` and
   `close_live_stream`, as run under the WebRTC player's input (stream type 2, `extValue`
-  1000, the view's fields and view mode, no media key, the station's message id 1 to 255
-  then 1). The view is the layout the app's live page opens in for either transport, built
-  as on P2P from the lens list the station holds (every lens stacked when the device lists
-  lenses, else the fixed lens; `lens_view` picks another; [media.md § Multi-camera
-  open](media.md#multi-camera-open-13501003-with-the-view)). Which products send both over
-  WebRTC, in which form the library builds them and the call the handler marks each with
-  (`rtcSendRoute`: 1 the live call, 0 the data channel), is generated data
-  (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`, `LIVE_ROUTE_RTC`): where
-  the handler sends a form the library does not build, the device keeps its `UNKNOWN`
-  grade and its refusal. A command a handler builds for WebRTC without naming a call is
-  marked 0, as the app reads it. The forms of the open:
+  1000, the view's fields and view mode, no media key, the message id, counted per
+  station from 1 to 255, then 1). The view is the layout the app's live page opens in for
+  either transport, built as on P2P from the lens list the station holds (every lens
+  stacked when the device lists lenses, else the fixed lens; `lens_view` picks another;
+  [media.md § Multi-camera open](media.md#multi-camera-open-13501003-with-the-view)).
+  Which products send both over WebRTC, in which form the library builds them and the
+  call the handler marks each with (`rtcSendRoute`: 1 the live call, 0 the data channel),
+  is generated data (`scripts/gen_live_open.py`: `LIVE_OPEN_RTC`, `LIVE_STOP_RTC`,
+  `LIVE_ROUTE_RTC`): where the handler sends a form the library does not build, the
+  device keeps its `UNKNOWN` grade and its refusal. A command a handler builds for WebRTC
+  without naming a call is marked 0, as the app reads it. A 1350/1003 open repeats the
+  `msg_id` of its `payload`, when it is not 0, as the last field of the command object,
+  on every station and on either call; the 1700 open and the stops have none **[app]**,
+  not tested on hardware. The forms of the open:
 
   | form | sent by | body |
   |---|---|---|
   | multi-camera (`nvr`) | most products | the 1350/1003 command object of [media.md § Multi-camera open](media.md#multi-camera-open-13501003-with-the-view) |
+  | multi-camera naming the lens (`nvr_lens`) | T8172, T8172E and T8174; T8115 behind a T9000 or T8N00 | the same, with `camera_type` 1 in a view of the moving lens alone |
   | station (`station_rtc`) | 34 products behind a T9000, T8N00, T7000 or T8040, among them the T8160, T8416 and T8417 | the 1350/1003 command object of the [station open](media.md#which-open-a-device-gets-declared) (`mValueStrSub` included). Its `payload` is `streamtype` 2, `camera_type` and `entrytype` 0, `accountId`, the parsed `chn_list`, then the player's other fields as given: `ClientOS`, `extValue`, `audio_chn`, `stitch_mode`, `station_video_type`, `pip_cord` (text), `view_mode`, `msg_id` |
   | 1700/1000 (`single_rtc`) | T8223 and T8224 behind a T8030 or T8025 | `{"commandType":1000,"data":{...}}` with `extValue` 1000, `streamtype` 2 and no `encryptkey` |
 
@@ -1010,11 +1014,10 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   behind a station reached only over WebRTC (`rtc/station_live.py` `seals_frames`); behind
   any other P2P station it reads the frames as clear.
 
-Not established: the station message id's first value after an app start, and whether a T8025
-wants the 1700 open on a second private data call (the app has a second-channel write for a
-1700 open on the data channel; the library sends it on the one data call). `wait`, `preset`
-and the media key of `async_open_live` do not apply to a live call (`preset` raises
-`UnsupportedError`).
+Not established: whether a T8025 wants the 1700 open on a second private data call (the app
+has a second-channel write for a 1700 open on the data channel; the library sends it on the
+one data call). `wait`, `preset` and the media key of `async_open_live` do not apply to a
+live call (`preset` raises `UnsupportedError`).
 A live image (`ImageSource.LIVE`) comes from the live call. With a live view open on that
 camera, it is the next keyframe of the newest such view, as the app takes its snapshot
 from the open live player (no second call; the view runs on). Without one, the library

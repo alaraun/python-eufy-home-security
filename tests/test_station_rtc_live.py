@@ -455,7 +455,7 @@ async def test_each_live_open_names_the_stations_next_message_id(
             await stream.aclose()
         await station.async_close()
     opens = [json.loads(body) for kind, _, body in device.commands if kind == 1350]
-    assert [o["payload"]["msg_id"] for o in opens] == [1, 2]
+    assert [(o["msg_id"], o["payload"]["msg_id"]) for o in opens] == [(1, 1), (2, 2)]
 
 
 def live_calls(server: FakeRtcServer) -> int:
@@ -1117,20 +1117,27 @@ async def test_a_live_image_takes_an_open_live_view_while_another_view_still_ope
     assert live_calls(server) == 0
 
 
+@pytest.mark.parametrize(
+    ("serial", "camera_type"),
+    [(DOORBELL.device_sn, 0), ("T8174P2000067890", 1)],
+    ids=["T8215", "T8174"],
+)
 async def test_the_asked_lens_view_reaches_the_live_calls_open(
-    server: FakeRtcServer, device: FakeLiveDevice
+    server: FakeRtcServer, device: FakeLiveDevice, serial: str, camera_type: int
 ) -> None:
     """``lens_view`` picks the open's layout on a live call as on P2P (here the moving
-    lens, sensor 1), not always the main one."""
-    station = hub(server)
+    lens, sensor 1), not always the main one; the T8174's names that lens in
+    ``camera_type``."""
+    camera = dataclasses.replace(DOORBELL, device_sn=serial)
+    station = hub(server, camera)
     async with asyncio.timeout(10):
-        stream = await station.async_open_live(DOORBELL.device_sn, lens_view=LensView.SUB)
+        stream = await station.async_open_live(serial, lens_view=LensView.SUB)
         await stream.aclose()
         await station.async_close()
-    (body,) = [body for kind, _, body in device.commands if kind == 1350]
-    assert json.loads(body)["payload"]["chn_list"] == [
-        {"cameraType": 0, "chn": 3, "index": 0, "sensor": 1}
-    ]
+    sent = [json.loads(body) for kind, _, body in device.commands if kind == 1350]
+    (payload,) = [command["payload"] for command in sent if command["cmd"] == 1003]
+    assert payload["chn_list"] == [{"cameraType": 0, "chn": 3, "index": 0, "sensor": 1}]
+    assert payload["camera_type"] == camera_type
 
 
 _LENS_LIST = '[{"type":1,"id":0},{"type":1,"id":1}]'

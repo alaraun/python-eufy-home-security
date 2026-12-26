@@ -15,10 +15,11 @@ bare input matches no open. Behind a station, where the handler sends an open, i
 :class:`~eufy_home_security.devices.live_open.LiveStop` it is, or null.
 
 A second run gives the handler the app's WebRTC live player input behind each station
-kind (its view mode as above), the station's firmware at or above every bound the
-handler compares (``RTC_STATION_FIRMWARE``). Where the library builds both its open and
-its close, the same for every firmware version of the device, the open and the stop are
-recorded in ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``, and the call each names
+kind (its view mode as above) for every layout, with and without a lens list
+(``RTC_VIEWS``), the station's firmware at or above every bound the handler compares
+(``RTC_STATION_FIRMWARE``). Where the library builds both its open, in one form for every
+layout, and its close, the same for every firmware version of the device, the open and
+the stop are recorded in ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``, and the call each names
 (``rtcSendRoute``, :func:`route_mark`) in ``LIVE_ROUTE_RTC``; the station's command rule
 (:func:`~eufy_home_security.devices.rtc_routes.command_route`) decides the final route
 from it at runtime. A mark the rule does not take, or a recorded command it does not
@@ -118,15 +119,24 @@ def app_view(view: LiveView, serial: str, parent: str | None, version: str) -> L
     return player_view(view, serial, devices)
 
 
-def rtc_player(channel: int, serial: str, parent: str, version: str) -> dict[str, Any]:
-    """The WebRTC live player's input for a one-lens main view of ``channel`` on
-    ``serial`` behind ``parent`` (:func:`app_view`)."""
-    view = app_view(live_view(channel, (), LensView.MAIN), serial, parent, version)
-    return rtc_player_input(account_id=ACCOUNT, view=view, msg_id=RTC_MSG_ID)
-
-
 TWO_LENSES = (Lens(1, 0), Lens(1, 1))
 """The lens list the multi-camera runs give the player (a fixed and a moving lens)."""
+RTC_VIEWS = tuple((lenses, view) for lenses in ((), TWO_LENSES) for view in LensView)
+"""The lens list and layout of each WebRTC run: every layout the library can be asked for,
+of a camera that lists no lenses and of one that lists two."""
+
+
+def rtc_players(channel: int, serial: str, parent: str, version: str) -> list[dict[str, Any]]:
+    """The WebRTC live player's input for each of :data:`RTC_VIEWS` of ``channel`` on
+    ``serial`` at firmware ``version`` behind ``parent`` (:func:`app_view`)."""
+    return [
+        rtc_player_input(
+            account_id=ACCOUNT,
+            view=app_view(live_view(channel, lenses, view), serial, parent, version),
+            msg_id=RTC_MSG_ID,
+        )
+        for lenses, view in RTC_VIEWS
+    ]
 
 
 def _harness() -> ModuleType:
@@ -191,6 +201,11 @@ def _nvr_recipes(channel: int, player: Mapping[str, Any]) -> dict[LiveOpen, Any]
     return {mode: multi_camera_open(mode, channel=channel, player=player) for mode in NVR_ORDER}
 
 
+def _p2p_nvr_library(player: Mapping[str, Any]) -> dict[LiveOpen, dict[str, Any]]:
+    """The multi-camera opens the library builds for the P2P player's input ``player``."""
+    return {mode: r.as_handler_dict() for mode, r in _nvr_recipes(CHANNEL, player).items()}
+
+
 def view_inputs(channel: int, serial: str, parent: str, version: str) -> list[dict[str, Any]]:
     """The player's input under the HomeBase 3 ``parent`` for each layout of a two-lens
     camera ``serial`` at firmware ``version`` (:func:`app_view`)."""
@@ -206,14 +221,18 @@ def view_inputs(channel: int, serial: str, parent: str, version: str) -> list[di
 
 
 def classify_views(
-    handler_p2ps: list[Mapping[str, Any]], channel: int, players: list[dict[str, Any]]
+    handler_p2ps: list[Mapping[str, Any]],
+    libraries: list[dict[LiveOpen, dict[str, Any]]],
+    *,
+    over_rtc: bool = False,
 ) -> LiveOpen | None:
-    """The multi-camera open whose recipe equals the handler's for every input of
-    ``players`` (:func:`view_inputs`, in that order), or None."""
-    for mode in NVR_ORDER:
+    """The library open equal to the handler's in every layout, or None: ``libraries`` holds
+    the opens the library builds for the input behind each of ``handler_p2ps``.
+    ``over_rtc`` as :func:`classify`."""
+    for mode in libraries[0]:
         if all(
-            classify(p2p, {mode: _nvr_recipes(channel, player)[mode].as_handler_dict()}) is mode
-            for p2p, player in zip(handler_p2ps, players, strict=True)
+            classify(p2p, {mode: library[mode]}, over_rtc=over_rtc) is mode
+            for p2p, library in zip(handler_p2ps, libraries, strict=True)
         ):
             return mode
     return None
@@ -274,10 +293,8 @@ def route_mark(handler_p2p: Mapping[str, Any]) -> int | None:
     return int(mark)
 
 
-def _rtc_library(serial: str, parent: str, version: str) -> dict[LiveOpen, dict[str, Any]]:
-    """The opens the library builds for the WebRTC live player on ``serial`` at firmware
-    ``version`` behind ``parent``."""
-    player = rtc_player(CHANNEL, serial, parent, version)
+def _rtc_library(player: Mapping[str, Any]) -> dict[LiveOpen, dict[str, Any]]:
+    """The opens the library builds for the WebRTC live player's input ``player``."""
     single = open_live_stream_single(
         channel=CHANNEL, account_id=ACCOUNT, key_hex=None, stream_type=RTC_STREAM_TYPE
     )
@@ -307,24 +324,20 @@ def check_routes(
         )
 
 
-def _rtc_requests(serial: str, parents: Mapping[ConnectType, str]) -> list[dict[str, Any]]:
-    extra = {"parentExtraData": {"firmware_main_version": RTC_STATION_FIRMWARE}}
-    return [
-        {
-            "identifier": identifier,
-            "payload": rtc_player(CHANNEL, serial, parent, version) if opens else {},
-            "device": {
-                "device_sn": serial,
-                "parent_sn": parent,
-                "device_channel": CHANNEL,
-                "main_sw_version": version,
-            },
-            "extra_value": extra,
-        }
-        for identifier, opens in (("open_live_stream", True), ("close_live_stream", False))
-        for version in VERSIONS
-        for parent in parents.values()
-    ]
+def _rtc_request(
+    identifier: str, payload: Mapping[str, Any], serial: str, parent: str, version: str
+) -> dict[str, Any]:
+    return {
+        "identifier": identifier,
+        "payload": dict(payload),
+        "device": {
+            "device_sn": serial,
+            "parent_sn": parent,
+            "device_channel": CHANNEL,
+            "main_sw_version": version,
+        },
+        "extra_value": {"parentExtraData": {"firmware_main_version": RTC_STATION_FIRMWARE}},
+    }
 
 
 def generate_rtc(
@@ -333,25 +346,34 @@ def generate_rtc(
     """The open and stop of ``code`` over WebRTC per station kind, where the library
     builds both, and the call each names (see the module docstring)."""
     parents = {kind: parent for kind, parent in ctxs.items() if parent is not None}
-    p2ps = tm.run_handler(tm.handler_file(cache, code), _rtc_requests(serial, parents))
-    width = len(parents)
-    rows = [p2ps[i * width : (i + 1) * width] for i in range(2 * len(VERSIONS))]
+    requests = []
+    for parent in parents.values():
+        for version in VERSIONS:
+            run = (serial, parent, version)
+            requests += [
+                _rtc_request("open_live_stream", player, *run)
+                for player in rtc_players(CHANNEL, *run)
+            ]
+            requests.append(_rtc_request("close_live_stream", {}, *run))
+    p2ps = iter(tm.run_handler(tm.handler_file(cache, code), requests))
     opens: dict[str, str | None] = {}
     stops: dict[str, str | None] = {}
     marks: dict[str, tuple[int, int]] = {}
-    for at, (kind, parent) in enumerate(parents.items()):
-        open_rows = [row[at] for row in rows[: len(VERSIONS)]]
-        close_rows = [row[at] for row in rows[len(VERSIONS) :]]
+    for kind, parent in parents.items():
+        open_rows: list[Mapping[str, Any]] = []
+        close_rows: list[Mapping[str, Any]] = []
+        modes: list[LiveOpen | None] = []
+        for version in VERSIONS:
+            libraries = [_rtc_library(p) for p in rtc_players(CHANNEL, serial, parent, version)]
+            views = [next(p2ps) for _ in libraries]
+            modes.append(classify_views(views, libraries, over_rtc=True))
+            open_rows += views
+            close_rows.append(next(p2ps))
         open_mark = _one([route_mark(p) for p in open_rows])
         stop_mark = _one([route_mark(p) for p in close_rows])
         if open_mark is None or stop_mark is None:
             continue
-        mode = _one(
-            [
-                classify(p, _rtc_library(serial, parent, version), over_rtc=True)
-                for p, version in zip(open_rows, VERSIONS, strict=True)
-            ]
-        )
+        mode = _one(modes)
         stop = _one([classify_stop(p, CHANNEL, over_rtc=True) for p in close_rows])
         if mode is not None and stop is not None:
             check_routes(parent, open_rows[0], close_rows[0], (open_mark, stop_mark))
@@ -448,7 +470,10 @@ def _homebase3_views(
     p2ps = tm.run_handler(tm.handler_file(cache, code), requests)
     per_version = len(LensView)
     found = [
-        classify_views(p2ps[i * per_version : (i + 1) * per_version], CHANNEL, players[version])
+        classify_views(
+            p2ps[i * per_version : (i + 1) * per_version],
+            [_p2p_nvr_library(player) for player in players[version]],
+        )
         for i, version in enumerate(VERSIONS)
     ]
     return _one(found)
