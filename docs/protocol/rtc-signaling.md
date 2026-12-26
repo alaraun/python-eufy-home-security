@@ -324,11 +324,12 @@ does not take the reset's login either, or the reset's socket does not open, the
 leaves the server: it is marked failed, and 1.5 s later the session signs in at the best
 other server it knows that has not failed within 60 s, else where DISCOVER leads (as
 after a failure streak, [Server failover](#server-failover)). From then on DISCOVER and
-the best known server take turns, at the back-off below and with 9 s for each login,
-until a login succeeds, so a DISCOVER without an answer never hides a known server that
-is back. That is the library's rule, for a 480 to the CALL, to an answered call and to a
-live call ([Behind a WebRTC-only station](#behind-a-webrtc-only-station-app)) alike; the
-eufy app repeats the reset at the same server every 9 s for as long as it is in use.
+the known servers take turns, the one tried longest ago first, at the back-off below and
+with 9 s for each login, until a login succeeds, so a DISCOVER without an answer never
+hides a known server that is back. That is the library's rule, for a 480 to the CALL, to
+an answered call and to a live call ([Behind a WebRTC-only
+station](#behind-a-webrtc-only-station-app)) alike; the eufy app repeats the reset at
+the same server every 9 s for as long as it is in use.
 When the signaling socket fails while the data channel is up, the session waits 1 s,
 closes everything, waits 0.5 s and signs in again (step 1), as the eufy app does. A
 failed sign-in, a signaling socket error during a connect, a station that picks QUIC and

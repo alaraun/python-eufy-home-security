@@ -42,6 +42,8 @@ class World:
         """How many sockets from now on do not open."""
         self.host_unreachable = False
         """Whether a packet to the signaling host fails the socket it is sent on."""
+        self.unreachable: str | None = None
+        """The server a packet to which fails the socket it is sent on."""
 
     def note(self, what: str, address: str) -> None:
         self.done.append((asyncio.get_running_loop().time() - self.epoch, what, address))
@@ -106,6 +108,8 @@ class Client:
     async def switch_server(self, address: str) -> None:
         self._world.note("login", address)
         self.server, self.contact_id = address, None
+        if address == self._world.unreachable:
+            self._lost(OSError("network is unreachable"))
         if address not in self._world.alive:
             await asyncio.sleep(400)
             raise DeviceTimeoutError("no answer")
@@ -436,6 +440,28 @@ def test_a_sign_in_whose_socket_does_not_open_keeps_its_turn(world: World) -> No
     assert world.done[2][2] == SECOND
 
 
+@pytest.mark.parametrize("count", [8, 12])
+def test_every_known_server_has_its_turn(world: World, count: int) -> None:
+    """Also when so many are down that a round outlasts the age a server's score counts."""
+    others = [f"203.0.113.{n}" for n in range(1, count)]
+    took, done = run_virtual(
+        search(world, *others, silent=True, gone=6 * 3600, then={others[-1]}, within=2 * 3600)
+    )
+    assert took <= count * ROUND
+    asked = [address for _, what, address in done if what == "login"][len(RETRIES) :]
+    for start in range(0, len(asked) - count, count):
+        assert set(asked[start : start + count]) == {FIRST, *others}
+
+
+def test_a_known_server_that_fails_the_socket_does_not_keep_the_turn(world: World) -> None:
+    async def main() -> tuple[float, list[tuple[float, str, str]]]:
+        asyncio.get_running_loop().call_later(LEFT, setattr, world, "unreachable", FIRST)
+        return await search(world, SECOND, silent=True, gone=600, then={SECOND}, within=3600)
+
+    took, _ = run_virtual(main())
+    assert took <= 2 * ROUND
+
+
 def test_a_signaling_host_that_fails_every_socket_takes_turns_too(world: World) -> None:
     async def main() -> tuple[float, list[tuple[float, str, str]]]:
         asyncio.get_running_loop().call_later(1, setattr, world, "host_unreachable", True)
@@ -668,8 +694,11 @@ def test_a_server_that_is_left_names_the_next_sign_in(
         servers.mark_failed(SECOND, 100.0 - other_failed)
     servers.logged_in(FIRST, 50.0)
     servers.leave(FIRST, 100.0)
-    turns = [servers.next_try(101.0) for _ in range(5)]
-    assert turns == ([SECOND] if expected else []) + [None, SECOND] * 2 + [None] * (not expected)
+    turns = [servers.next_try(101.0 + n) for n in range(5)]
+    if expected:
+        assert turns == [SECOND, None, FIRST, None, SECOND]
+    else:
+        assert turns == [None, SECOND, None, FIRST, None]
     assert (servers.searching, servers.failed) == (True, 1 if other_failed is None else 2)
     servers.leave(SECOND, 200.0)
     servers.logged_in(SECOND, 201.0)

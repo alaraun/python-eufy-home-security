@@ -34,6 +34,7 @@ hardware.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -102,10 +103,16 @@ class Decision(StrEnum):
 class _Server:
     address: str
     failed_at: float | None = None
+    asked_at: float | None = None
+    """When its turn last came in a search (:meth:`ServerPool.next_try`)."""
     rtt_ms: int = 0
 
     def failed_recently(self, now: float) -> bool:
         return self.failed_at is not None and 0 <= now - self.failed_at < FAIL_WINDOW
+
+    def last_tried(self) -> float:
+        """When it last failed or had its turn, whichever is later; never: before all."""
+        return max(-math.inf if at is None else at for at in (self.failed_at, self.asked_at))
 
     def score(self, now: float) -> float:
         age = FAIL_AGE_MAX
@@ -246,14 +253,21 @@ class ServerPool:
 
     def next_try(self, now: float) -> str | None:
         """Where the next sign-in goes while :attr:`searching`: a server, or None to ask
-        DISCOVER. After the first server DISCOVER and the best known server take turns. The
-        turn passes here, so a try that ends in any way (a cancel, a lost socket) is followed
-        by the other kind."""
+        DISCOVER. After the first server DISCOVER and the known servers take turns; among
+        those the one that was asked or failed longest ago is next, a new one first, so each
+        is asked however many are down. The turn passes here, so a try that ends in any way (a
+        cancel, a lost socket) is followed by the other kind."""
         first, self._first = self._first, None
         if first is not None:
+            if first in self._servers:
+                self._servers[first].asked_at = now
             return first
         ask, self._ask_next = self._ask_next, not self._ask_next
-        return None if ask else self.choose(now)
+        if ask or not self._servers:
+            return None
+        server = min(self._servers.values(), key=_Server.last_tried)
+        server.asked_at = now
+        return server.address
 
     def trying(self, now: float) -> None:
         """A CALL got its 100: alive, and the no-reply wait starts over."""
