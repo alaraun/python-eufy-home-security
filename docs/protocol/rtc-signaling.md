@@ -874,7 +874,7 @@ of payload type 97, 99, 111, 125, 45 or 47; the stream heartbeat is none) arrive
 that time, `CommunicationError` when the connection is lost or the device hangs up (after the
 frames already queued), and ends after 10 s without a frame; a reader that lets 250
 frames pile up loses video to the next keyframe. Users report a picture behind a
-HomeBase 3 ([Open](#open)).
+HomeBase 3, a T9000 and a T8N00 ([Open](#open)).
 
 ## Live view **[app]**
 
@@ -938,7 +938,7 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   Behind a T9000 and a T8N00 the table holds the open and stop of every product with a
   live open; behind a T7000 and a T8040 of every one but the T8115, whose handler builds
   the open of a camera on its own there: its live view stays refused, with that reason.
-  Declared, not seen on hardware ([Behind a WebRTC-only
+  Declared; users report a picture behind a T9000 and a T8N00 ([Behind a WebRTC-only
   station](#behind-a-webrtc-only-station-app)).
 - **Which call carries each command** (`devices/rtc_routes.py`): the app's command sender
   decides per command and per station (the RTC client), from the handler's mark:
@@ -1054,9 +1054,12 @@ that image has no `width` or `height`, and `full_resolution` does not apply.
 
 A camera behind a station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040)
 opens its live view, live image and live snapshot on a live call beside the station's data
-call (`rtc/station_live.py` `StationLiveOpener`). Declared, not seen on hardware (a live
-call placed and hung up beside the data call of a HomeBase 3, without a live open, left that
-call and its login alone). The open, the stop, the call each command rides and the stream
+call (`rtc/station_live.py` `StationLiveOpener`). Declared; users report pictures
+behind a T9000, whose data call stayed up beside the views, and behind a T8N00
+([hardware-verification.md § Reported by
+users](../reference/hardware-verification.md#reported-by-users)). A live call placed and hung
+up beside the data call of a HomeBase 3, without a live open, left that call and its login
+alone. The open, the stop, the call each command rides and the stream
 are those above; these points differ:
 
 - **One login.** The live CALL goes out on the signaling client of the station's
@@ -1391,9 +1394,11 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
 ## Open
 
 - the live call's media on own hardware: users report a picture from a T8215 and a T8223
-  behind a HomeBase 3 ([hardware-verification.md § Reported by
-  users](../reference/hardware-verification.md#reported-by-users)); other products, a
-  T8025 and a call that is not encrypted are not reported;
+  behind a HomeBase 3 and from cameras behind a T9000 and a T8N00
+  ([hardware-verification.md § Reported by
+  users](../reference/hardware-verification.md#reported-by-users)); other products
+  behind a HomeBase 3, a T8025, a T7000, a T8040 and a call that is not encrypted are not
+  reported;
 - the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
   time maps to the video's; no audio packet of a T8215 failed to open under the call's key
   (reported); none is delivered;

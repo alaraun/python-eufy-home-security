@@ -2902,7 +2902,9 @@ on the same login): with `EufySecurity(..., rtc=True)` and the `rtc` extra that 
 `DECLARED` and `async_open_live` returns a `RtcLiveStream` (iterate and close it as the
 P2P `MediaStream`; type hints take `eufy_home_security.LiveStream`, the protocol both
 satisfy; the client's close ends it, no live stop sent). Users report a picture from a
-T8215 and a T8223 behind a HomeBase 3, no other model yet. A WebRTC live view is not
+T8215 and a T8223 behind a HomeBase 3, no other model there yet, and from cameras behind a
+T9000 and a T8N00 ([hardware-verification.md § Reported by
+users](../reference/hardware-verification.md#reported-by-users)). A WebRTC live view is not
 authenticated: someone on the network path can watch parts of it and replace the picture.
 That path may include eufy's relay server, also for a station on the same LAN
 ([rtc-signaling.md § Direct or relayed](../protocol/rtc-signaling.md#direct-or-relayed)). Do
@@ -5275,10 +5277,10 @@ recordings (download, playback and its 1025 command), a recording's trigger
 frame and the snapshot trigger raise `UnsupportedError` before anything is sent, as does a
 feature its model's data grades unknown. The live view of a camera behind a T9000, T8N00,
 T7000 or T8040 rides a WebRTC live call beside the session (`station.live_route(device_sn)`
-is `RTC_CALL`, `live_support` `DECLARED`; not seen on hardware), and so do its live image
-and live snapshot. `station.image_sources(device_sn)` lists `THUMBNAIL` and `LIVE` for such a
-camera (the history and the station's still ride the data channel), so a refresh source
-picked from it never lands on a refused one.
+is `RTC_CALL`, `live_support` `DECLARED`; users report a picture behind a T9000 and a
+T8N00), and so do its live image and live snapshot. `station.image_sources(device_sn)` lists
+`THUMBNAIL` and `LIVE` for such a camera (the history and the station's still ride the data
+channel), so a refresh source picked from it never lands on a refused one.
 
 Such a station carries one live call at a time. A live view asked while another is open there,
 and a live image or snapshot of another camera than the open view's, raise `LiveCallBusyError`

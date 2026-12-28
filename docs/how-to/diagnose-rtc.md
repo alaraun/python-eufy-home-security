@@ -8,9 +8,10 @@ for example). The library serves a station reached only over WebRTC on request (
 the `rtc` extra; verified on a HomeBase 3 for reading parameters and storage only), and
 opens the live view of its cameras, and of a camera streamed over WebRTC behind a
 HomeBase 3 or T8025, on the same opt-in (declared; users report a picture from a T8215
-and a T8223 behind a HomeBase 3). `eufy-security diagnose rtc` checks, on your own
-station, how far the library's WebRTC client gets and what the station answers, so that
-support can be built on facts rather than guesses. It changes nothing.
+and a T8223 behind a HomeBase 3 and from cameras behind a T9000 and a T8N00).
+`eufy-security diagnose rtc` checks, on your own station, how far the library's WebRTC
+client gets and what the station answers, so that support can be built on facts rather
+than guesses. It changes nothing.
 
 ## Run it
 

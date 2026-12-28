@@ -17,7 +17,8 @@ ends both, as in the eufy app:
 - any other end of the live call, a cancel included, leaves the data call up, and a data call
   that ends by itself leaves the live call up.
 
-Declared (eufy app), not seen on hardware. See ``docs/protocol/rtc-signaling.md`` § Live view.
+Declared (eufy app); users report a picture behind a T9000 and a T8N00. See
+``docs/protocol/rtc-signaling.md`` § Live view.
 """
 
 from __future__ import annotations
