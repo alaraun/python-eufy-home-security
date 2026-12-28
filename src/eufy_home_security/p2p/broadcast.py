@@ -34,7 +34,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast, get_args
 
 from ..exceptions import (
     CaptureStoppedError,
@@ -284,7 +284,7 @@ class StreamBroadcast:
         name: str = "stream",
         on_stream_closed: Callable[[], None] | None = None,
     ) -> None:
-        if on_resize not in ("continue", "end"):
+        if on_resize not in get_args(ResizePolicy):
             msg = f"on_resize must be 'continue' or 'end', not {on_resize!r}"
             raise ValueError(msg)
         self._open_stream = open_stream

@@ -88,7 +88,7 @@ def entry(
 def push(
     event_type: int | None, *, at: float | None = None, serial: str = LOCK_SN, **fields: Any
 ) -> SecurityEvent:
-    named = {"device_sn": serial, "station_sn": serial} | fields
+    named: dict[str, Any] = {"device_sn": serial, "station_sn": serial, **fields}
     return SecurityEvent(
         source=EventSource.CLOUD,
         event_type=event_type,
@@ -1090,7 +1090,8 @@ def test_a_lock_behind_a_station_this_client_does_not_build(
 
     async def main() -> None:
         lock = entry(LOCK_SN, None, HUB_SN, p1131="1")
-        hub = entry(HUB_SN, "0") | {"parent_sn": None, "p2p_did": SYNTHETIC.did}
+        hub = entry(HUB_SN, "0")
+        hub.update(parent_sn=None, p2p_did=SYNTHETIC.did)
         hub["device_type"] = 18
         cloud = FakeCloud(devices=[lock, hub] if listed == "same-region" else [lock])
         if listed in ("other-region", "refused-region"):

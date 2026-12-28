@@ -883,9 +883,12 @@ class SignalingClient:
                 body.without_attachment().encode(),
                 endpoint=endpoint,
             )
-        elif kind is CallEventKind.REFUSED:
-            if call.answer is not None and header.code != ResponseCode.UNAVAILABLE:
-                return  # it refuses a late copy; the call itself was answered
+        elif (
+            kind is CallEventKind.REFUSED
+            and call.answer is not None
+            and header.code != ResponseCode.UNAVAILABLE
+        ):
+            return  # it refuses a late copy; the call itself was answered
         call.push(CallEvent(kind, header, payload))
         if kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
             call.end()
