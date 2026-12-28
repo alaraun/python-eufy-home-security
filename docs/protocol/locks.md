@@ -84,9 +84,9 @@ or parameter picks between them, and the library ports both.
   absent `admin_user_id` out too.
 - **Result**: an answer code 0 is accepted (the state change follows). The lock's answer can
   also say it already is there: "already unlocked" is 48 and "already locked" 49 on the 1940
-  form (P2P and MQTT), 0x50 and 0x51 on the 1930 and 1911 forms (declared, eufy app; no lock
-  seen to send them). The 1961 form has no such answer known to the library. Any other code is
-  refused. A well-formed answer for another lock, another command or another time value (both
+  form (P2P and MQTT), 0x50 and 0x51 on the 1930 and 1911 forms (declared, eufy app; a T8510
+  was reported to answer 0x51, no lock seen to send the others). The 1961 form has no such
+  answer known to the library. Any other code is refused. A well-formed answer for another lock, another command or another time value (both
   times positive as signed 32-bit hex, as the app reads them, and different) raises
   `LockReplyMismatchError` (the caller keeps waiting); anything that does not decode raises
   `ProtocolError`.

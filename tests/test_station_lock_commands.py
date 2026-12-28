@@ -2818,3 +2818,34 @@ async def test_a_lock_that_is_its_own_station_is_listed_as_the_station_without_a
     assert _recorded(station) == [
         (1940, 255, CommandResult.NOT_SENT, None, "StationUnreachableError")
     ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "result", "code", "error"),
+    [
+        ({}, CommandResult.APPLIED, None, None),
+        ({"seq_report": 5000}, CommandResult.APPLIED, None, None),  # sent twice, listed once
+        ({"result_code": -1}, CommandResult.REFUSED, -1, "CommandRejectedError"),
+        ({"answer_code": 1}, CommandResult.REFUSED, 1, "CommandRejectedError"),
+        ({"pass_error": True}, CommandResult.DELIVERED, None, "DeviceTimeoutError"),
+    ],
+    ids=["taken", "resent", "station-refuses", "lock-refuses", "not-reached"],
+)
+async def test_a_1911_lock_command_is_listed_once_with_its_outcome(
+    fake: FakeStation,
+    changes: dict[str, Any],
+    result: CommandResult,
+    code: int | None,
+    error: str | None,
+) -> None:
+    station = await _hub(fake, _ble_lock(), _fake_1911(**changes))
+    try:
+        if error is None:
+            assert await station.async_lock(LOCK_1911) is LockState.LOCKED
+        else:
+            with pytest.raises((CommandRejectedError, DeviceTimeoutError)):
+                await station.async_lock(LOCK_1911)
+        await _until(lambda: not station.session._recorder._running)
+    finally:
+        await station.async_close()
+    assert _recorded(station) == [(1911, 1, result, code, error)]
