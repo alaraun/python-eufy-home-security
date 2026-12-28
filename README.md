@@ -129,8 +129,8 @@ T8215)? With the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves 
 commands, settings, guard mode, parameters, history and events over the library's WebRTC
 link, and its cameras' live view and live image, one at a time (no recordings): declared from
 the eufy app; reading parameters and storage over it is
-verified on a HomeBase 3, nothing yet on a station of that list. A camera the
-eufy app streams over WebRTC behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on
+verified on a HomeBase 3, and users report live view behind a T9000 and a T8N00. A camera
+the eufy app streams over WebRTC behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on
 HomeBase 3 firmware 3.7.4.3 to 4.1.9.999, or a Video Doorbell T8223/T8224 there or behind
 a T8025, for example) opens its live view, and takes its live image, over a WebRTC live
 call with the same opt-in, where the library builds its handler's open and stop (each on
