@@ -2,7 +2,8 @@
 
 Per lock (1940 and 1930 forms): a sequence number ``R`` the lock reports is stored as
 ``R + 1``; each send uses the stored value plus one and stores it, the current Unix time
-standing in for a lock with nothing stored. The 1961 form counts on one number shared by
+standing in for a lock with nothing stored. The 1911 form counts per station instead, and a
+report ``R`` makes its next send ``R + 1``. The 1961 form counts on one number shared by
 every lock, starting at a random value below 1000; a lock's report ``R`` moves it to ``R + 1``.
 Kept in memory, as the app keeps them: a restart starts again from these fallbacks.
 """
@@ -17,7 +18,7 @@ _SHARED_START_BELOW = 1000
 
 
 class LockSequences:
-    """The stored sequence number of each lock."""
+    """The stored sequence number of each lock (1911: of each station)."""
 
     def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
