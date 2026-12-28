@@ -874,7 +874,7 @@ of payload type 97, 99, 111, 125, 45 or 47; the stream heartbeat is none) arrive
 that time, `CommunicationError` when the connection is lost or the device hangs up (after the
 frames already queued), and ends after 10 s without a frame; a reader that lets 250
 frames pile up loses video to the next keyframe. Users report a picture behind a
-HomeBase 3 ([Open](#open)).
+HomeBase 3, a T9000 and a T8N00 ([Open](#open)).
 
 ## Live view **[app]**
 
@@ -1396,8 +1396,9 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
 - the live call's media on own hardware: users report a picture from a T8215 and a T8223
   behind a HomeBase 3 and from cameras behind a T9000 and a T8N00
   ([hardware-verification.md § Reported by
-  users](../reference/hardware-verification.md#reported-by-users)); a T8025, a T7000, a
-  T8040 and a call that is not encrypted are not reported;
+  users](../reference/hardware-verification.md#reported-by-users)); other products
+  behind a HomeBase 3, a T8025, a T7000, a T8040 and a call that is not encrypted are not
+  reported;
 - the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
   time maps to the video's; no audio packet of a T8215 failed to open under the call's key
   (reported); none is delivered;
