@@ -2906,9 +2906,12 @@ no live stop sent). Users report a picture from a T8215 and a T8223 behind a Hom
 no other model there yet, and from cameras behind a T9000 and a T8N00
 ([hardware-verification.md § Reported by
 users](../reference/hardware-verification.md#reported-by-users)); none yet from a device
-on its own. A WebRTC live view is not authenticated: someone on the network path can
-watch parts of it and replace the picture. That path may include eufy's relay server,
-also for a station on the same LAN ([rtc-signaling.md § Direct or
+on its own. The stream carries the camera's AAC-LC as `MediaKind.AUDIO` frames between
+the video frames, as a P2P stream does (declared; a camera that sends AAC-ELD has no
+sound), so a `StreamBroadcast` needs no other option for it. Code that iterates the
+stream itself checks `frame.kind`. A WebRTC live view is not authenticated: someone on
+the network path can watch parts of it and replace the picture. That path may include
+eufy's relay server, also for a station on the same LAN ([rtc-signaling.md § Direct or
 relayed](../protocol/rtc-signaling.md#direct-or-relayed)). Do
 not base a security decision on it, and say both where the user turns the option on
 ([rtc-signaling.md § Media plane](../protocol/rtc-signaling.md#media-plane)). Its live
@@ -3217,7 +3220,11 @@ per 64 ms of video), and a camera that never sends audio gives a silent track, n
 missing one. Measured with HA's stream worker: a declared track with no data fails it
 ("Error muxing stream"); a track added by a later program map is ignored; the silence
 fill plays through, with the camera's audio following. `fill_audio=False` declares the
-track only if audio arrived before the start.
+track only if audio arrived before the start. On a WebRTC live stream (one whose
+`fill_audio_gaps` is True; a wrapper of it forwards that) the silence also comes back when the
+camera's audio stays away for more than 1.5 s of video, from where the audio ended, so the
+picture is not held for it. Audio that returns goes on from the end of that silence; what is
+older is dropped. A capture (`async_capture`) keeps such a gap.
 
 #### Which HA path serves it
 
@@ -3290,8 +3297,10 @@ These are handled inside `StreamBroadcast`; none need integration code:
   P-frames after a keyframe reference the frames before them; a keyframe alone followed
   by the live frames would show about a picture group of broken video.
 - **Slow readers.** A subscriber that cannot keep up has its backlog dropped and resumes
-  at a keyframe. It never stalls the camera — the station stops sending when its frames
-  are not read, which would end the stream for everyone. One whose stream has ended (the
+  at a keyframe. Its queue holds 120 chunks (`queue_chunks`), one per video or audio
+  frame, so with sound it is full after about half the time: some 4 s at 15 frames a
+  second. It never stalls the camera — the station stops sending when its frames are not
+  read, which would end the stream for everyone. One whose stream has ended (the
   camera's end, a resize or codec-change end, `aclose()`) reads that end however far
   behind it is: it gets nothing of a later stream and does not keep one open.
 - **The codec is read per stream**, not assumed: a camera that sends H.264 is declared
@@ -4304,8 +4313,8 @@ raise: no subscribed live view or none receiving pictures yet; in full duplex, l
 audio that is not AAC-LC; in half duplex, live audio that is AAC-ELD (half duplex needs
 no live audio otherwise). `broadcast.talkback_ready` stays the full-duplex check (live
 AAC-LC), and `broadcast.live_audio` (`LiveAudio.AAC_LC`, `AAC_ELD`, `OTHER`, or None
-before any audio) says what the live view carries, so a camera with its microphone off
-or AAC-ELD audio can be told apart before a press.
+before any audio and on a WebRTC live view) says what the live view carries, so a camera
+with its microphone off or AAC-ELD audio can be told apart before a press.
 `MediaStream.talkback_unready_reason(talk)`, `MediaStream.live_audio`,
 `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same for the
 raw P2P stream. The broadcast checks what its stream offers (those members, the
@@ -5079,8 +5088,10 @@ the CALL or ICE step, leaves the record of the call before it, which may be anot
 `frames`, `sealed` (whether the client read the media as encrypted), `late`, `lost`,
 `order_restarts`, `sender_reports` (the station's), `reports_sent` and `keyframes_requested`
 (the client's RTCP reports, and those that asked the camera for a new keyframe), `audio`
-(counted, not delivered: a WebRTC live view has no sound),
-`audio_failed`, `audio_mismatched`, `fec`, `video_span_ms` (first to last video packet),
+(packets), `audio_frames` (delivered), `audio_adts`, `audio_format`, `audio_unsupported`,
+`audio_copies`, `audio_late`, `audio_unplaced`, `audio_restarts`, `audio_offset_ms`,
+`audio_steps`, `audio_failed`, `audio_mismatched`, `fec`,
+`video_span_ms` (first to last video packet),
 `parameter_sets_opened`, `parameter_sets_short`, `parameter_sets_failed`, `keyframes_failed`,
 `bytes_after_tag` (of the first keyframe that did not open or was refused for its trailer: `"9"`,
 `"1"`, `"0"` or `"none"`, else None), `keyframes_incomplete`, `trailers_timed`, `trailers_plain` and
@@ -5092,7 +5103,10 @@ channel numbers, counts and that one label only (from a station that sends no tr
 `trailer_channel_seen` is the last byte of a frame). For "the WebRTC live view decodes no keyframe",
 look there (the same counts are logged at INFO when each live view closes, with the station and the
 camera's channel): [rtc-signaling.md § Receiving](../protocol/rtc-signaling.md#media-plane) has a
-table of which counts name which failing layer.
+table of which counts name which failing layer. For "the WebRTC live view has no sound":
+`audio` 0 is a camera that sends none (its microphone may be off), `audio_adts` 0 beside opened
+packets is AAC-ELD, which is not delivered, and `audio_unsupported` another format than AAC-LC at
+16 kHz mono (`audio_format`).
 
 ### Last connects and commands
 

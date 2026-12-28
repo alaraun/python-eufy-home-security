@@ -86,7 +86,9 @@ class FrameStream(Protocol):
 
     :class:`~.session.MediaStream` satisfies this. Stating it as a protocol keeps the
     broadcast testable without a station, and says plainly that nothing else about a
-    stream is used but its speaker, when it offers one (:class:`TalkbackStream`).
+    stream is used but its speaker, when it offers one (:class:`TalkbackStream`), and
+    ``fill_audio_gaps``, when it has that attribute set to True (a WebRTC live stream; a
+    wrapper of one forwards it): gaps in its audio are then filled with silence.
     """
 
     def __aiter__(self) -> AsyncIterator[MediaFrame]: ...
@@ -122,6 +124,11 @@ def _unready_reason(stream: TalkbackStream, talkback: Talkback) -> str | None:
     if talkback.push_to_talk:
         return "This live view offers full-duplex talkback only"
     return None if getattr(stream, "talkback_ready", False) else _NO_AAC_LC
+
+
+def _fill_audio_gaps(stream: FrameStream | None) -> bool:
+    """Whether ``stream`` asks for silence in its audio's gaps, not only before its audio."""
+    return getattr(stream, "fill_audio_gaps", None) is True
 
 
 class _Subscriber:
@@ -247,7 +254,8 @@ class StreamBroadcast:
 
     ``fill_audio`` (with ``audio``) declares the AAC track at the start and carries
     silence until the camera's audio arrives, so a stream started before the first
-    audio frame still has audio; a camera that sends none yields a silent track.
+    audio frame still has audio; a camera that sends none yields a silent track. On a
+    WebRTC live stream the silence comes back while the camera's audio stays away.
 
     ``on_stream_closed`` is called with no arguments once per call of ``open_stream``,
     whichever transport the stream uses, on the event loop after that open failed or was
@@ -300,11 +308,11 @@ class StreamBroadcast:
         self._subscribers: set[_Subscriber] = set()
         self._released: set[_Subscriber] = set()  # told their stream ended, not yet left
         self._taps: set[_Tap] = set()
+        self._stream: FrameStream | None = None
         self._encoder = self._new_encoder()
         self._pump: asyncio.Task[None] | None = None
         self._newest: object | None = None  # the last pump's token, also once it ended
         self._ending: set[asyncio.Task[None]] = set()
-        self._stream: FrameStream | None = None
         self._started = asyncio.Event()
         self._error: Exception | None = None
         self._ended_by_resize = False
@@ -644,6 +652,7 @@ class StreamBroadcast:
             follow_resize=self._on_resize == "continue",
             assume_audio=assume_audio,
             fill_audio=self._fill_audio,
+            fill_audio_gaps=_fill_audio_gaps(self._stream),
         )
 
     # ── reconnect grace ──────────────────────────────────────────────────────
@@ -728,6 +737,7 @@ class StreamBroadcast:
             return
 
         self._stream = stream
+        self._encoder.fill_audio_gaps = _fill_audio_gaps(stream)  # made before the open
         try:
             async for frame in stream:
                 for tap in self._taps:

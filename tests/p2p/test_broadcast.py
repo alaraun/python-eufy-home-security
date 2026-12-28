@@ -15,9 +15,11 @@ import pytest
 from eufy_home_security.exceptions import StationUnreachableError, UnsupportedError
 from eufy_home_security.p2p import broadcast as broadcast_module
 from eufy_home_security.p2p.broadcast import ResizePolicy, StreamBroadcast
-from eufy_home_security.p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION
+from eufy_home_security.p2p.encoder import SETTLE_STANDALONE, SETTLE_STATION, SILENT_AAC_FRAME
 from eufy_home_security.p2p.media import MediaFrame, MediaKind, VideoCodec
 from eufy_home_security.p2p.mpegts import PMT_PID, TS_PACKET_LEN
+from eufy_home_security.p2p.session.media_stream import MediaStream
+from eufy_home_security.rtc.live_stream import RtcLiveStream
 from tests.p2p.codec_frames import SWITCHES, coded
 
 
@@ -1876,3 +1878,84 @@ async def test_a_closing_streams_speaker_is_not_offered_while_it_closes() -> Non
             await reader
     await asyncio.wait_for(leave, 2)
     await broadcast.aclose()
+
+
+# ── silence in a gap of the camera's audio ───────────────────────────────────
+
+
+class _FillsGaps(FakeStream):
+    """A stream that asks for silence in its audio's gaps, as a WebRTC live stream does."""
+
+    fill_audio_gaps: Any = True
+
+
+def with_a_gap(*, codec: VideoCodec = VideoCodec.HEVC, start: int = 1000) -> list[MediaFrame]:
+    """10 s of video whose audio stays away for the 4 s in the middle."""
+    frames: list[MediaFrame] = []
+    for n in range(250):
+        ms = start + n * 40
+        frames.append(replace(video(keyframe=n % 25 == 0, ms=ms), codec=codec))
+        if not 3000 <= ms - start < 7000:
+            frames.append(MediaFrame(MediaKind.AUDIO, b"\xff\xf1" + b"\x5a" * 60, timestamp_ms=ms))
+    return frames
+
+
+async def _silent_frames(broadcast: StreamBroadcast) -> int:
+    """Read the stream to its end; the silent frames after the camera's first audio."""
+    data = b"".join([chunk async for chunk in broadcast.subscribe()])
+    return data[data.index(b"\x5a" * 60) :].count(SILENT_AAC_FRAME)
+
+
+async def test_only_a_webrtc_live_stream_asks_for_silence_in_gaps() -> None:
+    assert RtcLiveStream.fill_audio_gaps is True
+    assert not hasattr(MediaStream, "fill_audio_gaps")
+
+
+@pytest.mark.parametrize(("asks", "silent"), [(True, 62), (False, 0), (None, 0), (object(), 0)])
+async def test_a_gap_is_filled_for_the_stream_that_asks(asks: object, silent: int) -> None:
+    stream = _FillsGaps(with_a_gap())
+    stream.fill_audio_gaps = asks
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, queue_chunks=5000)
+    assert await _silent_frames(broadcast) == silent
+
+
+async def test_the_next_stream_of_a_broadcast_decides_for_itself() -> None:
+    """A camera whose live view changes its transport between two opens."""
+    streams = [_FillsGaps(with_a_gap()), FakeStream(with_a_gap()), _FillsGaps(with_a_gap())]
+    broadcast = StreamBroadcast(lambda: _wrap(streams.pop(0)), settle=0.0, queue_chunks=5000)
+    assert [await _silent_frames(broadcast) for _ in range(3)] == [62, 0, 62]
+
+
+async def test_a_stream_opened_while_the_last_one_ends_decides_for_itself() -> None:
+    streams = [_FillsGaps(settled(40), hold=True), FakeStream(with_a_gap())]
+    broadcast = StreamBroadcast(lambda: _wrap(streams.pop(0)), settle=0.0, queue_chunks=5000)
+    first = broadcast.subscribe()
+    await anext(first)
+    async with asyncio.timeout(5):
+        _, silent = await asyncio.gather(broadcast.aclose(), _silent_frames(broadcast))
+    assert (silent, streams) == (0, [])
+    await first.aclose()
+
+
+@pytest.mark.parametrize(("kind", "silent"), [(_FillsGaps, 62), (FakeStream, 0)])
+async def test_the_fill_goes_on_after_a_codec_change(kind: type[FakeStream], silent: int) -> None:
+    first = with_a_gap()[:100]
+    stream = kind([*first, *with_a_gap(codec=VideoCodec.H264, start=20_000)])
+    broadcast = StreamBroadcast(lambda: _wrap(stream), settle=0.0, queue_chunks=5000)
+    async for _ in broadcast.subscribe():
+        pass
+    assert broadcast.ended_by_codec_change
+    assert await _silent_frames(broadcast) == silent
+
+
+async def test_a_capture_keeps_the_gap() -> None:
+    """A clip is a file: nothing waits for its audio."""
+    broadcast = StreamBroadcast(lambda: _wrap(_FillsGaps(with_a_gap())), settle=0.0)
+    data = bytearray()
+
+    async def write(chunk: bytes) -> None:
+        data.extend(chunk)
+
+    clip = await broadcast.async_capture(9, write)
+    assert SILENT_AAC_FRAME not in data
+    assert clip.audio_frames == 125

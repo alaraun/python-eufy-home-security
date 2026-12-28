@@ -28,7 +28,7 @@ class Reach(StrEnum):
     """How an included station is served."""
 
     LOCAL = "local"
-    """Through a session of its own: P2P, or WebRTC with ``rtc`` (its media: live video only)."""
+    """Through a session of its own: P2P, or WebRTC with ``rtc`` (its media: the live view only)."""
     REMOTE = "remote"
     """From the cloud: its devices and push events only."""
 

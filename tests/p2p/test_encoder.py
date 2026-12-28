@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from itertools import pairwise
 
 import pytest
 
@@ -394,11 +395,208 @@ def test_audio_seen_before_the_start_needs_no_fill() -> None:
     assert SILENT_AAC_FRAME not in out
 
 
+class Filled:
+    """A view with the silence fill, gaps too unless ``gaps`` is False: its video time, and
+    the audio it muxed as (milliseconds, whether it is silence)."""
+
+    def __init__(
+        self, *, fill_audio: bool = True, gaps: bool = True, audio_first: bool = False
+    ) -> None:
+        self.enc = StreamEncoder(
+            audio=True,
+            settle=0.0,
+            fill_audio=fill_audio,
+            fill_audio_gaps=gaps,
+            clock=FakeClock(),
+        )
+        self.track: list[tuple[int, bool]] = []
+        if audio_first:
+            self.sound(960)
+        self.enc.feed(video(keyframe=True, ms=1000))
+
+    def _take(self, data: bytes) -> list[tuple[int, bool]]:
+        silent = data.count(SILENT_AAC_FRAME)
+        times = [pts // 90 for pts in _audio_pts(data)]
+        assert silent in {0, len(times)}
+        new = [(ms, silent > 0) for ms in times]
+        self.track += new
+        return new
+
+    def picture(self, ms: int) -> list[tuple[int, bool]]:
+        return self._take(self.enc.feed(video(ms=ms)).data)
+
+    def sound(self, ms: int) -> list[tuple[int, bool]]:
+        return self._take(self.enc.feed(camera_audio(ms)).data)
+
+    def play(self, start: int, end: int, *, audio: bool = True, lag: int = 0) -> None:
+        """Video every 40 ms, and with ``audio`` a frame every 64 ms that arrives ``lag`` ms
+        after its time."""
+        for ms in range(start, end, 8):
+            if ms % 40 == 0:
+                self.picture(ms)
+            if audio and ms % 64 == 0:
+                self.sound(ms - lag)
+
+    def silent(self) -> list[int]:
+        return [ms for ms, silent in self.track if silent]
+
+    def steps(self) -> set[int]:
+        times = [ms for ms, _ in self.track]
+        return {b - a for a, b in pairwise(times)}
+
+
+@pytest.mark.parametrize("lag", [0, 200, 1000])
+def test_silence_comes_back_when_the_audio_stops_and_the_audio_joins_it(lag: int) -> None:
+    """Without a hole, a jump or a time given twice, also for audio behind its video."""
+    view = Filled(audio_first=True)
+    view.play(1024 + lag, 5120, lag=lag)
+    view.play(5120, 12_800, audio=False)
+    held = view.silent()
+    assert held[0] == view.track[0][0] + 64 * (len(view.track) - len(held))
+    assert 12_760 - 2 * 64 < held[-1] <= 12_760 - 64
+    view.play(12_800, 20_480, lag=lag)
+    assert view.silent()[-1] <= 12_800 - 64
+    assert view.steps() == {64}
+    assert view.track[-1][0] == 20_416 - lag
+
+
+@pytest.mark.parametrize(("quiet", "fills"), [(1500, False), (1501, True)])
+def test_silence_waits_for_a_second_and_a_half_without_audio(quiet: int, fills: bool) -> None:
+    view = Filled(audio_first=True)
+    view.sound(1000)
+    view.picture(1040)
+    view.picture(1100)
+    assert bool(view.picture(1040 + quiet)) is fills
+
+
+def test_silence_after_a_gap_ends_at_the_video() -> None:
+    view = Filled(audio_first=True)
+    view.sound(1000)
+    view.picture(1040)
+    new = view.picture(2600)
+    assert [ms for ms, _ in new] == list(range(1064, 2600 - 63, 64))
+    assert view.picture(2640) == []
+    assert view.picture(2680) == [(2600, True)]
+
+
+@pytest.mark.parametrize("lag", [2000, 6000])
+def test_audio_always_far_behind_its_video_is_never_replaced(lag: int) -> None:
+    view = Filled(audio_first=True)
+    view.play(1024, 20_480, lag=lag)
+    assert view.silent() == []
+    assert view.track[-1][0] == 20_416 - lag
+
+
+def test_audio_ahead_of_its_video_is_not_overlapped() -> None:
+    view = Filled(audio_first=True)
+    for n in range(40):
+        view.sound(1024 + 64 * n)  # to 3584
+    view.picture(1080)
+    assert [view.picture(ms) for ms in range(1120, 3584, 40)] == [[]] * 62
+    assert view.picture(3660)[0] == (3584, True)
+
+
+def test_a_view_that_starts_with_audio_which_then_stops_gets_silence() -> None:
+    view = Filled(audio_first=True)
+    view.play(1040, 4000, audio=False)
+    assert view.silent()[0] == 1000
+    assert view.steps() == {64}
+
+
+def test_audio_just_behind_the_first_silence_is_taken_as_it_comes() -> None:
+    view = Filled()
+    view.play(1040, 1400, audio=False)
+    assert view.silent()[-1] == 1256
+    assert view.sound(1290) == [(1290, False)]
+
+
+def test_audio_that_joined_may_jitter() -> None:
+    view = Filled(audio_first=True)
+    view.play(1040, 4000, audio=False)
+    end = view.silent()[-1] + 64
+    assert view.sound(end) == [(end, False)]
+    assert view.sound(end + 62) == [(end + 62, False)]
+
+
+@pytest.mark.parametrize(("gap", "frames"), [(1000, 15), (1080, 1)])
+def test_the_first_silence_back_fills_a_second_at_most(gap: int, frames: int) -> None:
+    view = Filled()
+    assert len(view.picture(1000 + gap)) == frames
+
+
+@pytest.mark.parametrize(("pause", "filled"), [(3000, True), (8560, True), (8600, False)])
+def test_a_pause_of_both_leaves_no_hole_in_audio_behind_its_video(pause: int, filled: bool) -> None:
+    """Past 10 s the silence begins at the video: a clock that stepped is not filled up."""
+    view = Filled(audio_first=True)
+    view.play(2448, 8000, lag=1424)
+    end = view.track[-1][0] + 64
+    assert 8000 - end == 1424
+    view.play(8000 + pause, 12_000 + pause, lag=1424)
+    assert view.silent()[0] == (end if filled else 8000 + pause - 64)
+    assert (view.steps() == {64}) is filled
+
+
+def test_a_second_gap_is_filled_from_the_silence_before_it() -> None:
+    """Audio that came back only behind the silence leaves no hole."""
+    view = Filled(audio_first=True)
+    view.sound(1000)
+    view.play(1040, 5000, audio=False)
+    end = view.silent()[-1] + 64
+    assert view.sound(end - 640) == []
+    view.play(5000, 9000, audio=False)
+    assert view.steps() == {64}
+
+
+def test_audio_on_a_clock_far_behind_the_silence_is_taken_as_it_is() -> None:
+    """The muxer goes on at a step back of more than 10 s; waiting for it would mute it."""
+    view = Filled(audio_first=True)
+    view.sound(1000)
+    view.play(1040, 20_000, audio=False)
+    last = view.silent()[-1]
+    assert view.sound(last - 9999) == []
+    assert view.sound(last - 10_000) == [(last - 10_000, False)]
+
+
+def test_a_video_clock_that_steps_back_counts_the_quiet_anew() -> None:
+    view = Filled(audio_first=True)
+    view.sound(50_000)
+    view.picture(50_040)
+    for ms in range(1000, 2500, 40):
+        assert view.picture(ms) == []
+    assert view.picture(2520) == [(2456, True)]
+
+
+def test_a_gap_is_not_filled_unless_asked() -> None:
+    """Audio that comes in bursts, each behind the video, keeps every frame."""
+    assert not StreamEncoder(audio=True, fill_audio=True).fill_audio_gaps
+    view = Filled(gaps=False)
+    for start in range(1024, 21_504, 2048):
+        for ms in range(start, start + 2048, 32):
+            view.picture(ms)
+        for ms in range(start, start + 2048, 64):
+            view.sound(ms)
+    assert len([ms for ms, silent in view.track if not silent]) == 320
+    before = len(view.track)
+    view.play(21_504, 40_000, audio=False)
+    assert len(view.track) == before
+
+
+def test_without_the_fill_a_gap_stays_a_gap() -> None:
+    view = Filled(fill_audio=False, audio_first=True)
+    assert view.enc.has_audio
+    view.play(1040, 9000, audio=False)
+    assert view.track == []
+
+
 def test_fill_audio_without_audio_declares_no_track() -> None:
-    enc = StreamEncoder(audio=False, settle=0.0, fill_audio=True, clock=FakeClock())
+    enc = StreamEncoder(
+        audio=False, settle=0.0, fill_audio=True, fill_audio_gaps=True, clock=FakeClock()
+    )
     enc.feed(video(keyframe=True, ms=1000))
     assert not enc.has_audio
     assert SILENT_AAC_FRAME not in enc.feed(video(ms=1200)).data
+    enc.feed(camera_audio(1200))
+    assert SILENT_AAC_FRAME not in enc.feed(video(ms=9000)).data
 
 
 def test_silence_flows_while_a_followed_resize_waits_for_its_keyframe() -> None:

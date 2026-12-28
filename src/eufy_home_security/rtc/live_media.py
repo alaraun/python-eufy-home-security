@@ -1,7 +1,7 @@
 """A live call's media: RTP datagrams to the frames a P2P live stream yields.
 
 :class:`RtcMediaReceiver` takes the datagrams of one live call's ICE connection and returns
-:class:`~..p2p.media.MediaFrame` video frames, the type
+:class:`~..p2p.media.MediaFrame` video and audio frames, the type
 :class:`~..p2p.session.media_stream.MediaStream` yields: RTCP counted only, the station's stream
 heartbeat (payload type 44 with the marker bit masked, as the eufy app takes it) counted and
 skipped, every other packet read as plain RTP. The eufy app's player does so on every live
@@ -30,10 +30,11 @@ consumer can start at any keyframe (library rule); sets sent only out of band ar
 (library rule). Timestamps come from the 90 kHz RTP clock in milliseconds from the first
 frame. Forward error correction is counted and dropped (nothing is rebuilt; it takes no place
 in the video's order). Audio loses its trailer (a payload that names another channel is
-refused), is opened, counted by its framing and dropped. Every packet but RTCP is also
-counted by payload type and SSRC (:attr:`ReceiverStats.groups`), and each drop reason is
-logged once per call. Declared (eufy app); users report a picture behind a HomeBase 3
-(``docs/reference/hardware-verification.md``).
+refused) and is opened; an ADTS AAC-LC frame comes out on the video's clock, once whatever
+copies of it come, from the first picture on (:mod:`.live_audio`), AAC-ELD is counted and
+dropped. Every packet but RTCP is also counted by payload type and SSRC
+(:attr:`ReceiverStats.groups`), and each drop reason is logged once per call. Declared (eufy
+app); users report a picture behind a HomeBase 3 (``docs/reference/hardware-verification.md``).
 """
 
 from __future__ import annotations
@@ -52,6 +53,18 @@ from .._logging import LogThrottle
 from ..exceptions import ProtocolError
 from ..p2p.media import MediaFrame, MediaKind, VideoCodec
 from .frame_crypto import TRAILER_LEN, MediaCipher, nal_type, strip_trailer
+from .live_audio import (
+    AUDIO_CLOCK_HZ,
+    AUDIO_TICKS_PER_MS,
+    FRAME_TICKS,
+    MAX_REPORT_KEPT,
+    MAX_STEPS,
+    AudioClock,
+    format_text,
+    is_adts,
+    playable_frame,
+    rtp_ticks,
+)
 from .media import (
     FEC_PAYLOAD_TYPES,
     MEDIA_PAYLOAD_TYPES,
@@ -66,6 +79,7 @@ from .media import (
     RtpPacket,
     drop_text,
     is_rtcp,
+    sender_clocks,
 )
 from .reorder import MAX_SSRCS, ReorderStats, RtpReorderBuffer
 
@@ -73,8 +87,6 @@ _LOGGER = logging.getLogger(__name__)
 
 VIDEO_CLOCK_HZ: Final = 90_000
 _TICKS_PER_MS: Final = VIDEO_CLOCK_HZ // 1000
-_TS_MOD: Final = 1 << 32
-_TS_HALF: Final = 1 << 31
 
 _CODECS: Final[Mapping[int, VideoCodec]] = MappingProxyType(
     {PayloadType.H265: VideoCodec.HEVC, PayloadType.H264: VideoCodec.H264}
@@ -109,8 +121,15 @@ MAX_GROUPS: Final = MAX_SSRCS
 OTHER_GROUP: Final = "other"
 UNREAD_GROUP: Final = "unread"
 """The group of packets whose RTP header does not read (too short, another version)."""
-_MIN_AUDIO: Final = 7
-"""Bytes of the shortest audio frame the eufy app decodes (an ADTS header's length)."""
+VIDEO_FRESH: Final = 0.5
+"""Seconds the newest video packet tells where the video is."""
+VIDEO_GONE: Final = 1.0
+"""Seconds without a video packet after which no audio is delivered (library choice): it would
+run ahead of a video that comes back on another clock."""
+_AUDIO_AHEAD: Final = MAX_REPORT_KEPT + int(VIDEO_GONE * AUDIO_CLOCK_HZ)
+"""Audio further than this past the newest video packet is on a clock that jumped."""
+_VIDEO_RANGE: Final = 10 * VIDEO_CLOCK_HZ
+"""A video packet further than this from the last frame is on another clock."""
 
 
 @dataclass(slots=True)
@@ -154,7 +173,15 @@ def _reasons(dropped: Mapping[str, int]) -> str:
 _HEADLINE: Final = ("media_packets", "heartbeats", "frames")
 """The counts the summary always names, after the packet total."""
 _NOT_COUNTS: Final = frozenset(
-    {*_HEADLINE, "sealed", "dropped", "groups", "trailer_channel", "trailer_channel_seen"}
+    {
+        *_HEADLINE,
+        "sealed",
+        "dropped",
+        "groups",
+        "trailer_channel",
+        "trailer_channel_seen",
+        "audio_steps",
+    }
 )
 
 
@@ -190,7 +217,30 @@ class ReceiverStats(ReorderStats):
     audio_mismatched: int = 0
     """Audio packets refused for their trailer's channel (in ``trailers_mismatched`` too)."""
     audio_adts: int = 0
-    """Audio packets framed as ADTS (AAC-LC); the eufy app takes any other as AAC-ELD."""
+    """Audio packets framed as ADTS (AAC-LC); the eufy app takes any other as AAC-ELD, which
+    is not delivered."""
+    audio_format: str | None = None
+    """The rate and channels the first ADTS header names (``"16000 Hz x1"``)."""
+    audio_frames: int = 0
+    """Audio frames delivered."""
+    audio_unsupported: int = 0
+    """ADTS packets that are not AAC-LC at 16 kHz mono, or are cut short."""
+    audio_copies: int = 0
+    """Packets that repeat the frame delivered last."""
+    audio_late: int = 0
+    """Audio frames not after the last one delivered, or that begin more than one frame before
+    the end of the audio delivered."""
+    audio_unplaced: int = 0
+    """Audio frames from before the first picture, or with no video to tell their time (none
+    for :data:`VIDEO_GONE`)."""
+    audio_restarts: int = 0
+    """Times the audio was moved on the video's clock (:class:`~.live_audio.AudioClock`)."""
+    audio_offset_ms: int | None = None
+    """Where the sender reports put the audio, from the video packet it arrived behind (the
+    last value); None before both streams have a report."""
+    audio_steps: dict[str, int] = field(default_factory=dict)
+    """RTP ticks (48 kHz) from one opened audio packet to the next, with how often; the first
+    :data:`~.live_audio.MAX_STEPS` different ones."""
     fec: int = 0
     """Forward error correction packets (:data:`~.media.FEC_PAYLOAD_TYPES`)."""
     other: int = 0
@@ -251,6 +301,9 @@ class ReceiverStats(ReorderStats):
         line = ", ".join(parts)
         if self.dropped:
             line += f"; dropped {_reasons(self.dropped)}"
+        if self.audio_steps:
+            steps = " ".join(f"{step}:{count}" for step, count in self.audio_steps.items())
+            line += f"; audio steps {steps}"
         for label, group in self.groups.items():
             line += f"; {label}: {group.summary()}"
         return line
@@ -403,12 +456,6 @@ class _VideoFrames:
 _VIDEO_FRAMES: Final = _VideoFrames()
 
 
-def _ticks(earlier: int, later: int) -> int:
-    """RTP ticks from ``earlier`` to ``later`` (32-bit timestamps, wrapping; signed)."""
-    delta = (later - earlier) % _TS_MOD
-    return delta - _TS_MOD if delta >= _TS_HALF else delta
-
-
 def _clear_header(datagram: bytes) -> tuple[int, int] | None:
     """The payload type and SSRC of an RTP datagram; None when its fixed header does not
     read."""
@@ -418,7 +465,7 @@ def _clear_header(datagram: bytes) -> tuple[int, int] | None:
 
 
 class RtcMediaReceiver:
-    """One live call's video, datagram by datagram (not thread-safe; one caller)."""
+    """One live call's video and audio, datagram by datagram (not thread-safe; one caller)."""
 
     def __init__(
         self,
@@ -447,6 +494,19 @@ class RtcMediaReceiver:
         """Gets every video packet as it arrives, and whether it carries part of a keyframe."""
         self._last_ts: int | None = None
         self._elapsed = 0
+        self._shown_ssrc: int | None = None
+        """The SSRC of the last delivered frame, whose clock ``_last_ts`` is on."""
+        self._newest_video: tuple[int, float] | None = None
+        """The RTP time and arrival of the newest video packet on the clock of ``_last_ts``."""
+        self._sender_clocks: OrderedDict[int, tuple[int, int]] = OrderedDict()
+        """The NTP and RTP time of each SSRC's last sender report."""
+        self._audio_clock = AudioClock()
+        self._last_audio: tuple[int, bytes] | None = None
+        """The place and bytes of the last audio frame delivered."""
+        self._audio_end = 0
+        """Where the audio delivered ends, each frame counted with its whole duration."""
+        self._audio_packet: tuple[int, int] | None = None
+        """The SSRC and RTP time of the last audio packet opened."""
         self.stats = ReceiverStats(sealed=cipher is not None, trailer_channel=trailer_channel)
         self._first_video: float | None = None
         self._throttle = LogThrottle()
@@ -468,6 +528,12 @@ class RtcMediaReceiver:
         """Take one datagram; returns the frames it completes."""
         if is_rtcp(datagram):
             self.stats.rtcp += 1
+            for ssrc, ntp, rtp in sender_clocks(datagram):
+                self._sender_clocks.pop(ssrc, None)
+                if ntp:  # 0: a sender without a clock
+                    self._sender_clocks[ssrc] = (ntp, rtp)
+                if len(self._sender_clocks) > MAX_SSRCS:
+                    self._sender_clocks.popitem(last=False)
             return []
         header = _clear_header(datagram)
         group = self._group(header)
@@ -483,8 +549,8 @@ class RtcMediaReceiver:
             return []
         if (codec := _CODECS.get(packet.payload_type)) is None:
             if packet.payload_type == PayloadType.AUDIO:
-                self._audio(packet.payload)
-            elif packet.payload_type in FEC_PAYLOAD_TYPES:
+                return self._audio(packet)
+            if packet.payload_type in FEC_PAYLOAD_TYPES:
                 self.stats.fec += 1
             else:
                 self.stats.other += 1
@@ -502,28 +568,97 @@ class RtcMediaReceiver:
         frames: list[MediaFrame] = []
         for ordered, after_loss in self._ordered(packet):
             frames += self._video(ordered, after_loss=after_loss)
+        if frames or self._on_shown_clock(packet):
+            self._newest_video = (packet.timestamp, now)
         return frames
 
-    def _audio(self, payload: bytes) -> None:
-        """Count an audio packet: whether its trailer names the call's channel, whether it
-        opens, and its framing as the eufy app tells it (an ADTS syncword in a payload of at
-        least :data:`_MIN_AUDIO` bytes)."""
-        self.stats.audio += 1
+    def _audio(self, packet: RtpPacket) -> list[MediaFrame]:
+        """Count an audio packet (whether its trailer names the call's channel, whether it
+        opens, its framing) and return its frame when it is one to deliver."""
+        stats, payload = self.stats, packet.payload
+        stats.audio += 1
         if (stripped := self._stripped(payload)) is None:
-            self.stats.audio_mismatched += 1
+            stats.audio_mismatched += 1
             self._mismatch("audio payload", payload)
-            return
+            return []
         self._count_trailer(payload, stripped)
         payload = stripped
         if self._cipher is not None:
             try:
                 payload = self._cipher.audio(payload)
             except ProtocolError as err:
-                self.stats.audio_failed += 1
+                stats.audio_failed += 1
                 self._log("audio", "RTC audio not opened: %s", err)
-                return
-        if len(payload) >= _MIN_AUDIO and payload[0] == 0xFF and payload[1] >= 0xF0:
-            self.stats.audio_adts += 1
+                return []
+        self._count_step(packet)
+        if not is_adts(payload):
+            self._log("eld", "RTC audio is not ADTS: not delivered")
+            return []
+        stats.audio_adts += 1
+        if stats.audio_format is None:
+            stats.audio_format = format_text(payload)
+        if (frame := playable_frame(payload)) is None:
+            stats.audio_unsupported += 1
+            self._log("adts", "RTC audio not delivered: %s", format_text(payload))
+            return []
+        at = self._audio_place(packet)
+        if at is None or at < 0:
+            stats.audio_unplaced += 1
+            return []
+        if self._last_audio is not None:
+            last, data = self._last_audio
+            if frame == data and at - last < FRAME_TICKS:
+                stats.audio_copies += 1
+                return []
+            if at <= last or at < self._audio_end - FRAME_TICKS:
+                stats.audio_late += 1
+                return []
+        self._last_audio = (at, frame)
+        self._audio_end = max(self._audio_end, at) + FRAME_TICKS
+        stats.audio_frames += 1
+        return [MediaFrame(MediaKind.AUDIO, frame, timestamp_ms=at // AUDIO_TICKS_PER_MS)]
+
+    def _count_step(self, packet: RtpPacket) -> None:
+        """Count the RTP step from the audio packet before (of the same SSRC)."""
+        before, self._audio_packet = self._audio_packet, (packet.ssrc, packet.timestamp)
+        if before is None or before[0] != packet.ssrc:
+            return
+        steps, step = self.stats.audio_steps, str(rtp_ticks(before[1], packet.timestamp))
+        if step in steps or len(steps) < MAX_STEPS:
+            steps[step] = steps.get(step, 0) + 1
+
+    def _on_shown_clock(self, packet: RtpPacket) -> bool:
+        """Whether a video packet's RTP time is on the clock of the last delivered frame."""
+        if self._last_ts is None or packet.ssrc != self._shown_ssrc:
+            return False
+        return abs(rtp_ticks(self._last_ts, packet.timestamp)) <= _VIDEO_RANGE
+
+    def _video_place(self, timestamp: int) -> int:
+        """The video's RTP time ``timestamp`` in audio ticks from the first picture."""
+        ticks = self._elapsed + rtp_ticks(self._last_ts or 0, timestamp)
+        return ticks * AUDIO_CLOCK_HZ // VIDEO_CLOCK_HZ
+
+    def _audio_place(self, packet: RtpPacket) -> int | None:
+        """Where audio ``packet`` belongs on the video's clock, in audio ticks; None before the
+        first picture or while no video tells."""
+        if self._newest_video is None or self._shown_ssrc is None:
+            return None
+        timestamp, came = self._newest_video
+        newest, age = self._video_place(timestamp), self._now() - came
+        if age > VIDEO_GONE:
+            return None
+        video = newest if age <= VIDEO_FRESH else None
+        reported = None
+        own = self._sender_clocks.get(packet.ssrc)
+        its = self._sender_clocks.get(self._shown_ssrc)
+        if own is not None and its is not None:
+            apart = (own[0] - its[0]) * AUDIO_CLOCK_HZ + (1 << 31) >> 32  # rounded
+            reported = self._video_place(its[1]) + apart + rtp_ticks(own[1], packet.timestamp)
+            if video is not None:
+                self.stats.audio_offset_ms = (reported - video) // AUDIO_TICKS_PER_MS
+        at = self._audio_clock.place(packet.ssrc, packet.timestamp, video=video, reported=reported)
+        self.stats.audio_restarts = self._audio_clock.restarts
+        return None if at is not None and at - newest > _AUDIO_AHEAD else at
 
     def _group(self, header: tuple[int, int] | None) -> PacketGroup:
         """The group of a packet with ``header`` (payload type, SSRC)."""
@@ -581,7 +716,10 @@ class RtcMediaReceiver:
         opened = self._opened(codec, packet)
         units = [] if opened is None else depacketizer.push(opened)
         self.stats.dropped_before_keyframe += depacketizer.cut_frames - cut
-        return [f for unit in units if (f := self._frame(codec, unit)) is not None]
+        frames = [f for unit in units if (f := self._frame(codec, unit)) is not None]
+        if frames:
+            self._shown_ssrc = packet.ssrc
+        return frames
 
     def _opened(self, codec: VideoCodec, packet: RtpPacket) -> RtpPacket | None:
         """``packet`` with its parameter sets opened; None when one does not open."""
@@ -648,7 +786,7 @@ class RtcMediaReceiver:
         remembered = self._h264_sets if codec is VideoCodec.H264 else None
         if remembered is not None:
             self._remember(codec, data, head, remembered)
-        behind = self._last_ts is not None and _ticks(self._last_ts, unit.timestamp) <= 0
+        behind = self._last_ts is not None and rtp_ticks(self._last_ts, unit.timestamp) <= 0
         if self._waiting and not unit.keyframe:
             if behind:
                 self.stats.frames_behind += 1
@@ -694,6 +832,7 @@ class RtcMediaReceiver:
             self._waiting = False
             if behind:
                 self.stats.clock_restarts += 1
+                self._sender_clocks.clear()  # their RTP times are on the clock before
                 self._log(
                     "restart", "RTC video clock restarted at a keyframe behind the last frame"
                 )
@@ -725,7 +864,7 @@ class RtcMediaReceiver:
         if restart:
             self._elapsed += _TICKS_PER_MS
         elif self._last_ts is not None:
-            self._elapsed += _ticks(self._last_ts, timestamp)
+            self._elapsed += rtp_ticks(self._last_ts, timestamp)
         self._last_ts = timestamp
         return self._elapsed // _TICKS_PER_MS
 

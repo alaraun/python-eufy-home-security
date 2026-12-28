@@ -1,4 +1,4 @@
-"""The media half of an RTC live call, as a device sends it: synthetic video in plain RTP.
+"""The media half of an RTC live call, as a device sends it: synthetic video and audio in plain RTP.
 
 :class:`FakeRtcMediaSender` turns Annex-B access units into the datagrams a device sends on a
 live call: plain RTP packets (single NAL units, or fragmentation units past the MTU), the
@@ -132,6 +132,25 @@ def delta_frame(codec: VideoCodec, size: int = 800, seed: int = 0) -> list[bytes
     return [hevc_nal(1, fill) if codec is VideoCodec.HEVC else h264_nal(1, fill)]
 
 
+def aac_frame(
+    seed: int = 0, *, size: int = 200, rate_index: int = 8, channels: int = 1, profile: int = 1
+) -> bytes:
+    """A synthetic ADTS AAC frame of ``size`` bytes, header included: ``rate_index`` 8 is
+    16 kHz, ``profile`` 1 AAC-LC. Its body is filler, not decodable audio."""
+    header = bytes(
+        [
+            0xFF,
+            0xF1,
+            profile << 6 | rate_index << 2 | channels >> 2,
+            (channels & 3) << 6 | size >> 11,
+            size >> 3 & 0xFF,
+            (size & 7) << 5 | 0x1F,
+            0xFC,
+        ]
+    )
+    return header + bytes((seed + i) % 256 for i in range(size - len(header)))
+
+
 def annex_b(nals: Sequence[bytes]) -> bytes:
     """``nals`` joined with 4-byte start codes."""
     return b"".join(START_CODE + nal for nal in nals)
@@ -153,6 +172,7 @@ class FakeRtcMediaSender:
         extension: bytes = b"",
         trailer_channel: int | None = 0,
         trailer_time: int | None = TRAILER_TIME,
+        audio_ssrc: int = DEVICE_AUDIO_SSRC,
     ) -> None:
         """``extension``, whole 32-bit words, goes in every packet as its RTP header
         extension; empty for none. Every access unit and audio payload ends with the
@@ -170,6 +190,7 @@ class FakeRtcMediaSender:
         self._ssrc = ssrc
         self._mtu = mtu
         self._seq = sequence & 0xFFFF
+        self._audio_ssrc = audio_ssrc
         self._audio_seq = 0
         time = b"" if trailer_time is None else struct.pack("<Q", trailer_time)
         self.trailer = b"" if trailer_channel is None else time + bytes([trailer_channel])
@@ -201,7 +222,8 @@ class FakeRtcMediaSender:
 
     def audio_packet(self, frame: bytes, timestamp: int) -> bytes:
         """One audio datagram of the AAC ``frame``, sealed whole on an encrypted call, then
-        :attr:`trailer`, on :data:`DEVICE_AUDIO_SSRC` and the audio's own sequence."""
+        :attr:`trailer`, on ``audio_ssrc`` and the audio's own sequence. ``timestamp`` is
+        on the audio's 48 kHz clock."""
         sealed = frame if self._aead is None else self._aead.encrypt(self._iv, frame, None)
         sequence, self._audio_seq = self._audio_seq, (self._audio_seq + 1) & 0xFFFF
         return self._datagram(
@@ -210,7 +232,7 @@ class FakeRtcMediaSender:
             sequence,
             timestamp,
             marker=True,
-            ssrc=DEVICE_AUDIO_SSRC,
+            ssrc=self._audio_ssrc,
         )
 
     def _datagram(
@@ -311,6 +333,11 @@ def rtcp_packets(datagram: bytes) -> list[tuple[int, int, bytes]]:
 KEYFRAME_EVERY: Final = 10
 #: The RTP clock step of one frame (90 kHz, 30 fps).
 FRAME_TICKS: Final = 3000
+#: The RTP clock step of one audio frame (48 kHz, 1024 samples at 16 kHz).
+AUDIO_FRAME_TICKS: Final = 3072
+#: The audio's RTP time at the video's RTP time 0.
+AUDIO_RTP_BASE: Final = 0x10000
+_AUDIO_TICKS_PER_FRAME: Final = FRAME_TICKS * 48_000 // 90_000
 
 
 @dataclass(eq=False, slots=True)
@@ -331,10 +358,12 @@ class FakeLiveDevice:
     sealed XZYH commands) or as COMMAND messages on the data call's data channel
     (:meth:`attach_data`), and streams synthetic video on the live call between them, each
     frame followed by a forward error correction packet, every packet with an RTP header
-    extension. Each frame ends with the trailer when the client's ``sdp_info`` asks for it
-    (:meth:`attach`): a time (none with ``trailer_timed`` False) and the open's header channel
-    (0 for a 1350 open with ``solo``, a station that is its own camera; ``trailer_channel``
-    puts another there). ``trailer`` False leaves it out whatever the client asks.
+    extension. With ``audio`` it sends one :func:`aac_frame` per 64 ms of the video's time
+    beside it, each ``audio_copies`` times. Each video and audio frame ends with the trailer
+    when the client's ``sdp_info`` asks for it (:meth:`attach`): a time (none with
+    ``trailer_timed`` False) and the open's header channel (0 for a 1350 open with ``solo``,
+    a station that is its own camera; ``trailer_channel`` puts another there). ``trailer``
+    False leaves it out whatever the client asks.
 
     It takes a command only in the eufy app's form: an XZYH frame whose header byte 0x0b
     is 0, whose byte 0x0e is a stream number (10 to 251) on a 1700 live open and 0 on any
@@ -365,6 +394,9 @@ class FakeLiveDevice:
     and no video."""
     video: bool = True
     """Whether an open starts the video."""
+    audio: bool = False
+    """Whether sound goes with the video."""
+    audio_copies: int = 1
     answer_stop: bool = True
     frame_interval: float = 0.02
     keyframe_every: int = KEYFRAME_EVERY
@@ -374,7 +406,8 @@ class FakeLiveDevice:
     heartbeat_interval: float = 0.3
     """Seconds between two stream heartbeats, sent from the connection on (0: none)."""
     sender_report_interval: float = 0.5
-    """Seconds between two sender reports on the video, from its start on (0: none)."""
+    """Seconds between two sender reports, on the video and, with ``audio``, on the audio,
+    from the video's start on (0: none)."""
     routes: dict[int, RtcCommandRoute] | None = None
     sealed: bool = True
     trailer: bool = True
@@ -389,6 +422,8 @@ class FakeLiveDevice:
     """Every command taken: (the call it came on, its live command id)."""
     refused: list[str] = field(default_factory=list)
     frames_sent: int = 0
+    audio_sent: int = 0
+    """Audio frames sent (a frame's copies count once)."""
     keyframes_sent: int = 0
     rtcp: list[bytes] = field(default_factory=list)
     """Every compound RTCP packet of the client but its commands, as received."""
@@ -645,7 +680,7 @@ class FakeLiveDevice:
         frame_channel = self._shown_channel
         sender = self._sender(live, frame_channel)
         number = 0
-        packets = octets = 0
+        packets = octets = heard = 0
         report_at = asyncio.get_running_loop().time() + self.sender_report_interval
         with contextlib.suppress(CommunicationError):
             while True:
@@ -667,10 +702,21 @@ class FakeLiveDevice:
                     packets, octets = packets + 1, octets + len(datagram) - 12
                     if self.lose is None or not self.lose(number, place):
                         await live.ice.send(datagram)
+                audio_time = number * _AUDIO_TICKS_PER_FRAME
+                while self.audio and heard * AUDIO_FRAME_TICKS <= audio_time:
+                    sound, at = aac_frame(heard), AUDIO_RTP_BASE + heard * AUDIO_FRAME_TICKS
+                    for _ in range(self.audio_copies):
+                        await live.ice.send(sender.audio_packet(sound, at))
+                    heard += 1
+                    self.audio_sent += 1
                 now = asyncio.get_running_loop().time()
                 if self.sender_report_interval > 0 and now >= report_at:
                     report_at = now + self.sender_report_interval
                     await live.ice.send(sender_report(number * FRAME_TICKS, packets, octets))
+                    if self.audio:
+                        now_at = AUDIO_RTP_BASE + audio_time
+                        report = sender_report(now_at, heard, 0, ssrc=DEVICE_AUDIO_SSRC)
+                        await live.ice.send(report)
                 number += 1
                 self.frames_sent = number
                 await asyncio.sleep(self.frame_interval)

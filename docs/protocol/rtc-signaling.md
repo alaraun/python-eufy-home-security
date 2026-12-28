@@ -767,10 +767,43 @@ from it, so a sender whose RTP time jumps back (a restart, a new SSRC with a low
 resumes at its next keyframe. Timestamps are the 90 kHz RTP clock, unwrapped past 32
 bits, in milliseconds from the first frame.
 
-Audio loses its trailer, is opened, counted and dropped: the eufy app takes a payload of
-at least 7 bytes that begins with an ADTS syncword as AAC-LC and any other as raw
-AAC-ELD **[app]**, but which of them a station sends, with which clock and decoder
-settings, is not known.
+Audio loses its trailer and is opened. The eufy app takes a payload of at least 7 bytes that
+begins with an ADTS syncword as AAC-LC and any other as raw AAC-ELD (16 kHz mono, 480
+samples a frame), decodes one frame per payload, plays both as 16 kHz mono and reads the RTP
+time on a 48 kHz clock, so an AAC-LC frame of 1024 samples is 3072 ticks **[app]**. The live
+stream delivers AAC-LC at 16 kHz mono (`rtc/live_audio.py`), one ADTS frame per `MediaFrame`
+as a P2P stream does, from the first picture on. ADTS of another rate, channel count or
+profile, or cut short, is counted (`audio_unsupported`) and dropped, and so is AAC-ELD,
+which ADTS and the library's MPEG-TS cannot carry (library rules). Of the packets with one
+RTP time the first is taken, as in the app; the same bytes again within one frame's duration
+are a copy too (library rule, `audio_copies`). Audio is not put in order: a frame that is
+not after the last one delivered is dropped (`audio_late`), a lost one leaves its gap. A
+frame that begins more than one frame's duration before the end of the audio delivered is
+dropped as well (library rule, `audio_late`), so packets stamped closer than their own
+duration never give more audio than fits the time.
+
+Its timestamps are on the video's clock. The two streams' RTP clocks have nothing in common,
+so the newest RTCP sender report of each (an NTP time and the RTP time that goes with it)
+says which times belong together **[app]**. Reports are taken into use when they put the
+audio within 1 s of the video packets it arrives with, and left once that is more than 1.5 s
+(library choice). The eufy app's bound is 10 s **[app]**: it plays the two streams apart,
+while a consumer of one muxed stream holds the picture for audio that is seconds away. A
+change of up to 50 ms does not move the audio (library choice). Without reports audio is
+taken as it arrives **[app]**: the first frame gets the time of the newest video packet, the
+next ones follow by their own RTP steps, and audio more than 0.5 s away from the video is
+put back (library choice), also after a clock that jumped. Another audio SSRC begins at the
+video's time again. Once no video packet came for 0.5 s the audio goes on by its own steps,
+and after 1 s it is dropped until video comes again (library choice). It never runs back:
+audio ahead of a video whose clock restarted, about that second, is dropped until the video
+reaches it. A slow reader's queue holds 250 video frames and, apart from them, 250 audio
+frames (16 s; library choice), so neither costs the other a frame there. The queue of a
+`StreamBroadcast` subscriber (120 chunks) is shared by picture and sound, as on a P2P
+stream: sound fills it sooner. Audio alone neither counts as a first frame nor keeps a live
+view open. `audio_frames` counts the delivered frames, `audio_unplaced` those from before
+the first picture or with no video to place them by, `audio_restarts` the times the audio
+was moved, `audio_offset_ms` where the reports last put it against its arrival,
+`audio_format` the format its first ADTS header names, and `audio_steps` the RTP steps
+between packets.
 
 Each kind of drop is counted (`ReceiverStats`; `dropped_before_keyframe` includes the
 frames a loss cuts), and so is every packet but RTCP by payload type and SSRC (`groups`, an
@@ -872,8 +905,8 @@ stop logged rather than raised. It raises `DeviceTimeoutError` when no media (a 
 of payload type 97, 99, 111, 125, 45 or 47; the stream heartbeat is none) arrives within
 20 s of the successful open, `ProtocolError` when media arrives but no keyframe decodes in
 that time, `CommunicationError` when the connection is lost or the device hangs up (after the
-frames already queued), and ends after 10 s without a frame; a reader that lets 250
-frames pile up loses video to the next keyframe. Users report a picture behind a
+frames already queued), and ends after 10 s without a video frame; a reader that lets
+250 video frames pile up loses video to the next keyframe. Users report a picture behind a
 HomeBase 3, a T9000 and a T8N00 ([Open](#open)).
 
 ## Live view **[app]**
@@ -1425,9 +1458,11 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   users](../reference/hardware-verification.md#reported-by-users)); other products
   behind a HomeBase 3, a T8025, a T7000, a T8040, a device on its own and a call that is not
   encrypted are not reported;
-- the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
-  time maps to the video's; no audio packet of a T8215 failed to open under the call's key
-  (reported); none is delivered;
+- the sound of a live call on hardware: users' receive counts show ADTS from a T8223 behind a
+  HomeBase 3 and from cameras behind a T9000, and no audio packet of a T8215 that failed to
+  open, but no user has reported on the delivered sound. How a T9000 stamps its packets,
+  about seven to one frame's time, and whether a T8215 sends AAC-ELD, which is not
+  delivered, are not known;
 - rebuilding lost video packets from the forward error correction;
 - the feedback on a live call the eufy app sends and the client does not: NACK (a lost packet
   asked for again), the bandwidth estimates (REMB, transport-wide congestion control), and

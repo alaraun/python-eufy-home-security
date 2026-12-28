@@ -13,6 +13,7 @@ from eufy_home_security.testing.rtc_media import (
     MEDIA_KEY,
     VIDEO_SSRC,
     FakeRtcMediaSender,
+    aac_frame,
     annex_b,
     exp_golomb,
     h264_idr,
@@ -113,6 +114,12 @@ def test_an_audio_frame_is_sealed_whole() -> None:
     assert (packet.payload_type, packet.marker) == (PayloadType.AUDIO, True)
     assert packet.payload[-9:] == TRAILER
     assert AESGCM(MEDIA_KEY).decrypt(MEDIA_IV, packet.payload[:-9], None) == b"aac frame"
+
+
+def test_an_adts_header_by_hand() -> None:
+    """Sync, MPEG-4 without CRC; AAC-LC, 16 kHz; mono; 200 bytes; one block."""
+    assert aac_frame(3)[:9] == bytes.fromhex("fff16040191ffc0304")
+    assert len(aac_frame(3)) == 200
 
 
 def test_audio_has_its_own_ssrc_and_sequence() -> None:

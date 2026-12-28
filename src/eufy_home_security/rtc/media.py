@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from typing import Any, ClassVar, Final
@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 RTP_VERSION: Final = 2
 RTP_HEADER_LEN: Final = 12
 RTCP_APP: Final = 204
+_RTCP_SENDER_REPORT: Final = 200
 
 START_CODE: Final = b"\x00\x00\x00\x01"
 #: The most RTP payload bytes one access unit may collect (a 4K H.265 keyframe fits with
@@ -193,6 +194,19 @@ class RtpPacket:
 def is_rtcp(data: bytes) -> bool:
     """Whether a muxed packet is RTCP (payload type byte 192..223, RFC 5761)."""
     return len(data) >= 2 and 192 <= data[1] <= 223
+
+
+def sender_clocks(datagram: bytes) -> Iterator[tuple[int, int, int]]:
+    """The SSRC, NTP time (64 bits, 32 of them the fraction) and RTP time of each sender report
+    in a compound RTCP ``datagram`` (RFC 3550 § 6.4.1), up to its first malformed packet."""
+    at = 0
+    while at + 4 <= len(datagram) and datagram[at] >> 6 == RTP_VERSION:
+        end = at + 4 * (int.from_bytes(datagram[at + 2 : at + 4]) + 1)
+        if end > len(datagram):
+            return
+        if datagram[at + 1] == _RTCP_SENDER_REPORT and end - at >= 28:
+            yield struct.unpack_from("!IQI", datagram, at + 4)
+        at = end
 
 
 # ── RTCP APP (commands over the media connection) ────────────────────────────
