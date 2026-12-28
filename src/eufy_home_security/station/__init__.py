@@ -3568,18 +3568,34 @@ class Station:
         slot: LiveSlot | None = getattr(self._rtc_live, "slot", None)
         return slot
 
+    def _outdated_link(self, device_sn: str) -> str | None:
+        """Why a device that is its own station has no live view until the client is built
+        again: the eufy app reaches it over WebRTC from a firmware on, and the record moved
+        across that bound after its station was built, so the station's link is of the other
+        kind. None for any other device."""
+        if self._rtc_live is None or self._connect_type_of(device_sn) is not ConnectType.SINGLE:
+            return None
+        over_webrtc = self.app_uses_webrtc(device_sn)
+        if over_webrtc == (self._rtc_slot is not None):
+            return None
+        listed, built = ("WebRTC", "P2P") if over_webrtc else ("P2P", "WebRTC")
+        return (
+            f"the eufy app streams a {self._product_code(device_sn)} on its own over {listed} "
+            f"at its listed firmware, and this station was built over {built}: build the "
+            "client again"
+        )
+
     def _rtc_route(self, device_sn: str) -> tuple[LiveOpen, LiveStop] | None:
         """The open and stop the library sends ``device_sn`` on a WebRTC live call: where
-        the eufy app streams it over WebRTC behind this station (:meth:`app_uses_webrtc`,
-        not on its own) and its handler sends both on the live call's command route
+        the eufy app streams it over WebRTC (:meth:`app_uses_webrtc`), behind this station or
+        as its own, and the library builds the open and stop its handler sends there
         (:func:`~..devices.live_open.rtc_live_open`), given a live-call opener
-        (``rtc_live``). None otherwise."""
+        (``rtc_live``) and a link of that kind (:meth:`_outdated_link`). None otherwise."""
         if self._rtc_live is None or not self.app_uses_webrtc(device_sn):
             return None
-        connect = self._connect_type_of(device_sn)
-        if connect is ConnectType.SINGLE:
+        if self._outdated_link(device_sn) is not None:
             return None
-        return rtc_live_open(self._product_code(device_sn), connect)
+        return rtc_live_open(self._product_code(device_sn), self._connect_type_of(device_sn))
 
     async def _rtc_view(
         self, device: CloudDevice, channel: int, lens_view: LensView | None
@@ -3665,7 +3681,10 @@ class Station:
             self._product_code(device.device_sn), self._connect_type_of(device.device_sn)
         )
         if opener is None or route is None or marks is None:
-            raise UnsupportedError("no WebRTC live call for this device")
+            raise UnsupportedError(
+                self._live_refusal(device.device_sn, rtc=True)
+                or "no WebRTC live call for this device"
+            )
         mode, stop = route
         firmware = self.device.main_sw_version
 
@@ -3725,9 +3744,12 @@ class Station:
     def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:
         """Why the library sends ``device_sn`` no live open on this station, or None when
         it sends one: the eufy app streams the device over WebRTC (unless ``rtc`` and the
-        library opens a WebRTC live call for it, :meth:`_rtc_route`), or the device's
-        handler opens it there in a way the library does not implement. The one decision
+        library opens a WebRTC live call for it, :meth:`_rtc_route`), the device's handler
+        opens it there in a way the library does not implement, or the station's link is not
+        the kind the device's firmware needs (:meth:`_outdated_link`). The one decision
         behind :meth:`live_support`'s ``UNKNOWN`` and every refused live open."""
+        if (outdated := self._outdated_link(device_sn)) is not None:
+            return outdated
         if rtc and self._rtc_route(device_sn) is not None:
             return None
         if self._rtc_slot is not None and self.app_uses_webrtc(device_sn):
@@ -3758,8 +3780,11 @@ class Station:
 
         ``UNKNOWN`` with the reason for a device not paired here, and wherever the library
         refuses the open: where the eufy app streams the device over WebRTC
-        (:meth:`app_uses_webrtc`) and the library opens no WebRTC live call for it, or the
-        device's handler opens it there in a way the library does not implement.
+        (:meth:`app_uses_webrtc`) and the library opens no WebRTC live call for it, the
+        device's handler opens it there in a way the library does not implement, or a
+        firmware update moved a device on its own between P2P and WebRTC after this station
+        was built (:class:`~..events.DevicesChanged` names it in ``firmware``; a client built
+        again reaches it the other way).
         ``DECLARED`` where the library opens the WebRTC live call (:meth:`_rtc_route`;
         the live image comes from it too). Otherwise
         :attr:`~..devices.support.Support.VERIFIED` from the model's profile; else

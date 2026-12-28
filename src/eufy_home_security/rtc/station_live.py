@@ -1,4 +1,5 @@
-"""The live view of a camera behind a station the eufy app reaches only over WebRTC.
+"""The live view of a camera behind a station the eufy app reaches only over WebRTC, or of a
+device that is its own such station.
 
 :class:`StationLiveOpener` places a camera's live call on the login of the station's own
 session (:class:`~.session.RtcSession`), beside its data call: one signaling client carries
@@ -17,8 +18,11 @@ ends both, as in the eufy app:
 - any other end of the live call, a cancel included, leaves the data call up, and a data call
   that ends by itself leaves the live call up.
 
-Declared (eufy app); users report a picture behind a T9000 and a T8N00. See
-``docs/protocol/rtc-signaling.md`` § Live view.
+From before its open to its end, a live call keeps the login of a session reached on demand
+(:meth:`~.link.RtcLink.share_login`): the idle close counts from the call's end.
+
+Declared (eufy app); users report a picture behind a T9000 and a T8N00, none yet from a device
+that is its own station. See ``docs/protocol/rtc-signaling.md`` § Live view.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import logging
 import random
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 from .._logging import redact_serial
@@ -43,7 +48,7 @@ from ..p2p.session import CommandIdentity
 from ._tasks import cancel_and_reap, cancel_reaped, log_failure
 from .client import Call, SignalingClient
 from .codec import CallKind, ResponseCode
-from .config import RtcConfig
+from .config import RtcConfig, firmware_number
 from .crypto import RtcSignalingCrypto
 from .failover import RELOGIN_WAIT, CallFailover
 from .ice import IceAgent, IceTransport, require_aioice
@@ -69,13 +74,21 @@ BUSY_TEXT: Final = (
 
 CLOSED_TEXT: Final = "the RTC live opener closed while the live view opened"
 LIVE_480_TEXT: Final = "the RTC live call was refused with 480"
+LIVE_ENDED_TEXT: Final = "the RTC live call ended while its open waited for the data call"
 LOGIN_ENDED_TEXT: Final = "the RTC login of the live call ended"
+
+
+FRAME_FIRMWARE: Final[Mapping[str, int]] = MappingProxyType({"T8172": 1021})
+"""Stations that encrypt frames from another firmware number than they seal commands from."""
 
 
 def seals_frames(station_sn: str, firmware: str | None) -> bool:
     """Whether the frames of a live call through ``station_sn`` at ``firmware`` carry the
-    in-frame encryption: on :data:`~.live_call.ENCRYPTING_STATIONS` always, elsewhere where
-    the station seals commands (declared, eufy app: the two bounds are the same)."""
+    in-frame encryption: on :data:`~.live_call.ENCRYPTING_STATIONS` always, from
+    :data:`FRAME_FIRMWARE` where it lists the station, elsewhere where the station seals
+    commands (declared, eufy app)."""
+    if (since := FRAME_FIRMWARE.get(station_sn[:5])) is not None:
+        return (firmware_number(firmware) or 0) >= since
     return station_sn[:5] in ENCRYPTING_STATIONS or seals_commands(station_sn, firmware)
 
 
@@ -106,6 +119,8 @@ class LiveSlot:
     """The one live call a station carries at a time."""
 
     holder: LiveHold | None = None
+    on_freed: Callable[[], None] | None = None
+    """Runs each time the slot is freed, before a waiter goes on."""
     _waiters: list[asyncio.Future[None]] = field(default_factory=list, init=False)
 
     def take(self, channel: int, *, image: bool) -> LiveHold:
@@ -139,7 +154,9 @@ class LiveSlot:
                 self._waiters.remove(waiter)
 
     def freed(self) -> None:
-        """Wake every waiter, the longest waiting one first."""
+        """Run :attr:`on_freed` and wake every waiter, the longest waiting one first."""
+        if self.on_freed is not None:
+            self.on_freed()
         waiters, self._waiters = self._waiters, []
         for waiter in waiters:
             if not waiter.done():
@@ -208,7 +225,8 @@ class _Live:
 
 
 class StationLiveOpener:
-    """Live calls to the cameras behind one WebRTC-only station, on its session's login.
+    """Live calls to the cameras behind one WebRTC-only station (or to the station's own
+    camera), on its session's login.
 
     ``link`` is the station session's link, ``identity`` loads who the station's commands
     name. ``ice_factory``, ``crypto``, ``rng`` and ``heartbeat_interval`` exist for tests.
@@ -232,14 +250,16 @@ class StationLiveOpener:
         self._rng = rng or random.SystemRandom()
         self._crypto = crypto or RtcSignalingCrypto(self._rng)
         self._heartbeat = heartbeat_interval
-        self.slot = LiveSlot()
+        self.slot = LiveSlot(on_freed=link.live_call_ended)
+        link.share_login(lambda: self.slot.holder is not None)
         self._log_name = redact_serial(config.station_sn)
         self._msg_id = 0
         self._stream_number: tuple[SignalingClient | None, int] = (None, 0)
         self._opening: asyncio.Task[RtcLiveStream] | None = None
         self._live: _Live | None = None
         self._ended: Exception | None = None
-        """What ended the open under way, when the login did."""
+        """What ended the open under way: the login's end, or the live call's while the open
+        waited for the data call."""
         self._closing: set[asyncio.Task[None]] = set()
         self._moving: asyncio.Task[None] | None = None
         """The login of a server move, which outlives a cancel of its open."""
@@ -312,7 +332,7 @@ class StationLiveOpener:
         return task.result()
 
     def _ended_by(self) -> Exception | None:
-        """What ended the open under way: the login's end, or :meth:`close`."""
+        """What ended the open under way: :attr:`_ended`, or :meth:`close`."""
         return CommunicationError(CLOSED_TEXT) if self._closed else self._ended
 
     @property
@@ -361,7 +381,23 @@ class StationLiveOpener:
             stream.on_connection_end(live.end)
 
         async def data_link() -> RtcLink:
-            return self._link
+            """The session's link once it is up; the live call's end ends the wait, and the
+            open with it (:attr:`_ended`)."""
+            ready = asyncio.ensure_future(self._link.ready())
+
+            def live_ended() -> None:
+                if not ready.done():
+                    self._ended = self._ended or CommunicationError(LIVE_ENDED_TEXT)
+                    cancel_reaped(ready, _LOGGER, self._opening_what)
+
+            if live.stream is not None:
+                live.stream.on_connection_end(live_ended)
+            try:
+                await asyncio.wait({ready})
+            finally:
+                if not ready.done():
+                    await cancel_and_reap([ready], _LOGGER, self._opening_what)
+            return ready.result()
 
         return await start_live(
             call,
@@ -373,7 +409,7 @@ class StationLiveOpener:
             on_closed=live.end,
             skip_stop=lambda: self._closed or (live.stream is not None and live.stream.aborted),
             data_call=data_link,
-            data_call_up=lambda: self._link if self._link.connected else None,
+            data_call_up=lambda: self._link if self._link.up else None,
             number=lambda command: self._number(command, client),
             sealed=sealed,
             on_stream=on_stream,
@@ -450,7 +486,7 @@ class StationLiveOpener:
         if self._moving is not None:
             self._moving.cancel()
         if self._opening is not None:
-            self._ended = cause
+            self._ended = self._ended or cause  # the live call's end can end the login too
             cancel_reaped(self._opening, _LOGGER, self._opening_what)
         live, self._live = self._live, None
         if live is None:

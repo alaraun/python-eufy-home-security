@@ -1294,10 +1294,10 @@ class EufySecurity:
         self, device: CloudDevice, session: StationSession
     ) -> RtcLiveOpener | StationLiveOpener | None:
         """The WebRTC live-call opener of a station (``device``), for the devices the
-        eufy app streams over WebRTC behind it: with ``rtc`` True, the ``rtc`` extra and
-        the station's WebRTC inputs; else None. A station reached only over WebRTC places
-        the calls on the login of its own ``session``, a P2P station on one of their own.
-        Opens nothing until a live open asks."""
+        eufy app streams over WebRTC behind it, or the station itself: with ``rtc`` True,
+        the ``rtc`` extra and the station's WebRTC inputs; else None. A station reached only
+        over WebRTC places the calls on the login of its own ``session``, a P2P station on one
+        of their own. Opens nothing until a live open asks."""
         if not self._rtc or not _rtc_extra_installed():
             return None
         config = self._rtc_config(device)

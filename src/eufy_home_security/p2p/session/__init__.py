@@ -3996,9 +3996,13 @@ class StationSession:
 
     async def _close_when_idle(self) -> None:
         """An on-demand session's only background task: close a link left idle (no
-        operation running, none waiting for its answer) for ``idle_close`` seconds."""
+        operation running, none waiting for its answer, no live call on its login) for
+        ``idle_close`` seconds."""
         while True:
             await asyncio.sleep(_IDLE_CHECK_EVERY)
+            if self._link.live_call:
+                self._last_used = time.monotonic()
+                continue
             if (
                 self.connected
                 and self._media_slot.stream is None

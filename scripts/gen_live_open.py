@@ -23,8 +23,10 @@ the stop are recorded in ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``, and the call e
 (``rtcSendRoute``, :func:`route_mark`) in ``LIVE_ROUTE_RTC``; the station's command rule
 (:func:`~eufy_home_security.devices.rtc_routes.command_route`) decides the final route
 from it at runtime. A mark the rule does not take, or a recorded command it does not
-decide, stops the run. Runs on a maintainer host only; nothing at runtime executes
-vendor code.
+decide, stops the run. A third run does the same for each product the app reaches over
+WebRTC as its own station (:func:`generate_solo_rtc`), at every firmware version its
+handler or the command rule compares, and records it under ``SINGLE``. Runs on a
+maintainer host only; nothing at runtime executes vendor code.
 
 The table is a Python module, so reading it is an import and never file I/O on the
 event loop.
@@ -37,6 +39,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -71,8 +74,13 @@ from eufy_home_security.devices.recipes import (
     open_live_stream_station,
     open_live_stream_station_rtc,
 )
-from eufy_home_security.devices.rtc_routes import HANDLER_MARKS, command_route
-from eufy_home_security.devices.webrtc import RouteDevice
+from eufy_home_security.devices.rtc_routes import (
+    HANDLER_MARKS,
+    LIVE_COMMAND_FIRMWARE,
+    RtcCommandRoute,
+    command_route,
+)
+from eufy_home_security.devices.webrtc import RouteDevice, app_webrtc_only
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE = ROOT / ".work" / "cache" / "things_all"
@@ -126,9 +134,12 @@ RTC_VIEWS = tuple((lenses, view) for lenses in ((), TWO_LENSES) for view in Lens
 of a camera that lists no lenses and of one that lists two."""
 
 
-def rtc_players(channel: int, serial: str, parent: str, version: str) -> list[dict[str, Any]]:
+def rtc_players(
+    channel: int, serial: str, parent: str | None, version: str
+) -> list[dict[str, Any]]:
     """The WebRTC live player's input for each of :data:`RTC_VIEWS` of ``channel`` on
-    ``serial`` at firmware ``version`` behind ``parent`` (:func:`app_view`)."""
+    ``serial`` at firmware ``version`` behind ``parent`` (None: on its own;
+    :func:`app_view`)."""
     return [
         rtc_player_input(
             account_id=ACCOUNT,
@@ -306,26 +317,40 @@ def _rtc_library(player: Mapping[str, Any]) -> dict[LiveOpen, dict[str, Any]]:
     }
 
 
-def check_routes(
-    parent: str, open_p2p: Mapping[str, Any], close_p2p: Mapping[str, Any], marks: tuple[int, int]
-) -> None:
-    """Raise :class:`~eufy_home_security.exceptions.UnsupportedError` when the station
-    command rule does not decide the recorded open or close behind ``parent``."""
-    for p2p, mark in zip((open_p2p, close_p2p), marks, strict=True):
+def routes_of(
+    station: str,
+    open_p2p: Mapping[str, Any],
+    close_p2p: Mapping[str, Any],
+    marks: tuple[int, int],
+    firmware: str = RTC_STATION_FIRMWARE,
+) -> tuple[RtcCommandRoute, RtcCommandRoute]:
+    """The calls the command rule of ``station`` at ``firmware`` puts the open and the close
+    on. Raises :class:`~eufy_home_security.exceptions.UnsupportedError` when it does not
+    decide one."""
+
+    def route(p2p: Mapping[str, Any], mark: int) -> RtcCommandRoute:
         sub = p2p.get("subCmd")
         if sub is None and isinstance(p2p.get("params"), Mapping):
             sub = p2p["params"].get("cmd")
-        command_route(
-            station_sn=parent,
-            firmware=RTC_STATION_FIRMWARE,
+        return command_route(
+            station_sn=station,
+            firmware=firmware,
             cmd=int(p2p["cmd"]),
             sub_cmd=None if sub is None else int(sub),
             mark=mark,
         )
 
+    return route(open_p2p, marks[0]), route(close_p2p, marks[1])
+
 
 def _rtc_request(
-    identifier: str, payload: Mapping[str, Any], serial: str, parent: str, version: str
+    identifier: str,
+    payload: Mapping[str, Any],
+    serial: str,
+    parent: str,
+    version: str,
+    *,
+    station_version: str = RTC_STATION_FIRMWARE,
 ) -> dict[str, Any]:
     return {
         "identifier": identifier,
@@ -336,7 +361,7 @@ def _rtc_request(
             "device_channel": CHANNEL,
             "main_sw_version": version,
         },
-        "extra_value": {"parentExtraData": {"firmware_main_version": RTC_STATION_FIRMWARE}},
+        "extra_value": {"parentExtraData": {"firmware_main_version": station_version}},
     }
 
 
@@ -376,10 +401,79 @@ def generate_rtc(
         mode = _one(modes)
         stop = _one([classify_stop(p, CHANNEL, over_rtc=True) for p in close_rows])
         if mode is not None and stop is not None:
-            check_routes(parent, open_rows[0], close_rows[0], (open_mark, stop_mark))
+            routes_of(parent, open_rows[0], close_rows[0], (open_mark, stop_mark))
             opens[kind.value], stops[kind.value] = mode.value, stop.value
             marks[kind.value] = (open_mark, stop_mark)
     return opens, stops, marks
+
+
+_VERSION_TEXT = re.compile(r"""["'`](\d+\.\d+\.\d+\.\d+)["'`]""")
+
+
+def solo_versions(serial: str, handler_text: str) -> tuple[str, ...]:
+    """The firmware versions the standalone WebRTC run gives ``serial``: :data:`VERSIONS`,
+    and each version its handler or :data:`LIVE_COMMAND_FIRMWARE` compares with the ones
+    right below and above it."""
+    bounds = {tuple(map(int, v.split("."))) for v in _VERSION_TEXT.findall(handler_text)}
+    if (number := LIVE_COMMAND_FIRMWARE.get(serial[:5])) is not None:
+        bounds.add(tuple(map(int, str(number))))
+    found = {tuple(map(int, v.split("."))) for v in VERSIONS}
+    for *head, last in bounds:
+        found |= {(*head, near) for near in (last - 1, last, last + 1) if near >= 0}
+    return tuple(".".join(map(str, v)) for v in sorted(found))
+
+
+def generate_solo_rtc(
+    tm: ModuleType, cache: Path, code: str, serial: str
+) -> tuple[str, str, tuple[int, int]] | None:
+    """The open and stop of ``code`` over WebRTC as its own station, and the call each names,
+    where the library builds both at every firmware version the app reaches it at that way
+    (:func:`solo_versions`, :func:`~eufy_home_security.devices.webrtc.app_webrtc_only`); None
+    elsewhere and for a hub. A handler can mark a command by the station's own firmware: the
+    recorded mark is then 0, and a version at which the command rule would not give the
+    handler's route from it raises :class:`ValueError`."""
+    if serial[:5] in PARENT_CONNECT_TYPES:
+        return None
+    handler = tm.handler_file(cache, code)
+    versions = [
+        version
+        for version in solo_versions(serial, handler.read_text(encoding="utf-8"))
+        if app_webrtc_only(RouteDevice(serial=serial, product_code=code, firmware=version))
+    ]
+    if not versions:
+        return None
+    requests = []
+    for version in versions:
+        run = (serial, serial, version)
+        requests += [
+            _rtc_request("open_live_stream", player, *run, station_version=version)
+            for player in rtc_players(CHANNEL, serial, None, version)
+        ]
+        requests.append(_rtc_request("close_live_stream", {}, *run, station_version=version))
+    p2ps = iter(tm.run_handler(handler, requests))
+    modes: list[LiveOpen | None] = []
+    stops: list[LiveStop | None] = []
+    rows: list[tuple[str, Mapping[str, Any], Mapping[str, Any], tuple[int, int]]] = []
+    for version in versions:
+        libraries = [_rtc_library(p) for p in rtc_players(CHANNEL, serial, None, version)]
+        views = [next(p2ps) for _ in libraries]
+        close = next(p2ps)
+        open_mark, stop_mark = _one([route_mark(p) for p in views]), route_mark(close)
+        if open_mark is None or stop_mark is None:
+            return None
+        modes.append(classify_views(views, libraries, over_rtc=True))
+        stops.append(classify_stop(close, CHANNEL, over_rtc=True))
+        rows.append((version, views[0], close, (open_mark, stop_mark)))
+    mode, stop = _one(modes), _one(stops)
+    if mode is None or stop is None:
+        return None
+    recorded = (min(m[0] for *_, m in rows), min(m[1] for *_, m in rows))
+    for version, opened, close, marks in rows:
+        if routes_of(serial, opened, close, recorded, version) != routes_of(
+            serial, opened, close, marks, version
+        ):
+            raise ValueError(f"{code} at {version}: the rule does not give the marks {marks}")
+    return mode.value, stop.value, recorded
 
 
 def generate(
@@ -387,7 +481,8 @@ def generate(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Per product: the open per connect type, and the stop per station connect type
     where the handler sends an open; then the open and the stop on the live call per
-    station kind (:func:`generate_rtc`)."""
+    station kind (:func:`generate_rtc`) and as the product's own station
+    (:func:`generate_solo_rtc`)."""
     tm = _harness()
     libraries = {channel: _library_recipes(channel) for channel in (0, CHANNEL)}
     ctxs = contexts()
@@ -439,6 +534,11 @@ def generate(
         if behind:
             stops[code] = behind
         rtc_open, rtc_stop, rtc_mark = generate_rtc(tm, cache, code, serial, ctxs)
+        if (solo := generate_solo_rtc(tm, cache, code, serial)) is not None:
+            single = ConnectType.SINGLE.value
+            rtc_open = {single: solo[0], **rtc_open}
+            rtc_stop = {single: solo[1], **rtc_stop}
+            rtc_mark = {single: solo[2], **rtc_mark}
         if rtc_open:
             rtc_opens[code], rtc_stops[code], rtc_marks[code] = rtc_open, rtc_stop, rtc_mark
     return products, stops, rtc_opens, rtc_stops, rtc_marks
@@ -516,10 +616,12 @@ def render(
         "reproduces the handler's ``open_live_stream``, or None; and behind a station,",
         "where the handler sends an open, the library stop (``LiveStop`` value) its",
         "``close_live_stream`` is, or None. ``LIVE_OPEN_RTC`` and ``LIVE_STOP_RTC``: per",
-        "product code and station kind, the open and the stop the handler sends over",
-        "WebRTC, where the library builds both; ``LIVE_ROUTE_RTC``: the ``rtcSendRoute``",
+        "product code and station kind (``SINGLE``: a product the app reaches over WebRTC as",
+        "its own station), the open and the stop the handler sends over WebRTC, where the",
+        "library builds both; ``LIVE_ROUTE_RTC``: the ``rtcSendRoute``",
         "the handler marks each with (open, stop), 0 where it names none on a command it",
-        'flags ``webRtc``."""',
+        "flags ``webRtc``, or names the live call at some firmware versions only.",
+        '"""',
         "",
         "from typing import Final",
         "",

@@ -36,6 +36,7 @@ from typing import Any, Final, cast
 from .._logging import HexDump, LogThrottle, Payload, wire_logger
 from ..exceptions import (
     CommunicationError,
+    DeviceTimeoutError,
     ProtocolError,
     StationUnreachableError,
     UnsupportedError,
@@ -170,6 +171,9 @@ class RtcLink:
         self._identified = False
         """Whether the newest :meth:`connect` got past its identity."""
         self._conn: _Connection | None = None
+        self._connecting = False
+        self._live_held: Callable[[], bool] = lambda: False
+        """Whether a live call holds the login (:meth:`share_login`)."""
         self._closing: asyncio.Task[None] | None = None
         self._closed = False
         self._sealed_seen = False
@@ -197,6 +201,19 @@ class RtcLink:
         )
 
     @property
+    def up(self) -> bool:
+        """Whether the RTC session has a connection, adopted (:attr:`connected`) or not yet:
+        after a loss it places its data call again by itself, and nothing adopts that one
+        before the next :meth:`connect`."""
+        return self._rtc.connected
+
+    async def ready(self) -> RtcLink:
+        """This link once its session is connected
+        (:meth:`~..p2p.session.StationSession.async_connect`, which raises)."""
+        await self._session.async_connect()
+        return self
+
+    @property
     def link_generation(self) -> int:
         """Connections the RTC session brought up, the current one included."""
         return self._rtc.link_generation
@@ -206,6 +223,21 @@ class RtcLink:
         """The RTC session, whose login a live call shares
         (:class:`~.station_live.StationLiveOpener`)."""
         return self._rtc
+
+    @property
+    def live_call(self) -> bool:
+        """Whether a live call, placed or up, uses the login (:meth:`share_login`)."""
+        return self._live_held()
+
+    def share_login(self, held: Callable[[], bool]) -> None:
+        """Let live calls run on the login: ``held`` says whether one does now. While it does,
+        a session reached on demand keeps the login when its data connection is lost; the
+        caller runs :meth:`live_call_ended` each time one ends."""
+        self._live_held = held
+
+    def live_call_ended(self) -> None:
+        """Stop an on-demand login the ended live call was the last to use."""
+        self._stop_unused("its live call ended")
 
     @property
     def keys(self) -> SessionKeys:
@@ -239,6 +271,14 @@ class RtcLink:
         not back in time or the connection ends before it is adopted, and the identity's
         own errors. After :meth:`close` (also while it waited) it raises
         :class:`~..exceptions.StationUnreachableError`."""
+        self._connecting = True
+        try:
+            return await self._connect()
+        finally:
+            self._connecting = False
+            self._stop_unused("the connect failed")
+
+    async def _connect(self) -> CommandIdentity:
         self._raise_if_closed()
         self._identified = False
         identity = await self._identity()
@@ -316,10 +356,21 @@ class RtcLink:
     def lost(self) -> None:
         """Forget the connection that went down. The RTC session reconnects by itself,
         except on a session reached on demand (:attr:`LinkHost.on_demand`), which holds
-        nothing: there it stops until the next :meth:`connect`."""
+        nothing: there it stops until the next :meth:`connect`, once no live call uses its
+        login (:attr:`live_call`)."""
         self._forget()
-        if self._session.on_demand:
-            self._stop("lost on an on-demand session")
+        self._stop_unused("lost on an on-demand session")
+
+    def _stop_unused(self, reason: str) -> None:
+        """Stop the RTC session of an on-demand session that nothing uses: no connection
+        adopted or being connected, no live call."""
+        if (
+            self._session.on_demand
+            and self._conn is None
+            and not self._connecting
+            and not self.live_call
+        ):
+            self._stop(reason)
 
     def _forget(self) -> _Connection | None:
         conn, self._conn = self._conn, None
@@ -328,7 +379,8 @@ class RtcLink:
         return conn
 
     async def close(self) -> None:
-        """Stop the RTC session and every task of the link."""
+        """Stop the RTC session and every task of the link. A :meth:`connect` waiting for the
+        session to reconnect ends."""
         self._closed = True
         conn = self._forget()
         if conn is not None and conn.reader is not None:
@@ -336,6 +388,7 @@ class RtcLink:
         if self._closing is not None:
             await asyncio.wait({self._closing})
         self._running = False
+        self._up.set()  # after _running: the connect it wakes stops no session of its own
         await self._rtc.close()
 
     def _on_connection(self, cause: Exception | None) -> None:
@@ -399,21 +452,33 @@ class RtcLink:
         self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
     ) -> None:
         """Send one live command on the data channel (:meth:`send_command`; ``flag``: its
-        header byte 0x0e) and wait for the station's acknowledgement of that frame type.
-        Raises :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal,
-        :class:`~..exceptions.DeviceTimeoutError` when none comes within ``timeout`` and
+        header byte 0x0e) and wait for the station's acknowledgement of that frame type,
+        all within ``timeout``. A connection the RTC session brought up by itself (:attr:`up`)
+        is adopted first; a session without one is not waited for. Raises
+        :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal,
+        :class:`~..exceptions.DeviceTimeoutError` when no answer comes within ``timeout`` and
         :class:`~..exceptions.StationUnreachableError` without a connection or when it is
         lost meanwhile."""
 
         def match(inbound: Inbound) -> int | None:
             return inbound.receipt() if inbound.type == frame_type else None
 
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + timeout
+        if self.up and not self.connected:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._session.async_connect()
+            except TimeoutError as exc:
+                raise DeviceTimeoutError(
+                    f"the WebRTC data connection was not adopted within {timeout:g}s"
+                ) from exc
         code = await self._session._request(
             lambda: self.send_command(
                 plaintext, frame_type=frame_type, dev_type=channel, flag=flag
             ),
             match,
-            timeout=timeout,
+            timeout=deadline - clock(),
             label=f"live command {frame_type}",
         )
         if code:

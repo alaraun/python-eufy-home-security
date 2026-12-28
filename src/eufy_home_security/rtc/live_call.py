@@ -87,7 +87,7 @@ sign-in after the close keeps the re-login pace)."""
 ENCRYPTING_STATIONS: Final = frozenset({"T8030", "T8025", "T8223", "T8224"})
 """Station product codes whose live calls carry the in-frame encryption whatever the
 firmware, as the eufy app's player decides it (declared, eufy app). Its rule for every other
-station is in ``docs/protocol/rtc-signaling.md`` § Live view; none of them gets an opener."""
+station is :func:`~.station_live.seals_frames`."""
 
 
 @dataclass(frozen=True, slots=True)

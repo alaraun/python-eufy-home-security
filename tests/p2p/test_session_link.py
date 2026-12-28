@@ -85,6 +85,10 @@ class FakeLink:
     def plain_frames(self) -> bool:
         return True
 
+    @property
+    def live_call(self) -> bool:
+        return False
+
     async def connect(self) -> CommandIdentity:
         self.up = True
         self.generation += 1
