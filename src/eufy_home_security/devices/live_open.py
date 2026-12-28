@@ -2,10 +2,11 @@
 
 ``_live_open_data.py`` is written by ``scripts/gen_live_open.py`` from the product handlers the eufy
 app runs: for each product and connect type, the library's open whose recipe equals the handler's,
-or none; behind a station, the stop the handler sends after that open; and per station kind, the
-open and the stop the handler sends on the call that carries each over WebRTC (as the handler marks
-it). A product the table does not list (no cached handler, or no ``open_live_stream`` action) has no
-recorded open. Pure lookups: no I/O.
+or none; behind a station, the stop the handler sends after that open; and per station kind, and
+for a product the app reaches over WebRTC as its own station, the open and the stop the handler
+sends on the call that carries each over WebRTC (as the handler marks it). A product the table does
+not list (no cached handler, or no ``open_live_stream`` action) has no recorded open. Pure lookups:
+no I/O.
 """
 
 from __future__ import annotations
@@ -221,10 +222,10 @@ def library_live_open(
 def rtc_live_open(
     product_code: str | None, connect: ConnectType
 ) -> tuple[LiveOpen, LiveStop] | None:
-    """The open and the stop the handler of ``product_code`` sends behind a ``connect`` station over
-    WebRTC, both built by the library; None where it sends one of them in a form the library does
-    not build. Read only where the eufy app streams the device over WebRTC
-    (:func:`~.webrtc.app_uses_webrtc`); :func:`rtc_live_marks` names the call each takes."""
+    """The open and the stop the handler of ``product_code`` sends behind a ``connect`` station, or
+    on its own (``SINGLE``), over WebRTC, both built by the library; None where it sends one of them
+    in a form the library does not build. Read only where the eufy app streams the device over
+    WebRTC (:func:`~.webrtc.app_uses_webrtc`); :func:`rtc_live_marks` names the call each takes."""
     if product_code is None:
         return None
     return _RTC.get(product_code.upper(), {}).get(connect)

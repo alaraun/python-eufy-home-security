@@ -67,7 +67,7 @@ broker connect step, name lookup to TLS handshake, in the event loop's executor)
 | area | state |
 |---|---|
 | HomeBase 3 (T8030) with eufyCam 3 (T8160) | the primary target. Login, local session, status, guard mode, camera settings, live stream, recordings, stills, local and push events are verified on hardware |
-| Battery SoloCam (T8170), standalone | guard mode, status, live stream, pan/tilt presets and control, zoom, and settings (write + read-back) verified on firmware 3.3.5.4. The camera sleeps, so each call first wakes it (seconds). From firmware 3.4.0.0 the eufy app streams most T8170 units over WebRTC (the exception: a serial whose 7th character is `2`), which the library does not implement: live view and pan/tilt are then graded unknown and refused |
+| Battery SoloCam (T8170), standalone | guard mode, status, live stream, pan/tilt presets and control, zoom, and settings (write + read-back) verified on firmware 3.3.5.4. The camera sleeps, so each call first wakes it (seconds). From firmware 3.4.0.0 the eufy app streams most T8170 units over WebRTC (the exception: a serial whose 7th character is `2`): with the `rtc` extra and `rtc=True` the library then serves it over WebRTC, live view included (declared); pan/tilt is graded unknown and refused |
 | Motion sensor (T8910) | signal, local motion activity, battery voltage and walk-test operations reported on HomeBase 2; of its settings, only the per-mode delays and actions were written in the maintainer's tests; sensitivity and pet setting writes also reported by a contributor |
 | HomeBase 2 (T8010)  | local P2P session, recording history, pagination, native playback and download verified on HomeBase 2 (firmware 3.4.2.6h) with eufyCam 2C (T8113); its camera filter (`device_info`) is *reported*: the library sends it for a camera's history there and still checks the returned rows; other eufyCam 2-series models are *declared* |
 | other HomeBases and cameras | *declared* only: known from the app, never tested. Every product the app names is in the model list; settings files for 168 products ship with the library, generated from eufy's own code; a product without one is listed read-only from the cloud |
@@ -127,12 +127,13 @@ Own a station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040,
 camera or doorbell on its own such as the eufyCam S4 T8172 or the Video Doorbell S4
 T8215)? With the `rtc` extra, `--rtc` (or `EufySecurity(..., rtc=True)`) serves its
 commands, settings, guard mode, parameters, history and events over the library's WebRTC
-link, and its cameras' live view and live image, one at a time (no recordings): declared from
-the eufy app; reading parameters and storage over it is
-verified on a HomeBase 3, and users report live view behind a T9000 and a T8N00. A camera
-the eufy app streams over WebRTC behind a HomeBase 3 or T8025 (a Video Doorbell S4 T8215 on
-HomeBase 3 firmware 3.7.4.3 to 4.1.9.999, or a Video Doorbell T8223/T8224 there or behind
-a T8025, for example) opens its live view, and takes its live image, over a WebRTC live
+link, and the live view and live image of its cameras or of the device itself, one at a
+time (no recordings): declared from the eufy app; reading parameters and storage over it is
+verified on a HomeBase 3, and users report live view behind a T9000 and a T8N00, not yet of
+a device on its own. A camera the eufy app streams over WebRTC behind a HomeBase 3 or T8025
+(a Video Doorbell S4 T8215 on HomeBase 3 firmware 3.7.4.3 to 4.1.9.999, or a Video Doorbell
+T8223/T8224 there or behind a T8025, for example) opens its live view, and takes its live
+image, over a WebRTC live
 call with the same opt-in, where the library builds its handler's open and stop (each on
 the call the eufy app picks: the live call or the station's data call; declared, and
 reported by users to show a picture, without sound, from a T8215 and a T8223 behind a

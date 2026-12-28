@@ -931,14 +931,18 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   | form | sent by | body |
   |---|---|---|
   | multi-camera (`nvr`) | most products | the 1350/1003 command object of [media.md § Multi-camera open](media.md#multi-camera-open-13501003-with-the-view) |
-  | multi-camera naming the lens (`nvr_lens`) | T8172, T8172E and T8174; T8115 behind a T9000 or T8N00 | the same, with `camera_type` 1 in a view of the moving lens alone |
+  | multi-camera naming the lens (`nvr_lens`) | T8172, T8172E and T8174, behind a station or on their own; T8115 behind a T9000 or T8N00 | the same, with `camera_type` 1 in a view of the moving lens alone |
   | station (`station_rtc`) | 34 products behind a T9000, T8N00, T7000 or T8040, among them the T8160, T8416 and T8417 | the 1350/1003 command object of the [station open](media.md#which-open-a-device-gets-declared) (`mValueStrSub` included). Its `payload` is `streamtype` 2, `camera_type` and `entrytype` 0, `accountId`, the parsed `chn_list`, then the player's other fields as given: `ClientOS`, `extValue`, `audio_chn`, `stitch_mode`, `station_video_type`, `pip_cord` (text), `view_mode`, `msg_id` |
-  | 1700/1000 (`single_rtc`) | T8223 and T8224 behind a T8030 or T8025 | `{"commandType":1000,"data":{...}}` with `extValue` 1000, `streamtype` 2 and no `encryptkey` |
+  | 1700/1000 (`single_rtc`) | T8223 and T8224 behind a T8030 or T8025; T8170, T8223 and T8224 on their own | `{"commandType":1000,"data":{...}}` with `extValue` 1000, `streamtype` 2 and no `encryptkey` |
 
   Behind a T9000 and a T8N00 the table holds the open and stop of every product with a
   live open; behind a T7000 and a T8040 of every one but the T8115, whose handler builds
   the open of a camera on its own there: its live view stays refused, with that reason.
-  Declared; users report a picture behind a T9000 and a T8N00 ([Behind a WebRTC-only
+  Under `SINGLE` it holds the open and stop of every product the app reaches over
+  WebRTC as its own station: `single_rtc` for the T8170, T8223 and T8224, a multi-camera
+  open for the T8172, T8172E, T8174, T8180, T8215, T8217, T8404, T8532, T85M1 and T8L60,
+  a bare 1004 as the stop of all. Declared; users report a picture behind a T9000 and a
+  T8N00, none yet from a device on its own ([Behind a WebRTC-only
   station](#behind-a-webrtc-only-station-app)).
 - **Which call carries each command** (`devices/rtc_routes.py`): the app's command sender
   decides per command and per station (the RTC client), from the handler's mark:
@@ -1002,16 +1006,17 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   within 15 s (the handler's open timeout), and is sent once.
 - **Stream**: returned once the open succeeded (`RtcLiveStream`, a `LiveStream` as the
   P2P `MediaStream` is). Closing it sends the stop on its call while the connection is
-  still read, waits at most 5 s for its answer (a library bound), then ends the call (no
-  HANGUP: a private call). A stop on the data call goes only on a data call still up:
-  when it ended, no stop is sent (DEBUG `RTC live stop on channel <n> not sent: the data
-  call is not up`). That is a library bound: the close never places a data call, so it
+  still read, waits at most 5 s for its answer (a library bound), then
+  ends the call (no HANGUP: a private call). A stop on the data call goes
+  only on a data call still up: when it ended, no stop is sent (DEBUG
+  `RTC live stop on channel <n> not sent: the data call is not up`).
+  That is a library bound: the close never places a data call, so it
   stays within the stop's 5 s, and the station then ends the camera's stream only when
   it drops the ended live call. The in-frame layer is on for a T8030, T8025, T8223 or
   T8224 station whatever the firmware, as the app's player decides it. The app's rule
   for the rest **[app]**: a T9000 from firmware 4.1.0.0, a T8N00 1.0.8.9-1.1.9.9 and
   from 1.2.0.9, a T8172 from 1.0.2.1, any other station always. The library follows it
-  behind a station reached only over WebRTC (`rtc/station_live.py` `seals_frames`); behind
+  for a station reached only over WebRTC (`rtc/station_live.py` `seals_frames`); behind
   any other P2P station it reads the frames as clear.
 
 Not established: whether a T8025 wants the 1700 open on a second private data call (the app
@@ -1052,7 +1057,9 @@ that image has no `width` or `height`, and `full_resolution` does not apply.
 
 ### Behind a WebRTC-only station **[app]**
 
-A camera behind a station the eufy app reaches only over WebRTC (T9000, T8N00, T7000, T8040)
+A camera behind a station the eufy app reaches only over WebRTC (T9000, T8N00, T7000,
+T8040), and a device the app reaches that way as its own station (a T8223 on Wi-Fi, say;
+the list is in [media.md § WebRTC or P2P](media.md#webrtc-or-p2p-declared-eufy-app)),
 opens its live view, live image and live snapshot on a live call beside the station's data
 call (`rtc/station_live.py` `StationLiveOpener`). Declared; users report pictures
 behind a T9000, whose data call stayed up beside the views, and behind a T8N00
@@ -1065,8 +1072,23 @@ are those above; these points differ:
 - **One login.** The live CALL goes out on the signaling client of the station's
   [Session](#session), with its server pool and re-login pace; there is no second login. An
   open connects the station's session first when it is down. A command the rule puts on the
-  data call goes on the session's data link and waits for the station's acknowledgement (every
-  open and stop listed for these stations rides the live call).
+  data call goes on the session's data link and waits for the station's acknowledgement:
+  the open and stop of a T8223 on its own up to firmware 3.3.7.5 and of a T8224 up
+  to 3.4.7.5. Every other open and stop listed for these stations rides the live call.
+- **A device reached on demand** keeps its login from before the live open to the
+  end of the call (`RtcLink.share_login`): its keep-alive window, 0 s on a T8170,
+  T8215, T8223 and T8224, counts from there. A data call lost meanwhile is placed
+  again, and the login ends with the live call when no command took that one up.
+  The window's hold is a library rule.
+- **A data call placed again** under a live view is taken up by the next command, the
+  live stop included. A stop sends nothing while that call is still down (its 5 s cover
+  taking the call up too); an open that rides the data call waits for it, at most 60 s,
+  and fails at once when the live call ends meanwhile.
+- **A firmware update across the WebRTC bound** (a T8170 at 3.4.0.0, a T8532 or
+  T85M1 at 2.0.0.0, either way) leaves a station already built on its link. A device
+  on its own then has no live view, live image or live snapshot until the client
+  is built again: `live_route` reads `NONE`, `live_support` is `UNKNOWN` with that
+  reason, and an open raises `UnsupportedError` before anything is sent.
 - **One live call at a time**, as the app has one slot for it. A live view asked while another
   one is open or opening there raises `LiveCallBusyError` (a `DeviceBusyError`) at once and
   leaves the open one alone, for the same camera too: several viewers read one stream. A live
@@ -1095,6 +1117,9 @@ are those above; these points differ:
 Not ported: after a server move the app tells the calls that stay the client's new contact.
 Which event starts the app's live call, and how the app ends it after a stop, are not
 established; the library calls when a view is asked and ends the call after the stop.
+To a T8223 below firmware 3.3.2.0 and a T8224 below 3.4.2.0 the app's CALL carries
+no `sdp_info`; the library sends one on every CALL, so whether such a device answers
+it is not known.
 
 ## Command encryption
 
@@ -1260,7 +1285,8 @@ station session above it (requests, replies, parameters, history, events, the
 supervisor) is the same as over P2P; only the link differs:
 
 - **connect**: starts the `RtcSession` and waits for its data channel; while the session
-  is reconnecting by itself, waits for that (at most 60 s, a library bound). The command
+  is reconnecting by itself, waits for that (at most 60 s, a library bound; closing the
+  station ends the wait with `StationUnreachableError`). The command
   identity (the station owner's account id and the user name the commands carry) comes
   from the cloud, as for P2P; no P2P keys are loaded. The station's P2P id is taken as
   given (the eufy app's WebRTC path passes it on as a string; the P2P form check of
@@ -1397,8 +1423,8 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   behind a HomeBase 3 and from cameras behind a T9000 and a T8N00
   ([hardware-verification.md § Reported by
   users](../reference/hardware-verification.md#reported-by-users)); other products
-  behind a HomeBase 3, a T8025, a T7000, a T8040 and a call that is not encrypted are not
-  reported;
+  behind a HomeBase 3, a T8025, a T7000, a T8040, a device on its own and a call that is not
+  encrypted are not reported;
 - the audio of a live call: ADTS or raw AAC-ELD, its clock and decoder settings, and how its
   time maps to the video's; no audio packet of a T8215 failed to open under the call's key
   (reported); none is delivered;

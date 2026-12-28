@@ -6,6 +6,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -421,7 +422,7 @@ def test_of_the_rows_a_handler_marks_for_the_data_channel_only_t8223_t8224_are_r
         (code, str(kind))
         for code, per in LIVE_ROUTE_RTC.items()
         for kind, marks in per.items()
-        if 0 in marks
+        if 0 in marks and kind != ConnectType.SINGLE
     }
     read = {row for row in marked if _reached_over_webrtc(*row)}
     assert read == {(code, kind) for code in ("T8223", "T8224") for kind in ("HB3", "M8025")}
@@ -431,7 +432,46 @@ def test_of_the_rows_a_handler_marks_for_the_data_channel_only_t8223_t8224_are_r
 def test_every_rtc_open_has_its_stop() -> None:
     for code, opens in LIVE_OPEN_RTC.items():
         assert set(opens) == set(LIVE_STOP_RTC[code]), code
-        assert ConnectType.SINGLE.value not in opens, code
+
+
+NVR, NVR_LENS, SINGLE_RTC = LiveOpen.NVR, LiveOpen.NVR_LENS, LiveOpen.SINGLE_RTC
+
+
+def test_every_product_reached_over_webrtc_as_its_own_station_has_an_open_there() -> None:
+    """All of them by the app's routing, whatever the serial variant and firmware; no hub."""
+    reached = {
+        code
+        for code in live_open._TABLE
+        for digit in "0129"
+        for firmware in ("1.0.0.0", "9.9.9.9")
+        if code[:5] not in PARENT_CONNECT_TYPES
+        and app_webrtc_only(
+            RouteDevice(serial=f"{code[:5]}P{digit}", product_code=code, firmware=firmware)
+        )
+    }
+    single = ConnectType.SINGLE
+    recorded = {
+        code: (*found, live_open.rtc_live_marks(code, single))
+        for code in live_open._TABLE
+        if (found := live_open.rtc_live_open(code, single)) is not None
+    }
+    assert set(recorded) == reached
+    assert {code: (mode, marks) for code, (mode, _stop, marks) in recorded.items()} == {
+        "T8170": (SINGLE_RTC, (1, 1)),
+        "T8172": (NVR_LENS, (0, 1)),
+        "T8172E": (NVR_LENS, (0, 1)),
+        "T8174": (NVR_LENS, (1, 1)),
+        "T8180": (NVR, (1, 1)),
+        "T8215": (NVR, (1, 1)),
+        "T8217": (NVR, (1, 1)),
+        "T8223": (SINGLE_RTC, (0, 0)),
+        "T8224": (SINGLE_RTC, (0, 0)),
+        "T8404": (NVR, (1, 1)),
+        "T8532": (NVR, (1, 1)),
+        "T85M1": (NVR, (1, 1)),
+        "T8L60": (NVR, (1, 1)),
+    }
+    assert {stop for _, stop, _ in recorded.values()} == {LiveStop.BARE}
 
 
 def _rtc_rows(
@@ -628,10 +668,104 @@ def test_the_generator_stops_on_a_recorded_command_the_rule_does_not_decide(
 def test_the_generator_stops_on_a_command_the_rule_does_not_decide() -> None:
     gen = _generator()
     with pytest.raises(UnsupportedError, match="no route rule"):
-        gen.check_routes("T8030P0000000001", {"cmd": 1700}, {"cmd": 1004}, (0, 0))
-    gen.check_routes(
+        gen.routes_of("T8030P0000000001", {"cmd": 1700}, {"cmd": 1004}, (0, 0))
+    gen.routes_of(
         "T8030P0000000001",
         {"cmd": 1350, "params": {"cmd": 1003}},
         {"cmd": 1350, "subCmd": 1004},
         (0, 1),
     )
+
+
+# ── the run of a product that is its own station ─────────────────────────────
+
+
+class _Solo:
+    """Stands in for the Node harness: a handler that compares the versions of ``text`` and
+    answers each request as ``answer`` does for its identifier and the station's firmware."""
+
+    def __init__(
+        self, tmp_path: Path, text: str, answer: Callable[[str, str], dict[str, Any]]
+    ) -> None:
+        self.path = tmp_path / "handler.js"
+        self.path.write_text(text, encoding="utf-8")
+        self.answer = answer
+        self.versions: set[str] = set()
+
+    def handler_file(self, _cache: Path, _code: str) -> Path:
+        return self.path
+
+    def run_handler(self, _handler: Path, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for request in requests:
+            device = request["device"]
+            assert device["parent_sn"] == device["device_sn"]
+            version = device["main_sw_version"]
+            station = {"firmware_main_version": version}
+            assert request["extra_value"] == {"parentExtraData": station}
+            self.versions.add(version)
+            row = dict(self.answer(request["identifier"], version))
+            if (mode := row.pop("mode", None)) is not None:
+                row |= _generator()._rtc_library(request["payload"])[mode]
+            out.append(row)
+        return out
+
+
+def _solo_answer(
+    since: int = 0, mode: LiveOpen | None = SINGLE_RTC, open_mark: int | None = 0
+) -> Callable[[str, str], dict[str, Any]]:
+    """An open marked ``open_mark`` and a bare stop marked 1 from firmware number ``since``."""
+
+    def answer(identifier: str, version: str) -> dict[str, Any]:
+        if identifier == OPEN_ID:
+            form = {"cmd": 9} if mode is None else {"mode": mode}
+            return form | ({} if open_mark is None else {"rtcSendRoute": open_mark})
+        return {"cmd": 1004, "rtcSendRoute": int(int(version.replace(".", "")) >= since)}
+
+    return answer
+
+
+def _solo_run(harness: _Solo, serial: str) -> Any:
+    return _generator().generate_solo_rtc(harness, Path("x"), serial[:5], serial)
+
+
+def test_the_generator_records_a_mark_by_firmware_as_the_command_rule_gives_it(
+    tmp_path: Path,
+) -> None:
+    """At the versions the handler and the rule compare, and right beside each."""
+    harness = _Solo(tmp_path, "gte(v, '3.3.7.6')", _solo_answer(3376))
+    assert _solo_run(harness, "T8223P0000054321") == ("single_rtc", "bare", (0, 0))
+    assert harness.versions == {
+        "1.0.0.0", "3.3.7.4", "3.3.7.5", "3.3.7.6", "3.3.7.7", "9.9.9.9"
+    }  # fmt: skip
+
+
+def test_the_generator_stops_where_the_command_rule_gives_another_call(tmp_path: Path) -> None:
+    """The handler names the live call for the stop one version before the rule does."""
+    harness = _Solo(tmp_path, "gte(v, '3.3.7.6')", _solo_answer(3375))
+    with pytest.raises(ValueError, match=r"T8223 at 3\.3\.7\.5"):
+        _solo_run(harness, "T8223P0000054321")
+
+
+@pytest.mark.parametrize(
+    ("serial", "answer", "ran"),
+    [
+        ("T8160P0000054321", _solo_answer(), False),  # P2P on its own
+        ("T9000P0000054321", _solo_answer(), False),  # a hub
+        ("T8223P0000054321", _solo_answer(mode=None), True),  # an open the library lacks
+        ("T8223P0000054321", _solo_answer(open_mark=None), True),  # no WebRTC command
+    ],
+    ids=["p2p", "hub", "unbuilt", "unmarked"],
+)
+def test_the_generator_records_no_standalone_open(
+    tmp_path: Path, serial: str, answer: Callable[[str, str], dict[str, Any]], ran: bool
+) -> None:
+    harness = _Solo(tmp_path, "", answer)
+    assert _solo_run(harness, serial) is None
+    assert bool(harness.versions) is ran
+
+
+def test_the_generator_asks_only_the_versions_the_app_reaches_over_webrtc(tmp_path: Path) -> None:
+    harness = _Solo(tmp_path, "gte(v, '2.0.0.0') || gte(v, '3.4.0.0')", _solo_answer(open_mark=1))
+    assert _solo_run(harness, "T8170P0000054321") == ("single_rtc", "bare", (1, 1))
+    assert harness.versions == {"3.4.0.0", "3.4.0.1", "9.9.9.9"}

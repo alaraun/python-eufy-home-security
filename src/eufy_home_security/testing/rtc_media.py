@@ -540,11 +540,19 @@ class FakeLiveDevice:
             return None
 
     def _take(self, data: bytes, call: _DeviceCall) -> None:
-        route = call.route
         opened = self._open_command(data, call)
-        if opened is None:
-            return
-        frame, plain = opened
+        if opened is not None:
+            self._act(*opened, call)
+
+    def take_from_station(
+        self, frame: Frame, plain: bytes, answer: Callable[[bytes], Awaitable[object]]
+    ) -> None:
+        """Act on a live command the station's own data link carried, opened there as
+        ``plain`` (a device that is its own station); ``answer`` sends a frame back on it."""
+        self._act(frame, plain, _DeviceCall(RtcCommandRoute.DATA_CALL, None, None, answer))
+
+    def _act(self, frame: Frame, plain: bytes, call: _DeviceCall) -> None:
+        route = call.route
         channel = frame.subheader[2]
         if frame.type == FrameType.CMD_TRANSFER:
             obj = decode_json_payload(plain) or {}

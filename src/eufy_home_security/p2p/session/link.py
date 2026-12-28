@@ -245,6 +245,12 @@ class StationLink(Protocol):
         link opened it); False: the session decrypts under :attr:`keys`."""
         ...
 
+    @property
+    def live_call(self) -> bool:
+        """Whether a live call shares the link's login (WebRTC): the session then does not
+        close the link as idle. Always False on P2P, whose live view is the session's own."""
+        ...
+
     async def connect(self) -> CommandIdentity:
         """Bring the link and its session key up; returns who the commands name.
 
@@ -342,6 +348,8 @@ class LinkHost(FrameDecoder, Protocol):
     def _on_lost(self, exc: Exception) -> None: ...
 
     def _link_tuning(self) -> LinkTuning: ...
+
+    async def async_connect(self) -> None: ...
 
     def _prepare_connect(self) -> None: ...
 
@@ -453,6 +461,11 @@ class P2PLink:
     @property
     def plain_frames(self) -> bool:
         """False: the session decrypts P2P frames under :attr:`keys`."""
+        return False
+
+    @property
+    def live_call(self) -> bool:
+        """False: a P2P live view runs in the session's media slot."""
         return False
 
     @property

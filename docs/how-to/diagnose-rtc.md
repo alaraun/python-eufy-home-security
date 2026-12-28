@@ -4,9 +4,10 @@ The eufy app reaches some stations only over WebRTC: by its routing data the T8N
 T9000, T7000 and T8040 stations and some cameras and doorbells on their own (the eufyCam
 S4 T8172 or the Video Doorbell S4 T8215, for example), and on some firmware it streams
 cameras behind other stations the same way (a T8215, T8223 or T8224 behind a HomeBase 3,
-for example). The library serves a station reached only over WebRTC on request (`--rtc`,
-the `rtc` extra; verified on a HomeBase 3 for reading parameters and storage only), and
-opens the live view of its cameras, and of a camera streamed over WebRTC behind a
+for example). The library serves a station reached only over WebRTC on
+request (`--rtc`, the `rtc` extra; verified on a HomeBase 3 for reading
+parameters and storage only), and opens the live view of its cameras
+or of the device itself, and of a camera streamed over WebRTC behind a
 HomeBase 3 or T8025, on the same opt-in (declared; users report a picture from a T8215
 and a T8223 behind a HomeBase 3 and from cameras behind a T9000 and a T8N00).
 `eufy-security diagnose rtc` checks, on your own station, how far the library's WebRTC

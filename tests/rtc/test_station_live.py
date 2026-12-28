@@ -946,6 +946,11 @@ async def test_a_product_without_an_open_there_stays_refused_with_the_reason(
         ("T7000P1", None, True),
         ("T8040P1", "1.0.0.0", True),
         ("T8030P1", "3.0.0.0", True),
+        ("T8223P1", "3.3.7.5", True),
+        ("T8172P1", "1.0.2.0", False),
+        ("T8172P1", "1.0.2.1", True),
+        ("T8172P1", None, False),
+        ("T8215P1", None, True),
     ],
 )
 def test_where_the_frames_of_a_live_call_are_sealed(

@@ -37,10 +37,11 @@ A station the eufy app reaches only over WebRTC (T8N00, T9000, T7000, T8040, or 
 or doorbell on its own such as the eufyCam S4 T8172 or the Video Doorbell S4 T8215) is
 served only on request: install the `rtc` extra (`uv add "eufy-home-security[rtc]"`) and
 pass `EufySecurity(..., rtc=True)` (CLI `--rtc`). Its commands, settings, guard mode,
-parameters, history and events then run over the library's WebRTC link, and its cameras' live
-view and live image over a live call beside it (one at a time; no recordings);
-that link is declared from the eufy app; reading parameters and storage over it is verified
-on a HomeBase 3, and users report live view behind a T9000 and a T8N00. eufy's signaling
+parameters, history and events then run over the library's WebRTC link, and the live view
+and live image of its cameras, or of the device itself, over a live call beside it (one at a
+time; no recordings); that link is declared from the eufy app; reading parameters and storage
+over it is verified on a HomeBase 3, and users report live view behind a T9000 and a T8N00,
+not yet of a device on its own. eufy's signaling
 server sets it up, and it [may run over eufy's
 relay](protocol/rtc-signaling.md#direct-or-relayed). Without the extra
 and the opt-in the station is skipped (`eufy.skipped_devices`, reason `rtc_unavailable`);

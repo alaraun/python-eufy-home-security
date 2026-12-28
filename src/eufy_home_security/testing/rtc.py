@@ -63,6 +63,7 @@ from typing import Any, Final
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..devices.recipes import RecipeCommand, SubCommand
 from ..exceptions import CommunicationError, ProtocolError
 from ..models import STATION_CHANNEL
 from ..p2p.crypto import GCM_AAD
@@ -937,7 +938,9 @@ class FakeRtcStation(FakeRtcServer):
 
     With :attr:`live_device` set it also serves a camera's live call (kind 6) beside its data
     link, as a station the eufy app reaches only over WebRTC does; :meth:`hang_up`,
-    :meth:`refuse` and :meth:`break_link` with a call kind end one of the two.
+    :meth:`refuse` and :meth:`break_link` with a call kind end one of the two. For a device
+    that is its own station, name it in ``serial`` and its channel in :attr:`command_channel`:
+    a 1700 live open or bare live stop on the data link goes to :attr:`live_device` too.
     """
 
     sealed: bool = True
@@ -963,7 +966,7 @@ class FakeRtcStation(FakeRtcServer):
     command_channel: int = STATION_CHANNEL
     """The channel the client's session names for this station itself
     (:attr:`~..p2p.session.StationSession.command_channel`): 255 on every WebRTC-only
-    model, all addressed as stations."""
+    hub, its own channel on a device that is its own station."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -1062,10 +1065,16 @@ class FakeRtcStation(FakeRtcServer):
             plain = plain[:-STRING_KEY_FIELD_LEN]
         self.command_headers.append(data[:HEADER_LEN])
         self.commands.append((frame.type, frame.subheader[2], plain))
+        if self.live_device is not None and _is_solo_live_command(frame.type, plain):
+            self.live_device.take_from_station(frame, plain, self._answer_live)
+            return
         if scalar:
             self.station._on_ecb(frame.type, frame.subheader, plain)
         else:
             self.station._on_session_frame(frame.type, frame.subheader, plain)
+
+    async def _answer_live(self, frame: bytes) -> None:
+        self.device_channels[-1].send_nowait(frame, msg_type=DataMsgType.COMMAND)
 
     def _refuse_unopened(self, frame: Frame) -> None:
         """Answer a sealed command that did not open, where its code is known."""
@@ -1121,10 +1130,20 @@ class FakeRtcStation(FakeRtcServer):
                 self.device_channels[-1].send_nowait(part, msg_type=msg_type)
 
 
+_SOLO_LIVE_OPEN: Final = int(SubCommand.SUB_CMD_START_LIVESTREAM)
+
 #: 1350 sub-commands addressed to the station whatever channel their body names.
 _STATION_1350_CMDS: Final = frozenset(
     {CMD_SET_ARMING, CMD_DATABASE, CMD_DATABASE_IMAGE, CMD_STORAGE, CMD_HUB_STORAGE}
 )
+
+
+def _is_solo_live_command(ftype: int, plain: bytes) -> bool:
+    """Whether a command is the 1700 live open or the bare live stop, which a device that is its
+    own station can take on its data link."""
+    if ftype == FrameType.DOORBELL_PAYLOAD:
+        return (decode_json_payload(plain) or {}).get("commandType") == _SOLO_LIVE_OPEN
+    return ftype == RecipeCommand.STOP_LIVE_STREAM
 
 
 def _body_channel(ftype: int, plain: bytes) -> int | str | None:

@@ -1515,6 +1515,44 @@ async def test_a_cancelled_close_ends_cancelled(make: Callable[..., StationSessi
     assert task.cancelled()
 
 
+@pytest.mark.parametrize("on_demand", [False, True])
+async def test_a_close_ends_a_request_waiting_for_the_reconnect(
+    fake: FakeRtcStation,
+    make: Callable[..., StationSession],
+    monkeypatch: pytest.MonkeyPatch,
+    on_demand: bool,
+) -> None:
+    """The close itself ends the RTC session, once; on demand, a live call held the login."""
+    monkeypatch.setattr(rtc_session_mod, "LOSS_DELAY", 60)
+    session = make(on_demand=on_demand)
+    link = _link(session)
+    await session.async_connect()
+    session._teardown("idle", cause=DisconnectCause.IDLE)  # an earlier login, closed
+    await session.async_connect()
+    live = True
+    link.share_login(lambda: live)
+    fake.hang_up()
+    await _wait_until(lambda: not link.up)
+    request = asyncio.create_task(session.async_get_params())
+    await asyncio.sleep(0.05)
+    assert not request.done()
+    closes: list[bool] = []
+    close = link._rtc.close
+
+    async def counted() -> None:
+        closes.append(True)
+        await close()
+
+    monkeypatch.setattr(link._rtc, "close", counted)
+    live = False
+    async with asyncio.timeout(5):
+        await session.async_close()
+        with pytest.raises(StationUnreachableError, match="closed"):
+            await request
+    assert closes == [True]
+    assert not link.up
+
+
 async def test_a_close_while_the_identity_loads_starts_no_call(fake: FakeRtcStation) -> None:
     gate = asyncio.Event()
 

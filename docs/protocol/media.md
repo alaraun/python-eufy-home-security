@@ -440,12 +440,13 @@ routed over WebRTC from 3.4.0.0). Either refusal raises `UnsupportedError` befor
 anything is sent, and `Station.live_support` grades the device `UNKNOWN` with the same
 reason: grade and refusal are one decision, so are `Station.image_sources` (no `LIVE`),
 `Station.preset_image_support` and `Station.live_route` (`NONE`). The exception is a
-device behind a station whose handler's open and stop over WebRTC the library builds,
-with the consumer's opt-in (`EufySecurity(..., rtc=True)`, the `rtc` extra): its live
-view opens over WebRTC, each command on the call the station's command rule picks
-(`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)), and its
-live image and live snapshot are taken there too (`Station.live_route` reads `RTC_CALL`).
-Behind a station reached only over WebRTC that call shares the station's login, one at a
+device, behind a station or on its own, whose handler's open and stop over WebRTC
+the library builds, with the consumer's opt-in (`EufySecurity(..., rtc=True)`, the `rtc`
+extra): its live view opens over WebRTC, each command on the call the station's command
+rule picks (`DECLARED`, [rtc-signaling.md § Live view](rtc-signaling.md#live-view-app)),
+and its live image and live snapshot are taken there too (`Station.live_route`
+reads `RTC_CALL`). Behind a station reached only over WebRTC, and on a device
+that is its own such station, that call shares the station's login, one at a
 time ([rtc-signaling.md](rtc-signaling.md#behind-a-webrtc-only-station-app)).
 A product the table does not list gets the defaults: `single` standalone, `station`
 behind a station.
@@ -530,9 +531,9 @@ on their own the T8172 and T8172E (eufyCam S4), T8174 (eufyCam E52), T8180 (Solo
 T8215 (Video Doorbell S4), T8217 (Video doorbell C45), T8223 (C31), T8224 (C30), T8404
 (Window Camera E10), T8L60 (TrackLight Cam S1), the T8532 and T85M1 locks from their
 firmware 2.0.0.0, and the T8170 in its window above. The library serves such a station
-over its WebRTC link with the opt-in (no media but its cameras' live video), its P2P id
-taken as given
-([rtc-signaling.md § Station link](rtc-signaling.md#station-link)), else leaves it out
+over its WebRTC link with the opt-in (no media but the live video of its cameras or of
+the device itself), its P2P id taken as given ([rtc-signaling.md § Station
+link](rtc-signaling.md#station-link)), else leaves it out
 with every device paired to it (`SkippedDevice` reason `rtc_unavailable`, or `webrtc_only`
 without the signaling inputs); the T8532 or T85M1 left out this way still has its lock
 served over MQTT ([mqtt.md](mqtt.md#which-devices)). The app sends a routed device's
