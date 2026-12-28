@@ -204,7 +204,7 @@ async def test_an_answer_to_another_request_is_not_the_logins(
     challenge = fake._challenge
 
     def after_a_stray(header: Header, reply: Any) -> None:
-        stray = {field: getattr(header, field) + 1}
+        stray = {field: getattr(header, field) ^ 1}  # stays within the field's width
         reply(dataclasses.replace(header, **stray).response(500), b"")
         challenge(header, reply)
 
