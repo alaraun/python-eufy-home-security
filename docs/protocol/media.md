@@ -531,7 +531,7 @@ on their own the T8172 and T8172E (eufyCam S4), T8174 (eufyCam E52), T8180 (Solo
 T8215 (Video Doorbell S4), T8217 (Video doorbell C45), T8223 (C31), T8224 (C30), T8404
 (Window Camera E10), T8L60 (TrackLight Cam S1), the T8532 and T85M1 locks from their
 firmware 2.0.0.0, and the T8170 in its window above. The library serves such a station
-over its WebRTC link with the opt-in (no media but the live video of its cameras or of
+over its WebRTC link with the opt-in (no media but the live view of its cameras or of
 the device itself), its P2P id taken as given ([rtc-signaling.md § Station
 link](rtc-signaling.md#station-link)), else leaves it out
 with every device paired to it (`SkippedDevice` reason `rtc_unavailable`, or `webrtc_only`

@@ -24,6 +24,7 @@ from eufy_home_security.rtc.media import (
     candidate_body,
     drop_text,
     is_rtcp,
+    sender_clocks,
 )
 
 
@@ -648,3 +649,15 @@ def test_a_cut_resets_the_size_bound(monkeypatch: pytest.MonkeyPatch, overflowed
     frame = b"\x09\xf0", b"\x41" + b"q" * 40
     out = dep.push(_h264(frame[0], 2, 20)) + dep.push(_h264(frame[1], 3, 20, marker=True))
     assert [u.data for u in out] == [START_CODE + frame[0] + START_CODE + frame[1]]
+
+
+def test_sender_clocks_are_read_from_a_compound_packet() -> None:
+    first = bytes.fromhex("80c800065ec0ffeee900000140000000000000070000000100000002")
+    source = bytes.fromhex("81ca00025ec0ffee00000000")
+    source += bytes.fromhex("81c900075ec0ffee" + "11" * 24)  # a receiver report
+    second = bytes.fromhex("80c80006000a0d100000000300050000ffffffff" + "00" * 8)
+    found = [(0x5EC0FFEE, 0xE9000001_40000000, 7), (0x000A0D10, 0x00000003_00050000, 0xFFFFFFFF)]
+    assert list(sender_clocks(first + source + second)) == found
+    assert list(sender_clocks(first + second[:-1])) == found[:1]
+    assert list(sender_clocks(b"\x00" + first)) == []
+    assert list(sender_clocks(bytes.fromhex("80c800015ec0ffee"))) == []

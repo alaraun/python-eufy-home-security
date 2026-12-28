@@ -98,7 +98,7 @@ class MediaClip:
     video_frames: int
     """Video frames written, the first a keyframe."""
     audio_frames: int
-    """Audio frames written: the camera's AAC, plus silence before its first frame."""
+    """The camera's AAC frames written; the silence muxed before the first is not counted."""
     keyframes: int
     bytes_written: int
     duration_s: float

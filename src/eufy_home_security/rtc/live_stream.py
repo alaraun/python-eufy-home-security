@@ -4,16 +4,17 @@
 call's command channel and the rest to an :class:`~.live_media.RtcMediaReceiver`, sends the
 client's reports and keyframe requests (:class:`~.media_feedback.MediaFeedback`), and is
 iterated for :class:`~..p2p.media.MediaFrame` like
-:class:`~..p2p.session.media_stream.MediaStream`: video from the first keyframe on, closed
-with :meth:`aclose` (or ``async with``), which stops the call (the caller's ``stop``: the
-handler's live stop, then the hang-up) and closes the connection. Iteration ends when the
-stream is closed or stays quiet for ``idle_timeout`` after a frame; it raises
-:class:`~..exceptions.DeviceTimeoutError` when no media (a packet of a media payload type,
-not the station's stream heartbeat) arrives within ``first_frame_timeout``,
-:class:`~..exceptions.ProtocolError` when media arrives but no keyframe decodes in that
-time, and :class:`~..exceptions.CommunicationError` when the connection is lost (after the
-frames already queued), or the error handed to :meth:`~RtcLiveStream.abort`. A reader that
-lets ``queue_frames`` pile up loses video up to the next keyframe (:attr:`dropped`).
+:class:`~..p2p.session.media_stream.MediaStream`: video from the first keyframe on and the
+camera's AAC-LC audio between it, closed with :meth:`aclose` (or ``async with``), which
+stops the call (the caller's ``stop``: the handler's live stop, then the hang-up) and closes
+the connection. Iteration ends when the stream is closed or brings no video for
+``idle_timeout`` after a frame; it raises :class:`~..exceptions.DeviceTimeoutError` when no
+media (a packet of a media payload type, not the station's stream heartbeat) arrives within
+``first_frame_timeout``, :class:`~..exceptions.ProtocolError` when media arrives but no
+keyframe decodes in that time, and :class:`~..exceptions.CommunicationError` when the
+connection is lost (after the frames already queued), or the error handed to
+:meth:`~RtcLiveStream.abort`. A reader that lets ``queue_frames`` pile up loses video up to
+the next keyframe (:attr:`dropped`) and audio (:attr:`audio_dropped`).
 :meth:`~RtcLiveStream.keyframes` taps the video keyframes beside the reader (a live image of
 an open view). Closing the stream logs the call's receive counts at INFO
 (:meth:`~.live_media.ReceiverStats.summary`). Declared (eufy app); users report a picture
@@ -32,7 +33,7 @@ from types import TracebackType
 from typing import Final
 
 from ..exceptions import CommunicationError, DeviceTimeoutError, EufySecurityError, ProtocolError
-from ..p2p.media import MediaFrame
+from ..p2p.media import MediaFrame, MediaKind
 from ._tasks import cancel_and_reap, cancel_and_wait
 from .ice import IceAgent
 from .live_media import ReceiverStats, RtcMediaReceiver
@@ -44,9 +45,10 @@ _LOGGER = logging.getLogger(__name__)
 FIRST_FRAME_TIMEOUT: Final = 20.0
 """How long the first keyframe may take (the eufy app's wait for a live command)."""
 IDLE_TIMEOUT: Final = 10.0
-"""A stream quiet this long after a frame has ended (library choice)."""
+"""A stream without a video frame for this long after one has ended (library choice)."""
 QUEUE_FRAMES: Final = 250
-"""Frames held for a slow reader before video is dropped to the next keyframe."""
+"""Video frames held for a slow reader before video is dropped to the next keyframe, and audio
+frames (16 s) held apart from them before new ones are dropped."""
 TAP_KEYFRAMES: Final = 8
 """Keyframes a :class:`KeyframeTap` holds for its reader; older ones are dropped."""
 
@@ -110,6 +112,10 @@ class KeyframeTap:
 class RtcLiveStream:
     """One open live view on an RTC media call (create it inside the running loop)."""
 
+    fill_audio_gaps: Final = True
+    """A :class:`~..p2p.broadcast.StreamBroadcast` fills gaps in the audio with silence: a
+    consumer holds the picture for a declared track that gets no data."""
+
     def __init__(
         self,
         ice: IceAgent,
@@ -136,6 +142,8 @@ class RtcLiveStream:
         self._idle_timeout = idle_timeout
         self._queue_frames = queue_frames
         self._frames: deque[MediaFrame] = deque()
+        self._audio_queued = 0
+        """How many of ``_frames`` are audio."""
         self._wake = asyncio.Event()
         self._opened_at = time.monotonic()
         self._last_frame: float | None = None
@@ -151,9 +159,11 @@ class RtcLiveStream:
         self._aborted = False
         self.dropped = 0
         """Video frames dropped because the reader fell behind."""
+        self.audio_dropped = 0
+        """Audio frames dropped because the reader fell behind."""
         self._taps: set[KeyframeTap] = set()
         self._shown = asyncio.Event()
-        """Set at the first frame, or when the stream closed or failed."""
+        """Set at the first video frame, or when the stream closed or failed."""
         self._feedback = feedback
         loop = asyncio.get_running_loop()
         self._pump = loop.create_task(self._read())
@@ -166,7 +176,7 @@ class RtcLiveStream:
 
     @property
     def ended(self) -> bool:
-        """Whether the stream ended by itself (quiet for ``idle_timeout``)."""
+        """Whether the stream ended by itself (no video for ``idle_timeout``)."""
         return self._ended
 
     @property
@@ -211,7 +221,7 @@ class RtcLiveStream:
                 if self._on_rtcp is not None:
                     self._on_rtcp(datagram)
             elif self._feedback is not None:
-                self._feedback.fed(frames=bool(frames))
+                self._feedback.fed(frames=any(f.kind is MediaKind.VIDEO for f in frames))
             for frame in frames:
                 self._queue(frame)
 
@@ -234,13 +244,21 @@ class RtcLiveStream:
     def _queue(self, frame: MediaFrame) -> None:
         if self._closed:
             return
+        if frame.kind is MediaKind.AUDIO:
+            if self._audio_queued >= self._queue_frames:
+                self.audio_dropped += 1
+                return
+            self._audio_queued += 1
+            self._frames.append(frame)
+            self._wake.set()
+            return
         if frame.is_keyframe:
             for tap in self._taps:
                 tap.put(frame)
         if self._skipping and not frame.is_keyframe:
             self.dropped += 1
             return
-        if len(self._frames) >= self._queue_frames:
+        if len(self._frames) - self._audio_queued >= self._queue_frames:
             self.dropped += 1
             self._skipping = True
             return
@@ -272,7 +290,9 @@ class RtcLiveStream:
     async def __anext__(self) -> MediaFrame:
         while True:
             if self._frames:
-                return self._frames.popleft()
+                frame = self._frames.popleft()
+                self._audio_queued -= frame.kind is MediaKind.AUDIO
+                return frame
             if self._error is not None:
                 error, self._error = self._error, None
                 await self.aclose()
@@ -327,6 +347,7 @@ class RtcLiveStream:
         self._closed = True
         self._end_reports()
         self._frames.clear()
+        self._audio_queued = 0
         self._shown.set()
         self._wake.set()
         self._wake_taps()

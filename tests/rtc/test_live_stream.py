@@ -23,6 +23,7 @@ from eufy_home_security.testing.rtc_media import (
     STREAM_HEARTBEAT,
     VIDEO_SSRC,
     FakeRtcMediaSender,
+    aac_frame,
     annex_b,
     delta_frame,
     keyframe,
@@ -363,6 +364,116 @@ async def test_a_full_queue_drops_video_until_the_next_keyframe() -> None:
     assert later.is_keyframe
     assert not resumed.is_keyframe
     assert live.dropped >= 3
+
+
+async def test_audio_comes_between_the_video_frames() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops())
+    async with asyncio.timeout(5):
+        await send(device, [tx.audio_packet(aac_frame(1), 0)])
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        await send(device, [tx.audio_packet(aac_frame(2), 3072)])
+        await send(device, tx.access_unit(delta_frame(VideoCodec.H264), 3000))
+        frames = [await anext(live) for _ in range(3)]
+        await live.aclose()
+    assert [f.kind for f in frames] == [MediaKind.VIDEO, MediaKind.AUDIO, MediaKind.VIDEO]
+    assert frames[1].data == aac_frame(2)
+
+
+async def test_audio_wakes_a_waiting_reader() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops(), idle=5.0)
+    async with asyncio.timeout(2):
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        await anext(live)
+        waiting = asyncio.ensure_future(anext(live))
+        await asyncio.sleep(0.02)
+        await send(device, [tx.audio_packet(aac_frame(), 0)])
+        assert (await waiting).kind is MediaKind.AUDIO
+        await live.aclose()
+
+
+async def test_audio_alone_does_not_keep_a_stream_open() -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops(), idle=0.3)
+    await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+
+    async def sound() -> None:
+        for n in range(200):
+            await send(device, [tx.audio_packet(aac_frame(n), 2400 * n)])
+            await asyncio.sleep(0.05)
+
+    talking = asyncio.create_task(sound())
+    began = time.monotonic()
+    try:
+        async with asyncio.timeout(3):
+            kinds = [f.kind async for f in live]
+    finally:
+        talking.cancel()
+        await live.aclose()
+    assert live.ended
+    assert 0.25 <= time.monotonic() - began < 1.2
+    assert kinds.count(MediaKind.VIDEO) == 1
+    assert MediaKind.AUDIO in kinds
+
+
+async def test_audio_and_video_queue_apart() -> None:
+    """A slow reader loses no picture to the sound, and no sound to the pictures."""
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops(), queue=2)
+    picture, sound = MediaKind.VIDEO, MediaKind.AUDIO
+
+    async def play(first: int) -> None:
+        await send(
+            device, [tx.audio_packet(aac_frame(n), 3072 * n) for n in range(first, first + 4)]
+        )
+        for n in range(first + 1, first + 4):
+            await send(device, tx.access_unit(delta_frame(VideoCodec.H264), 5760 * n))
+        await asyncio.sleep(0.05)
+
+    async with asyncio.timeout(5):
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+        await play(0)
+        assert (live.audio_dropped, live.dropped) == (2, 2)
+        kinds = [(await anext(live)).kind for _ in range(4)]
+        assert kinds == [picture, sound, sound, picture]
+        await send(device, tx.access_unit(keyframe(VideoCodec.H264), 5760 * 4))
+        await play(4)
+        assert (live.audio_dropped, live.dropped) == (4, 4)
+        kinds = [(await anext(live)).kind for _ in range(4)]
+        assert kinds == [picture, sound, sound, picture]
+        await live.aclose()
+
+
+async def test_the_feedback_counts_no_audio_as_a_frame() -> None:
+    """Else a picture that stands would ask for no keyframe while the sound goes on."""
+
+    class Watcher:
+        def __init__(self) -> None:
+            self.seen: list[bool] = []
+
+        def fed(self, *, frames: bool) -> None:
+            self.seen.append(frames)
+
+        async def run(self) -> None:
+            await asyncio.Event().wait()
+
+    client, device = pair()
+    watcher = Watcher()
+    receiver = RtcMediaReceiver(None, trailer_channel=0)
+    live = RtcLiveStream(client, receiver, stop=Stops(), feedback=cast(Any, watcher))
+    tx = FakeRtcMediaSender(VideoCodec.H264, key=None)
+    async with asyncio.timeout(5):
+        unit = tx.access_unit(keyframe(VideoCodec.H264, size=20), 0)
+        await send(device, [*unit, tx.audio_packet(aac_frame(1), 0)])
+        frames = [await anext(live), await anext(live)]
+        await live.aclose()
+    assert [f.kind for f in frames] == [MediaKind.VIDEO, MediaKind.AUDIO]
+    assert watcher.seen == [False] * (len(unit) - 1) + [True, False]
 
 
 async def test_rtcp_reaches_its_handler() -> None:

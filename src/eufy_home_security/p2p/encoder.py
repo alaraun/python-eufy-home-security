@@ -25,8 +25,8 @@ keyframe, as a new section (:class:`~.clip.ClipSection`).
 
 The PMT is written at the start and consumers pick their tracks from it once, so the
 audio decision cannot wait for the camera's audio: ``fill_audio=True`` declares AAC at
-the start and carries silent AAC frames until the camera's own audio arrives (see
-:class:`StreamEncoder`).
+the start and carries silent AAC frames until the camera's own audio arrives, and with
+``fill_audio_gaps=True`` again when it stays away (see :class:`StreamEncoder`).
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from dataclasses import dataclass
 
 from .._logging import LogThrottle
 from .media import ANNEX_B_STARTS, MediaFrame, MediaKind, VideoCodec, ms_to_pts
-from .mpegts import TSMuxer
+from .mpegts import WRAP_THRESHOLD, TSMuxer
 
 __all__ = [
     "DEFAULT_SETTLE",
@@ -80,6 +80,17 @@ SILENT_AAC_FRAME_MS = 64
 
 _FILL_MAX_CATCH_UP_MS = 1000
 """A video gap longer than this is not back-filled with silence frame by frame."""
+
+_FILL_RESUME_MS = 1500
+"""Without audio for more than this much video time the silence comes back (library choice): a
+consumer holds the picture back for a declared track that gets no data."""
+
+_FILL_RESUME_CATCH_UP_MS = 10_000
+"""How far behind the video the audio may have ended for the silence to begin where it ended,
+without a hole: audio behind its video, and a video that paused with it."""
+
+_WRAP_MS = WRAP_THRESHOLD // ms_to_pts(1)
+"""The muxer goes on at a step back this far from the start of the last frame."""
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,12 +158,18 @@ class StreamEncoder:
     frame (:data:`SILENT_AAC_FRAME`) is muxed every 64 ms of video time until the
     camera's first audio frame; a camera that never sends audio yields a silent track.
 
+    With ``fill_audio_gaps`` (and ``fill_audio``) the silence comes back once no audio
+    arrived for 1.5 s of video time, from where the audio ended, and stops at the next audio
+    frame. Audio from before the end of that silence is dropped, so no time is given twice:
+    leave it off for a stream whose audio may arrive in bursts behind its video.
+
     ``table_version`` is the PMT version the stream declares (a clip's later section
     raises it, :class:`~.clip.ClipSection`).
     """
 
     __slots__ = (
         "_audio_seen",
+        "_audio_to_ms",
         "_awaiting_keyframe",
         "_clock",
         "_codec_changed",
@@ -161,7 +178,10 @@ class StreamEncoder:
         "_follow_resize",
         "_gop",
         "_gop_bytes",
+        "_heard",
         "_mux",
+        "_quiet_ms",
+        "_refilled",
         "_resizes",
         "_size",
         "_size_since",
@@ -171,6 +191,7 @@ class StreamEncoder:
         "_throttle",
         "_video_seen",
         "_want_audio",
+        "fill_audio_gaps",
         "settle",
     )
 
@@ -183,13 +204,22 @@ class StreamEncoder:
         follow_resize: bool = False,
         assume_audio: bool = False,
         fill_audio: bool = False,
+        fill_audio_gaps: bool = False,
         clock: Callable[[], float] = time.monotonic,
         table_version: int = 0,
     ) -> None:
         self.settle = settle
         self._table_version = table_version
         self._fill_audio = fill_audio
+        self.fill_audio_gaps = fill_audio_gaps
         self._fill_ms: int | None = None
+        # Where the audio track ends: the camera's audio, or the silence after it.
+        self._audio_to_ms = 0
+        # The video time at which audio was last heard; ``_heard``: since the last video frame.
+        self._quiet_ms = 0
+        self._heard = False
+        # The silence came back after the camera's audio, which has not passed its end yet.
+        self._refilled = False
         self._want_audio = audio
         # A camera already known to send audio (a restart of the same camera stream)
         # need not show it again inside the settle window.
@@ -272,6 +302,13 @@ class StreamEncoder:
             mux = self._mux
             if mux is None or not mux.has_audio:
                 return EncodedStream()
+            self._heard = True
+            if self._refilled:
+                behind_ms = self._audio_to_ms - frame.timestamp_ms
+                if 0 < behind_ms < _WRAP_MS + SILENT_AAC_FRAME_MS:
+                    return EncodedStream()  # the silence is past it
+                self._refilled = False
+            self._audio_to_ms = frame.timestamp_ms + SILENT_AAC_FRAME_MS
             return EncodedStream(data=self._note(mux.audio(frame.data, frame.pts), keyframe=False))
 
         if not frame.data.startswith(ANNEX_B_STARTS):
@@ -330,28 +367,44 @@ class StreamEncoder:
         self._mux = mux
         if declare and not self._audio_seen:
             self._fill_ms = frame.timestamp_ms
+        self._audio_to_ms = self._quiet_ms = frame.timestamp_ms
         self._started = True
         data = self._note(self._encode(mux, frame), keyframe=True)
         return EncodedStream(data=data, started=True)
 
     def _silence(self, mux: TSMuxer, video_ms: int) -> bytes:
-        """Silent AAC frames up to ``video_ms`` while the camera's audio has not begun.
+        """Silent AAC frames up to ``video_ms`` while the camera's audio has not begun, or
+        stays away (``fill_audio_gaps``).
 
         Each frame ends at or before ``video_ms``; the camera's audio arrives no earlier
         than the video it accompanies, so the first real frame does not overlap them.
         """
-        fill_ms = self._fill_ms
+        fill_ms, catch_up_ms = self._fill_ms, _FILL_MAX_CATCH_UP_MS
         if fill_ms is None:
-            return b""
-        if video_ms < fill_ms or video_ms - fill_ms > _FILL_MAX_CATCH_UP_MS:
+            if not (self.fill_audio_gaps and self._fill_audio and mux.has_audio):
+                return b""
+            if not self._quiet(video_ms):
+                return b""
+            self._refilled = True
+            fill_ms, catch_up_ms = self._audio_to_ms, _FILL_RESUME_CATCH_UP_MS
+        if video_ms < fill_ms or video_ms - fill_ms > catch_up_ms:
             # A clock step or a long video gap: resume the silence from here.
             fill_ms = video_ms - SILENT_AAC_FRAME_MS
         out = b""
         while fill_ms + SILENT_AAC_FRAME_MS <= video_ms:
             out += mux.audio(SILENT_AAC_FRAME, ms_to_pts(fill_ms))
             fill_ms += SILENT_AAC_FRAME_MS
-        self._fill_ms = fill_ms
+        self._fill_ms = self._audio_to_ms = fill_ms
         return out
+
+    def _quiet(self, video_ms: int) -> bool:
+        """Whether the camera's audio stays away: none arrived for :data:`_FILL_RESUME_MS`
+        of video time, whatever its timestamps, and what did arrive has been passed."""
+        if self._heard or video_ms < self._quiet_ms:
+            self._heard, self._quiet_ms = False, video_ms
+        if video_ms - self._quiet_ms <= _FILL_RESUME_MS:
+            return False
+        return not 0 < self._audio_to_ms - video_ms < _WRAP_MS
 
     def _encode(self, mux: TSMuxer, frame: MediaFrame) -> bytes:
         out = b""
