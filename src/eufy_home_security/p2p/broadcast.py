@@ -48,6 +48,7 @@ from .talkback import _NO_AAC_LC, _OPEN_LIVE_VIEW
 
 if TYPE_CHECKING:
     from ..devices.talkback import Talkback
+    from ..rtc.talkback import RtcTalkbackSpeaker
     from .talkback import TalkbackSpeaker
 
 _LOGGER = logging.getLogger(__name__)
@@ -97,7 +98,8 @@ class FrameStream(Protocol):
 
 
 class TalkbackStream(Protocol):
-    """A stream that offers the camera's speaker: :class:`~.session.MediaStream`, or a
+    """A stream that offers the camera's speaker: :class:`~.session.MediaStream`, a WebRTC
+    live view (:class:`~..rtc.live_stream.RtcLiveStream`), or a
     wrapper that forwards these members to one. A wrapper without
     :meth:`talkback_unready_reason` offers full-duplex talkback only (its
     :attr:`talkback_ready`)."""
@@ -109,7 +111,7 @@ class TalkbackStream(Protocol):
 
     def async_talkback(
         self, talkback: Talkback
-    ) -> AbstractAsyncContextManager[TalkbackSpeaker]: ...
+    ) -> AbstractAsyncContextManager[TalkbackSpeaker | RtcTalkbackSpeaker]: ...
 
 
 def _speaker(stream: FrameStream | None) -> TalkbackStream | None:
@@ -354,8 +356,10 @@ class StreamBroadcast:
         return _unready_reason(stream, talkback)
 
     @contextlib.asynccontextmanager
-    async def async_talkback(self, talkback: Talkback) -> AsyncIterator[TalkbackSpeaker]:
-        """Use the current live view's P2P speaker, guided by Station.talkback: one context
+    async def async_talkback(
+        self, talkback: Talkback
+    ) -> AsyncIterator[TalkbackSpeaker | RtcTalkbackSpeaker]:
+        """Use the current live view's speaker, guided by Station.talkback: one context
         is one talk (a press, in half duplex; see
         :meth:`~.session.StationSession.async_talkback`).
 

@@ -15,7 +15,9 @@ description declares :data:`START_ACTION`. Per product the table holds:
   handler's for :data:`START_ACTION` and :data:`STOP_ACTION`.
 
 The route follows the live view's: WebRTC where the app reaches the device over WebRTC
-(:func:`~.webrtc.app_uses_webrtc`), else P2P. **[declared: eufy app]**; see
+(:func:`~.webrtc.app_uses_webrtc`), else P2P. Over WebRTC the start and the stop each ride the
+call the station's command rule names (:func:`talk_call`), the app always sends both, and the
+audio is :data:`RTC_FORMAT` whatever codec the product declares. **[declared: eufy app]**; see
 docs/protocol/media.md, *Talkback*. Pure lookups: no I/O.
 """
 
@@ -31,6 +33,7 @@ from ..p2p.xzyh import FrameType
 from ._talkback_data import APP_VERSION, TALKBACK
 from .conditions import ConditionUnit, Groups, choices, passes, triples, variant_rest
 from .recipes import ConnectType, Recipe, RecipeCommand, SubCommand
+from .rtc_routes import RtcCommandRoute, command_route
 from .webrtc import CONDITION_TYPES as ROUTE_CONDITION_TYPES
 from .webrtc import property_int
 
@@ -161,15 +164,15 @@ def recipe_ids(recipe: Recipe) -> str:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TalkbackFormat:
-    """The AAC-LC audio the eufy app sends a device over P2P.
+    """The AAC-LC audio the eufy app sends a device.
 
     Each frame is one AAC frame of :attr:`samples_per_frame` samples behind a 7-byte ADTS
-    header that starts with :attr:`adts_prefix` (MPEG-2 id, no CRC, LC profile, 16 kHz,
+    header that starts with :attr:`adts_prefix` (MPEG id, no CRC, LC profile, 16 kHz,
     mono) and carries the frame length. A frame is sent only when its length (header
     included) is at least :attr:`min_frame_bytes` and at most :attr:`max_frame_bytes`;
-    any other frame is dropped. Every frame carries audio type 0 (bytes 4 and 5 of its
-    media header zero). See :data:`P2P_FORMAT` (full duplex) and :data:`P2P_HALF_FORMAT`
-    (half duplex).
+    any other frame is dropped. Over P2P every frame carries audio type 0 (bytes 4 and 5
+    of its media header zero). See :data:`P2P_FORMAT` (full duplex),
+    :data:`P2P_HALF_FORMAT` (half duplex) and :data:`RTC_FORMAT` (WebRTC).
     """
 
     codec: TalkbackCodec
@@ -201,6 +204,11 @@ P2P_HALF_FORMAT: Final = replace(P2P_FORMAT, min_frame_bytes=11)
 **[declared: eufy app]**: the full-duplex encoder, frames of 10 bytes or less not sent.
 It needs no live audio; the app encodes AAC-ELD instead while the live stream's audio is
 AAC-ELD (7), which the library does not send."""
+RTC_FORMAT: Final = replace(P2P_FORMAT, adts_prefix=b"\xff\xf1\x60", max_frame_bytes=775)
+"""The speaker audio on a WebRTC live call, in full and half duplex **[declared: eufy app]**:
+the P2P encoder's settings behind an MPEG-4 ADTS header. The app encodes so unless the live
+audio is AAC-ELD, which it answers in AAC-ELD (not sent by the library). The largest frame is
+AAC's own bound for one channel (6144 bits and the header), not a limit of the app's."""
 HALF_DUPLEX_TALK_LIMIT: Final = 60.0
 """Seconds a half-duplex press talks before the eufy app stops it **[declared: eufy app]**."""
 
@@ -332,9 +340,11 @@ class Talkback:
     it; ``duplex`` and ``codec`` likewise. ``codec`` is the declared value, which the app
     reads for half duplex only (:class:`TalkbackCodec`). ``start`` and ``stop`` are None
     where the app sends no command (``skip_command``) or the handler sends a request the
-    library has no form for. ``format`` is the audio the library sends over P2P:
-    :data:`P2P_FORMAT` in full duplex, :data:`P2P_HALF_FORMAT` in half duplex where the
-    declared codec is AAC-LC, else None (no format described).
+    library has no form for. ``format`` is the audio the library sends: over P2P
+    :data:`P2P_FORMAT` in full duplex and :data:`P2P_HALF_FORMAT` in half duplex where the
+    declared codec is AAC-LC, over WebRTC :data:`RTC_FORMAT` in either mode, else None (no
+    format described). ``start_call`` and ``stop_call`` name the WebRTC call each command
+    rides (None over P2P, and where there is no command).
     """
 
     offered: bool | None
@@ -348,15 +358,27 @@ class Talkback:
     format: TalkbackFormat | None
     target: tuple[str, int] | None = field(default=None, repr=False)
     """The station serial and camera channel named by Station.talkback, when known."""
+    start_call: RtcCommandRoute | None = None
+    stop_call: RtcCommandRoute | None = None
 
     @property
-    def supported_p2p_format(self) -> TalkbackFormat | None:
+    def supported_format(self) -> TalkbackFormat | None:
         """The sendable audio format when the app offers talkback and its commands are known."""
         if self.offered is not True:
             return None
         if not self.skip_command and (self.start is None or self.stop is None):
             return None
         return self.format
+
+    @property
+    def supported_p2p_format(self) -> TalkbackFormat | None:
+        """:attr:`supported_format` where the app talks over P2P, else None."""
+        return self.supported_format if self.route is TalkbackRoute.P2P else None
+
+    @property
+    def supported_rtc_format(self) -> TalkbackFormat | None:
+        """:attr:`supported_format` where the app talks over WebRTC, else None."""
+        return self.supported_format if self.route is TalkbackRoute.WEBRTC else None
 
     @property
     def push_to_talk(self) -> bool:
@@ -374,8 +396,8 @@ class Talkback:
 def _format_of(
     route: TalkbackRoute, duplex: TalkbackDuplex | None, codec: TalkbackCodec | None
 ) -> TalkbackFormat | None:
-    if route is not TalkbackRoute.P2P:
-        return None
+    if route is TalkbackRoute.WEBRTC:
+        return None if duplex is None else RTC_FORMAT
     if duplex is TalkbackDuplex.FULL:
         return P2P_FORMAT
     if duplex is TalkbackDuplex.HALF and codec is TalkbackCodec.AAC_LC:
@@ -383,22 +405,37 @@ def _format_of(
     return None
 
 
+def talk_call(recipe: Recipe, station_sn: str, firmware: str | None) -> RtcCommandRoute:
+    """The WebRTC call the talkback command ``recipe`` rides on the RTC client ``station_sn``
+    at ``firmware`` (:func:`~.rtc_routes.command_route`). No handler marks one for the live
+    call (the generator refuses such a mark)."""
+    return command_route(
+        station_sn=station_sn,
+        firmware=firmware,
+        cmd=int(recipe.cmd),
+        sub_cmd=None if recipe.sub_cmd is None else int(recipe.sub_cmd),
+        mark=0,
+    )
+
+
 def talkback_of(
     spec: TalkbackSpec, unit: ConditionUnit, connect: ConnectType, *, over_webrtc: bool
 ) -> Talkback:
     """Talkback to the device ``unit`` of a product with ``spec``, reached through
-    ``connect``; ``over_webrtc`` when the app reaches it over WebRTC."""
+    ``connect``; ``over_webrtc`` when the app reaches it over WebRTC, where it sends the start
+    and stop of a ``skip_command`` product too."""
     offered = passes(spec.available, unit)
     route = TalkbackRoute.WEBRTC if over_webrtc else TalkbackRoute.P2P
     duplex = duplex_of(spec, unit)
     codec = codec_of(spec, unit)
-    start = None if spec.skip_command else spec.start.get(connect)
-    stop = None if spec.skip_command else spec.stop.get(connect)
+    skip = spec.skip_command and not over_webrtc
+    start = None if skip else spec.start.get(connect)
+    stop = None if skip else spec.stop.get(connect)
     return Talkback(
         offered=offered,
         route=route,
         connect=connect,
-        skip_command=spec.skip_command,
+        skip_command=skip,
         duplex=duplex,
         codec=codec,
         start=None if start is None else start_recipe(start),

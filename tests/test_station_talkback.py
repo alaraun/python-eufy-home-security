@@ -172,14 +172,15 @@ def test_where_the_app_does_not_offer_it(country: str | None, reason: str) -> No
     assert "start_intercom" in evidence.source
 
 
-def test_the_webrtc_route_is_not_described() -> None:
-    """A T8224 behind a HomeBase 3 in the firmware window the app routes over WebRTC."""
+def test_the_webrtc_route_without_a_live_call_is_not_supported() -> None:
+    """A T8224 behind a HomeBase 3 in the firmware window the app routes over WebRTC, on a
+    station without a live-call opener."""
     station = _hub("T8224", firmware="3.8.7.4")
     sn = _serial("T8224")
     talk = station.talkback(sn)
     assert talk is not None
     assert talk.route is TalkbackRoute.WEBRTC
-    assert talk.format is None
+    assert talk.supported_p2p_format is None
     evidence = station.talkback_support(sn)
     assert evidence.support is Support.UNKNOWN
     assert "talks to a T8224 behind a HB3 station over WebRTC" in evidence.source

@@ -13,12 +13,14 @@ from eufy_home_security.devices import talkback
 from eufy_home_security.devices.command_types import command_name
 from eufy_home_security.devices.conditions import Condition, ConditionUnit
 from eufy_home_security.devices.recipes import PARENT_CONNECT_TYPES, ConnectType
+from eufy_home_security.devices.rtc_routes import RtcCommandRoute
 from eufy_home_security.devices.talkback import (
     AUDIO_TYPE_PROPERTY,
     DUPLEX_PROPERTY,
     HALF_DUPLEX_TALK_LIMIT,
     P2P_FORMAT,
     P2P_HALF_FORMAT,
+    RTC_FORMAT,
     StartForm,
     StopForm,
     TalkbackCodec,
@@ -31,6 +33,7 @@ from eufy_home_security.devices.talkback import (
     recipe_ids,
     start_recipe,
     stop_recipe,
+    talk_call,
     talkback_of,
     talkback_products,
     talkback_spec,
@@ -246,9 +249,10 @@ def test_a_value_that_names_no_mode_or_codec_is_none() -> None:
     ("code", "over_webrtc", "route", "audio"),
     [
         ("T8210", False, TalkbackRoute.P2P, P2P_FORMAT),
-        ("T8210", True, TalkbackRoute.WEBRTC, None),
+        ("T8210", True, TalkbackRoute.WEBRTC, RTC_FORMAT),
         ("T8160", False, TalkbackRoute.P2P, P2P_HALF_FORMAT),  # half duplex, AAC-LC by default
-        ("T8160", True, TalkbackRoute.WEBRTC, None),
+        ("T8160", True, TalkbackRoute.WEBRTC, RTC_FORMAT),
+        ("T8420", True, TalkbackRoute.WEBRTC, RTC_FORMAT),  # declares PCM, read over P2P only
     ],
 )
 def test_route_and_format(
@@ -345,6 +349,66 @@ def test_the_p2p_format() -> None:
     # ADTS sync, MPEG-2 id, no CRC; LC profile, 16 kHz sampling index (8)
     assert P2P_FORMAT.adts_prefix == bytes([0xFF, 0xF9, (1 << 6) | (8 << 2)])
     assert P2P_FORMAT.min_frame_bytes == 1
+
+
+def test_the_webrtc_format() -> None:
+    """The P2P encoder settings, an MPEG-4 ADTS header, AAC's own bound on a mono frame."""
+    assert RTC_FORMAT.adts_prefix == bytes([0xFF, 0xF1, (1 << 6) | (8 << 2)])
+    assert RTC_FORMAT.max_frame_bytes == 6144 // 8 + 7
+    assert (
+        dataclasses.replace(RTC_FORMAT, adts_prefix=P2P_FORMAT.adts_prefix, max_frame_bytes=640)
+        == P2P_FORMAT
+    )
+
+
+@pytest.mark.parametrize("over_webrtc", [False, True])
+def test_each_route_supports_its_own_format_only(*, over_webrtc: bool) -> None:
+    spec = talkback_spec("T8210")
+    assert spec is not None
+    talk = talkback_of(spec, _unit(country="DE"), ConnectType.HB3, over_webrtc=over_webrtc)
+    assert talk.supported_p2p_format is (None if over_webrtc else P2P_FORMAT)
+    assert talk.supported_rtc_format is (RTC_FORMAT if over_webrtc else None)
+    refused = dataclasses.replace(talk, offered=False)
+    assert (refused.supported_p2p_format, refused.supported_rtc_format) == (None, None)
+
+
+def test_an_unknown_mode_has_no_webrtc_format() -> None:
+    spec = talkback_spec("T8210")
+    assert spec is not None
+    odd = dataclasses.replace(spec, duplex=(_prop(DUPLEX_PROPERTY, "7"),))
+    assert talkback_of(odd, _unit(country="DE"), ConnectType.HB3, over_webrtc=True).format is None
+
+
+def test_the_skipped_command_is_sent_over_webrtc() -> None:
+    spec = talkback_spec("T8420")
+    assert spec is not None
+    over_p2p = talkback_of(spec, _unit(country="DE"), ConnectType.HB4, over_webrtc=False)
+    over_rtc = talkback_of(spec, _unit(country="DE"), ConnectType.HB4, over_webrtc=True)
+    assert (over_p2p.skip_command, over_p2p.start, over_p2p.stop) == (True, None, None)
+    assert not over_rtc.skip_command
+    assert over_rtc.start == start_recipe(StartForm.TALKBACK)
+    assert over_rtc.stop == stop_recipe(StopForm.TALKBACK)
+
+
+@pytest.mark.parametrize(
+    ("station", "firmware", "doorbell"),
+    [
+        ("T8030P0000000001", "3.7.4.3", RtcCommandRoute.LIVE_CALL),
+        ("T8030P0000000001", "3.7.4.2", RtcCommandRoute.DATA_CALL),
+        ("T9000P0000000001", "9.9.9.9", RtcCommandRoute.DATA_CALL),
+    ],
+)
+def test_the_call_of_each_talkback_command(
+    station: str, firmware: str, doorbell: RtcCommandRoute
+) -> None:
+    """A bare 1005 or 1006 rides the data call; the 1700 forms where the station takes live
+    commands."""
+    calls = [
+        talk_call(recipe, station, firmware)
+        for recipe in (*map(start_recipe, StartForm), *map(stop_recipe, StopForm))
+    ]
+    data = RtcCommandRoute.DATA_CALL
+    assert calls == [data, data, doorbell, data, doorbell]
 
 
 def test_the_half_duplex_format_differs_only_in_its_smallest_frame() -> None:

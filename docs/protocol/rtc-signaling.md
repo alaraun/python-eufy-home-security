@@ -1004,9 +1004,26 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   body-less one clear), answered by the station's acknowledgement on the COMMAND channel:
   an XZYH frame of the command's type whose body starts with the `int32le` result, read in
   clear; a negative one refuses, any other is success **[app]**, a positive one logged at
-  INFO once per command type of the call. A refused data call
-  fails the open that placed it before any live call; a 480 there marks the client
-  as a live call's does.
+  INFO once per command type of the call. A refused data call fails the open that placed it
+  before any live call; a 480 there marks the client as a live call's does.
+- **Which command an answer is for** (`rtc/answers.py`): an answer names no send, only the
+  type, and answers come in the order of the sends. One that comes while an earlier send of
+  its type may still be answered (20 s from that send) counts as that send's although nobody
+  waits for it any more, and does not confirm a later talkback start or stop. Whether it was
+  a late answer or the first one never came cannot be told, so the later sends then keep no
+  more time than the ones before them had: talkback commands get their own answers again
+  once 20 s have passed since the last command of the type the device left unanswered,
+  however many were sent meanwhile. What a late answer can still confirm is a later command
+  of its type, when it comes more than 20 s after its own send, or more than 20 s after an
+  earlier send that had no answer in time either (a device that takes longer than the 4 s
+  wait each time). A live open or stop takes the next answer of its type, whichever send it
+  is for, so one unanswered command does not fail the next; an open on the session's data
+  link first waits, at most 4 s, for the stop of a talk that a lost live view left, which
+  would take the open's answer while it waits for its own. The session's data link of a
+  WebRTC-only station does the same, and so do the talkback commands on a live call. There a
+  live open or stop of the same type (1700) keeps its own 10 s (next), so behind an
+  unanswered one 10 s take the place of the 20 above: a late talkback answer can confirm a
+  later talkback command once 10 s have passed since that open or stop.
 - **Command route** (live call): each command is an XZYH frame, subheader
   `01 00 <channel> 00 <stream> 00`, sealed under the live call's media key
   ([Command encryption](#command-encryption)) where the station seals commands at its
@@ -1022,9 +1039,10 @@ extra; `rtc/live_call.py` `RtcLiveOpener`):
   the `int32le` result (an empty body 0), read in clear whatever its header says, as the
   eufy app reads it. Only that answer completes a command; a live open on the live call has
   two more rules, below. An answer names no send, so one that comes within 10 s of a send
-  nobody waits for any more counts as that send's, not as a later command's. A HomeBase 3
-  acknowledges the DATA and answers a live open as DATA **[verified]**; opens that
-  succeed are reported by users, who see the picture.
+  nobody waits for any more counts as that send's, not as a later command's, and the later
+  sends keep no more time than the ones before them had. A HomeBase 3 acknowledges the DATA
+  and answers a live open as DATA **[verified]**; opens that succeed are reported by users,
+  who see the picture.
 - **Success and second send** (an open on the live call) **[app]**: the open succeeds on the
   answer 0 or on the call's first picture, whichever comes first; with a picture the answer
   no longer counts, a refusal included. The app looks for either once a second, ten times;
@@ -1153,6 +1171,83 @@ established; the library calls when a view is asked and ends the call after the 
 To a T8223 below firmware 3.3.2.0 and a T8224 below 3.4.2.0 the app's CALL carries
 no `sdp_info`; the library sends one on every CALL, so whether such a device answers
 it is not known.
+
+### Talkback **[app]**
+
+A live call carries the client's own audio too (`rtc/talkback.py` `RtcTalkback`;
+`RtcLiveStream.async_talkback`). Offered, mode and commands are those of [media.md §
+Talkback](media.md#talkback-declared-eufy-app). Declared, not verified on hardware.
+
+- **Commands**: the handler's start, then audio, then the audio ends, then the stop, each on
+  the call the command rule names (`devices.talkback.talk_call`). The bare 1005 and 1006
+  (`u32le` camera channel) ride the data call at every station, as no handler marks one for
+  the live call. The 1700 forms (`commandType` 1001 and 1002) ride the live call where the
+  station takes live commands there, else the data call. Header byte 0x0c is the camera's
+  channel, 0x0e is 0.
+- **One talk per camera**: over all live views of a station a camera takes one talk at a
+  time (library rule; P2P has no such rule: there the speaker belongs to the live view's
+  session, and a second view of the camera can run on a session of its own). A talk on
+  another view raises `DeviceBusyError` before anything is sent. The camera is free again
+  once the talk's stop was answered or failed (its exit, the 60 s limit, a closed view or a
+  lost live connection, which ends the talk at once; a stop that rides the lost live call
+  itself, on a T8223 or T8224 on its own from firmware 3.3.7.6 or 3.4.7.6, cannot arrive,
+  and the camera is free when its 4 s are over), or when no stop can follow (a refused login
+  ended the view). Another camera behind the station can be talked to meanwhile.
+- **A device on its own** ([Behind a WebRTC-only
+  station](#behind-a-webrtc-only-station-app)) takes talkback as a camera behind such a
+  station does, both commands in the 1700 form: the T8172, T8172E, T8174, T8180, T8215,
+  T8217, T8404 and T8L60, the T8170 and T8170E from firmware 3.4.0.0 (push-to-talk, full
+  duplex from 3.4.3.0; not a unit whose serial has a 2 as its 7th character, which stays on
+  P2P) and the T8532 and T85M1 from 2.0.0.0 on the session's data link, and the T8223 and
+  T8224 there too up to firmware 3.3.7.5 and 3.4.7.5, on the live call from 3.3.7.6 and
+  3.4.7.6. On the live call the live open is a 1700 as well: while an open the device did
+  not answer (a picture came all the same) is less than 10 s old, a press can fail with
+  `DeviceTimeoutError`; a press after that works.
+- **Data call of a talk**: behind a WebRTC-only station the session's data link. Behind a
+  HomeBase 3 or T8025 the first talk of a live view places the station's data call when none
+  is up, and the view holds it until it closes, so a later talk starts at once; one that
+  ended meanwhile is placed again by the next talk. When it ends during a talk, the audio
+  goes on (it rides the live call) and the stop goes on the data call that is up by then:
+  one another view placed, or, behind a WebRTC-only station and on a device on its own, the
+  one the session brought back by itself. With none up no stop is sent, as with a live stop,
+  and the talk's exit raises `CommunicationError` (also when the call ends before the stop's
+  answer, so the camera may not have got it). In the app the data call stays up for as long
+  as the station is in use, and a command waits up to 20 s for it **[app]**; a talk waits as
+  long (`TALK_DATA_CALL_TIMEOUT`), then raises `DeviceTimeoutError`; a view closed or lost
+  meanwhile ends the wait at once with `UnsupportedError`. A 480 to that CALL is handled as
+  one to a live open's: every open view on the login ends, the talk's own included, and the
+  next open logs in again.
+- **RTP**: payload type 111 on the client's audio SSRC (its `sdp_info`), a 12-byte header with
+  no extension, the marker on the first packet of the call only, one packet per frame. The
+  clock runs at 16 kHz, although the received audio of the same payload type runs at 48 kHz. A
+  packet's time is that of the 10 ms block that completed its frame, so steps are 960 or 1120,
+  1024 on average. Sequence and clock go on from one talk to the next; the clock also counts
+  the pause.
+- **Payload**: one AAC-LC frame, 16 kHz mono, 1024 samples, 32 kbit/s, behind a 7-byte ADTS
+  header `FF F1 60 40 …` (MPEG-4 id, where the P2P frames say MPEG-2), in both modes
+  (`RTC_FORMAT`). Where the call's frames are sealed, the whole payload is sealed under the
+  same key and IV as received audio, the tag behind it and no trailer.
+- **Live audio**: the app answers AAC-ELD with AAC-ELD, which the library cannot encode, so
+  a talk is refused on a live view whose latest audio was AAC-ELD: a camera that sends it
+  cannot be talked to while its microphone is on. Which cameras send it is not established;
+  the packet rate reported for a T8215 (about 33 a second) is that of AAC-ELD frames, so it
+  probably does. No live audio is needed, so a view opened with the microphone off should
+  take a talk (not verified).
+- **Outside a talk** no audio is sent: no silence, no comfort noise.
+- **Difference from the app**: on the live call the app speaks without waiting for the
+  answer to its start and ignores a refusal. The library waits up to 4 s after the start
+  left (the wait for the data call comes before it): no answer raises `DeviceTimeoutError`,
+  a refusal `CommandRejectedError` (-114 `TalkbackBusyError`), and no audio is sent. Only
+  the start's own answer counts, so presses after an unanswered start can fail too until
+  20 s after the last start the device left unanswered ([which command an answer is
+  for](#media-plane)).
+- **Not ported**: AAC-ELD, and sender reports on the client's audio.
+
+An answered start and packets that left do not show that the device played them. The end of
+a talk is logged (INFO) with the packets and bytes sent and whether an RTCP report of the
+device named a packet of this talk as received; a report on an earlier talk, or one with
+number 0, does not count, and a short talk can end before the first report. Closing the live
+view ends a talk first, with one stop.
 
 ## Command encryption
 
@@ -1463,6 +1558,8 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   open, but no user has reported on the delivered sound. How a T9000 stamps its packets,
   about seven to one frame's time, and whether a T8215 sends AAC-ELD, which is not
   delivered, are not known;
+- talkback on hardware: whether a device plays the client's audio, reports it by RTCP, and
+  needs sender reports with it;
 - rebuilding lost video packets from the forward error correction;
 - the feedback on a live call the eufy app sends and the client does not: NACK (a lost packet
   asked for again), the bandwidth estimates (REMB, transport-wide congestion control), and

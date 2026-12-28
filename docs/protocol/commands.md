@@ -1954,7 +1954,7 @@ played the response.
 | 132-byte receipt | −204 | the station could not wake the camera (live open) **[verified]** |
 | 1700 receipt, preset commands | 1 | the camera is still moving; the same command succeeds once it stops **[verified, T8170]** |
 | media / download | −104 | INVALID_ACCOUNT: the owner-id gate (`AccountRejectedError`) |
-| talkback start receipt (1005, 1700/1001) | −114 | DEV_BUSY: another client is talking to the camera (`TalkbackBusyError`) **[declared, app]** |
+| talkback start receipt (1005, 1700/1001; P2P or WebRTC) | −114 | DEV_BUSY: another client is talking to the camera (`TalkbackBusyError`) **[declared, app]** |
 | (none) | — | silence after an ACK: wrong `account_id`, or a database query missing its paging fields |
 
 ## Motion sensor walk-test operations

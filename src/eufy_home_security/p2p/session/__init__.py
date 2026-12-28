@@ -192,6 +192,7 @@ from ..storage_info import (
     storage_query_payload,
     storage_record,
 )
+from ..talk_lease import TalkLease
 from ..talkback import _OPEN_LIVE_VIEW, TalkbackSpeaker
 from ..transport import ConnectPath, PPPPTransport, SilentLinkError, StationClosedLinkError, Wake
 from ..xzyh import Frame, FrameCipher, FrameType
@@ -3570,46 +3571,25 @@ class StationSession:
         transport = self._require_transport()
         self._talking = True
         speaker = TalkbackSpeaker(stream, transport, audio_format, talkback=talkback)
-        start_sent = False
-        stopping: asyncio.Task[None] | None = None
-        limit: asyncio.TimerHandle | None = None
 
-        def mark_start_sent() -> None:
-            nonlocal start_sent
-            start_sent = True
+        async def send_start(sent: Callable[[], None]) -> None:
+            if not talkback.skip_command and start is not None:
+                await self._send_talkback_command(start, stream, transport, sent, speaker=speaker)
 
         async def send_stop() -> None:
-            if start_sent and stop is not None:
+            if stop is not None:
                 await self._send_talkback_command(stop, stream, transport)
 
-        def reach_limit() -> None:
-            nonlocal stopping
-            _LOGGER.debug("%s: talkback reached its %.0f s limit", self._log_name, seconds)
-            speaker.close(f"Talkback reached its {seconds:.0f} s limit")
-            stopping = asyncio.get_running_loop().create_task(send_stop())
-
-        async def finish() -> None:
-            if limit is not None:
-                limit.cancel()
-            speaker.close()
-            await (stopping if stopping is not None else send_stop())
-
+        lease = TalkLease(
+            speaker,
+            send_start=send_start,
+            send_stop=send_stop,
+            limit=talkback.talk_limit,
+            log_name=self._log_name,
+        )
         try:
-            if not talkback.skip_command and start is not None:
-                await self._send_talkback_command(
-                    start, stream, transport, mark_start_sent, speaker=speaker
-                )
-            if not speaker.active:
-                raise UnsupportedError("The talkback stream has ended")
-            if (seconds := talkback.talk_limit) is not None:
-                limit = asyncio.get_running_loop().call_later(seconds, reach_limit)
-            yield speaker
-        except BaseException:
-            with contextlib.suppress(EufySecurityError):
-                await finish()
-            raise
-        else:
-            await finish()
+            async with lease.hold():
+                yield speaker
         finally:
             self._talking = False
 

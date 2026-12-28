@@ -51,7 +51,7 @@ from typing import Any, Final
 
 from .._logging import LogThrottle
 from ..exceptions import ProtocolError
-from ..p2p.media import MediaFrame, MediaKind, VideoCodec
+from ..p2p.media import LiveAudio, MediaFrame, MediaKind, VideoCodec
 from .frame_crypto import TRAILER_LEN, MediaCipher, nal_type, strip_trailer
 from .live_audio import (
     AUDIO_CLOCK_HZ,
@@ -60,8 +60,8 @@ from .live_audio import (
     MAX_REPORT_KEPT,
     MAX_STEPS,
     AudioClock,
+    audio_framing,
     format_text,
-    is_adts,
     playable_frame,
     rtp_ticks,
 )
@@ -490,6 +490,8 @@ class RtcMediaReceiver:
         self.breaks = 0
         """Times the picture could not go on without a new keyframe: packets lost, a frame
         refused for its trailer, a keyframe dropped."""
+        self.live_audio: LiveAudio | None = None
+        """The audio the call carries, as its latest opened payload shows it."""
         self.on_video: Callable[[RtpPacket, bool], None] | None = None
         """Gets every video packet as it arrives, and whether it carries part of a keyframe."""
         self._last_ts: int | None = None
@@ -590,8 +592,10 @@ class RtcMediaReceiver:
                 stats.audio_failed += 1
                 self._log("audio", "RTC audio not opened: %s", err)
                 return []
+        if (framing := audio_framing(payload)) is not None:
+            self.live_audio = framing
         self._count_step(packet)
-        if not is_adts(payload):
+        if framing is not LiveAudio.AAC_LC:
             self._log("eld", "RTC audio is not ADTS: not delivered")
             return []
         stats.audio_adts += 1

@@ -763,6 +763,13 @@ def build_talkback_audio(
     """Wrap one raw AAC-LC access unit in ADTS and the P2P audio header (audio type 0:
     bytes 4 and 5 zero). An empty access unit, or a frame outside the format's size limits
     (ADTS header included), raises ValueError."""
+    frame = adts_frame(aac, audio_format)
+    return _AUDIO_HEADER.pack(len(frame), 0, counter, timestamp_ms) + frame
+
+
+def adts_frame(aac: bytes, audio_format: TalkbackFormat) -> bytes:
+    """One raw AAC-LC access unit behind the format's ADTS header. An empty access unit, or a
+    frame outside the format's size limits (header included), raises ValueError."""
     length = len(aac) + ADTS_HEADER_LEN
     if not aac or not audio_format.min_frame_bytes <= length <= audio_format.max_frame_bytes:
         raise ValueError("Expected one AAC-LC access unit within the talkback frame size limits")
@@ -775,7 +782,7 @@ def build_talkback_audio(
             0xFC,
         )
     )
-    return _AUDIO_HEADER.pack(length, 0, counter, timestamp_ms) + adts + aac
+    return adts + aac
 
 
 def is_aac_lc(data: bytes) -> bool:

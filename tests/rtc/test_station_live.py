@@ -175,6 +175,104 @@ async def test_a_live_view_runs_on_the_sessions_login_beside_its_data_link(
     assert opener_of(station).slot.holder is None
 
 
+async def test_a_talk_sends_its_commands_on_the_stations_data_link(
+    fake: FakeRtcStation, device: FakeLiveDevice, station: Station
+) -> None:
+    """The bare start and stop on the link that is up already, the audio on the live call."""
+    station._login_country = lambda: "DE"
+    talk = station.talkback(OTHER)
+    assert talk is not None
+    assert talk.push_to_talk
+    evidence = station.talkback_support(OTHER)
+    assert evidence.support is Support.DECLARED
+    assert "over WebRTC in half duplex" in evidence.source
+    generation = station.session.link_generation
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(OTHER)
+        assert isinstance(stream, RtcLiveStream)
+        async with stream:
+            await anext(stream)
+            async with stream.async_talkback(talk) as speaker:
+                await speaker.send(b"unit")
+                await until(lambda: device.heard)
+        await until(lambda: len(fake.open_call_ports()) == 1)
+    await answers(station)
+    assert fake.station.talkback_commands == [
+        (1005, 1, b"\x01\0\0\0"),
+        (1006, 1, b"\x01\0\0\0"),
+    ]
+    assert device.heard[0].frame[7:] == b"unit"
+    assert fake.call_kinds() == [DATA, LIVE]
+    assert station.session.link_generation == generation
+    assert device.refused == []
+
+
+async def test_a_talk_left_open_over_a_lost_live_call_leaves_the_next_one_alone(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    """The slot is free once the connection is gone, and the link stays up: the talk is
+    stopped then, not when its context ends during the next view's talk."""
+    station._login_country = lambda: "DE"
+    talk = station.talkback(OTHER)
+    assert talk is not None
+    sent = fake.station.talkback_commands
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(OTHER)
+        assert isinstance(stream, RtcLiveStream)
+        await anext(stream)
+        old = stream.async_talkback(talk)
+        await old.__aenter__()
+        await fake.break_link(LIVE)
+        await until(lambda: opener_of(station).slot.holder is None)
+        await until(lambda: [frame for frame, _, _ in sent] == [1005, 1006])
+        await until(lambda: opener_of(station)._speakers == {})
+        again = await station.async_open_live(OTHER)
+        assert isinstance(again, RtcLiveStream)
+        async with again:
+            await anext(again)
+            async with again.async_talkback(talk) as speaker:
+                await old.__aexit__(None, None, None)
+                assert speaker.active
+                assert [frame for frame, _, _ in sent] == [1005, 1006, 1005]
+        await stream.aclose()
+    await answers(station)
+    assert [frame for frame, _, _ in sent] == [1005, 1006] * 2
+
+
+async def test_the_next_view_waits_for_the_stop_of_a_talk_whose_live_call_was_lost(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    """The slot is free before the station answered that stop."""
+    station._login_country = lambda: "DE"
+    fake.station.talkback_stop_code = None
+    talk = station.talkback(OTHER)
+    assert talk is not None
+    sent = fake.station.talkback_commands
+    async with asyncio.timeout(10):
+        stream = await station.async_open_live(OTHER)
+        assert isinstance(stream, RtcLiveStream)
+        await anext(stream)
+        old = stream.async_talkback(talk)
+        await old.__aenter__()
+        await fake.break_link(LIVE)
+        await until(lambda: len(sent) == 2)
+        again = await station.async_open_live(OTHER)
+        assert isinstance(again, RtcLiveStream)
+        async with again:
+            await anext(again)
+            with pytest.raises(DeviceBusyError, match="in use on this camera"):
+                async with again.async_talkback(talk):
+                    pytest.fail("a second talk opened")
+            assert len(sent) == 2
+            fake.station.talkback_stop_code = 0
+            fake.station.send_receipt(1006, 0, dev_type=1)
+            await old.__aexit__(None, None, None)
+            async with again.async_talkback(talk) as speaker:
+                assert speaker.active
+        await stream.aclose()
+    assert [frame for frame, _, _ in sent] == [1005, 1006] * 2
+
+
 # ── what ends which call ─────────────────────────────────────────────────────
 
 

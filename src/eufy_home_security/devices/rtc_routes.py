@@ -9,14 +9,17 @@ command sender then decides per command and per station, which is the RTC client
 - a 1350 command object goes on the live call when marked so, or when its ``cmd`` is the
   live open or stop (1003, 1004) and the station is one of :data:`LIVE_CALL_STATIONS`;
   else on the data channel;
-- a 1700 with sub-command 1000 to 1002 (a live open) goes on the live call when marked so
-  or when the station takes live commands there at its firmware
+- a 1700 with sub-command 1000 to 1002 (a live open, a talkback start or stop) goes on the
+  live call when marked so or when the station takes live commands there at its firmware
   (:data:`LIVE_COMMAND_FIRMWARE`); one with sub-command 6001 (an event playback) when
   marked so or when the station is one of :data:`EVENT_CALL_STATIONS`; any other 1700 on
   the data channel;
 - a bare 1004 (live stop) goes on the live call when marked so or when the station is one
   of :data:`SOLO_STATIONS` (or :data:`KEYED_SOLO_STATIONS` at the firmware from which it
-  seals commands, :func:`seals_commands`); else on the data channel.
+  seals commands, :func:`seals_commands`); else on the data channel;
+- a bare 1005 or 1006 (talkback start, stop) goes on the live call only when marked so,
+  whatever the station; the 1700 forms (sub-commands 1001 and 1002) follow the live open's
+  rule above.
 
 A command outside these is not decided here (:class:`~..exceptions.UnsupportedError`). The
 app sends a command past a size bound another way; live commands stay far below it, and
@@ -36,6 +39,7 @@ from types import MappingProxyType
 from typing import Final
 
 from ..exceptions import UnsupportedError
+from ..p2p.xzyh import FrameType
 from ..rtc.config import commands_encrypted, firmware_number
 from .recipes import RecipeCommand, SubCommand
 
@@ -75,6 +79,8 @@ LIVE_SUBS: Final = range(1000, 1003)
 """The 1700 sub-commands the rule routes as live commands."""
 EVENT_SUB: Final = 6001
 """The 1700 sub-command of an event playback."""
+TALK_COMMANDS: Final = frozenset({FrameType.START_TALKBACK, FrameType.STOP_TALKBACK})
+"""The bare talkback start and stop."""
 
 
 def _client(station_sn: str) -> str:
@@ -135,6 +141,8 @@ def command_route(
             )
     elif cmd == RecipeCommand.STOP_LIVE_STREAM and sub_cmd is None:
         on_live_call = marked or is_solo(station_sn, firmware)
+    elif cmd in TALK_COMMANDS and sub_cmd is None:
+        on_live_call = marked
     else:
         raise UnsupportedError(f"no route rule for command {cmd}/{sub_cmd}")
     return RtcCommandRoute.LIVE_CALL if on_live_call else RtcCommandRoute.DATA_CALL
@@ -150,6 +158,7 @@ __all__ = [
     "LIVE_COMMAND_FIRMWARE",
     "LIVE_SUBS",
     "SOLO_STATIONS",
+    "TALK_COMMANDS",
     "RtcCommandRoute",
     "command_route",
     "is_solo",

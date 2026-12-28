@@ -77,6 +77,15 @@ def test_another_1700_rides_the_data_call_whatever_its_mark(sub: int) -> None:
     assert _route(HB3, 1700, sub, 1) is DATA
 
 
+@pytest.mark.parametrize("cmd", [1005, 1006])
+@pytest.mark.parametrize("station", [HB3, M8025, "T8215P0000000001", "T9000P0000000001"])
+def test_a_bare_talkback_command_rides_the_live_call_only_when_marked(
+    station: str, cmd: int
+) -> None:
+    assert _route(station, cmd, None, 0) is DATA
+    assert _route(station, cmd, None, 1) is LIVE
+
+
 SOLO = ("T8180", "T8172", "T8215", "T8170", "T86C1", "T8174", "T8L60", "T8217", "T8404")
 LIVE_CALL = (*SOLO, "T8030", "T8N00", "T9000", "T7000", "T8040")
 EVENT_CALL = ("T8N00", "T9000", "T7000")

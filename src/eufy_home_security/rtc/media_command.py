@@ -28,6 +28,7 @@ from ..exceptions import CommunicationError, DeviceTimeoutError, ProtocolError
 from ..p2p.session.core import _receipt_error
 from ..p2p.xzyh import HEADER_LEN, decode_frame, encode_frame
 from ._tasks import cancel_and_wait
+from .answers import LATE_ANSWER, pass_time_on
 from .command import CommandCipher
 from .ice import IceAgent
 from .link import decode_ack
@@ -118,10 +119,18 @@ class MediaCommands:
             self._channel.feed(app.data)
 
     async def request(
-        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
+        self,
+        frame_type: int,
+        plaintext: bytes,
+        *,
+        channel: int,
+        timeout: float,
+        flag: int = 0,
+        own_answer: bool = False,
     ) -> None:
         """Send one command (``flag``: its header byte 0x0e) and wait for the device's
-        answer to it. Raises
+        answer to it (``own_answer``: its late answer is told from a later command's for
+        :data:`~.answers.LATE_ANSWER`, not only :data:`ANSWER_WINDOW`). Raises
         :class:`~..exceptions.CommandRejectedError` (or a subclass) for a non-zero
         result, :class:`~..exceptions.DeviceTimeoutError` when no answer comes within
         ``timeout``, :class:`~..exceptions.CommunicationError` when the channel is
@@ -130,7 +139,9 @@ class MediaCommands:
         answer: asyncio.Future[int] = asyncio.get_running_loop().create_future()
         try:
             frame = command_frame(frame_type, plaintext, channel, flag)
-            await self._send(frame_type, frame, answer)
+            await self._send(
+                frame_type, frame, answer, window=LATE_ANSWER if own_answer else ANSWER_WINDOW
+            )
             async with asyncio.timeout(timeout):
                 code = await answer
         except TimeoutError as err:
@@ -168,7 +179,7 @@ class MediaCommands:
             while not answer.done() and not picture.done():
                 frame = command_frame(frame_type, plaintext, channel, flag())
                 again = loop.time() + ANSWER_WINDOW + RESEND_PAUSE
-                await self._send(frame_type, frame, answer)
+                await self._send(frame_type, frame, answer, window=ANSWER_WINDOW)
                 done, _ = await asyncio.wait(
                     either,
                     timeout=min(again, ends) - loop.time(),
@@ -190,13 +201,16 @@ class MediaCommands:
         if code != 0:
             raise _receipt_error(frame_type, code)
 
-    async def _send(self, frame_type: int, frame: bytes, answer: asyncio.Future[int]) -> None:
+    async def _send(
+        self, frame_type: int, frame: bytes, answer: asyncio.Future[int], *, window: float
+    ) -> None:
         """Send the command ``frame`` of ``frame_type``, sealed as the call seals it;
-        ``answer`` gets the code of the device's answer to it."""
+        ``answer`` gets the code of the device's answer to it. An answer within ``window``
+        seconds is taken as this send's although nobody waits for it."""
         plain = len(frame) == HEADER_LEN or not self._sealed
         data = frame if plain else self._cipher.encrypt(frame)
         queue = self._waiting.setdefault(frame_type, deque())
-        sent = _Sent(answer, asyncio.get_running_loop().time() + ANSWER_WINDOW)
+        sent = _Sent(answer, asyncio.get_running_loop().time() + window)
         queue.append(sent)
         try:
             await self._channel.send_data(data)
@@ -225,6 +239,7 @@ class MediaCommands:
                 sent.answer.set_result(code)
                 return
             if now < sent.until:  # answers name no send: the oldest one's, not a later command's
+                pass_time_on(sent.until, queue)
                 break
         _LOGGER.debug("RTC live-call answer %d to command %d without a request", code, frame.type)
 

@@ -36,6 +36,7 @@ from eufy_home_security.p2p.media import LiveAudio, parse_audio_frame
 from eufy_home_security.p2p.pppp import MsgType, decode_drw_ack, decode_packet
 from eufy_home_security.p2p.session import StationSession
 from eufy_home_security.p2p.session.media_stream import MediaStream
+from eufy_home_security.p2p.talkback import TalkbackSpeaker
 from eufy_home_security.p2p.xzyh import FrameType
 from eufy_home_security.testing import SYNTHETIC, FakeStation
 from eufy_home_security.testing import station as testing_station
@@ -170,6 +171,7 @@ async def test_uses_the_cameras_commands_and_keeps_playing(
             assert speaker.format.codec == "aac_lc"
             assert speaker.format.bitrate == 32000
             loop = asyncio.get_running_loop()
+            assert isinstance(speaker, TalkbackSpeaker)
             transport = speaker._transport
             send_drw = transport.send_drw
             sent_at: list[float] = []

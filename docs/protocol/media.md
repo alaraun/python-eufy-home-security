@@ -1240,8 +1240,10 @@ declares the `start_intercom` action, where that action's `available_conditions`
 generated from the thing descriptions and handlers (`devices/_talkback_data.py`, see
 [regenerate-models.md](../how-to/regenerate-models.md)); `Station.talkback(device_sn)`
 reads it for a paired device and `Station.talkback_support(device_sn)` grades it.
-The library sends AAC-LC over P2P on an open live view: in full duplex once the live
-view receives AAC-LC, in half duplex (push-to-talk) unless the live audio is AAC-ELD.
+The library sends AAC-LC on an open live view. Over P2P that is in full duplex once the live
+view receives AAC-LC, in half duplex (push-to-talk) unless the live audio is AAC-ELD; over
+WebRTC in both modes unless it is AAC-ELD, which refuses talkback to a camera that sends it
+for as long as its microphone is on.
 
 - **Route:** as the live view's ([WebRTC or P2P](#webrtc-or-p2p-declared-eufy-app)).
 - **Start and stop:** the handler's `start_intercom` and `stop_intercom` per connect
@@ -1252,12 +1254,13 @@ view receives AAC-LC, in half duplex (push-to-talk) unless the live audio is AAC
   1006 bodies carry the camera channel as u32le, including starts whose recipe supplies
   `value`. On P2P the app sends the start and opens the speaker once the command
   succeeds. It closes the speaker before the stop. A product whose `sdk_model_config`
-  sets `mediaConfig.skipIntercomCmd` (the T8420) gets neither command.
+  sets `mediaConfig.skipIntercomCmd` (the T8420) gets neither command over P2P, both
+  over WebRTC.
 - **Mode and codec:** `video_intercom_duplex` 0 is full duplex, 1 half duplex
   (push-to-talk); `video_intercom_audio_type` 0 is AAC-LC, 1 AAC-ELD, 2 PCM. A missing
   property reads 0; the `__v` variants and conditions are read as for the routing
-  properties. The app reads the audio type in half duplex only, where 2 forces PCM and 0
-  or 1 follow the live stream's audio.
+  properties. The app reads the audio type in half duplex over P2P only, where 2 forces PCM
+  and 0 or 1 follow the live stream's audio.
 - **Talk button checks:** the app's bottom-menu talk button starts nothing while the
   device's `speaker_on_off` or `microphone_on_off` reads off ("audio is disabled"); its
   hold-to-talk button does not check them. A switch reads the device's last reported
@@ -1288,7 +1291,8 @@ view receives AAC-LC, in half duplex (push-to-talk) unless the live audio is AAC
   button sends the start only after a 500 ms hold. A start refused with -114
   (`DEV_BUSY`) means another client is talking (`TalkbackBusyError`). The app sends the
   stop after a refused start too, and so does the library, in both modes.
-- **WebRTC talkback** has no sender in the library.
+- **Over WebRTC** the audio goes out on the live call and each command on the call the
+  station's rule names: [rtc-signaling.md § Talkback](rtc-signaling.md#talkback-app).
 - **Outbound frame (reported):** The [Home Assistant prototype
   run](../reference/hardware-verification.md#reported-by-users) sent `AUDIO_FRAME` on
   DRW channel 1 and named the live camera in subheader byte 2. Its clear 16-byte audio
@@ -1324,6 +1328,7 @@ view receives AAC-LC, in half duplex (push-to-talk) unless the live audio is AAC
 | talkback offered, route, start/stop, mode, codec ([Talkback](#talkback-declared-eufy-app)) | **[declared: eufy app]**, generated per product |
 | talkback (outbound AAC-LC over P2P), full duplex | **[declared: eufy app]**; prototype [reported by a user](../reference/hardware-verification.md#reported-by-users) on a T8210 behind HomeBase 3 |
 | talkback, half duplex (push-to-talk) over P2P | **[declared: eufy app]**, not verified on hardware |
+| talkback over WebRTC, both modes | **[declared: eufy app]**, not verified on hardware |
 | cameras on other stations (HomeBase 2 open, stop, media variants), H.264 variants | **[app]**, not observed |
 | the handler's stop after a station open behind a HomeBase 3 (bare 1004, 1350/1004 `{channel}`): receipt of the same type, media stopped | **[verified]** (T8170, HomeBase 3 3.8.9.4) |
 | any stop behind a T8025 (1350/1004 for most products) | **[declared: app]**, not observed |

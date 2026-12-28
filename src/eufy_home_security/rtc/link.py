@@ -52,6 +52,7 @@ from ..p2p.session.stats import count_capped
 from ..p2p.xzyh import HEADER_LEN as FRAME_HEADER_LEN
 from ..p2p.xzyh import Frame, FrameType, encode_frame
 from ._tasks import log_failure
+from .answers import AnswerOrder, Sent
 from .command import VERSION_GCM, CommandCipher
 from .config import RtcConfig, commands_encrypted
 from .data_channel import HEARTBEAT_TYPE, DataMsgType, KcpDataChannel, LinkMessage
@@ -129,6 +130,10 @@ class _Connection:
     sealed: bool | None = None
     """Whether the station's NOTIFY frames are sealed; None before its first one."""
     reader: asyncio.Task[None] | None = field(default=None, repr=False)
+    order: AnswerOrder = field(default_factory=AnswerOrder, repr=False)
+    """The commands of the connection that may still be answered."""
+    answered: Sent | None = field(default=None, repr=False)
+    """The live command whose answer is being dispatched."""
 
 
 class RtcLink:
@@ -184,6 +189,8 @@ class RtcLink:
         """Frame type -> the sealed body of its last sealed command (length and tag)."""
         self._sent_clear: dict[int, bytes] = {}
         """The same for a type whose last command went clear."""
+        self._last_sent: Sent | None = None
+        """The newest command that went out."""
         self._returned_unopened = 0
         self._answered_positive: Counter[str] = Counter()
         """Positive acknowledgements by ``"<frame type>:<code>"``."""
@@ -444,15 +451,25 @@ class RtcLink:
                 HexDump(plaintext) if obj is None else Payload(obj),
             )
         try:
-            return conn.channel.send_nowait(data, msg_type=DataMsgType.COMMAND)
+            token = conn.channel.send_nowait(data, msg_type=DataMsgType.COMMAND)
         except CommunicationError as exc:
             raise StationUnreachableError(f"WebRTC data channel: {exc}") from exc
+        self._last_sent = conn.order.add(frame_type)
+        return token
 
     async def request(
-        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
+        self,
+        frame_type: int,
+        plaintext: bytes,
+        *,
+        channel: int,
+        timeout: float,
+        flag: int = 0,
+        own_answer: bool = False,
     ) -> None:
         """Send one live command on the data channel (:meth:`send_command`; ``flag``: its
-        header byte 0x0e) and wait for the station's acknowledgement of that frame type,
+        header byte 0x0e) and wait for the station's acknowledgement of that frame type
+        (``own_answer``: never an earlier command's late one, :class:`~.answers.AnswerOrder`),
         all within ``timeout``. A connection the RTC session brought up by itself (:attr:`up`)
         is adopted first; a session without one is not waited for. Raises
         :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal,
@@ -460,8 +477,20 @@ class RtcLink:
         :class:`~..exceptions.StationUnreachableError` without a connection or when it is
         lost meanwhile."""
 
+        sent: Sent | None = None
+
+        def send() -> None:
+            nonlocal sent
+            self.send_command(plaintext, frame_type=frame_type, dev_type=channel, flag=flag)
+            sent = self._last_sent
+            if sent is not None:
+                sent.waiting, sent.own = True, own_answer
+
         def match(inbound: Inbound) -> int | None:
-            return inbound.receipt() if inbound.type == frame_type else None
+            conn = self._conn
+            if sent is None or conn is None or conn.answered is not sent:
+                return None
+            return inbound.receipt()
 
         clock = asyncio.get_running_loop().time
         deadline = clock() + timeout
@@ -473,14 +502,13 @@ class RtcLink:
                 raise DeviceTimeoutError(
                     f"the WebRTC data connection was not adopted within {timeout:g}s"
                 ) from exc
-        code = await self._session._request(
-            lambda: self.send_command(
-                plaintext, frame_type=frame_type, dev_type=channel, flag=flag
-            ),
-            match,
-            timeout=deadline - clock(),
-            label=f"live command {frame_type}",
-        )
+        try:
+            code = await self._session._request(
+                send, match, timeout=deadline - clock(), label=f"live command {frame_type}"
+            )
+        finally:
+            if sent is not None:
+                sent.waiting = False
         if code:
             raise _receipt_error(frame_type, cast(int, code))
 
@@ -535,12 +563,16 @@ class RtcLink:
                     and (code := self._positive_code(frame)) is not None
                 ):
                     self._note_positive(frame.type, code)
+                conn.answered = conn.order.take(frame.type)
             else:
                 frame = self._open_notify(conn, raw)
         except ProtocolError as exc:
             self._dropped(channel, exc)
             return
-        self._session._dispatch(Inbound(channel, frame, self._session))
+        try:
+            self._session._dispatch(Inbound(channel, frame, self._session))
+        finally:
+            conn.answered = None
 
     def _dropped(self, channel: int, reason: object) -> None:
         self._health.dropped_undecodable += 1

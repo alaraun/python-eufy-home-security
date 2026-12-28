@@ -28,7 +28,6 @@ import asyncio
 import contextlib
 import logging
 import random
-from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -36,11 +35,13 @@ from .._logging import LogThrottle
 from ..exceptions import (
     CommunicationError,
     DeviceTimeoutError,
+    EufySecurityError,
     SignalingError,
 )
 from ..p2p.session.core import _receipt_error
 from ..p2p.xzyh import HEADER_LEN, Frame
 from ._tasks import cancel_and_reap
+from .answers import AnswerOrder, Sent
 from .client import Call
 from .command import CommandCipher
 from .data_channel import HEARTBEAT_TYPE, DataMsgType, KcpDataChannel
@@ -74,10 +75,11 @@ class DataCall:
     """Whether a command with a body is sealed (:func:`~..devices.rtc_routes.seals_commands`)."""
     log_name: str = ""
     _cipher: CommandCipher = field(init=False, repr=False)
-    _waiting: dict[int, deque[asyncio.Future[bytes]]] = field(
+    _order: AnswerOrder = field(default_factory=AnswerOrder, init=False, repr=False)
+    _waiting: dict[Sent, asyncio.Future[bytes]] = field(
         default_factory=dict, init=False, repr=False
     )
-    """Per frame type the requests that wait for the body of their acknowledgement."""
+    """The requests that wait for the body of their acknowledgement."""
     _reader: asyncio.Task[None] = field(init=False, repr=False)
     _closed: bool = field(default=False, init=False)
     _throttle: LogThrottle = field(default_factory=LogThrottle, init=False, repr=False)
@@ -93,11 +95,19 @@ class DataCall:
         return not (self._closed or self.call.ended or self._reader.done())
 
     async def request(
-        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
+        self,
+        frame_type: int,
+        plaintext: bytes,
+        *,
+        channel: int,
+        timeout: float,
+        flag: int = 0,
+        own_answer: bool = False,
     ) -> None:
         """Send one command (``flag``: its header byte 0x0e) and wait for the station's
-        acknowledgement; a positive code is success (:func:`~.link.command_result`), logged
-        at INFO once per command type. Raises
+        acknowledgement (``own_answer``: never an earlier command's late one,
+        :class:`~.answers.AnswerOrder`); a positive code is success
+        (:func:`~.link.command_result`), logged at INFO once per command type. Raises
         :class:`~..exceptions.CommandRejectedError` (or a subclass) for a refusal,
         :class:`~..exceptions.DeviceTimeoutError` when none comes within
         ``timeout``, :class:`~..exceptions.CommunicationError` when the call is no
@@ -108,10 +118,15 @@ class DataCall:
         frame = command_frame(frame_type, plaintext, channel, flag)
         data = self._cipher.encrypt(frame) if plaintext and self.sealed else frame
         answer: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
-        queue = self._waiting.setdefault(frame_type, deque())
-        queue.append(answer)
+        sent = self._order.add(frame_type)
+        sent.waiting, sent.own = True, own_answer
+        self._waiting[sent] = answer
         try:
-            await self.channel.send_message(data, msg_type=DataMsgType.COMMAND)
+            try:
+                await self.channel.send_message(data, msg_type=DataMsgType.COMMAND)
+            except EufySecurityError:
+                self._order.remove(frame_type, sent)
+                raise
             async with asyncio.timeout(timeout):
                 body = await answer
         except TimeoutError as err:
@@ -119,8 +134,8 @@ class DataCall:
                 f"no answer to command {frame_type} on the RTC data call within {timeout:g}s"
             ) from err
         finally:
-            if answer in queue:
-                queue.remove(answer)
+            sent.waiting = False
+            del self._waiting[sent]
             answer.cancel()
         code = command_result(body, seal_mark(data[HEADER_LEN:]))
         if code:
@@ -157,19 +172,16 @@ class DataCall:
                 frame.type,
             )
             return
-        queue = self._waiting.get(frame.type)
-        while queue:
-            waiter = queue.popleft()
-            if not waiter.done():
-                waiter.set_result(frame.payload)
-                return
+        sent = self._order.take(frame.type)
+        if sent is not None and not (waiter := self._waiting[sent]).done():
+            waiter.set_result(frame.payload)
+            return
         _LOGGER.debug("RTC data-call answer to command %d without a request", frame.type)
 
     def _fail_waiting(self, reason: str) -> None:
-        for queue in self._waiting.values():
-            for waiter in queue:
-                if not waiter.done():
-                    waiter.set_exception(CommunicationError(reason))
+        for waiter in self._waiting.values():
+            if not waiter.done():
+                waiter.set_exception(CommunicationError(reason))
 
     async def close(self) -> None:
         """Hang the call up and close its data channel and connection (idempotent)."""

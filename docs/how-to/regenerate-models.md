@@ -202,7 +202,8 @@ declares `start_intercom`, the action's available conditions, whether the app sk
 start and stop commands, the duplex and audio-type property entries and, per connect type,
 the library start and stop forms that reproduce the handler's, read by
 `devices.talkback`) is generated the same way; a request, condition type, model config,
-non-text default or conditioned stop it has no rule for stops it:
+non-text default, conditioned stop or request marked for a WebRTC live call it has no rule
+for stops it:
 
 ```
 uv run python scripts/gen_talkback.py           # rewrite the table

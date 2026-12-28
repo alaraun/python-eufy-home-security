@@ -64,6 +64,7 @@ from .live_media import ReceiverStats
 from .live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from .media_call import MediaCall, open_media_call
 from .sdp import CONTENT_IV_LEN, CONTENT_KEY_LEN, SdpInfo
+from .talkback import Speakers, talks_freed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -252,6 +253,9 @@ class StationLiveOpener:
         self._heartbeat = heartbeat_interval
         self.slot = LiveSlot(on_freed=link.live_call_ended)
         link.share_login(lambda: self.slot.holder is not None)
+        self._station_sn = config.station_sn
+        self._speakers: Speakers = {}
+        """The camera talked to: a talk can outlast its live view's hold of the slot."""
         self._log_name = redact_serial(config.station_sn)
         self._msg_id = 0
         self._stream_number: tuple[SignalingClient | None, int] = (None, 0)
@@ -380,10 +384,15 @@ class StationLiveOpener:
             self._last_call = (channel, stream.receive_stats)
             stream.on_connection_end(live.end)
 
+        async def link_ready() -> RtcLink:
+            await talks_freed(self._speakers)
+            return await self._link.ready()
+
         async def data_link() -> RtcLink:
-            """The session's link once it is up; the live call's end ends the wait, and the
-            open with it (:attr:`_ended`)."""
-            ready = asyncio.ensure_future(self._link.ready())
+            """The session's link once it is up and the talk a lost live view left was
+            stopped; the live call's end ends the wait, and the open with it
+            (:attr:`_ended`)."""
+            ready = asyncio.ensure_future(link_ready())
 
             def live_ended() -> None:
                 if not ready.done():
@@ -413,6 +422,9 @@ class StationLiveOpener:
             number=lambda command: self._number(command, client),
             sealed=sealed,
             on_stream=on_stream,
+            station_sn=self._station_sn,
+            talk_data_call=self._link.ready,
+            speakers=self._speakers,
         )
 
     def _report_480(self, client: SignalingClient, call: Call | None) -> None:

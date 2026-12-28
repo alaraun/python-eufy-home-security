@@ -137,7 +137,10 @@ image, over a WebRTC live
 call with the same opt-in, where the library builds its handler's open and stop (each on
 the call the eufy app picks: the live call or the station's data call; declared, and
 reported by users to show a picture from a T8215 and a T8223 behind a HomeBase 3, its sound
-not yet reported; `station.live_support` says which). Such a view is not
+not yet reported; `station.live_support` says which). A live view over WebRTC, of a device
+on its own too, takes talkback where the eufy app offers it (`station.talkback_support`;
+declared, not verified on hardware), except while the camera sends AAC-ELD sound, which the
+library cannot answer: a T8215 probably does while its microphone is on. Such a view is not
 authenticated: [someone on the network path can replace the
 picture](https://github.com/alaraun/python-eufy-home-security/blob/main/docs/protocol/rtc-signaling.md#media-plane).
 The read-only `eufy-security

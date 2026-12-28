@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from .._logging import LogThrottle
 from ..exceptions import UnsupportedError
 from .media import ADTS_HEADER_LEN, MEDIA_CLOCK_HZ, build_talkback_audio
+from .talk_lease import TALK_ENDED
 from .xzyh import FrameType, encode_frame
 
 if TYPE_CHECKING:
@@ -18,10 +19,33 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _MEDIA_CHANNEL = 1
-_ENDED = "The talkback stream has ended"
+_ENDED = TALK_ENDED
 _OPEN_LIVE_VIEW = "Open the live view before starting talkback"
 _NO_AAC_LC = "Open the live view with AAC-LC audio before starting talkback"
 _LIVE_AAC_ELD = "The live view's audio is AAC-ELD, which this library does not send"
+
+
+def drops_frame(aac: bytes, audio_format: TalkbackFormat, throttle: LogThrottle) -> bool:
+    """Whether a speaker leaves out the access unit ``aac``: not empty, and its frame (ADTS
+    header included) outside the format's size limits. The drop is logged."""
+    size = len(aac) + ADTS_HEADER_LEN
+    if aac and size > audio_format.max_frame_bytes:
+        if throttle.should_log("oversize"):
+            _LOGGER.debug(
+                "Dropping oversized talkback frame (%d bytes with ADTS, limit %d)",
+                size,
+                audio_format.max_frame_bytes,
+            )
+        return True
+    if aac and size < audio_format.min_frame_bytes:
+        if throttle.should_log("undersize"):
+            _LOGGER.debug(
+                "Dropping undersized talkback frame (%d bytes with ADTS, minimum %d)",
+                size,
+                audio_format.min_frame_bytes,
+            )
+        return True
+    return False
 
 
 class TalkbackSpeaker:
@@ -72,22 +96,7 @@ class TalkbackSpeaker:
         """
         async with self._send_lock:
             self._check_active()
-            adts_size = len(aac) + ADTS_HEADER_LEN
-            if aac and adts_size > self._format.max_frame_bytes:
-                if self._throttle.should_log("oversize"):
-                    _LOGGER.debug(
-                        "Dropping oversized talkback frame (%d bytes with ADTS, limit %d)",
-                        adts_size,
-                        self._format.max_frame_bytes,
-                    )
-                return
-            if aac and adts_size < self._format.min_frame_bytes:
-                if self._throttle.should_log("undersize"):
-                    _LOGGER.debug(
-                        "Dropping undersized talkback frame (%d bytes with ADTS, minimum %d)",
-                        adts_size,
-                        self._format.min_frame_bytes,
-                    )
+            if drops_frame(aac, self._format, self._throttle):
                 return
             now = asyncio.get_running_loop().time()
             due = self._next_frame_at
