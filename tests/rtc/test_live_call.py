@@ -23,8 +23,19 @@ from eufy_home_security.devices.live_open import (
     rtc_player_open,
 )
 from eufy_home_security.devices.live_view import LensView, live_view, rtc_player_input
-from eufy_home_security.devices.recipes import Recipe
+from eufy_home_security.devices.recipes import ConnectType, Recipe
 from eufy_home_security.devices.rtc_routes import RtcCommandRoute
+from eufy_home_security.devices.talkback import (
+    RTC_FORMAT,
+    StartForm,
+    StopForm,
+    Talkback,
+    TalkbackCodec,
+    TalkbackDuplex,
+    TalkbackRoute,
+    start_recipe,
+    stop_recipe,
+)
 from eufy_home_security.exceptions import (
     CallRefusedError,
     CommandRejectedError,
@@ -2352,3 +2363,99 @@ async def test_every_packet_of_the_command_channel_carries_the_clients_name() ->
         FrameType.MTU_RESPONSE,
     }
     assert types.count(FrameType.DATA) > 1
+
+
+# ── talkback ─────────────────────────────────────────────────────────────────
+
+
+def _doorbell_talk(call: RtcCommandRoute, target: tuple[str, int]) -> Talkback:
+    """A full-duplex descriptor with the 1700 forms, both on ``call``."""
+    return Talkback(
+        offered=True,
+        route=TalkbackRoute.WEBRTC,
+        connect=ConnectType.SINGLE,
+        skip_command=False,
+        duplex=TalkbackDuplex.FULL,
+        codec=TalkbackCodec.AAC_LC,
+        start=start_recipe(StartForm.DOORBELL),
+        stop=stop_recipe(StopForm.DOORBELL),
+        format=RTC_FORMAT,
+        target=target,
+        start_call=call,
+        stop_call=call,
+    )
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+async def test_a_talk_with_both_commands_on_the_live_call(*, sealed: bool) -> None:
+    """The 1700 start and stop beside the audio on one call, without a data call; the device
+    end reads the commands and the audio under the call's own key."""
+    device = FakeLiveDevice(VideoCodec.H264, sealed=sealed)
+    talk = _doorbell_talk(RtcCommandRoute.LIVE_CALL, (SYNTHETIC.station_sn, 3))
+    try:
+        async with asyncio.timeout(10):
+            stream, _, _ = await live(device, station_sn=SYNTHETIC.station_sn, sealed=sealed)
+            await anext(stream)
+            async with stream.async_talkback(talk) as speaker:
+                await speaker.send(b"unit")
+                while not device.heard:
+                    await asyncio.sleep(0.01)
+            on_data = dataclasses.replace(talk, start_call=RtcCommandRoute.DATA_CALL)
+            with pytest.raises(UnsupportedError, match="no data call"):
+                async with stream.async_talkback(on_data):
+                    pytest.fail("talkback opened")
+            await stream.aclose()
+    finally:
+        await device.close()
+    live_call = RtcCommandRoute.LIVE_CALL
+    assert device.talks == [(live_call, 1001, 3), (live_call, 1002, 3)]
+    assert device.heard[0].frame[7:] == b"unit"
+    assert device.refused == []
+
+
+async def test_the_devices_reports_on_the_clients_audio_reach_the_talks_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    device = FakeLiveDevice(VideoCodec.H264)
+    talk = _doorbell_talk(RtcCommandRoute.LIVE_CALL, (SYNTHETIC.station_sn, 3))
+    caplog.set_level(logging.INFO, logger="eufy_home_security.rtc.talkback")
+    try:
+        async with asyncio.timeout(10):
+            stream, _, _ = await live(device, station_sn=SYNTHETIC.station_sn)
+            await anext(stream)
+            async with stream.async_talkback(talk) as speaker:
+                await speaker.send(b"unit")
+                assert device._live is not None
+                assert device._live.client is not None
+                ssrc = device._live.client.audio_ssrc
+                while not device.heard:
+                    await asyncio.sleep(0.01)
+                block = struct.pack("!IIIIII", ssrc, 0, device.heard[-1].sequence, 0, 0, 0)
+                await device._live.ice.send(struct.pack("!BBHI", 0x81, 201, 7, 1) + block)
+                for _ in range(3):  # the frames sent after the report
+                    await anext(stream)
+            await stream.aclose()
+    finally:
+        await device.close()
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert "1 audio packets sent" in line
+    assert line.endswith("the device reported receiving the client's audio")
+
+
+async def test_a_view_that_fails_during_a_talk_ends_the_speaker_without_a_stop() -> None:
+    device = FakeLiveDevice(VideoCodec.H264)
+    talk = _doorbell_talk(RtcCommandRoute.LIVE_CALL, (SYNTHETIC.station_sn, 3))
+    skip = False
+    try:
+        async with asyncio.timeout(10):
+            stream, _, _ = await live(
+                device, station_sn=SYNTHETIC.station_sn, skip_stop=lambda: skip
+            )
+            await anext(stream)
+            async with stream.async_talkback(talk) as speaker:
+                skip = True
+                await stream.aclose()
+                assert not speaker.active
+    finally:
+        await device.close()
+    assert [command for _, command, _ in device.talks] == [1001]

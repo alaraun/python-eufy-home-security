@@ -110,7 +110,7 @@ from ..rtc.data_channel import (
 from ..rtc.media import TurnServer
 from ..rtc.sdp import SdpInfo
 from ..rtc.session import c_text
-from .station import FakeStation
+from .station import _TALKBACK_STOPS, FakeStation
 from .synthetic import SYNTHETIC
 
 #: The synthetic P2P license of the fake station.
@@ -1072,6 +1072,10 @@ class FakeRtcStation(FakeRtcServer):
             self.station._on_ecb(frame.type, frame.subheader, plain)
         else:
             self.station._on_session_frame(frame.type, frame.subheader, plain)
+        talk = self.station._talkback_command(frame.type, plain)
+        if self.live_device is not None and talk is not None:
+            starts = talk not in _TALKBACK_STOPS
+            self.live_device.talking = starts and self.station.talkback_start_code == 0
 
     async def _answer_live(self, frame: bytes) -> None:
         self.device_channels[-1].send_nowait(frame, msg_type=DataMsgType.COMMAND)

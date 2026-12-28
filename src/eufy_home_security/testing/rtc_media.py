@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..devices.rtc_routes import RtcCommandRoute
@@ -52,6 +53,9 @@ START_SINGLE: Final = 1000
 """The 1700 live open's sub-command (its ``commandType``)."""
 STOP_LIVE: Final = 1004
 """The live stop's command id (a bare frame type, or a 1350's ``cmd``)."""
+START_TALK: Final = 1001
+STOP_TALK: Final = 1002
+"""The 1700 talkback start and stop (their ``commandType``)."""
 STREAM_HEARTBEAT: Final = bytes.fromhex("80ac0000" + "00" * 8) + b"\x02" * 8
 """The stream heartbeat a HomeBase 3 sends on a live call: plain RTP of payload type 44
 with the marker bit, sequence number, timestamp and SSRC 0, eight 0x02 bytes."""
@@ -351,6 +355,16 @@ class _DeviceCall:
     answer: Callable[[bytes], Awaitable[object]]
 
 
+@dataclass(frozen=True, slots=True)
+class HeardAudio:
+    """One audio packet of the client as the device opened it."""
+
+    sequence: int
+    timestamp: int
+    marker: bool
+    frame: bytes
+
+
 @dataclass(eq=False)
 class FakeLiveDevice:
     """The device end of a live call, and of the station's data call: answers the live
@@ -379,6 +393,12 @@ class FakeLiveDevice:
     answered with 0 (nothing with ``answer_stop`` False); the next open streams again.
     Answers are clear XZYH frames of the command's type, on the call the command came on:
     ``int32le`` code and 128 zero bytes.
+
+    A talkback start (1005 with the header channel as u32, or 1700 with ``commandType`` 1001
+    and no data) is answered with ``talk_code`` (nothing with ``answer_talk`` False), its stop
+    (1006, 1002) with 0; both are recorded in :attr:`talks`. The client's audio in between is
+    read as the bytes on the wire say and kept in :attr:`heard`; audio outside a talk, or not
+    in the eufy app's form, is recorded in :attr:`refused`.
     """
 
     codec: VideoCodec = VideoCodec.H264
@@ -430,6 +450,14 @@ class FakeLiveDevice:
     keyframe_requests: list[tuple[int, int]] = field(default_factory=list)
     """Every picture loss indication: (sender SSRC, media SSRC). One for the video's SSRC
     makes the next frame a keyframe."""
+    talk_code: int = 0
+    answer_talk: bool = True
+    talks: list[tuple[RtcCommandRoute, int, int]] = field(default_factory=list)
+    """The talkback commands that came on the live call or a data call of its own: (that call,
+    1005/1006 or 1001/1002, channel). One on a station's data link is in
+    :attr:`~.station.FakeStation.talkback_commands`."""
+    heard: list[HeardAudio] = field(default_factory=list)
+    """The client's audio packets, opened."""
     data_calls: int = 0
     """Data calls attached."""
     heartbeat_every: float | None = 2.0
@@ -449,6 +477,8 @@ class FakeLiveDevice:
         """The channel the frames of the newest open end with."""
         self._trailer_asked = True
         self._keyframe_asked = False
+        self.talking = False
+        """Whether the speaker is open: audio is taken."""
 
     def _key_of(self, call: _DeviceCall) -> bytes:
         named = MEDIA_KEY if call.client is None else call.client.content_key.encode()
@@ -473,7 +503,7 @@ class FakeLiveDevice:
         channel = RtcpChannel(send_frame, heartbeat_interval=0)
         self._channels.append(channel)
         self._live = _DeviceCall(RtcCommandRoute.LIVE_CALL, client, ice, channel.send_data)
-        self._spawn(self._read(ice, channel))
+        self._spawn(self._read(ice, channel, self._live))
         self._spawn(self._commands(channel, self._live))
         if self.heartbeat_interval > 0:
             self._spawn(self._heartbeats(ice))
@@ -534,11 +564,56 @@ class FakeLiveDevice:
                 self.keyframe_requests.append((sender, media))
                 self._keyframe_asked |= media == VIDEO_SSRC
 
-    async def _read(self, ice: Any, channel: RtcpChannel) -> None:
+    def _hear(self, datagram: bytes, call: _DeviceCall) -> None:
+        """Take an audio packet of the client: a 12-byte RTP header (no extension, no CSRC),
+        payload type 111, on its audio SSRC, then one ADTS frame sealed whole."""
+        first, kind, sequence, timestamp, ssrc = struct.unpack_from("!BBHII", datagram)
+        want = None if call.client is None else call.client.audio_ssrc
+        if first != 0x80 or kind & 0x7F != PayloadType.AUDIO or ssrc != (want or ssrc):
+            self.refused.append(f"a packet {datagram[:12].hex()} is not the client's audio")
+            return
+        if not self.talking:
+            self.refused.append("audio outside a talk")
+            return
+        aead = AESGCM(media_key(self._key_of(call)))
+        try:
+            frame = aead.decrypt(self._iv_of(call), datagram[12:], None)
+        except InvalidTag:
+            self.refused.append("audio not sealed under the call's key")
+            return
+        self.heard.append(HeardAudio(sequence, timestamp, bool(kind & 0x80), frame))
+
+    def _take_talk(self, frame: Frame, plain: bytes, call: _DeviceCall) -> bool:
+        """Take a talkback command; False for another one."""
+        channel = frame.subheader[2]
+        if frame.type in (FrameType.START_TALKBACK, FrameType.STOP_TALKBACK):
+            command = int(frame.type)
+            if plain != struct.pack("<I", channel):
+                self.refused.append(f"talkback {command} body {plain.hex()}, header {channel}")
+                return True
+        elif frame.type == FrameType.DOORBELL_PAYLOAD:
+            command = (decode_json_payload(plain) or {}).get("commandType", 0)
+            if command not in (START_TALK, STOP_TALK):
+                return False
+        else:
+            return False
+        if frame.subheader[4] != 0:
+            self.refused.append(f"talkback {command} header byte 0x0e {frame.subheader[4]}")
+            return True
+        self.talks.append((call.route, command, channel))
+        starts = command in (FrameType.START_TALKBACK, START_TALK)
+        code = self.talk_code if starts else 0
+        self.talking = starts and self.answer_talk and code == 0
+        if self.answer_talk:
+            self._answer(frame.type, channel, code, call)
+        return True
+
+    async def _read(self, ice: Any, channel: RtcpChannel, call: _DeviceCall) -> None:
         with contextlib.suppress(CommunicationError):
             while True:
                 datagram = await ice.recv()
                 if not is_rtcp(datagram):
+                    self._hear(datagram, call)
                     continue
                 try:
                     app = RtcpApp.parse(datagram)
@@ -588,6 +663,8 @@ class FakeLiveDevice:
 
     def _act(self, frame: Frame, plain: bytes, call: _DeviceCall) -> None:
         route = call.route
+        if self._take_talk(frame, plain, call):
+            return
         channel = frame.subheader[2]
         if frame.type == FrameType.CMD_TRANSFER:
             obj = decode_json_payload(plain) or {}

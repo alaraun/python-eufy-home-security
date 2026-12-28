@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from eufy_home_security.p2p.media import MediaFrame, MediaKind, VideoCodec
+from eufy_home_security.p2p.media import LiveAudio, MediaFrame, MediaKind, VideoCodec
 from eufy_home_security.rtc.frame_crypto import TRAILER_LEN, MediaCipher
 from eufy_home_security.rtc.live_media import (
     MAX_GROUPS,
@@ -658,6 +658,18 @@ def test_audio_is_counted_by_its_framing(frame: bytes, adts: int, key: bytes | N
     tx, rx = FakeRtcMediaSender(VideoCodec.H264, key=key), receiver(key=key)
     assert rx.feed(tx.audio_packet(frame, 0)) == []
     assert (rx.stats.audio, rx.stats.audio_failed, rx.stats.audio_adts) == (1, 0, adts)
+
+
+def test_the_live_audio_is_what_the_latest_opened_payload_shows() -> None:
+    tx, rx = FakeRtcMediaSender(VideoCodec.H264), receiver()
+    other_key = FakeRtcMediaSender(VideoCodec.H264, key=b"0123456789abcdef")
+    lc, eld = b"\xff\xf1" + bytes(40), b"\x8c\x01" + bytes(40)
+    seen: list[LiveAudio | None] = [rx.live_audio]
+    for sender, payload in ((tx, lc), (tx, b"\xff"), (other_key, eld), (tx, eld), (tx, lc)):
+        rx.feed(sender.audio_packet(payload, 0))
+        seen.append(rx.live_audio)
+    lc_, eld_ = LiveAudio.AAC_LC, LiveAudio.AAC_ELD
+    assert seen == [None, lc_, lc_, lc_, eld_, lc_]
 
 
 def test_audio_that_does_not_open_is_counted_and_logged_once(

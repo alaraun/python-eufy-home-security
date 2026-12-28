@@ -33,7 +33,7 @@ import logging
 import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, cast
 
 from .._logging import redact_serial
 from ..devices.live_open import RTC_PLAYER_OPENS, LiveOpen, LiveStop, rtc_player_open
@@ -70,6 +70,7 @@ from .live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from .media_call import MediaCall, open_media_call
 from .media_command import MediaCommands
 from .sdp import CONTENT_IV_LEN, CONTENT_KEY_LEN
+from .talkback import CommandSender, RtcAudioSender, RtcTalkback, Speakers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -192,15 +193,6 @@ def rtc_stop_command(
     return LiveCommand(recipe.cmd, body, route_of(recipe))
 
 
-class CommandSender(Protocol):
-    """A call's command route (:class:`~.media_command.MediaCommands`,
-    :class:`~.data_call.DataCall`)."""
-
-    async def request(
-        self, frame_type: int, plaintext: bytes, *, channel: int, timeout: float, flag: int = 0
-    ) -> None: ...
-
-
 async def start_live(
     call: MediaCall,
     *,
@@ -218,6 +210,9 @@ async def start_live(
     number: Callable[[LiveCommand], LiveCommand] | None = None,
     sealed: bool = True,
     on_stream: Callable[[RtcLiveStream], None] | None = None,
+    station_sn: str = "",
+    talk_data_call: Callable[[], Awaitable[CommandSender]] | None = None,
+    speakers: Speakers | None = None,
 ) -> RtcLiveStream:
     """Open the live view on an answered, connected ``call``: send ``open_command`` on
     the call it names (:attr:`LiveCommand.route`: the call's command route, or the data
@@ -236,7 +231,13 @@ async def start_live(
     (:func:`~..devices.rtc_routes.seals_commands`). The frames' trailers are checked against
     ``channel``, or the open's own :attr:`LiveCommand.trailer_channel`. ``on_stream`` gets
     the stream before the open goes out (a failed open, or an ``on_stream`` that raises,
-    closes it). Raises what the route's ``request`` raises for the open (and ``data_call``
+    closes it). The stream offers the camera's speaker (:class:`~.talkback.RtcTalkback`) to
+    the descriptor of ``station_sn`` and ``channel``; ``talk_data_call`` returns the data
+    call for a talk whose commands ride it (its stop goes on the one ``data_call_up`` returns,
+    when there is one). ``speakers`` is shared by the live views of the station: one talk per
+    camera at a time. A talk under way ends before the live stop goes out, and at once when
+    the connection is lost.
+    Raises what the route's ``request`` raises for the open (and ``data_call``
     for its call), :class:`~..exceptions.UnsupportedError` for an open on the data call
     without ``data_call`` or a stop there without ``data_call_up``, and
     :class:`~..exceptions.ProtocolError` for a media key the command route cannot take;
@@ -301,19 +302,38 @@ async def start_live(
     async def stop() -> None:
         try:
             if opened and not (skip_stop is not None and skip_stop()):
+                await talk.end()
                 await send_stop()
+            else:
+                talk.abandon()
         finally:
             await commands.close()
             if on_closed is not None:
                 on_closed()
 
+    def on_rtcp(packet: bytes) -> None:
+        commands.feed(packet)
+        if stream.talk is not None:
+            stream.talk.rtcp(packet)
+
     named = open_command.trailer_channel
     stream = call.stream(
         trailer_channel=channel if named is None else named,
         stop=stop,
-        on_rtcp=commands.feed,
+        on_rtcp=on_rtcp,
         first_frame_timeout=first_frame_timeout,
     )
+    stream.talk = talk = RtcTalkback(
+        stream,
+        RtcAudioSender(call.ice.send, ssrc=call.offer.audio_ssrc, cipher=call.cipher),
+        target=(station_sn, channel),
+        commands=commands,
+        data_call=talk_data_call,
+        data_call_up=data_call_up,
+        speakers=speakers,
+        log_name=call.log_name,
+    )
+    stream.on_connection_end(talk.connection_lost)
     try:
         if on_stream is not None:
             on_stream(stream)
@@ -355,6 +375,9 @@ class RtcLiveOpener:
     (its failure, a 480 included, fails the open as the live call's would), the streams
     holding it share it, and it is hung up when the last of them closed, with the client,
     or at :meth:`close`. A stop whose data call is not up at the close is not sent.
+    A stream holds it too from its first talk whose start or stop rides it; the talk waits
+    :data:`~.talkback.TALK_DATA_CALL_TIMEOUT` for a new one, and a 480 to that CALL ends the
+    streams on the client, the talk's own included, as one to a live open does.
     """
 
     def __init__(
@@ -397,7 +420,10 @@ class RtcLiveOpener:
         """The station's data call, on the client it was placed on."""
         self._data_lock = asyncio.Lock()
         self._data_users = 0
-        """Open streams (and opens under way) whose open or stop rides the data call."""
+        """Open streams (and opens under way) whose open or stop rides the data call, or
+        whose talk used it."""
+        self._speakers: Speakers = {}
+        """The cameras talked to, over all live views."""
         self._closing: set[asyncio.Task[None]] = set()
         self._opening: set[asyncio.Task[RtcLiveStream]] = set()
         self._closed = False
@@ -522,6 +548,13 @@ class RtcLiveOpener:
                 released = True
                 self._release(client)
 
+        async def talk_data_call() -> CommandSender:
+            nonlocal holds_data
+            if not holds_data:  # from the view's first talk until the view closes
+                holds_data = True
+                self._data_users += 1
+            return await self._talk_data_call(client, sealed)
+
         try:
             command = open_command(self.next_msg_id())
             if RtcCommandRoute.DATA_CALL in (command.route, stop_command.route):
@@ -554,18 +587,15 @@ class RtcLiveOpener:
                 number=lambda command: self._number(command, client),
                 sealed=sealed,
                 on_stream=lambda stream: self._note_call(channel, stream),
+                station_sn=self._config.station_sn,
+                talk_data_call=talk_data_call,
+                speakers=self._speakers,
             )
         except BaseException as exc:
             # Before the release, which lets go of a client no other open uses.
             again = answer_by is None and self._client_changed(client, exc)
             try:
-                if (
-                    isinstance(exc, CallRefusedError)
-                    and exc.code == ResponseCode.UNAVAILABLE
-                    and client is self._client
-                ):
-                    self._relogin = True
-                    await self._hang_up(client)
+                await self._end_on_480(client, exc)
             finally:
                 release()
             if not again:
@@ -645,6 +675,27 @@ class RtcLiveOpener:
                 raise CommunicationError("the RTC live opener closed while the data call opened")
             self._data = data
             return data
+
+    async def _talk_data_call(self, client: SignalingClient, sealed: bool) -> DataCall:
+        """:meth:`_data_call` for a talk, which bounds the wait
+        (:data:`~.talkback.TALK_DATA_CALL_TIMEOUT`); a 480 to it counts as one to a live
+        open's."""
+        try:
+            return await self._data_call(client, sealed, lambda: ANSWER_TIMEOUT)
+        except CallRefusedError as exc:
+            await self._end_on_480(client, exc)
+            raise
+
+    async def _end_on_480(self, client: SignalingClient, exc: BaseException) -> None:
+        """When ``exc`` is a 480 to a CALL on the opener's ``client``: mark the client to log in
+        again and end its open streams."""
+        if (
+            isinstance(exc, CallRefusedError)
+            and exc.code == ResponseCode.UNAVAILABLE
+            and client is self._client
+        ):
+            self._relogin = True
+            await self._hang_up(client)
 
     def _data_up(self, client: SignalingClient) -> DataCall | None:
         """The station's data call when it is up on ``client``, else None."""

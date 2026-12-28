@@ -17,17 +17,19 @@ For every cached product whose thing description declares
 - ``start`` and ``stop``: per connect type, the library form whose recipe equals the
   handler's for the start and stop actions, run offline (``scripts/thing_models.py``
   harness, Node) standalone and behind each station kind of ``PARENT_CONNECT_TYPES``
-  under two firmware versions; None where the handler sends nothing. A recipe's
+  under two firmware versions, each without and with the station's firmware
+  (:data:`STATION_FIRMWARES`); None where the handler sends nothing. A recipe's
   ``webRtc`` flag is left out of the comparison: the app takes the route from the device
   (:mod:`eufy_home_security.devices.webrtc`), not from the recipe.
 
 The generator stops on anything it has no rule for: a condition type
 :data:`~eufy_home_security.devices.talkback.CONDITION_TYPES` lacks, an associated or
-unparsable condition, a request no form reproduces, forms that differ between firmware
-versions, a product without the stop action, a stop action with available conditions, a
-default that is not text, and an ``sdk_model_config`` with conditions, variants or a default
-that is no JSON object. Runs on a maintainer host only; nothing at runtime executes vendor
-code.
+unparsable condition, a request marked for a WebRTC live call (``rtcSendRoute``:
+:func:`~eufy_home_security.devices.talkback.talk_call` counts every one as unmarked), a
+request no form reproduces, forms that differ between firmware versions, a product without
+the stop action, a stop action with available conditions, a default that is not text, and an
+``sdk_model_config`` with conditions, variants or a default that is no JSON object. Runs on a
+maintainer host only; nothing at runtime executes vendor code.
 
     gen_talkback.py [--cache DIR] [--out FILE] [--check]
 """
@@ -39,6 +41,7 @@ import importlib.util
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from itertools import product as product_of
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -66,6 +69,10 @@ APP_VERSION = json.loads(
 )["app_version"]
 #: The route flag the app does not read from a recipe (see the module docstring).
 ROUTE_FLAG = "webRtc"
+#: The handler's mark for the WebRTC call of a request; the table has no column for one.
+CALL_MARK = "rtcSendRoute"
+#: The station firmwares a handler is run under (None: not named), as its marks may depend on it.
+STATION_FIRMWARES = (None, "9.9.9.9")
 MODEL_CONFIG = "sdk_model_config"
 
 type Conditions = list[list[list[str]]]
@@ -176,6 +183,12 @@ def skip_command(code: str, props: Sequence[Mapping[str, Any]]) -> bool:
     return skip
 
 
+def check_unmarked(code: str, identifier: str, recipe: Mapping[str, Any]) -> None:
+    """Stop on a ``recipe`` marked for the WebRTC live call."""
+    if recipe.get(CALL_MARK):
+        raise GenerationError(f"{code} {identifier}: {CALL_MARK} {recipe[CALL_MARK]!r}")
+
+
 def comparable(recipe: Mapping[str, Any]) -> dict[str, Any]:
     """``recipe`` without the keys the library does not send or wait for."""
     return {k: v for k, v in recipe.items() if k not in HANDLER_UNUSED_KEYS and k != ROUTE_FLAG}
@@ -218,15 +231,23 @@ def forms(tm: ModuleType, cache: Path, code: str) -> tuple[dict[str, Any], dict[
     for kind, parent in QR.contexts().items():
         for version in QR.VERSIONS:
             device = QR._device(serial, parent, version)
-            for identifier in (START_ACTION, STOP_ACTION):
+            for identifier, firmware in product_of((START_ACTION, STOP_ACTION), STATION_FIRMWARES):
                 keys.append((kind, identifier))
-                requests.append(
-                    {"kind": "action", "identifier": identifier, "payload": None, "device": device}
-                )
+                request = {
+                    "kind": "action",
+                    "identifier": identifier,
+                    "payload": None,
+                    "device": device,
+                }
+                if firmware is not None:
+                    station = {"firmware_main_version": firmware}
+                    request["extra_value"] = {"parentExtraData": station}
+                requests.append(request)
     replies = tm.run_driver(tm.handler_file(cache, code), requests)
     found: dict[tuple[ConnectType, str], list[Any]] = {}
     for (kind, identifier), reply in zip(keys, replies, strict=True):
         recipe = QR._recipe(tm, identifier, reply)
+        check_unmarked(code, identifier, recipe)
         classify = classify_start if identifier == START_ACTION else classify_stop
         found.setdefault((kind, identifier), []).append(classify(code, recipe))
     start, stop = {}, {}

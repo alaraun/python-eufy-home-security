@@ -12,7 +12,9 @@ than :data:`MIN_SEALED_KEYFRAME`. An audio payload is encrypted whole, with no c
 A device asked for it (:attr:`~.sdp.SdpInfo.frame_trailer`) ends every video frame and every audio
 payload, encrypted or clear, with a trailer behind the tag: a time and the channel of the live
 view, or the channel alone (:func:`strip_trailer`). It comes off before a keyframe or an audio
-payload is opened. Declared (eufy app); see docs/protocol/rtc-signaling.md § Media plane.
+payload is opened. The audio a client sends (:mod:`.talkback`) is encrypted the same way, under the
+same key and IV, and carries no trailer. Declared (eufy app); see docs/protocol/rtc-signaling.md
+§ Media plane.
 """
 
 from __future__ import annotations
@@ -141,6 +143,11 @@ class MediaCipher:
             return self._open(payload)
         except InvalidTag as err:
             raise ProtocolError("RTC audio failed authentication") from err
+
+    def seal_audio(self, payload: bytes) -> bytes:
+        """The client's own audio ``payload`` sealed whole, its tag behind it (what
+        :meth:`audio` opens)."""
+        return self._aead.encrypt(self._iv, payload, None)
 
     def keyframe(self, codec: VideoCodec, unit: bytes) -> bytes:
         """The Annex-B keyframe ``unit`` opened from its first IDR slice on (H.265 type 19,

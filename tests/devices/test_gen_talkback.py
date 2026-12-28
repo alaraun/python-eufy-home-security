@@ -80,6 +80,16 @@ def test_an_unknown_stop_stops() -> None:
         gen.classify_stop("T0000", {"cmd": 1700, "subCmd": 1001})
 
 
+@pytest.mark.parametrize("mark", [None, 0])
+def test_an_unmarked_request_passes(mark: int | None) -> None:
+    gen.check_unmarked("T0000", "start_intercom", {"cmd": 1005, "rtcSendRoute": mark})
+
+
+def test_a_request_marked_for_the_live_call_stops() -> None:
+    with pytest.raises(gen.GenerationError, match="T0000 stop_intercom: rtcSendRoute 1"):
+        gen.check_unmarked("T0000", "stop_intercom", {"cmd": 1006, "rtcSendRoute": 1})
+
+
 def test_firmware_versions_that_disagree_stop() -> None:
     assert gen.one("T0000", "x", [StartForm.TALKBACK, StartForm.TALKBACK]) is StartForm.TALKBACK
     with pytest.raises(gen.GenerationError, match="disagree"):

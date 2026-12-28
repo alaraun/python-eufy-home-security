@@ -4258,8 +4258,8 @@ empty (an entry without a usable id) reads as no responses, with one warning in 
 
 The library describes talkback per device from the eufy app's own data
 ([media.md § Talkback](../protocol/media.md#talkback-declared-eufy-app)). It sends
-AAC-LC on an existing P2P live view, in full duplex (a talk toggle) or half duplex
-(push-to-talk, a hold-to-talk button).
+AAC-LC on an existing live view, P2P or WebRTC, in full duplex (a talk toggle) or half
+duplex (push-to-talk, a hold-to-talk button).
 
 ```python
 talk = station.talkback(device_sn)  # Talkback | None; no I/O
@@ -4273,25 +4273,32 @@ account's country is unknown and decides it), `route` (`TalkbackRoute.P2P` or `W
 the live view), `connect` (the station kind it is reached through), `skip_command`,
 `duplex` (`TalkbackDuplex.FULL` or `HALF`), `codec` (`TalkbackCodec`, the declared value,
 which the app reads in half duplex only: 2 forces PCM), the `start` and `stop` recipes the
-device's handler sends there (None where the app sends none), `format`, the audio the
-library sends over P2P, and `target`, the station serial and channel of the camera it
-talks to (None where the cloud reports no channel for the device). `format` is
+device's handler sends there (None where the app sends none), `start_call` and `stop_call`
+(the WebRTC call each rides, None over P2P), `format`, the audio the library sends, and
+`target`, the station serial and channel of the camera it talks to (None where the cloud
+reports no channel for the device). `format` is
 `P2P_FORMAT` in full duplex (AAC-LC, 16 kHz mono, 1024 samples a frame, 32 kbit/s,
 frames up to 640 bytes), `P2P_HALF_FORMAT` in half duplex where the declared codec is
-AAC-LC (the same encoder, frames of 10 bytes or less not sent), else None. In full duplex
-the app encodes as the live stream's audio: AAC-LC (live audio codec 0) in this format,
-AAC-ELD (7) as AAC-ELD, any other codec not at all; every frame carries audio type 0.
+AAC-LC (the same encoder, frames of 10 bytes or less not sent), `RTC_FORMAT` over WebRTC in
+either mode (the same encoder, frames up to 775 bytes), else None. Test
+`supported_p2p_format` or `supported_rtc_format` for the route in use, or `supported_format`
+for either. In full duplex over P2P the app encodes as the live stream's audio: AAC-LC (live
+audio codec 0) in this format, AAC-ELD (7) as AAC-ELD, any other codec not at all; every
+frame carries audio type 0.
 `push_to_talk` is True in half duplex, and `talk_limit` is then
 `HALF_DUPLEX_TALK_LIMIT` (60 s), else None. These types import from
 `eufy_home_security`.
 
-`talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P, in
-full duplex, or in half duplex with a declared AAC-LC codec, with a start and stop the
-library has (or none, where the app skips them); its `source` names the mode. Else
-`UNKNOWN` with the reason (`source`): not offered or the country unknown, the WebRTC
-route, a start or stop without a library form, an unknown mode, half duplex with
-another codec (the T8420 declares PCM), no channel from the cloud. Nothing of half
-duplex is verified on hardware yet.
+`talkback_support` is `DECLARED` for a device the app offers talkback to, over P2P in
+full duplex or in half duplex with a declared AAC-LC codec, or over WebRTC in either mode
+where the library opens its live call (`rtc=True` and a route `live_support` declares; a
+device on its own included, [which products](../protocol/rtc-signaling.md#talkback-app)),
+with a start and stop the library has (or none, where the app skips them); its `source`
+names the route and the mode. Else `UNKNOWN` with the reason (`source`): not offered or the
+country unknown, a WebRTC route without a live call here, a start or stop without a library
+form, an unknown mode, half duplex over P2P with another codec (the T8420 declares PCM), no
+channel from the cloud. Nothing of half duplex or of WebRTC talkback is verified on hardware
+yet.
 
 `talkback_blockers` names the device settings that keep the eufy app's bottom-menu talk
 button from starting (its hold-to-talk button does not check them):
@@ -4309,20 +4316,35 @@ With a subscriber already watching `broadcast`, poll
 `broadcast.talkback_unready_reason(talk)` until it is None and pass the descriptor from
 `Station.talkback` for that camera: a descriptor whose `target` is not the live stream's
 station serial and channel is refused. The reason is the message `async_talkback` would
-raise: no subscribed live view or none receiving pictures yet; in full duplex, live
-audio that is not AAC-LC; in half duplex, live audio that is AAC-ELD (half duplex needs
-no live audio otherwise). `broadcast.talkback_ready` stays the full-duplex check (live
-AAC-LC), and `broadcast.live_audio` (`LiveAudio.AAC_LC`, `AAC_ELD`, `OTHER`, or None
-before any audio and on a WebRTC live view) says what the live view carries, so a camera
+raise: no subscribed live view or none receiving pictures yet; in full duplex over P2P, live
+audio that is not AAC-LC; in half duplex, and over WebRTC in either mode, live audio that is
+AAC-ELD (no live audio is needed otherwise). `broadcast.talkback_ready` stays the
+full-duplex check (over P2P live AAC-LC), and `broadcast.live_audio` (`LiveAudio.AAC_LC`,
+`AAC_ELD`, `OTHER`, or None before any audio) says what the live view carries, so a camera
 with its microphone off or AAC-ELD audio can be told apart before a press.
 `MediaStream.talkback_unready_reason(talk)`, `MediaStream.live_audio`,
 `MediaStream.talkback_ready` and `MediaStream.async_talkback(talk)` offer the same for the
-raw P2P stream. The broadcast checks what its stream offers (those members, the
-`TalkbackStream` protocol, exported from the package root), not its type: a stream
-wrapped by `open_stream` keeps talkback when the wrapper forwards them, and one that
-forwards only `talkback_ready` and `async_talkback` keeps full duplex only. A WebRTC live
-stream offers no speaker. The context leases one speaker on that stream's station
-session.
+raw P2P stream, and `RtcLiveStream` has the same members. The broadcast checks what its
+stream offers (those members, the `TalkbackStream` protocol, exported from the package
+root), not its type: a stream wrapped by `open_stream` keeps talkback when the wrapper
+forwards them, and one that forwards only `talkback_ready` and `async_talkback` keeps full
+duplex only. The context leases one speaker: per station session over P2P, per camera over
+all its live views over WebRTC (its type is `RtcTalkbackSpeaker`, with the members of
+`TalkbackSpeaker`).
+
+Over WebRTC a camera that sends AAC-ELD cannot be talked to while its microphone is on,
+although `talkback_support` says `DECLARED`: the codec is known only once live audio
+arrives (a T8215 probably sends AAC-ELD). A live view opened with the microphone off
+should take a talk (not verified); one that already received AAC-ELD has to be opened
+again after the microphone went off. So show `talkback_unready_reason` instead of a talk
+button that fails, and do not require the microphone for WebRTC talkback as full duplex
+over P2P does.
+
+Entering the context can take a while on the first talk of a WebRTC live view behind a
+HomeBase 3 or HomeBase Mini: the station's data call is placed then (usually seconds, at
+most 20 s), before the 4 s for the camera's answer. Later talks on the view use the same
+call. Show a "connecting" state until the context is entered and let a release cancel
+it.
 
 ```python
 async with broadcast.async_talkback(talk) as speaker:
@@ -4350,16 +4372,33 @@ gap between presses.
 - `UnsupportedError` means the live view is not ready for this descriptor (the reason
   above), the stream ended or the talk limit was reached before a send, or the
   descriptor cannot be used on that camera.
-- `DeviceBusyError` means the station session already leases its speaker.
+- `DeviceBusyError` means a talk is under way already: over P2P on the station session, over
+  WebRTC to the same camera on this or another live view. Nothing was sent; try again once
+  that talk has ended. Two P2P live views of one camera are not kept apart: each has a
+  session and a speaker of its own.
 - `TalkbackBusyError` (a `CommandRejectedError`, code -114) means the camera refused the
   start because another client is talking to it; try again later.
 - `CommandRejectedError` means the station refused the start or stop command.
-- `DeviceTimeoutError` means the station did not confirm a talkback command in time.
+- `DeviceTimeoutError` means the station did not confirm a talkback command in time, or over
+  WebRTC did not take the data call within 20 s. Over WebRTC new presses can fail the same
+  way until 20 s after the last one the station left unanswered; pressing again meanwhile
+  does not make it longer. On a T8223 or T8224 on its own (firmware from 3.3.7.6 or 3.4.7.6)
+  a press within 10 s of opening the view can fail so too, when the device did not answer
+  the open: press again.
+- `CallRefusedError` with code 480 (WebRTC) means the station refused the data call: every
+  live view on that login ends, this one included; open the view again.
+- `CommunicationError` when the context exits (WebRTC) means the connection for the stop was
+  gone or ended before its answer, so the camera may not have got it. The live view goes on
+  when only the data call was lost; closing it ends the live call.
 - `ValueError` means the caller passed an empty access unit to `send`.
 
 The revised sender still awaits hardware verification. The
 [hardware report](../reference/hardware-verification.md#reported-by-users) describes
-the earlier full-duplex prototype; half duplex is declared from the eufy app only.
+the earlier full-duplex prototype; half duplex and WebRTC talkback are declared from the
+eufy app only. Over WebRTC no error tells that the camera played nothing: the start was
+answered and the packets left. The log line at the end of a talk says whether the camera had
+reported receiving packets of that talk; a camera may never report, and a short talk can end
+before its first report.
 
 ### Arming groups
 

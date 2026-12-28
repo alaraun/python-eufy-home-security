@@ -214,11 +214,14 @@ def test_the_talkback_types_are_exported_from_the_root() -> None:
     from eufy_home_security import exceptions  # noqa: PLC0415
     from eufy_home_security.devices import talkback  # noqa: PLC0415
     from eufy_home_security.p2p import media  # noqa: PLC0415
+    from eufy_home_security.rtc import talkback as rtc_talkback  # noqa: PLC0415
 
     for module, name in (
         (talkback, "HALF_DUPLEX_TALK_LIMIT"),
         (talkback, "P2P_FORMAT"),
         (talkback, "P2P_HALF_FORMAT"),
+        (talkback, "RTC_FORMAT"),
+        (rtc_talkback, "RtcTalkbackSpeaker"),
         (talkback, "Talkback"),
         (talkback, "TalkbackBlocker"),
         (talkback, "TalkbackCodec"),

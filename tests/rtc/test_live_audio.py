@@ -10,10 +10,10 @@ import pytest
 
 from eufy_home_security.p2p.broadcast import StreamBroadcast
 from eufy_home_security.p2p.encoder import SILENT_AAC_FRAME
-from eufy_home_security.p2p.media import MediaFrame, MediaKind, VideoCodec
+from eufy_home_security.p2p.media import LiveAudio, MediaFrame, MediaKind, VideoCodec
 from eufy_home_security.p2p.mpegts import AUDIO_PID, TS_PACKET_LEN
 from eufy_home_security.rtc.frame_crypto import MediaCipher
-from eufy_home_security.rtc.live_audio import MAX_STEPS, playable_frame
+from eufy_home_security.rtc.live_audio import MAX_STEPS, audio_framing, playable_frame
 from eufy_home_security.rtc.live_call import start_live
 from eufy_home_security.rtc.live_media import RtcMediaReceiver
 from eufy_home_security.rtc.live_stream import RtcLiveStream
@@ -78,6 +78,21 @@ def started(*, key: bytes | None = MEDIA_KEY) -> Call:
 
 
 # ── what is delivered ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("payload", "framing"),
+    [
+        (bytes.fromhex("fff16040017ffc"), LiveAudio.AAC_LC),
+        (b"\xff\xf0" + bytes(5), LiveAudio.AAC_LC),
+        (b"\xff\xef" + bytes(5), LiveAudio.AAC_ELD),
+        (b"\x8c\xf1" + bytes(40), LiveAudio.AAC_ELD),
+        (bytes.fromhex("fff16040017f"), None),
+        (b"", None),
+    ],
+)
+def test_the_framing_of_received_audio(payload: bytes, framing: LiveAudio | None) -> None:
+    assert audio_framing(payload) is framing
 
 
 @pytest.mark.parametrize("key", [MEDIA_KEY, None], ids=["sealed", "clear"])

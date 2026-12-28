@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from ..p2p.media import ADTS_HEADER_LEN, is_aac_lc
+from ..p2p.media import ADTS_HEADER_LEN, LiveAudio, is_aac_lc
 
 AUDIO_CLOCK_HZ: Final = 48_000
 AUDIO_TICKS_PER_MS: Final = AUDIO_CLOCK_HZ // 1000
@@ -61,9 +61,13 @@ def rtp_ticks(earlier: int, later: int) -> int:
     return delta - _TS_MOD if delta >= _TS_HALF else delta
 
 
-def is_adts(payload: bytes) -> bool:
-    """Whether the eufy app takes an opened audio payload as ADTS; any other is AAC-ELD."""
-    return len(payload) >= ADTS_HEADER_LEN and payload[0] == 0xFF and payload[1] >= 0xF0
+def audio_framing(payload: bytes) -> LiveAudio | None:
+    """What an opened audio payload of a live call carries, as the eufy app tells it: AAC-LC
+    behind an ADTS syncword, else AAC-ELD; None for one too short to tell."""
+    if len(payload) < ADTS_HEADER_LEN:
+        return None
+    adts = payload[0] == 0xFF and payload[1] >= 0xF0
+    return LiveAudio.AAC_LC if adts else LiveAudio.AAC_ELD
 
 
 def _format(payload: bytes) -> tuple[int | None, int]:
@@ -133,8 +137,8 @@ __all__ = [
     "MAX_REPORT_KEPT",
     "MAX_STEPS",
     "AudioClock",
+    "audio_framing",
     "format_text",
-    "is_adts",
     "playable_frame",
     "rtp_ticks",
 ]

@@ -132,7 +132,9 @@ from ..devices.talkback import (
     Talkback,
     TalkbackBlocker,
     TalkbackDuplex,
+    TalkbackRoute,
     recipe_ids,
+    talk_call,
     talkback_of,
     talkback_spec,
 )
@@ -3880,7 +3882,8 @@ class Station:
         (:mod:`..devices.talkback`): whether the app offers it (the start action's
         conditions for this device, the account's country among them), the route (WebRTC
         where :meth:`app_uses_webrtc`, else P2P), the handler's start and stop under this
-        station, the speaker mode and codec, the audio format, and ``target``: this
+        station (over WebRTC with the call each rides, by this station's command rule), the
+        speaker mode and codec, the audio format, and ``target``: this
         station's serial and the device's channel, the camera the descriptor may talk to
         (None where the cloud reports no channel). None for a device not paired here or
         whose thing description declares no talkback. Sync, no I/O."""
@@ -3895,6 +3898,12 @@ class Station:
             self._connect_type_of(device_sn),
             over_webrtc=self.app_uses_webrtc(device_sn),
         )
+        if descriptor.route is TalkbackRoute.WEBRTC:
+            calls = [
+                None if r is None else talk_call(r, self.serial, self.device.main_sw_version)
+                for r in (descriptor.start, descriptor.stop)
+            ]
+            descriptor = replace(descriptor, start_call=calls[0], stop_call=calls[1])
         try:
             channel = self.channel_for(device_sn)
         except UnsupportedError:
@@ -3907,9 +3916,10 @@ class Station:
         ``UNKNOWN`` with the reason for a device not paired here, one whose thing
         description declares no talkback, where the eufy app does not offer it to this
         device or the client cannot tell (the account's country unknown), where the app
-        talks to it over WebRTC, where the handler's start or stop has no library form,
-        where the mode is unknown or half duplex declares a codec other than AAC-LC (no
-        audio format described), and where the cloud reports no channel for the device
+        talks to it over WebRTC and the library opens no live call to it (:meth:`live_route`),
+        where the handler's start or stop has no library form,
+        where the mode is unknown or half duplex over P2P declares a codec other than AAC-LC
+        (no audio format described), and where the cloud reports no channel for the device
         (the descriptor names no camera). Otherwise ``DECLARED`` (generated from the eufy
         app's thing descriptions and handlers), in full or half duplex (push-to-talk): not
         verified on hardware. A switched-off speaker or microphone is state, not support:
@@ -3924,7 +3934,8 @@ class Station:
             return Evidence(
                 Support.UNKNOWN, f"the {name} thing description declares no {TALKBACK_ACTION}"
             )
-        if talk.supported_p2p_format is None:
+        on_live_call = self._rtc_route(device_sn) is not None
+        if (talk.supported_rtc_format if on_live_call else talk.supported_p2p_format) is None:
             if talk.offered is not True:
                 unit = self._condition_unit(device_sn)
                 return Evidence(
@@ -3934,7 +3945,7 @@ class Station:
                     f"country {unit.country or 'unknown'})",
                 )
             routed = self._over_webrtc(device_sn, "talks to")
-            if routed is not None:
+            if routed is not None and not on_live_call:
                 return Evidence(Support.UNKNOWN, routed)
             if not talk.skip_command and (talk.start is None or talk.stop is None):
                 return Evidence(
@@ -3942,8 +3953,8 @@ class Station:
                     f"the {name} handler starts or stops talkback {self._where(device_sn)} in a "
                     "way this library does not implement",
                 )
-            # Past the route check only the mode and the half-duplex codec leave the format
-            # unset (talkback_of).
+            # Past the route check only the mode, and over P2P the half-duplex codec, leave
+            # the format unset (talkback_of).
             if talk.duplex is TalkbackDuplex.HALF:
                 audio = (
                     "audio the client cannot tell"
@@ -3970,7 +3981,8 @@ class Station:
         mode = "half duplex (push-to-talk)" if talk.push_to_talk else "full duplex"
         return Evidence(
             Support.DECLARED,
-            f"the eufy app talks to a {name} {self._where(device_sn)} over P2P in {mode} "
+            f"the eufy app talks to a {name} {self._where(device_sn)} over "
+            f"{'WebRTC' if on_live_call else 'P2P'} in {mode} "
             f"{commands} (declared, eufy app; not verified on hardware)",
         )
 

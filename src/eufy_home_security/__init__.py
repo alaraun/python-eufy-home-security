@@ -87,6 +87,7 @@ if TYPE_CHECKING:
         HALF_DUPLEX_TALK_LIMIT,
         P2P_FORMAT,
         P2P_HALF_FORMAT,
+        RTC_FORMAT,
         Talkback,
         TalkbackBlocker,
         TalkbackCodec,
@@ -279,6 +280,7 @@ if TYPE_CHECKING:
     from .p2p.storage_info import DiskInfo, EmmcInfo, MediumState, StorageInfo, StorageMedium
     from .p2p.talkback import TalkbackSpeaker
     from .recordings import DetectionRecording, DetectionRecordingState, RecordingsPage
+    from .rtc.talkback import RtcTalkbackSpeaker
     from .station import (
         ManagedAlarm,
         RemoteStation,
@@ -398,6 +400,7 @@ _EXPORTS: dict[str, str] = {
             "HALF_DUPLEX_TALK_LIMIT",
             "P2P_FORMAT",
             "P2P_HALF_FORMAT",
+            "RTC_FORMAT",
             "Talkback",
             "TalkbackBlocker",
             "TalkbackCodec",
@@ -408,6 +411,7 @@ _EXPORTS: dict[str, str] = {
         "devices.talkback",
     ),
     "TalkbackSpeaker": "p2p.talkback",
+    "RtcTalkbackSpeaker": "rtc.talkback",
     **dict.fromkeys(
         ("MAX_PRESET_SLOTS", "MAX_ZOOM", "MIN_ZOOM", "PanTilt", "PresetPosition", "PtzAction"),
         "devices.recipes",
@@ -676,6 +680,7 @@ __all__ = [
     "OTHER_SECTION",
     "P2P_FORMAT",
     "P2P_HALF_FORMAT",
+    "RTC_FORMAT",
     "SETTING_SECTIONS",
     "SETTLE_STANDALONE",
     "SETTLE_STATION",
@@ -869,6 +874,7 @@ __all__ = [
     "RegionStatus",
     "RemoteStation",
     "ResizePolicy",
+    "RtcTalkbackSpeaker",
     "Schedule",
     "ScheduleSlot",
     "SectionCallback",

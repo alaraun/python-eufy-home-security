@@ -29,16 +29,28 @@ import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from types import TracebackType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from ..exceptions import CommunicationError, DeviceTimeoutError, EufySecurityError, ProtocolError
-from ..p2p.media import MediaFrame, MediaKind
+from ..exceptions import (
+    CommunicationError,
+    DeviceTimeoutError,
+    EufySecurityError,
+    ProtocolError,
+    UnsupportedError,
+)
+from ..p2p.media import LiveAudio, MediaFrame, MediaKind
+from ..p2p.talkback import _OPEN_LIVE_VIEW
 from ._tasks import cancel_and_reap, cancel_and_wait
 from .ice import IceAgent
 from .live_media import ReceiverStats, RtcMediaReceiver
 from .media import is_rtcp
 from .media_feedback import MediaFeedback
+
+if TYPE_CHECKING:
+    from ..devices.talkback import Talkback
+    from .talkback import RtcTalkback, RtcTalkbackSpeaker
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -164,6 +176,8 @@ class RtcLiveStream:
         self._taps: set[KeyframeTap] = set()
         self._shown = asyncio.Event()
         """Set at the first video frame, or when the stream closed or failed."""
+        self.talk: RtcTalkback | None = None
+        """The call's speaker; None on a stream that offers none."""
         self._feedback = feedback
         loop = asyncio.get_running_loop()
         self._pump = loop.create_task(self._read())
@@ -205,6 +219,33 @@ class RtcLiveStream:
         """Video frames dropped while waiting for a keyframe (before the first one, or
         after one that did not open)."""
         return self._receiver.stats.dropped_before_keyframe
+
+    @property
+    def showing(self) -> bool:
+        """Whether the stream is open and received a picture."""
+        return not self._closed and self._last_frame is not None
+
+    @property
+    def live_audio(self) -> LiveAudio | None:
+        """The audio the call carries, as its latest packet shows it; None before one did."""
+        return self._receiver.live_audio
+
+    @property
+    def talkback_ready(self) -> bool:
+        """Whether a talk can start on this live view now."""
+        return self.talk is not None and self.talk.unready_reason() is None
+
+    def talkback_unready_reason(self, talkback: Talkback) -> str | None:
+        """Why talkback with ``talkback`` cannot start on this live view now, or None; the same
+        for either mode (:meth:`~.talkback.RtcTalkback.unready_reason`)."""
+        return _OPEN_LIVE_VIEW if self.talk is None else self.talk.unready_reason()
+
+    def async_talkback(self, talkback: Talkback) -> AbstractAsyncContextManager[RtcTalkbackSpeaker]:
+        """Open the speaker on this live call for one talk
+        (:meth:`~.talkback.RtcTalkback.open`)."""
+        if self.talk is None:
+            raise UnsupportedError(_OPEN_LIVE_VIEW)
+        return self.talk.open(talkback)
 
     async def _read(self) -> None:
         while True:

@@ -156,7 +156,7 @@ async def test_an_empty_call_key_refuses_only_a_sealed_command(sealed: bool) -> 
             if sealed:
                 with pytest.raises(ProtocolError, match="call key is empty"):
                     await call.request(*STOP, channel=3, timeout=2)
-                assert all(not waiting for waiting in call._waiting.values())
+                assert not call._waiting
                 assert usable(call)
             else:
                 await call.request(*STOP, channel=3, timeout=2)
