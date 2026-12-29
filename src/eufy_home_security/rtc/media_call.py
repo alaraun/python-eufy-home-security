@@ -230,6 +230,7 @@ async def open_media_call(
     rng: random.Random | None = None,
     answer_timeout: float = ANSWER_TIMEOUT,
     ice_timeout: float = ICE_TIMEOUT,
+    on_failed: Callable[[], None] | None = None,
 ) -> MediaCall:
     """Place a live call (its CALL names :data:`CALL_CHANNEL`; ``channel``, the camera's, is
     the returned call's :attr:`MediaCall.channel`) through ``failover`` (the
@@ -242,7 +243,8 @@ async def open_media_call(
     :class:`~..exceptions.ProtocolError` for an answer that does not decode or for a key or IV
     the in-frame cipher cannot take (before ICE gathers, :func:`media_cipher`), and
     :class:`~..exceptions.DeviceTimeoutError` when ICE does not connect within ``ice_timeout``;
-    the call is then hung up and ``ice`` closed, as after an :class:`OSError` or a cancel.
+    the call is then hung up and ``ice`` closed, as after an :class:`OSError` or a cancel,
+    ``on_failed`` having run first.
     ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
     """
     info = SdpInfo.generate(
@@ -289,6 +291,8 @@ async def open_media_call(
             raise DeviceTimeoutError("the RTC media call's ICE did not connect in time") from err
         signaling.report_connected(call)
     except (EufySecurityError, OSError, asyncio.CancelledError):
+        if on_failed is not None:
+            on_failed()
         try:
             if relay is not None:
                 await cancel_and_wait(relay)

@@ -4788,7 +4788,7 @@ The library raises typed errors; translate them at the coordinator / setup bound
 | `CommandNotAppliedError` | surface to the user; usually a wrong owner id or an unpaired channel |
 | `InviteCodeError` (from `async_accept_invite`) | not a reauth: the invitation needs the code its inviter shared. Show the form again with an error: `missing` → "enter the code", otherwise "wrong code". Nothing was sent |
 | `AccountRejectedError` (a `CommandRejectedError`; `code` −104, `INVALID_ACCOUNT`) | the station refused the account the command was sent under, on any command path (arm, setting write, device alarm, preset edit, station action, storage or event read, media open). Retrying changes nothing: `raise HomeAssistantError` with the account hint ("the station does not accept this account: check in the eufy app that it is shared with this account, or remove and add it again"). Catch it before `CommandRejectedError` |
-| `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open on a station (or a device on its own) that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
+| `LiveCallBusyError` (a `DeviceBusyError`) | a live view is open or opening (not closing, nor an open that was cancelled or failed) on a station (or a device on its own) that carries one WebRTC live call at a time; nothing was sent. Not an outage: from a live view answer 503, from a button `raise HomeAssistantError` ("another live view of this station is open"), for an image keep the last picture. Catch it before `DeviceBusyError` |
 | `LiveStreamLimitError` (a `CommunicationError`; `limit`) | the station's session budget (`station.max_sessions`) allows no further live stream; nothing was sent. From a live view answer 503 and log the limit; the station is fine |
 | `CameraWakeError` (a `CommandRejectedError` and a `CommunicationError`; `code` -204, -203 or -205) | the station could not wake the camera: not a station outage, no `UpdateFailed`. From a live view, answer 503 and let the session's wake backoff (`retry_after`) decide when the next attempt goes out; from a button or service action, `raise HomeAssistantError` ("the camera did not wake") |
 | `KeyRejectedError` (a `HandshakeError`; in `ConnectionChanged.error`, `Station.last_error` or the `async_start()` result) | the station rejected a key that was already fetched again once. Not a reauth: raise a fixable repair issue whose fix calls `eufy.async_reset_key_refresh(serial)`, which allows one more fetch. Without it the library tries one fetch a day by itself. `cause` (`KeyRejectedCause`) says how the key failed, `cipher_id` names the cipher the station named and `other_keys_tried` how many other ECC keys the client holds (any station's cache) were tried against the same reply: `key_mismatch`, the re-fetched key fails the reply's tag check too and none of the other held keys opens it (say that eufy serves a key this device does not use rather than offering another fetch first; show `other_keys_tried`: 0 means no other key was held, and the account report's cipher sweep tells more, see [Account report](#account-report-diagnostics)); `key_under_other_id`, a key the client holds under another cipher id, `matching_cipher_id`, opens the reply (the session does not use it by itself; name both ids in the issue text); `earlier_key_copy`, an earlier copy of the named cipher's key (another station's cache; `matching_cipher_id` equals `cipher_id`) opens the reply while the re-fetched one does not: eufy serves a new key for that cipher and the device still uses the earlier one (say so; another fetch brings the new key again); `unwrap_failed`, any other unwrap failure (an RSA reply included), handled as before. A later rejection with another `cause` in the same outage emits another `ConnectionChanged`, so the repair text can follow `ConnectionChanged.error`; `Station.last_error` and `stats().key_probe` hold the latest finding too. For every `cause` but `unwrap_failed` the repair can offer a key override as a second choice ([§ A key filed under another cipher](#a-key-filed-under-another-cipher)) |
@@ -5356,11 +5356,17 @@ a device on its own over WebRTC stay graded unknown and refused.
 Such a station carries one live call at a time. A live view asked while another is open there,
 and a live image or snapshot of another camera than the open view's, raise `LiveCallBusyError`
 (a `DeviceBusyError`) at once, nothing sent: say that another camera's live view is open, and
-keep the last picture. Share one library stream among the viewers of a camera
-(`StreamBroadcast`). Live images of several cameras asked together take turns, each within
-`RTC_LIVE_IMAGE_TIMEOUT`. When the signaling server refuses a call with 480, the live view and
-the station's link both end, as in the eufy app: `ConnectionChanged` says so, the link comes
-back by itself, and the consumer opens the view again.
+keep the last picture. A view that is closing, or whose open was cancelled or failed, refuses
+nobody: the next open waits until it is gone, so a viewer who leaves during the open and comes
+back gets the view. The wait takes as long as closing that call does (30 s and more on an
+unreachable TURN server; `RTC_IMAGE_CALL_WAIT`, 310 s, at most, then `DeviceTimeoutError`), and
+one view waits at a time. An open that waits for a lost data call still goes on, and refuses:
+up to 60 s on a T8223 or T8224 on old firmware, about two minutes on a station that holds its
+session. Share one library stream among the viewers of a camera (`StreamBroadcast`). Live
+images of several cameras asked together take turns, each within `RTC_LIVE_IMAGE_TIMEOUT`.
+When the signaling server refuses a call with 480, the live view and the station's link both
+end, as in the eufy app: `ConnectionChanged` says so, the link comes back by itself, and the
+consumer opens the view again.
 
 `async_get_storage()` sends the storage query the eufy app sends the model (the 1307
 record, on a T8040 the 11020 disk list, whose `StorageInfo` leaves the fields that reply

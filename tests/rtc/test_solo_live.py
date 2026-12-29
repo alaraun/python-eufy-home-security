@@ -29,6 +29,7 @@ from eufy_home_security.exceptions import (
 from eufy_home_security.images import ImageSource
 from eufy_home_security.p2p import session as p2p_session_mod
 from eufy_home_security.p2p.media import VideoCodec
+from eufy_home_security.rtc import link as link_mod
 from eufy_home_security.rtc import session as session_mod
 from eufy_home_security.rtc.link import RtcLink
 from eufy_home_security.rtc.live_stream import RtcLiveStream
@@ -37,9 +38,9 @@ from eufy_home_security.rtc.station_live import StationLiveOpener
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC, FakeCloud, build_eufy_security, warm_store
 from eufy_home_security.testing.cloud import station_device
-from eufy_home_security.testing.rtc import LICENSE, FakeRtcStation
+from eufy_home_security.testing.rtc import LICENSE, FakeRtcStation, PipeIce
 from eufy_home_security.testing.rtc_media import FakeLiveDevice
-from tests.rtc.test_station_live import DATA, LIVE, logins, read_out, until
+from tests.rtc.test_station_live import DATA, LIVE, SlowClose, logins, read_out, until
 
 CHANNEL = 2
 DOORBELL = "T8223P2000012345"
@@ -291,6 +292,115 @@ async def test_an_update_during_the_open_is_refused_with_the_same_reason(
         with pytest.raises(UnsupportedError, match="build the client again"):
             await it.station.async_open_live(it.serial)
     assert it.fake.call_kinds() == [DATA]
+
+
+async def test_a_view_asked_again_while_its_cancelled_open_is_torn_down_opens(make: Make) -> None:
+    it = await make()
+    it.fake.kind_replies = {LIVE: "trying"}
+    async with asyncio.timeout(10):
+        opening = asyncio.ensure_future(it.station.async_open_live(it.serial))
+        await until(lambda: LIVE in it.fake.call_kinds())
+        opening.cancel()
+        it.fake.kind_replies = {}
+        async with await it.station.async_open_live(it.serial) as stream:
+            assert opening.cancelled()
+            assert (await anext(stream)).is_keyframe
+    assert it.fake.call_kinds() == [DATA, LIVE, LIVE]
+
+
+def fail_ice_once(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """The next connection finds no path to the device, once the returned event is set."""
+    connect, go = PipeIce.connect, asyncio.Event()
+
+    async def fails(ice: PipeIce, *, remote_ufrag: str, remote_pwd: str) -> None:
+        monkeypatch.setattr(PipeIce, "connect", connect)
+        await go.wait()
+        raise CommunicationError("no path")
+
+    monkeypatch.setattr(PipeIce, "connect", fails)
+    return go
+
+
+async def test_a_view_asked_while_an_open_whose_data_call_failed_is_torn_down_waits(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = await make()
+    fail_ice_once(monkeypatch).set()
+    slow = SlowClose(monkeypatch)
+    try:
+        async with asyncio.timeout(10):
+            failing = asyncio.ensure_future(it.station.async_open_live(it.serial))
+            await slow.begun.wait()
+            asking = asyncio.ensure_future(it.station.async_open_live(it.serial))
+            await asyncio.sleep(0.1)
+            assert not failing.done()
+            assert not asking.done()
+            slow.go.set()
+            with pytest.raises(CommunicationError, match="no path"):
+                await failing
+            async with await asking as stream:
+                assert (await anext(stream)).is_keyframe
+    finally:
+        slow.go.set()
+    assert it.fake.call_kinds() == [DATA, DATA, LIVE]
+
+
+async def test_a_view_that_waits_behind_a_commands_failed_connect_still_refuses(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """That connect is not the view's own: the view connects the session after it."""
+    it = await make()
+    fail = fail_ice_once(monkeypatch)
+    slow = SlowClose(monkeypatch)
+    try:
+        async with asyncio.timeout(10):
+            command = asyncio.ensure_future(it.station.session.async_connect())
+            await until(lambda: DATA in it.fake.call_kinds())
+            opening = asyncio.ensure_future(it.station.async_open_live(it.serial))
+            await until(lambda: it.link.live_call)  # it took the slot
+            fail.set()
+            await slow.begun.wait()
+            with pytest.raises(LiveCallBusyError):
+                await it.station.async_open_live(it.serial)
+            slow.go.set()
+            with pytest.raises(CommunicationError, match="no path"):
+                await command
+            async with await opening as stream:
+                assert (await anext(stream)).is_keyframe
+    finally:
+        slow.go.set()
+
+
+async def test_an_open_refuses_while_it_waits_for_its_data_call_and_not_once_it_gave_up(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lost while the live call was placed: the session tries again until the open's wait ends."""
+    monkeypatch.setattr(link_mod, "RECONNECT_WAIT", 0.5)
+    it = await old_doorbell(make)
+    opener = it.station._rtc_live
+    assert isinstance(opener, StationLiveOpener)
+    place = opener._place
+
+    async def losing_the_data_call(*args: Any) -> MediaCall:
+        call = await place(*args)
+        it.fake.kind_replies = {DATA: "trying"}
+        it.fake.hang_up(DATA)
+        await until(lambda: not it.link.up)
+        return call
+
+    async with asyncio.timeout(10):
+        with monkeypatch.context() as patched:
+            patched.setattr(opener, "_place", losing_the_data_call)
+            opening = asyncio.ensure_future(it.station.async_open_live(it.serial))
+            await until(lambda: LIVE in it.fake.call_kinds() and not it.link.up)
+            with pytest.raises(LiveCallBusyError):
+                await it.station.async_open_live(it.serial)
+        await until(lambda: bool(it.station._rtc_teardowns()) or opening.done())
+        it.fake.kind_replies = {}
+        async with await it.station.async_open_live(it.serial) as stream:
+            assert (await anext(stream)).is_keyframe
+        with pytest.raises(CommunicationError):
+            await opening
 
 
 # ── how long the login of a device reached on demand lasts ───────────────────

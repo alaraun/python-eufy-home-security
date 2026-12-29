@@ -4,10 +4,12 @@ login of the station's session, one at a time, and what ends which call."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import gc
 import json
-from collections.abc import AsyncIterator, Callable
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
 from functools import partial
 from typing import Any, cast
 
@@ -43,13 +45,13 @@ from eufy_home_security.rtc.link import RECONNECT_WAIT
 from eufy_home_security.rtc.live_call import STOP_TIMEOUT, LiveCommand
 from eufy_home_security.rtc.live_stream import FIRST_FRAME_TIMEOUT, RtcLiveStream
 from eufy_home_security.rtc.media_call import open_media_call
-from eufy_home_security.rtc.media_command import OPEN_TIMEOUT
+from eufy_home_security.rtc.media_command import OPEN_TIMEOUT, MediaCommands
 from eufy_home_security.rtc.session import ICE_TIMEOUT
 from eufy_home_security.rtc.station_live import LiveSlot, StationLiveOpener, seals_frames
 from eufy_home_security.station import Station
 from eufy_home_security.testing import SYNTHETIC, FakeCloud, build_eufy_security, warm_store
 from eufy_home_security.testing.cloud import camera_device, station_device
-from eufy_home_security.testing.rtc import LICENSE, FakeRtcStation
+from eufy_home_security.testing.rtc import LICENSE, FakeRtcStation, PipeIce
 from eufy_home_security.testing.rtc_media import FakeLiveDevice
 from tests.loopback import needs_second_loopback
 
@@ -854,6 +856,243 @@ async def test_a_view_asked_while_the_open_one_closes_waits_for_its_stop(
         await closing
     cmds = [(json.loads(body)["cmd"], ch) for _, ch, body in device.commands]
     assert cmds == [(1003, 0), (1004, 0), (1003, 1), (1004, 1)]
+
+
+class SlowClose:
+    """The next connection the client closes stays open until :attr:`go` is set."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.begun, self.go = asyncio.Event(), asyncio.Event()
+        close = PipeIce.close
+
+        async def held_close(ice: PipeIce) -> None:
+            if ice._server is not None and not self.begun.is_set():
+                self.begun.set()
+                await self.go.wait()
+            await close(ice)
+
+        monkeypatch.setattr(PipeIce, "close", held_close)
+
+
+type TornDown = Callable[..., Awaitable[tuple[SlowClose, asyncio.Future[LiveStream]]]]
+
+
+@pytest.fixture
+def torn_down(
+    fake: FakeRtcStation,
+    device: FakeLiveDevice,
+    station: Station,
+    monkeypatch: pytest.MonkeyPatch,
+) -> TornDown:
+    """A live view of :data:`CAMERA` whose open ended at ``step`` by ``how`` and whose
+    connection is still being closed."""
+
+    async def build(
+        step: str = "answer", how: str = "cancel"
+    ) -> tuple[SlowClose, asyncio.Future[LiveStream]]:
+        if step == "answer":
+            fake.kind_replies = {LIVE: "trying" if how == "cancel" else "busy"}
+        elif how == "cancel":
+            device.unanswered_opens = 1
+        else:
+            device.open_code = -106
+        slow = SlowClose(monkeypatch)
+        opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+        if how == "cancel":
+            await until(lambda: LIVE in fake.call_kinds() if step == "answer" else device.commands)
+            opening.cancel()
+        await slow.begun.wait()
+        fake.kind_replies = {}
+        device.open_code = 0
+        assert not opening.done()
+        return slow, opening
+
+    return build
+
+
+@pytest.mark.parametrize(
+    "ended", [(s, h) for s in ("answer", "command") for h in ("cancel", "fail")], ids="-".join
+)
+@pytest.mark.parametrize("ask", ["same", "other", "image", "snapshot"])
+async def test_a_view_or_image_asked_while_an_ended_open_is_torn_down_waits_for_it(
+    fake: FakeRtcStation, station: Station, torn_down: TornDown, ended: tuple[str, str], ask: str
+) -> None:
+    async def asked() -> object:
+        if ask == "image":
+            return await station.async_camera_image(OTHER, ImageSource.LIVE)
+        if ask == "snapshot":
+            return await station.async_snapshot(OTHER)
+        await shows(station, CAMERA if ask == "same" else OTHER)
+        return None
+
+    async with asyncio.timeout(15):
+        slow, opening = await torn_down(*ended)
+        asking = asyncio.ensure_future(asked())
+        await asyncio.sleep(0.5)
+        assert not asking.done()
+        assert fake.call_kinds() == [DATA, LIVE]
+        slow.go.set()
+        await asking
+        await asyncio.wait({opening})
+    assert opening.cancelled() is (ended[1] == "cancel")
+    if not opening.cancelled():
+        assert isinstance(opening.exception(), (CallRefusedError, CommandRejectedError))
+    assert fake.call_kinds() == [DATA, LIVE, LIVE]
+    assert (opener_of(station).slot.holder, station._rtc_view_opens) == (None, {})
+
+
+async def test_a_view_asked_as_an_open_is_cancelled_waits_before_the_open_noticed(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    fake.kind_replies = {LIVE: "trying"}
+    async with asyncio.timeout(15):
+        opening = asyncio.ensure_future(station.async_open_live(CAMERA))
+        await until(lambda: LIVE in fake.call_kinds())
+        opening.cancel()
+        fake.kind_replies = {}
+        await shows(station)
+    assert opening.cancelled()
+
+
+async def test_an_open_that_goes_on_after_an_earlier_cancel_of_its_task_still_refuses(
+    fake: FakeRtcStation, station: Station
+) -> None:
+    async def open_after_a_cancel() -> LiveStream:
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        return await station.async_open_live(CAMERA)
+
+    fake.kind_replies = {LIVE: "trying"}
+    async with asyncio.timeout(10):
+        opening = asyncio.ensure_future(open_after_a_cancel())
+        await asyncio.sleep(0)
+        opening.cancel()
+        await until(lambda: LIVE in fake.call_kinds())
+        with pytest.raises(LiveCallBusyError):
+            await station.async_open_live(OTHER)
+        opening.cancel()
+        await asyncio.wait({opening})
+
+
+async def test_of_two_views_asked_during_a_teardown_the_first_opens_and_the_second_is_refused(
+    fake: FakeRtcStation, station: Station, torn_down: TornDown
+) -> None:
+    async with asyncio.timeout(15):
+        slow, opening = await torn_down()
+        first = asyncio.ensure_future(shows(station, OTHER))
+        await asyncio.sleep(0)
+        with pytest.raises(LiveCallBusyError):
+            await station.async_open_live(CAMERA)
+        image = asyncio.ensure_future(station.async_camera_image(CAMERA, ImageSource.LIVE))
+        await asyncio.sleep(0.05)
+        assert not image.done()  # of the camera torn down: it waits, then finds the first view
+        slow.go.set()
+        with pytest.raises(LiveCallBusyError):
+            await image
+        await first
+        await asyncio.wait({opening})
+    assert fake.call_kinds() == [DATA, LIVE, LIVE]
+
+
+async def test_the_wait_for_a_teardown_is_bounded(
+    station: Station,
+    torn_down: TornDown,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, station_mod.__name__)
+    async with asyncio.timeout(15):
+        slow, opening = await torn_down()
+        assert "waits for the end of" not in caplog.text
+        monkeypatch.setattr(station_mod, "RTC_IMAGE_CALL_WAIT", 0.1)
+        with pytest.raises(DeviceTimeoutError, match="the live view before this one did not end"):
+            await station.async_open_live(OTHER)
+        assert "channel 1 waits for the end of the live view before this one" in caplog.text
+        slow.go.set()
+        await asyncio.wait({opening})
+        assert station._rtc_view_opens == {}
+        await shows(station)
+
+
+async def test_the_wait_for_a_view_being_closed_is_bounded_and_names_it(
+    station: Station, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopping, go = asyncio.Event(), asyncio.Event()
+
+    async def held_stop(*_args: Any, **_kwargs: Any) -> None:
+        stopping.set()
+        await go.wait()
+
+    async with asyncio.timeout(15):
+        first = await station.async_open_live(CAMERA)
+        with monkeypatch.context() as patched:
+            patched.setattr(MediaCommands, "request", held_stop)
+            closing = asyncio.ensure_future(first.aclose())
+            await stopping.wait()
+            patched.setattr(station_mod, "RTC_IMAGE_CALL_WAIT", 0.1)
+            with pytest.raises(DeviceTimeoutError, match="the live view before this one"):
+                await station.async_open_live(OTHER)
+            go.set()
+            await closing
+        await shows(station, OTHER)
+
+
+async def test_a_cancel_of_the_wait_for_a_teardown_leaves_nothing(
+    fake: FakeRtcStation, station: Station, torn_down: TornDown
+) -> None:
+    async with asyncio.timeout(15):
+        slow, opening = await torn_down()
+        waiting = asyncio.ensure_future(station.async_open_live(OTHER))
+        await asyncio.sleep(0.05)
+        waiting.cancel()
+        await asyncio.wait({waiting})
+        assert waiting.cancelled()
+        assert not opening.done()
+        slow.go.set()
+        await asyncio.wait({opening})
+        assert (opener_of(station).slot.holder, station._rtc_view_opens) == (None, {})
+        assert fake.call_kinds() == [DATA, LIVE]
+        await shows(station)
+
+
+async def test_closing_the_station_ends_the_wait_for_a_teardown(
+    fake: FakeRtcStation, station: Station, torn_down: TornDown
+) -> None:
+    async with asyncio.timeout(15):
+        _slow, opening = await torn_down()
+        waiting = asyncio.ensure_future(station.async_open_live(OTHER))
+        await asyncio.sleep(0.05)
+        await station.async_close()
+        with pytest.raises(CommunicationError):
+            await waiting
+        await asyncio.wait({opening})
+    assert fake.call_kinds() == [DATA, LIVE]
+    assert (opener_of(station).slot.holder, station._rtc_view_opens) == (None, {})
+
+
+async def test_closing_the_opener_ends_an_open_that_followed_a_failed_image(
+    fake: FakeRtcStation,
+    device: FakeLiveDevice,
+    station: Station,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The view opens once the image's call is hung up, before its connection is closed."""
+    device.open_code = -106
+    slow = SlowClose(monkeypatch)
+    async with asyncio.timeout(15):
+        image = asyncio.ensure_future(station.async_camera_image(CAMERA, ImageSource.LIVE))
+        await slow.begun.wait()
+        fake.kind_replies = {LIVE: "trying"}
+        opening = asyncio.ensure_future(station.async_open_live(OTHER))
+        await until(lambda: fake.call_kinds() == [DATA, LIVE, LIVE])
+        slow.go.set()
+        with pytest.raises(CommandRejectedError):
+            await image
+        await opener_of(station).close()
+        await asyncio.wait({opening}, timeout=1)
+        assert opening.done()
+        with pytest.raises(CommunicationError, match="closed while the live view opened"):
+            await opening
 
 
 @pytest.mark.parametrize("snapshot", [False, True], ids=["image", "snapshot"])

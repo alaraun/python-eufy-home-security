@@ -372,7 +372,8 @@ class LiveCallBusyError(DeviceBusyError):
 
     A station reached only over WebRTC carries one live call at a time. Raised at once for
     a live view while another one is open or opening there, and for a live image or
-    snapshot of another camera than the open view's. Close that view, then ask again.
+    snapshot of another camera than the open view's. Close that view, then ask again. A view
+    being closed, or whose open was cancelled or failed, is waited for instead.
     """
 
 

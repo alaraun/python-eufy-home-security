@@ -1148,6 +1148,25 @@ async def _fresh_keyframe(stream: MediaStream) -> bytes:
     return (await _fresh_keyframe_frame(stream)).data
 
 
+class _ViewOpen:
+    """A live view opening on a WebRTC live call, from its ask to the end of its open. Made in
+    the task that asks."""
+
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+        self.hold: LiveHold | None = None
+        """The station's one live call, once the open took it."""
+        self._task = asyncio.current_task()
+        self._cancels = self._task.cancelling() if self._task is not None else 0
+
+    @property
+    def ending(self) -> bool:
+        """Whether the open was cancelled or failed, and only its teardown still runs."""
+        if self._task is not None and self._task.cancelling() > self._cancels:
+            return True
+        return self.hold is not None and self.hold.ending
+
+
 async def _within[T](
     deadline: float, step: Awaitable[T], late: Callable[[], DeviceTimeoutError]
 ) -> T:
@@ -1342,9 +1361,8 @@ class Station:
         read (:meth:`_open_lens_view`)."""
         self._open_order = itertools.count()
         """The order of each live open sent with a layout (:attr:`_open_views`)."""
-        self._rtc_view_opens: dict[int, list[asyncio.Event]] = {}
-        """Per channel, the live views opening on a WebRTC live call, each event set when
-        its open ends (:meth:`_rtc_view`)."""
+        self._rtc_view_opens: dict[int, list[_ViewOpen]] = {}
+        """Per channel, the live views opening on a WebRTC live call (:meth:`_rtc_view`)."""
         self._rtc_image_calls: dict[int, asyncio.Event] = {}
         """Per channel, the live call a live image opened for itself while it runs, set
         when it ends (:meth:`_rtc_live_image`)."""
@@ -3328,7 +3346,8 @@ class Station:
         can take 30 s and more to close). A station the eufy app reaches only over WebRTC
         carries one live call at a time: while another view is open or opening there, of any
         camera, the open raises :class:`~..exceptions.LiveCallBusyError` at once, and it
-        waits as above for a live image's call of any camera.
+        waits as above for a live image's call of any camera, a view being closed and an
+        open that was cancelled or failed.
         """
         ch = self._media_channel(device_sn, channel)
         device = self._device_on_channel(ch)
@@ -3611,37 +3630,59 @@ class Station:
 
         A station with one live call (:attr:`_rtc_slot`) raises
         :class:`~..exceptions.LiveCallBusyError` at once while another view is open or
-        opening there; the wait is then for a live image's call of any camera, or for the
-        stop of a view being closed."""
+        opening there; the wait is then for a live image's call of any camera, for the stop
+        of a view being closed, or for the teardown of an open that was cancelled or failed."""
         slot = self._rtc_slot
-        if slot is not None and (self._rtc_view_opens or slot.viewing):
+        if slot is not None and self._rtc_viewed(slot):
             slot.refuse()
-        hold: LiveHold | None = None
-        opened = asyncio.Event()
+        opening = _ViewOpen()
+        torn_down = self._rtc_teardowns()
         opens = self._rtc_view_opens.setdefault(channel, [])
-        opens.append(opened)
+        opens.append(opening)
+        awaited = f"a live image's call on channel {channel}"
         try:
             try:
                 async with asyncio.timeout(RTC_IMAGE_CALL_WAIT):
                     if slot is not None:
+                        if torn_down or (slot.holder is not None and not slot.holder.image):
+                            awaited = "the live view before this one"
+                        if torn_down or slot.holder is not None:
+                            _LOGGER.debug(
+                                "%s: live view on channel %d waits for the end of %s",
+                                self._log_name,
+                                channel,
+                                awaited,
+                            )
+                        for other in torn_down:
+                            await other.done.wait()
                         while slot.holder is not None:
                             await slot.wait_freed()
-                        hold = slot.take(channel, image=False)
+                        opening.hold = slot.take(channel, image=False)
                     else:
                         while (image_call := self._rtc_image_calls.get(channel)) is not None:
                             await image_call.wait()
             except TimeoutError:
                 raise DeviceTimeoutError(
-                    f"a live image's call on channel {channel} did not end within "
-                    f"{RTC_IMAGE_CALL_WAIT:g}s",
+                    f"{awaited} did not end within {RTC_IMAGE_CALL_WAIT:g}s",
                     device_sn=device.device_sn,
                 ) from None
-            return await self._rtc_open(device, channel, lens_view, hold)
+            return await self._rtc_open(device, channel, lens_view, opening.hold)
         finally:
-            opened.set()
-            opens.remove(opened)
+            opening.done.set()
+            opens.remove(opening)
             if not opens:
                 del self._rtc_view_opens[channel]
+
+    def _rtc_teardowns(self) -> list[_ViewOpen]:
+        """The live view opens that were cancelled or failed and are still torn down."""
+        return [o for opens in self._rtc_view_opens.values() for o in opens if o.ending]
+
+    def _rtc_viewed(self, slot: LiveSlot) -> bool:
+        """Whether a live view is open on the station's one live call, or an open goes on."""
+        opens = [o for opens in self._rtc_view_opens.values() for o in opens]
+        if any(not o.ending for o in opens):
+            return True
+        return slot.viewing and all(o.hold is not slot.holder for o in opens)
 
     async def _rtc_open(
         self,
@@ -3657,7 +3698,9 @@ class Station:
         the hold is released when this raises."""
         try:
             if hold is not None:
+                hold.connecting = asyncio.current_task()
                 await self.session.async_connect()
+                hold.connecting = None
             return await self._rtc_placed(device, channel, lens_view, hold)
         except BaseException:
             if hold is not None:
@@ -4842,9 +4885,11 @@ class Station:
                 with views[-1].keyframes() as tap:
                     frame = await _within(deadline, anext(tap, None), late)
             elif opens := self._rtc_view_opens.get(channel):
-                await _within(deadline, opens[0].wait(), late)
-            elif slot is not None and (self._rtc_view_opens or slot.viewing):
+                await _within(deadline, opens[0].done.wait(), late)
+            elif slot is not None and self._rtc_viewed(slot):
                 slot.refuse()
+            elif slot is not None and (torn_down := self._rtc_teardowns()):
+                await _within(deadline, torn_down[0].done.wait(), late)
             elif slot is not None and slot.holder is not None:
                 await _within(deadline, slot.wait_freed(), late)
             else:
