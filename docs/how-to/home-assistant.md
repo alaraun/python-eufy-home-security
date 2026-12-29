@@ -350,6 +350,13 @@ the integration is the device list:
   after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
+- Every list the cloud answered emits `DeviceListFetched(left_out)`, changed or not: from a
+  discovery, the cloud-state refresh and the session probe, never for a cached list. It comes
+  when `eufy.listed_devices` holds the new list and before the `DevicesChanged` and
+  `StationsChanged` of the same list. Use it to read what only a fetched record carries
+  (`CloudDevice.mac_address`; the cached list has none) instead of looking on a timer.
+  `left_out` names the login scopes the list has no new answer of; their devices are the
+  ones listed last.
 - `async_discover()` and `async_refresh_cloud_state()` may overlap (a "refresh" button during
   the hourly refresh); the integration needs no lock. The list obtained last stands: a call
   that finds a newer one taken before it applied its own applies the newer one.
@@ -4841,9 +4848,10 @@ refresh or session probe; clearing its repair issue is the integration's call.
 **Noticing a lost session while idle.** An account of HomeBases alone makes no
 authenticated cloud call on a timer, so a kick-out or a lapsed key identity would stay
 unseen until the next command needs the cloud. Call `await eufy.async_probe_cloud_session()`
-on a long interval (hours): one device-list fetch on the cached session that applies
-nothing (no `DevicesChanged`, no station update, no wake). It **never** answers from the
-cached list: every failure raises (and is reported once as a `CloudProblem`), including
+on a long interval (hours): one device-list fetch on the cached session, applied as the
+hourly cloud-state refresh applies its own (`DeviceListFetched`, then `DevicesChanged` when
+something changed: a probe can be what reloads the entry); no wake. It **never** answers from
+the cached list: every failure raises (and is reported once as a `CloudProblem`), including
 `CommunicationError` when the cloud could not be reached. It costs a login only where
 every call does (a session-expired answer); a lapsed key identity costs a key exchange.
 `async_discover(refresh=True)` and `async_refresh_cloud_state()` still fall back to the

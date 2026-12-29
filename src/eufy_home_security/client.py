@@ -65,6 +65,7 @@ from .events import (
     CloudProblem,
     ConnectionChanged,
     CredentialsRefreshed,
+    DeviceListFetched,
     DevicesChanged,
     Event,
     EventBus,
@@ -640,9 +641,9 @@ class EufySecurity:
         )
         self._kept_unsaved = False
         """A lock state :meth:`_keep_lock_states` wrote is not in the store yet."""
-        self._taken: tuple[int, list[CloudDevice]] = (0, [])
+        self._taken: tuple[int, list[CloudDevice], bool] = (0, [], False)
         """The newest device list a call has begun to apply, after its order
-        (:attr:`~.cloud.api.EufyCloudApi.device_list_order`)."""
+        (:attr:`~.cloud.api.EufyCloudApi.device_list_order`), and whether that call fetched it."""
         self._list_fetched = False
         """A device list was fetched whole in this run (a discovery's, a cloud-state
         refresh's), so the listed locks' copies are not only the cached ones."""
@@ -1092,11 +1093,11 @@ class EufySecurity:
         self._list_fetched = self._list_fetched or fetched
         before = self.listed_devices
         self._closed = False
-        newest, scan = devices, refresh or rescan_regions
-        while (done := await self._async_build_listed(order, newest, scan=scan)) is None:
+        taken, scan = (order, devices, fetched), refresh or rescan_regions
+        while (done := await self._async_build_listed(taken, scan=scan)) is None:
             if self._closed:
                 return []
-            order, newest = self._taken
+            taken = self._taken
         candidates, built = done
         self._apply_listed(before)
         if fetched:
@@ -1107,16 +1108,17 @@ class EufySecurity:
         return list(self.stations.values())
 
     async def _async_build_listed(
-        self, order: int, devices: list[CloudDevice], *, scan: bool
+        self, taken: tuple[int, list[CloudDevice], bool], *, scan: bool
     ) -> tuple[list[CloudDevice], frozenset[str]] | None:
         """Apply a discovery's list to the listed devices, the claims and the stations, and
         build the new ones. Returns the list's stations and the serials built before; None,
         with the rest of the list not applied, once a newer list was taken or the client
         closed."""
+        order, devices, _ = taken
         mqtt_locks = await _mqtt_locks(devices)
         if self._overtaken(order) or self._closed:
             return None
-        self._set_listed_devices({d.device_sn: d for d in devices}, order, devices)
+        self._set_listed_devices({d.device_sn: d for d in devices}, taken)
         candidates, children, self.skipped_devices, skipped = _group(
             devices, self._rtc_skip, mqtt_locks
         )
@@ -1207,13 +1209,16 @@ class EufySecurity:
         return self._taken[0] > order
 
     def _set_listed_devices(
-        self, records: Mapping[str, CloudDevice], order: int, devices: list[CloudDevice]
+        self, records: Mapping[str, CloudDevice], taken: tuple[int, list[CloudDevice], bool]
     ) -> None:
         """Take ``records`` as :attr:`listed_devices`: the one place a device list
-        (``devices``, of ``order``; a discovery's, a cloud-state refresh's) replaces the
-        listed records, before the built stations take theirs."""
-        self._taken = order, devices
+        (``taken``, as :attr:`_taken`; a discovery's, a cloud-state refresh's) replaces the
+        listed records, before the built stations take theirs. A fetched one is told
+        (:class:`~.events.DeviceListFetched`)."""
+        self._taken = taken
         self.listed_devices = MappingProxyType(dict(records))
+        if taken[2]:
+            self._bus.emit(DeviceListFetched(left_out=tuple(self.cloud.refused_regions())))
 
     def _apply_to_built_stations(
         self, candidates: Iterable[CloudDevice], children: Mapping[str, Sequence[CloudDevice]]
@@ -2503,9 +2508,8 @@ class EufySecurity:
         One authenticated device-list fetch on the cached session (its account-wide,
         house and per-house lists: :meth:`EufyCloudApi.async_fetch_devices`), for a
         consumer to run on a long interval (hours) so a kick-out or a lapsed key identity that
-        happens while nothing else talks to the cloud is noticed. Nothing is rebuilt
-        or applied: no :class:`~.events.DevicesChanged`, no station update, no wake;
-        the fetched list replaces the cached one as any refresh does.
+        happens while nothing else talks to the cloud is noticed. The list it fetched is
+        applied as by :meth:`async_refresh_cloud_state`; it wakes no station.
 
         It never falls back to the cached list. A failure is raised (and reported once
         as a :class:`~.events.CloudProblem`, as every cloud failure is):
@@ -2518,12 +2522,7 @@ class EufySecurity:
         region suspended it sends nothing.
         """
         await self._ensure_cache_loaded()
-        try:
-            await self.cloud.async_fetch_devices()
-        except CloudError as err:
-            self._cloud_failed(err, None)
-            raise
-        self._cloud_succeeded()
+        await self._apply_cloud_state(self.cloud.async_fetch_devices)
 
     async def async_refresh_cloud_state(self) -> int:
         """Fetch the device list and apply it to each built station as :meth:`async_discover`
@@ -2535,6 +2534,7 @@ class EufySecurity:
         are replaced by the fresh ones (a lock no station serves reads its state from there), a
         built station's new paired devices are added and those that left its list dropped; a
         station that appears in or leaves the list waits for the next :meth:`async_discover`.
+        A list the cloud answered emits :class:`~.events.DeviceListFetched` before any of these.
         Then a device no built station serves whose firmware changed emits
         :class:`~.events.DevicesChanged` (:meth:`_apply_listed`). Returns how many station
         values were news; wakes no station and fetches nothing without a station or such a lock
@@ -2596,11 +2596,12 @@ class EufySecurity:
             self._cloud_failed(err, None)
             raise
         whole, order = self.cloud.device_list_source == "fetched", self.cloud.device_list_order
-        answered = devices
+        answered, taken = devices, (order, devices, whole)
         self._cloud_succeeded()
         await asyncio.to_thread(_load_settings, devices)  # a newly paired model, off the loop
-        while self._overtaken(order):
-            order, devices = self._taken
+        while self._overtaken(taken[0]):
+            taken = self._taken
+            devices = taken[1]
             await asyncio.to_thread(_load_settings, devices)
         self._list_fetched = self._list_fetched or whole
         candidates, children, _, _ = _group(devices, self._rtc_skip, self._mqtt_served, log=False)
@@ -2616,7 +2617,7 @@ class EufySecurity:
         fresh = {d.device_sn: d for d in devices if d.device_sn in listed}
         paired = {d.device_sn: d for sn in self.stations for d in children.get(sn, ())}
         records = {**kept, **fresh, **paired}
-        self._set_listed_devices(records, order, devices)  # before any DevicesChanged
+        self._set_listed_devices(records, taken)  # before any DevicesChanged
         news = self._apply_to_built_stations(candidates, children)
         refused = self.cloud.refused_regions()
         current = frozenset(
@@ -2645,7 +2646,7 @@ class EufySecurity:
         cached without station parameters), is fetched before this returns, so a first
         ``async_update()`` finds state instead of waking the device. An on-demand station
         or such a lock whose list was not fetched and applied in this run (its state is the
-        cached one, or none; a session probe applies nothing) is fetched by the loop's first
+        cached one, or none) is fetched by the loop's first
         round at once, as the eufy app refreshes its list when it starts, beside the
         stations' start: the cached state serves meanwhile. One fetch serves both. Otherwise
         the cached snapshot serves until the first interval ends.

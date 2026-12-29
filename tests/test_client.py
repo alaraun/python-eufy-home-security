@@ -1444,13 +1444,10 @@ async def test_a_station_and_a_lock_needing_a_start_fetch_share_one() -> None:
 
 
 @pytest.mark.parametrize("lock", [False, True], ids=["station", "station-and-lock"])
-@pytest.mark.parametrize("before_start", ["nothing", "probe"])
-async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
-    before_start: str, lock: bool
-) -> None:
+async def test_an_on_demand_stations_cached_state_is_fetched_at_start(lock: bool) -> None:
     """A warm start gives a station reached on demand its cached state; with no list fetched
-    in this run (a session probe applies none), the loop's first round fetches the list at
-    start, not after the interval, and one fetch serves a lock no station serves too."""
+    in this run, the loop's first round fetches the list at start, not after the interval, and
+    one fetch serves a lock no station serves too."""
     device = on_demand_station("87", 1_600_000_000.0)
     devices = [device]
     if lock:
@@ -1467,8 +1464,6 @@ async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
         station = eufy.stations[ON_DEMAND_SN]
         assert station.state is not None
         assert station.state.devices[0].battery == 87
-        if before_start == "probe":
-            await eufy.async_probe_cloud_session()
         device["params"] = [{"param_type": 1101, "param_value": "50", "update_time": 1.6e9 + 1}]
         cloud.calls.clear()
         await eufy.async_start(push=False)
@@ -1482,13 +1477,13 @@ async def test_an_on_demand_stations_cached_state_is_fetched_at_start(
 
 
 @pytest.mark.parametrize("kind", ["lock", "on-demand"])
-@pytest.mark.parametrize("fetch", ["discover", "refresh"])
+@pytest.mark.parametrize("fetch", ["discover", "refresh", "probe"])
 async def test_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
     fetch: str, kind: str
 ) -> None:
-    """A list fetched in this run (by a discovery or a cloud-state refresh) needs no start
-    fetch for a lock no station serves or a station reached on demand, also after a later
-    discovery read the cached list."""
+    """A list fetched in this run (by a discovery, a cloud-state refresh or a session probe)
+    needs no start fetch for a lock no station serves or a station reached on demand, also after
+    a later discovery read the cached list."""
     if kind == "lock":
         device = wifi_lock(WIFI_LOCK_SN, params=[lock_state_param("4", 1.0)])
     else:
@@ -1505,7 +1500,10 @@ async def test_a_list_fetched_in_this_run_is_not_fetched_again_at_start(
             await eufy.async_discover(refresh=True)
         else:
             await eufy.async_discover()
-            await eufy.async_refresh_cloud_state()
+            if fetch == "refresh":
+                await eufy.async_refresh_cloud_state()
+            else:
+                await eufy.async_probe_cloud_session()
         await eufy.async_discover()
         assert eufy.device_list_source == "cache"
         cloud.calls.clear()
@@ -5636,17 +5634,14 @@ def _problems(events: list[Event]) -> list[CloudProblem]:
     return [e for e in events if isinstance(e, CloudProblem)]
 
 
-async def test_the_session_probe_fetches_once_and_applies_nothing() -> None:
+async def test_the_session_probe_fetches_the_list_once() -> None:
     async with aiohttp.ClientSession() as http:
         cloud = FakeCloud()
         eufy = account(http, cloud)
         await eufy.async_discover()
-        events: list[Event] = []
-        eufy.subscribe(events.append)
         cloud.calls.clear()
         await eufy.async_probe_cloud_session()
         assert cloud.calls == ["devices", "houses"]
-        assert events == []  # no DevicesChanged, no CloudProblem
         await eufy.async_close()
 
 
