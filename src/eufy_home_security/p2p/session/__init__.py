@@ -617,6 +617,7 @@ class StationSession:
         did: Did | str | None = None,
         expect_channels: Iterable[int] = (),
         block_aliases: Mapping[int, Sequence[int]] | None = None,
+        paired_channels: Iterable[int] | None = None,
         on_demand: bool = False,
         idle_close: float = ON_DEMAND_IDLE_CLOSE,
         wake_provider: WakeProvider | None = None,
@@ -639,7 +640,9 @@ class StationSession:
         # expect_channels: the paired sub-devices' channels, used by every parameter
         # read that does not name its own (the liveness probes included).
         # block_aliases: dump blocks filed under other dev_types (a standalone device's
-        # block under 255 and its channel: params.standalone_aliases).
+        # block under 255 and its channel: params.standalone_aliases). With any, the
+        # station is a standalone device and its dumps are filed by params.OwnBlocks.
+        # paired_channels: see the paired_channels property.
         # on_demand: never hold the session (a battery station): async_start connects
         # nothing, nothing reconnects, and a link idle for idle_close seconds is closed.
         # wake_provider: the rendezvous connect's material (see _rendezvous_on).
@@ -798,6 +801,7 @@ class StationSession:
             param=self._param,
             block_aliases=block_aliases,
             expect_channels=expect_channels,
+            paired_channels=paired_channels,
         )
         self._budget = SessionBudget(self, max_sessions=max_sessions)
         self._media_slot = MediaSlot(self)
@@ -1087,6 +1091,17 @@ class StationSession:
     @expect_channels.setter
     def expect_channels(self, channels: Iterable[int]) -> None:
         self._param_state.expect_channels = channels
+
+    @property
+    def paired_channels(self) -> frozenset[int]:
+        """The paired sub-devices' channels: the dump blocks that are never a standalone
+        device's own, its own channel included when a paired device holds it. Not given:
+        :attr:`expect_channels` without the standalone device's own."""
+        return self._param_state.paired_channels
+
+    @paired_channels.setter
+    def paired_channels(self, channels: Iterable[int]) -> None:
+        self._param_state.paired_channels = channels
 
     @property
     def command_channel(self) -> int:
@@ -1410,8 +1425,9 @@ class StationSession:
         station's own frame. With no channels expected, the settle always runs.
 
         ``expect_params`` (channel → parameter ids) also gives those parameters
-        :data:`PARAM_SETTLE` seconds to follow: a device that is its own station has one
-        block, so any frame of a dump in several, or a push, completes the channels.
+        :data:`PARAM_SETTLE` seconds to follow: on a device that is its own station any
+        frame of a dump in several, or a push, can complete the channels, since every label
+        no paired device claims is its own (:class:`~.params.OwnBlocks`).
         """
         timeout = _or(timeout, PARAM_QUERY_TIMEOUT)
         await self.async_connect()
@@ -1424,7 +1440,7 @@ class StationSession:
             # Only the station itself expected: nothing tells the last block, so settle.
             return (
                 len(expected) > 1
-                and expected <= dump.devices.keys()
+                and expected <= dump.reported
                 and all(
                     set(params) <= dump.devices.get(ch, {}).keys()
                     for ch, params in (expect_params or {}).items()
@@ -4341,7 +4357,7 @@ class StationSession:
             # A block right after this session's own read is that read's late sub-device block.
             self._reprobe_at = now + UNSOLICITED_REPROBE_DELAY
         if not self._probing:
-            self._param_state.note_pushed_blocks(dump.devices, PARAM_SETTLE)
+            self._param_state.note_pushed_blocks(dump.reported, PARAM_SETTLE)
 
     def _handle_alarm(self, frame: Frame) -> None:
         """An alarm frame (tone, siren, light, delay): cache its value per channel, emit
@@ -4834,6 +4850,7 @@ class StationSession:
     def _link_up(self, identity: CommandIdentity) -> None:
         """The link is up: its commands name ``identity`` (see :class:`~.link.LinkHost`)."""
         self._creds = identity
+        self._param_state.link_up()
         self._account_mismatch_reported = False  # a new connection may report it again
 
     def _link_name(self) -> str:

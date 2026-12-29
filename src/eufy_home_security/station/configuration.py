@@ -569,8 +569,8 @@ class StationConfiguration:
         """The fresh read a write of ``mode``'s table starts from; ``wanted`` are the
         channels it waits for.
 
-        A station that is no hub reports one block, so any frame of it, a push too,
-        completes those: there the read also waits (bounded) for every param the table
+        Any frame of a station that is no hub, a push too, can complete those, since its
+        blocks are one device's: there the read also waits (bounded) for every param the table
         sets, and is repeated, ``readback_attempts`` reads in all, while it lacks one
         that another copy has set (:meth:`_lost_params`)."""
         session = self._station.session

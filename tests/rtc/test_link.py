@@ -142,6 +142,16 @@ async def _wait_until(check: Callable[[], object], timeout: float = 5.0) -> None
             await asyncio.sleep(0.01)
 
 
+async def test_an_own_stations_blocks_without_255_complete_a_read(
+    fake: FakeRtcStation, make: Callable[..., StationSession]
+) -> None:
+    fake.station.params = {0: {1101: "64"}, 1000: {1101: "65", 1013: "1"}}
+    fake.station.own_labels = (0, 1000)
+    session = make(block_aliases={82: (255, 0)})
+    dump = await session.async_get_params(timeout=5)
+    assert dump.devices == {ch: {1101: "65", 1013: "1"} for ch in (255, 0)}
+
+
 async def test_a_parameter_dump_comes_back_over_the_data_channel(
     fake: FakeRtcStation, make: Callable[..., StationSession]
 ) -> None:

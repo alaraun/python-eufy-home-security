@@ -422,8 +422,9 @@ class CloudDevice:
         standalone camera), as opposed to a hub.
 
         The cloud tells them apart by ``parent_sn``: a T8170 standalone camera names its
-        own serial, a HomeBase 3 leaves it empty. A standalone device labels its one
-        parameter block with its ``device_type`` instead of the station's 255.
+        own serial, a HomeBase 3 leaves it empty. A standalone device labels its
+        parameters with its ``device_type`` or other numbers, not only the station's 255
+        (:class:`~..p2p.params.OwnBlocks`).
         """
         return self.is_station and self.station_sn == self.device_sn
 

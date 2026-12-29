@@ -6,7 +6,8 @@ list interleaves the parameters of every device in the home, each tagged with a
 and 0/1/… are the paired sub-devices (cameras, sensors), each with its own
 battery, RSSI and name. Flattening would collapse per-device values (three
 different battery params), so a dump is grouped by ``dev_type``. A second list,
-:data:`BYPASS_KEY`, adds a paired device's own params under its channel.
+:data:`BYPASS_KEY`, adds a paired device's own params under its channel. A device that is
+its own station uses other labels, all of them its own (:class:`OwnBlocks`).
 
 :class:`ParamDump` is a mutable accumulator: several frames merge into one view.
 """
@@ -14,7 +15,7 @@ different battery params), so a dump is grouped by ``dev_type``. A second list,
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from ..models import STATION_CHANNEL, GuardMode
@@ -39,6 +40,72 @@ _META_KEYS = ("main_sw_version", "sec_sw_version", "hb_bind_type", "app_cloud_en
 READ_KEYS: frozenset[str] = frozenset({"params", BYPASS_KEY, *_META_KEYS})
 
 
+class OwnBlocks:
+    """How the dump of a device that is its own station is filed.
+
+    Its labels vary: its cloud ``device_type`` (T8170), 1000 (T8442), 0 and 1000 (T8360),
+    255. All are its own but the channels of its paired devices [declared: eufy app], and
+    are filed under the station (255) and under its own channel. 255 wins under 255, any
+    other label under the channel; between those others the last entry of an id wins.
+
+    In one object with a label that is surely the device's (:meth:`names_it`), a number
+    that may be an unlisted device's channel (:meth:`is_stranger`) keeps its own block.
+    """
+
+    def __init__(
+        self, targets: Sequence[int], *, known: Iterable[int] = (), paired: Iterable[int] = ()
+    ) -> None:
+        self.targets = tuple(targets)
+        #: Labels expected of this device (its cloud ``device_type``, 255).
+        self.known = frozenset({STATION_CHANNEL, *known})
+        #: Channels of the devices paired to it; their blocks are theirs.
+        self.paired = frozenset(paired)
+        self._station_ids: set[int] = set()
+        self._device_ids: set[int] = set()
+
+    def forget(self) -> None:
+        """Drop which ids came under which label (a new link, another list of paired devices)."""
+        self._station_ids.clear()
+        self._device_ids.clear()
+
+    def names_it(self, label: int | None) -> bool:
+        """Whether ``label`` is surely the device's: 255, its cloud ``device_type``, or a
+        number no channel can have (1000)."""
+        return (
+            label is not None
+            and label not in self.paired
+            and (label in self.known or label > STATION_CHANNEL)
+        )
+
+    def is_stranger(self, label: int) -> bool:
+        """Whether ``label`` may be the channel of a device paired since the last cloud list."""
+        return 0 <= label < STATION_CHANNEL and label not in self.known.union(self.targets)
+
+    def blocks(self, label: int) -> tuple[int, ...]:
+        """The blocks ``label`` reports for, whichever ids it carries."""
+        if label in self.paired:
+            return (label,)
+        if label == STATION_CHANNEL:
+            return (STATION_CHANNEL,)
+        return tuple(t for t in self.targets if t not in self.paired)
+
+    def file(self, label: int, pid: int) -> tuple[int, ...]:
+        """The blocks the value of ``pid`` under ``label`` goes to; remembers its label."""
+        if label in self.paired:
+            return (label,)
+        station = label == STATION_CHANNEL
+        (self._station_ids if station else self._device_ids).add(pid)
+        return tuple(
+            t
+            for t in self.targets
+            if t not in self.paired
+            and (
+                pid not in (self._device_ids if station else self._station_ids)
+                or station == (t == STATION_CHANNEL)
+            )
+        )
+
+
 class ParamDump:
     """Accumulates decoded 0x044F parameter objects, grouped by ``dev_type``."""
 
@@ -49,25 +116,27 @@ class ParamDump:
         self.received: list[Mapping[str, Any]] = []
         #: Top-level keys outside :data:`READ_KEYS`, with the last value received.
         self.unread: dict[str, Any] = {}
-        #: Block labels filed under ``other`` (see :meth:`ingest`).
+        #: Labels of an own station's blocks that name neither the station nor its cloud
+        #: ``device_type`` (see :class:`OwnBlocks`).
         self.relabelled: set[int] = set()
+        #: The blocks the dump reported for. An own station's channel is missing here while
+        #: only values labelled 255 fill it: its own block may still follow.
+        self.reported: set[int] = set()
 
     def ingest(
         self,
         obj: Mapping[str, Any],
         *,
         aliases: Mapping[int, Sequence[int]] | None = None,
-        other: Sequence[int] | None = None,
+        own: OwnBlocks | None = None,
     ) -> int:
         """Merge one decoded 0x044F object; return the number of params merged.
 
         ``aliases`` files a block under other ``dev_type`` values instead of its own: a
         standalone device's block (labelled its cloud ``device_type``) goes under the
         station (255) and the device's own channel (see :func:`standalone_aliases`).
-        ``other`` is where an object's block goes when it is the only block and its
-        label is neither 255 nor in ``aliases``: a standalone device that labels its
-        block with another value (a T8442 uses 1000). The label lands in
-        :attr:`relabelled`.
+        ``own`` files the dump of a device that is its own station instead (see
+        :class:`OwnBlocks`); ``aliases`` is not read then.
 
         Tolerant of malformed dumps: a non-list ``params``, a non-object entry, an
         id that is not an int or decimal string, or a value that is not a string
@@ -82,17 +151,24 @@ class ParamDump:
         if not isinstance(params, list):
             params = []
         merged = 0
-        own: set[tuple[int, int]] = set()
-        targets = dict(aliases or {})
-        if other:
-            labels = {json_int(p.get("dev_type", 0)) for p in params if isinstance(p, Mapping)} - {
-                None
-            }
-            if len(labels) == 1:
-                (label,) = labels
-                if label is not None and label != STATION_CHANNEL and label not in targets:
-                    targets[label] = tuple(other)
-                    self.relabelled.add(label)
+        taken: set[tuple[int, int]] = set()
+        named = own is not None and any(
+            own.names_it(json_int(p.get("dev_type", 0))) for p in params if isinstance(p, Mapping)
+        )
+
+        def targets(label: int, pid: int) -> Sequence[int]:
+            if own is None:
+                blocks = (aliases or {}).get(label, (label,))
+                self.reported.update(blocks)
+                return blocks
+            if named and own.is_stranger(label):
+                self.reported.add(label)
+                return (label,)
+            self.reported.update(own.blocks(label))
+            if label not in own.known | own.paired:
+                self.relabelled.add(label)
+            return own.file(label, pid)
+
         for param in params:
             if not isinstance(param, Mapping):
                 continue
@@ -105,11 +181,12 @@ class ParamDump:
                 value = str(value)
             elif not isinstance(value, str):
                 continue
-            for target in targets.get(dev, (dev,)):
+            for target in targets(dev, pid):
                 self.devices.setdefault(target, {})[pid] = value
-                own.add((target, pid))
+                taken.add((target, pid))
             merged += 1
-        merged += self._ingest_bypass(obj.get(BYPASS_KEY), aliases, own)
+        named = True  # a bypass entry names a channel, whatever the labels beside it
+        merged += self._ingest_bypass(obj.get(BYPASS_KEY), targets, taken)
         for key in _META_KEYS:
             if key in obj:
                 self.meta[key] = obj[key]
@@ -118,8 +195,8 @@ class ParamDump:
     def _ingest_bypass(
         self,
         entries: object,
-        aliases: Mapping[int, Sequence[int]] | None,
-        own: set[tuple[int, int]],
+        targets: Callable[[int, int], Sequence[int]],
+        taken: set[tuple[int, int]],
     ) -> int:
         """Merge :data:`BYPASS_KEY` entries: a paired device's own params, by channel.
 
@@ -143,8 +220,8 @@ class ParamDump:
                 value = base64.b64decode(raw, validate=True).decode()
             except (ValueError, UnicodeDecodeError):
                 continue
-            for target in aliases.get(channel, (channel,)) if aliases else (channel,):
-                if (target, pid) not in own:
+            for target in targets(channel, pid):
+                if (target, pid) not in taken:
                     self.devices.setdefault(target, {})[pid] = value
             merged += 1
         return merged
