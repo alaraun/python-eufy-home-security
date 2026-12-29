@@ -205,14 +205,15 @@ async def test_a_list_asked_for_earlier_and_answered_last_changes_nothing(
     await home.eufy.async_close()
 
 
+@pytest.mark.parametrize("older", CALLS)
 async def test_an_overtaken_call_tells_the_scopes_the_newer_list_leaves_out(
-    waits: Waits, monkeypatch: pytest.MonkeyPatch
+    older: str, waits: Waits, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = Home()
     home.cloud.region_devices["us"] = [station_device(GARAGE, name="Garage")]
     await home.eufy.async_discover(rescan_regions=True)
-    held = waits.hold()
-    first = home.start("refresh")
+    held = waits.hold("locks" if older == "discover" else "settings")
+    first = home.start(older)
     await reached(held.reached)
     home.events.clear()
     monkeypatch.setattr(home.eufy.cloud, "regions_with_session", lambda: ["eu"])

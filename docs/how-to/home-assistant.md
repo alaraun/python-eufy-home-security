@@ -357,7 +357,7 @@ the integration is the device list:
   `StationsChanged` of the same list. Use it to read what only a fetched record carries
   (`CloudDevice.mac_address`; the cached list has none) instead of looking on a timer.
   `left_out` names the login scopes the list has no new answer of; their devices are the
-  ones listed last.
+  ones listed last. Two overlapping calls can tell the same list twice.
 - `async_refresh_cloud_state(login=False)` costs no login on any path, for a refresh nobody
   asked for (a page that opens): no country lookup, no login for a scope without a usable
   session, no renewal of a session eufy no longer accepts. Such a scope is left out and keeps

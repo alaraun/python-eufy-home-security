@@ -1675,7 +1675,8 @@ class DeviceListFetched:
     for a cached one, once ``listed_devices`` holds it and before the :class:`DevicesChanged`
     and :class:`StationsChanged` of the same list. Only a fetched record carries
     :attr:`~.cloud.models.CloudDevice.mac_address`. ``left_out`` names the login scopes the
-    list has no new answer of: their devices are the ones listed last.
+    list has no new answer of: their devices are the ones listed last. Two overlapping calls
+    can tell the same list twice.
     """
 
     left_out: tuple[str, ...] = ()

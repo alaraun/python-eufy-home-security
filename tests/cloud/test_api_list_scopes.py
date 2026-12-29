@@ -200,3 +200,18 @@ async def test_an_unanswered_fetch_without_a_login_falls_back_to_the_cached_list
     assert _names(devices) == {"eu": "Home Base", "us": "Garage"}
     assert account.api.device_list_source == "fallback"
     assert account.api.device_list_scopes is before
+
+
+async def test_an_answer_wins_over_what_a_left_out_scope_listed_last(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A station that moved to the scope that answers is that scope's, and no double listing."""
+    account = Account()
+    await account.start()
+    account.cloud.region_devices["us"].append(station_device(name="Moved"))
+    account.drop_session("eu")
+    caplog.clear()
+    devices = await account.api.async_fetch_devices(login=False)
+    moved = [d for d in devices if d.device_sn == SYNTHETIC.station_sn]
+    assert [(d.region, d.name) for d in moved] == [("us", "Moved")]
+    assert "is listed by" not in caplog.text
