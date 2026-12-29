@@ -49,6 +49,7 @@ CURRENT: dict[str, FakeStation] = {}
 class StubCloud:
     challenge: ClassVar[LoginChallengeError | None] = None
     replaced: ClassVar[bool] = False
+    untried: ClassVar[bool] = False
 
     emails: ClassVar[list[str]] = []
     device_refreshes: ClassVar[list[bool]] = []
@@ -64,6 +65,7 @@ class StubCloud:
         self.logins: list[dict[str, Any]] = []
         self.scanned_codes: list[list[str]] = []
         self.session_replaced = StubCloud.replaced
+        self.session_untried = StubCloud.untried
         self.login_country: str | None = None
         StubCloud.emails.append(args[2])
 
@@ -844,21 +846,22 @@ async def test_login_carries_the_challenge_login_id_into_the_answer(
     assert (logins[-1].get("verify_code"), logins[-1].get("login_id")) == ("123456", "L1")
 
 
-@pytest.mark.parametrize("replaced", [False, True])
-async def test_login_takes_back_only_a_replaced_session(
-    fake: FakeStation, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, replaced: bool
+@pytest.mark.parametrize("state", [None, "replaced", "untried"])
+async def test_login_replaces_only_a_replaced_or_never_accepted_session(
+    fake: FakeStation, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, state: str | None
 ) -> None:
     logins: list[dict[str, Any]] = []
 
     async def record(self: StubCloud, **kwargs: Any) -> None:
         logins.append(kwargs)
 
-    monkeypatch.setattr(StubCloud, "replaced", replaced)
+    if state is not None:
+        monkeypatch.setattr(StubCloud, state, True)
     monkeypatch.setattr(StubCloud, "async_login", record)
     assert await run(["login"], tmp_path) == 0
-    # A healthy cached session is reused; running `login` after a kick-out is the
-    # user's decision to log in again.
-    assert logins[0]["force"] is replaced
+    # A healthy cached session is reused; running `login` after a kick-out, or on a
+    # session eufy accepted no call on, is the user's decision to log in again.
+    assert logins[0]["force"] is (state is not None)
 
 
 async def test_login_fetches_a_new_captcha_picture_on_request(

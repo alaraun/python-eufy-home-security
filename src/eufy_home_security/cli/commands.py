@@ -271,10 +271,11 @@ async def cmd_settings(ctx: Context) -> int:
 async def cmd_login(ctx: Context) -> int:
     async with await open_account(ctx) as eufy:
         answer: dict[str, str] = {}
-        # Running `login` is the user's decision to take the session back.
+        # Running `login` is the user's decision to take the session back, or to replace
+        # one eufy has accepted no call on.
         if not eufy.cache.loaded:
             await eufy.cache.async_load()
-        force = eufy.session_replaced
+        force = eufy.session_replaced or eufy.cloud.session_untried
         for attempt in range(1, LOGIN_CHALLENGE_ROUNDS + 1):
             try:
                 await eufy.async_login(**answer, force=force)

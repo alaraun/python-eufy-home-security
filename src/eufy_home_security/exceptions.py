@@ -258,16 +258,34 @@ class SessionRejectedError(AuthenticationError):
 
     HTTP 401 without the session-replaced code (26084), or a session-expired code, on a
     session the cloud has accepted no call on since its login. The e-mail and password
-    (and an e-mailed code) were accepted. The session is kept and nothing logs in again
-    by itself for 6 h after that login: later calls raise this again without a login;
-    ``async_login(force=True)`` and ``async_reauthenticate`` still log in. ``code`` is the
-    answer's body code (the HTTP status when it has none). Not a takeover by another
-    client: :class:`SessionReplacedError` is that.
+    (and an e-mailed code) were accepted. The session is kept and tried by every later
+    call. ``next_login_in`` is how many seconds from now the library waits before a call
+    replaces it by a login of its own: 6 h after the login, then 12 h and 24 h while the
+    cloud keeps refusing. None: it does not replace this session, because its login needed
+    an e-mailed code; the user signs in again (``async_login(force=True)`` or
+    ``async_reauthenticate``, which go out at any time). ``code`` is the answer's body code
+    (the HTTP status when it has none). Not a takeover by another client:
+    :class:`SessionReplacedError` is that. The subclass :class:`LoginRefusedError` is the
+    other case: no session came of the login.
     """
 
-    def __init__(self, message: str, *, code: int = 0) -> None:
+    def __init__(self, message: str, *, code: int = 0, next_login_in: float | None = None) -> None:
         self.code = code
+        self.next_login_in = next_login_in
         super().__init__(message)
+
+
+class LoginRefusedError(SessionRejectedError):
+    """The cloud refused the login itself like a session it does not accept (HTTP 401 or
+    a session-expired code): the login gave no session.
+
+    Neither the password nor a code was named wrong, so the cached password is kept. With
+    no earlier session cached, nothing works until a login gets through: ask the user.
+    The library's own renewals raise this without contacting the cloud for
+    ``next_login_in`` seconds (6 h, then 12 h and 24 h while it keeps refusing); None when
+    an earlier session is still cached.
+    ``async_login`` and ``async_reauthenticate`` send a login at any time.
+    """
 
 
 class LoginChallengeError(AuthenticationError):

@@ -296,8 +296,10 @@ LOCKOUT_HOLD_OFF_SECONDS: Final = 24 * 3600.0
 LOGIN_BUDGET: Final = 3
 LOGIN_BUDGET_WINDOW_SECONDS: Final = 6 * 3600.0
 # How long after a login an HTTP 401 on a session the cloud has accepted no call on yet is
-# raised instead of answered with another login; after it one more login is allowed.
+# raised instead of answered with another login. Each such login the cloud refuses in turn
+# (it or its session) doubles the wait, up to the longest.
 UNTRIED_SESSION_SECONDS: Final = LOGIN_BUDGET_WINDOW_SECONDS
+UNTRIED_SESSION_MAX_SECONDS: Final = 24 * 3600.0
 # How soon after the first accepted call on a new session the cache is saved, unless
 # another save has written it by then.
 ACCEPTED_SESSION_SAVE_DELAY: Final = 5.0

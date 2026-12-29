@@ -24,6 +24,7 @@ from ..exceptions import (
     InviteCodeError,
     LoginChallengeError,
     LoginLimitedError,
+    LoginRefusedError,
     LoginVerificationError,
     ProtocolError,
     RateLimitedError,
@@ -101,10 +102,16 @@ def describe_error(exc: EufySecurityError) -> str:
                 f"the eufy cloud refused the verification code ({exc}); the password is kept. "
                 "Run `eufy-security login` again for a new code"
             )
+        case LoginRefusedError():
+            return (
+                f"the eufy cloud refused the login ({exc}) without naming the e-mail or "
+                "password wrong — run `eufy-security login` later"
+            )
         case SessionRejectedError():
             return (
                 f"the eufy cloud refused the session right after a fresh login ({exc}); the "
-                "e-mail and password were accepted — retry later"
+                "e-mail and password were accepted — retry later, or run `eufy-security "
+                "login` for a new session"
             )
         case AuthenticationError():
             return f"the eufy cloud rejected the login ({exc}); check the e-mail and password"
