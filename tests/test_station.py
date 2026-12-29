@@ -3699,6 +3699,7 @@ async def test_async_event_image_thumbnail_returns_jpeg(
     assert image.data == b"\xff\xd8JFIF\x00\x01\x02"
     assert image.content_type == JPEG_CONTENT_TYPE
     assert image.record_id == 20260916 * HISTORY_RECORD_COUNTER + 42
+    assert (image.recorded_at, image.started_at) == (None, None)  # the event carries the time
 
 
 _V8_STILL = b"v8_eufysecurity" + bytes(64)
@@ -3748,6 +3749,7 @@ async def test_async_event_image_trigger_frame_returns_hevc_keyframe(
     assert image.data == MEDIA_KEYFRAME
     assert image.content_type == HEVC_CONTENT_TYPE
     assert image.record_id == 20260916 * HISTORY_RECORD_COUNTER + 42
+    assert (image.recorded_at, image.started_at) == (None, None)  # the event has the time
 
 
 async def test_async_event_image_live_opens_the_camera(station: Station, fake: FakeStation) -> None:
@@ -3762,6 +3764,7 @@ async def test_async_event_image_live_opens_the_camera(station: Station, fake: F
     assert image.data == MEDIA_KEYFRAME
     assert image.content_type == HEVC_CONTENT_TYPE
     assert image.record_id is None
+    assert (image.recorded_at, image.started_at) == (None, None)
 
     opens = [o for o in fake.received if o["cmd"] == 1003]
     assert len(opens) == 1

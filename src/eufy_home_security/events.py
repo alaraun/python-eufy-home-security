@@ -770,7 +770,7 @@ _EPOCH_MS_MIN: Final = 100_000_000_000
 """An epoch value at or above this is milliseconds, below it seconds (year 5138 vs 1973)."""
 
 
-def _row_time(
+def row_time(
     value: str | None, offset: object, zone: tzinfo | None = None, near: datetime | None = None
 ) -> datetime | None:
     """A history row time (``YYYY-MM-DD HH:MM:SS`` in the row's ``±HHMM`` offset, or an
@@ -1182,12 +1182,12 @@ class HistoryRecord:
         valid offset is read in the host's zone (stations keep local time). An epoch
         value (seconds or milliseconds) is UTC. None when it does not parse.
         """
-        return _row_time(self.start_time, self.raw.get("time_zone"))
+        return row_time(self.start_time, self.raw.get("time_zone"))
 
     @property
     def ended_at(self) -> datetime | None:
         """``end_time`` as an aware time, read as :attr:`started_at`."""
-        return _row_time(self.end_time, self.raw.get("time_zone"))
+        return row_time(self.end_time, self.raw.get("time_zone"))
 
     def times_near(
         self, near: datetime, zone: tzinfo | None = None
@@ -1197,8 +1197,8 @@ class HistoryRecord:
         clock set back), as the reading nearer ``near``."""
         offset = self.raw.get("time_zone")
         return (
-            _row_time(self.start_time, offset, zone, near),
-            _row_time(self.end_time, offset, zone, near),
+            row_time(self.start_time, offset, zone, near),
+            row_time(self.end_time, offset, zone, near),
         )
 
     @property

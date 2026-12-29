@@ -2746,9 +2746,9 @@ source raises `UnsupportedError` before anything is sent.
 | `LIVE` | a keyframe of the live stream now (`video/hevc` or `video/h264`) | 3840×2160 on a T8160; none over a WebRTC live call (declared, see [Which cameras stream](#which-cameras-stream)) | **wakes a battery camera** | a few seconds (the camera wakes first) |
 
 Two calls, each returning a `CameraImage(source, device_sn, data, content_type,
-record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high_resolution`
-(`width`/`height`: a live keyframe's picture size, None for the other sources;
-`preset`: the slot of a preset image, else None):
+record_id, recorded_at, started_at, preset, width, height, codec)`, with `is_jpeg` and
+`high_resolution` (`width`/`height`: a live keyframe's picture size, None for the other
+sources; `preset`: the slot of a preset image, else None):
 
 - **For a detection:** `await station.async_event_image(event, source)`. `THUMBNAIL`
   is `async_event_thumbnail` (the bound path, else the history row by `record_id`);
@@ -2766,6 +2766,15 @@ record_id, recorded_at, preset, width, height, codec)`, with `is_jpeg` and `high
   without spending battery. `record_id` and `recorded_at` say which event it shows;
   `RecordNotFoundError` when there is none in the window (for example after a format).
   `LIVE` takes a live keyframe.
+- **When it was recorded:** `started_at` is the recording's start as an aware time (at a
+  fixed UTC offset), to show or to compare with other times; `recorded_at` is the
+  station's own text, without an offset. The start is read in the history row's own
+  offset, else (a row without one, a standalone camera's still) in the station's zone
+  (`async_device_zone`), else in the host's: also where the zone cannot be read, which
+  never fails an image. In the hour a clock set back repeats, a time without an offset is
+  the first pass. `recorded_at` and `started_at` are None for a live image and for a
+  detection's (`async_event_image`: use the event's own time), `started_at` also where the
+  text is no time.
 - **For a cloud push that names a picture of its own:** `await
   eufy.async_push_image(event)` when `event.picture_sources` is not empty, returning a
   `PushImage(source, device_sn, data, content_type, face_id)` (`PushPictureSource.FACE`:
@@ -3528,7 +3537,9 @@ that does not keeps the cut.
 - `HistoryRecord` carries what a media browser needs: `video_path` (the validated
   recording path: a `/zx/…/….zxvideo` path, or a HomeBase 2 camera's `.dat` file; else
   None), `started_at`/`ended_at` (aware, in the row's own UTC
-  offset), `duration_s`, `frame_count`, `size_bytes`, `thumb_path`, `record_id`, `ref`,
+  offset; a row without one is read in the host's zone, `times_near(near, zone)` reads it
+  in the station's), `duration_s`, `frame_count`, `size_bytes`, `thumb_path`,
+  `record_id`, `ref`,
   and `e2e_key` (`E2EKey(key_type, key_id)` when the recording is end-to-end encrypted:
   `E2EKeyType.PIN` does not play, see *End-to-end encrypted recordings* below; from the
   row's `cipher_id`).
