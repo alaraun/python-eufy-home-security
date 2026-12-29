@@ -29,6 +29,7 @@ from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptc
 from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
     LoginChallengeError,
+    NoCachedSessionError,
     QuickResponseUnsupportedError,
     SessionRejectedError,
     UnsupportedError,
@@ -54,8 +55,7 @@ class StubCloud:
 
     emails: ClassVar[list[str]] = []
     device_refreshes: ClassVar[list[bool]] = []
-    refusal: ClassVar[SessionRejectedError | None] = None
-    probes: ClassVar[list[StubCloud]] = []
+    probe_answers: ClassVar[list[Exception | None]] = []
     rescans: ClassVar[list[bool]] = []
     invites: ClassVar[list[CloudInvite]] = []
     accepted: ClassVar[list[tuple[CloudInvite, str | None]]] = []
@@ -63,9 +63,12 @@ class StubCloud:
     device_list_source: ClassVar[str] = "fetched"
     device_list_order: ClassVar[int] = 0
 
+    region = "eu"
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.user_name = "user"
         self.logins: list[dict[str, Any]] = []
+        self.probes = 0
         self.scanned_codes: list[list[str]] = []
         self.session_replaced = StubCloud.replaced
         self.session_untried = StubCloud.untried
@@ -130,10 +133,22 @@ class StubCloud:
 
     async def async_fetch_devices(self) -> list[CloudDevice]:
         """The session check's request."""
-        self.probes.append(self)
-        if StubCloud.refusal is not None:
-            raise StubCloud.refusal
+        self._answer_probe()
         return []
+
+    async def async_get_nick_name(self, region: str, *, login: bool = True) -> str | None:
+        """What `login` asks a session eufy accepted no call on with; it never logs in."""
+        assert (region, login) == (self.region, False)
+        self._answer_probe()
+        return None
+
+    def _answer_probe(self) -> None:
+        """The next of ``probe_answers``; accepted after them."""
+        self.probes += 1
+        answer = StubCloud.probe_answers.pop(0) if StubCloud.probe_answers else None
+        if answer is not None:
+            raise answer
+        self.session_untried = False
 
     async def async_get_thing_descriptions(
         self, product_codes: Sequence[str]
@@ -856,40 +871,64 @@ async def test_login_carries_the_challenge_login_id_into_the_answer(
     assert (logins[-1].get("verify_code"), logins[-1].get("login_id")) == ("123456", "L1")
 
 
-@pytest.mark.parametrize("state", [None, "replaced", "untried"])
-async def test_login_replaces_only_a_replaced_or_never_accepted_session(
-    fake: FakeStation, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, state: str | None
+def _record_probes(
+    monkeypatch: pytest.MonkeyPatch, answers: list[Exception | None] | None
+) -> list[StubCloud]:
+    """Each command's cloud. With ``answers``, its session is one eufy accepted no call on,
+    and they are what eufy says when asked."""
+    clouds: list[StubCloud] = []
+
+    class Recorded(StubCloud):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            clouds.append(self)
+
+    monkeypatch.setattr(client_module, "EufyCloudApi", Recorded)
+    monkeypatch.setattr(StubCloud, "untried", answers is not None)
+    monkeypatch.setattr(StubCloud, "probe_answers", list(answers or []))
+    return clouds
+
+
+@pytest.mark.parametrize(
+    ("replaced", "answers", "forced", "probes"),
+    [
+        (False, None, False, 0),
+        (True, None, True, 0),
+        (False, [None], False, 1),  # accepted by now
+        (False, [NoCachedSessionError("401"), None], True, 2),
+    ],
+    ids=["healthy", "replaced", "accepted", "refused"],
+)
+async def test_login_replaces_only_a_replaced_or_still_refused_session(
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    replaced: bool,
+    answers: list[Exception | None] | None,
+    forced: bool,
+    probes: int,
 ) -> None:
-    logins: list[dict[str, Any]] = []
-
-    async def record(self: StubCloud, **kwargs: Any) -> None:
-        logins.append(kwargs)
-
-    if state is not None:
-        monkeypatch.setattr(StubCloud, state, True)
-    monkeypatch.setattr(StubCloud, "async_login", record)
+    """A session eufy has accepted no call on is asked about first, the new one again."""
+    monkeypatch.setattr(StubCloud, "replaced", replaced)
+    clouds = _record_probes(monkeypatch, answers)
     assert await run(["login"], tmp_path) == 0
-    # A healthy cached session is reused; running `login` after a kick-out, or on a
-    # session eufy accepted no call on, is the user's decision to log in again.
-    assert logins[0]["force"] is (state is not None)
+    assert [c.logins[0]["force"] for c in clouds] == [forced]
+    assert clouds[0].probes == probes
 
 
-async def test_login_asks_eufy_once_when_only_the_cache_answered(
+async def test_login_says_when_eufy_refuses_the_new_session_too(
     fake: FakeStation,
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(StubCloud, "probes", [])
-    assert await run(["login"], tmp_path) == 0
-    assert StubCloud.probes == []
-    monkeypatch.setattr(StubCloud, "untried", True)
-    assert await run(["login"], tmp_path) == 0
-    assert len(StubCloud.probes) == 1
-    monkeypatch.setattr(StubCloud, "refusal", SessionRejectedError("401", code=401))
-    capsys.readouterr()
+    clouds = _record_probes(
+        monkeypatch, [NoCachedSessionError("401"), SessionRejectedError("401", code=401)]
+    )
     with pytest.raises(SessionRejectedError):
         await run(["login"], tmp_path)
+    assert len(clouds[0].logins) == 1
     assert "Logged in" not in capsys.readouterr().out
 
 

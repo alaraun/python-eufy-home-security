@@ -3,15 +3,20 @@ logs in again by itself."""
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import aiohttp
 import pytest
 from aioresponses import aioresponses
 
+from eufy_home_security import EufySecurity
+from eufy_home_security.cli import app
+from eufy_home_security.cli.config import parse_args
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.api import EufyCloudApi
 from eufy_home_security.exceptions import (
@@ -463,3 +468,44 @@ async def test_the_thing_descriptions_show_an_accepted_session(
     assert api.session_untried
     await api.async_get_thing_descriptions(["T8030"])
     assert not api.session_untried
+
+
+async def test_refused_thing_descriptions_leave_the_session_untried(
+    mega: FakeMega, account: _Account
+) -> None:
+    mega.error_bodies["things"] = [_REFUSAL]
+    api = await account.api()
+    await api.async_login()
+    with pytest.raises(NoCachedSessionError):
+        await api.async_get_thing_descriptions(["T8030"])
+    assert api.session_untried
+
+
+@pytest.mark.parametrize("state", ["token_ran_out", "wait_over"])
+async def test_the_login_command_sends_one_login_whatever_the_wait(
+    mega: FakeMega, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    async def no_lan(_self: EufySecurity) -> list[object]:
+        return []
+
+    async def login() -> int:
+        args = ["--email", SYNTHETIC.email, "--store", str(store), "--region", "eu", "login"]
+        return await app.run(parse_args(args), env={"EUFY_PASSWORD": SYNTHETIC.password})
+
+    monkeypatch.setattr(EufySecurity, "async_probe_lan", no_lan)
+    store = tmp_path / "cache.json"
+    assert await login() == 0
+    stored = json.loads(store.read_text())
+    session = stored["cloud"]["sessions"]["eu"]
+    if state == "token_ran_out":
+        session["expires_at"] = time.time()
+        mega.error_bodies["login"] = [_REFUSAL]
+    else:
+        session |= {"untried_until": time.time() - 60, "login_wait": 6 * _H}
+        _refuse_sessions(mega)
+    store.write_text(json.dumps(stored))
+    assert await login() == 1
+    assert mega.login_calls == 2
+    if state == "token_ran_out":
+        assert await login() == 0
+        assert mega.login_calls == 3
