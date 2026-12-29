@@ -24,10 +24,13 @@ from ..devices.settings import Scope, scope_for_kind
 from ..devices.types import MODELS, DeviceKind
 from ..events import Event
 from ..exceptions import (
+    CloudApiError,
     CommandNotAppliedError,
     LoginChallengeError,
+    LoginLimitedError,
+    LoginRefusedError,
     MissingDependencyError,
-    NoCachedSessionError,
+    SessionRejectedError,
     UnsupportedError,
 )
 from ..models import STATION_CHANNEL, GuardMode
@@ -55,6 +58,9 @@ if TYPE_CHECKING:
     from ..station import Station
 
 LOGIN_CHALLENGE_ROUNDS = 3
+_LOGINS_WITH_CODE = 2
+"""Logins of the budget a sign-in with an e-mailed code takes: the one that asks for it and
+its answer."""
 NEW_CAPTCHA_PICTURE = "?"
 """The captcha prompt's answer that fetches a new picture instead (no login)."""
 _MQTT_CONNECT_WAIT = 30.0
@@ -271,25 +277,29 @@ async def cmd_settings(ctx: Context) -> int:
 
 async def cmd_login(ctx: Context) -> int:
     async with await open_account(ctx) as eufy:
-        answer: dict[str, str] = {}
         if not eufy.cache.loaded:
             await eufy.cache.async_load()
-        force = await _replaces_session(eufy)
-        for attempt in range(1, LOGIN_CHALLENGE_ROUNDS + 1):
-            try:
-                await eufy.async_login(**answer, force=force)
-                break
-            except LoginChallengeError as challenge:
-                if attempt == LOGIN_CHALLENGE_ROUNDS:
-                    # no attempt left to use an answer: do not ask for one
-                    raise UsageError(
-                        f"gave up after {LOGIN_CHALLENGE_ROUNDS} login challenges"
-                    ) from None
-                answer = await _answer_challenge(ctx, eufy, challenge)
-        await eufy.async_discover()
-        if eufy.cloud.session_untried:
-            # The cached list answered: ask eufy once, so a refused session is told here.
-            await eufy.async_probe_cloud_session()
+        # Running `login` is the user's decision to take the account back from another client,
+        # else to replace each session eufy still refuses. The question never logs in.
+        replaced = eufy.session_replaced
+        refused = [] if replaced else await eufy.cloud.async_refused_sessions()
+        left = {str(err.scope) for err in refused if not await _renew_session(ctx, eufy, err)}
+        await _log_in(ctx, eufy, force=replaced)
+        discovered = False
+        if not left:
+            # Its device list accepts the new sessions; the question then has none to ask.
+            with contextlib.suppress(SessionRejectedError):
+                await eufy.async_discover()
+                discovered = True
+        for err in await eufy.cloud.async_refused_sessions():
+            if err.scope not in left:
+                left.add(str(err.scope))
+                _tell_left(err.scope, f"eufy refuses its session ({err})", _LATER)
+        if left:
+            return EXIT_ERROR
+        if not discovered:
+            # No session is left to blame: get the list now, or raise why there is none.
+            await eufy.async_discover()
         # Setup time is when the user can still fix the network: say what it needs.
         paths = await eufy.async_probe_lan()
     print(f"Logged in; session cached in {ctx.store_path}")
@@ -299,23 +309,72 @@ async def cmd_login(ctx: Context) -> int:
     return 0
 
 
-async def _replaces_session(eufy: EufySecurity) -> bool:
-    """Whether running `login` is the user's decision to replace the cached session: another
-    client ended it, or eufy has accepted no call on it and still refuses it when asked. The
-    question itself never logs in."""
-    if eufy.session_replaced:
-        return True
-    if not eufy.cloud.session_untried:
+_LATER = f"run `{PROG} login` again later"
+
+
+def _tell_left(scope: str | None, why: str, then: str) -> None:
+    print(f"{PROG}: {scope}: {why}; {then}", file=sys.stderr)
+
+
+async def _renew_session(ctx: Context, eufy: EufySecurity, refused: SessionRejectedError) -> bool:
+    """Replace the session of one login scope; False, with the reason and the next step told,
+    when it could not be. A wrong password or code, and an unreachable cloud, raise."""
+    scope, cloud = str(refused.scope), eufy.cloud
+    status = cloud.cloud_status()
+    if scope not in status.regions:
+        return True  # the country lookup of an earlier login ended this scope
+    free = status.login_budget - status.regions[scope].logins_in_window
+    if refused.next_login_in is None and free < _LOGINS_WITH_CODE:
+        # The code would be e-mailed, and its answer refused.
+        window = render.duration(status.login_window)
+        # All of the budget is back after the window; a login hold-off can be longer.
+        full_in = max(status.login_window, status.regions[scope].next_login_allowed_in)
+        _tell_left(
+            scope,
+            f"not signed in to: a sign-in with an e-mailed code takes {_LOGINS_WITH_CODE} logins, "
+            f"and {max(free, 0)} of the {status.login_budget} allowed in {window} are left",
+            f"run `{PROG} login` again in {render.duration(full_in)}",
+        )
         return False
+    print(f"eufy refuses the {scope} session; signing in to {scope} again")
     try:
-        await eufy.cloud.async_get_nick_name(eufy.cloud.region, login=False)
-    except NoCachedSessionError:
-        return True  # refused, or its token ran out
+        await _log_in(ctx, eufy, force=True, scope=scope)
+    except LoginLimitedError as err:
+        wait = render.duration(err.retry_after)
+        _tell_left(scope, f"not signed in to: {err}", f"run `{PROG} login` again in {wait}")
+    except (LoginRefusedError, CloudApiError) as err:
+        aside = scope in cloud.refused_regions()
+        _tell_left(
+            scope,
+            f"eufy refused the login ({err})",
+            f"run `{PROG} devices --rescan-regions`, then `{PROG} login`" if aside else _LATER,
+        )
+    else:
+        print(f"Signed in to {scope}")
+        return True
     return False
 
 
+async def _log_in(
+    ctx: Context, eufy: EufySecurity, *, force: bool, scope: str | None = None
+) -> None:
+    """``async_login``, asking the user for the answer to each challenge."""
+    answer: dict[str, str] = {}
+    for attempt in range(1, LOGIN_CHALLENGE_ROUNDS + 1):
+        try:
+            await eufy.async_login(**answer, force=force, scope=scope)
+            return
+        except LoginChallengeError as challenge:
+            if attempt == LOGIN_CHALLENGE_ROUNDS:
+                # no attempt left to use an answer: do not ask for one
+                raise UsageError(
+                    f"gave up after {LOGIN_CHALLENGE_ROUNDS} login challenges"
+                ) from None
+            answer = await _answer_challenge(ctx, eufy, challenge, scope)
+
+
 async def _answer_challenge(
-    ctx: Context, eufy: EufySecurity, challenge: LoginChallengeError
+    ctx: Context, eufy: EufySecurity, challenge: LoginChallengeError, scope: str | None
 ) -> dict[str, str]:
     if challenge.kind == "verify_code":
         code = await ctx.ask("eufy e-mailed a verification code; enter it: ")
@@ -330,7 +389,7 @@ async def _answer_challenge(
             )
             if answer != NEW_CAPTCHA_PICTURE:
                 break
-            new = await eufy.async_new_captcha(login_id=challenge.login_id or None)
+            new = await eufy.async_new_captcha(login_id=challenge.login_id or None, scope=scope)
             captcha_id, image = new.captcha_id, new.captcha_image
         return {"captcha_id": captcha_id, "captcha_answer": answer, "login_id": challenge.login_id}
     raise challenge

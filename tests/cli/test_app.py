@@ -57,7 +57,7 @@ def restore_logging() -> Iterator[None]:
         (LoginLimitedError("100028", retry_after=7200), "next login is allowed in 2.0 h"),
         (LoginLimitedError("budget"), "in a while"),
         (SessionReplacedError(code=26084), "ends the other client's session"),
-        (SessionRejectedError("401", code=401), "right after a fresh login"),
+        (SessionRejectedError("401", code=401), "refuses the session of the last login"),
         (LoginRefusedError("401", code=401), "refused the login"),
         (LoginVerificationError("26006", code=26006), "refused the verification code"),
         (AuthenticationError("bad password"), "check the e-mail and password"),

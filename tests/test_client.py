@@ -333,6 +333,7 @@ async def test_discover_groups_devices_under_their_station() -> None:
             "captcha_answer": None,
             "login_id": "lid-42",
             "force": False,
+            "scope": None,
         }
     ]
     assert store.data is not None  # the cache was persisted on close
@@ -344,7 +345,9 @@ async def test_a_new_captcha_is_asked_of_the_cloud_without_a_login() -> None:
             super().__init__(*args, **kwargs)
             self.pictures: list[str | None] = []
 
-        async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+        async def async_new_captcha(
+            self, *, login_id: str | None = None, scope: str | None = None
+        ) -> LoginCaptcha:
             self.pictures.append(login_id)
             return LoginCaptcha(captcha_id="cap-2", captcha_image="data:,", region="eu")
 

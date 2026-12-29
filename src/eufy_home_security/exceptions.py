@@ -242,10 +242,10 @@ class NoCachedSessionError(CloudError):
     description fetch: with no cached session, an unloaded session cache or one
     expiring within the safety margin, they refuse before sending anything; when the
     cloud answers the cached session as expired, they raise it instead of logging in
-    again. Also raised, with nothing sent, for a login asked for a region that is no
-    login scope of the account. It is not an :class:`AuthenticationError` — the
-    credentials are not in question, so it must not start a reauth; the next ordinary
-    call that may log in restores the session.
+    again. Also raised, with no login sent, for a login asked for a region or ``scope``
+    that is no login scope of the account (a removed sign-in country). It is not an
+    :class:`AuthenticationError` — the credentials are not in question, so it must not
+    start a reauth; the next ordinary call that may log in restores the session.
     """
 
 
@@ -254,24 +254,34 @@ class AuthenticationError(CloudError):
 
 
 class SessionRejectedError(AuthenticationError):
-    """The cloud refuses the session a login just gave, so another login would not help.
+    """The cloud refuses the session a login gave, so another login would not help.
 
     HTTP 401 without the session-replaced code (26084), or a session-expired code, on a
-    session the cloud has accepted no call on since its login. The e-mail and password
-    (and an e-mailed code) were accepted. The session is kept and tried by every later
-    call. ``next_login_in`` is how many seconds from now the library waits before a call
+    session the cloud has accepted no call on since its login or, when that login needed
+    an e-mailed code, has answered no whole device list on. The e-mail and password (and
+    the code) were accepted. The session is kept and tried by every later call.
+    ``next_login_in`` is how many seconds from now the library waits before a call
     replaces it by a login of its own: 6 h after the login, then 12 h and 24 h while the
     cloud keeps refusing. None: it does not replace this session, because its login needed
     an e-mailed code; the user signs in again (``async_login(force=True)`` or
-    ``async_reauthenticate``, which go out at any time). ``code`` is the answer's body code
-    (the HTTP status when it has none). Not a takeover by another client:
-    :class:`SessionReplacedError` is that. The subclass :class:`LoginRefusedError` is the
-    other case: no session came of the login.
+    ``async_reauthenticate``, which go out at any time). ``scope`` is the login scope whose
+    session is refused (``"eu"``, an extra country's ``"eu:CH"``): pass it to those calls
+    to sign in to that one alone. ``code`` is the answer's body code (the HTTP status when
+    it has none). Not a takeover by another client: :class:`SessionReplacedError` is that.
+    The subclass :class:`LoginRefusedError` is the other case: no session came of the login.
     """
 
-    def __init__(self, message: str, *, code: int = 0, next_login_in: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int = 0,
+        next_login_in: float | None = None,
+        scope: str | None = None,
+    ) -> None:
         self.code = code
         self.next_login_in = next_login_in
+        self.scope = scope
         super().__init__(message)
 
 
@@ -284,7 +294,8 @@ class LoginRefusedError(SessionRejectedError):
     The library's own renewals raise this without contacting the cloud for
     ``next_login_in`` seconds (6 h, then 12 h and 24 h while it keeps refusing); None when
     an earlier session is still cached (``login_need`` is then ``NONE``) or no wait runs.
-    ``async_login`` and ``async_reauthenticate`` send a login at any time.
+    ``async_login`` and ``async_reauthenticate`` send a login at any time. ``scope`` is the
+    login scope the login was for.
     """
 
 

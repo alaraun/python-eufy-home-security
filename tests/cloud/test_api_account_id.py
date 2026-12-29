@@ -149,7 +149,7 @@ async def test_a_session_refused_right_after_its_login_costs_no_other_login(
     assert fake_mega.login_calls == 1
     assert [name for name, _ in fake_mega.refused] == ["devices"] * 3
     assert {error.code for error in errors} == {401}
-    assert "right after its login" in str(errors[0])
+    assert "refuses the session the last eu login gave" in str(errors[0])
     kept = await _reloaded(store)
     assert kept.cloud_session("eu")["auth_token"] == FAKE_AUTH_TOKEN
     assert kept.password == SYNTHETIC.password

@@ -71,6 +71,17 @@ _MAX_VALUE = 60
 _CARD_PARAMS = frozenset({"guard_mode", "sub_device_serials"})
 
 
+def duration(seconds: float | None) -> str:
+    """``retry_after`` for a person: "40 s", "25 min", "2.0 h", or "a while"."""
+    if seconds is None:
+        return "a while"
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
 def fmt_serial(serial: str | None, show: bool) -> str:
     """A serial for human output: redacted unless ``show``."""
     if not serial:
