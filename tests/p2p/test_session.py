@@ -84,6 +84,7 @@ from eufy_home_security.p2p.did import Did, static_key
 from eufy_home_security.p2p.encoder import StreamEncoder
 from eufy_home_security.p2p.media import (
     VIDEO_CODEC_H264,
+    LiveAudio,
     MediaDecoder,
     MediaFrame,
     MediaKeyType,
@@ -3669,6 +3670,98 @@ async def test_a_consumer_close_after_the_end_discards_what_is_left(
     summaries = [r for r in caplog.records if "closed after" in r.getMessage()]
     assert len(summaries) == 1
     assert "0 frame(s) dropped for a slow reader, 0 skipped" in summaries[0].getMessage()
+
+
+_PLAIN_AUDIO = bytes([2, 0, 0, 0, 10, 0])
+"""The subheader of clear audio whose header names its stream type."""
+_SILENT = "not delivered, the view stays silent while the camera sends it"
+
+
+def _audio_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The stream's lines about its audio, a closing line from its audio part on."""
+    return [m[m.index("audio") :] for m in caplog.messages if "audio" in m]
+
+
+def _start_live(stream: MediaStream, rsa_key: Any) -> None:
+    body = media_keyframe(rsa_key.public_key(), bytes(range(16)))
+    stream._feed(FrameType.VIDEO_FRAME, video_record(body, keyframe=True))
+
+
+async def test_a_live_view_logs_its_audio_kind_once_and_at_a_change(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    session, stream, rsa_key = _rsa_stream(station)
+    _start_live(stream, rsa_key)
+    floodlight = bytes([1, 0, 0, 0, 10, 3])
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        for subheader, stream_type, body in (
+            (_PLAIN_AUDIO, 0, MEDIA_AUDIO),
+            (_PLAIN_AUDIO, 7, b"\x8c\x01"),
+            (floodlight, 0, b"\xd5\xd5"),
+            (_PLAIN_AUDIO, 0, b"\x12\x34"),
+        ):
+            for _ in range(3):
+                record = audio_record(body, stream_type=stream_type)
+                stream._feed(FrameType.AUDIO_FRAME, record, 0, subheader)
+        await stream.aclose()
+    assert _audio_lines(caplog) == [
+        "audio is AAC-LC: delivered",
+        f"audio is AAC-ELD: {_SILENT}",
+        f"audio is other (g711, stream type 0): {_SILENT}",
+        "audio is other (aac, stream type 0): delivered as it came, a player may not play it",
+        "audio: 3 AAC-LC, 3 AAC-ELD (not delivered), 3 other (not delivered), 3 other",
+    ]
+    assert caplog.messages[0].startswith(f"{session._log_name}: media (cmd 1003 ch0) audio is ")
+    assert station.serial not in caplog.text
+
+
+async def test_the_closing_line_counts_the_audio_of_a_live_view(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """None, records dropped before the first picture, a view the client closes, and one that
+    fails; another camera's audio is not the view's."""
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        _, silent, rsa_key = _rsa_stream(station)
+        _start_live(silent, rsa_key)
+        silent._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 1, _PLAIN_AUDIO)
+        assert silent.other_camera_frames == 1
+        await silent.aclose()
+        _, early, rsa_key = _rsa_stream(station)
+        early._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        _start_live(early, rsa_key)
+        early._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        early._end()
+        _, failed, _ = _rsa_stream(station)
+        failed._fail(ProtocolError("lost"))
+    assert _audio_lines(caplog) == [
+        "audio: none",
+        "audio is AAC-LC: delivered",
+        "audio: 1 AAC-LC, 1 dropped",
+        "audio: none",
+    ]
+    assert caplog.messages[-1] == "media (cmd 1003 ch0) failed: lost; audio: none"
+
+
+async def test_a_recording_logs_nothing_about_its_audio(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, rsa_key = generate_media_rsa_key()
+    stream = MediaStream(
+        make_session(station, Provider(station)),
+        command=1025,
+        channel=0,
+        decoder=MediaDecoder(rsa_key),
+        stop_body=None,
+        first_frame_timeout=1.0,
+        idle_timeout=1.0,
+    )
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        _start_live(stream, rsa_key)
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        await stream.aclose()
+    assert stream.live_audio is LiveAudio.AAC_LC
+    assert _audio_lines(caplog) == []
+    assert caplog.messages[-1].endswith("0 quiet gap(s)")
 
 
 async def test_a_failed_or_closed_stream_has_not_ended(station: FakeStation) -> None:
@@ -9030,3 +9123,21 @@ async def test_ecb_scalar_before_send_hook_runs_once_on_retry(
         ]
     finally:
         await session.async_close()
+
+
+async def test_audio_a_live_view_drops_is_counted_apart(
+    station: FakeStation, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Audio the app plays nothing of, a record cut short, and one behind a full queue."""
+    _, stream, rsa_key = _rsa_stream(station)
+    _start_live(stream, rsa_key)
+    ignored = bytes([0, 0, 0, 0, 10, 0])
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.p2p.session.media_stream"):
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, ignored)
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO)[:-1], 0, _PLAIN_AUDIO)
+        stream._release_held()
+        stream._frames.extend([stream._frames[0]] * media_stream_module.MEDIA_QUEUE_FRAMES)
+        stream._feed(FrameType.AUDIO_FRAME, audio_record(MEDIA_AUDIO), 0, _PLAIN_AUDIO)
+        await stream.aclose()
+    assert caplog.messages[-1].endswith("; audio: 3 dropped")
+    assert not [m for m in caplog.messages if " audio is " in m]

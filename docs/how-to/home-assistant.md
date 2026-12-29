@@ -5186,7 +5186,9 @@ camera's channel): [rtc-signaling.md § Receiving](../protocol/rtc-signaling.md#
 table of which counts name which failing layer. For "the WebRTC live view has no sound":
 `audio` 0 is a camera that sends none (its microphone may be off), `audio_adts` 0 beside opened
 packets is AAC-ELD, which is not delivered, and `audio_unsupported` another format than AAC-LC at
-16 kHz mono (`audio_format`).
+16 kHz mono (`audio_format`). A debug log answers it for a P2P live view too: which audio came and
+whether it was delivered ([debug-logging.md § Sound of a live
+view](debug-logging.md#sound-of-a-live-view)).
 
 ### Last connects and commands
 

@@ -246,7 +246,10 @@ async def test_the_end_of_a_call_logs_its_receive_counts_once(
             await live.aclose()
     lines = [r for r in caplog.records if r.name == "eufy_home_security.rtc.live_stream"]
     assert [(r.levelno, r.getMessage()) for r in lines] == [
-        (logging.INFO, f"T8030***0001: RTC live call ended: {live.receive_stats.summary()}")
+        (
+            logging.INFO,
+            f"T8030***0001: RTC live call ended: {live.receive_stats.summary()}; audio: none",
+        )
     ]
     assert live.receive_stats.rtcp == 1
     assert str(VIDEO_SSRC) not in lines[0].getMessage()
@@ -273,7 +276,9 @@ async def test_a_call_whose_stop_fails_after_no_media_logs_its_counts_once(
                 await anext(live)
             await live.aclose()
     assert stop.count == 1
-    assert ended_lines(caplog) == [f"station: RTC live call ended: {live.receive_stats.summary()}"]
+    assert ended_lines(caplog) == [
+        f"station: RTC live call ended: {live.receive_stats.summary()}; audio: none"
+    ]
     assert "1 heartbeats" in ended_lines(caplog)[0]
 
 
@@ -298,7 +303,9 @@ async def test_a_close_cancelled_during_the_stop_logs_the_counts_once(
             with pytest.raises(asyncio.CancelledError):
                 await closing
             await live.aclose()
-    assert ended_lines(caplog) == [f"station: RTC live call ended: {live.receive_stats.summary()}"]
+    assert ended_lines(caplog) == [
+        f"station: RTC live call ended: {live.receive_stats.summary()}; audio: none"
+    ]
     assert client.closed
 
 
@@ -308,8 +315,29 @@ async def test_the_end_line_names_channel_0(caplog: pytest.LogCaptureFixture) ->
     with caplog.at_level(logging.INFO, logger="eufy_home_security.rtc.live_stream"):
         async with asyncio.timeout(1):
             await live.aclose()
-    expected = f"station: RTC live call on channel 0 ended: {live.receive_stats.summary()}"
+    expected = (
+        f"station: RTC live call on channel 0 ended: {live.receive_stats.summary()}; audio: none"
+    )
     assert ended_lines(caplog) == [expected]
+
+
+async def test_the_audio_lines_name_the_station_and_the_channel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, device = pair()
+    tx = FakeRtcMediaSender(VideoCodec.H264)
+    live = stream(client, Stops(), log_name="T8030***0001", channel=3)
+    with caplog.at_level(logging.DEBUG, logger="eufy_home_security.rtc"):
+        async with asyncio.timeout(1):
+            await send(device, tx.access_unit(keyframe(VideoCodec.H264), 0))
+            await send(device, [tx.audio_packet(aac_frame(), 0)])
+            assert [(await anext(live)).kind for _ in range(2)] == [
+                MediaKind.VIDEO,
+                MediaKind.AUDIO,
+            ]
+            await live.aclose()
+    assert "T8030***0001: RTC live call on channel 3 audio is AAC-LC: delivered" in caplog.messages
+    assert ended_lines(caplog)[0].endswith("; audio: 1 AAC-LC")
 
 
 async def test_a_quiet_stream_ends() -> None:
