@@ -28,6 +28,7 @@ from ..events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
+    DeviceListFetched,
     DeviceOnlineChanged,
     DevicesChanged,
     Event,
@@ -1226,6 +1227,12 @@ def _devices_line(event: DevicesChanged, show: bool) -> str:
 def _stations_line(event: StationsChanged, show: bool) -> str:
     changes = _serial_changes((("added", event.added), ("removed", event.removed)), show)
     return f"stations changed ({event.source or 'unknown'} list): {changes}"
+
+
+@_renders(DeviceListFetched)
+def _device_list_line(event: DeviceListFetched, _show: bool) -> str:
+    kept = f"; {', '.join(event.left_out)} as listed earlier" if event.left_out else ""
+    return f"device list fetched{kept}"
 
 
 @_renders(StationStateChanged)

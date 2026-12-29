@@ -27,6 +27,7 @@ from eufy_home_security.events import (
     CredentialsRefreshed,
     DetectedEventsCounted,
     DeviceAlarmChanged,
+    DeviceListFetched,
     DeviceOnlineChanged,
     DevicesChanged,
     Event,
@@ -171,6 +172,18 @@ def test_stations_changed_lines() -> None:
     assert render.render_event(both, now=NOW, show_serials=False) == (
         "[03:04:05] stations changed (cache list): added T8030***2345; removed T8010***2345"
     )
+
+
+@pytest.mark.parametrize(
+    ("left_out", "line"),
+    [
+        ((), "device list fetched"),
+        (("us", "eu:CH"), "device list fetched; us, eu:CH as listed earlier"),
+    ],
+)
+def test_a_fetched_device_list_line(left_out: tuple[str, ...], line: str) -> None:
+    event = DeviceListFetched(left_out=left_out)
+    assert render.render_event(event, now=NOW, show_serials=False) == f"[03:04:05] {line}"
 
 
 def test_security_event_line_names_the_recognised_person() -> None:

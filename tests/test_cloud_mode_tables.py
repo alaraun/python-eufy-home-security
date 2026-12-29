@@ -450,13 +450,17 @@ async def test_a_list_without_the_camera_is_no_fresh_copy(build: Build) -> None:
 async def test_a_record_a_refused_scope_listed_before_is_no_fresh_copy(
     build: Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The list another scope answered still names the camera."""
     rig = await build()
     region = rig.station.device.region
-    api = type(rig.client.cloud)
-    monkeypatch.setattr(api, "refused_regions", lambda _self: [region])
-    monkeypatch.setattr(api, "regions_to_list", lambda _self, **_: [region])
+    other = next(r for r in rig.client.cloud.login_scopes() if r != region)
+    rig.cloud.region_devices[other] = [station_device("T8030P2000054321")]
+    await rig.client.async_discover(rescan_regions=True)
+    monkeypatch.setattr(type(rig.client.cloud), "refused_regions", lambda _self: [region])
     with pytest.raises(CommunicationError, match="no current record"):
         await rig.set(notification=True)
+    assert rig.client.device_list_source == "fetched"
+    assert rig.station.serial in rig.client.listed_devices
     assert rig.fake.mode_tables_received == []
 
 

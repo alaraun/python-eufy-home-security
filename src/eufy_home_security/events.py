@@ -1667,6 +1667,22 @@ class StationsChanged:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceListFetched:
+    """A device list the cloud answered was applied to
+    :attr:`~.client.EufySecurity.listed_devices`, whether or not anything in it changed.
+
+    Emitted for each list a discovery, a cloud-state refresh or a session probe fetched, not
+    for a cached one, once ``listed_devices`` holds it and before the :class:`DevicesChanged`
+    and :class:`StationsChanged` of the same list. Only a fetched record carries
+    :attr:`~.cloud.models.CloudDevice.mac_address`. ``left_out`` names the login scopes the
+    list has no new answer of: their devices are the ones listed last. Two overlapping calls
+    can tell the same list twice.
+    """
+
+    left_out: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DetectedEventsCounted:
     """An observed increase in a camera's Detected Events counter (1192).
 
@@ -2277,6 +2293,7 @@ type Event = (
     | AccountMismatch
     | DevicesChanged
     | StationsChanged
+    | DeviceListFetched
     | StationStateChanged
     | DetectedEventsCounted
     | RecordedEventsCounted

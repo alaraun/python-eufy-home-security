@@ -14,7 +14,7 @@ from aioresponses import aioresponses
 
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.api import EufyCloudApi, _ScopeRefusedError
-from eufy_home_security.cloud.models import LoginCountry
+from eufy_home_security.cloud.models import DeviceListScopes, LoginCountry
 from eufy_home_security.exceptions import (
     CloudApiError,
     CommunicationError,
@@ -805,6 +805,9 @@ async def test_a_refused_extra_scope_keeps_the_devices_it_listed_last(
         _EXTRA_STATION_SN: "eu:CH",
     }
     assert api.refused_regions() == ["eu:CH"]
+    scopes = api.device_list_scopes
+    assert scopes == DeviceListScopes(answered=("eu",), refused=("eu:CH",))
+    assert (scopes.complete, scopes.left_out) == (True, ("eu:CH",))
 
 
 async def test_a_call_on_a_refused_extra_scope_raises_without_a_login(

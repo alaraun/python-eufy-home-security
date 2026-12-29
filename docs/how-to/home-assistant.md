@@ -312,11 +312,12 @@ the integration is the device list:
 - A refresh that cannot reach the cloud, or runs into a hold-off, returns the cached list,
   without the devices of a login scope no longer in use (a removed extra country).
 - `eufy.device_list_source` says how the last list was obtained: `"fetched"` (every scope
-  in use answered now: a whole, fresh list), `"cache"` (the cached list, covering every
-  scope in use), `"fallback"` (the cached list after a refresh the cloud did not answer)
-  or `"unsent"` (every scope suspended, nothing asked). Every one of them holds only
-  devices of the scopes in use, so a removed country's devices are gone from each; a
-  cleanup that must also see devices eufy stopped listing waits for `"fetched"`.
+  asked answered now; `eufy.device_list_scopes`, below, names the others), `"cache"` (the
+  cached list, covering every scope in use), `"fallback"` (the cached list after a refresh
+  the cloud did not answer) or `"unsent"` (every scope suspended, nothing asked). Every one
+  of them holds only devices of the scopes in use, so a removed country's devices are gone
+  from each; a cleanup that must also see devices eufy stopped listing waits for
+  `"fetched"`.
   `eufy.listed_devices` maps every serial of that list to its `CloudDevice`: built
   stations, stations served elsewhere, remote stations, paired and skipped devices.
   `eufy.unserved_devices` names the ones no built station serves, with what serves each
@@ -350,9 +351,28 @@ the integration is the device list:
   after the first that built a station, or whose list no longer names a built one, emits
   `StationsChanged(added, removed, source)` (station serials, each removal once): reload
   on it too. A removed station stays in `eufy.stations` until the client is rebuilt.
+- Every list the cloud answered emits `DeviceListFetched(left_out)`, changed or not: from a
+  discovery, the cloud-state refresh and the session probe, never for a cached list. It comes
+  when `eufy.listed_devices` holds the new list and before the `DevicesChanged` and
+  `StationsChanged` of the same list. Use it to read what only a fetched record carries
+  (`CloudDevice.mac_address`; the cached list has none) instead of looking on a timer.
+  `left_out` names the login scopes the list has no new answer of; their devices are the
+  ones listed last. Two overlapping calls can tell the same list twice.
+- `async_refresh_cloud_state(login=False)` costs no login on any path, for a refresh nobody
+  asked for (a page that opens): no country lookup, no login for a scope without a usable
+  session, no renewal of a session eufy no longer accepts. Such a scope is left out and keeps
+  the devices it listed last, so none of them looks deleted. `eufy.device_list_scopes` (a
+  `DeviceListScopes`) says what the last fetched list covers, each login scope in one field, as
+  `async_read_pending_invites()` does: `answered`, `failed` (its session is no longer
+  accepted), `not_asked` (no usable session), `refused` and `suspended`; `complete` is false
+  when a scope failed or was not asked. When that leaves no scope the call raises
+  `NoCachedSessionError` (a `CloudProblem` too, as every cloud failure): no reauth, the next
+  call that may log in restores the session. Like every refresh it falls back to the cached
+  list when the cloud cannot be reached.
 - `async_discover()` and `async_refresh_cloud_state()` may overlap (a "refresh" button during
-  the hourly refresh); the integration needs no lock. The list obtained last stands: a call
-  that finds a newer one taken before it applied its own applies the newer one.
+  the hourly refresh); the integration needs no lock. The answer asked for last stands, for
+  each login scope, however late an earlier request is answered, and a call that finds a newer
+  list taken before it applied its own applies the newer one.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh
@@ -4841,9 +4861,10 @@ refresh or session probe; clearing its repair issue is the integration's call.
 **Noticing a lost session while idle.** An account of HomeBases alone makes no
 authenticated cloud call on a timer, so a kick-out or a lapsed key identity would stay
 unseen until the next command needs the cloud. Call `await eufy.async_probe_cloud_session()`
-on a long interval (hours): one device-list fetch on the cached session that applies
-nothing (no `DevicesChanged`, no station update, no wake). It **never** answers from the
-cached list: every failure raises (and is reported once as a `CloudProblem`), including
+on a long interval (hours): one device-list fetch on the cached session, applied as the
+hourly cloud-state refresh applies its own (`DeviceListFetched`, then `DevicesChanged` when
+something changed: a probe can be what reloads the entry); no wake. It **never** answers from
+the cached list: every failure raises (and is reported once as a `CloudProblem`), including
 `CommunicationError` when the cloud could not be reached. It costs a login only where
 every call does (a session-expired answer); a lapsed key identity costs a key exchange.
 `async_discover(refresh=True)` and `async_refresh_cloud_state()` still fall back to the

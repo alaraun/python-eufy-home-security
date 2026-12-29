@@ -1096,15 +1096,14 @@ def test_a_lock_behind_a_station_this_client_does_not_build(
         cloud = FakeCloud(devices=[lock, hub] if listed == "same-region" else [lock])
         if listed in ("other-region", "refused-region"):
             cloud.region_devices["us"] = [hub]
-        account = Account(monkeypatch, cloud=cloud, include={HUB_SN: Reach.REMOTE})
+        store = MemoryStore()
+        if listed == "refused-region":  # it listed the station in an earlier run
+            earlier = Account(monkeypatch, cloud=cloud, store=store)
+            await earlier.eufy.async_discover(refresh=True)
+            await earlier.eufy.async_close()
+        account = Account(monkeypatch, cloud=cloud, store=store, include={HUB_SN: Reach.REMOTE})
         if listed == "refused-region":
-            hub["params"][0]["param_value"] = ""  # said nothing while it was still listed
-            await account.eufy.async_discover(refresh=True)
             monkeypatch.setattr(account.eufy.cloud, "refused_regions", lambda: ["us"])
-            for cached in account.eufy.cache.cached_devices() or ():
-                for param in cached.get("params", ()):
-                    if cached["device_sn"] == HUB_SN:
-                        param["param_value"] = "0"
         await account.start()
         assert (HUB_SN in account.eufy.remote_stations) is (listed != "unlisted")
         await asyncio.sleep(2 * MINUTE)

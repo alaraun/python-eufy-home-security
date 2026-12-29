@@ -332,7 +332,9 @@ scope and in this order **[declared: app]**:
 Each house's answer is merged as the app merges it: it replaces every entry of that
 house (`house_id`) and every entry of a serial it names. A scope is suspended only when
 the merged list is empty, i.e. when every list is. Each fetch costs two requests plus
-one per house per scope.
+one per house per scope. Of two fetches that overlap, each scope keeps the answer asked for
+last, in the cached list too; that is the library's rule (the app joins a request for the
+same house that is less than 10 s old **[declared: app]**).
 
 The device entries:
 

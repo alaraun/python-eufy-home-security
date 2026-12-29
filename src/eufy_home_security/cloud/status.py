@@ -14,7 +14,8 @@ from enum import StrEnum
 from typing import Literal
 
 type DeviceListSource = Literal["fetched", "cache", "fallback", "unsent"]
-"""Where the last device list came from: ``"fetched"`` every scope asked answered now;
+"""Where the last device list came from: ``"fetched"`` the cloud answered now, for the scopes
+:attr:`~.api.EufyCloudApi.device_list_scopes` names;
 ``"cache"`` the cached list, which covers every scope in use (nothing sent);
 ``"fallback"`` the cached list after a refresh the cloud did not answer (a network error
 or a throttle), without devices of scopes no longer in use; ``"unsent"`` every scope in
