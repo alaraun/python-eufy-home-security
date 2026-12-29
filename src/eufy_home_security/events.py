@@ -35,6 +35,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from ._logging import LogThrottle, redact_serial
+from .devices.locks import PUSH_STATES
 from .devices.recipes import PresetPosition
 from .devices.support import Evidence, Support
 from .exceptions import (
@@ -1017,7 +1018,9 @@ class SecurityEvent:
         A ``msg_type`` 14 (MOTION_SENSOR) push is MOTION whatever its ``e`` and
         ``event_type`` say, as the eufy app shows it. A doorbell press (3103) stays
         DOORBELL_PRESS on any push, as the eufy app's lock and doorbell push paths take a
-        press from the ``event_type`` alone.
+        press from the ``event_type`` alone. A code that sets a lock's state
+        (:data:`~.devices.locks.PUSH_STATES`) names no detection on a SECURITY push,
+        whatever its ``person_name`` and ``fetch_id`` say.
         """
         meanings = self._line_meanings()
         if meanings is not None and self.event_type in meanings.event_types:
@@ -1027,6 +1030,8 @@ class SecurityEvent:
         wire = _enum_or_none(DetectionType, self.event_type)
         if self.msg_type != PushMessageType.SECURITY or wire is DetectionType.DOORBELL_PRESS:
             return wire
+        if self.event_type in PUSH_STATES:
+            return None
         if self.person_name is not None:
             return DetectionType.IDENTITY_PERSON
         if self.fetch_id is None:
