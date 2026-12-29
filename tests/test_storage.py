@@ -639,6 +639,16 @@ async def test_a_due_save_writes_at_once_or_can_be_dropped() -> None:
     assert store.saves == saves
 
 
+async def test_a_replaced_scheduled_save_writes_nothing_of_its_own() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(0.02)
+    cache.schedule_save(0)  # replaces it
+    await asyncio.sleep(0.05)
+    assert store.saves == 1
+
+
 async def test_the_earliest_scheduled_save_counts() -> None:
     store = _CountingStore()
     cache = SessionCache(store, "user@example.com")
