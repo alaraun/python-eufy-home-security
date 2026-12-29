@@ -16,7 +16,7 @@ from eufy_home_security import client as client_module
 from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.models import CloudDevice
-from eufy_home_security.events import DevicesChanged, Event, StationsChanged
+from eufy_home_security.events import DeviceListFetched, DevicesChanged, Event, StationsChanged
 from eufy_home_security.exceptions import CommunicationError, SessionReplacedError, StorageError
 from eufy_home_security.identity import StationClaims
 from eufy_home_security.p2p.transport import ConnectPath
@@ -202,6 +202,24 @@ async def test_a_list_asked_for_earlier_and_answered_last_changes_nothing(
     await within(first)
     assert home.names() == {"Back"}
     assert home.changes() == changes
+    await home.eufy.async_close()
+
+
+async def test_an_overtaken_call_tells_the_scopes_the_newer_list_leaves_out(
+    waits: Waits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = Home()
+    home.cloud.region_devices["us"] = [station_device(GARAGE, name="Garage")]
+    await home.eufy.async_discover(rescan_regions=True)
+    held = waits.hold()
+    first = home.start("refresh")
+    await reached(held.reached)
+    home.events.clear()
+    monkeypatch.setattr(home.eufy.cloud, "regions_with_session", lambda: ["eu"])
+    await home.eufy.async_refresh_cloud_state(login=False)
+    held.release()
+    await within(first)
+    assert home.events == [DeviceListFetched(left_out=("us",))] * 2
     await home.eufy.async_close()
 
 

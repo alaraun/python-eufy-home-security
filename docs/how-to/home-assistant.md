@@ -312,11 +312,12 @@ the integration is the device list:
 - A refresh that cannot reach the cloud, or runs into a hold-off, returns the cached list,
   without the devices of a login scope no longer in use (a removed extra country).
 - `eufy.device_list_source` says how the last list was obtained: `"fetched"` (every scope
-  in use answered now: a whole, fresh list), `"cache"` (the cached list, covering every
-  scope in use), `"fallback"` (the cached list after a refresh the cloud did not answer)
-  or `"unsent"` (every scope suspended, nothing asked). Every one of them holds only
-  devices of the scopes in use, so a removed country's devices are gone from each; a
-  cleanup that must also see devices eufy stopped listing waits for `"fetched"`.
+  asked answered now; `eufy.device_list_scopes`, below, names the others), `"cache"` (the
+  cached list, covering every scope in use), `"fallback"` (the cached list after a refresh
+  the cloud did not answer) or `"unsent"` (every scope suspended, nothing asked). Every one
+  of them holds only devices of the scopes in use, so a removed country's devices are gone
+  from each; a cleanup that must also see devices eufy stopped listing waits for
+  `"fetched"`.
   `eufy.listed_devices` maps every serial of that list to its `CloudDevice`: built
   stations, stations served elsewhere, remote stations, paired and skipped devices.
   `eufy.unserved_devices` names the ones no built station serves, with what serves each
@@ -357,6 +358,17 @@ the integration is the device list:
   (`CloudDevice.mac_address`; the cached list has none) instead of looking on a timer.
   `left_out` names the login scopes the list has no new answer of; their devices are the
   ones listed last.
+- `async_refresh_cloud_state(login=False)` costs no login on any path, for a refresh nobody
+  asked for (a page that opens): no country lookup, no login for a scope without a usable
+  session, no renewal of a session eufy no longer accepts. Such a scope is left out and keeps
+  the devices it listed last, so none of them looks deleted. `eufy.device_list_scopes` (a
+  `DeviceListScopes`) says what the last fetched list covers, each login scope in one field, as
+  `async_read_pending_invites()` does: `answered`, `failed` (its session is no longer
+  accepted), `not_asked` (no usable session), `refused` and `suspended`; `complete` is false
+  when a scope failed or was not asked. When that leaves no scope the call raises
+  `NoCachedSessionError` (a `CloudProblem` too, as every cloud failure): no reauth, the next
+  call that may log in restores the session. Like every refresh it falls back to the cached
+  list when the cloud cannot be reached.
 - `async_discover()` and `async_refresh_cloud_state()` may overlap (a "refresh" button during
   the hourly refresh); the integration needs no lock. The answer asked for last stands, for
   each login scope, however late an earlier request is answered, and a call that finds a newer

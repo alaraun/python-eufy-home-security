@@ -1,5 +1,5 @@
-"""What a fetched device list tells the consumer: the event of every list applied, and the lists
-the session probe fetches."""
+"""What a fetched device list tells the consumer: the event of every list applied, the lists the
+session probe fetches, and the refresh that may not log in."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from eufy_home_security.events import (
     Event,
     StationsChanged,
 )
-from eufy_home_security.exceptions import CommunicationError
+from eufy_home_security.exceptions import CommunicationError, NoCachedSessionError
 from eufy_home_security.testing import (
     SYNTHETIC,
     FakeCloud,
@@ -33,9 +33,9 @@ class Home:
     """A client on a fake cloud with a warm store. ``events`` pairs each event with the camera's
     address and name in ``listed_devices`` when it came."""
 
-    def __init__(self) -> None:
+    def __init__(self, **regions: list[dict[str, Any]]) -> None:
         camera = {**camera_device(), "wifi_mac": MAC}
-        self.cloud = FakeCloud(devices=[station_device(), camera])
+        self.cloud = FakeCloud(devices=[station_device(), camera], region_devices=regions)
         store = warm_store(email=SYNTHETIC.email, cloud=self.cloud)
         self.eufy: EufySecurity = build_eufy_security(
             email=SYNTHETIC.email, store=store, cloud=self.cloud
@@ -124,4 +124,56 @@ async def test_a_probe_the_cloud_does_not_answer_leaves_the_list_as_it_was() -> 
         await home.eufy.async_probe_cloud_session()
     assert home.events == []
     assert home.eufy.listed_devices[CAMERA].name != "Back"
+    await home.eufy.async_close()
+
+
+async def test_a_refresh_without_a_login_keeps_the_devices_of_a_scope_without_a_session() -> None:
+    """Their stations keep their records, and nothing says they are gone."""
+    home = Home(us=[station_device(GARAGE, name="Garage")])
+    await home.eufy.async_discover()
+    del home.eufy.cache.section("cloud")["sessions"]["us"]
+    home.change()
+    home.cloud.region_devices["us"] = []
+    home.cloud.calls.clear()
+    await home.eufy.async_refresh_cloud_state(login=False)
+    assert home.cloud.calls == ["devices", "houses"]
+    assert [e for e, _, _ in home.events] == [
+        DeviceListFetched(left_out=("us",)),
+        DevicesChanged(station_sn=HOME, firmware=(CAMERA,)),
+    ]
+    scopes = home.eufy.device_list_scopes
+    assert scopes is not None
+    assert (scopes.answered, scopes.not_asked) == (("eu",), ("us",))
+    assert home.eufy.listed_devices[GARAGE].name == "Garage"
+    assert [s.serial for s in await home.eufy.async_discover()] == [HOME, GARAGE]
+    await home.eufy.async_close()
+
+
+async def test_a_scope_left_out_keeps_the_address_of_its_answer_in_this_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = Home(us=[{**station_device(GARAGE, name="Garage"), "wifi_mac": MAC}])
+    await home.eufy.async_discover(refresh=True)
+    monkeypatch.setattr(home.eufy.cloud, "regions_with_session", lambda: ["eu"])
+    await home.eufy.async_refresh_cloud_state(login=False)
+    assert home.events[-1][0] == DeviceListFetched(left_out=("us",))
+    assert home.eufy.listed_devices[GARAGE].mac_address == MAC
+    await home.eufy.async_close()
+
+
+async def test_a_refresh_without_a_login_and_without_a_session_changes_nothing() -> None:
+    home = Home()
+    await home.eufy.async_discover()
+    assert home.eufy.device_list_scopes is None
+    home.eufy.cache.section("cloud")["sessions"].clear()
+    home.eufy.cloud._identities.clear()
+    home.change()
+    home.cloud.calls.clear()
+    with pytest.raises(NoCachedSessionError):
+        await home.eufy.async_refresh_cloud_state(login=False)
+    assert home.cloud.calls == []
+    assert DeviceListFetched not in home.kinds()
+    assert home.eufy.listed_devices[CAMERA].name != "Back"
+    await home.eufy.async_refresh_cloud_state()
+    assert home.eufy.listed_devices[CAMERA].name == "Back"
     await home.eufy.async_close()

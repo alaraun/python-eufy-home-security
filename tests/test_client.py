@@ -26,7 +26,12 @@ from eufy_home_security.client import EufySecurity
 from eufy_home_security.cloud import crypto
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi, HttpSession, _SessionExpiredError
 from eufy_home_security.cloud.const import KEY_REFRESH_SLOW_RETRY, CloudCode
-from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptcha
+from eufy_home_security.cloud.models import (
+    CloudDevice,
+    CloudInvite,
+    DeviceListScopes,
+    LoginCaptcha,
+)
 from eufy_home_security.cloud.status import DeviceListSource, LoginNeed
 from eufy_home_security.devices.capabilities import Capability
 from eufy_home_security.devices.lock_routes import LockForm
@@ -213,6 +218,7 @@ class StubCloud:
         self.scanned_codes: list[list[str]] = []
         self.device_list_source: DeviceListSource | None = "fetched"
         self.device_list_order = 0
+        self.device_list_scopes: DeviceListScopes | None = DeviceListScopes()
 
     def refused_regions(self) -> list[str]:
         return []
@@ -221,7 +227,7 @@ class StubCloud:
         self.logins.append(kwargs)
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         return [
             CloudDevice(
@@ -610,7 +616,7 @@ class BadSerialCloud(StubCloud):
     """
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         devices = await super().async_get_devices(refresh=refresh)
         return [
@@ -5540,7 +5546,7 @@ class FirmwareCloud(StubCloud):
         self.checks: list[tuple[str, str, str]] = []
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         return [
             CloudDevice(

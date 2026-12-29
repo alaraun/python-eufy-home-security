@@ -25,7 +25,7 @@ from eufy_home_security.cli import commands
 from eufy_home_security.cli.commands import Context, date_window, select_station
 from eufy_home_security.cli.config import EXIT_ERROR, UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
-from eufy_home_security.cloud.models import CloudDevice, CloudInvite, LoginCaptcha
+from eufy_home_security.cloud.models import CloudDevice, CloudInvite, DeviceListScopes, LoginCaptcha
 from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
     LoginChallengeError,
@@ -62,6 +62,7 @@ class StubCloud:
     paired: ClassVar[list[CloudDevice]] = []
     device_list_source: ClassVar[str] = "fetched"
     device_list_order: ClassVar[int] = 0
+    device_list_scopes: ClassVar[DeviceListScopes] = DeviceListScopes()
 
     region = "eu"
 
@@ -81,7 +82,7 @@ class StubCloud:
             raise StubCloud.challenge
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         StubCloud.device_refreshes.append(refresh)
         StubCloud.rescans.append(rescan_regions)
@@ -291,7 +292,7 @@ class ListedCloud(StubCloud):
     """The stub cloud with the camera on an unbundled product code the cloud describes."""
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         devices = await super().async_get_devices(refresh=refresh, rescan_regions=rescan_regions)
         return [

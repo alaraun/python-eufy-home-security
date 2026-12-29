@@ -78,6 +78,7 @@ from .models import (
     CloudFace,
     CloudHouse,
     CloudInvite,
+    DeviceListScopes,
     FirmwareUpdate,
     LoginCaptcha,
     LoginCountry,
@@ -560,6 +561,9 @@ class EufyCloudApi:
         """The number the last device list was stored under, read like
         :attr:`device_list_source`: a higher one is a newer list, 0 one of an earlier run. A
         list stored later never holds an older answer of a scope."""
+        self.device_list_scopes: DeviceListScopes | None = None
+        """The login scopes of the last device list fetched in this process, read like
+        :attr:`device_list_source`; None before the first."""
         self._lists_stored = 0
         self._lists_asked = 0
         self._answers: dict[str, _ScopeAnswer] = {}
@@ -2598,7 +2602,7 @@ class EufyCloudApi:
     # ── devices, owner id ────────────────────────────────────────────────────
 
     async def async_get_devices(
-        self, *, refresh: bool = False, rescan_regions: bool = False
+        self, *, refresh: bool = False, rescan_regions: bool = False, login: bool = True
     ) -> list[CloudDevice]:
         """Every device on the account (``app/house/get_devs_list``), cached.
 
@@ -2610,7 +2614,8 @@ class EufyCloudApi:
         to the cache when there is one, so a Home Assistant restart during a cloud
         outage still comes up. A refusal from the cloud itself (a kick-out, a key
         identity a new key exchange did not restore, a credential or body-code error)
-        always raises. :meth:`async_fetch_devices` never falls back.
+        always raises. :meth:`async_fetch_devices` never falls back; ``login`` is passed
+        to it.
         """
         if not (refresh or rescan_regions):
             cached = self._cache.cached_devices()
@@ -2620,7 +2625,7 @@ class EufyCloudApi:
                 self.device_list_order = self._lists_stored
                 return [CloudDevice.from_api(d) for d in cached]
         try:
-            return await self.async_fetch_devices(rescan_regions=rescan_regions)
+            return await self.async_fetch_devices(rescan_regions=rescan_regions, login=login)
         except (CommunicationError, RateLimitedError) as err:
             cached = self._cache.cached_devices()
             if cached is None:
@@ -2659,7 +2664,9 @@ class EufyCloudApi:
             return False
         return True
 
-    async def async_fetch_devices(self, *, rescan_regions: bool = False) -> list[CloudDevice]:
+    async def async_fetch_devices(
+        self, *, rescan_regions: bool = False, login: bool = True
+    ) -> list[CloudDevice]:
         """The device list fetched from the cloud now, cached; every failure raises.
 
         Asks each login scope of :meth:`regions_to_list` (``rescan_regions``: every
@@ -2674,16 +2681,25 @@ class EufyCloudApi:
         Of two overlapping calls each scope's part is the answer asked for last, however
         late the other one comes.
         Sets :attr:`device_list_source` (``"fetched"``, or ``"unsent"`` when nothing
-        was sent) and :attr:`device_list_order`.
+        was sent), :attr:`device_list_order` and, for a fetched list,
+        :attr:`device_list_scopes`.
+
+        Without ``login`` no country is looked up and nothing logs in: a scope without a
+        usable session is not asked, one whose session the cloud no longer accepts is not
+        renewed, and both keep the devices they listed last. :class:`NoCachedSessionError`
+        when no scope answered for that reason.
         """
-        async with self._login_lock:
-            if not self.session_replaced and self._login_possible():
-                # The scopes follow the countries: look them up (no login) first.
-                await self._resolve_login_country(retry=True)
-            if rescan_regions:
-                self._extras_answered.clear()
-                self._cache.section("cloud").pop(_REFUSED_KEY, None)
-            await self._resolve_extra_countries()
+        if login:
+            async with self._login_lock:
+                if not self.session_replaced and self._login_possible():
+                    # The scopes follow the countries: look them up (no login) first.
+                    await self._resolve_login_country(retry=True)
+                if rescan_regions:
+                    self._extras_answered.clear()
+                    self._cache.section("cloud").pop(_REFUSED_KEY, None)
+                await self._resolve_extra_countries()
+        else:
+            self._raise_if_replaced()
         regions = self.regions_to_list(rescan=rescan_regions)
         if not regions:
             _LOGGER.info(
@@ -2697,14 +2713,27 @@ class EufyCloudApi:
                 CloudDevice.from_api(d) for d in self._in_scope(self._cache.cached_devices() or ())
             ]
         answers: dict[str, _ScopeAnswer] = {}
-        for region in regions:
+        failed: list[str] = []
+        usable = regions if login else self.regions_with_session()
+        not_asked = tuple(r for r in regions if r not in usable)
+        for region in (r for r in regions if r in usable):
             self._lists_asked = asked = self._lists_asked + 1
             try:
-                raw = await self._account_entries(region)
+                raw = await self._account_entries(region, login=login)
             except _ScopeRefusedError:
                 continue  # skipped until a rescan; the other scopes carry on
+            except NoCachedSessionError as err:
+                if login:
+                    raise
+                _LOGGER.debug("the %s region is left out of the device list: %s", region, err)
+                failed.append(region)
+                continue
             answers[region] = asked, raw
             _LOGGER.info("the %s region lists %d device(s)", region, len(raw))
+        if not answers and (failed or not_asked):
+            raise NoCachedSessionError(
+                f"no usable cloud session for {', '.join((*failed, *not_asked))}; not logging in"
+            )
         listed = self._cache.section("cloud").setdefault("listed", {})
         for region, answer in answers.items():
             held = self._answers.get(region)
@@ -2728,7 +2757,16 @@ class EufyCloudApi:
         devices = [CloudDevice.from_api(d) for d in entries]
         for device in devices:
             _LOGGER.debug("  %r", device)
+        told, refused = {*answers, *failed, *not_asked}, self.refused_regions()
+        rest = [r for r in self.login_scopes() if r not in told]
         self.device_list_source, self.device_list_order = "fetched", order
+        self.device_list_scopes = DeviceListScopes(
+            answered=tuple(answers),
+            failed=tuple(failed),
+            not_asked=not_asked,
+            refused=tuple(r for r in rest if r in refused),
+            suspended=tuple(r for r in rest if r not in refused),
+        )
         return devices
 
     def _listed_entries(self, answered: Sequence[str]) -> list[dict[str, Any]]:
@@ -2758,16 +2796,16 @@ class EufyCloudApi:
                 entries.append({**entry, REGION_KEY: region})
         return entries
 
-    async def _account_entries(self, region: str) -> list[Mapping[str, Any]]:
+    async def _account_entries(self, region: str, *, login: bool) -> list[Mapping[str, Any]]:
         """Every raw device entry ``region`` lists for the account, the way the eufy app's
         house selector shows them **[declared: app]**: the account-wide list, then the
         house list and each house's own list, merged by :func:`_merge_house`. A shared
         home's devices can be in its house's list only (see docs/protocol/cloud.md
         § Device list)."""
-        entries = await self._house_entries(region, _house_devices_body(_ALL_HOUSES), login=True)
-        for house in await self.async_list_houses(region):
+        entries = await self._house_entries(region, _house_devices_body(_ALL_HOUSES), login=login)
+        for house in await self.async_list_houses(region, login=login):
             answer = await self._house_entries(
-                region, _house_devices_body(house.house_id), login=True
+                region, _house_devices_body(house.house_id), login=login
             )
             _LOGGER.debug("a house of the %s region lists %d device(s)", region, len(answer))
             entries = _merge_house(entries, house.house_id, answer)

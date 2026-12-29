@@ -672,7 +672,44 @@ class CloudInvite:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class PendingInvites:
+class ScopeCoverage:
+    """The login scopes (a region, or an extra country's ``<region>:<country>``) one read
+    covered, each in one field, in login-scope order."""
+
+    answered: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    not_asked: tuple[str, ...] = ()
+    refused: tuple[str, ...] = ()
+    suspended: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """Whether every login scope answered except the refused and suspended ones, which
+        no login or device list asks until a rescan."""
+        return not self.failed and not self.not_asked
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceListScopes(ScopeCoverage):
+    """The login scopes a fetched device list covers
+    (:attr:`~eufy_home_security.EufySecurity.device_list_scopes`).
+
+    ``answered``: the list has the scope's answer. ``failed``: asked without a login, and the
+    cloud no longer accepts its session. ``not_asked``: no usable session, and the fetch was
+    not to log in. ``refused``: the cloud refused its login
+    (:meth:`~.api.EufyCloudApi.refused_regions`). ``suspended``: its last device list was
+    empty, so it has no device in this one.
+    """
+
+    @property
+    def left_out(self) -> tuple[str, ...]:
+        """The scopes without a new answer whose devices, if any, are in the list as the
+        scope listed them last."""
+        return (*self.failed, *self.not_asked, *self.refused)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PendingInvites(ScopeCoverage):
     """One read of the invitations the account has not accepted, and the login scopes it
     covered (:meth:`~eufy_home_security.EufySecurity.async_read_pending_invites`).
 
@@ -688,17 +725,6 @@ class PendingInvites:
     """
 
     invites: tuple[CloudInvite, ...] = ()
-    answered: tuple[str, ...] = ()
-    failed: tuple[str, ...] = ()
-    not_asked: tuple[str, ...] = ()
-    refused: tuple[str, ...] = ()
-    suspended: tuple[str, ...] = ()
-
-    @property
-    def complete(self) -> bool:
-        """Whether every login scope answered except the refused and suspended ones, which
-        no login or device list asks until a rescan."""
-        return not self.failed and not self.not_asked
 
     def covers(self, regions: Iterable[str]) -> bool:
         """Whether the read is :attr:`complete` and none of ``regions`` (an earlier read's
