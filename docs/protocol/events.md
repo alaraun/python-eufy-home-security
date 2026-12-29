@@ -239,7 +239,7 @@ Both decoders lift the same fields from the inner payload:
 | `alarm_delay` | `alarm_delay` | seconds |
 | `user` | `arming_user` | who armed, as a code |
 | `user_name` | `user_name` | whatever the arming client sent; **not authenticated** |
-| `nick_name` / `person_name` | `person_name` | the identified person (event 3111) |
+| `person_name` (short key `f`); `nick_name` on event 3111 only | `person_name` | the identified person. On a lock's push `nick_name` is the user of the lock **[app]**; on any event but 3111 it is not lifted (the app's doorbell notification also shows it on 3112, which stays a stranger here) |
 | `push_count` | `push_count` | |
 
 Derived properties, which apply the authentication rule of the frame:

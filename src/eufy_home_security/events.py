@@ -712,18 +712,24 @@ class PushFieldReader:
         ``alarm_type`` is the inner ``type``, lifted only on alarm and alarm-delay
         pushes (elsewhere ``type`` means something else). ``guard_mode`` is not
         included: read it with :meth:`guard_mode`, after the event time.
+
+        ``nick_name`` is lifted only on an IDENTITY_PERSON event, where the eufy app shows
+        it as the recognised person. On other pushes it can be an account's name, such as a
+        lock's user.
         """
         msg_type = coerce_int(inner.get("msg_type"))
+        event_type = coerce_int(inner.get("event_type"))
+        person_name = payload_text(inner.get("person_name"))
+        if person_name is None and event_type == DetectionType.IDENTITY_PERSON:
+            person_name = payload_text(inner.get("nick_name"))
         alarm = msg_type in (PushMessageType.ALARM, PushMessageType.ALARM_DELAY)
         return {
             "channel": coerce_int(inner.get("channel")),
             "device_name": payload_text(inner.get("name"))
             or payload_text(inner.get("device_name")),
             "msg_type": msg_type,
-            "event_type": coerce_int(inner.get("event_type")),
-            "person_name": (
-                payload_text(inner.get("person_name")) or payload_text(inner.get("nick_name"))
-            ),
+            "event_type": event_type,
+            "person_name": person_name,
             "push_count": coerce_int(inner.get("push_count")),
             "short_form": "a" in inner,
             "alarm_type": coerce_int(inner.get("type")) if alarm else None,
