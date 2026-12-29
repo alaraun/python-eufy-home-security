@@ -4829,9 +4829,7 @@ async def test_values_after_an_own_stations_read_land_where_the_read_put_them() 
         assert {dev for dev, _ in session.params} == {255, 0}
 
 
-async def test_an_own_stations_255_block_in_a_frame_of_its_own_wins_every_time(
-    short_settle: None,
-) -> None:
+async def test_an_own_stations_255_block_in_a_frame_of_its_own_wins_every_time() -> None:
     """Blocks 0 and 255 with different values, one frame each: 255 keeps the station's
     value and 0 the device's, over repeated reads without a change."""
     station = FakeStation(
@@ -4887,7 +4885,7 @@ async def test_a_paired_device_on_an_own_stations_channel_keeps_its_block(own_la
         assert dump.devices[0] == {1101: "64", 1224: "1"}
 
 
-async def test_a_paired_devices_lone_frame_is_not_an_own_stations(short_settle: None) -> None:
+async def test_a_paired_devices_lone_frame_is_not_an_own_stations() -> None:
     station = FakeStation(
         receipt_len=STANDALONE_RECEIPT_LEN, params={3: {1101: "64"}, 255: {1224: "1"}}
     )
@@ -4903,9 +4901,7 @@ async def test_a_paired_devices_lone_frame_is_not_an_own_stations(short_settle: 
         }
 
 
-async def test_a_hub_never_takes_an_unlisted_channels_frame_for_its_own(
-    short_settle: None,
-) -> None:
+async def test_a_hub_never_takes_an_unlisted_channels_frame_for_its_own() -> None:
     station = FakeStation(params={255: {1101: "9"}, 5: {1101: "64"}})
     async with _own_station(station, block_aliases=None) as (session, _):
         await session.async_get_params(timeout=2.0)
