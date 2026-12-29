@@ -967,7 +967,8 @@ reads the record's XZYH subheader, byte 0 the **media version** `v` and byte 3 t
   recording's `v` 9 audio, under the PIN key, is dropped); otherwise version 1 is AAC-LC
   and a later version names its stream type in header byte 5 (0 = AAC-LC, 7 = AAC-ELD).
   The library delivers AAC-LC only (`AudioVariant`); `MediaStream.live_audio`
-  (`LiveAudio`) says what the latest audio record carried.
+  (`LiveAudio`) says what the latest audio record carried, and the
+  [debug log](../how-to/debug-logging.md#sound-of-a-live-view) names it per live view.
 - A stream whose video arrives in a variant its key does not decode (`ecc` on an RSA
   stream, `rsa_prefix` on an ECC one, `e2e` on a live stream) before its first keyframe
   fails with `UnsupportedError` naming the variant; a recording's `v` 9 record fails it

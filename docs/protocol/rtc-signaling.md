@@ -840,10 +840,12 @@ applies names the layer that fails:
 call, which it decides from the station's model, not from the packets.
 
 Each drop reason is logged once per call with the packet's payload type and size (a
-parameter set with its NAL type and size); closing the live view logs the counts on one
-INFO line naming the station and the camera's channel, and `Station.stats().rtc_live_call`
-holds the newest call's counts with its camera's channel, one whose live open failed after
-its connection came up included (library rules).
+parameter set with its NAL type and size), the kind of the audio when it is first known and at
+a change ([debug-logging.md](../how-to/debug-logging.md#sound-of-a-live-view)); closing the
+live view logs the counts and the audio that came on one INFO line naming the station and the
+camera's channel, and `Station.stats().rtc_live_call` holds the newest call's counts with its
+camera's channel, one whose live open failed after its connection came up included (library
+rules).
 
 ### Feedback **[app]**
 

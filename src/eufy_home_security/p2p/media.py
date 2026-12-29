@@ -281,6 +281,15 @@ def live_audio_of(subheader: bytes | None, payload: bytes, clear: bytes | None) 
     return None if stream_type == _AUDIO_STREAM_AAC else LiveAudio.OTHER
 
 
+def audio_record_label(subheader: bytes | None, payload: bytes) -> str:
+    """The format fields of an AUDIO_FRAME record for a log line, no payload bytes: its
+    variant (:func:`audio_variant`) and its stream type (``"g711, stream type 0"``)."""
+    variant = audio_variant(subheader, payload) if subheader else AudioVariant.AAC
+    if len(payload) <= _AUDIO_STREAM_TYPE_OFFSET:
+        return str(variant)
+    return f"{variant}, stream type {payload[_AUDIO_STREAM_TYPE_OFFSET]}"
+
+
 def media_variant_label(frame_type: int, payload: bytes, subheader: bytes) -> str | None:
     """``"video:<variant>"`` / ``"audio:<variant>"`` for a media record (diagnostics);
     None for another frame type."""

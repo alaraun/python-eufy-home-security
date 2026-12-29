@@ -24,6 +24,7 @@ from ...exceptions import (
     UnsupportedError,
 )
 from ...models import E2EKeyType
+from ..live_audio_log import LiveAudioLog
 from ..media import (
     ANNEX_B_STARTS,
     KEYFRAME_MIN,
@@ -38,6 +39,7 @@ from ..media import (
     VideoCodec,
     VideoVariant,
     _ForeignKeyframeError,
+    audio_record_label,
     drop_empty_nals,
     keyframe_layout_probe,
     live_audio_of,
@@ -214,6 +216,11 @@ class MediaStream:
         """Whether the current wait for a keyframe is the reader's lag (:attr:`dropped`)."""
         self._started = False
         self._live_audio: LiveAudio | None = None
+        self._audio_log: LiveAudioLog | None = None
+        """The debug log of a live view's audio; None on a recording."""
+        if command == CMD_START_REALTIME_MEDIA:
+            view = f"{session._log_name}: media (cmd {command} ch{channel})"
+            self._audio_log = LiveAudioLog(_LOGGER, view)
         self._wrapped_key: bytes | None = None
         """The RSA-wrapped key of the first keyframe that decoded (pinned)."""
         self._foreign_keyframes = 0
@@ -466,10 +473,11 @@ class MediaStream:
         self._release_held()
 
     def _log_summary(self) -> None:
-        """The stream's end-of-stream line, once: how long it ran and what it lost."""
+        """The stream's end-of-stream line, once: how long it ran, what it lost and which
+        audio a live view received."""
         _LOGGER.debug(
             "%s: media (cmd %d ch%d) closed after %.1fs; %d frame(s) dropped for a slow "
-            "reader, %d skipped waiting for a keyframe, %d quiet gap(s)",
+            "reader, %d skipped waiting for a keyframe, %d quiet gap(s)%s",
             self._session._log_name,
             self.command,
             self.channel,
@@ -477,7 +485,12 @@ class MediaStream:
             self.dropped,
             self.skipped,
             self.stalls,
+            self._audio_summary(),
         )
+
+    def _audio_summary(self) -> str:
+        """The audio part of a live view's closing line, empty for a recording."""
+        return "" if self._audio_log is None else f"; {self._audio_log.summary()}"
 
     def _feed(
         self,
@@ -539,6 +552,8 @@ class MediaStream:
         ):
             self._other_camera_frame(camera, is_video)
             return "other_camera"
+        if self._audio_log is not None and frame_type == FrameType.AUDIO_FRAME:
+            self._audio_log.came()
         received_at = self._last_rx = time.monotonic()
         if self._waiting_since is not None:
             _LOGGER.debug(
@@ -652,6 +667,13 @@ class MediaStream:
             live = live_audio_of(subheader, payload, None if frame is None else frame.data)
             if live is not None:
                 self._live_audio = live
+                if self._audio_log is not None:
+                    other = live is LiveAudio.OTHER
+                    self._audio_log.read(
+                        live,
+                        delivered=frame is not None,
+                        detail=audio_record_label(subheader, payload) if other else "",
+                    )
         if frame is None:
             return "undecodable"
         self._head = frame.data[:SHAPE_HEAD_LEN]
@@ -1067,7 +1089,13 @@ class MediaStream:
             return
         self._opened(error)
         self._session._media_slot.count_failure(error, self.channel)
-        _LOGGER.debug("media (cmd %d ch%d) failed: %s", self.command, self.channel, error)
+        _LOGGER.debug(
+            "media (cmd %d ch%d) failed: %s%s",
+            self.command,
+            self.channel,
+            error,
+            self._audio_summary(),
+        )
         self._closed = True
         self._error = error
         self._wake.set()
