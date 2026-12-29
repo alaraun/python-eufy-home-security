@@ -2019,12 +2019,12 @@ async def test_an_open_changes_its_client_once(station: FakeRtcServer) -> None:
     assert len(station.placed_calls()) == 2
 
 
-@pytest.mark.parametrize("left", [0.0, 0.3], ids=["none-left", "some-left"])
+@pytest.mark.parametrize("left", [0.0, 0.6], ids=["none-left", "some-left"])
 async def test_a_changed_client_gives_the_open_no_new_answer_time(
     station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch, left: float
 ) -> None:
     """The CALLs on both clients and the login between them share the first one's bound."""
-    monkeypatch.setattr(live_call_mod, "ANSWER_TIMEOUT", 0.3 + left, raising=False)
+    monkeypatch.setattr(live_call_mod, "ANSWER_TIMEOUT", 0.6 + left, raising=False)
     station.ignore_calls = 9
     opener = fake_opener(station)
     loop = asyncio.get_running_loop()
@@ -2034,39 +2034,47 @@ async def test_a_changed_client_gives_the_open_no_new_answer_time(
             await placed(station, 1)
             began = loop.time()
             await asyncio.sleep(0.2)
-            async with opener._lock:  # another open's login, up to 0.4 s after the CALL
+            async with opener._lock:  # another open's login, up to 0.8 s after the CALL
                 await drop_client(opener)
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.6)
             with pytest.raises(DeviceTimeoutError):
                 await waiting
-            assert loop.time() - began < 0.4 + left + 0.1
+            assert loop.time() - began < 0.8 + left + 0.3
     finally:
         await opener.close()
     assert len(station.placed_calls()) == (2 if left else 1)
 
 
+async def log_in_past_the_window(
+    opener: RtcLiveOpener, station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
+) -> SignalingClient:
+    """Refuse one open with 480 and log in again as the next one does; the login is answered
+    once the window of the CALL placed just before has ended. A live CALL's copies meet
+    the refusal too: at the real schedule the first one goes out after 0.5 s."""
+    loop = asyncio.get_running_loop()
+    ended = loop.time() + servers_mod.USER_CALL_WINDOW + 0.2
+    await refuse(opener, station, "unavailable", 480)
+    login = station._login
+    monkeypatch.setattr(station, "_login", lambda *args: loop.call_at(ended, login, *args))
+    return await opener._acquire()
+
+
 async def test_an_open_whose_new_call_falls_into_a_relogin_waits_for_the_login(
-    station: FakeRtcServer, quick_copies: None, monkeypatch: pytest.MonkeyPatch
+    station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One camera waits for the station; another one's CALL is refused with 480 and its next
     open logs the client in again. The first one's window ends meanwhile: its new CALL goes
     out after that login, on the same client."""
-    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 0.4)
+    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 1.0)
     station.ignore_calls = 1
     opener = fake_opener(station)
-    login = station._login
-
-    def later(*args: Any) -> None:
-        asyncio.get_running_loop().call_later(0.3, login, *args)
 
     try:
         async with asyncio.timeout(5):
             waiting = asyncio.create_task(open_live(opener))
             await placed(station, 1)
             client = current(opener)
-            await refuse(opener, station, "unavailable", 480)
-            monkeypatch.setattr(station, "_login", later)
-            other = await opener._acquire()  # the refused one's next open
+            other = await log_in_past_the_window(opener, station, monkeypatch)
             stream = await waiting
             assert other is client is current(opener)
             opener._release(other)
@@ -2132,22 +2140,16 @@ async def test_an_open_that_starts_again_holds_the_client_and_the_data_call_once
 ) -> None:
     """The first start's hold on the client that is logged in again and on the data call is
     given back: both close with the last stream."""
-    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 0.4)
+    monkeypatch.setattr(servers_mod, "USER_CALL_WINDOW", 1.0)
     station.data_device = device
     station.ignore_calls = 1
     opener = fake_opener(station)
-    login = station._login
-
-    def later(*args: Any) -> None:
-        asyncio.get_running_loop().call_later(0.3, login, *args)
 
     try:
         async with asyncio.timeout(5):
             waiting = asyncio.create_task(open_with_data_call(opener))
             await placed(station, 1)
-            await refuse(opener, station, "unavailable", 480)
-            monkeypatch.setattr(station, "_login", later)
-            other = await opener._acquire()  # the refused one's next open
+            other = await log_in_past_the_window(opener, station, monkeypatch)
             stream = await waiting
             assert (opener._users, opener._data_users) == (2, 1)
             opener._release(other)

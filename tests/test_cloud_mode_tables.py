@@ -97,7 +97,6 @@ type Build = Callable[..., Awaitable[Rig]]
 
 @pytest.fixture(autouse=True)
 def _short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
     monkeypatch.setattr(session_module, "PARAM_QUERY_TIMEOUT", 0.5)
 
 

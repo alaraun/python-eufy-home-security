@@ -52,12 +52,6 @@ MODES = {1224: "1", 1225: "5", 1239: "9", 1148: "1"}
 type Build = Callable[..., Awaitable[tuple[Station, FakeStation]]]
 
 
-@pytest.fixture(autouse=True)
-def _short_settle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A read that lacks a mode's delays or siren trigger waits this long for them."""
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
-
-
 @pytest.fixture
 async def build() -> AsyncIterator[Build]:
     """Builds a station that is the camera (or doorbell) itself, on a fake that labels its

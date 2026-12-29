@@ -6159,6 +6159,7 @@ async def test_a_station_whose_lan_reply_is_blocked_shows_it_on_its_lan_path(
     assert fake.searches > 0  # searched at its address, and ignored
 
 
+@pytest.mark.real_param_settle
 async def test_no_local_networks_means_no_station_is_on_link(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

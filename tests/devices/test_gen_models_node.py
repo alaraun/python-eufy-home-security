@@ -364,6 +364,15 @@ def _set(n: int) -> dict[str, Any]:
 
 
 @pytest.mark.needs_node
+def test_a_test_that_runs_node_gets_a_longer_limit(
+    request: pytest.FixtureRequest, pytestconfig: pytest.Config
+) -> None:
+    limit = request.node.get_closest_marker("timeout")
+    assert limit is not None
+    assert limit.args[0] >= 4 * float(pytestconfig.getini("timeout"))
+
+
+@pytest.mark.needs_node
 def test_every_job_gets_a_fresh_handler_sandbox(tmp_path: Path) -> None:
     handler = tmp_path / "TestHandle.mix.js"
     handler.write_text(COUNTING_HANDLER, encoding="utf-8")

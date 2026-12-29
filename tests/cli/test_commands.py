@@ -336,6 +336,7 @@ async def test_set_shows_an_object_value_as_its_json_text(
         },
     )
     monkeypatch.setattr(Station, "setting", lambda *_a, **_k: light)
+    fake.reply_to_settings = True
     value = '{"enable":1,"name":"ä"}'
     argv = ["--host", "127.0.0.1", "set", "light_setting", value, "--channel", "0"]
     assert await run(argv, tmp_path) == 0

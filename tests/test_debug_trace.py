@@ -12,6 +12,7 @@ from eufy_home_security.cloud.models import CloudDevice
 from eufy_home_security.events import EventDeduplicator, EventSource, PushMessageType, SecurityEvent
 from eufy_home_security.exceptions import DeviceTimeoutError, RecordNotFoundError
 from eufy_home_security.models import GuardMode
+from eufy_home_security.p2p import session as session_module
 from eufy_home_security.p2p.session import P2PCredentials, StationSession
 from eufy_home_security.p2p.xzyh import FrameCipher, FrameType
 from eufy_home_security.station import Station
@@ -412,9 +413,10 @@ async def test_a_trigger_frame_logs_its_short_lived_session(
 
 
 async def test_a_command_waiting_for_the_lock_logs_the_wait(
-    station: FakeStation, caplog: pytest.LogCaptureFixture
+    station: FakeStation, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="eufy_home_security")
+    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.3)
 
     session = make_session(station, Provider(station))
     try:

@@ -490,9 +490,8 @@ async def _wait_until(predicate: Any) -> None:
 
 
 async def test_a_p2p_reconnect_ends_the_old_connections_requests_and_announcement(
-    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+    station: FakeStation,
 ) -> None:
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)
     station.unanswered_commands = {1234}
     session = _p2p_session(station)
     try:

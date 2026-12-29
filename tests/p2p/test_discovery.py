@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from eufy_home_security.exceptions import CommunicationError
+from eufy_home_security.p2p import discovery as discovery_module
 from eufy_home_security.p2p.did import Did
 from eufy_home_security.p2p.discovery import DiscoveredStation, discover_stations
 from eufy_home_security.p2p.pppp import MsgType, decode_packet, encode_packet
@@ -29,9 +30,12 @@ async def test_a_station_is_listed_with_the_did_from_its_punch(station: FakeStat
     assert found[0].port != station.discovery_port  # the answer comes from the session socket
 
 
-async def test_search_repeats_past_an_ignored_one_and_dedupes(station: FakeStation) -> None:
+async def test_search_repeats_past_an_ignored_one_and_dedupes(
+    station: FakeStation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(discovery_module, "DISCOVERY_RETRY_INTERVAL", 0.2)
     station.ignore_searches = 1
-    found = await discover_stations(timeout=2.3, port=station.discovery_port, target="127.0.0.1")
+    found = await discover_stations(timeout=0.7, port=station.discovery_port, target="127.0.0.1")
     assert station.searches >= 3  # two answered: still listed once
     assert [s.did for s in found] == [Did.parse(SYNTHETIC.did)]
 
