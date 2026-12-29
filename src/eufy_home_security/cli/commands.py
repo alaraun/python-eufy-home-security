@@ -288,6 +288,9 @@ async def cmd_login(ctx: Context) -> int:
                     ) from None
                 answer = await _answer_challenge(ctx, eufy, challenge)
         await eufy.async_discover()
+        if eufy.cloud.session_untried:
+            # The cached list answered: ask eufy once, so a refused session is told here.
+            await eufy.async_probe_cloud_session()
         # Setup time is when the user can still fix the network: say what it needs.
         paths = await eufy.async_probe_lan()
     print(f"Logged in; session cached in {ctx.store_path}")

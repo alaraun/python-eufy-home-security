@@ -383,3 +383,83 @@ async def test_a_clock_set_back(mega: FakeMega, account: _Account, ahead: float)
     else:
         assert len(await api.async_get_devices()) == 1
     assert mega.login_calls == (1 if ahead == _H else 2)
+
+
+async def test_a_code_answer_starts_the_wait_over(mega: FakeMega, account: _Account) -> None:
+    mega.error_bodies["login"] = [_REFUSAL] * 2
+    for _ in range(2):
+        with pytest.raises(LoginRefusedError):
+            await (await account.api()).async_login()
+    assert account.section()["login_wait"] == 12 * _H
+    api = await account.api()
+    _free_budget(api)
+    await _login_with_code(api, mega)
+    assert account.section()["login_wait"] == 6 * _H
+
+
+async def test_a_refused_login_leaves_no_session_to_replace(
+    mega: FakeMega, account: _Account
+) -> None:
+    mega.error_bodies["login"] = [_REFUSAL]
+    api = await account.api()
+    with pytest.raises(LoginRefusedError):
+        await api.async_login()
+    assert not api.session_untried
+
+
+async def test_a_forced_login_that_did_not_reach_the_cloud_keeps_the_wait(
+    mega: FakeMega, account: _Account
+) -> None:
+    mega.error_bodies["login"] = [_REFUSAL]
+    api = await account.api()
+    with pytest.raises(LoginRefusedError):
+        await api.async_login()
+    mega.status_once["login"] = (502, {})
+    with pytest.raises(CommunicationError):
+        await api.async_login(force=True)
+    assert type(await _refused(api)) is LoginRefusedError
+    assert mega.login_calls == 2
+
+
+async def test_each_login_scope_has_its_own_wait(
+    mega: FakeMega, http: aiohttp.ClientSession
+) -> None:
+    """The home region's refused logins do not lengthen the extra country's first wait."""
+    mega.country_regions = {"EE": "eu", "US": "us"}
+    cache = SessionCache(MemoryStore(), SYNTHETIC.email)
+    await cache.async_load()
+    api = EufyCloudApi(http, cache, SYNTHETIC.email, SYNTHETIC.password, country=["EE", "US"])
+    cache.cloud_session("eu")["login_wait"] = 12 * _H
+    await api.async_login()
+    waits = {scope: s["login_wait"] for scope, s in cache.cloud_sessions().items()}
+    assert waits == {"eu": 24 * _H, "us:US": 6 * _H}
+
+
+async def test_a_left_over_code_mark_does_not_stop_the_renewal(
+    mega: FakeMega, account: _Account
+) -> None:
+    """A version without the mark accepted the session and left the mark in the cache."""
+    api = await account.api()
+    await _login_with_code(api, mega)
+    await api.async_get_devices()
+    await api._cache.async_save()
+    assert "untried_until" not in account.section()
+    account.section()["code_login"] = True
+    mega.two_step = set()
+    mega.error_bodies["devices"] = [_REFUSAL]
+    api = await account.api()
+    _free_budget(api)
+    before = mega.login_calls
+    await api.async_get_devices(refresh=True)
+    assert mega.login_calls == before + 1
+
+
+async def test_the_thing_descriptions_show_an_accepted_session(
+    mega: FakeMega, account: _Account
+) -> None:
+    """With a cached device list they are the only call of a discovery."""
+    api = await account.api()
+    await api.async_login()
+    assert api.session_untried
+    await api.async_get_thing_descriptions(["T8030"])
+    assert not api.session_untried

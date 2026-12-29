@@ -1781,7 +1781,11 @@ class EufyCloudApi:
         """Whether ``region`` has a session of a login that needed an e-mailed code, and the
         cloud has accepted no call on it."""
         section = self._cache.cloud_sessions().get(region, {})
-        return section.get(_CODE_LOGIN_KEY) is True and self._usable_session_cached(region)
+        return (
+            section.get(_CODE_LOGIN_KEY) is True
+            and _UNTRIED_KEY in section
+            and self._usable_session_cached(region)
+        )
 
     def _next_login_in(self, region: str) -> float | None:
         """Seconds left of ``region``'s wait for a login of the library's own; None when
@@ -3599,6 +3603,7 @@ class EufyCloudApi:
                     body,
                     identity,
                 )
+                self._note_accepted(identity)
                 break
             except SessionReplacedError:
                 await self._mark_replaced(identity)

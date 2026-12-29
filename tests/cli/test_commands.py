@@ -30,6 +30,7 @@ from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
     LoginChallengeError,
     QuickResponseUnsupportedError,
+    SessionRejectedError,
     UnsupportedError,
 )
 from eufy_home_security.models import GuardMode
@@ -53,6 +54,8 @@ class StubCloud:
 
     emails: ClassVar[list[str]] = []
     device_refreshes: ClassVar[list[bool]] = []
+    refusal: ClassVar[SessionRejectedError | None] = None
+    probes: ClassVar[list[StubCloud]] = []
     rescans: ClassVar[list[bool]] = []
     invites: ClassVar[list[CloudInvite]] = []
     accepted: ClassVar[list[tuple[CloudInvite, str | None]]] = []
@@ -124,6 +127,13 @@ class StubCloud:
         self, station_sn: str, cipher_id: int = 40, *, refresh: bool = False
     ) -> CipherKeys:
         return CipherKeys(CURRENT["station"].ecc_private_key_hex, None)
+
+    async def async_fetch_devices(self) -> list[CloudDevice]:
+        """The session check's request."""
+        self.probes.append(self)
+        if StubCloud.refusal is not None:
+            raise StubCloud.refusal
+        return []
 
     async def async_get_thing_descriptions(
         self, product_codes: Sequence[str]
@@ -862,6 +872,25 @@ async def test_login_replaces_only_a_replaced_or_never_accepted_session(
     # A healthy cached session is reused; running `login` after a kick-out, or on a
     # session eufy accepted no call on, is the user's decision to log in again.
     assert logins[0]["force"] is (state is not None)
+
+
+async def test_login_asks_eufy_once_when_only_the_cache_answered(
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(StubCloud, "probes", [])
+    assert await run(["login"], tmp_path) == 0
+    assert StubCloud.probes == []
+    monkeypatch.setattr(StubCloud, "untried", True)
+    assert await run(["login"], tmp_path) == 0
+    assert len(StubCloud.probes) == 1
+    monkeypatch.setattr(StubCloud, "refusal", SessionRejectedError("401", code=401))
+    capsys.readouterr()
+    with pytest.raises(SessionRejectedError):
+        await run(["login"], tmp_path)
+    assert "Logged in" not in capsys.readouterr().out
 
 
 async def test_login_fetches_a_new_captcha_picture_on_request(

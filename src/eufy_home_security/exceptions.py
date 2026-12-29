@@ -283,7 +283,7 @@ class LoginRefusedError(SessionRejectedError):
     no earlier session cached, nothing works until a login gets through: ask the user.
     The library's own renewals raise this without contacting the cloud for
     ``next_login_in`` seconds (6 h, then 12 h and 24 h while it keeps refusing); None when
-    an earlier session is still cached.
+    an earlier session is still cached (``login_need`` is then ``NONE``) or no wait runs.
     ``async_login`` and ``async_reauthenticate`` send a login at any time.
     """
 

@@ -777,7 +777,7 @@ them, are its own rule.
   restarts. `next_login_in` on both errors is what is left. The first accepted call and
   every login the caller asks for with `async_login(force=True)`, a challenge answer or
   `async_reauthenticate` start it over. Those and a plain `async_login()` without a cached
-  session are sent whatever the wait.
+  session are sent whatever the wait; a plain one that is refused doubles the wait too.
 - A session never accepted whose login needed an e-mailed code is not replaced by a login
   of the library's own, which would only have another code e-mailed: `next_login_in` is
   None. Once the cloud has accepted a call on it, or the token has run out, the ordinary
