@@ -164,7 +164,7 @@ provides where it lives.
 |---|---|---|
 | `openudid` | this install's eufy device identity, minted once | never; kept, with `cloud.install_ids`, when the account changes |
 | `password` | the account password of the last successful login | on every successful login; dropped as soon as the cloud rejects it |
-| `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, the login answer's `user_id`, expiry, until when a refusal costs no other login (`untried_until`, gone once the cloud accepted a call), the `ab` the login sent and the one it asked for (`ab_wanted`), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
+| `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, the login answer's `user_id`, expiry, until when a refusal costs no other login (`untried_until`) and how long that wait is (`login_wait`), whether the login needed an e-mailed code (`code_login`), all three gone once the cloud accepted a call, the `ab` the login sent and the one it asked for (`ab_wanted`), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
 | `cloud.country` | the login country (`code`, `source` `option` or `ip`, `home_region`) | on the first login of a process when the country or its home region changed |
 | `cloud.extra_countries` | each extra country's home region | when a login or a device list first needs an extra country not looked up |
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
@@ -4782,7 +4782,9 @@ The library raises typed errors; translate them at the coordinator / setup bound
 
 | library error | HA response |
 |---|---|
-| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`; `async_new_captcha()` fetches a new picture without a login). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` (an `AuthenticationError`): the cloud refused the session a login just gave, before it accepted any call on it. The e-mail, password and code were right, so do not ask for them again: say that eufy refuses the new session and to try later. The library keeps the session and spends no other login on it for 6 h; `async_login(force=True)` and `async_reauthenticate` do |
+| `LoginChallengeError`, `AuthenticationError` | `raise ConfigEntryAuthFailed` — start the reauth flow. Answer a challenge with `async_login(verify_code=…)` (or `captcha_id`/`captcha_answer`; `async_new_captcha()` fetches a new picture without a login). `LoginVerificationError` (an `AuthenticationError`): the cloud refused a code answer; the password is kept, start over with a plain login for a new code. A `verify_code` challenge (`kind`) is also how an account with two-step verification answers a correct password; `code_requested` says the library has asked eufy to e-mail the code. `SessionRejectedError` and `LoginRefusedError` are `AuthenticationError`s too: catch them first, next two rows |
+| `LoginRefusedError` (a `SessionRejectedError`; `code`, `next_login_in`) | eufy refused the login itself (HTTP 401) without naming the e-mail or password wrong; it gave no session. Catch it before `SessionRejectedError`. `raise ConfigEntryAuthFailed`: without a session nothing works until a login gets through, so ask the user, and say that eufy refused the sign-in rather than "wrong password". The password is kept. The library's own next login comes no sooner than `next_login_in` seconds (None: no wait runs). When an earlier session is still cached (`next_login_in` None, `login_need` `NONE`; only after a login you asked for), it stays in use |
+| `SessionRejectedError` itself (`code`, `next_login_in`) | the login passed, and eufy refuses its session before it accepted any call on it. The e-mail, password and code were right and the session is kept, so start no reauth by yourself: say that eufy refuses the new session, and carry on from the cache as below; `raise ConfigEntryNotReady` only on a cold cache. Every later call tries the kept session again, and the state ends by itself once eufy accepts one. `next_login_in` says when the library makes a new login by itself: 6 h after the last one, then 12 h, then every 24 h. None: not while it holds this session, because its login needed an e-mailed code. Then offer the user a new sign-in (a repair or reconfigure step that calls `async_login(force=True)` or `async_reauthenticate`), and say that it e-mails a code |
 | `SessionReplacedError` | not a reauth: another app or integration logged in with this account and the cloud ended the library's session. Raise a repair issue ("give Home Assistant its own eufy account, shared from the owner"). At setup, carry on from the cache: `async_discover()` and `async_start()` need no login when the cache is warm, so local control keeps working. `raise ConfigEntryNotReady` only if `async_discover()` fails too (a cold cache). Nothing logs in again by itself, restarts included (`EufySecurity.session_replaced`); when the user confirms in the repair flow, call `async_login(force=True)` and reload the entry |
 | `LoginLimitedError` (a `RateLimitedError`) | not a reauth: the credentials are fine. Raise a repair issue ("eufy is refusing logins, retrying in …"; with `origin == "budget"` it is the library's own limit for `scope`, see below the table) and carry on from the cache as above; `raise ConfigEntryNotReady` only on a cold cache. Clear the issue on the next successful login |
 | `RateLimitedError` | `raise ConfigEntryNotReady` / `UpdateFailed`; schedule the next attempt no sooner than `err.retry_after` seconds |
@@ -4823,7 +4825,8 @@ arrive on `eufy.subscribe` instead:
 
 | event | HA response |
 |---|---|
-| `CloudProblem(error=AuthenticationError)` | start the reauth flow (`entry.async_start_reauth(hass)`), the event-side equivalent of `ConfigEntryAuthFailed` |
+| `CloudProblem(error=AuthenticationError)`, `LoginRefusedError` included | start the reauth flow (`entry.async_start_reauth(hass)`), the event-side equivalent of `ConfigEntryAuthFailed` |
+| `CloudProblem(error=SessionRejectedError)`, not a `LoginRefusedError` | no reauth: as in the table above |
 | `CloudProblem(error=SessionReplacedError)` | the replaced repair issue, as in the table above |
 | `CloudProblem(error=LoginLimitedError / RateLimitedError)` | the limited repair issue, using `error.retry_after` |
 | `CloudProblem(error=KeyExchangeRefusedError)` | as in the table above: retry later, a repair issue only if it persists |
@@ -4866,8 +4869,11 @@ after a handful of failed logins. The cache exists so a normal restart performs 
 login and **no** device fetch at all — keep it that way: never call
 `async_login(force=True)` on a timer, and let `RateLimitedError` stop retries.
 The library itself re-logs in at most once per call, and only when the server says
-the session expired or wants a re-key — never after a credential rejection, and never
-after another client's login ended the session. Calls
+the session expired — never after a credential rejection, never after another client's
+login ended the session, and never to replace a session eufy has accepted no call on
+when its login needed an e-mailed code. While eufy keeps refusing the logins or their
+sessions, they come 6, 12, 24 and then every 24 h (`next_login_in` on the error), across
+restarts. Calls
 made concurrently on a cold cache share a single login.
 
 **Throttling is held off for the whole account, and survives a restart.** When the

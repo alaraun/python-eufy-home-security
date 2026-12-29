@@ -219,7 +219,7 @@ async def test_an_asked_for_login_replaces_a_refused_new_session(
     [
         (const.UNTRIED_SESSION_SECONDS - 60, 1),
         (const.UNTRIED_SESSION_SECONDS + 60, 2),
-        (-60, 2),
+        (-60, 1),
     ],
     ids=["within the window", "after the window", "clock set back"],
 )

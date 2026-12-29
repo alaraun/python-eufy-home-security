@@ -153,7 +153,8 @@ Run both. Sessions reconnect on their own; `ConnectionChanged` reports it.
   `homeassistant.helpers.storage.Store` — it already has the `async_load` /
   `async_save` shape the library expects.
 - List `"loggers": ["eufy_home_security"]` in `manifest.json`.
-- Map `AuthenticationError` → reauth, `CommunicationError` → retry/unavailable,
+- Map `AuthenticationError` → reauth (but `SessionRejectedError` itself → retry: the login
+  passed and its session is kept), `CommunicationError` → retry/unavailable,
   `LoginChallengeError` → a config-flow step asking for the e-mailed code (`kind`
   `verify_code`) or for the characters of a captcha picture (`kind` `captcha`: show
   `captcha_image`, answer with `captcha_id` and `captcha_answer`;
