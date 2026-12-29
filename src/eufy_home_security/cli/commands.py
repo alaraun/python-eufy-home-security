@@ -25,6 +25,7 @@ from ..devices.types import MODELS, DeviceKind
 from ..events import Event
 from ..exceptions import (
     CommandNotAppliedError,
+    CommunicationError,
     LoginChallengeError,
     MissingDependencyError,
     NoCachedSessionError,
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from ..devices.model_settings import Setting, Value
     from ..mqtt.account import EufyMqttAccount
     from ..p2p.session.media_stream import LiveStream
+    from ..rtc.live_views import ViewCamera, ViewLimits
     from ..station import Station
 
 LOGIN_CHALLENGE_ROUNDS = 3
@@ -120,7 +122,9 @@ class Context:
 # ── account and station ──────────────────────────────────────────────────────
 
 
-async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySecurity:
+async def open_account(
+    ctx: Context, *, station_sn: str | None = None, rtc: bool = False
+) -> EufySecurity:
     """An :class:`EufySecurity` for the configured account (not yet logged in).
 
     The e-mail comes from ``--email``, ``$EUFY_EMAIL`` or the session cache; the
@@ -128,7 +132,7 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
     actually happens (a cached session needs none). ``--host`` applies to
     ``station_sn`` only (see :func:`_pinned_station_serial`). An option the library
     refuses (a malformed e-mail, country code or local port) raises
-    :class:`UsageError`.
+    :class:`UsageError`. ``rtc`` serves WebRTC stations as ``--rtc`` does.
     """
     from ..client import EufySecurity  # noqa: PLC0415 - aiohttp and the cloud, see Context
 
@@ -154,7 +158,7 @@ async def open_account(ctx: Context, *, station_sn: str | None = None) -> EufySe
             region=ctx.args.region,
             station_hosts=hosts,
             local_ports=ports,
-            rtc=ctx.args.rtc,
+            rtc=rtc or ctx.args.rtc,
         )
     except ValueError as err:
         raise UsageError(str(err)) from err
@@ -987,19 +991,38 @@ _SECRETS_WARNING = (
 
 
 async def cmd_diagnose(ctx: Context) -> int:
+    """``diagnose rtc`` or ``diagnose live-views``."""
+    if ctx.args.kind == "live-views":
+        return await _diagnose_live_views(ctx)
+    return await _diagnose_rtc(ctx)
+
+
+def _require_rtc_extra() -> None:
+    """Raise :class:`UsageError` with the install command without the ``rtc`` extra."""
+    from ..rtc.ice import require_aioice  # noqa: PLC0415 - the rtc package, on demand
+
+    try:
+        require_aioice()
+    except MissingDependencyError as err:
+        raise UsageError(f"{err}: pip install 'eufy-home-security[rtc]'") from err
+
+
+def _user_id(eufy: EufySecurity) -> str:
+    if not (user_id := eufy.cloud.user_id):
+        raise UsageError("logged in, but the cloud named no user id; run login again")
+    return user_id
+
+
+async def _diagnose_rtc(ctx: Context) -> int:
     """``diagnose rtc``: the read-only WebRTC report of the account's routed stations
     (:mod:`~..rtc.diagnostics`). Logs in with the cached session and fetches the device
     list; registers no push token and starts no station session."""
     from ..rtc import diagnostics as diag  # noqa: PLC0415 - the rtc package, on demand
-    from ..rtc.ice import require_aioice  # noqa: PLC0415
 
     seconds = diag.DEFAULT_WATCH if ctx.args.seconds is None else ctx.args.seconds
     if seconds > diag.MAX_WATCH:
         raise UsageError(f"--seconds must be at most {diag.MAX_WATCH:g}")
-    try:
-        require_aioice()
-    except MissingDependencyError as err:  # before any login
-        raise UsageError(f"{err}: pip install 'eufy-home-security[rtc]'") from err
+    _require_rtc_extra()  # before any login
     out: Path = ctx.args.out or Path(f"eufy-rtc-diagnose-{int(time.time())}.json")
     async with await open_account(ctx) as eufy:
         await eufy.async_login()
@@ -1013,9 +1036,7 @@ async def cmd_diagnose(ctx: Context) -> int:
                 else "no station on this account is reached over WebRTC; name one: "
                 f"{PROG} diagnose rtc SERIAL"
             )
-        user_id = eufy.cloud.user_id
-        if not user_id:
-            raise UsageError("logged in, but the cloud named no user id; run login again")
+        user_id = _user_id(eufy)
         app_id = secrets.token_hex(8)
         reports = []
         for station, reason in targets:
@@ -1064,6 +1085,166 @@ async def cmd_diagnose(ctx: Context) -> int:
         return EXIT_ERROR
     print(_SECRETS_WARNING.format(path=secret), file=sys.stderr)
     return 0
+
+
+def confirm_live_views(args: argparse.Namespace, prompt: Prompt | None = None) -> bool:
+    """Print what ``diagnose live-views`` does and ask whether to start; True for a yes, which
+    sets ``args.yes``. Sends nothing. Runs before the event loop starts, so Ctrl+C ends the
+    program at the question too. Raises :class:`UsageError` for an option out of range, without
+    the ``rtc`` extra, when the report cannot be written and when nobody can answer."""
+    from . import live_views as text  # noqa: PLC0415 - the rtc package, on demand
+
+    limits = _view_limits(args)
+    _require_rtc_extra()
+    args.out = args.out or _live_views_file()
+    _check_writable(args.out)
+    print(text.introduction(limits), flush=True)
+    if args.yes:
+        return True
+    try:
+        answer = (prompt or input)(text.ASK)
+    except EOFError:
+        raise UsageError("nobody to ask; --yes starts without the question") from None
+    args.yes = answer.strip().lower() in {"y", "yes"}
+    if not args.yes:
+        print(text.NOT_STARTED)
+    return bool(args.yes)
+
+
+async def _diagnose_live_views(ctx: Context) -> int:
+    """``diagnose live-views``: how many live views of different cameras a station carries at
+    once (:mod:`~..rtc.live_views`). Starts only after a yes (:func:`confirm_live_views`), logs
+    in with the cached session and fetches the device list once. Registers no push token and
+    starts no station session."""
+    from ..rtc import live_views as views  # noqa: PLC0415 - the rtc package, on demand
+    from . import live_views as text  # noqa: PLC0415 - as above
+
+    if not ctx.args.yes:
+        raise UsageError("diagnose live-views starts only after a yes (--yes)")
+    limits = _view_limits(ctx.args)
+    out: Path = ctx.args.out or _live_views_file()
+    reports: list[views.LiveViewsReport] = []
+
+    async def save() -> None:
+        document = {
+            "library_version": _library_version(),
+            "kind": "live-views",
+            "options": {
+                "max_views": limits.max_views,
+                "seconds": limits.seconds,
+                "app_seconds": limits.app_seconds,
+                "serial": (
+                    render.fmt_serial(ctx.args.serial.upper(), False) if ctx.args.serial else None
+                ),
+                "cameras": [render.fmt_serial(sn.upper(), False) for sn in ctx.args.cameras or ()],
+            },
+            "stations": [report.as_dict() for report in reports],
+        }
+        await asyncio.to_thread(_write_json, out, document, private=False)
+        print(text.closing(str(out), reports))
+
+    try:
+        async with await open_account(ctx, rtc=True) as eufy:
+            await eufy.async_login()
+            # Fetched, not cached: the cache keeps no signaling inputs.
+            await eufy.async_discover(refresh=True)
+            if eufy.device_list_source != "fetched":
+                raise CommunicationError("eufy did not send the device list; try again later")
+            user_id = _user_id(eufy)
+            for station, cameras in _live_view_targets(ctx.args, eufy.stations):
+                listed = [camera.report for camera in cameras]
+                device = station.device
+                serial = render.fmt_serial(station.serial, False)
+                header = text.station_header(
+                    serial, device.product_code, device.main_sw_version, listed, limits
+                )
+                print(header, flush=True)
+                report = await views.async_test_live_views(
+                    station,
+                    cameras,
+                    user_id=user_id,
+                    install_id=eufy.cache.openudid,
+                    account_id=await eufy.cloud.async_get_station_owner_id(station.serial),
+                    limits=limits,
+                    progress=lambda event, listed=listed: print(  # type: ignore[misc]
+                        text.progress(event, listed), flush=True
+                    ),
+                )
+                reports.append(report)
+                print(f"\n{text.result(report)}", flush=True)
+    except Exception:
+        if reports:  # the stations tested before the error
+            await save()
+        raise
+    await save()
+    return 0
+
+
+def _live_views_file() -> Path:
+    return Path(f"eufy-live-views-{int(time.time())}.json")
+
+
+def _check_writable(path: Path) -> None:
+    """Raise :class:`UsageError` when ``path`` cannot be written. Leaves a file there as it is,
+    and none where there was none."""
+    try:
+        if path.is_file() or path.is_dir():
+            with path.open("ab"):
+                pass
+        elif not path.exists():
+            path.open("xb").close()
+            path.unlink()
+    except OSError as err:
+        raise UsageError(f"cannot write the report to {path}: {err.strerror or err}") from err
+
+
+def _view_limits(args: argparse.Namespace) -> ViewLimits:
+    """The limits the options name; raises :class:`UsageError` for one out of range."""
+    from ..rtc import live_views as views  # noqa: PLC0415 - the rtc package, on demand
+
+    limits = views.ViewLimits(
+        max_views=views.DEFAULT_VIEWS if args.max_views is None else args.max_views,
+        seconds=views.DEFAULT_SECONDS if args.seconds is None else args.seconds,
+        app_seconds=views.DEFAULT_APP_SECONDS if args.app_seconds is None else args.app_seconds,
+    )
+    if not 1 <= limits.max_views <= views.MAX_VIEWS:
+        raise UsageError(f"--max-views must be 1-{views.MAX_VIEWS}")
+    if limits.seconds > views.MAX_SECONDS:
+        raise UsageError(f"--seconds must be at most {views.MAX_SECONDS:g}")
+    if not 0 <= limits.app_seconds <= views.MAX_APP_SECONDS:
+        raise UsageError(f"--app-seconds must be 0-{views.MAX_APP_SECONDS:g}")
+    return limits
+
+
+def _live_view_targets(
+    args: argparse.Namespace, stations: Mapping[str, Station]
+) -> list[tuple[Station, tuple[ViewCamera, ...]]]:
+    """The stations to test, each with its cameras in order: the one named, else every one
+    reached only over WebRTC, with the cameras named or all. Raises :class:`UsageError` when
+    none is left or a named camera is behind none of them."""
+    from ..rtc import live_views as views  # noqa: PLC0415 - the rtc package, on demand
+
+    if args.serial:
+        named = stations.get(args.serial.upper())
+        if named is None:
+            raise UsageError(f"no station {render.fmt_serial(args.serial, False)} on this account")
+        chosen = [named]
+    else:
+        chosen = views.view_stations(stations.values())
+    wanted = [serial.upper() for serial in args.cameras or ()]
+    found = [(station, views.view_cameras(station, wanted)) for station in chosen]
+    reached = {camera.device_sn for _, cameras in found for camera in cameras}
+    if missing := [serial for serial in wanted if serial not in reached]:
+        names = ", ".join(render.fmt_serial(serial, False) for serial in missing)
+        raise UsageError(f"no camera this test can open: {names}")
+    targets = [(station, cameras) for station, cameras in found if cameras]
+    if not targets:
+        raise UsageError(
+            "this station has no camera the eufy app streams over WebRTC"
+            if args.serial
+            else "no station on this account is reached only over WebRTC and has cameras"
+        )
+    return targets
 
 
 def _library_version() -> str | None:

@@ -389,33 +389,63 @@ def build_parser() -> argparse.ArgumentParser:
 
     diagnose = command(
         "diagnose",
-        "read-only report for testers: `rtc` probes the station's WebRTC link (needs the rtc extra)",
+        "reports for testers (need the rtc extra): `rtc` probes the station's WebRTC link, "
+        "read-only; `live-views` opens live views of several cameras at once and counts them",
     )
-    diagnose.add_argument("kind", choices=("rtc",), help="what to diagnose")
+    diagnose.add_argument("kind", choices=("rtc", "live-views"), help="what to diagnose")
     diagnose.add_argument(
         "serial",
         nargs="?",
         metavar="SERIAL",
-        help="one station's serial, whatever its route "
-        "(default: every station the eufy app reaches over WebRTC)",
+        help="one station's serial, whatever its route (default: every station the eufy app "
+        "reaches over WebRTC; live-views: only over WebRTC and with cameras behind it)",
     )
     diagnose.add_argument(
         "--seconds",
         type=float,
         default=None,
-        help="how long to record what the station sends unasked (default 60)",
+        help="rtc: how long to record what the station sends unasked (default 60); "
+        "live-views: how long to count pictures after each new view (default 30)",
     )
     diagnose.add_argument(
         "--probe-kinds",
         action="store_true",
-        help="also place one call of each older kind (1, 3, 4), recording only the answer codes",
+        help="rtc: also place one call of each older kind (1, 3, 4), recording only the answer "
+        "codes",
+    )
+    diagnose.add_argument(
+        "--max-views",
+        type=int,
+        default=None,
+        metavar="N",
+        help="live-views: open at most N views together (default 5, at most 6)",
+    )
+    diagnose.add_argument(
+        "--camera",
+        metavar="SN",
+        action="append",
+        dest="cameras",
+        help="live-views: open this camera (repeatable, in this order; default: every camera of "
+        "the station, those with a battery last)",
+    )
+    diagnose.add_argument(
+        "--app-seconds",
+        type=float,
+        default=None,
+        metavar="N",
+        help="live-views: how long to keep the views open for a try in the eufy app (default "
+        "60; 0: no such try)",
+    )
+    diagnose.add_argument(
+        "--yes", action="store_true", help="live-views: start without the question"
     )
     diagnose.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="the JSON report to write (default eufy-rtc-diagnose-<unix time>.json); with "
-        "--secrets the raw values go to <name>.secrets.json next to it",
+        help="the JSON report to write (default eufy-rtc-diagnose-<unix time>.json or "
+        "eufy-live-views-<unix time>.json); rtc: with --secrets the raw values go to "
+        "<name>.secrets.json next to it",
     )
 
     monitor = command("monitor", "print events as they arrive, until Ctrl+C")
@@ -423,6 +453,15 @@ def build_parser() -> argparse.ArgumentParser:
     monitor.add_argument("--no-p2p", action="store_true", help="skip local station sessions")
     monitor.add_argument("--json", action="store_true", help="one JSON object per line")
     return parser
+
+
+def _diagnose_problem(args: argparse.Namespace) -> str | None:
+    """What is wrong with the options of one ``diagnose`` kind given to the other."""
+    if args.kind == "live-views":
+        return "diagnose live-views takes no --probe-kinds" if args.probe_kinds else None
+    if args.max_views is not None or args.cameras or args.app_seconds is not None or args.yes:
+        return "--max-views, --camera, --app-seconds and --yes belong to diagnose live-views"
+    return None
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -456,6 +495,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.choice is not None and args.choice not in {a.value for a in DeviceAlarm}:
             named = ", ".join(f"{a.value} ({a.name})" for a in DeviceAlarm)
             parser.error(f"device-alarm --choice must be one of {named}")
+    if args.command == "diagnose" and (problem := _diagnose_problem(args)) is not None:
+        parser.error(problem)
     if args.command == "monitor" and args.no_push and args.no_p2p:
         parser.error("--no-push and --no-p2p together leave nothing to monitor")
     if not 0 <= args.local_port <= MAX_PORT:

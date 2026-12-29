@@ -34,7 +34,7 @@ from ..exceptions import (
     UnsupportedConnInitError,
     UnsupportedError,
 )
-from .commands import COMMANDS, Context, Prompt
+from .commands import COMMANDS, Context, Prompt, confirm_live_views
 from .config import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_USAGE, UsageError
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
@@ -200,6 +200,13 @@ def main_parsed(args: argparse.Namespace) -> int:
     """Run parsed arguments to completion (see :func:`eufy_home_security.cli.main`)."""
     configure_logging(args.verbose, args.wire, args.secrets)
     try:
+        if args.command == "diagnose" and args.kind == "live-views":
+            try:
+                if not confirm_live_views(args):
+                    return 0
+            except UsageError as err:
+                print(f"eufy-security: error: {err}", file=sys.stderr)
+                return EXIT_USAGE
         return asyncio.run(run(args))
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)

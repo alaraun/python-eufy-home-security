@@ -884,6 +884,7 @@ async def test_a_refused_private_calls_socket_closes_at_its_hang_up(
     with pytest.raises(CallRefusedError):
         await call.wait_answer(3)
     assert call.ended
+    assert call.ended_by is (CallEventKind.HANGUP if script == "hangup" else CallEventKind.REFUSED)
     assert len(fake.open_call_ports()) == 1
     client.hangup(call)
     assert client._private == {}
@@ -1231,6 +1232,22 @@ async def test_a_hang_up_of_an_unknown_call_does_not_end_the_open_one(
     body = CallBody(0, "f" * codec.UUID_LEN if named else "", CONTACT)
     client._call_packet(client._private[call.uuid], header, body)
     assert call.ended is ends
+    assert call.ended_by is (CallEventKind.HANGUP if ends else None)
+
+
+async def test_a_hang_up_after_the_local_end_did_not_end_the_call(
+    fake: FakeRtcServer, make_client: Callable[..., SignalingClient]
+) -> None:
+    client = await logged_in(make_client)
+    call = await client.call(CallKind.PRIV_MEDIA, sdp_info=INFO)
+    await call.wait_answer(3)
+    header = dataclasses.replace(
+        fake.placed_calls()[-1].header, message_type=MessageType.HANGUP, encrypted=False
+    )
+    endpoint = client._private[call.uuid]
+    client.hangup(call)
+    client._call_packet(endpoint, header, CallBody(0, call.uuid, CONTACT))
+    assert (call.ended, call.ended_by) == (True, None)
 
 
 async def test_a_late_answer_to_an_abandoned_call_does_not_answer_the_next(

@@ -378,8 +378,8 @@ DOCS = Path(__file__).resolve().parents[2] / "docs" / "how-to" / "diagnose-rtc.m
 
 def test_the_how_tos_commands_parse_and_pin_a_version() -> None:
     lines = [ln for ln in DOCS.read_text().splitlines() if ln.startswith("uvx ")]
-    assert len(lines) == 2
+    assert len(lines) == 3
     for line in lines:
-        assert "--from 'eufy-home-security[rtc]>=<version>' eufy-security " in line
+        assert '--from "eufy-home-security[rtc]>=<version>" eufy-security ' in line
         parse_args(line.split(" eufy-security ", 1)[1].split())
     assert "--redact-serials" in lines[0]  # login lists the stations' serials

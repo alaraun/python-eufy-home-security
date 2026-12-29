@@ -43,7 +43,7 @@ from ..exceptions import (
 from ..p2p.media import LiveAudio, MediaFrame, MediaKind
 from ..p2p.talkback import _OPEN_LIVE_VIEW
 from ._tasks import cancel_and_reap, cancel_and_wait
-from .ice import IceAgent
+from .ice import IceAgent, selected_pair_of
 from .live_media import ReceiverStats, RtcMediaReceiver
 from .media import is_rtcp
 from .media_feedback import MediaFeedback
@@ -213,6 +213,11 @@ class RtcLiveStream:
     def receive_stats(self) -> ReceiverStats:
         """What the call received so far (:class:`~.live_media.ReceiverStats`)."""
         return self._receiver.stats
+
+    @property
+    def selected_pair(self) -> tuple[str, str] | None:
+        """The candidate types of the connection in use (:func:`~.ice.selected_pair_of`)."""
+        return selected_pair_of(self._ice)
 
     @property
     def skipped(self) -> int:

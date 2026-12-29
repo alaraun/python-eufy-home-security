@@ -284,7 +284,7 @@ from .quick_response import StationQuickResponse
 
 if TYPE_CHECKING:
     from ..devices.online import OnlineReading
-    from ..rtc.live_call import LiveCommand, RtcLiveOpener
+    from ..rtc.live_call import LiveCommand, LiveRequest, RtcLiveOpener
     from ..rtc.station_live import LiveHold, LiveSlot, StationLiveOpener
     from ..storage import SessionCache
 
@@ -3731,22 +3731,64 @@ class Station:
         hold: LiveHold | None,
     ) -> LiveStream:
         """:meth:`_rtc_open` on the login as it is."""
+        opener, form = self._rtc_live, self._rtc_form(device.device_sn)
+        if opener is None:  # no form without one
+            raise UnsupportedError("no WebRTC live call for this device")
+        request = self._rtc_request(device, channel, lens_view, await opener.account_id(), form)
+        on_slot: dict[str, Any] = {} if hold is None else {"hold": hold}
+        order = next(self._open_order)
+        stream = await opener.open(
+            channel=channel,
+            open_command=request.open_command,
+            stop_command=request.stop_command,
+            encrypted=request.encrypted,
+            sealed=request.sealed,
+            **on_slot,
+        )
+        self._record_view(channel, order, stream, request.view)
+        return stream
+
+    def rtc_live_request(
+        self, device_sn: str, account_id: str, *, lens_view: LensView | None = None
+    ) -> LiveRequest:
+        """What a live view of ``device_sn`` on a WebRTC live call sends, in the layout
+        ``lens_view`` of its lenses (:meth:`async_open_live`), in the name of the station's
+        owner ``account_id``: for an opener on a signaling login of its own
+        (:mod:`~..rtc.live_views`). Sends nothing. Raises
+        :class:`~..exceptions.UnsupportedError` for a device without such a live view here
+        (:meth:`live_route`)."""
+        channel = self.channel_for(device_sn)
+        device = self.device if device_sn == self.serial else self.sub_device(device_sn)
+        return self._rtc_request(device, channel, lens_view, account_id, self._rtc_form(device_sn))
+
+    def _rtc_form(self, device_sn: str) -> tuple[LiveOpen, LiveStop, tuple[int, int]]:
+        """The open and stop of :meth:`_rtc_route` and the handler's marks of the two; raises
+        :class:`~..exceptions.UnsupportedError` where there is none."""
+        route = self._rtc_route(device_sn)
+        marks = rtc_live_marks(self._product_code(device_sn), self._connect_type_of(device_sn))
+        if route is None or marks is None:
+            raise UnsupportedError(
+                self._live_refusal(device_sn, rtc=True) or "no WebRTC live call for this device"
+            )
+        return *route, marks
+
+    def _rtc_request(
+        self,
+        device: CloudDevice,
+        channel: int,
+        lens_view: LensView | None,
+        account_id: str,
+        form: tuple[LiveOpen, LiveStop, tuple[int, int]],
+    ) -> LiveRequest:
+        """:meth:`rtc_live_request` in the ``form`` of :meth:`_rtc_form`."""
         from ..rtc.live_call import (  # noqa: PLC0415 - the rtc package, on use only
             ENCRYPTING_STATIONS,
+            LiveRequest,
             rtc_open_command,
             rtc_stop_command,
         )
 
-        opener, route = self._rtc_live, self._rtc_route(device.device_sn)
-        marks = rtc_live_marks(
-            self._product_code(device.device_sn), self._connect_type_of(device.device_sn)
-        )
-        if opener is None or route is None or marks is None:
-            raise UnsupportedError(
-                self._live_refusal(device.device_sn, rtc=True)
-                or "no WebRTC live call for this device"
-            )
-        mode, stop = route
+        mode, stop, marks = form
         firmware = self.device.main_sw_version
 
         def route_of(mark: int) -> Callable[[Recipe], RtcCommandRoute]:
@@ -3761,7 +3803,6 @@ class Station:
 
             return decide
 
-        account_id = await opener.account_id()
         lenses, _source = self._lens_list(device)
         view = self._app_live_view(device, channel, lenses, lens_view)
         _LOGGER.debug(
@@ -3784,23 +3825,18 @@ class Station:
             )
 
         encrypted = self.serial[:5] in ENCRYPTING_STATIONS
-        on_slot: dict[str, Any] = {}
-        if hold is not None:
+        if self._rtc_slot is not None:  # reached only over WebRTC
             from ..rtc.station_live import seals_frames  # noqa: PLC0415 - as above
 
             encrypted = seals_frames(self.serial, firmware)
-            on_slot["hold"] = hold
-        order = next(self._open_order)
-        stream = await opener.open(
+        return LiveRequest(
             channel=channel,
             open_command=open_command,
             stop_command=rtc_stop_command(stop, channel, account_id, route_of=route_of(marks[1])),
             encrypted=encrypted,
             sealed=seals_commands(self.serial, firmware),
-            **on_slot,
+            view=view.view,
         )
-        self._record_view(channel, order, stream, view.view)
-        return stream
 
     def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:
         """Why the library sends ``device_sn`` no live open on this station, or None when

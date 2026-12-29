@@ -231,6 +231,7 @@ async def open_media_call(
     answer_timeout: float = ANSWER_TIMEOUT,
     ice_timeout: float = ICE_TIMEOUT,
     on_failed: Callable[[], None] | None = None,
+    on_call: Callable[[Call], None] | None = None,
 ) -> MediaCall:
     """Place a live call (its CALL names :data:`CALL_CHANNEL`; ``channel``, the camera's, is
     the returned call's :attr:`MediaCall.channel`) through ``failover`` (the
@@ -246,6 +247,7 @@ async def open_media_call(
     the call is then hung up and ``ice`` closed, as after an :class:`OSError` or a cancel,
     ``on_failed`` having run first.
     ``answer_timeout`` bounds the CALL step from the first CALL to the device's answer.
+    ``on_call`` gets each CALL placed (one per server tried).
     """
     info = SdpInfo.generate(
         content_key=content_key,
@@ -256,6 +258,12 @@ async def open_media_call(
     deadline = asyncio.get_running_loop().time() + answer_timeout
     placed: list[Call] = []
     relay: asyncio.Task[None] | None = None
+
+    def note(call: Call) -> None:
+        placed.append(call)
+        if on_call is not None:
+            on_call(call)
+
     try:
         call = await failover.call(
             signaling,
@@ -263,7 +271,7 @@ async def open_media_call(
             channel=CALL_CHANNEL,
             sdp_info=info,
             deadline=deadline,
-            on_call=placed.append,
+            on_call=note,
         )
         answer = CallAnswer.parse(await failover.answer(call, deadline), offer=info)
         log_answer(answer, log_name=failover.log_name, call="live call")

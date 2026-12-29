@@ -37,7 +37,7 @@ from typing import Any, Final, cast
 
 from .._logging import redact_serial
 from ..devices.live_open import RTC_PLAYER_OPENS, LiveOpen, LiveStop, rtc_player_open
-from ..devices.live_view import LiveView, rtc_player_input
+from ..devices.live_view import LensView, LiveView, rtc_player_input
 from ..devices.recipes import (
     LIVE_OPEN_TIMEOUT,
     Recipe,
@@ -58,7 +58,7 @@ from ..p2p.session import CommandIdentity
 from ..p2p.xzyh import FrameType
 from . import media_command
 from ._tasks import cancel_and_reap, log_failure
-from .client import ANSWER_TIMEOUT, SignalingClient
+from .client import ANSWER_TIMEOUT, Call, SignalingClient
 from .codec import ResponseCode
 from .config import RtcConfig, data_channel_kcp_type
 from .crypto import RtcSignalingCrypto
@@ -119,6 +119,23 @@ def next_stream_number(previous: int) -> int:
     if STREAM_NUMBER_FIRST <= previous < STREAM_NUMBER_LAST:
         return previous + 1
     return STREAM_NUMBER_FIRST
+
+
+@dataclass(frozen=True, slots=True)
+class LiveRequest:
+    """What the live view of one camera asks of an opener (:meth:`RtcLiveOpener.open`), as
+    :meth:`~..station.Station.rtc_live_request` decides it."""
+
+    channel: int
+    open_command: Callable[[int], LiveCommand]
+    """Builds the live open for a message id."""
+    stop_command: LiveCommand
+    encrypted: bool
+    """Whether the station seals the frames."""
+    sealed: bool
+    """Whether it seals commands with a body."""
+    view: LensView
+    """The layout the open names."""
 
 
 type RouteOf = Callable[[Recipe], RtcCommandRoute]
@@ -350,8 +367,9 @@ class RtcLiveOpener:
     """Live calls to the cameras behind one station, over the station's WebRTC identity.
 
     ``identity`` loads who the station's commands name (its owner's account id goes into
-    the open and stop). ``ice_factory``, ``signaling_port``, ``crypto``, ``rng`` and
-    ``heartbeat_interval`` exist for tests.
+    the open and stop). ``on_call`` gets each live CALL as it is placed and must not raise.
+    ``ice_factory``, ``signaling_port``, ``crypto``, ``rng`` and ``heartbeat_interval`` exist for
+    tests.
 
     :meth:`close` (run by the station's close) cancels the opens under way, ends the open
     streams without the live stop (their calls are hung up) and closes the signaling
@@ -385,6 +403,7 @@ class RtcLiveOpener:
         config: RtcConfig,
         identity: Callable[[], Awaitable[CommandIdentity]],
         *,
+        on_call: Callable[[Call], None] | None = None,
         ice_factory: Callable[[], IceAgent] | None = None,
         signaling_port: int | None = None,
         crypto: RtcSignalingCrypto | None = None,
@@ -428,6 +447,7 @@ class RtcLiveOpener:
         self._opening: set[asyncio.Task[RtcLiveStream]] = set()
         self._closed = False
         self._last_call: tuple[int, ReceiverStats] | None = None
+        self._on_call = on_call
 
     def last_call_stats(self) -> dict[str, Any] | None:
         """What the newest live call whose connection came up received (its open answered
@@ -572,6 +592,7 @@ class RtcLiveOpener:
                 encrypted=encrypted,
                 rng=self._rng,
                 answer_timeout=answer_timeout(),
+                on_call=self._on_call,
             )
             stream = await start_live(
                 call,
@@ -865,6 +886,7 @@ __all__ = [
     "STREAM_NUMBER_FIRST",
     "STREAM_NUMBER_LAST",
     "LiveCommand",
+    "LiveRequest",
     "RtcLiveOpener",
     "next_stream_number",
     "rtc_open_command",

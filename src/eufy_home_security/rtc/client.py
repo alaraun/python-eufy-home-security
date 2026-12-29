@@ -159,6 +159,9 @@ class Call:
     answers: list[tuple[int, int]] = field(default_factory=list)
     """Each answer to the CALL in arrival order: its code (100, 200, an error code) and the
     milliseconds after the CALL."""
+    ended_by: CallEventKind | None = None
+    """What the station ended the call with, a hang-up or an error code; None while it is up
+    and after a local end."""
 
     @property
     def codes(self) -> list[int]:
@@ -891,6 +894,8 @@ class SignalingClient:
             return  # it refuses a late copy; the call itself was answered
         call.push(CallEvent(kind, header, payload))
         if kind in (CallEventKind.HANGUP, CallEventKind.REFUSED):
+            if not call.ended:
+                call.ended_by = kind
             call.end()
 
     def _again(self, call: Call, send: Callable[[], None]) -> None:
