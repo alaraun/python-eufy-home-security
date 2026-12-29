@@ -279,8 +279,8 @@ class SessionCache:
         self._doc: dict[str, Any] = {}
         self._loaded = False
         self._lock = asyncio.Lock()
-        self._pending_save: asyncio.Task[None] | None = None
-        self._pending_due = 0.0  # loop time the pending save writes at
+        self._pending_save: asyncio.TimerHandle | None = None
+        self._saving: set[asyncio.Task[None]] = set()  # scheduled saves being written
 
     @property
     def account(self) -> str:
@@ -367,25 +367,30 @@ class SessionCache:
             return
         due = loop.time() + delay
         if self._pending_save is not None:
-            if self._pending_due <= due:
+            if self._pending_save.when() <= due:
                 return
             self.cancel_scheduled_save()
-        self._pending_due = due
-        self._pending_save = loop.create_task(
-            self._save_later(delay), name="eufy-security-cache-save"
-        )
+        self._pending_save = loop.call_at(due, self._save_due, loop)
 
     def cancel_scheduled_save(self) -> bool:
         """Drop the save a :meth:`schedule_save` is waiting to make; whether there was one."""
         pending, self._pending_save = self._pending_save, None
         if pending is None:
             return False
-        pending.cancel()  # still sleeping: _save_later clears the handle before it writes
+        pending.cancel()  # not due yet: _save_due clears the handle before it writes
         return True
 
-    async def _save_later(self, delay: float) -> None:
-        await asyncio.sleep(delay)
+    def _save_due(self, loop: asyncio.AbstractEventLoop) -> None:
         self._pending_save = None  # from here on the write must not be cancelled
+        # Started at once: a close in between would find neither a timer nor a held lock.
+        task = asyncio.Task(
+            self._save_scheduled(), loop=loop, name="eufy-security-cache-save", eager_start=True
+        )
+        if not task.done():
+            self._saving.add(task)
+            task.add_done_callback(self._saving.discard)
+
+    async def _save_scheduled(self) -> None:
         try:
             await self.async_save()
         except StorageError as err:
