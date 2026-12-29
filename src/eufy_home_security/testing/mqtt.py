@@ -244,8 +244,9 @@ class FakeMqttBroker:
         """Listen on a free loopback port; returns it."""
         context = await asyncio.to_thread(self._ssl_context)
         self._server = await asyncio.start_server(self._serve, LOOPBACK, 0, ssl=context)
-        self.port = self._server.sockets[0].getsockname()[1]
-        return self.port
+        port: int = self._server.sockets[0].getsockname()[1]
+        self.port = port
+        return port
 
     async def async_stop(self) -> None:
         """Close every connection, answered or not, and the listener."""

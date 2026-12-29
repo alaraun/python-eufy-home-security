@@ -6817,6 +6817,7 @@ _PIC_URL = "https://pictures.example.invalid/p.jpg"
 
 def _face_push(**fields: Any) -> SecurityEvent:
     """A HomeBase 2 style short-key detection push naming a face."""
+    named: dict[str, Any] = {"fetch_id": "1a2b3c", **fields}
     return SecurityEvent(
         source=EventSource.CLOUD,
         station_sn=SYNTHETIC.station_sn,
@@ -6824,7 +6825,7 @@ def _face_push(**fields: Any) -> SecurityEvent:
         msg_type=1,
         event_type=3101,
         event_time_ms=1_700_000_000_000,
-        **({"fetch_id": "1a2b3c"} | fields),
+        **named,
     )
 
 

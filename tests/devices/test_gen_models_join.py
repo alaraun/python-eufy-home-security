@@ -610,7 +610,10 @@ def _prop(ident: str, dtype: str, specs: dict[str, Any]) -> dict[str, Any]:
 
 
 def _domain_of(td: dict[str, Any], ident: str) -> dict[str, Any]:
-    return next(p["data_type"] for p in td["properties"] if p["identifier"] == ident)
+    domain: dict[str, Any] = next(
+        p["data_type"] for p in td["properties"] if p["identifier"] == ident
+    )
+    return domain
 
 
 def test_a_replace_domain_overrides_the_td_range_and_keeps_its_default() -> None:

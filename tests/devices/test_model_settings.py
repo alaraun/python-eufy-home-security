@@ -857,9 +857,10 @@ def _object_sample(template: object, sample: dict[str, object]) -> dict[str, obj
     elif isinstance(template, list):
         for v in template:
             _object_sample(v, sample)
-    elif isinstance(template, str) and (m := model_settings.OBJECT_SLOT.fullmatch(template)):
-        if m[1]:
-            _put(sample, m[1].split(".")[1:], 1)
+    elif (
+        isinstance(template, str) and (m := model_settings.OBJECT_SLOT.fullmatch(template)) and m[1]
+    ):
+        _put(sample, m[1].split(".")[1:], 1)
     return sample
 
 
