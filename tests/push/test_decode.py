@@ -353,9 +353,62 @@ def test_event_time_parsing(event_time: object, expected: int | None) -> None:
 
 
 def test_name_fallbacks() -> None:
-    event = decode_push(_message({"device_name": "Garage", "nick_name": "Bob"}))
+    event = decode_push(_message({"device_name": "Garage", "event_type": 3111, "nick_name": "Bob"}))
     assert event.device_name == "Garage"
     assert event.person_name == "Bob"
+
+
+@pytest.mark.parametrize("form", ["a", "msg_type"])
+@pytest.mark.parametrize(
+    ("event_type", "detection"),
+    [
+        (3101, DetectionType.MOTION),
+        (3102, DetectionType.PERSON),
+        (3112, DetectionType.STRANGER_PERSON),
+        (3103, DetectionType.DOORBELL_PRESS),
+        (3111, DetectionType.IDENTITY_PERSON),
+    ],
+)
+def test_a_nick_name_does_not_decide_the_kind(
+    form: str, event_type: int, detection: DetectionType
+) -> None:
+    """``nick_name`` is the recognised person only on event 3111; a lock names its user in it."""
+    event = decode_push(_message({form: 1, "event_type": event_type, "nick_name": "Bob"}))
+    assert event.detection is detection
+    assert event.person_name == ("Bob" if event_type == 3111 else None)
+
+
+def test_a_doorbell_bodys_text_event_type_names_the_person() -> None:
+    body = {"msg_type": "18", "event_type": "3111", "nick_name": "Bob"}
+    event = decode_push({"doorbell": json.dumps(body)})
+    assert event.detection is DetectionType.IDENTITY_PERSON
+    assert event.person_name == "Bob"
+
+
+def test_a_blank_person_name_leaves_the_nick_name() -> None:
+    inner = {"msg_type": 18, "event_type": 3111, "person_name": " ", "nick_name": "Bob"}
+    assert decode_push(_message(inner)).person_name == "Bob"
+
+
+@pytest.mark.parametrize("event_type", [3113, 3305, 3307])
+def test_a_nick_name_on_an_unnamed_event_is_not_lifted(event_type: int) -> None:
+    inner = {"msg_type": 18, "event_type": event_type, "nick_name": "Bob"}
+    assert decode_push(_message(inner)).person_name is None
+
+
+def test_a_lock_operation_with_a_user_name_is_no_recognised_person() -> None:
+    event = decode_push(_message({"msg_type": 1, "event_type": 260, "nick_name": "Bob"}))
+    assert event.detection is None
+    assert event.person_name is None
+
+
+@pytest.mark.parametrize("event_type", [3101, 3111])
+def test_the_person_name_field_wins_over_nick_name(event_type: int) -> None:
+    event = decode_push(
+        _message({"a": 1, "event_type": event_type, "f": "Alice", "nick_name": "Bob"})
+    )
+    assert event.detection is DetectionType.IDENTITY_PERSON
+    assert event.person_name == "Alice"
 
 
 NOW_MS = 1_789_223_130_000
