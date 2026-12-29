@@ -856,9 +856,11 @@ that sends no video), plain as every packet of the call, so there is no SRTCP in
 |---|---|---|
 | receiver report | 201 | a block per video SSRC heard in the last 8 s: fraction and total lost, highest sequence number, jitter (90 kHz), the middle 32 bits of the last sender report's NTP time and its age in 1/65536 s (both 0 without one); no block before the first video packet |
 | picture loss indication | 206, format 1 | only when a keyframe is asked for: the SSRC of the video |
+| estimated maximum bitrate (REMB) | 206, format 15 | 20 Mbit/s, less after losses (below), for the video SSRCs of the report (none before the first video packet) |
 | extended report | 207 | one receiver reference time block (type 4): the client's NTP time |
 
-- **Reports** go out 0.5 s after the connection, then after a random 0.5 to 1.5 s each; a
+- **Reports** go out at once on the connection and every 100 ms until the first video packet,
+  for at most 20 s (library choice, for the bitrate below), then after a random 0.5 to 1.5 s each; a
   keyframe request carries a report, and the next one is counted from it.
 - **A keyframe is asked for** when the picture cannot go on without one: at once when a
   keyframe comes without its parameter sets, does not open or a frame is refused for its
@@ -871,8 +873,22 @@ that sends no video), plain as every packet of the call, so there is no SRTCP in
   packets up. After a keyframe that does not open the app waits for its 200 ms timer. The
   packets of the forward error correction and the stream heartbeat are left out of the report
   (library choice). The full intra request (FIR), which the SDP names, is not sent by either.
+  The app's REMB is measured from the video's send and arrival times (300 kbit/s to 30 Mbit/s)
+  and normally first sent about 2 s after the video starts; the client's starts at a fixed value, falls only
+  with losses and is sent from the connection on. The app's first report comes after 0.5 s.
 
-Which of it a station acts on is not known, and none is verified on hardware. The counts are
+- **The bitrate** is not measured (library choice): 20 Mbit/s, halved when packets were lost
+  since the last report, at most every 0.5 s and down to 1.25 Mbit/s; it does not rise again in
+  a view. The SDP names `goog-remb`, and the video packets carry `abs-send-time` (extension 2),
+  which a receiver-side estimate is made from. Reported by a user, not verified: without a REMB
+  an NVR S4 Max (T8N00) spreads a keyframe over 0.6 s or more, and one of more than about 200
+  packets (both lenses of a T8E00 stacked) does not come whole at the start of a view; with one
+  from the connection on, it comes whole in 0.1 to 0.2 s. On a path slowed to 5 or 2.5 Mbit/s the
+  halving kept the losses of the stacked view below those without a REMB, while a fixed
+  20 Mbit/s lost far more on a single lens ([hardware-verification.md § Reported by
+  users](../reference/hardware-verification.md#reported-by-users)). No relay was tried.
+
+Which of the rest a station acts on is not known. The counts are
 `keyframes_requested`, `reports_sent` and `sender_reports` in
 `Station.stats().rtc_live_call`.
 
@@ -1567,9 +1583,9 @@ over it, and any station the eufy app reaches only over WebRTC, are not.
   needs sender reports with it;
 - rebuilding lost video packets from the forward error correction;
 - the feedback on a live call the eufy app sends and the client does not: NACK (a lost packet
-  asked for again), the bandwidth estimates (REMB, transport-wide congestion control), and
-  receiver reports on the audio; whether a station acts on the feedback the client sends
-  ([Feedback](#feedback-app)) is not known;
+  asked for again), a measured bandwidth estimate (its REMB only falls with losses), transport-wide congestion
+  control, and receiver reports on the audio; which stations act on the feedback the client
+  sends ([Feedback](#feedback-app)) is not known, but a T8N00 does on the REMB (reported);
 - which form of the frame trailer (with a time, or the channel alone) a device sends; frames
   open with it taken off by the eufy app's rule (reported);
 - whether the kind-6 CALL carries a `boot_action`;
