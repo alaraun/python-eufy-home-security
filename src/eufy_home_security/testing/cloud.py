@@ -23,6 +23,7 @@ from .._logging import redact_serial
 from ..client import EufySecurity
 from ..cloud import const
 from ..cloud.api import EufyCloudApi, HttpSession, PasswordSource, _Identity
+from ..cloud.crypto import gtoken
 from ..devices.types import model_for_serial
 from ..exceptions import (
     CloudApiError,
@@ -419,6 +420,11 @@ class FakeCloud:
     """Key exchanges run on this cloud (a login's, and a re-key's)."""
     user_id: str = SYNTHETIC.account_id
     """The logged-in account's own cloud user id."""
+    ap_cloud_user_id: str | None = None
+    """The login answer's ``ap_cloud_user_id``; None: the same as ``user_id``."""
+    gtoken_refusals: list[str] = field(default_factory=list)
+    """The path of each request refused because its ``gtoken`` is not the MD5 of
+    ``user_id``: HTTP 401 with body code 401, as the gateway answers; not in ``calls``."""
     client_country: str | None = None
     """The host's IP country ``get_client_real_code`` names; None names none."""
     country_regions: dict[str, str] = field(default_factory=dict)
@@ -471,8 +477,10 @@ class FakeCloud:
 
         Served from ``call_errors`` or as ``login_error``, the answer itself runs through
         the library's answer handling, with its side effects: HTTP 401 with the takeover
-        code latches the session, any other 401 costs one login and a retry, and HTTP 429
-        (``retry_after`` is its ``Retry-After``) or a throttle code starts the hold-off.
+        code latches the session, any other 401 costs one login and a retry (on a session
+        no call was accepted on since its login: ``SessionRejectedError`` and no login),
+        and HTTP 429 (``retry_after`` is its ``Retry-After``) or a throttle code starts
+        the hold-off.
         Raises :class:`ValueError` for an answer the library accepts.
         """
         body = {"msg": message} if code is None else {"code": code, "msg": message}
@@ -604,7 +612,12 @@ class FakeCloud:
                 raise _Refusal(self.login_error)
             self.last_login_ab[region] = str(payload.get("ab"))
             nick = {} if self.nick_name is None else {"nick_name": self.nick_name}
-            return {"auth_token": _AUTH_TOKEN, "user_id": self.user_id, **nick}
+            return {
+                "auth_token": _AUTH_TOKEN,
+                "ap_cloud_user_id": self.ap_cloud_user_id or self.user_id,
+                "user_id": self.user_id,
+                **nick,
+            }
         if path == const.LAST_LOGIN_CODE_PATH:
             note("last_login_code")
             self._raise_call_error()
@@ -899,6 +912,17 @@ class _FakeCloudApi(EufyCloudApi):
             self._fake.mqtt_requests.append((host, category, dict(payload or {})))
         token = _request_region.set(identity.region)
         try:
+            _body, headers = self._signed_request(
+                replace(identity, shared_key=_REPLAY_KEY),
+                {},
+                category=category,
+                bootstrap=None,
+                preset_key=None,
+                auth=None,
+            )
+            if "x-auth-token" in headers and headers.get("gtoken") != gtoken(self._fake.user_id):
+                self._fake.gtoken_refusals.append(path)
+                raise _Refusal(FakeCloud.refusal(401, 401, "gtoken not equal userid error"))
             data = await self._fake._answer(path, query if query is not None else payload or {})
         except _Refusal as refusal:
             # The library's envelope, answered with the refusal's HTTP answer.

@@ -243,6 +243,28 @@ async def test_a_served_401_costs_one_login_and_a_retry() -> None:
     assert cloud.calls == ["devices", "login", "devices", "houses"]
 
 
+async def test_the_fake_cloud_checks_gtoken_against_the_user_id() -> None:
+    """An account whose login answers two ids is served under ``user_id``; a session under
+    the other one is refused with HTTP 401 before the request is recorded."""
+    cloud = FakeCloud(ap_cloud_user_id=SYNTHETIC.did)
+    store = warm_store(email=SYNTHETIC.email, cloud=cloud)
+    assert cloud.gtoken_refusals == []
+    assert store.data is not None
+    for session in store.data["cloud"]["sessions"].values():
+        assert session["user_id"] == SYNTHETIC.account_id
+        session["user_id"] = SYNTHETIC.did
+    cloud.calls.clear()
+    eufy = build_eufy_security(email=SYNTHETIC.email, store=store, cloud=cloud)
+    assert await eufy.async_discover(refresh=True)
+    assert cloud.gtoken_refusals == [const.DEVICES_PATH]
+    assert cloud.calls[:2] == ["login", "devices"]
+    answer = await cloud._answer(const.LOGIN_PATH, {})
+    assert (answer["ap_cloud_user_id"], answer["user_id"]) == (
+        SYNTHETIC.did,
+        SYNTHETIC.account_id,
+    )
+
+
 async def test_a_served_429_holds_off_every_later_call() -> None:
     cloud = FakeCloud()
     eufy = await _warm_cloud_client(cloud)

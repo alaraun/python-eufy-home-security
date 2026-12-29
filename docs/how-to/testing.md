@@ -74,12 +74,17 @@ async def test_warm_start_needs_no_cloud() -> None:
 - **Cloud refusals.** `FakeCloud.refusal(status, code, message, retry_after=)` is an HTTP
   answer: served from `call_errors` or `login_error`, it runs through the library's own
   answer handling, so a 401 with the takeover code latches the session, another 401 costs
-  one login and a retry, a 463 one key exchange and a retry, and a 429 starts the request
+  one login and a retry (on a session no call was accepted on yet: `SessionRejectedError`
+  and no login), a 463 one key exchange and a retry, and a 429 starts the request
   hold-off (the longer of one hour and its `Retry-After`). A `RateLimitedError` (or
   `LoginLimitedError`) whose `code` is a throttle body code (`26145`, `100028`, …) or 429
   is that answer too: the library's hold-off for the code starts and the library's error is
   raised. One without such a code holds off for its own `retry_after`. Either way
   `async_cloud_status()` reports the hold-off and later calls are refused locally.
+- **Account ids.** A login answers `user_id` and `ap_cloud_user_id`; set the latter to test
+  an account whose ids differ (None: the same id). As eufy's gateway does, the fake refuses
+  a request whose `gtoken` is not of `user_id` with HTTP 401 and lists its path in
+  `gtoken_refusals`, not in `calls`.
 - **Cloud requests.** `calls` lists each request that reached the cloud, in order:
   `"login"`, `"devices"`, `"owner:<serial>"`, `"cipher:<serial>"`, `"dsk:<serial>"`,
   `"push_token"`, `"things"`, `"houses"`, `"house:<house_id>"`, `"house_invites"`,

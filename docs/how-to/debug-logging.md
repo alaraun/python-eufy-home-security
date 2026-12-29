@@ -66,10 +66,10 @@ By default no log line, wire dumps included, carries a secret or an identifier:
 
 | what | shown as |
 |---|---|
-| the account password, e-mailed verification codes, captcha answers and captcha ids, the password's ECDH wrap, a device's HomeKit setup code and setup link (`setup_code`, `setup_id`), its P2P license | `***` (no tail, no length) |
+| the account password, e-mailed verification codes, captcha answers and captcha ids, the password's ECDH wrap, a device's HomeKit setup code and setup link (`setup_code`, `setup_id`), its P2P license, a quick-login credential (`login_id`) | `***` (no tail, no length) |
 | tokens, keys, ECDH secrets | `***cdef` |
 | serials | `T8030***2345` (model prefix and last four) |
-| account and user ids, user names and nicknames, e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house and family ids, the disk serial and label, the `cpuid`, `openudid`, the FCM `android_id` and message ids, the cloud `key_ident` of a session or a login challenge, media paths | `***` plus the last four characters, or only stars for a short value |
+| account and user ids, user names, nicknames and pictures (`avatar`), e-mail addresses, device, station and house names, a house's address and coordinates, DIDs, MAC addresses, house and family ids, the disk serial and label, the `cpuid`, `openudid`, the FCM `android_id` and message ids, the cloud `key_ident` of a session or a login challenge, media paths | `***` plus the last four characters, or only stars for a short value |
 | public IP addresses | `***` plus the last four characters |
 | private, loopback and link-local IP addresses, host names | in full: they show which network path was taken |
 
@@ -85,6 +85,12 @@ The rules:
   a JSON object, or base64 of one (a stored light setting with the house's coordinates),
   is decoded and masked the same way. Any serial, 40-hex account id or e-mail address or
   station media path (`/zx/…`) left inside a string is redacted too.
+- The body of a refused answer, and every raw answer body in the wire dump, is masked by
+  key and also by shape: eufy can quote the request's token in a message. Any run of 16 or
+  more token characters with a digit in it is shown as `***`, wherever it stands in the
+  JSON or in an error page. Codes and structure stay readable, and `trace_id` when it is
+  32 lower-case hex digits or a UUID. An encrypted `data` is shown as its length
+  (`<3412 chars>`); its content is in the line of the decoded answer.
 - The device, house and invitation lists (`get_devs_list`, `get_house_list`,
   `get_house_invite_records`, `get_invites`) are logged as entry counts
   (`<3 house_infos>`); the full answer goes to the wire logger only.

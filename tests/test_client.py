@@ -88,6 +88,7 @@ from eufy_home_security.exceptions import (
     ServedByOtherAccountError,
     SessionReplacedError,
     StationUnreachableError,
+    StorageError,
     UnsupportedError,
     VideoEncryptedPictureError,
 )
@@ -4156,6 +4157,22 @@ async def test_close_is_best_effort_and_forgets_the_stations(
     assert store.data is not None  # saved despite the failure
 
 
+async def test_a_close_whose_save_fails_writes_nothing_later() -> None:
+    """The account may be forgotten right after it: a late save would bring it back."""
+
+    class FailingStore(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            raise StorageError("disk full")
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(http, SYNTHETIC.email, "pw", store=FailingStore())
+        await eufy.cache.async_load()
+        eufy.cache.schedule_save(3600)
+        with pytest.raises(StorageError):
+            await eufy.async_close()
+    assert not eufy.cache.cancel_scheduled_save()
+
+
 # ── diagnostics: the redacted cache summary ─────────────────────────────────
 
 _ECC_KEY = "5eed" * 16  # a synthetic cipher-40 key (hex)
@@ -5885,6 +5902,7 @@ async def test_the_link_path_is_saved_only_when_it_changes(
     async with aiohttp.ClientSession() as http:
         eufy = account(http, cloud, store=store)
         stations = {s.serial: s for s in await eufy.async_discover()}
+        saves.clear()  # the discovery's: its first accepted call
         session = stations[SYNTHETIC.station_sn].session
         up = ConnectionChanged(station_sn=SYNTHETIC.station_sn, connected=True)
         eufy._on_station_event(up)  # still lan
@@ -7515,3 +7533,23 @@ async def test_an_older_device_list_copy_does_not_confirm_a_lock_command() -> No
                 await eufy.async_close()
     finally:
         fake.stop()
+
+
+async def test_a_change_made_while_a_close_saves_writes_nothing_later() -> None:
+    gate, started = asyncio.Event(), asyncio.Event()
+
+    class Store(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            started.set()
+            await gate.wait()
+            await super().async_save(data)
+
+    async with aiohttp.ClientSession() as http:
+        eufy = EufySecurity(http, SYNTHETIC.email, "pw", store=Store())
+        await eufy.cache.async_load()
+        close = asyncio.create_task(eufy.async_close())
+        await started.wait()
+        eufy.cache.schedule_save(3600)
+        gate.set()
+        await close
+    assert not eufy.cache.cancel_scheduled_save()

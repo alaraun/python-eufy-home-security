@@ -543,10 +543,11 @@ async def test_a_scheduled_save_logs_a_storage_error_once_without_a_traceback(
     await cache.async_load()
     (path / "x").mkdir(parents=True)  # the file's place is taken by a directory
     cache.schedule_save(0)
-    save = cache._pending_save
-    assert save is not None
     async with asyncio.timeout(5):  # the write runs in a worker thread: wait for it
-        await save
+        while not cache._saving:
+            await asyncio.sleep(0)
+        await asyncio.wait(cache._saving)
+    assert not cache._saving
     records = [r for r in caplog.records if "session cache not saved" in r.getMessage()]
     assert len(records) == 1
     assert "could not be written" in records[0].getMessage()
@@ -600,13 +601,91 @@ async def test_an_immediate_save_covers_a_pending_scheduled_one() -> None:
     store = _CountingStore()
     cache = SessionCache(store, "user@example.com")
     await cache.async_load()
-    cache.schedule_save(3600)
+    cache.schedule_save(0.01)
     await cache.async_save()
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.03)
     assert store.saves == 1
+    assert not cache.cancel_scheduled_save()
     cache.schedule_save(0)  # a cancelled save does not block the next schedule
     await asyncio.sleep(0.01)
     assert store.saves == 2
+
+
+async def test_a_dropped_scheduled_save_leaves_no_task() -> None:
+    """Whoever saves or closes and then ends its event loop leaves nothing running."""
+    cache = SessionCache(_CountingStore(), "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(3600)
+    cache.schedule_save(1800)  # replaces the later one
+    await cache.async_save()
+    cache.schedule_save(3600)
+    assert cache.cancel_scheduled_save()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_a_due_save_writes_at_once_or_can_be_dropped() -> None:
+    """No gap between a scheduled save's time and its write in which a close misses it."""
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    seen: list[tuple[bool, int]] = []
+    cache.schedule_save(0)
+    asyncio.get_running_loop().call_later(
+        0, lambda: seen.append((cache.cancel_scheduled_save(), store.saves))
+    )
+    await asyncio.sleep(0.01)
+    [(dropped, saves)] = seen
+    assert dropped is not bool(saves)
+    assert store.saves == saves
+
+
+async def test_a_replaced_scheduled_save_writes_nothing_of_its_own() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(0.02)
+    cache.schedule_save(0)  # replaces it
+    await asyncio.sleep(0.05)
+    assert store.saves == 1
+
+
+async def test_the_earliest_scheduled_save_counts() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(3600)
+    cache.schedule_save(0)
+    cache.schedule_save(3600)
+    await asyncio.sleep(0.01)
+    assert store.saves == 1
+    assert not cache.cancel_scheduled_save()
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["failed", "cancelled"])
+async def test_a_save_that_did_not_write_leaves_the_scheduled_one_due(
+    scheduled: bool, cancelled: bool
+) -> None:
+    """What a scheduled save was waiting for is not lost with the save that took it over."""
+    gate = asyncio.Event()
+
+    class Store(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            await gate.wait()
+            raise OSError("disk full")
+
+    cache = SessionCache(Store(), "user@example.com")
+    await cache.async_load()
+    if scheduled:
+        cache.schedule_save(3600)
+    save = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0)
+    if cancelled:
+        save.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError if cancelled else OSError):
+        await save
+    assert cache.cancel_scheduled_save() is scheduled
 
 
 async def test_a_failed_scheduled_save_is_logged_not_raised(
@@ -617,6 +696,7 @@ async def test_a_failed_scheduled_save_is_logged_not_raised(
     cache.schedule_save(0)
     await asyncio.sleep(0.01)
     assert "session cache not saved" in caplog.text
+    assert not cache.cancel_scheduled_save()  # tried once, not for ever
 
 
 async def test_save_before_load_merges_over_the_stored_document() -> None:

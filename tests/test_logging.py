@@ -16,6 +16,7 @@ from eufy_home_security._logging import (
     LOCATION_KEY_SUFFIXES,
     LOCATION_KEYS,
     Address,
+    Answer,
     Credential,
     HexDump,
     Identifier,
@@ -24,6 +25,7 @@ from eufy_home_security._logging import (
     Secret,
     _hidden_bytes,
     json_in_base64,
+    mask_tokens,
     redact,
     redact_location,
     redact_serial,
@@ -103,6 +105,7 @@ def test_an_invitations_sealed_code_is_masked() -> None:
         ("setupId", "X-HM://0000TEST0TEST"),
         ("p2p_license", "TESTLI"),
         ("ndt_license", "TESTLI"),
+        ("login_id", "TESTLOGIN"),
     ],
 )
 def test_payload_masks_a_device_s_pairing_and_license_values(key: str, value: str) -> None:
@@ -199,6 +202,8 @@ def _secrets_restored() -> Iterator[None]:
         ("nick", "Kim", "***"),
         ("address", "Main St 1", "***St 1"),
         ("cpuid", "000a00b0c000d0ee", "***d0ee"),
+        ("ap_cloud_user_id", "123456789012", "***9012"),
+        ("avatar", "https://x.example/a/42.png", "***.png"),
     ],
 )
 @pytest.mark.usefixtures("_secrets_restored")
@@ -366,6 +371,102 @@ def test_payload_masks_json_in_string() -> None:
 
 
 @pytest.mark.usefixtures("_secrets_restored")
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("token: 0123456789abcdef, gtoken not equal", "token: ***, gtoken not equal"),
+        ("token: 0123456789abcde", "token: 0123456789abcde"),
+        ("ab+/12-_" * 3 + "==", "***"),
+        ("/app/house/get_devs_list refused", "/app/house/get_devs_list refused"),
+        (r"0123\/4567\u002b89ab%2Fcdef", "***"),
+    ],
+    ids=["16 characters", "15 characters", "base64", "no digit", "escaped"],
+)
+def test_mask_tokens(text: str, shown: str) -> None:
+    assert mask_tokens(text) == shown
+
+
+_TOKEN = "0123456789abcdef" * 3
+_TRACE = "6b1fab9cdacd456aaa9ea00463874c6e"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps({"code": 401, "msg": f"token: {_TOKEN}, not equal"}),
+        json.dumps({"code": 401, "msg": f"token: {_TOKEN}"}).replace("8", r"\u0038"),
+        json.dumps({"code": 401, "data": {"detail": [{"why": f"token: {_TOKEN}"}]}}),
+        json.dumps({"code": 401, "errors": [f"token: {_TOKEN}"]}),
+        json.dumps([f"token: {_TOKEN}", 401]),
+        json.dumps({"code": 401, "msg": json.dumps({"why": f"token: {_TOKEN}"})}),
+        json.dumps({"code": 401, "trace_id": f"token: {_TOKEN}"}),
+        json.dumps({"code": 401, "trace_id": _TOKEN}),
+        json.dumps({"code": 401, "data": _TOKEN}),
+        json.dumps({"code": 401, "file_path": [{"why": _TOKEN}]}),
+        json.dumps(f"token: {_TOKEN}"),
+        f"<html>401, denied for {_TOKEN}</html>",
+        '{"code": 401, "msg": "token: ' + _TOKEN,
+        '{"code": 401, "msg": "token: ' + r"\/".join(_TOKEN[i : i + 8] for i in range(0, 48, 8)),
+        "",
+    ],
+    ids=[
+        *("message", "escaped message", "nested", "list", "top-level list", "JSON in a string"),
+        *("in trace_id", "as trace_id", "as data", "list under an identifying key"),
+        *("JSON text", "page", "cut JSON", "cut escaped JSON", "empty"),
+    ],
+)
+@pytest.mark.usefixtures("_secrets_restored")
+def test_an_answer_shows_no_token_it_quotes(body: str) -> None:
+    """Wherever it stands; in full with secret logging on."""
+    shown = str(Answer(body))
+    assert _TOKEN[:8] not in shown
+    assert _TOKEN[-8:] not in shown
+    assert ("401" in shown) is ("401" in body)
+
+    set_secret_logging(True)
+    assert str(Answer(body)) == body
+
+
+def test_an_answer_is_masked_by_key_and_keeps_what_tells_no_secret() -> None:
+    body = {
+        "code": 0,
+        "msg": "success!",
+        "data": {"auth_token": "abcdefgh", "nick_name": "Kim", "devices": [{"device_type": 18}]},
+        "trace_id": _TRACE,
+    }
+    expected = {
+        **body,
+        "data": {"auth_token": "********", "nick_name": "***", "devices": [{"device_type": 18}]},
+    }
+    assert json.loads(str(Answer(json.dumps(body)))) == expected
+    assert json.loads(str(Answer(body))) == expected
+    assert json.loads(str(Answer(json.dumps([body])))) == [expected]
+    uuid = f"{_TRACE[:8]}-{_TRACE[8:12]}-{_TRACE[12:16]}-{_TRACE[16:20]}-{_TRACE[20:]}"
+    assert json.loads(str(Answer({"trace_id": uuid}))) == {"trace_id": uuid}
+    sealed = {"code": 0, "data": "ab+/" * 8 + "=="}
+    assert json.loads(str(Answer(sealed))) == {"code": 0, "data": "<34 chars>"}
+
+
+def test_an_answer_that_is_no_json_is_masked_in_place() -> None:
+    """By key where it holds JSON members, and an address or a serial anywhere."""
+    page = '<p>é {"auth_token": "abcdefgh", "code": 7} a@b.example T8030P2000012345</p>'
+    shown = str(Answer(page))
+    assert shown.startswith('<p>é {"auth_token": **********, "code": 7} ')
+    assert shown.endswith("</p>")
+    assert "a@b.example" not in shown
+    assert "T8030P2000012345" not in shown
+
+
+@pytest.mark.usefixtures("_secrets_restored")
+def test_an_answer_is_cut_at_its_limit() -> None:
+    body = {"code": 1, "msg": "x " * 400}
+    for form in (json.dumps(body), "x " * 400):
+        assert len(str(Answer(form, limit=500))) == 500
+    set_secret_logging(True)
+    assert str(Answer(json.dumps(body), limit=500)) == json.dumps(body)[:500]
+    assert str(Answer(body, limit=500)) == str(Payload(body, limit=500))
+
+
 def test_scrub() -> None:
     text = (
         "Serial T8030P2000012345 and account 0123456789abcdef0123456789abcdef01234567 "

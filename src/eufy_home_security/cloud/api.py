@@ -33,10 +33,12 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn
 from urllib.parse import urlencode, urlsplit
 
 from .._logging import (
+    Answer,
     Credential,
     Identifier,
     Payload,
     Secret,
+    mask_tokens,
     redact,
     redact_serial,
     wire_logger,
@@ -148,8 +150,19 @@ class _Identity:
     shared_key: str = field(repr=False)
     auth_token: str | None = field(default=None, repr=False)
     user_id: str | None = None
+    """The login answer's ``user_id`` (:func:`_login_user_id`): what ``gtoken`` hashes, and
+    the account's own id in commands, cipher queries and member records."""
     region: str = const.DEFAULT_REGION
     """The region whose cluster minted this identity and accepts it."""
+    untried_until: float | None = None
+    """Set by a login, cleared by the first call the cloud accepts on the session: epoch
+    seconds until which a refusal of the session is no reason for another login."""
+
+    @property
+    def untried(self) -> bool:
+        """Whether the cloud has accepted no call on this recent login's session yet."""
+        until = self.untried_until
+        return until is not None and 0 < until - time.time() <= const.UNTRIED_SESSION_SECONDS
 
     def same_session(self, other: _Identity | None) -> bool:
         """Whether ``other`` is this login (a reload from the cache counts as the same)."""
@@ -252,13 +265,20 @@ type _LoginAnswer = tuple[int, dict[str, Any], Any]
 
 
 def _pending_token(data: object) -> tuple[str | None, str | None]:
-    """The pending ``auth_token`` and ``user_id`` a verify-code challenge's login answer
-    carries; ``(None, None)`` without a token."""
+    """The pending ``auth_token`` and user id (:func:`_login_user_id`) a verify-code
+    challenge's login answer carries; ``(None, None)`` without a token."""
     token = data.get("auth_token") if isinstance(data, Mapping) else None
-    if not isinstance(token, str) or not token:
+    if not isinstance(data, Mapping) or not isinstance(token, str) or not token:
         return None, None
-    user_id = data.get("user_id") if isinstance(data, Mapping) else None
-    return token, str(user_id) if user_id else None
+    return token, _login_user_id(data)
+
+
+def _login_user_id(data: Mapping[str, Any]) -> str | None:
+    """The account's id in a login answer: ``user_id``, as the app takes it. The answer's
+    ``ap_cloud_user_id`` can be another id, which the gateway refuses in ``gtoken``; it is
+    used only when the answer has no ``user_id``."""
+    user_id = data.get("user_id") or data.get("ap_cloud_user_id")
+    return str(user_id) if user_id else None
 
 
 class _CredentialsRejectedError(AuthenticationError):
@@ -365,6 +385,8 @@ _AB_WANTED_KEY: Final = "ab_wanted"
 """A cached session's settled ``ab``: what was asked for (differs after a refused country login)."""
 _ENDED_KEY: Final = "ended"
 """A cached session section's record of why its session was dropped (a :class:`SessionState`)."""
+_UNTRIED_KEY: Final = "untried_until"
+"""A cached session's :attr:`_Identity.untried_until`; absent once a call was accepted."""
 _NICK_NAME_KEY: Final = "nick_name"
 """The account nickname from a login answer or the profile, kept in the session section
 it came with."""
@@ -545,7 +567,7 @@ class EufyCloudApi:
 
     @property
     def user_id(self) -> str | None:
-        """This account's own cloud user id, once logged in."""
+        """This account's own cloud user id (the login answer's ``user_id``), once logged in."""
         return next((i.user_id for i in self._identities.values() if i.user_id), None)
 
     @property
@@ -837,7 +859,7 @@ class EufyCloudApi:
                         "answering the %s login challenge (login_id %s, verify_code %s, "
                         "captcha %s=%s)",
                         first,
-                        login_id,
+                        Credential(login_id),
                         Credential(verify_code),
                         Credential(captcha_id),
                         Credential(captcha_answer),
@@ -1020,12 +1042,16 @@ class EufyCloudApi:
             return False
         cloud = self._cache.cloud_session(region)
         user_id = cloud.get("user_id")
+        untried = cloud.get(_UNTRIED_KEY)
         identity = self._identities[region] = _Identity(
             key_ident=key_ident,
             shared_key=shared_key,
             auth_token=token,
             user_id=user_id if isinstance(user_id, str) else None,
             region=region,
+            untried_until=float(untried)
+            if isinstance(untried, (int, float)) and not isinstance(untried, bool)
+            else None,
         )
         _LOGGER.info(
             "%s cloud session restored from the cache (user %s, token expires %s)",
@@ -1306,7 +1332,7 @@ class EufyCloudApi:
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError) as exc:
             raise CommunicationError(f"cloud request to {path} failed: {exc}") from exc
-        _LOGGER.debug("← %s HTTP %s: %s", path, status, text[:500])
+        _LOGGER.debug("← %s HTTP %s: %s", path, status, Answer(text, limit=500))
         if status == const.HTTP_TOO_MANY_REQUESTS:
             await self._hold_off(
                 _HTTP_429_THROTTLE, status, "HTTP 429", path, region=region, retry_after=retry_after
@@ -2197,9 +2223,9 @@ class EufyCloudApi:
         token = data.get("auth_token") or data.get("token")
         if not isinstance(token, str) or not token:
             raise AuthenticationError("login succeeded but carried no auth token")
-        user_id = data.get("ap_cloud_user_id") or data.get("user_id")
         identity.auth_token = token
-        identity.user_id = str(user_id) if user_id else None
+        identity.user_id = _login_user_id(data)
+        identity.untried_until = time.time() + const.UNTRIED_SESSION_SECONDS
         region = identity.region
         self._identities[region] = identity
 
@@ -2223,6 +2249,7 @@ class EufyCloudApi:
                 "auth_token": token,
                 "user_id": identity.user_id,
                 "expires_at": ttl,
+                _UNTRIED_KEY: identity.untried_until,
                 _AB_KEY: ab,
                 _AB_WANTED_KEY: ab_wanted,
             }
@@ -2267,7 +2294,7 @@ class EufyCloudApi:
         )
         cloud = self._cache.cloud_session(region)
         del self._identities[region]
-        for key in ("auth_token", "key_ident", "shared_key", "expires_at"):
+        for key in ("auth_token", "key_ident", "shared_key", "expires_at", _UNTRIED_KEY):
             cloud.pop(key, None)
         cloud[_ENDED_KEY] = str(ended)
         await self._cache.async_save()
@@ -2325,9 +2352,13 @@ class EufyCloudApi:
     ) -> T:
         """Run ``operation`` on ``region``'s session, retrying once for each recoverable refusal.
 
-        A session-expired code costs one re-login. A re-key answer (HTTP 463, body 463 /
-        4404: the gateway forgot the key identity) costs one new key exchange on the
-        same auth token, never a login, and a second refusal (the exchange's own included)
+        A session-expired code costs one re-login, unless the cloud has accepted no call
+        on the session since its login (:attr:`_Identity.untried`): then
+        :class:`SessionRejectedError` is raised, the session is kept and nothing logs in,
+        since another login would only spend another attempt (and an e-mailed code). A
+        re-key answer (HTTP 463, body 463 / 4404: the gateway forgot the key identity)
+        costs one new key exchange on the same auth token, never a login, and a second
+        refusal (the exchange's own included)
         raises :class:`KeyExchangeRefusedError`; the exchange's other answers are mapped
         as the call's. A credential rejection, a throttle, a session
         another client took over, or any other failure propagates at once.
@@ -2346,7 +2377,9 @@ class EufyCloudApi:
                 if rekey is not None:
                     identity = await self._rekey(identity, rekey)
                     rekey = None
-                return await operation(identity)
+                result = await operation(identity)
+                self._note_accepted(identity)
+                return result
             except SessionReplacedError:
                 await self._mark_replaced(identity)
                 raise
@@ -2357,6 +2390,12 @@ class EufyCloudApi:
             except _SessionExpiredError as err:
                 if not login:
                     raise _no_session_error(region, err) from err
+                if self._is_untried(identity):
+                    raise SessionRejectedError(
+                        f"the cloud refused the {region} session right after its login ({err}); "
+                        "not logging in again",
+                        code=err.code,
+                    ) from err
                 if relogged:
                     raise
                 relogged = True
@@ -2364,6 +2403,22 @@ class EufyCloudApi:
                 _LOGGER.info("cloud session no longer accepted (%s); logging in once more", err)
                 await self._drop_session_if_current(identity)
                 identity = await self._ensure_session(region)
+
+    def _is_untried(self, identity: _Identity) -> bool:
+        """Whether ``identity`` is still its region's session and :attr:`_Identity.untried`."""
+        current = self._identities.get(identity.region)
+        return current is not None and identity.same_session(current) and current.untried
+
+    def _note_accepted(self, identity: _Identity) -> None:
+        """The cloud accepted a call on ``identity``'s session: from now on a refusal means
+        it ended. The cached mark goes with the call's own save, else with one of its own
+        shortly after, which the call does not wait for."""
+        current = self._identities.get(identity.region)
+        if current is None or current.untried_until is None or not identity.same_session(current):
+            return
+        current.untried_until = None
+        self._cache.cloud_session(identity.region).pop(_UNTRIED_KEY, None)
+        self._cache.schedule_save(const.ACCEPTED_SESSION_SAVE_DELAY)
 
     async def _rekey(self, failed: _Identity, err: _RekeyRequiredError) -> _Identity:
         """A new key identity for the session of ``failed``, keeping its auth token.
@@ -2391,6 +2446,7 @@ class EufyCloudApi:
             )
             fresh.auth_token = failed.auth_token
             fresh.user_id = failed.user_id
+            fresh.untried_until = failed.untried_until
             self._identities[region] = fresh
             self._cache.cloud_session(region).update(
                 {"key_ident": fresh.key_ident, "shared_key": fresh.shared_key}
@@ -3982,11 +4038,11 @@ class EufyCloudApi:
                 retry_after = _retry_after(resp.headers.get("Retry-After"))
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError) as exc:
-            _LOGGER.debug("← %s failed after %.0f ms: %r", path, _ms(started), exc)
+            _LOGGER.debug("← %s failed after %.0f ms: %s", path, _ms(started), _failure(exc))
             raise CommunicationError(f"cloud request to {path} failed: {exc}") from exc
         except UnicodeDecodeError as exc:
             raise ProtocolError(f"cloud response to {path} was not text: {exc}") from exc
-        _WIRE.debug("← %s HTTP %s body %s", path, status, text)
+        _WIRE.debug("← %s HTTP %s body %s", path, status, Answer(text))
         return status, retry_after, text, started
 
     async def _post(
@@ -4010,11 +4066,11 @@ class EufyCloudApi:
                 retry_after = _retry_after(resp.headers.get("Retry-After"))
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError) as exc:
-            _LOGGER.debug("← %s failed after %.0f ms: %r", path, _ms(started), exc)
+            _LOGGER.debug("← %s failed after %.0f ms: %s", path, _ms(started), _failure(exc))
             raise CommunicationError(f"cloud request to {path} failed: {exc}") from exc
         except UnicodeDecodeError as exc:
             raise ProtocolError(f"cloud response to {path} was not text: {exc}") from exc
-        _WIRE.debug("← %s HTTP %s body %s", path, status, text)
+        _WIRE.debug("← %s HTTP %s body %s", path, status, Answer(text))
         return status, retry_after, text, started
 
     async def _raise_for_status(
@@ -4038,7 +4094,7 @@ class EufyCloudApi:
                 status,
                 _ms(started),
                 retry_after,
-                text[:500],
+                Answer(text, limit=500),
             )
 
         if status == const.HTTP_TOO_MANY_REQUESTS:
@@ -4093,7 +4149,11 @@ class EufyCloudApi:
         """Raise the typed error of a failing body ``code``: a throttle code starts a
         hold-off (:meth:`_hold_off`), any other is mapped by :meth:`_raise_for_code`."""
         _LOGGER.debug(
-            "← %s HTTP 200 code %s in %.0f ms: %s", path, code, _ms(started), Payload(parsed)
+            "← %s HTTP 200 code %s in %.0f ms: %s",
+            path,
+            code,
+            _ms(started),
+            Answer(parsed, limit=4000),
         )
         if (throttle := const.THROTTLE_CODES.get(code)) is not None:
             await self._hold_off(throttle, code, _message(parsed), path, region=region)
@@ -4388,7 +4448,15 @@ def _count(value: object) -> int:
 
 
 def _message(parsed: Mapping[str, Any]) -> str:
-    return str(parsed.get("msg") or parsed.get("message") or "")
+    """The message of a refusal, for an error text: the cloud can quote the request's token
+    in it, which is masked."""
+    return mask_tokens(str(parsed.get("msg") or parsed.get("message") or ""))
+
+
+def _failure(exc: BaseException) -> str:
+    """A failed request's error for a log line. Not its ``repr``, which can hold the
+    request's headers and with them the session token."""
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _ms(started: float) -> float:

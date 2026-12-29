@@ -279,7 +279,8 @@ class SessionCache:
         self._doc: dict[str, Any] = {}
         self._loaded = False
         self._lock = asyncio.Lock()
-        self._pending_save: asyncio.Task[None] | None = None
+        self._pending_save: asyncio.TimerHandle | None = None
+        self._saving: set[asyncio.Task[None]] = set()  # scheduled saves being written
 
     @property
     def account(self) -> str:
@@ -334,41 +335,62 @@ class SessionCache:
         near-empty one (and the stored ``openudid`` is kept). The document is
         snapshotted on the loop, under the lock, so a store that writes from a
         worker thread never sees it change mid-dump. It writes whatever a
-        :meth:`schedule_save` was waiting for, so that pending save is cancelled.
+        :meth:`schedule_save` was waiting for, so that pending save is cancelled; when
+        this one fails or is cancelled, a new one is scheduled in its place.
         """
-        pending, self._pending_save = self._pending_save, None
-        if pending is not None:
-            pending.cancel()  # still sleeping: _save_later clears the handle before it writes
-        async with self._lock:
-            if not self._loaded:
-                self._doc = _merge_over(await self._read_store(), self._doc)
-                self._loaded = True
-            snapshot = copy.deepcopy(self._doc)
-            await self._store.async_save(snapshot)
+        covered = self.cancel_scheduled_save()
+        try:
+            async with self._lock:
+                if not self._loaded:
+                    self._doc = _merge_over(await self._read_store(), self._doc)
+                    self._loaded = True
+                snapshot = copy.deepcopy(self._doc)
+                await self._store.async_save(snapshot)
+        except BaseException:
+            if covered:
+                self.schedule_save()
+            raise
         _LOGGER.debug("session cache saved: %s", _describe(snapshot))
 
     def schedule_save(self, delay: float = DELIVERY_STATE_SAVE_DELAY) -> None:
         """Persist the document within ``delay`` seconds, coalescing repeated calls.
 
-        For state whose loss costs little and which changes often (push delivery
-        state). Everything else saves at once with :meth:`async_save`, which also
-        writes what a pending scheduled save was waiting for. A failed write is
-        logged, not raised. Outside a running loop it does nothing: the next save
-        persists the change.
+        For state whose loss costs little (push delivery state, a session's first
+        accepted call). The earliest of several calls counts. Everything else saves at
+        once with :meth:`async_save`, which also writes what a pending scheduled save was
+        waiting for. A failed write is logged, not raised. Outside a running loop it does
+        nothing: the next save persists the change.
         """
-        if self._pending_save is not None:
-            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._pending_save = loop.create_task(
-            self._save_later(delay), name="eufy-security-cache-save"
-        )
+        due = loop.time() + delay
+        if self._pending_save is not None:
+            if self._pending_save.when() <= due:
+                return
+            self.cancel_scheduled_save()
+        self._pending_save = loop.call_at(due, self._save_due, loop)
 
-    async def _save_later(self, delay: float) -> None:
-        await asyncio.sleep(delay)
+    def cancel_scheduled_save(self) -> bool:
+        """Drop the save a :meth:`schedule_save` is waiting to make; whether there was one."""
+        pending, self._pending_save = self._pending_save, None
+        if pending is None:
+            return False
+        pending.cancel()  # not due yet: _save_due clears the handle before it writes
+        return True
+
+    def _save_due(self, loop: asyncio.AbstractEventLoop) -> None:
         self._pending_save = None  # from here on the write must not be cancelled
+        # Started at once: a close in between would find neither a timer nor a held lock.
+        task = asyncio.Task(
+            self._save_scheduled(), loop=loop, name="eufy-security-cache-save", eager_start=True
+        )
+        if not task.done():
+            self._saving.add(task)
+            task.add_done_callback(self._saving.discard)
+
+    async def _save_scheduled(self) -> None:
         try:
             await self.async_save()
         except StorageError as err:

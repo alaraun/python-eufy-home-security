@@ -1493,13 +1493,13 @@ async def test_an_expired_token_triggers_a_single_relogin(
     fake_mega: FakeMega, cache: SessionCache
 ) -> None:
     fake_mega.devices = [{"device_sn": SYNTHETIC.station_sn, "device_type": 18}]
-    fake_mega.code_once["devices"] = int(const.CloudCode.SESSION_TIMEOUT)
     with aioresponses() as mock:
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
             api = _api(session, cache)
-            await api.async_login()
-            devices = await api.async_get_devices()
+            await api.async_get_devices()
+            fake_mega.code_once["devices"] = int(const.CloudCode.SESSION_TIMEOUT)
+            devices = await api.async_get_devices(refresh=True)
     assert [d.device_sn for d in devices] == [SYNTHETIC.station_sn]
     assert fake_mega.login_calls == 2  # initial + one automatic re-login
 
@@ -1589,7 +1589,7 @@ async def test_an_expired_answer_to_the_rekey_exchange_costs_one_login_and_no_se
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
             api = _api(session, cache)
-            await api.async_login()
+            await api.async_get_devices()  # the session is in use
             exchanges = len(fake_mega._shared["mega"])
             fake_mega.error_bodies["devices"] = [(463, {"code": 4404, "msg": "get identity error"})]
             fake_mega.error_bodies["exchange"] = [(401, {"code": 401, "msg": "expired"})]
@@ -2177,11 +2177,12 @@ async def test_http_401_without_the_takeover_code_logs_in_once_and_never_latches
     """HTTP 401 with another body code is an unusable session: one re-login, then
     :class:`SessionRejectedError`; the session-replaced latch stays clear."""
     body = {"code": 401, "msg": "token: x, secret or user_id is empty"}
+    fake_mega.devices = [{"device_sn": SYNTHETIC.station_sn, "device_type": 18}]
     with aioresponses() as mock:
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
             api = _api(session, cache)
-            await api.async_login()
+            await api.async_get_devices()  # the session is in use
             fake_mega.error_bodies["devices"] = [(401, body)] * (2 if twice else 1)
             if twice:
                 with pytest.raises(SessionRejectedError) as exc:
@@ -2197,15 +2198,17 @@ async def test_http_401_without_the_takeover_code_logs_in_once_and_never_latches
 
 async def test_concurrent_expiries_relogin_once(fake_mega: FakeMega, cache: SessionCache) -> None:
     """The second failing task must not drop the session the first just re-established."""
-    fake_mega.code_once = {"devices": 401, "push": 401}
     fake_mega.latency = 0.01  # both calls are in flight when the token is refused …
     fake_mega.slow["push"] = 0.2  # … but push hears so only after the re-login finished
     with aioresponses() as mock:
         fake_mega.install(mock)
         async with aiohttp.ClientSession() as session:
             api = _api(session, cache)
-            await api.async_login()
-            await asyncio.gather(api.async_get_devices(), api.async_register_push_token("tok"))
+            await api.async_get_devices()  # the session is in use
+            fake_mega.code_once = {"devices": 401, "push": 401}
+            await asyncio.gather(
+                api.async_get_devices(refresh=True), api.async_register_push_token("tok")
+            )
     assert fake_mega.login_calls == 2  # initial + exactly one re-login
 
 

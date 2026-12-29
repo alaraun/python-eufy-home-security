@@ -2484,7 +2484,11 @@ class EufySecurity:
                     _LOGGER.warning("unsubscribe failed while closing", exc_info=True)
         finally:
             if self.cache.loaded:
-                await self.cache.async_save()
+                try:
+                    await self.cache.async_save()
+                finally:
+                    # What is still due is dropped: the account may be forgotten next.
+                    self.cache.cancel_scheduled_save()
 
     async def async_probe_cloud_session(self) -> None:
         """Ask the cloud whether it still accepts this client's session; raises if not.
