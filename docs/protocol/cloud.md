@@ -226,9 +226,10 @@ and cached): a `BB` login from another install id left an `AA` session on `eu` v
 login is not retried with the region as `ab`: a plain body-code refusal is recorded
 (`cloud.refused`) and that scope is skipped, with no login and no device list, until a
 rescan or a change of the extra countries; the other scopes carry on, and the devices
-it listed last stay in the list. An extra country whose lookup does not
-answer gets no session until a later lookup does: the next login or device-list fetch
-asks again.
+it listed last stay in the list. A scope that still holds an accepted session when a
+login the caller asked for is refused so keeps it and is not skipped. An extra country
+whose lookup does not answer gets no session until a later lookup does: the next login or
+device-list fetch asks again.
 
 ## Login challenges
 
@@ -311,8 +312,9 @@ the next answer. A second re-key answer raises `KeyExchangeRefusedError`.
 challenge. The library keeps the scope of every unanswered challenge in the cache
 (`cloud.challenges`, with the `login_id` its answer carried, if any; no code, no captcha
 answer) and sends an answer to the scope whose `login_id` it carries, else to the only
-one pending, else to the home region; that scope's successful login clears it. Two-step verification therefore costs
-two logins per scope, which count in its cluster's login budget.
+one pending, else to the home region; a call that names a `scope` sends its answer there.
+That scope's successful login clears it. Two-step verification therefore costs two logins
+per scope, which count in its cluster's login budget.
 
 ## Device list
 
@@ -670,7 +672,7 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 | group | codes (`cloud/const.py: CloudCode`) | client action |
 |---|---|---|
 | success | 0 | read `data` if present |
-| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login. On a session the cloud has accepted no call on since its login: `SessionRejectedError`, no login (see [Caching and rate limits](#caching-and-rate-limits)). As the answer to a login: `LoginRefusedError`, the password kept |
+| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login. On a session that is not accepted yet: `SessionRejectedError`, no login (see [Caching and rate limits](#caching-and-rate-limits)). As the answer to a login: `LoginRefusedError`, the password kept |
 | session replaced | 26084 `SESSION_REPLACED`, as body code or with HTTP 401 **[verified: HTTP 401 + 26084 after another client logged in]** | stop: never log in again automatically, or two clients on one account kick each other out into the login lock. The app logs out on it too. |
 | re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. A login (its account check included) is re-keyed and sent once more the same way, with no token to keep (*Account check*). On `get_ciphers` 463 also means a wrong-realm identity. |
 | signature / clock | 4416, 461 `TS_NOT_MATCH` | a client bug or clock skew, so do not retry blindly |
@@ -762,28 +764,49 @@ offline, one confirming fetch after 60 s and one every 15 min for at most 6 h pe
 outage (none while no usable session is held or a hold-off runs). The cipher fetch
 (security-realm key exchange plus `get_ciphers`) sits inside the same one-re-login
 retry as every other authenticated call. Every session change is saved to the store
-immediately, but for the first accepted call on a new session: when that call saves
+immediately, but for the call that makes a new session an accepted one: when it saves
 nothing itself, a save of its own follows within 5 s, and the call does not wait for it.
 
 **Refused logins and sessions.** The eufy app never logs in by itself: after a refused
 session it returns to its login screen. The library's own logins, and these limits on
 them, are its own rule.
 
-- A session refused before the cloud accepted any call on it is kept and tried by every
-  later call, which raises `SessionRejectedError`: another login would get the same answer.
+- A session is **accepted** by the first call the cloud serves on it. One whose login
+  needed an e-mailed code is accepted only by a whole device list: the account-wide list,
+  the house list and each house's own list, all served on that session. Any other call
+  (the house list alone, invitations, the profile, the push token, the MQTT certificate,
+  thing descriptions) does not show that the cloud serves the device list on it, and
+  renewing a session it refuses has another code e-mailed each time. This is the library's
+  own caution: whether eufy ever serves one and refuses the other is not known.
+- A session refused before it is accepted is kept and tried by every later call, which
+  raises `SessionRejectedError`: another login would get the same answer.
 - A login that is itself answered as an expired session raises `LoginRefusedError`; there
   is no session.
 - After either, the library's next own login in that login scope comes no sooner than 6 h
   after the last (`UNTRIED_SESSION_SECONDS`), and each one refused in turn doubles the
   wait: 12 h, then 24 h (`UNTRIED_SESSION_MAX_SECONDS`) for as long as it lasts, across
-  restarts. `next_login_in` on both errors is what is left. The first accepted call and
+  restarts. `next_login_in` on both errors is what is left. An accepted session and
   every login the caller asks for with `async_login(force=True)`, a challenge answer or
   `async_reauthenticate` start it over. Those and a plain `async_login()` without a cached
   session are sent whatever the wait; a plain one that is refused doubles the wait too.
-- A session never accepted whose login needed an e-mailed code is not replaced by a login
-  of the library's own, which would only have another code e-mailed: `next_login_in` is
-  None. Once the cloud has accepted a call on it, or the token has run out, the ordinary
-  renewal applies.
+- A session not accepted yet whose login needed an e-mailed code is not replaced by a
+  login of the library's own, however long ago that login was: `next_login_in` is None.
+  Once a device list was served on it, or the token has run out, the ordinary renewal
+  applies. A client that lives on its cached list and never fetches one therefore gets
+  `SessionRejectedError` when such a session ends early, not a new login; the hourly
+  refresh of a client that runs a station and `async_probe_cloud_session` fetch one.
+- Both errors name the login scope as `scope`. `async_login(force=True, scope=…)` and
+  `async_reauthenticate(…, scope=…)` log in to that scope alone and leave the sessions of
+  the others as they are; the login counts in its cluster's budget, and its challenge is
+  answered with the same `scope`. Without `force` or an answer, `async_login(scope=…)`
+  logs in only when that scope has no usable session. A name that is no login scope of the
+  account (a removed extra country) raises `NoCachedSessionError` with no login sent, and
+  a scope in `cloud.refused` its recorded `CloudApiError`. A forced login after a kick-out
+  takes the account back for every scope.
+- `async_refused_sessions()` asks the device list on the sessions in use that are not
+  accepted yet and returns a `SessionRejectedError` for each the cloud refuses, without a
+  login and without storing the lists. It leaves out suspended extra scopes and sessions
+  whose token has run out; an unreachable cloud, a throttle and a takeover raise.
 
 **Stale cipher keys.** A P2P handshake whose session key does not unwrap asks for the
 station's cipher again. The cipher cooldown is per station, so one base's refresh

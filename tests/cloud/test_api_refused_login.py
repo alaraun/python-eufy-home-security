@@ -187,7 +187,7 @@ async def test_a_session_ending_twice_within_one_call_is_kept(
     with pytest.raises(SessionRejectedError) as caught:
         await api._with_session(operation, "eu")
     assert type(caught.value) is SessionRejectedError
-    assert caught.value.next_login_in == 0
+    assert (caught.value.next_login_in, caught.value.scope) == (0, "eu")
     assert api.regions_with_session() == ["eu"]
     assert mega.login_calls == 2
 

@@ -154,7 +154,8 @@ Run both. Sessions reconnect on their own; `ConnectionChanged` reports it.
   `async_save` shape the library expects.
 - List `"loggers": ["eufy_home_security"]` in `manifest.json`.
 - Map `AuthenticationError` → reauth (but `SessionRejectedError` itself → retry: the login
-  passed and its session is kept), `CommunicationError` → retry/unavailable,
+  passed and its session is kept; with `next_login_in` None offer a new sign-in to its
+  `scope`), `CommunicationError` → retry/unavailable,
   `LoginChallengeError` → a config-flow step asking for the e-mailed code (`kind`
   `verify_code`) or for the characters of a captcha picture (`kind` `captcha`: show
   `captcha_image`, answer with `captcha_id` and `captcha_answer`;

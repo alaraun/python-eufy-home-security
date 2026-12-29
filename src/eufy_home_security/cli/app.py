@@ -34,21 +34,11 @@ from ..exceptions import (
     UnsupportedConnInitError,
     UnsupportedError,
 )
+from . import render
 from .commands import COMMANDS, Context, Prompt
 from .config import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_USAGE, UsageError
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
-
-
-def _duration(seconds: float | None) -> str:
-    """``retry_after`` for a person: "40 s", "25 min", "2.0 h", or "a while"."""
-    if seconds is None:
-        return "a while"
-    if seconds < 90:
-        return f"{seconds:.0f} s"
-    if seconds < 90 * 60:
-        return f"{seconds / 60:.0f} min"
-    return f"{seconds / 3600:.1f} h"
 
 
 def _describe_handshake_error(exc: HandshakeError) -> str:
@@ -82,13 +72,13 @@ def describe_error(exc: EufySecurityError) -> str:
         case LoginLimitedError():
             return (
                 f"the eufy cloud is not taking logins for this account ({exc}); the next login "
-                f"is allowed in {_duration(exc.retry_after)} — repeated failed logins lock the "
+                f"is allowed in {render.duration(exc.retry_after)} — repeated failed logins lock the "
                 "account for 24 h"
             )
         case RateLimitedError():
             return (
                 f"the eufy cloud is rate-limiting this account ({exc}); nothing is sent to it "
-                f"for {_duration(exc.retry_after)} — repeated failed logins lock the account "
+                f"for {render.duration(exc.retry_after)} — repeated failed logins lock the account "
                 "for 24 h"
             )
         case SessionReplacedError():
@@ -109,9 +99,9 @@ def describe_error(exc: EufySecurityError) -> str:
             )
         case SessionRejectedError():
             return (
-                f"the eufy cloud refused the session right after a fresh login ({exc}); the "
-                "e-mail and password were accepted — retry later, or run `eufy-security "
-                "login` for a new session"
+                f"the eufy cloud refuses the session of the last login ({exc}); the e-mail "
+                "and password were accepted — retry later, or run `eufy-security login` for "
+                "a new session"
             )
         case AuthenticationError():
             return f"the eufy cloud rejected the login ({exc}); check the e-mail and password"

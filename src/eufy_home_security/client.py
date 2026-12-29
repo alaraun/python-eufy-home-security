@@ -696,13 +696,20 @@ class EufySecurity:
         captcha_answer: str | None = None,
         login_id: str | None = None,
         force: bool = False,
+        scope: str | None = None,
     ) -> None:
         """Log in (reusing a cached session unless ``force``).
 
         Raises ``LoginChallengeError`` for 2FA/captcha: call again with the answer
         (``async_new_captcha`` fetches another captcha picture without a login);
-        ``LoginVerificationError`` when the cloud refuses a code answer. After another client took over the session
-        (``SessionReplacedError``) only ``force`` logs in again — a user's decision.
+        ``LoginVerificationError`` when the cloud refuses a code answer. After another client
+        took over the session (``SessionReplacedError``) only ``force`` logs in again — a
+        user's decision.
+
+        ``force`` with ``scope``, the ``scope`` of a ``SessionRejectedError``, replaces the
+        session of that sign-in country alone; pass the same ``scope`` with an answer. A
+        ``scope`` that is none of the account's (a removed country) raises
+        ``NoCachedSessionError`` and logs in nowhere. See :meth:`EufyCloudApi.async_login`.
         """
         await self._ensure_cache_loaded()
         await self.cloud.async_login(
@@ -711,16 +718,19 @@ class EufySecurity:
             captcha_answer=captcha_answer,
             login_id=login_id,
             force=force,
+            scope=scope,
         )
         self._cloud_succeeded()
 
-    async def async_new_captcha(self, *, login_id: str | None = None) -> LoginCaptcha:
+    async def async_new_captcha(
+        self, *, login_id: str | None = None, scope: str | None = None
+    ) -> LoginCaptcha:
         """A new picture for the pending captcha challenge, without a login: answer it
-        with ``async_login(captcha_id=…, captcha_answer=…)``. See
+        with ``async_login(captcha_id=…, captcha_answer=…)``, with the same ``scope``. See
         :meth:`EufyCloudApi.async_new_captcha`.
         """
         await self._ensure_cache_loaded()
-        return await self.cloud.async_new_captcha(login_id=login_id)
+        return await self.cloud.async_new_captcha(login_id=login_id, scope=scope)
 
     @property
     def session_replaced(self) -> bool:
@@ -909,11 +919,13 @@ class EufySecurity:
         captcha_answer: str | None = None,
         login_id: str | None = None,
         take_over: bool = False,
+        scope: str | None = None,
     ) -> None:
         """One real login with ``password``, whatever the cache holds.
 
         The cached password is replaced only on success, and every station's key-refresh
-        latch is released. See :meth:`EufyCloudApi.async_reauthenticate`.
+        latch is released. ``scope``: the one login scope to log in to, as in
+        :meth:`async_login`. See :meth:`EufyCloudApi.async_reauthenticate`.
         """
         await self._ensure_cache_loaded()
         await self.cloud.async_reauthenticate(
@@ -923,6 +935,7 @@ class EufySecurity:
             captcha_answer=captcha_answer,
             login_id=login_id,
             take_over=take_over,
+            scope=scope,
         )
         self._cloud_succeeded()
 
