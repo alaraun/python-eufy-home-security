@@ -1589,7 +1589,7 @@ A closed session (`async_close`) never reconnects on its own — build a new
   sensor's `notification` and `station_alarm` too, and asking for either on in the same
   edit is a `ValueError`. `expect_revision` is checked against the revision of
   the configuration the fresh read gives (`ConfigChangedError`, nothing sent, when it
-  differs; see [Station configuration](#station-configuration)).
+  differs in more than `sources`; see [Station configuration](#station-configuration)).
 
   **Labels:** `mode_action_label(flag)` (or `MODE_ACTION_LABELS`, from
   `eufy_home_security.devices`) gives each flag's display title in sentence case, the
@@ -4585,7 +4585,9 @@ station.config  # the same, built from the current state, no I/O
   the same content in every process (it fits a JSON number exactly). A write call that
   takes `expect_revision` reads the station fresh first and raises `ConfigChangedError`
   without sending anything when the revision differs; `err.config` is the fresh
-  configuration, so a card shows it and asks the user to redo the edit. `ModeInUseError`
+  configuration, so a card shows it and asks the user to redo the edit. It does not raise
+  when that read changed only `sources`: the guard mode of a camera reached on demand comes
+  from the cloud until the write's own connection reads the same value. `ModeInUseError`
   (an `UnsupportedError`) refuses a change to a mode that is in use; its `reason` is a
   sentence a UI can show.
 
@@ -4638,8 +4640,9 @@ await station.async_set_mode_actions("away", {cam_sn: {"camera_siren": True}})
   built. `ModeInUseError` (`reason`) for deleting the current mode or one the schedule
   uses. `ConfigChangedError` for a stale `expect_revision`.
 - **`expect_revision`.** Pass the `revision` of the configuration the user edited; the
-  call compares it with the fresh read it writes from. On `ConfigChangedError` show
-  `err.config` and let the user redo the edit.
+  call compares it with the fresh read it writes from, leaving out what that read changed
+  in `sources` alone. On `ConfigChangedError` show `err.config` and let the user redo the
+  edit.
 - **Confirmed, then shown.** A write counts only when the station confirms it. Where its
   parameter dump carries the value (1072, 1073, 1257, the mode tables), a fresh dump must
   show it (`CommandNotAppliedError` otherwise). A HomeBase 3's dump carries neither the

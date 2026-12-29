@@ -776,7 +776,8 @@ async def test_a_reported_mode_does_not_ask_the_list(build: Build) -> None:
 
 
 async def _with_revision(rig: Rig, revision: int, **flags: bool) -> None:
-    await rig.station.async_set_mode_actions("home", {CAM_SN: flags}, expect_revision=revision)
+    changes = {rig.station.serial: flags}
+    await rig.station.async_set_mode_actions("home", changes, expect_revision=revision)
 
 
 async def test_a_change_in_the_app_is_a_changed_configuration(build: Build) -> None:
@@ -790,6 +791,42 @@ async def test_a_change_in_the_app_is_a_changed_configuration(build: Build) -> N
     assert rig.fake.mode_tables_received == []
     await _with_revision(rig, err.value.config.revision, notification=True)
     assert rig.block[1225] == "9"
+
+
+async def _with_the_clouds_guard_mode(build: Build, reported: str) -> Rig:
+    """A camera reached on demand: its guard mode (Home) is the cloud's copy, and its next
+    dump reports ``reported``."""
+    battery = {"serial": BATTERY_SN, "device_type": BATTERY_TYPE}
+    rig = await build({1224: "1", **MODES}, read=False, **battery)
+    rig.fake.cloud_only_params.discard(1224)
+    rig.block[1224] = reported
+    assert rig.config.sources["guard_mode"] is ValueSource.CLOUD
+    return rig
+
+
+async def test_a_value_the_camera_now_reports_itself_is_no_change(build: Build) -> None:
+    rig = await _with_the_clouds_guard_mode(build, "1")
+    shown = rig.config.revision
+    await _with_revision(rig, shown, notification=True)
+    assert rig.config.sources["guard_mode"] is ValueSource.P2P
+    assert rig.fake.mode_tables_received == [_entry(1, 9)]
+
+
+async def test_an_older_revision_stays_stale_when_only_a_source_changes(build: Build) -> None:
+    rig = await _with_the_clouds_guard_mode(build, "1")
+    with pytest.raises(ConfigChangedError):
+        await _with_revision(rig, 1, notification=True)
+    assert rig.config.sources["guard_mode"] is ValueSource.P2P
+    assert rig.fake.mode_tables_received == []
+
+
+async def test_another_value_from_the_camera_is_a_change(build: Build) -> None:
+    rig = await _with_the_clouds_guard_mode(build, "0")
+    shown = rig.config.revision
+    with pytest.raises(ConfigChangedError) as err:
+        await _with_revision(rig, shown, notification=True)
+    assert err.value.config.guard_mode is GuardMode.AWAY
+    assert rig.fake.mode_tables_received == []
 
 
 async def test_a_stale_revision_is_refused_before_the_fetch(build: Build) -> None:

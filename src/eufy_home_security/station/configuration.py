@@ -778,9 +778,10 @@ class StationConfiguration:
     ) -> tuple[StationState, StationConfig]:
         """A fresh read and its configuration, checked against ``expect_revision``
         (:class:`~..exceptions.ConfigChangedError`, nothing sent, when it differs)."""
+        held = None if expect_revision is None else self.config
         state = await self._station.async_update(wake=True)
         config = build_station_config(state)
-        check_revision(config, expect_revision)
+        check_revision(config, expect_revision, held=held)
         return state, config
 
     def _custom_modes(self, state: StationState, config: StationConfig) -> CustomModes | None:
@@ -937,6 +938,7 @@ class StationConfiguration:
         """
         async with self._shared_lock(MODE_TABLES_LOCK):
             wanted = self._station.channels | targets.keys()
+            held = None if expect_revision is None else self.config
             dump = await self._async_read_for_table(mode, wanted)
             missing = sorted(wanted - dump.devices.keys())
             if missing:
@@ -961,7 +963,8 @@ class StationConfiguration:
             if expect_revision is not None:
                 # The merged state after this dump, as `config` shows it: the dump alone
                 # lacks the receipt-confirmed writes the revision covers.
-                check_revision(build_station_config(self._station.state or state), expect_revision)
+                config = build_station_config(self._station.state or state)
+                check_revision(config, expect_revision, held=held)
             table = mode_table_from_params(dump.devices, mode)
             stored_param: int | None = None
             from_cloud: ParamDump | None = None

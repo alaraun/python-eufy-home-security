@@ -880,7 +880,8 @@ class ConfigChangedError(EufySecurityError):
     """The station's configuration changed since the revision a write was based on.
 
     Raised before anything is sent when a write's ``expect_revision`` differs from the
-    revision of a fresh read. ``config`` is that fresh
+    revision of a fresh read. A read that changed only where values come from
+    (``sources``) does not count. ``config`` is that fresh
     :class:`~.station_config.StationConfig`: show it and let the user redo the edit.
     """
 
