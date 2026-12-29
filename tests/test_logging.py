@@ -24,6 +24,7 @@ from eufy_home_security._logging import (
     Secret,
     _hidden_bytes,
     json_in_base64,
+    mask_tokens,
     redact,
     redact_location,
     redact_serial,
@@ -366,6 +367,20 @@ def test_payload_masks_json_in_string() -> None:
 
 
 @pytest.mark.usefixtures("_secrets_restored")
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("token: 0123456789abcdef, gtoken not equal", "token: ***, gtoken not equal"),
+        ("token: 0123456789abcde", "token: 0123456789abcde"),
+        ("ab+/12-_" * 3 + "==", "***"),
+        ("/app/house/get_devs_list refused", "/app/house/get_devs_list refused"),
+    ],
+    ids=["16 characters", "15 characters", "base64", "no digit"],
+)
+def test_mask_tokens(text: str, shown: str) -> None:
+    assert mask_tokens(text) == shown
+
+
 def test_scrub() -> None:
     text = (
         "Serial T8030P2000012345 and account 0123456789abcdef0123456789abcdef01234567 "

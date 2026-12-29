@@ -101,8 +101,11 @@ class FakeMega:
         self.login_data: dict[str, Any] = {
             "auth_token": FAKE_AUTH_TOKEN,
             "ap_cloud_user_id": SYNTHETIC.account_id,
+            "user_id": SYNTHETIC.account_id,
             "mega_domain": f"mega-{region}-pr.eufy.com",
         }
+        # The account id the gateway checks ``gtoken`` against; None: the login answer's.
+        self.gateway_id: str | None = None
         self.login_extra: dict[str, Any] = {}
         # Regions whose login without a verify_code answers code 0 with ``fa_info.step`` 26052.
         self.two_step: set[str] = set()
@@ -198,9 +201,26 @@ class FakeMega:
             self.region_calls.append((endpoint, region))
             if delay := self.slow.get(endpoint, self.latency):
                 await asyncio.sleep(delay)
-            return callback(url, **kwargs)
+            return self._gtoken_refusal(endpoint, kwargs["headers"]) or callback(url, **kwargs)
 
         return cb
+
+    @property
+    def gateway_user_id(self) -> str:
+        """The account id the gateway holds for the login's token."""
+        if self.gateway_id is not None:
+            return self.gateway_id
+        return str(self.login_data.get("user_id") or self.login_data.get("ap_cloud_user_id"))
+
+    def _gtoken_refusal(self, endpoint: str, headers: Mapping[str, str]) -> CallbackResult | None:
+        """HTTP 401 for a request whose token comes without the MD5 of its account's user
+        id in ``gtoken``; the message quotes the token, as reported. None to serve it."""
+        token = headers.get("x-auth-token")
+        if token is None or headers.get("gtoken") == crypto.gtoken(self.gateway_user_id):
+            return None
+        self.refused.append((endpoint, "gtoken is not of the user id"))
+        body = {"code": 401, "msg": f"token: {token}, gtoken not equal userid error"}
+        return CallbackResult(status=401, body=json.dumps(body))
 
     def logins_in(self, region: str) -> int:
         """Login requests ``region``'s cluster received."""
@@ -424,7 +444,7 @@ class FakeMega:
         """The security realm's answer to a request it does not serve, None to serve it.
 
         An identity of the other realm answers code 463 (docs/protocol/cloud.md); every
-        request needs the session's token and ``gtoken`` (MD5 of the user id); the
+        request needs the session's token (its ``gtoken``: :meth:`_gtoken_refusal`); the
         exchange is sent without ``category``, the calls on its identity with it.
         """
         headers = kwargs["headers"]
@@ -432,11 +452,8 @@ class FakeMega:
             self.refused.append((endpoint, "identity of another realm"))
             need = int(const.CloudCode.NEED_EXCHANGED_KEY)
             return CallbackResult(status=200, body=json.dumps({"code": need, "msg": "error"}))
-        user_id = str(self.login_data.get("ap_cloud_user_id") or self.login_data.get("user_id"))
         if not headers.get("x-auth-token"):
             return self._refuse(endpoint, "no auth token")
-        if headers.get("gtoken") != crypto.gtoken(user_id):
-            return self._refuse(endpoint, "no gtoken of the user id")
         if category and headers.get("category") != const.CATEGORY:
             return self._refuse(endpoint, "no category")
         if not category and "category" in headers:
@@ -545,7 +562,6 @@ class FakeMega:
             pending = {
                 **self.login_data,
                 "auth_token": FAKE_PENDING_TOKEN,
-                "user_id": SYNTHETIC.account_id,
                 "fa_info": {"info": "use verify code for 2fa", "step": 26052},
             }
             return self._reply(shared, 0, pending)

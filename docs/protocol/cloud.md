@@ -54,7 +54,7 @@ Every call is `POST` with a JSON body, over HTTPS (the app uses HTTP/2, but HTTP
 | `x-request-once` | random 32-hex nonce |
 | `x-signature` | `hex(HMAC-SHA256(signing_key_ascii, ts + "+" + once + "+" + signed_body))` |
 | `x-auth-token`, `authorization` | the session token (authenticated calls) |
-| `gtoken` | lowercase hex MD5 of the logged-in user id (authenticated calls) |
+| `gtoken` | lowercase hex MD5 of the login answer's `user_id` (authenticated calls, both realms) **[app]**. Another id is answered HTTP 401, body code 401 `gtoken not equal userid error` **[reported]** |
 | `category`, `app-tab` | `eufy_security`. **Required** on `get_ciphers` and **forbidden** on the security-realm key exchange. The app sends it on other calls, and whether they need it is not established **[open]**. |
 
 **Body encryption.** A request body is `base64(IV16 ‖ AES-128-CBC-PKCS7(json))` with
@@ -145,7 +145,8 @@ repeatedly **[verified]**. Change it only against a capture of the app's own log
 | field | use |
 |---|---|
 | `auth_token` | session token, valid for weeks (`token_expires_at` when present) |
-| `ap_cloud_user_id` | the **logged-in** user's id. It feeds `gtoken`. It is **not** the P2P `account_id` for a shared member (see below). |
+| `user_id` | the **logged-in** account's id **[app]**: `gtoken` hashes it, a `member` record names the account by it (`member_user_id`), and it is the owner id of the account's own stations. It is **not** the P2P `account_id` for a shared member (see below). |
+| `ap_cloud_user_id` | equal to `user_id` on the accounts measured **[verified]**, another id on one **[reported]**. The app sends it in none of the calls described here **[app]**; the library uses it only when an answer has no `user_id`. |
 | `mega_domain` / `domain` | the cluster's host base when present; empty on the answers seen |
 | `ab_code` | echoes the request's `ab` |
 | `country_code` | echoes the request's `country` header (`US` on an EU-homed account sent `US`); not the account's home |
@@ -654,6 +655,8 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 - **Success can carry no data.** `code 0` without `data` is a real answer (for
   example, `get_ciphers` under the wrong user id). Treat it as "nothing", not as a
   parse error.
+- A refusal's message can quote the request's token **[reported]**. The library masks
+  token-like text in it, in errors and in the debug log.
 - An answer that is no JSON object is a `CommunicationError`; a non-numeric `code`, or `data`
   that does not decrypt to JSON of the expected shape, is a `ProtocolError`. A device-list
   success without a `devices` field is one too, and it leaves the cached list untouched.
@@ -665,7 +668,7 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 | group | codes (`cloud/const.py: CloudCode`) | client action |
 |---|---|---|
 | success | 0 | read `data` if present |
-| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login; refused again: `SessionRejectedError` |
+| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login. On a session the cloud has accepted no call on since its login: `SessionRejectedError`, no login (see [Caching and rate limits](#caching-and-rate-limits)) |
 | session replaced | 26084 `SESSION_REPLACED`, as body code or with HTTP 401 **[verified: HTTP 401 + 26084 after another client logged in]** | stop: never log in again automatically, or two clients on one account kick each other out into the login lock. The app logs out on it too. |
 | re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. A login (its account check included) is re-keyed and sent once more the same way, with no token to keep (*Account check*). On `get_ciphers` 463 also means a wrong-realm identity. |
 | signature / clock | 4416, 461 `TS_NOT_MATCH` | a client bug or clock skew, so do not retry blindly |
@@ -738,7 +741,7 @@ per start.
 |---|---|---|
 | `openudid` | forever | a new value looks like a new device to the backend and orphans push registrations |
 | account password | until the cloud rejects it | a lost session (expiry, cache layout change) logs in again unattended |
-| `key_ident`, `shared_key`, `auth_token`, logged-in `user_id` | until expiry, a session-expired answer, or a kick-out (26084, which also blocks automatic logins until a forced one) | a login per start hits 100028 |
+| `key_ident`, `shared_key`, `auth_token`, the login answer's `user_id` | until expiry, a session-expired answer, or a kick-out (26084, which also blocks automatic logins until a forced one) | a login per start hits 100028 |
 | per-station owner `admin_user_id` | until the sharing changes | every command needs it |
 | per-station `ecc_private_key` of the cipher the station names (`ciphers.<id>`), its RSA `private_key` when served (`rsa_ciphers.<id>`), that id (`cipher_id`), and a key override's key (`key_override`) | until the station is re-bound | several round trips behind a WAF, and may cost a login |
 | FCM credentials and token | install-scoped | Google identity of the install ([events.md](events.md)) |
@@ -746,16 +749,21 @@ per start.
 Rules the library follows: at most one automatic re-login per call, and only on a
 session-expired code (a login-free call raises `NoCachedSessionError` instead) — never
 on a re-key answer (a key exchange instead) and never after a kick-out (26084), which
-blocks automatic logins until a forced one; concurrent calls share one login; a cooldown
-(15 min) on forced cipher re-fetches and, separately, on the forced device-list re-read
+blocks automatic logins until a forced one; a session refused before the cloud
+accepted any call on it is kept and raises `SessionRejectedError` on each call, with
+no automatic login for 6 h after its login (`UNTRIED_SESSION_SECONDS`), since the next
+login would get the same answer and may need another e-mailed code (a forced login or
+a reauthentication still goes out); concurrent calls share one login; a cooldown (15
+min) on forced cipher re-fetches and, separately, on the forced device-list re-read
 behind an owner-id refresh (inside it the cached owner id is used); no retries on
 throttle or credential codes; no cloud call on a timer except the device-list refresh
 (`cloud_state_refresh`, 1 h) while the client runs a station or keeps the state of a
-lock no station serves, and, for a lock without a held session that the list has offline,
-one confirming fetch after 60 s and one every 15 min for at most 6 h per outage (none while
-no usable session is held or a hold-off runs). The cipher fetch (security-realm key exchange plus
-`get_ciphers`) sits inside the same one-re-login retry as every other authenticated
-call. Every session change is saved to the store immediately.
+lock no station serves, and, for a lock without a held session that the list has
+offline, one confirming fetch after 60 s and one every 15 min for at most 6 h per
+outage (none while no usable session is held or a hold-off runs). The cipher fetch
+(security-realm key exchange plus `get_ciphers`) sits inside the same one-re-login
+retry as every other authenticated call. Every session change is saved to the store
+immediately.
 
 **Stale cipher keys.** A P2P handshake whose session key does not unwrap asks for the
 station's cipher again. The cipher cooldown is per station, so one base's refresh

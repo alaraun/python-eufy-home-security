@@ -225,6 +225,18 @@ def scrub(value: object) -> str:
     return text if secrets_enabled() else _hidden_text(text)
 
 
+_TOKEN_RUN = re.compile(r"[0-9A-Za-z+/=_\-]{16,}")
+
+
+def mask_tokens(text: str) -> str:
+    """``text`` with every run of 16 or more token characters that holds a digit (a session
+    token, an account id, a hash) as :data:`CREDENTIAL_MASK`: for text the cloud wrote,
+    whose error messages can quote the request's token. The secrets switch is not read."""
+    return _TOKEN_RUN.sub(
+        lambda m: CREDENTIAL_MASK if any(c.isdigit() for c in m.group()) else m.group(), text
+    )
+
+
 class Identifier:
     """An identifier as a logging argument: in full when secret logging is on, else
     redacted (a serial keeps its model prefix, see :func:`redact_serial`)."""

@@ -254,11 +254,15 @@ class AuthenticationError(CloudError):
 
 
 class SessionRejectedError(AuthenticationError):
-    """The cloud no longer accepts this session and one new login did not help.
+    """The cloud refuses the session a login just gave, so another login would not help.
 
-    HTTP 401 without the session-replaced code (26084), or a session-expired code,
-    met again right after a fresh login. ``code`` is the answer's body code (0 when
-    none). Not a takeover by another client: :class:`SessionReplacedError` is that.
+    HTTP 401 without the session-replaced code (26084), or a session-expired code, on a
+    session the cloud has accepted no call on since its login. The e-mail and password
+    (and an e-mailed code) were accepted. The session is kept and nothing logs in again
+    by itself for 6 h after that login: later calls raise this again without a login;
+    ``async_login(force=True)`` and ``async_reauthenticate`` still log in. ``code`` is the
+    answer's body code (the HTTP status when it has none). Not a takeover by another
+    client: :class:`SessionReplacedError` is that.
     """
 
     def __init__(self, message: str, *, code: int = 0) -> None:
