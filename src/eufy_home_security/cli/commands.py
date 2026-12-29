@@ -30,6 +30,7 @@ from ..exceptions import (
     LoginLimitedError,
     LoginRefusedError,
     MissingDependencyError,
+    RateLimitedError,
     SessionRejectedError,
     UnsupportedError,
 )
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from ..client import EufySecurity
     from ..cloud.api import EufyCloudApi
     from ..cloud.models import CloudDevice
+    from ..cloud.status import CloudStatus
     from ..devices.model_settings import Setting, Value
     from ..mqtt.account import EufyMqttAccount
     from ..p2p.session.media_stream import LiveStream
@@ -285,6 +287,7 @@ async def cmd_login(ctx: Context) -> int:
         refused = [] if replaced else await eufy.cloud.async_refused_sessions()
         left = {str(err.scope) for err in refused if not await _renew_session(ctx, eufy, err)}
         await _log_in(ctx, eufy, force=replaced)
+        waiting = await _log_in_to_waiting(ctx, eufy)
         discovered = False
         if not left:
             # Its device list accepts the new sessions; the question then has none to ask.
@@ -306,7 +309,45 @@ async def cmd_login(ctx: Context) -> int:
     if paths:
         print()
         print(render.render_network(paths, show_serials=ctx.show_serials))
-    return 0
+    return EXIT_ERROR if waiting else 0
+
+
+async def _log_in_to_waiting(ctx: Context, eufy: EufySecurity) -> bool:
+    """Log in to each changed country eufy wants an answer for, asking the user. Whether a
+    country is still not in use; each is told with the reason."""
+    from ..cloud.status import CountryRefusal  # noqa: PLC0415 - the cloud, see Context
+
+    questions = {
+        CountryRefusal.VERIFY_CODE: "an e-mailed code",
+        CountryRefusal.CAPTCHA: "a captcha",
+    }
+    late: dict[str, str] = {}
+    for country, status in (await eufy.async_cloud_status()).countries_waiting.items():
+        question = questions.get(status.refusal) if status.refusal else None
+        if question is None:
+            continue
+        few = _too_few_logins(await eufy.async_cloud_status(), str(status.scope), question)
+        if few is not None:
+            late[country] = f" ({few[0]}; {few[1]})"
+            continue
+        with contextlib.suppress(CloudApiError, RateLimitedError, SessionRejectedError):
+            await _log_in(ctx, eufy, force=True, scope=status.scope)
+    waiting = (await eufy.async_cloud_status()).countries_waiting
+    for country, status in waiting.items():
+        why = {
+            None: "eufy could not be asked yet",
+            CountryRefusal.LOGIN: "eufy refuses the login",
+            CountryRefusal.SESSION: "eufy refuses the session of its login",
+            CountryRefusal.VERIFY_CODE: "eufy wants an e-mailed code",
+            CountryRefusal.CAPTCHA: "eufy wants a captcha answered",
+            CountryRefusal.NO_CLUSTER: "eufy does not know the country",
+        }[status.refusal]
+        print(
+            f"{PROG}: country {country} is not in use: {why}{late.get(country, '')}; "
+            "the countries before it stay in use",
+            file=sys.stderr,
+        )
+    return bool(waiting)
 
 
 _LATER = f"run `{PROG} login` again later"
@@ -316,6 +357,25 @@ def _tell_left(scope: str | None, why: str, then: str) -> None:
     print(f"{PROG}: {scope}: {why}; {then}", file=sys.stderr)
 
 
+def _too_few_logins(
+    status: CloudStatus, scope: str, question: str = "an e-mailed code"
+) -> tuple[str, str] | None:
+    """Why no sign-in to ``scope`` that asks ``question`` is started, and what to run when: the
+    login budget would refuse its answer. None when enough logins are left."""
+    cluster = scope.partition(":")[0]
+    region = next((r for s, r in status.regions.items() if s.partition(":")[0] == cluster), status)
+    free = status.login_budget - region.logins_in_window
+    if free >= _LOGINS_WITH_CODE:
+        return None
+    # All of the budget is back after the window; a login hold-off can be longer.
+    full_in = max(status.login_window, region.next_login_allowed_in)
+    return (
+        f"a sign-in with {question} takes {_LOGINS_WITH_CODE} logins, and {max(free, 0)} "
+        f"of the {status.login_budget} allowed in {render.duration(status.login_window)} are left",
+        f"run `{PROG} login` again in {render.duration(full_in)}",
+    )
+
+
 async def _renew_session(ctx: Context, eufy: EufySecurity, refused: SessionRejectedError) -> bool:
     """Replace the session of one login scope; False, with the reason and the next step told,
     when it could not be. A wrong password or code, and an unreachable cloud, raise."""
@@ -323,18 +383,8 @@ async def _renew_session(ctx: Context, eufy: EufySecurity, refused: SessionRejec
     status = cloud.cloud_status()
     if scope not in status.regions:
         return True  # the country lookup of an earlier login ended this scope
-    free = status.login_budget - status.regions[scope].logins_in_window
-    if refused.next_login_in is None and free < _LOGINS_WITH_CODE:
-        # The code would be e-mailed, and its answer refused.
-        window = render.duration(status.login_window)
-        # All of the budget is back after the window; a login hold-off can be longer.
-        full_in = max(status.login_window, status.regions[scope].next_login_allowed_in)
-        _tell_left(
-            scope,
-            f"not signed in to: a sign-in with an e-mailed code takes {_LOGINS_WITH_CODE} logins, "
-            f"and {max(free, 0)} of the {status.login_budget} allowed in {window} are left",
-            f"run `{PROG} login` again in {render.duration(full_in)}",
-        )
+    if refused.next_login_in is None and (late := _too_few_logins(status, scope)) is not None:
+        _tell_left(scope, f"not signed in to: {late[0]}", late[1])
         return False
     print(f"eufy refuses the {scope} session; signing in to {scope} again")
     try:

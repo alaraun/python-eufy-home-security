@@ -158,7 +158,7 @@ The eufy app logs in with the user's country, and the library does the same **[a
 
 1. **Country**: the `country` argument (ISO 3166 alpha-2; Home Assistant passes its own
    country setting; the first code of a list, see *Extra countries* below), else the
-   host's IP country: `POST
+   login country in use (*Changed countries* below), else the host's IP country: `POST
    app-passport-{region}-pr.eufy.com/passport/get_client_real_code`, body `{}`, on a
    fresh key-exchange identity before any login, answers `{"ab_code": "<IP country>"}`
    **[verified]**. Neither known: `ab` is the region (`eu`/`us`) and the `country` header
@@ -178,8 +178,10 @@ The eufy app logs in with the user's country, and the library does the same **[a
    the caller's IANA zone (default `UTC`). A login in the other cluster with the same
    `ab` succeeds but lists nothing there **[verified]**. While no country is known, every
    region logs in with `ab` = the region and the empty ones are suspended.
-4. **Sessions made with another `ab`**: each cached session records the `ab` it was made with; one made with
-   another `ab` logs in again once, inside the login budget. A plain body-code
+4. **Sessions made with another `ab`**: each cached session records the `ab` it was made
+   with. A changed country is tried beside the session in use (*Changed countries* below).
+   Where no device list was cached yet, or the session was made with the region as `ab`, a
+   session made with another `ab` logs in again once, inside the login budget. A plain body-code
    refusal of a country login (26502 "Failed to request." was seen for `ab` `US` on the
    `eu` cluster) keeps the old session there, or, for a fresh login, retries once with
    the region as `ab`; either way that country is not asked again for that region: a
@@ -233,6 +235,52 @@ it listed last stay in the list. A scope that still holds an accepted session wh
 login the caller asked for is refused so keeps it and is not skipped. An extra country
 whose lookup does not answer gets no session until a later lookup does: the next login or
 device-list fetch asks again.
+
+**Changed countries.** Once a device list is cached, the countries it was listed with are
+*in use*. When the `country` argument names another login country or a further one, the
+library tries each new country in a scope of its own, `<region>:<country>`, under that
+scope's own install id, so the sessions in use stay valid. A new country is served once eufy
+answers its whole device list, and put in use in one store write: an added country at once, a
+changed login country together with every other new one:
+
+- The scopes are renamed: the new login country's `eu:CH` becomes `eu`, the old one's `eu`
+  becomes `eu:EE`. The session, its marks and waits, MQTT certificate, pending login,
+  challenge, listing and the devices' region tags follow the name. The session keeps the
+  install id it was made with (`install_id`), which its later logins send too. `openudid`,
+  the push identity and the login budget (per cluster) do not change.
+- A country whose stored session eufy accepted needs no login while that session is valid: a
+  changed order, a removed country and a country chosen again cost none. The session of a
+  country no longer named stays stored until it expires; its devices leave the list.
+- A device two countries list is cached once, under one of them. A stored list that is short of
+  devices does not put its country in use: the country is asked for its list first, on its
+  stored session. The cached devices of a country that left stay until every country in use
+  that is short of devices has answered a list.
+- A login to a new country is sent only when it leaves the cluster's login budget one for each
+  country in use whose session has lapsed (not for a suspended or refused one). Without the
+  `country` argument nothing changes: the login country in use stays, and the IP country is
+  not asked for.
+
+Until then the countries before the change stay in use, a removed one included. The login to
+a new country runs unattended: it asks for no e-mailed code and no captcha. What stopped it is
+kept in
+`cloud.refused` and reported (`CloudStatus.countries_waiting`):
+
+| eufy's answer | `refusal` | asked again by the library |
+|---|---|---|
+| the login refused (HTTP 401) | `login` | after the wait of a refused login: 6 h, 12 h, then 24 h |
+| the login refused with a body code | `login` | at a rescan, except the first one after the refusal by the same client; or after another change of the extra countries |
+| the login passed, its session refused | `session` | after the same wait; never when the login needed a code |
+| a code or captcha question | `verify_code`, `captcha` | no: a login with someone to answer it |
+| no cluster named | `no_cluster` | with the next lookup |
+| none (no network, a hold-off, a spent login budget) | none | as soon as a login may be sent |
+
+A refused password is not dropped from the cache, and a session another client took over does
+not set the session-replaced latch, when a waiting country met it. A country in use as an extra
+one can wait too, to become the login country: with its session lapsed and its login refused,
+its devices stay listed, and no call for one of them logs in again. A list fetched meanwhile
+names the waiting scope in `refused` or `not_asked`. A running client takes an added country
+with a later device list, and a changed login country with its next `async_login()`, since that
+changes the region of every station.
 
 ## Login challenges
 

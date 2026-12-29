@@ -26,6 +26,7 @@ from eufy_home_security.cli.commands import Context, date_window, select_station
 from eufy_home_security.cli.config import EXIT_ERROR, UsageError, parse_args
 from eufy_home_security.cloud.api import CipherKeys, EufyCloudApi
 from eufy_home_security.cloud.models import CloudDevice, CloudInvite, DeviceListScopes, LoginCaptcha
+from eufy_home_security.cloud.status import CountryRefusal, CountryStatus
 from eufy_home_security.devices import device_alarm, model_settings
 from eufy_home_security.exceptions import (
     LoginChallengeError,
@@ -58,6 +59,8 @@ class StubCloud:
     invites: ClassVar[list[CloudInvite]] = []
     accepted: ClassVar[list[tuple[CloudInvite, str | None]]] = []
     paired: ClassVar[list[CloudDevice]] = []
+    waiting: ClassVar[dict[str, CountryStatus]] = {}
+    spent: ClassVar[dict[str, int]] = {"eu": 0}
     device_list_source: ClassVar[str] = "fetched"
     device_list_order: ClassVar[int] = 0
     device_list_scopes: ClassVar[DeviceListScopes] = DeviceListScopes()
@@ -136,9 +139,15 @@ class StubCloud:
 
     def cloud_status(self) -> SimpleNamespace:
         return SimpleNamespace(
+            countries_waiting=dict(StubCloud.waiting),
             login_budget=3,
+            logins_in_window=max(StubCloud.spent.values()),
+            next_login_allowed_in=0.0,
             login_window=6 * 3600.0,
-            regions={"eu": SimpleNamespace(logins_in_window=0)},
+            regions={
+                scope: SimpleNamespace(logins_in_window=spent, next_login_allowed_in=0.0)
+                for scope, spent in StubCloud.spent.items()
+            },
         )
 
     async def async_get_thing_descriptions(
@@ -977,6 +986,85 @@ async def test_login_answers_a_verify_code(
     StubCloud.challenge = LoginChallengeError("verify_code", login_id="L1")
     assert await run(["login"], tmp_path, prompt=lambda _q: "123456") == 0
     assert "Logged in" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("served", [True, False])
+async def test_login_answers_the_code_of_a_changed_country(
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    served: bool,
+) -> None:
+    """The library tries a changed country unattended; the user at the command answers for it.
+    One that is still not in use is told with the reason."""
+
+    def status(code: str, refusal: CountryRefusal) -> CountryStatus:
+        return CountryStatus(scope=f"eu:{code}", refusal=refusal, next_login_in=None)
+
+    waiting = {"CH": status("CH", CountryRefusal.VERIFY_CODE)}
+    if not served:
+        waiting["DE"] = status("DE", CountryRefusal.LOGIN)
+    monkeypatch.setattr(StubCloud, "waiting", waiting)
+    logins: list[tuple[str | None, str | None]] = []
+
+    async def login(self: StubCloud, **kwargs: Any) -> None:
+        logins.append((kwargs["scope"], kwargs.get("verify_code")))
+        if kwargs["scope"] is None:
+            return
+        if not kwargs.get("verify_code"):
+            raise LoginChallengeError("verify_code", login_id="L1", region="eu:CH")
+        if served:
+            waiting.clear()
+        else:
+            raise SessionRejectedError("401", scope="eu:CH")
+
+    monkeypatch.setattr(StubCloud, "async_login", login)
+    code = await run(["login"], tmp_path, prompt=lambda _q: "123456")
+    assert code == (0 if served else EXIT_ERROR)
+    assert logins == [(None, None), ("eu:CH", None), ("eu:CH", "123456")]
+    told = capsys.readouterr().err
+    assert ("country DE is not in use: eufy refuses the login" in told) is not served
+    assert ("country CH is not in use" in told) is not served
+
+
+@pytest.mark.parametrize(
+    ("scope", "spent", "asked"),
+    [
+        ("eu:CH", {"eu": 1}, True),
+        ("eu:CH", {"eu": 2}, False),
+        ("us:US", {"eu": 3, "us:CA": 1}, True),
+        ("us:US", {"eu": 0, "us:CA": 3}, False),
+        ("us:US", {"eu": 0}, True),
+    ],
+)
+async def test_login_asks_for_no_answer_the_budget_would_refuse(
+    fake: FakeStation,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    scope: str,
+    spent: dict[str, int],
+    asked: bool,
+) -> None:
+    """The logins left count on the country's own cluster."""
+    waiting = CountryStatus(scope=scope, refusal=CountryRefusal.VERIFY_CODE, next_login_in=None)
+    monkeypatch.setattr(StubCloud, "waiting", {"XX": waiting})
+    monkeypatch.setattr(StubCloud, "spent", spent)
+    scopes: list[str | None] = []
+
+    async def login(self: StubCloud, **kwargs: Any) -> None:
+        scopes.append(kwargs["scope"])
+
+    monkeypatch.setattr(StubCloud, "async_login", login)
+    assert await run(["login"], tmp_path) == EXIT_ERROR
+    assert scopes == [None, *([scope] if asked else [])]
+    told = capsys.readouterr().err
+    assert "country XX is not in use: eufy wants an e-mailed code" in told
+    late = f"with an e-mailed code takes 2 logins, and {3 - max(spent.values())} of the 3 allowed"
+    assert (late in told) is not asked
 
 
 async def test_events_and_image(

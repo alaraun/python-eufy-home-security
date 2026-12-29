@@ -128,12 +128,13 @@ is not a two-letter ISO 3166 code; HA's `hass.config.country` always is one (or 
 `country` and `timezone` make the logins look like the eufy app's: the login sends the
 country as `ab`, only the home cluster of that country (eufy's own lookup) logs in, and
 every request carries the country and the zone as headers. Without `country` the
-library uses the country eufy places the HA host's IP address in; when neither is known
-it logs in with `ab` = the region. A cached session made with another `ab` (a session
-cached without an `ab`, or one made before the HA country changed) logs in again once per
-region, inside the login budget; when that login is refused, or meets a code or captcha
-question, the old session stays in use and the library does not ask again for the same
-country. See
+library keeps the login country in use; an account without a device list yet uses the
+country eufy places the HA host's IP address in, and when neither is known it logs in with
+`ab` = the region. A country that changes (HA's own included) is tried
+beside the one in use, see [§ Changed countries](#changed-countries). A session cached
+without an `ab` logs in again once per region, inside the login budget; when that login is
+refused, or meets a code or captcha question, the old session stays in use and the library
+does not ask again for the same country. See
 [cloud.md § Login country](../protocol/cloud.md#login-country). Every login, a code
 answer included, first sends eufy's account check, which can ask for the password's
 SHA-256 instead of the password; its refusals raise the same errors as a login's
@@ -146,8 +147,10 @@ only with `BB`, as the
 eufy app does. HA's country and the host's IP are guesses. Offer a country list in the
 config flow and the options (default: HA's country), pass it as
 `country=[first, *extra]`, and rescan after it changes
-(`async_discover(rescan_regions=True)`): each extra country costs one login on its home
-region, and its devices come back with `CloudDevice.region` `<region>:<country>`.
+(`async_discover(rescan_regions=True)`): each new country costs one login on its home
+region, a changed order or a country chosen again none while eufy still accepts its stored
+session, and its devices come back with
+`CloudDevice.region` `<region>:<country>`.
 When the list comes back empty, tell the user to check the country the eufy app logs
 in with.
 
@@ -165,11 +168,11 @@ provides where it lives.
 |---|---|---|
 | `openudid` | this install's eufy device identity, minted once | never; kept, with `cloud.install_ids`, when the account changes |
 | `password` | the account password of the last successful login | on every successful login; dropped as soon as the cloud rejects it |
-| `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, the login answer's `user_id`, expiry, until when a refusal costs no other login (`untried_until`) and how long that wait is (`login_wait`), whether the login needed an e-mailed code (`code_login`), all three gone once the session is accepted (by any call, after a code by a whole device list), the `ab` the login sent and the one it asked for (`ab_wanted`; with `ab_open` when eufy did not refuse that one with a plain body code, so that a later login sends it), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
+| `cloud.sessions.<region>` | per cloud region, and per extra country as `<region>:<country>`: key ident, shared key, auth token, the login answer's `user_id`, expiry, until when a refusal costs no other login (`untried_until`) and how long that wait is (`login_wait`), whether the login needed an e-mailed code (`code_login`), all three gone once the session is accepted (by any call, after a code by a whole device list), the `ab` the login sent and the one it asked for (`ab_wanted`; with `ab_open` when eufy did not refuse that one with a plain body code, so that a later login sends it), the install id it was made with once its scope was renamed (`install_id`), the login answer's `mega_domain` (before it, the domain an account check's 26502 named on the same cluster) and `country_code` | on a login to that region: a miss, an expiry, or a session-expired answer. A re-key answer (HTTP 463) replaces only the key ident and shared key, by a key exchange, no login. A kick-out (26084) drops that region's session |
 | `cloud.country` | the login country (`code`, `source` `option` or `ip`, `home_region`) | on the first login of a process when the country or its home region changed |
-| `cloud.extra_countries` | each extra country's home region | when a login or a device list first needs an extra country not looked up |
+| `cloud.extra_countries` | the home region of each extra country, and of each changed login country | when a login or a device list first needs a country not looked up |
 | `cloud.install_ids` | the install id (`openudid`) of each extra country's login scope | minted on that scope's first key exchange, then kept wherever `openudid` is |
-| `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then) | on that refusal; cleared by a rescan, a later login there, or a change of the extra countries |
+| `cloud.refused` | each extra country's scope whose login the cloud refused with a plain body code (the code, when, and the extra countries then); also each changed country not in use yet, with its `reason` and, when the library asks again by itself, from when on (`until`) | on that refusal; cleared by a rescan (a changed country's only when it can help), a later login there, or a change of the countries |
 | `cloud.challenges` | each login scope with an unanswered login challenge, and the `login_id` its answer carried, if any (no code, no captcha answer) | when a login raises a challenge; cleared by that scope's next successful login |
 | `cloud.pending_logins` | per login scope, the pending login a verification-code answer is sent inside: key ident, shared key, pending auth token and user id, the password wrap's client public key and ECDH secret, the `ab`, expiry (15 min); or, for a captcha challenge (`kind: captcha`), the key ident and shared key its picture was fetched under, expiry (15 min) | when a login raises a verification-code challenge with a pending token, or a captcha challenge (also on `async_new_captcha`). A code's pending login: kept through a wrong code, cleared by that scope's next successful login or a refused answer, replaced by a captcha challenge. A captcha's entry: kept through a refused password, kept with a new expiry on a wrong answer, cleared by that scope's next successful login, replaced or dropped by a code challenge, dropped by a re-key answer to its answer (the answer then goes once more under a new key exchange, and a new picture its 100033 brings is kept under that one). `async_forget_account` removes both |
 | `cloud.listed.<region>` | how many devices the region's last device list held, and when | on every device-list fetch that asked the region |
@@ -311,14 +314,17 @@ the integration is the device list:
 - Refresh it deliberately: a daily `async_discover(refresh=True)`, or a "refresh
   devices" service. Never on every start.
 - A refresh that cannot reach the cloud, or runs into a hold-off, returns the cached list,
-  without the devices of a login scope no longer in use (a removed extra country).
+  without the devices of a login scope no longer in use (a removed extra country). They stay
+  while a scope in use that has fewer devices cached than it listed has not answered a list (as
+  long as eufy refuses its login, too): a device two countries list is cached under one of
+  them, which can be the removed one.
 - `eufy.device_list_source` says how the last list was obtained: `"fetched"` (every scope
   asked answered now; `eufy.device_list_scopes`, below, names the others), `"cache"` (the
   cached list, covering every scope in use), `"fallback"` (the cached list after a refresh
   the cloud did not answer) or `"unsent"` (every scope suspended, nothing asked). Every one
   of them holds only devices of the scopes in use, so a removed country's devices are gone
-  from each; a cleanup that must also see devices eufy stopped listing waits for
-  `"fetched"`.
+  from each (but for the exception above); a cleanup that must also see devices eufy
+  stopped listing waits for `"fetched"`.
   `eufy.listed_devices` maps every serial of that list to its `CloudDevice`: built
   stations, stations served elsewhere, remote stations, paired and skipped devices.
   `eufy.unserved_devices` names the ones no built station serves, with what serves each
@@ -365,7 +371,8 @@ the integration is the device list:
   the devices it listed last, so none of them looks deleted. `eufy.device_list_scopes` (a
   `DeviceListScopes`) says what the last fetched list covers, each login scope in one field, as
   `async_read_pending_invites()` does: `answered`, `failed` (its session is no longer
-  accepted), `not_asked` (no usable session), `refused` and `suspended`; `complete` is false
+  accepted), `not_asked` (no usable session, or a changed country not tried yet), `refused` and
+  `suspended`; `complete` is false
   when a scope failed or was not asked. When that leaves no scope the call raises
   `NoCachedSessionError` (a `CloudProblem` too, as every cloud failure): no reauth, the next
   call that may log in restores the session. Like every refresh it falls back to the cached
@@ -407,7 +414,8 @@ device, the *login scope* that listed it: the region (`eu`) for the login countr
   shows whether eufy accepts the new session. `NoCachedSessionError` means that the account has
   no such scope any more (the country was removed): nothing was signed in to, so drop the
   repair. A plain `CloudApiError`: eufy refused that country's login; an extra country
-  without an accepted session is then skipped until a rescan (`login_refused`).
+  without an accepted session is then skipped until a rescan (`login_refused`; a changed
+  country's refusal is in `countries_waiting`).
 - While no country is known (no `country`, and eufy names no IP country), both regions
   log in with the region as `ab`.
 - A scope's device list is its account-wide list merged with each of its houses' own
@@ -428,12 +436,48 @@ device, the *login scope* that listed it: the region (`eu`) for the login countr
 - `EufySecurity(region="eu" | "us")` pins the login country's scope to that region and
   leaves out extra countries homed on the other one.
 
+#### Changed countries
+
+Build the client with the new `country` list and start it as always: `async_login()`, then
+`async_discover(rescan_regions=True)`. The library reuses every stored session and logs in only
+to a country it holds none for. When eufy does not serve a new country, neither call raises for
+it: the countries before the change stay in use with their sessions, device list and devices,
+and `(await eufy.async_cloud_status()).countries_waiting` names each new country eufy has not
+served, by its code, as a `CountryStatus`:
+
+| field | meaning |
+|---|---|
+| `scope` | what `async_login(force=True, scope=…)` and `async_reauthenticate(password, scope=…)` log in to it with; None while eufy has named no cluster for it |
+| `refusal` | a `CountryRefusal`: `login` (eufy refuses the login), `session` (the login passed, its session is refused), `verify_code` or `captcha` (a question nobody answered; nothing was e-mailed), `no_cluster` (eufy does not know the country); None: not tried yet (no network, a hold-off, a spent login budget) |
+| `next_login_in` | seconds until the library may try again by itself, None when it does not |
+
+Read it after each setup and each `DeviceListFetched`, and show one notice per account while
+it is not empty: name the country, say that the countries before it stay in use, and give the
+reason. For `verify_code` and `captcha` offer a sign-in with that `scope` and ask for the code
+there; for the others offer the country choice, and say when the library tries again. Sign in
+on the entry's own client, or unload the entry first: a loaded client writes its own copy of
+the store when it closes, and the session of a second client beside it is lost, the code used.
+Reload the entry after a sign-in: a changed login country gives every station another
+`CloudDevice.region`. Remove the notice when the mapping is empty. Going back to the countries
+before costs no login while eufy still accepts their sessions.
+
+An extra country already in use can be in the mapping too, when the change needs its session
+renewed (it becomes the login country, say): its devices stay listed as they were listed last.
+
+The device list holds the devices of the countries in use, all of them, so a cleanup by it
+deletes nothing of theirs; `eufy.device_list_scopes.left_out` names the waiting ones. Once the
+new countries are in use, the devices of a country no longer named leave the list. The one case
+that raises: with no usable session of the login country in use, a changed one that asks for a
+code raises its `LoginChallengeError`, as a first login does. A session of a country in use that
+eufy refuses raises as without a change.
+
 For the integration:
 
 | what | where | use |
 |---|---|---|
 | a device's region | `CloudDevice.region` (`station.device.region`, each sub-device's `CloudDevice`) | a diagnostic attribute; never part of an entity id |
 | per-region state | `(await eufy.async_cloud_status()).regions[<region>]`: `devices` (None = never listed), `suspended`, `in_use`, `login_refused` (an extra country the cloud refused to log in: skipped until a rescan), `logins_in_window` (its cluster's logins in the budget window; the account-wide `CloudStatus.logins_in_window` is the fullest cluster's), `next_login_allowed_in` (0.0 when this scope may log in now), `session_state` (`SessionState`: `usable`; `none` never stored; `expired` past its expiry; `ended` the cloud answered it expired early, e.g. after another login under the same install id; `replaced` another client took it over), `listed_age`, `session_expires_in`, `country_code` | diagnostics; a repair issue when every region is suspended ("the account lists no devices in any eufy region") with a *rescan* fix |
+| countries not in use | `(await eufy.async_cloud_status()).countries_waiting` | a notice per account, see [§ Changed countries](#changed-countries) |
 | rescan | `async_discover(rescan_regions=True)` | only on the user's request: the "refresh device list" button and the repair's fix. Timers and automatic refreshes pass `refresh=True` alone, so a suspended region is never retried by itself |
 | scan on every refresh | `EufySecurity(scan_regions=...)` | an options-flow switch, off by default |
 

@@ -12,6 +12,7 @@ import aiohttp
 import pytest
 from aioresponses import aioresponses
 
+from eufy_home_security import CountryRefusal
 from eufy_home_security.cloud import const
 from eufy_home_security.cloud.api import EufyCloudApi, _ScopeRefusedError
 from eufy_home_security.cloud.models import DeviceListScopes, LoginCountry
@@ -825,8 +826,9 @@ async def test_a_refused_extra_country_is_skipped_until_asked_again(
             devices = await api.async_get_devices(refresh=True)
         assert _login_abs(fake_mega) == ["CH"]  # once, no fallback, not asked again
         assert [d.device_sn for d in devices] == [SYNTHETIC.station_sn]
-        status = api.cloud_status().regions["eu:CH"]
-        assert (status.login_refused, status.in_use) == (True, False)
+        assert api.login_scopes() == ["eu"]
+        assert api.cloud_status().countries_waiting["CH"].refusal is CountryRefusal.LOGIN
+        assert api.device_list_scopes == DeviceListScopes(answered=("eu",), refused=("eu:CH",))
         assert sum("eu:CH" in r.getMessage() for r in caplog.records) == 1
         if asked_again_by == "rescan":
             devices = await api.async_fetch_devices(rescan_regions=True)
@@ -836,7 +838,7 @@ async def test_a_refused_extra_country_is_skipped_until_asked_again(
             devices = await api.async_get_devices(refresh=True)
     assert _login_abs(fake_mega) == ["CH", "CH"]
     assert _EXTRA_STATION_SN in {d.device_sn for d in devices}
-    assert not api.cloud_status().regions["eu:CH"].login_refused
+    assert "CH" not in api.cloud_status().countries_waiting
 
 
 async def test_a_refused_extra_scope_keeps_the_devices_it_listed_last(
@@ -894,10 +896,10 @@ async def test_a_scope_that_logs_in_again_forgets_its_refusal(
         await _api(http, cache, country="EE").async_get_devices()
         fake_mega.code_once["login"] = _PLAIN_REFUSAL
         await _api(http, cache, country=["EE", "CH"]).async_login()
-        assert _api(http, cache, country=["EE", "CH"]).refused_regions() == ["eu:CH"]
+        assert [*_api(http, cache, country=["EE", "CH"]).cloud_status().countries_waiting] == ["CH"]
         await _api(http, cache, country=["EE", "CH", "AQ"]).async_get_devices(refresh=True)
     assert _login_abs(fake_mega)[-1] == "CH"
-    assert _api(http, cache, country=["EE", "CH"]).refused_regions() == []
+    assert _api(http, cache, country=["EE", "CH"]).cloud_status().countries_waiting == {}
 
 
 async def test_an_unattended_re_login_refused_for_an_extra_scope_does_not_refuse_it(
@@ -1022,7 +1024,8 @@ async def test_a_cached_list_that_misses_or_outlives_a_scope_is_fetched_again(
     before: list[str],
     after: list[str],
 ) -> None:
-    """A cached list is served only when it covers every scope to list and no other."""
+    """A cached list is served only when it covers every scope to list and no other; an
+    added country's own list completes it."""
     _with_an_extra_country(fake_mega)
     listed = {SYNTHETIC.station_sn} | ({_EXTRA_STATION_SN} if "CH" in after else set())
     with aioresponses() as mock:
@@ -1035,7 +1038,7 @@ async def test_a_cached_list_that_misses_or_outlives_a_scope_is_fetched_again(
         await api.async_login()
         devices = await api.async_get_devices()
         assert {d.device_sn for d in devices} == listed
-        assert len(_requests(fake_mega, "devices")) == len(after)
+        assert len(_requests(fake_mega, "devices")) == 1
         fake_mega.region_calls.clear()
         assert {d.device_sn for d in await api.async_get_devices()} == listed
     assert _requests(fake_mega, "devices") == []  # the refetched list is a hit

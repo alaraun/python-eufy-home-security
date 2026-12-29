@@ -169,7 +169,8 @@ async def test_a_fetch_without_a_login_says_the_session_was_taken_over() -> None
 async def test_a_fetch_without_a_login_looks_up_no_country(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An extra country whose lookup had failed gets no scope and no login from it."""
+    """An extra country whose lookup had failed gets no scope and no login from it; the list
+    names it as not asked."""
     account = Account(country="DE")
     account.cloud.country_regions = {"DE": "eu", "CH": "eu"}
     await account.start()
@@ -185,7 +186,7 @@ async def test_a_fetch_without_a_login_looks_up_no_country(
     await account.api.async_fetch_devices(login=False)
     assert looked_up == []
     assert account.cloud.calls == ["devices", "houses"]
-    assert account.api.device_list_scopes == DeviceListScopes(answered=("eu",))
+    assert account.api.device_list_scopes == DeviceListScopes(answered=("eu",), not_asked=("CH",))
     await account.api.async_fetch_devices()
     assert "CH" in looked_up
     assert [c for c in account.cloud.calls if c.startswith("login")] == ["login@eu:CH"]
