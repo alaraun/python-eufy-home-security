@@ -1148,7 +1148,12 @@ are those above; these points differ:
   its `RTC_LIVE_IMAGE_TIMEOUT`. A view asked while an image's call runs opens after that call
   (at most `RTC_IMAGE_CALL_WAIT`), before the images that wait. Which camera goes first is a
   library choice. The next call may start once the last one is hung up; it does not wait for
-  the release of its TURN allocation.
+  the release of its TURN allocation. An open that was cancelled or failed, in its live call
+  or in connecting the station for it, refuses nobody: the next view, or the next image or
+  snapshot of any camera, waits until that open has closed its connection (within the same
+  bounds) and then places its call. One view waits at a time; it counts as opening, so a second
+  one is refused at once, as it is while an open waits for a data call that was lost and is
+  placed again.
 - **What ends which call**:
 
   | event | live call | data link | login |

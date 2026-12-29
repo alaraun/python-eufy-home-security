@@ -1056,6 +1056,11 @@ class RtcSession:
         self.on_calls_end: CallsEnd | None = None
         """Ends the live call that shares the login (:meth:`shared_login`): called with the
         cause when a 480 or the end of the login ends every call on it."""
+        self._starter: asyncio.Task[Any] | None = None
+        """The task the newest :meth:`start` that connects runs in."""
+        self.on_start_failed: Callable[[asyncio.Task[Any] | None], None] | None = None
+        """Told the task of a :meth:`start` whose connect failed, before that connect is
+        closed; the start raises after it."""
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -1210,6 +1215,7 @@ class RtcSession:
             if self._run is not None:
                 return
             loop = asyncio.get_running_loop()
+            self._starter = asyncio.current_task()
             first: asyncio.Future[None] = loop.create_future()
             run = loop.create_task(self._run_loop(first))
             self._run = run
@@ -1441,6 +1447,8 @@ class RtcSession:
                 attempt.end = connect_end(exc, attempt.call.codes if attempt.call else None)
             if attempt.up_at is not None and isinstance(exc, Exception):
                 attempt.lost_at, attempt.ended_by = time.monotonic(), attempt.lost_by(exc)
+            if not keep:
+                self._notify(self.on_start_failed, self._starter)
             if not keep and attempt.end is AttemptEnd.REFUSED_BY_SERVER:
                 self._failover.servers.forget_last_login()
             kept = keep and _usable(attempt) and not self._servers.searching

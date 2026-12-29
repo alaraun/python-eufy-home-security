@@ -102,11 +102,21 @@ class LiveHold:
     image: bool
     """Whether a live image holds it for its own call; else a live view."""
     stream: RtcLiveStream | None = None
+    failed: bool = False
+    """Whether the holder's call, or its connect of the station's session, failed before it
+    had a stream."""
+    connecting: asyncio.Task[Any] | None = None
+    """The holder's task while it connects the station's session."""
 
     @property
     def ending(self) -> bool:
-        """Whether the holder's stream was closed and its call is being stopped."""
-        return self.stream is not None and self.stream.closed
+        """Whether the holder's call failed or its stream was closed: the call is being
+        torn down."""
+        return self.failed or (self.stream is not None and self.stream.closed)
+
+    def fail(self) -> None:
+        """The holder's call failed (:attr:`failed`)."""
+        self.failed = True
 
     def release(self) -> None:
         """Free the slot, once."""
@@ -270,6 +280,14 @@ class StationLiveOpener:
         self._closed = False
         self._last_call: tuple[int, ReceiverStats] | None = None
         link.rtc.on_calls_end = self.end_calls
+        link.rtc.on_start_failed = self._start_failed
+
+    def _start_failed(self, task: asyncio.Task[Any] | None) -> None:
+        """The session's connect failed in ``task``: the open that connects there fails with
+        it; one that waits behind another command's connect goes on."""
+        holder = self.slot.holder
+        if holder is not None and holder.connecting is task:
+            holder.fail()
 
     def last_call_stats(self) -> dict[str, Any] | None:
         """As :meth:`~.live_call.RtcLiveOpener.last_call_stats`."""
@@ -329,7 +347,8 @@ class StationLiveOpener:
             await self._discard(task)
             raise
         finally:
-            self._opening = None
+            if self._opening is task:  # else the next open took the slot, freed at the hang-up
+                self._opening = None
         if (ended := self._ended_by()) is not None or task.cancelled():
             await self._discard(task)
             raise ended or CommunicationError(CLOSED_TEXT)
@@ -366,7 +385,7 @@ class StationLiveOpener:
         command = open_command(self.next_msg_id())
         shared = _SharedClient(client, self._move)
         try:
-            call = await self._place(shared, failover, channel, encrypted)
+            call = await self._place(shared, failover, channel, encrypted, hold.fail)
         except BaseException:
             if self._ended is None:
                 self._report_480(client, shared.placed)
@@ -462,7 +481,12 @@ class StationLiveOpener:
         log_failure(_LOGGER, f"{self._log_name}: moving the RTC login of a live call")(task)
 
     async def _place(
-        self, signaling: _SharedClient, failover: CallFailover, channel: int, encrypted: bool
+        self,
+        signaling: _SharedClient,
+        failover: CallFailover,
+        channel: int,
+        encrypted: bool,
+        on_failed: Callable[[], None],
     ) -> MediaCall:
         """The live CALL through the session's servers, with the shorter window of a call a
         user waits for."""
@@ -478,6 +502,7 @@ class StationLiveOpener:
                 content_iv=self._crypto.new_media_secret(CONTENT_IV_LEN),
                 encrypted=encrypted,
                 rng=self._rng,
+                on_failed=on_failed,
             )
         finally:
             servers.user_waits = False
