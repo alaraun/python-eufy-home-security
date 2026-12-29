@@ -4743,6 +4743,199 @@ async def test_a_standalone_block_under_an_unknown_label_is_the_devices_own() ->
         station.stop()
 
 
+@contextlib.asynccontextmanager
+async def _own_station(
+    station: FakeStation, **options: Any
+) -> AsyncIterator[tuple[StationSession, list[ParamChanged]]]:
+    """A session with a device that is its own station (cloud type 46, channel 0)."""
+    await station.start()
+    session = StationSession(
+        SYNTHETIC.station_sn,
+        Provider(station),
+        host="127.0.0.1",
+        port=station.discovery_port,
+        **{"block_aliases": {46: (255, 0)}, "expect_channels": {0}, **options},
+    )
+    events: list[ParamChanged] = []
+    session.subscribe(lambda ev: events.append(ev) if isinstance(ev, ParamChanged) else None)
+    try:
+        yield session, events
+    finally:
+        await session.async_close()
+        station.stop()
+
+
+@pytest.mark.parametrize("labels", [(0, 1000), (1000, 0)])
+async def test_an_own_stations_blocks_in_one_object_without_255_complete_a_read(
+    labels: tuple[int, int],
+) -> None:
+    """A T8360 answers with one object labelled 0 and 1000: both are its own, the last
+    entry of an id wins, and a repeated dump changes nothing."""
+    first, last = labels
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={first: {1101: "64", 1142: "-50"}, last: {1101: "65", 1013: "1"}},
+        own_labels=labels,
+    )
+    async with _own_station(station) as (session, events):
+        started = time.monotonic()
+        dump = await session.async_get_params(timeout=2.0)
+        assert time.monotonic() - started < 1.0  # no settle
+        values = {1101: "65", 1142: "-50", 1013: "1"}
+        assert dump.devices == {255: values, 0: values}
+        await session.async_get_params(timeout=2.0)
+        assert events == []
+        assert {dev for dev, _ in session.params} == {255, 0}
+
+
+async def test_values_after_an_own_stations_read_land_where_the_read_put_them() -> None:
+    """A notify on either label, a write's value and the next dump keep one value."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={0: {1101: "64"}, 1000: {1013: "1"}},
+        own_labels=(0, 1000),
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        for channel, pid, value in ((0, 1101, "63"), (232, 1013, "0")):  # 1000 & 0xFF
+            station.send_json(
+                FrameType.NOTIFY_PAYLOAD,
+                {"cmd": pid, "payload": {"type": "updateCameraInfo", "value": value}},
+                device_channel=channel,
+            )
+            await wait_until(lambda pid=pid, value=value: session.params.get((0, pid)) == value)
+            assert session.params[(255, pid)] == value
+        session.apply_local_params(0, {1013: "1"})
+        assert session.params[(255, 1013)] == session.params[(0, 1013)] == "1"
+        station.params[1000][1013] = "2"
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices[255] == dump.devices[0] == {1101: "64", 1013: "2"}
+        assert {dev for dev, _ in session.params} == {255, 0}
+
+
+async def test_an_own_stations_255_block_in_a_frame_of_its_own_wins_every_time(
+    short_settle: None,
+) -> None:
+    """Blocks 0 and 255 with different values, one frame each: 255 keeps the station's
+    value and 0 the device's, over repeated reads without a change."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={0: {1101: "64", 1142: "-50"}, 255: {1101: "9", 1224: "1"}},
+        sub_blocks_after=0.01,  # the 255 frame first
+    )
+    async with _own_station(station) as (session, events):
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices[255] == {1101: "9", 1224: "1", 1142: "-50"}
+        assert dump.devices[0] == {1101: "64", 1224: "1", 1142: "-50"}
+        events.clear()
+        station.sub_blocks_after = None  # the 0 frame first
+        await session.async_get_params(timeout=2.0)
+        await asyncio.sleep(0.05)
+        assert events == []
+        assert (session.params[(255, 1101)], session.params[(0, 1101)]) == ("9", "64")
+        completed: list[float] = []
+        session.add_dump_listener(lambda: completed.append(time.monotonic()))
+        station.sub_blocks_after = 0.02
+        station.send_param_dump()  # pushed: complete with the device's own block, once
+        await wait_until(lambda: completed)
+        await asyncio.sleep(0.1)
+        assert len(completed) == 1
+
+
+async def test_a_new_link_forgets_an_own_stations_255_block() -> None:
+    """A device that stops labelling 255 (another firmware) is followed after a reconnect."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN, params={255: {1101: "9"}}, own_labels=(255,)
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        session._teardown("reconnect")
+        station.params, station.own_labels = {0: {1101: "8"}}, (0,)
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices == {255: {1101: "8"}, 0: {1101: "8"}}
+
+
+@pytest.mark.parametrize("own_label", [6, 255])
+async def test_a_paired_device_on_an_own_stations_channel_keeps_its_block(own_label: int) -> None:
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={0: {1101: "64"}, own_label: {1224: "1"}},
+        own_labels=(0, own_label),
+    )
+    async with _own_station(station, paired_channels={0, 255}) as (session, _):
+        assert session.paired_channels == {0}  # 255 is the station's, whatever the list says
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices == {0: {1101: "64"}, 255: {1224: "1"}}
+        session.paired_channels = ()  # unpaired: the channel is the station's own again
+        dump = await session.async_get_params(timeout=2.0)
+        assert dump.devices[0] == {1101: "64", 1224: "1"}
+
+
+async def test_a_paired_devices_lone_frame_is_not_an_own_stations(short_settle: None) -> None:
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN, params={3: {1101: "64"}, 255: {1224: "1"}}
+    )
+    async with _own_station(station, expect_channels={0}) as (session, _):
+        assert session.paired_channels == frozenset()
+        session.expect_channels = {0, 3}
+        assert session.paired_channels == {3}
+        await session.async_get_params(timeout=2.0)
+        assert session.params == {
+            (3, 1101): "64",
+            (255, 1224): "1",
+            (0, 1224): "1",
+        }
+
+
+async def test_a_hub_never_takes_an_unlisted_channels_frame_for_its_own(
+    short_settle: None,
+) -> None:
+    station = FakeStation(params={255: {1101: "9"}, 5: {1101: "64"}})
+    async with _own_station(station, block_aliases=None) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        await wait_until(lambda: (5, 1101) in session.params)
+        assert session.params == {(255, 1101): "9", (5, 1101): "64"}
+
+
+async def test_a_changed_list_of_paired_devices_forgets_the_labels_of_the_ids() -> None:
+    """An id a frame of a not yet listed device brought follows the 255 value once the list
+    names that device; the same list again changes nothing."""
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN, params={255: {1101: "9"}, 5: {1101: "64"}}
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        assert session.params[(0, 1101)] == "64"
+        session.expect_channels = {0, 5}
+        session.paired_channels = {5}
+        await session.async_get_params(timeout=2.0)
+        assert (session.params[(5, 1101)], session.params[(0, 1101)]) == ("64", "9")
+
+
+async def test_the_same_list_keeps_the_labels_of_the_ids() -> None:
+    station = FakeStation(
+        receipt_len=STANDALONE_RECEIPT_LEN,
+        params={255: {1101: "9"}, 0: {1101: "64"}},
+        own_labels=(255, 0),
+    )
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+        session.paired_channels = ()
+        station.own_labels = ()
+        station.params = {0: {1101: "65"}}
+        station.send_param_dump()
+        await wait_until(lambda: session.params[(0, 1101)] == "65")
+        assert session.params[(255, 1101)] == "9"
+
+
+async def test_the_cloud_type_label_is_no_unknown_label(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    station = FakeStation(receipt_len=STANDALONE_RECEIPT_LEN, params={46: {1101: "64"}})
+    async with _own_station(station) as (session, _):
+        await session.async_get_params(timeout=2.0)
+    assert "filed as the device's own" not in caplog.text
+
+
 async def test_on_demand_session_closes_idle_and_reconnects(
     station: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

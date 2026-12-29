@@ -6,11 +6,12 @@ import base64
 import json
 from typing import Any
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from eufy_home_security.models import GuardMode
-from eufy_home_security.p2p.params import ParamDump, standalone_aliases
+from eufy_home_security.p2p.params import OwnBlocks, ParamDump, standalone_aliases
 from eufy_home_security.testing import SYNTHETIC
 
 
@@ -199,30 +200,168 @@ def test_any_json_ingests_and_reads_without_raising(params: Any) -> None:
     assert all(isinstance(v, str) for p in dump.devices.values() for v in p.values())
 
 
-def test_a_lone_block_under_an_unknown_label_is_filed_under_other() -> None:
+def _own(*labels: tuple[int, int, str], own: OwnBlocks | None = None) -> ParamDump:
+    """The dump of a device that is its own station (cloud type 46, channel 0)."""
     dump = ParamDump()
     dump.ingest(
-        {"params": [_param(1000, 1101, "77"), _param(1000, 1224, "0")]},
-        aliases={46: (255, 0)},
-        other=(255, 0),
+        {"params": [_param(*entry) for entry in labels]},
+        own=own or OwnBlocks((255, 0), known=(46,)),
     )
-    assert dump.devices[255] == dump.devices[0] == {1101: "77", 1224: "0"}
-    assert 1000 not in dump.devices
-    assert dump.relabelled == {1000}
+    return dump
 
 
-def test_other_leaves_known_labels_and_mixed_objects_alone() -> None:
-    known = ParamDump()
-    known.ingest({"params": [_param(46, 1101, "1")]}, aliases={46: (255, 0)}, other=(255, 0))
-    station = ParamDump()
-    station.ingest({"params": [_param(255, 1101, "2")]}, other=(255, 0))
-    mixed = ParamDump()
-    mixed.ingest(
-        {"params": [_param(1000, 1101, "3"), _param(1, 1101, "4")]},
-        aliases={46: (255, 0)},
-        other=(255, 0),
+@pytest.mark.parametrize("label", [0, 6, 46, 48, 1000])
+def test_an_own_stations_lone_block_is_its_own_whatever_the_label(label: int) -> None:
+    dump = _own((label, 1101, "77"), (label, 1224, "0"))
+    assert dump.devices == {255: {1101: "77", 1224: "0"}, 0: {1101: "77", 1224: "0"}}
+    assert dump.reported == {255, 0}
+    assert dump.relabelled == {label} - {46}
+
+
+def test_an_own_stations_blocks_without_255_are_one_device() -> None:
+    dump = _own((0, 1101, "77"), (1000, 1142, "-50"))
+    assert dump.devices == {ch: {1101: "77", 1142: "-50"} for ch in (255, 0)}
+    assert dump.reported == {255, 0}
+    assert dump.relabelled == {0, 1000}
+
+
+@pytest.mark.parametrize("labels", [(0, 1000), (1000, 0), (46, 0), (0, 46)])
+def test_the_last_entry_wins_between_labels_other_than_255(labels: tuple[int, int]) -> None:
+    first, last = labels
+    dump = _own((first, 1101, "1"), (last, 1101, "2"))
+    assert dump.devices == {255: {1101: "2"}, 0: {1101: "2"}}
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("station_first", [False, True])
+def test_a_255_value_wins_for_the_station_and_another_label_for_the_device(
+    split: bool, station_first: bool
+) -> None:
+    entries = [(1000, 1101, "device"), (255, 1101, "station"), (255, 1224, "1"), (0, 1142, "-50")]
+    if station_first:
+        entries.reverse()
+    own = OwnBlocks((255, 0))
+    dump = ParamDump()
+    for part in [[e] for e in entries] if split else [entries]:
+        dump.ingest({"params": [_param(*e) for e in part]}, own=own)
+    assert dump.devices == {
+        255: {1101: "station", 1224: "1", 1142: "-50"},
+        0: {1101: "device", 1224: "1", 1142: "-50"},
+    }
+
+
+@pytest.mark.parametrize("stranger_first", [False, True])
+@pytest.mark.parametrize("name", [46, 255, 1000])
+def test_an_unlisted_channel_beside_the_devices_name_keeps_its_block(
+    name: int, stranger_first: bool
+) -> None:
+    """It may be a device the cloud list does not name yet: none of its values is taken for
+    the station's, an id only it sends included."""
+    entries = [(name, 1101, "own"), (3, 1101, "other"), (3, 1142, "-50")]
+    if stranger_first:
+        entries.reverse()
+    dump = _own(*entries, own=OwnBlocks((255, 0), known=(46,)))
+    assert dump.devices == {
+        255: {1101: "own"},
+        0: {1101: "own"},
+        3: {1101: "other", 1142: "-50"},
+    }
+    assert 3 in dump.reported
+    assert dump.relabelled == {name} - {46, 255}
+
+
+@pytest.mark.parametrize("name", [46, 255])
+@pytest.mark.parametrize("label", [0, 46, 1000])
+def test_a_label_that_is_no_unlisted_channel_is_the_devices_beside_its_name(
+    name: int, label: int
+) -> None:
+    """Its own channel's number, its cloud type, and one no channel can have."""
+    dump = _own((name, 1101, "90"), (label, 1142, "-50"))
+    assert dump.devices == {255: {1101: "90", 1142: "-50"}, 0: {1101: "90", 1142: "-50"}}
+
+
+def test_channel_0_is_an_unlisted_one_where_the_devices_own_is_another() -> None:
+    dump = _own(
+        (46, 1101, "90"), (2, 1142, "-50"), (0, 1101, "12"), own=OwnBlocks((255, 2), known=(46,))
     )
-    assert known.devices == {255: {1101: "1"}, 0: {1101: "1"}}
-    assert station.devices == {255: {1101: "2"}}
-    assert mixed.devices == {1000: {1101: "3"}, 1: {1101: "4"}}
-    assert known.relabelled == station.relabelled == mixed.relabelled == set()
+    own = {1101: "90", 1142: "-50"}
+    assert dump.devices == {255: own, 2: own, 0: {1101: "12"}}
+
+
+def test_a_paired_device_on_the_cloud_types_number_does_not_name_the_station() -> None:
+    dump = _own(
+        (46, 1101, "64"), (3, 1101, "90"), own=OwnBlocks((255, 0), known=(46,), paired={46})
+    )
+    assert dump.devices == {46: {1101: "64"}, 255: {1101: "90"}, 0: {1101: "90"}}
+
+
+@pytest.mark.parametrize("label", [6, 255])
+def test_an_unlisted_channels_bypass_entry_keeps_its_block(label: int) -> None:
+    """Also beside a label that does not name the device: the entry names a channel."""
+    dump = ParamDump()
+    entry = {"channel": 3, "param_type": 2730, "param_value": base64.b64encode(b"2").decode()}
+    dump.ingest(
+        {"params": [_param(label, 1224, "1")], "db_bypass_str": [entry]}, own=OwnBlocks((255, 0))
+    )
+    assert dump.devices == {255: {1224: "1"}, 0: {1224: "1"}, 3: {2730: "2"}}
+
+
+def test_a_later_dump_keeps_the_255_value_until_the_labels_are_forgotten() -> None:
+    own = OwnBlocks((255, 0))
+    _own((255, 1101, "station"), own=own)
+    assert _own((0, 1101, "device"), own=own).devices == {0: {1101: "device"}}
+    own.forget()
+    assert _own((0, 1101, "device"), own=own).devices == {
+        255: {1101: "device"},
+        0: {1101: "device"},
+    }
+    own.forget()
+    assert _own((255, 1101, "9"), own=own).devices == {255: {1101: "9"}, 0: {1101: "9"}}
+
+
+def test_only_a_255_label_leaves_the_own_channel_unreported() -> None:
+    dump = _own((255, 1224, "1"))
+    assert dump.devices == {255: {1224: "1"}, 0: {1224: "1"}}
+    assert dump.reported == {255}
+    assert dump.relabelled == set()
+
+
+def test_a_paired_devices_block_is_never_the_stations() -> None:
+    lone = _own((3, 1101, "88"), own=OwnBlocks((255, 0), paired={3}))
+    assert lone.devices == {3: {1101: "88"}}
+    assert (lone.reported, lone.relabelled) == ({3}, set())
+    # a paired device on the station's own channel: that block is the paired device's
+    shared = _own((0, 1101, "88"), (6, 1224, "1"), own=OwnBlocks((255, 0), known=(6,), paired={0}))
+    assert shared.devices == {0: {1101: "88"}, 255: {1224: "1"}}
+    assert shared.reported == {0, 255}
+    alone = _own((6, 1224, "1"), own=OwnBlocks((255, 0), known=(6,), paired={0}))
+    assert (alone.devices, alone.reported) == ({255: {1224: "1"}}, {255})
+
+
+def test_an_own_stations_bypass_entries_are_filed_as_its_params() -> None:
+    dump = ParamDump()
+    entry = {"param_type": 2730, "param_value": base64.b64encode(b"2").decode()}
+    dump.ingest(
+        {
+            "params": [_param(1000, 2730, "1")],
+            "db_bypass_str": [
+                {**entry, "channel": 0},
+                {**entry, "channel": 0, "param_type": 2731},
+                {**entry, "channel": 3},
+            ],
+        },
+        own=OwnBlocks((255, 0), paired={3}),
+    )
+    assert dump.devices == {
+        255: {2730: "1", 2731: "2"},
+        0: {2730: "1", 2731: "2"},
+        3: {2730: "2"},
+    }
+
+
+def test_without_an_own_station_every_label_is_its_own_block() -> None:
+    dump = ParamDump()
+    dump.ingest({"params": [_param(1000, 1101, "3"), _param(0, 1101, "4")]})
+    assert dump.devices == {1000: {1101: "3"}, 0: {1101: "4"}}
+    assert dump.reported == {1000, 0}
+    assert dump.relabelled == set()

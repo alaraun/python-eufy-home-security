@@ -572,6 +572,51 @@ async def _own_doorbell(
         await station.async_close()
 
 
+async def test_a_camera_labelling_its_dump_0_and_1000_has_a_state(fake: FakeStation) -> None:
+    """A T8360 on its own sends no 255 block: its state, settings source and device entry
+    all read the values of both labels, and a later value keeps them in step."""
+    serial = "T8360P2000054321"
+    device = CloudDevice(
+        device_sn=serial,
+        device_type=82,
+        name="Nursery",
+        p2p_did=SYNTHETIC.did,
+        station_sn=serial,
+        channel=0,
+    )
+    fake.serial, fake.static_key = serial, static_key(serial, fake.did)
+    fake.params = {0: {1101: "64", 1142: "-50"}, 1000: {1101: "65", 1013: "1"}}
+    fake.own_labels = (0, 1000)
+
+    async def credentials(*, refresh: bool, cipher_id: int | None = None) -> P2PCredentials:
+        return P2PCredentials(SYNTHETIC.account_id, "user", fake.ecc_private_key_hex)
+
+    session = StationSession(
+        serial,
+        credentials,
+        host="127.0.0.1",
+        port=fake.discovery_port,
+        block_aliases=station_block_aliases(device),
+        expect_channels=station_channels(device, ()),
+    )
+    station = Station(device, session)
+    try:
+        await station.async_update()
+        state = station.state
+        assert state is not None
+        assert set(state.devices) == {0}
+        own = state.devices[0]
+        assert (own.serial, own.battery, own.wifi_rssi) == (serial, 65, -50)
+        assert own.params == state.params == {1101: "65", 1142: "-50", 1013: "1"}
+        assert state.setting_params[1013] == "1"
+        session.apply_local_params(0, {1013: "0"})
+        state = station.state
+        assert state is not None
+        assert state.setting_params[1013] == state.devices[0].params[1013] == "0"
+    finally:
+        await station.async_close()
+
+
 def _split_state(station: Station) -> tuple[Any, Any, Any]:
     """The settings of 1705 as the state of an own-station doorbell shows them."""
     state = station.state

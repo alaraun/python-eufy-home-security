@@ -121,6 +121,11 @@ async def test_warm_start_needs_no_cloud() -> None:
   Its one block in `params` is labelled with the cloud device type
   (`params={30: {1224: "1", 1225: "1", 1239: "9"}}` for a T8400 with its own Home and Away
   actions); a mode table (1255) that names its `own_channel` (0) lands there.
+  `own_labels=(0, 1000)` sends the blocks of these labels in one object and in this order, as
+  a T8360 does (`params={0: {1101: "64"}, 1000: {1013: "1"}}`); the last one is then the
+  block a mode or a mode table lands in. Any other block of `params` follows in a frame of
+  its own. `own_labels=(30, 3)` with no device listed on channel 3 plays a T8400 with a
+  paired device the list does not name yet.
   Give the block the mode's delays and siren trigger too (1166, 1171 and 1510 `"0"` for
   Home): a write waits a second for those a camera does not report.
   `cloud_only_params={1225, 1239}` leaves parameters of that block out of the dump, as some

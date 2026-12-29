@@ -317,6 +317,7 @@ async def test_discover_groups_devices_under_their_station() -> None:
     assert [d.device_sn for d in home.sub_devices] == [SYNTHETIC.camera_sn]
     assert home.session.host == SYNTHETIC.station_ip
     assert home.session.expect_channels == home.channels  # every probe waits for them
+    assert home.session.paired_channels == {0}
     assert stations[OTHER_STATION_SN].session.host == "192.0.2.20"
     assert isinstance(eufy.cloud, StubCloud)
     assert eufy.cloud.logins == [
@@ -390,6 +391,7 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
     async with aiohttp.ClientSession() as http:
         eufy = account(http, cloud)
         home = next(s for s in await eufy.async_discover() if s.serial == SYNTHETIC.station_sn)
+        assert home.session.paired_channels == {0}  # the camera on the station's own channel
         eufy.subscribe(events.append)
         cloud.calls.clear()
 
@@ -415,6 +417,7 @@ async def test_a_cloud_state_refresh_applies_each_built_stations_paired_devices(
         assert eufy.listed_devices[SYNTHETIC.camera_sn].name == "Porch"
         assert NEW_CAMERA_SN in eufy.listed_devices
         assert home.session.expect_channels == {0, 1}
+        assert home.session.paired_channels == {0, 1}  # 0 is the camera's, not the station's own
         cloud.devices.remove(new)
         camera["device_channel"] = 2
         await eufy.async_refresh_cloud_state()

@@ -601,16 +601,31 @@ chunks:
   prints the dump's objects as decrypted.
 - **Group by `dev_type`.** The same `param_type` appears once per device (three
   batteries, for example), so flattening loses data.
-- **A standalone device has no 255 block [verified].** A T8170 (fw 3.3.5.4) answers
-  the same query with one frame whose every entry carries `dev_type` 48, its cloud
-  `device_type`, guard mode 1224 included. Under a HomeBase `dev_type` is the channel,
-  so a hub's block cannot be told apart by that number; the library applies the rule
-  only to a station whose cloud `parent_sn` is its own serial, and files that block
-  under 255 and under the device's channel (`params.standalone_aliases`).
-  A standalone T8442 (fw 2.1.0.2) labels its one block `1000` instead of its cloud
-  `device_type` 46 [reporter's log]: on a standalone session, an object whose only block
-  carries a label that is neither 255 nor the cloud `device_type` is filed the same way
-  (`ParamDump.relabelled` names the label).
+- **A device that is its own station labels its values as it likes.** A T8170 (fw
+  3.3.5.4) answers the same query with one frame whose every entry carries `dev_type` 48,
+  its cloud `device_type`, guard mode 1224 included, and no 255 block [verified]. A T8442
+  (fw 2.1.0.2) labels its one block `1000` instead of its cloud `device_type` 46, a T8026
+  `6` instead of 600, and a T8360 sends one object with the labels `0` and `1000`
+  [reported]. No label has a meaning of its own there: the eufy app gives a paired device
+  the entries on its channel, takes everything left as the station's own, and lets the last
+  entry of an id win [declared: eufy app].
+- **Filing (library, `params.OwnBlocks`).** On a station whose cloud `parent_sn` is its own
+  serial, every label but the channel of a device paired to it is its own (one exception
+  below). The values go under 255 and under the device's channel, so the station's and the
+  device's readers see the same ones. 255 wins under 255 and any other label under the
+  channel; between those others the last entry of an id wins (the app keeps one value, the
+  last). A read is complete once a value of its own came under another label than 255 and
+  every paired channel has reported; with 255 entries only it waits for the rest as on a hub.
+- **A device the list does not name yet (library).** The app knows a newly paired device at
+  once, the library up to an hour later. So in one object with a label that is surely the
+  station's (255, its cloud `device_type`, or a number no channel can have, such as 1000),
+  another number from 0 to 254 that is not the station's own channel keeps its own block; a
+  `db_bypass_str` entry on such a channel always does. While that block reports a mode's
+  actions, no mode table is written.
+- `ParamDump.relabelled` names the labels filed as the device's own that are neither 255 nor
+  the cloud `device_type`, and the session logs each once (`parameter block labelled 1000
+  filed as the device's own`). A hub's labels are its paired devices' channels, so none of
+  this applies to it.
 - The dump is complete for the station once `dev_type 255` includes 1224. Keep
   listening about 1 s longer for sub-device blocks — unless every paired channel has
   already reported: on a HomeBase 3 the sub-device blocks ride in the same frame as
@@ -1279,8 +1294,8 @@ by a receipt (code 0) and no `0x0547`.
   `notification` there (`mode_action_flags(..., own_station=True)`), keeps every other bit
   as read and refuses the other flags and the delays; the products it writes to are in
   [devices.md](../reference/devices.md#per-mode-actions-of-a-camera-that-is-its-own-station).
-  Those the app reaches only over WebRTC are not among them. A camera on its own reports
-  one block, so any frame of its dump, or a push, looks like a whole answer: before a
+  Those the app reaches only over WebRTC are not among them. All a camera on its own reports
+  is one device's, so any frame of its dump, or a push, looks like a whole answer: before a
   write the library waits up to a second for the mode's four parameters (action, both
   delays, siren trigger). It refuses the write when an action the camera reported before
   does not come, or when a delay or the siren trigger does not come that an earlier read or

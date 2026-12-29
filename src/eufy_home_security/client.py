@@ -139,7 +139,13 @@ from .p2p.session import (
 from .p2p.session.link import LinkHost, StationLink
 from .p2p.transport import ConnectPath, PPPPTransport, Wake
 from .rtc.config import RtcConfig, missing_inputs
-from .station import RemoteStation, Station, station_block_aliases, station_channels
+from .station import (
+    RemoteStation,
+    Station,
+    device_channels,
+    station_block_aliases,
+    station_channels,
+)
 from .station.locks import ListedLocks, LockStates, is_graded_lock, kept_battery_param
 from .storage import SessionCache, Store
 
@@ -1244,6 +1250,7 @@ class EufySecurity:
             "idle_close": ON_DEMAND_IDLE_CLOSE if on_demand is None else on_demand,
             "expect_channels": station_channels(device, sub_devices),
             "block_aliases": station_block_aliases(device),
+            "paired_channels": device_channels(sub_devices),
             "cloud_problems_reported": True,
             "max_sessions": self._max_sessions,
             "e2e_keys": self._e2e_key_provider(serial),

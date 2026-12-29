@@ -992,8 +992,9 @@ def station_channels(device: CloudDevice, sub_devices: Sequence[CloudDevice]) ->
 
 
 def station_block_aliases(device: CloudDevice) -> dict[int, tuple[int, ...]]:
-    """The session's ``block_aliases`` for ``device``: a standalone station's block goes
-    under 255 and its own channel (:func:`~..p2p.params.standalone_aliases`)."""
+    """The session's ``block_aliases`` for ``device``: a standalone station's blocks go
+    under 255 and its own channel (:func:`~..p2p.params.standalone_aliases`,
+    :class:`~..p2p.params.OwnBlocks`)."""
     channel = own_channel(device)
     return {} if channel is None else standalone_aliases(device.device_type, channel)
 
@@ -2060,6 +2061,7 @@ class Station:
         new = {d.device_sn: d for d in sub_devices}
         self.sub_devices = tuple(sub_devices)
         self.session.expect_channels = self.channels
+        self.session.paired_channels = device_channels(self.sub_devices)
         kept = new.keys() & old.keys()
         event = DevicesChanged(
             station_sn=self.serial,
@@ -2922,9 +2924,9 @@ class Station:
         )
 
     async def _split_block(self, param: int, ctx: WriteContext) -> Mapping[int, str] | None:
-        """The device's parameters from a fresh read; None when it lacks the device. A device
-        that is its own station has one block, so any frame of it completes the channel:
-        there the read also waits (bounded) for ``param``."""
+        """The device's parameters from a fresh read; None when it lacks the device. Any
+        frame of a device that is its own station can complete the channel: there the read
+        also waits (bounded) for ``param``."""
         own = ctx.device_sn == self.serial
         dump = await self.session.async_get_params(
             expect_channels=(ctx.channel,),
