@@ -281,7 +281,9 @@ comes from a WebRTC live call.
   `storage_path` (`.zxvideo`, or HomeBase 2's validated `.dat` recording paths) passes
   the media-path rules (the page holding it is the last one asked), and fetches or plays
   it; `record_id` and `recorded_at` (the
-  row's `start_time`) identify the event. No such row in `days` days raises
+  row's `start_time`) identify the event, and `started_at` is that time with an offset: the
+  row's own, else the station's zone's, else the host's (a standalone camera's still has
+  none beside the time in its file name). No such row in `days` days raises
   `RecordNotFoundError`, whose message counts the rows read,
   the camera's and why the camera's were skipped (a DEBUG line adds the devices, path
   shapes and fields; see `docs/how-to/debug-logging.md`). A thumbnail that is not a

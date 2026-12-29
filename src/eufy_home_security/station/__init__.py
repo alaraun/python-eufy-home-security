@@ -23,7 +23,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -162,6 +162,7 @@ from ..events import (
     coerce_int,
     is_station_recording_path,
     is_station_still_path,
+    row_time,
 )
 from ..exceptions import (
     CommandNotAppliedError,
@@ -1006,6 +1007,18 @@ def _still_time(path: str) -> str | None:
     if len(stamp) != 14 or not stamp.isdigit():
         return None
     return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[8:10]}:{stamp[10:12]}:{stamp[12:14]}"
+
+
+def _image_start(text: str | None, offset: object, zone: tzinfo | None) -> datetime | None:
+    """:func:`~..events.row_time` as an image's start: at a fixed UTC offset, since a time
+    that keeps its zone compares by wall clock; None also for a time UTC cannot hold."""
+    try:
+        started = row_time(text, offset, zone)
+        if started is None or (shift := started.utcoffset()) is None:
+            return None
+        return started.astimezone(timezone(shift))
+    except (OverflowError, ValueError):
+        return None
 
 
 #: The longest root directory or file extension a media path's shape names.
@@ -4608,7 +4621,8 @@ class Station:
         in the station's history (today in the station's time zone, the host's where it is
         not known, then day by day back over ``days`` days); the camera stays asleep.
         ``LIVE`` is a live keyframe now and wakes a battery camera.
-        The image's ``record_id`` and ``recorded_at`` say which event it shows.
+        The image's ``record_id``, ``recorded_at`` and ``started_at`` say which event it
+        shows.
         ``keyframe_number`` selects the 1-based recording keyframe for
         ``TRIGGER_FRAME`` only; the default is the original first keyframe. Values
         other than 1 with ``LIVE`` or ``THUMBNAIL`` raise :class:`ValueError`.
@@ -4666,7 +4680,9 @@ class Station:
             )
         if self.session.standalone:
             return await self._standalone_image(device_sn)
-        row = await self._newest_camera_record(device_sn, source, days)
+        zone = await self._image_zone()
+        row = await self._newest_camera_record(device_sn, source, days, zone)
+        started_at = _image_start(row.start_time, row.raw.get("time_zone"), zone)
         if source is ImageSource.THUMBNAIL:
             still = await self.async_fetch_still(cast(str, row.thumb_path))
             _require_jpeg(still, "record's thumbnail")
@@ -4677,6 +4693,7 @@ class Station:
                 content_type=JPEG_CONTENT_TYPE,
                 record_id=row.record_id or None,
                 recorded_at=row.start_time,
+                started_at=started_at,
             )
         data = await self.async_trigger_frame(
             cast(str, row.storage_path),
@@ -4690,6 +4707,7 @@ class Station:
             data=data,
             record_id=row.record_id or None,
             recorded_at=row.start_time,
+            started_at=started_at,
         )
 
     async def _standalone_event_still(
@@ -4752,6 +4770,13 @@ class Station:
         except (ZoneInfoNotFoundError, ValueError):
             return None
 
+    async def _image_zone(self) -> tzinfo | None:
+        """:meth:`async_device_zone` for an image call, which does not fail for a zone that
+        cannot be read, whatever a damaged zone file raises: None then too, the host's."""
+        with contextlib.suppress(Exception):
+            return await self.async_device_zone()
+        return None
+
     async def _standalone_image(self, device_sn: str) -> CameraImage:
         """A standalone device's thumbnail: its newest still by the event-count query
         (10013), which it answers where it does not answer the history list."""
@@ -4762,18 +4787,21 @@ class Station:
             )
         still = await self.async_fetch_still(summary.newest_still)
         _require_jpeg(still, "newest still")
+        stamp = _still_time(summary.newest_still)
         return CameraImage(
             source=ImageSource.THUMBNAIL,
             device_sn=device_sn,
             data=still.data,
             content_type=JPEG_CONTENT_TYPE,
-            recorded_at=_still_time(summary.newest_still),
+            recorded_at=stamp,
+            started_at=_image_start(stamp, None, await self._image_zone()),
         )
 
     async def _newest_camera_record(
-        self, device_sn: str, source: ImageSource, days: int
+        self, device_sn: str, source: ImageSource, days: int, zone: tzinfo | None
     ) -> HistoryRecord:
-        """The newest history record of ``device_sn`` carrying ``source``'s media path.
+        """The newest history record of ``device_sn`` carrying ``source``'s media path,
+        looked for from today in ``zone`` (the station's; None: the host's) back.
 
         Use the station's native camera filter where supported, and count all fresh
         returned rows for diagnostics even if the station ignores it. Rows come
@@ -4786,7 +4814,7 @@ class Station:
             scan = _HistoryScan(device_sn, "thumb_path")
         else:
             scan = _HistoryScan(device_sn, "storage_path")
-        today = datetime.now(await self.async_device_zone()).date()  # the station's own day
+        today = datetime.now(zone).date()
         for back in range(days):
             day = (today - timedelta(days=back)).strftime("%Y%m%d")
             row = await self.session.async_scan_camera_history(day, device_sn, keep=scan.usable)
