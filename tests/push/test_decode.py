@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from eufy_home_security.devices.locks import PUSH_STATES
 from eufy_home_security.events import (
     AlarmPhase,
     ArmingSource,
@@ -376,6 +377,26 @@ def test_a_nick_name_does_not_decide_the_kind(
     event = decode_push(_message({form: 1, "event_type": event_type, "nick_name": "Bob"}))
     assert event.detection is detection
     assert event.person_name == ("Bob" if event_type == 3111 else None)
+
+
+@pytest.mark.parametrize("extra", [{}, {"i": "1a2b3c"}, {"i": "3107"}, {"f": "Alice"}])
+@pytest.mark.parametrize("event_type", sorted(PUSH_STATES))
+def test_a_push_that_sets_a_locks_state_is_no_detection(
+    event_type: int, extra: dict[str, str]
+) -> None:
+    event = decode_push(_message({"a": 1, "event_type": event_type, **extra}))
+    assert event.detection is None
+
+
+def test_a_short_form_unlock_and_lock_of_one_session_are_two_events() -> None:
+    dedupe = EventDeduplicator()
+    for event_type in (260, 262):
+        event = decode_push(
+            _message(
+                {"a": 1, "event_type": event_type, "s": SYNTHETIC.camera_sn, "session_id": "s1"}
+            )
+        )
+        assert dedupe.admit(event) is event
 
 
 def test_a_doorbell_bodys_text_event_type_names_the_person() -> None:

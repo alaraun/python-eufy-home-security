@@ -192,6 +192,8 @@ A camera paired to a HomeBase 2 is reported this way: a 3101 push with a face id
 person. `SecurityEvent.detection_evidence` names the grade of the kind an event reports.
 A doorbell press (3103) stays a press whatever `fetch_id` and `person_name` say, as the
 eufy app's lock and doorbell push paths take a press from the `event_type` alone **[app]**.
+A `msg_type` 1 push whose `event_type` sets a lock's state
+([Lock pushes](#lock-pushes-declared-app)) reports no kind, whatever those two fields say.
 
 A `msg_type` 14 (MOTION_SENSOR) push is motion whatever its `e` field says, as the eufy
 app shows it; `e` (opened / closed) is read only on a `msg_type` 3 entry-sensor push.
