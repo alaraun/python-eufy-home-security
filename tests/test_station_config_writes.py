@@ -259,6 +259,19 @@ async def test_a_stale_revision_sends_nothing(station: Station, fake: FakeStatio
     assert len(fake.config_frames_received) == 1
 
 
+async def test_the_same_list_from_the_station_itself_keeps_the_revision_good(
+    station: Station, fake: FakeStation
+) -> None:
+    """Only where the mode list came from has changed: the cloud's copy, now the dump."""
+    config = await station.async_get_config()
+    assert config.sources["modes"] is ValueSource.CLOUD
+    fake.params[255][1256] = LISTED
+    await station.async_create_custom_mode("Garden", expect_revision=config.revision)
+    assert station.config is not None
+    assert station.config.sources["modes"] is ValueSource.P2P
+    assert len(sent(fake, 1256)) == 1
+
+
 async def test_a_dump_that_carries_the_list_is_the_read_back(
     station: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

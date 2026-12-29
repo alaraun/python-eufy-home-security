@@ -3010,7 +3010,8 @@ class Station:
         (:meth:`async_set_mode_action`, :meth:`async_set_setting`) share the station's
         mode-table lock, so concurrent writes keep each other's bits. ``expect_revision`` is
         checked against the configuration of the fresh read
-        (:class:`~..exceptions.ConfigChangedError`, nothing sent, when it differs).
+        (:class:`~..exceptions.ConfigChangedError`, nothing sent, when it differs in more
+        than ``sources``).
 
         Raises, before anything is sent: ``UnsupportedError`` when the station's mode
         tables (for ``changes``) or delays are *unknown* (:meth:`config_support`), for a
