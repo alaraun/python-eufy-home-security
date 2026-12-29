@@ -26,6 +26,9 @@ pytest -n 12` runs the first job's share. The checks `test (3.13)` and `test (3.
 when every one of those jobs passed. CI measures no coverage; `uv run pytest -n auto --cov`
 does.
 
+Every test runs with a short `PARAM_SETTLE` (the wait for a late parameter block, 1 s in the
+library); a test of that wait is marked `real_param_settle` or sets its own.
+
 `ruff check` fails a function whose McCabe complexity exceeds 20 (C901); split it
 rather than add a `# noqa: C901`. The existing `# noqa: C901` marks are functions
 still to split.

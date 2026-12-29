@@ -131,7 +131,10 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 timeout = 30
 xfail_strict = true
-markers = ["live: talks to a real station or the eufy cloud (opt-in: -m live, needs EUFY_LIVE=1)"]
+markers = [
+  "live: talks to a real station or the eufy cloud (opt-in: -m live, needs EUFY_LIVE=1)",
+  "real_param_settle: keeps the real PARAM_SETTLE, which tests/conftest.py shortens",
+]
 filterwarnings = ["error"]
 
 [tool.coverage.run]

@@ -864,6 +864,7 @@ async def test_an_unknown_report_ends_an_open_or_close(garage: Station, fake: Fa
     events = _events(garage)
     task = asyncio.create_task(garage.async_close_garage_door(GARAGE_SN, 2))
     await _sent(fake)
+    await _notified(events, 1)  # the receipt is processed: the door reads closing
     fake.send_json(0x0547, {"cmd": 7500, "payload": {"door_id": 2, "type": 2 | 32}})
     async with asyncio.timeout(1):
         with pytest.raises(DoorNotMovedError, match="door 2 reported unknown"):
@@ -1354,6 +1355,7 @@ async def test_a_command_reads_while_the_other_door_is_held_moving(
     assert [p["data"]["type"] for p in fake.doorbell_payloads] == [1, 2]
 
 
+@pytest.mark.real_param_settle
 async def test_the_read_counts_against_the_calls_timeout(
     garage: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

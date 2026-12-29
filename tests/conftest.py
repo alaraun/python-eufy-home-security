@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from eufy_home_security.devices import capabilities, model_settings
+from eufy_home_security.p2p import session as session_module
 from eufy_home_security.testing import SYNTHETIC
 
 
@@ -112,6 +113,21 @@ def _no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(socket.socket, "sendto", checked_sendto)
     monkeypatch.setattr(socket.socket, "send", checked_send)
     yield
+
+
+SHORT_PARAM_SETTLE = 0.05
+
+
+@pytest.fixture(autouse=True)
+def _short_param_settle(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A parameter read's settle wait (``PARAM_SETTLE``, 1 s) shortened.
+
+    A read waits it out whenever a paired channel has no block in the dump, and the fake
+    station sends every block at once. ``@pytest.mark.real_param_settle`` keeps the real one:
+    for a test of what happens within it, or of how soon a read ends.
+    """
+    if request.node.get_closest_marker("real_param_settle") is None:
+        monkeypatch.setattr(session_module, "PARAM_SETTLE", SHORT_PARAM_SETTLE)
 
 
 @pytest.fixture

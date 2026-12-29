@@ -277,7 +277,6 @@ async def test_a_contradicted_write_is_read_back_the_patched_delay_apart(
 ) -> None:
     """A write the dump contradicts is read ``READBACK_ATTEMPTS`` times, ``READBACK_DELAY``
     apart, as patched on ``station`` when called."""
-    monkeypatch.setattr(session_module, "PARAM_SETTLE", 0.05)  # each read is quick
     monkeypatch.setattr(station_module, "READBACK_DELAY", 0.2)
     fake.params[255][1256] = LISTED
     fake.apply_settings = False  # receipted, never stored

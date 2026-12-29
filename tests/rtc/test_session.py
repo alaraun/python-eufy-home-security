@@ -1486,6 +1486,7 @@ async def test_a_first_start_against_a_dead_server_gives_up_at_its_bound(
     assert ends(session) == [([], "timed_out")]
     assert session.stats().last_error == "DeviceTimeoutError"
     fake.drop_logins = 0
+    monkeypatch.setattr(session_mod, "START_TIMEOUT", 5.0)
     await session.start()  # nothing of the given-up start is left in the way
     assert session.connected
 
@@ -3578,6 +3579,12 @@ async def test_a_silent_station_gets_a_new_call_and_no_new_login(
     fake.ignore_calls = 1
     session = make_session()
     await session.start()
+
+    def every_copy_answered() -> bool:
+        now = session.stats()
+        return now.answer_codes.get("100") == now.last_attempts[0].copies + 2
+
+    await until(every_copy_answered)
     stats = session.stats()
     [attempt] = stats.last_attempts
     assert (attempt.calls, attempt.end) == (2, AttemptEnd.UP)

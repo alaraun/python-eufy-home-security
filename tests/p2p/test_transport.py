@@ -243,8 +243,10 @@ class _FakeRendezvous(asyncio.DatagramProtocol):
             self._transport.sendto(encode_packet(MsgType.PUNCH_PKT, self._did.to_struct()), addr)
 
 
-async def test_wake_sends_a_p2p_req_dsk_and_punches_on_the_reply() -> None:
-
+async def test_wake_sends_a_p2p_req_dsk_and_punches_on_the_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(transport_module, "READY_TIMEOUT", 0.5)  # the server sends no P2P_RDY
     loop = asyncio.get_running_loop()
     did = Did.parse(SYNTHETIC.did)
     server = _FakeRendezvous(did)
@@ -526,8 +528,11 @@ async def test_a_sender_that_cannot_start_fails_the_connect(
     assert socks[0].fileno() == -1  # the duplicate socket is closed too
 
 
-async def test_a_close_before_the_link_is_up_fails_the_connect(peer: ThreadedPeer) -> None:
-    peer.punch_reply = MsgType.CLOSE
+async def test_a_close_before_the_link_is_up_fails_the_connect(
+    peer: ThreadedPeer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer.punch_reply = MsgType.CLOSE  # and no P2P_RDY: the connect waits it out
+    monkeypatch.setattr(transport_module, "READY_TIMEOUT", 0.5)
     transport = make_transport()
     with pytest.raises(StationClosedLinkError):
         await transport.connect("127.0.0.1", port=peer.port)

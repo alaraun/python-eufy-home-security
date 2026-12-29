@@ -677,7 +677,7 @@ async def test_the_run_bound_during_the_close_is_the_closes_timeout(
     close = RtcSession.close
 
     async def held_close(self: RtcSession) -> None:
-        await asyncio.sleep(2.0)  # a slow TURN release, say
+        await asyncio.sleep(1.1)  # past the run's bound: a slow TURN release, say
         await close(self)
 
     monkeypatch.setattr(RtcSession, "close", held_close)
@@ -700,7 +700,7 @@ async def test_the_run_bound_during_the_probe_clients_close_keeps_the_probes(
 
     class HeldClose(client_mod.SignalingClient):
         async def close(self) -> None:
-            await asyncio.sleep(5.0)  # held past the run's bound
+            await asyncio.sleep(2.6)  # held past the run's bound
             await super().close()
 
     monkeypatch.setattr(diag, "SignalingClient", HeldClose)

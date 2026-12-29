@@ -934,6 +934,7 @@ async def test_a_split_write_that_takes_a_moment_is_confirmed(
     assert [(e.old, e.new) for e in changes] == [("6", "1")]
 
 
+@pytest.mark.real_param_settle
 async def test_a_split_write_that_lands_after_seconds_is_confirmed(
     paired_t8213: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1275,7 +1276,6 @@ async def test_a_shared_bit_write_without_the_current_mask_sends_nothing(
     child: Station, fake: FakeStation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(station_mod, "READBACK_DELAY", 0.0)
-    monkeypatch.setattr(session_mod, "PARAM_SETTLE", 0.05)  # each read is quick
     fake.params[STATION_CHANNEL].pop(1283, None)
     sent = len(fake.received)
     async with asyncio.timeout(1):  # the real delay would wait 0.8 s between reads

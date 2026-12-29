@@ -2019,12 +2019,12 @@ async def test_an_open_changes_its_client_once(station: FakeRtcServer) -> None:
     assert len(station.placed_calls()) == 2
 
 
-@pytest.mark.parametrize("left", [0.0, 0.3], ids=["none-left", "some-left"])
+@pytest.mark.parametrize("left", [0.0, 0.6], ids=["none-left", "some-left"])
 async def test_a_changed_client_gives_the_open_no_new_answer_time(
     station: FakeRtcServer, monkeypatch: pytest.MonkeyPatch, left: float
 ) -> None:
     """The CALLs on both clients and the login between them share the first one's bound."""
-    monkeypatch.setattr(live_call_mod, "ANSWER_TIMEOUT", 0.3 + left, raising=False)
+    monkeypatch.setattr(live_call_mod, "ANSWER_TIMEOUT", 0.6 + left, raising=False)
     station.ignore_calls = 9
     opener = fake_opener(station)
     loop = asyncio.get_running_loop()
@@ -2034,12 +2034,12 @@ async def test_a_changed_client_gives_the_open_no_new_answer_time(
             await placed(station, 1)
             began = loop.time()
             await asyncio.sleep(0.2)
-            async with opener._lock:  # another open's login, up to 0.4 s after the CALL
+            async with opener._lock:  # another open's login, up to 0.8 s after the CALL
                 await drop_client(opener)
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.6)
             with pytest.raises(DeviceTimeoutError):
                 await waiting
-            assert loop.time() - began < 0.4 + left + 0.1
+            assert loop.time() - began < 0.8 + left + 0.3
     finally:
         await opener.close()
     assert len(station.placed_calls()) == (2 if left else 1)

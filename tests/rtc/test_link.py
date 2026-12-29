@@ -887,7 +887,7 @@ async def test_a_clear_command_keeps_no_tag_and_a_clear_echo_counts_nothing(
             await session.async_connect()
             await _wait_until(lambda: (255, 1216) in session.params)  # the clear dump came
             await session.async_send_command(
-                1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}, timeout=3.0
+                1011, channel=0, value3=1, payload={"channel": 0, "enable": 1}, timeout=0.5
             )
             link = _link(session)
             assert link._sent_tags == {}
@@ -1613,14 +1613,15 @@ async def test_a_reader_failure_reports_the_link_lost(
 async def test_an_unacknowledged_command_is_sent_once(
     fake: FakeRtcStation, make: Callable[..., StationSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_mod, "COMMAND_RESEND_AFTER", 0.2)
+    monkeypatch.setattr(session_mod, "COMMAND_RESEND_AFTER", 0.1)
+    monkeypatch.setattr(session_mod, "COMMAND_RESULT_TIMEOUT", 0.5)
     fake.station.unanswered_commands = {1234}
     session = make()
     await session.async_connect()
     monkeypatch.setattr(_link(session), "acked", lambda *_: False)  # KCP slow to ACK
 
     with pytest.raises(DeviceTimeoutError):
-        await session.async_send_command(1234, channel=0, timeout=1.0)
+        await session.async_send_command(1234, channel=0, timeout=0.5)
 
     assert [m.msg_type for m in fake.device_received] == [DataMsgType.COMMAND]
 
