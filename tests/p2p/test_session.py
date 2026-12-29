@@ -4781,6 +4781,7 @@ async def _own_station(
         station.stop()
 
 
+@pytest.mark.real_param_settle
 @pytest.mark.parametrize("labels", [(0, 1000), (1000, 0)])
 async def test_an_own_stations_blocks_in_one_object_without_255_complete_a_read(
     labels: tuple[int, int],

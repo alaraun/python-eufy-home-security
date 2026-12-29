@@ -124,9 +124,9 @@ def _short_param_settle(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
 
     A read waits it out whenever a paired channel has no block in the dump, and the fake
     station sends every block at once. ``@pytest.mark.real_param_settle`` keeps the real one:
-    for a test of what happens within it, or of how soon a read ends.
+    for a test of what happens within it, or of how soon a read ends. A live test keeps it too.
     """
-    if request.node.get_closest_marker("real_param_settle") is None:
+    if not any(map(request.node.get_closest_marker, ("live", "real_param_settle"))):
         monkeypatch.setattr(session_module, "PARAM_SETTLE", SHORT_PARAM_SETTLE)
 
 
