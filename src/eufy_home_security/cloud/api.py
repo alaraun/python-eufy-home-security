@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn
 from urllib.parse import urlencode, urlsplit
 
 from .._logging import (
+    Answer,
     Credential,
     Identifier,
     Payload,
@@ -40,7 +41,6 @@ from .._logging import (
     mask_tokens,
     redact,
     redact_serial,
-    secrets_enabled,
     wire_logger,
 )
 from ..exceptions import (
@@ -859,7 +859,7 @@ class EufyCloudApi:
                         "answering the %s login challenge (login_id %s, verify_code %s, "
                         "captcha %s=%s)",
                         first,
-                        login_id,
+                        Credential(login_id),
                         Credential(verify_code),
                         Credential(captcha_id),
                         Credential(captcha_answer),
@@ -1332,7 +1332,7 @@ class EufyCloudApi:
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError) as exc:
             raise CommunicationError(f"cloud request to {path} failed: {exc}") from exc
-        _LOGGER.debug("← %s HTTP %s: %s", path, status, text[:500])
+        _LOGGER.debug("← %s HTTP %s: %s", path, status, Answer(text, limit=500))
         if status == const.HTTP_TOO_MANY_REQUESTS:
             await self._hold_off(
                 _HTTP_429_THROTTLE, status, "HTTP 429", path, region=region, retry_after=retry_after
@@ -2411,12 +2411,14 @@ class EufyCloudApi:
 
     def _note_accepted(self, identity: _Identity) -> None:
         """The cloud accepted a call on ``identity``'s session: from now on a refusal means
-        it ended. The cached mark goes with the next save."""
+        it ended. The cached mark goes with the call's own save, else with one of its own
+        shortly after, which the call does not wait for."""
         current = self._identities.get(identity.region)
         if current is None or current.untried_until is None or not identity.same_session(current):
             return
         current.untried_until = None
         self._cache.cloud_session(identity.region).pop(_UNTRIED_KEY, None)
+        self._cache.schedule_save(const.ACCEPTED_SESSION_SAVE_DELAY)
 
     async def _rekey(self, failed: _Identity, err: _RekeyRequiredError) -> _Identity:
         """A new key identity for the session of ``failed``, keeping its auth token.
@@ -4036,11 +4038,11 @@ class EufyCloudApi:
                 retry_after = _retry_after(resp.headers.get("Retry-After"))
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError) as exc:
-            _LOGGER.debug("← %s failed after %.0f ms: %r", path, _ms(started), exc)
+            _LOGGER.debug("← %s failed after %.0f ms: %s", path, _ms(started), _failure(exc))
             raise CommunicationError(f"cloud request to {path} failed: {exc}") from exc
         except UnicodeDecodeError as exc:
             raise ProtocolError(f"cloud response to {path} was not text: {exc}") from exc
-        _WIRE.debug("← %s HTTP %s body %s", path, status, text)
+        _WIRE.debug("← %s HTTP %s body %s", path, status, Answer(text))
         return status, retry_after, text, started
 
     async def _post(
@@ -4064,11 +4066,11 @@ class EufyCloudApi:
                 retry_after = _retry_after(resp.headers.get("Retry-After"))
                 text = await resp.text()
         except (aiohttp.ClientError, TimeoutError) as exc:
-            _LOGGER.debug("← %s failed after %.0f ms: %r", path, _ms(started), exc)
+            _LOGGER.debug("← %s failed after %.0f ms: %s", path, _ms(started), _failure(exc))
             raise CommunicationError(f"cloud request to {path} failed: {exc}") from exc
         except UnicodeDecodeError as exc:
             raise ProtocolError(f"cloud response to {path} was not text: {exc}") from exc
-        _WIRE.debug("← %s HTTP %s body %s", path, status, text)
+        _WIRE.debug("← %s HTTP %s body %s", path, status, Answer(text))
         return status, retry_after, text, started
 
     async def _raise_for_status(
@@ -4092,7 +4094,7 @@ class EufyCloudApi:
                 status,
                 _ms(started),
                 retry_after,
-                _shown_refusal(text),
+                Answer(text, limit=500),
             )
 
         if status == const.HTTP_TOO_MANY_REQUESTS:
@@ -4151,7 +4153,7 @@ class EufyCloudApi:
             path,
             code,
             _ms(started),
-            _shown_refusal(json.dumps(parsed), limit=4000),
+            Answer(parsed, limit=4000),
         )
         if (throttle := const.THROTTLE_CODES.get(code)) is not None:
             await self._hold_off(throttle, code, _message(parsed), path, region=region)
@@ -4451,20 +4453,10 @@ def _message(parsed: Mapping[str, Any]) -> str:
     return mask_tokens(str(parsed.get("msg") or parsed.get("message") or ""))
 
 
-def _shown_refusal(text: str, limit: int = 500) -> str:
-    """A refusal's body for a debug line, at most ``limit`` characters: a JSON object with
-    its secrets masked, and any token the cloud quotes in its message or page masked too,
-    the ``trace_id`` kept (in full when secret logging is on)."""
-    if secrets_enabled():
-        return text[:limit]
-    parsed = _loose_object(text)
-    if not parsed:
-        return mask_tokens(text)[:limit]
-    shown = {
-        key: mask_tokens(value) if isinstance(value, str) and key != "trace_id" else value
-        for key, value in parsed.items()
-    }
-    return str(Payload(shown))[:limit]
+def _failure(exc: BaseException) -> str:
+    """A failed request's error for a log line. Not its ``repr``, which can hold the
+    request's headers and with them the session token."""
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _ms(started: float) -> float:

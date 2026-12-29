@@ -298,6 +298,9 @@ LOGIN_BUDGET_WINDOW_SECONDS: Final = 6 * 3600.0
 # How long after a login an HTTP 401 on a session the cloud has accepted no call on yet is
 # raised instead of answered with another login; after it one more login is allowed.
 UNTRIED_SESSION_SECONDS: Final = LOGIN_BUDGET_WINDOW_SECONDS
+# How soon after the first accepted call on a new session the cache is saved, unless
+# another save has written it by then.
+ACCEPTED_SESSION_SAVE_DELAY: Final = 5.0
 # How long a verify-code answer is sent inside the pending login (its token, key
 # identity and password wrap): the code's validity is not declared, so a short bound.
 PENDING_LOGIN_TTL_SECONDS: Final = 15 * 60.0

@@ -146,7 +146,7 @@ repeatedly **[verified]**. Change it only against a capture of the app's own log
 |---|---|
 | `auth_token` | session token, valid for weeks (`token_expires_at` when present) |
 | `user_id` | the **logged-in** account's id **[app]**: `gtoken` hashes it, a `member` record names the account by it (`member_user_id`), and it is the owner id of the account's own stations. It is **not** the P2P `account_id` for a shared member (see below). |
-| `ap_cloud_user_id` | equal to `user_id` on the accounts measured **[verified]**, another id on one **[reported]**. The app sends it in none of the calls described here **[app]**; the library uses it only when an answer has no `user_id`. |
+| `ap_cloud_user_id` | equal to `user_id` on one account **[verified]**; on a second only the last four characters of both were compared, and they match; another id on a third **[reported]**. The app sends it in none of the calls described here **[app]**; the library uses it only when an answer has no `user_id`. |
 | `mega_domain` / `domain` | the cluster's host base when present; empty on the answers seen |
 | `ab_code` | echoes the request's `ab` |
 | `country_code` | echoes the request's `country` header (`US` on an EU-homed account sent `US`); not the account's home |
@@ -656,7 +656,7 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
   example, `get_ciphers` under the wrong user id). Treat it as "nothing", not as a
   parse error.
 - A refusal's message can quote the request's token **[reported]**. The library masks
-  token-like text in it, in errors and in the debug log.
+  token-like text in it, in errors, in the debug log and in the wire dump.
 - An answer that is no JSON object is a `CommunicationError`; a non-numeric `code`, or `data`
   that does not decrypt to JSON of the expected shape, is a `ProtocolError`. A device-list
   success without a `devices` field is one too, and it leaves the cached list untouched.
@@ -763,7 +763,8 @@ offline, one confirming fetch after 60 s and one every 15 min for at most 6 h pe
 outage (none while no usable session is held or a hold-off runs). The cipher fetch
 (security-realm key exchange plus `get_ciphers`) sits inside the same one-re-login
 retry as every other authenticated call. Every session change is saved to the store
-immediately.
+immediately, but for the first accepted call on a new session: when that call saves
+nothing itself, a save of its own follows within 5 s, and the call does not wait for it.
 
 **Stale cipher keys.** A P2P handshake whose session key does not unwrap asks for the
 station's cipher again. The cipher cooldown is per station, so one base's refresh

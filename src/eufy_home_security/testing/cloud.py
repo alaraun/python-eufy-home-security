@@ -477,8 +477,10 @@ class FakeCloud:
 
         Served from ``call_errors`` or as ``login_error``, the answer itself runs through
         the library's answer handling, with its side effects: HTTP 401 with the takeover
-        code latches the session, any other 401 costs one login and a retry, and HTTP 429
-        (``retry_after`` is its ``Retry-After``) or a throttle code starts the hold-off.
+        code latches the session, any other 401 costs one login and a retry (on a session
+        no call was accepted on since its login: ``SessionRejectedError`` and no login),
+        and HTTP 429 (``retry_after`` is its ``Retry-After``) or a throttle code starts
+        the hold-off.
         Raises :class:`ValueError` for an answer the library accepts.
         """
         body = {"msg": message} if code is None else {"code": code, "msg": message}

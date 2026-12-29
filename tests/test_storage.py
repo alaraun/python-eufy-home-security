@@ -604,9 +604,49 @@ async def test_an_immediate_save_covers_a_pending_scheduled_one() -> None:
     await cache.async_save()
     await asyncio.sleep(0)
     assert store.saves == 1
+    assert not cache.cancel_scheduled_save()
     cache.schedule_save(0)  # a cancelled save does not block the next schedule
     await asyncio.sleep(0.01)
     assert store.saves == 2
+
+
+async def test_the_earliest_scheduled_save_counts() -> None:
+    store = _CountingStore()
+    cache = SessionCache(store, "user@example.com")
+    await cache.async_load()
+    cache.schedule_save(3600)
+    cache.schedule_save(0)
+    cache.schedule_save(3600)
+    await asyncio.sleep(0.01)
+    assert store.saves == 1
+    assert not cache.cancel_scheduled_save()
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["failed", "cancelled"])
+async def test_a_save_that_did_not_write_leaves_the_scheduled_one_due(
+    scheduled: bool, cancelled: bool
+) -> None:
+    """What a scheduled save was waiting for is not lost with the save that took it over."""
+    gate = asyncio.Event()
+
+    class Store(MemoryStore):
+        async def async_save(self, data: dict[str, Any]) -> None:
+            await gate.wait()
+            raise OSError("disk full")
+
+    cache = SessionCache(Store(), "user@example.com")
+    await cache.async_load()
+    if scheduled:
+        cache.schedule_save(3600)
+    save = asyncio.create_task(cache.async_save())
+    await asyncio.sleep(0)
+    if cancelled:
+        save.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError if cancelled else OSError):
+        await save
+    assert cache.cancel_scheduled_save() is scheduled
 
 
 async def test_a_failed_scheduled_save_is_logged_not_raised(

@@ -26,6 +26,7 @@ import ipaddress
 import json
 import logging
 import re
+import sys
 import time
 from collections.abc import Mapping
 from typing import Final
@@ -118,7 +119,8 @@ class Credential:
 #: Key fragments whose values :class:`Payload` treats as credentials: masked with
 #: :class:`Credential`, no tail (case-insensitive). A device's ``setup_code`` pairs it over
 #: HomeKit and its ``setup_id`` is the setup link that carries the code; a ``p2p_license``
-#: proves a station's identity to the signaling servers.
+#: proves a station's identity to the signaling servers; a ``login_id`` is the account's
+#: quick-login credential.
 CREDENTIAL_KEY_PARTS: Final = (
     "password",
     "passwd",
@@ -130,6 +132,7 @@ CREDENTIAL_KEY_PARTS: Final = (
     "setup_id",
     "setupid",
     "license",
+    "login_id",
 )
 
 #: Key fragments whose values :class:`Payload` treats as secrets (case-insensitive).
@@ -174,7 +177,8 @@ LOCATION_KEY_SUFFIXES: Final = frozenset({"address", "addr"}) | _COORDINATE_WORD
 IDENTIFYING_KEYS: Final = LOCATION_KEYS | frozenset(
     {
         # account and people
-        "account", "accountid", "userid", "uid", "shortuserid", "adminuserid",
+        "account", "accountid", "userid", "apclouduserid", "uid", "shortuserid",
+        "adminuserid", "avatar",
         "memberuserid", "actionuserid", "ownerid", "owneruserid", "mvaluestrsub",
         "username", "nickname", "nick", "actionusernick", "actionusername", "personname",
         "mobile", "openudid", "thingname",
@@ -225,7 +229,10 @@ def scrub(value: object) -> str:
     return text if secrets_enabled() else _hidden_text(text)
 
 
-_TOKEN_RUN = re.compile(r"[0-9A-Za-z+/=_\-]{16,}")
+# Characters of a token, each as it is or escaped (``\/``, ``\u002b``, ``%2B``).
+_TOKEN_RUN = re.compile(r"(?:[0-9A-Za-z+/=_\-]|\\/|\\u00[0-9A-Fa-f]{2}|%[0-9A-Fa-f]{2}){16,}")
+# The form of the cloud's ``trace_id``: 32 hex digits, or a UUID.
+_TRACE_ID = re.compile(r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def mask_tokens(text: str) -> str:
@@ -280,7 +287,9 @@ class Address:
         return redact(text)
 
 
-def _masked(data: object, clear: bool) -> object:
+def _masked(data: object, clear: bool, tokens: bool = False) -> object:
+    """``data`` with its secrets and identifiers redacted (not with ``clear``); with
+    ``tokens`` also what looks like a token in any other string (:func:`mask_tokens`)."""
     if isinstance(data, Mapping):
         out: dict[str, object] = {}
         # A parameter entry ({"param_type": 1217, "param_value": "Front"}) is identified
@@ -299,12 +308,14 @@ def _masked(data: object, clear: bool) -> object:
             ):
                 out[key] = str(v) if clear else _hidden_identifier(v)
             elif isinstance(v, list | tuple) and _identifying(key):
-                out[key] = [_masked_item(item, clear) for item in v]
+                out[key] = [_masked_item(item, clear, tokens) for item in v]
+            elif key == "trace_id" and isinstance(v, str) and _TRACE_ID.fullmatch(v):
+                out[key] = v
             else:
-                out[key] = _masked(v, clear)
+                out[key] = _masked(v, clear, tokens)
         return out
     if isinstance(data, list | tuple):
-        return [_masked(v, clear) for v in data]
+        return [_masked(v, clear, tokens) for v in data]
     if isinstance(data, bytes | bytearray):
         return bytes(data).hex()
     if isinstance(data, str):
@@ -315,10 +326,12 @@ def _masked(data: object, clear: bool) -> object:
             except ValueError:
                 decoded = None
             if isinstance(decoded, dict | list):
-                return _masked(decoded, clear)  # a JSON body inside a string
+                return _masked(decoded, clear, tokens)  # a JSON body inside a string
         if not clear and (decoded := json_in_base64(stripped)) is not None:
-            return _masked(decoded, clear)  # a stored JSON value, as base64 of its text
-        return data if clear else _hidden_text(data)
+            return _masked(decoded, clear, tokens)  # a stored JSON value, as base64 of its text
+        if clear:
+            return data
+        return _hidden_text(mask_tokens(data) if tokens else data)
     return data
 
 
@@ -332,11 +345,11 @@ def json_in_base64(text: str) -> dict[str, object] | list[object] | None:
     return decoded if isinstance(decoded, dict | list) else None
 
 
-def _masked_item(item: object, clear: bool) -> object:
+def _masked_item(item: object, clear: bool, tokens: bool) -> object:
     """One entry of a list under an identifying key: a scalar redacted, a container masked."""
     if isinstance(item, str | int | float) and not isinstance(item, bool):
         return str(item) if clear else _hidden_identifier(item)
-    return _masked(item, clear)
+    return _masked(item, clear, tokens)
 
 
 def _sensitive(key: str) -> bool:
@@ -381,10 +394,55 @@ class Payload:
 
     def __str__(self) -> str:
         clear = secrets_enabled()
-        text = json.dumps(_masked(self._data, clear), ensure_ascii=False, default=str)
+        text = _rendered(_masked(self._data, clear))
         if len(text) > self._limit:
             return f"{text[: self._limit]}… {len(text) - self._limit} more chars"
         return text
+
+
+def _rendered(data: object) -> str:
+    return json.dumps(data, ensure_ascii=False, default=str)
+
+
+class Answer:
+    """The body of a cloud answer as a logging argument, at most ``limit`` characters:
+    its text as received, or its parsed object.
+
+    JSON is masked by key as in :class:`Payload`, and what looks like a token is masked in
+    every other string, at any depth (:func:`mask_tokens`): a refusal can quote the
+    request's token. Codes, structure and a ``trace_id`` of the cloud's form stay; a
+    ``data`` that is one encrypted string shows as its length. Text that is no JSON (an
+    error page) is masked in place. In full when secret logging is on.
+    """
+
+    __slots__ = ("_body", "_limit")
+
+    def __init__(self, body: str | Mapping[str, object], limit: int = sys.maxsize) -> None:
+        self._body = body
+        self._limit = limit
+
+    def __str__(self) -> str:
+        body = self._body
+        if not secrets_enabled():
+            return _hidden_answer(body)[: self._limit]
+        return body[: self._limit] if isinstance(body, str) else str(Payload(body, self._limit))
+
+
+def _hidden_answer(body: str | Mapping[str, object]) -> str:
+    parsed: object = body
+    if isinstance(body, str):
+        try:
+            parsed = parse_json(body)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict | list):
+            starred = _hidden_bytes(mask_tokens(body).encode(errors="replace"))
+            return _hidden_text(starred.decode(errors="replace"))
+    if isinstance(parsed, Mapping):
+        data = parsed.get("data")
+        if isinstance(data, str) and _TOKEN_RUN.fullmatch(data):
+            parsed = {**parsed, "data": f"<{len(data)} chars>"}
+    return _rendered(_masked(parsed, False, tokens=True))
 
 
 _SERIAL_BYTES = re.compile(rb"T[0-9A-Z]{4}([0-9A-Z]{7})[0-9A-Z]{4}")
