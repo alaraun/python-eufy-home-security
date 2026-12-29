@@ -63,13 +63,16 @@ from ..devices.live_open import (
 from ..devices.live_open import app_version as live_open_app_version
 from ..devices.live_view import (
     LENS_LIST_PARAM,
+    MULTI_LIVE_SETTING,
     Lens,
     LensReport,
     LensSource,
     LensView,
     LiveView,
     default_lens_view,
+    grid_view,
     live_view,
+    max_grid_cameras,
     parse_lenses,
     player_view,
 )
@@ -373,6 +376,8 @@ the first frame and the fresh-keyframe window). It also cuts the steps without a
 bound of their own: the owner id's cloud read, the LOGIN retries, another open's sign-in
 or data call, and a second data call the open places when the first one ended before it.
 The call's live stop follows it (``rtc.live_call.STOP_TIMEOUT``)."""
+_GRID_CHANNEL: Final = -1
+"""The key of a live grid among the opens under way, which are kept by camera channel."""
 RTC_IMAGE_CALL_WAIT: Final = 310.0
 """Seconds a live view on a WebRTC live call waits at most for a live call a live image
 opened for itself on that camera to end (library choice, above
@@ -3364,6 +3369,47 @@ class Station:
             )
         return await self._session_live(ch, wait=wait, lens_view=lens_view, **kwargs)
 
+    @property
+    def live_grid_cameras(self) -> int:
+        """How many cameras the station shows in one live view
+        (:meth:`async_open_live_grid`); 0 where it shows no such view. A station the eufy
+        app reaches over WebRTC and whose model declares
+        :data:`~..devices.live_view.MULTI_LIVE_SETTING`, by which the app offers its
+        multi-camera page."""
+        if self._rtc_slot is None or MULTI_LIVE_SETTING not in self._settings_by_key(self.serial):
+            return 0
+        return max_grid_cameras(self._product_code(self.serial))
+
+    async def async_open_live_grid(self, device_sns: Sequence[str]) -> LiveStream:
+        """One live stream of several paired cameras side by side, in the given order.
+
+        The station composes the picture (:func:`~..devices.live_view.grid_view`), so it
+        takes the station's one live call however many cameras it shows. It is silent and
+        stands for no single camera's view: a live image of a camera in it raises
+        :class:`~..exceptions.LiveCallBusyError`, as that of any other camera. The open is
+        the station's own, whatever cameras it names.
+
+        Raises :class:`~..exceptions.UnsupportedError` for a station without a grid
+        (:attr:`live_grid_cameras`) and when one of the cameras has no WebRTC live view
+        here, :class:`ValueError` for an empty list, a camera named twice or more than
+        :attr:`live_grid_cameras`, all before anything is sent; else what
+        :meth:`async_open_live` raises."""
+        if not self.live_grid_cameras:
+            raise UnsupportedError("the station shows no live view of several cameras")
+        channels = [self.channel_for(sn) for sn in device_sns]
+        view = grid_view(channels, self._product_code(self.serial))
+        for sn in device_sns:
+            if self._rtc_route(sn) is None:
+                raise UnsupportedError(
+                    f"{redact_serial(sn)}: "
+                    + (self._live_refusal(sn, rtc=True) or "no WebRTC live call for this device"),
+                    device_sn=sn,
+                )
+        device = self._device_on_channel(channels[0])
+        if device is None:
+            raise UnsupportedError(_NOT_PAIRED, device_sn=device_sns[0])
+        return await self._rtc_view(device, channels[0], view)
+
     async def _session_live(
         self, channel: int, *, lens_view: LensView | None = None, **kwargs: Any
     ) -> MediaStream:
@@ -3619,14 +3665,16 @@ class Station:
         return rtc_live_open(self._product_code(device_sn), self._connect_type_of(device_sn))
 
     async def _rtc_view(
-        self, device: CloudDevice, channel: int, lens_view: LensView | None
+        self, device: CloudDevice, channel: int, lens_view: LensView | LiveView | None
     ) -> LiveStream:
         """A live view of ``device`` on a WebRTC live call (:meth:`_rtc_open`). A live
         image never places a call beside a live view of that camera: a call a live image
         opened for itself on ``channel`` ends first (waited for at most
         :data:`RTC_IMAGE_CALL_WAIT`, then :class:`~..exceptions.DeviceTimeoutError`), and a
         live image asked while this open is under way waits for it and takes its keyframe
-        from this call (:meth:`_rtc_live_image`).
+        from this call (:meth:`_rtc_live_image`). A ``lens_view`` that is a
+        :class:`~..devices.live_view.LiveView` is a grid (:meth:`async_open_live_grid`), the
+        view of no camera.
 
         A station with one live call (:attr:`_rtc_slot`) raises
         :class:`~..exceptions.LiveCallBusyError` at once while another view is open or
@@ -3637,7 +3685,8 @@ class Station:
             slot.refuse()
         opening = _ViewOpen()
         torn_down = self._rtc_teardowns()
-        opens = self._rtc_view_opens.setdefault(channel, [])
+        opens_of = _GRID_CHANNEL if isinstance(lens_view, LiveView) else channel
+        opens = self._rtc_view_opens.setdefault(opens_of, [])
         opens.append(opening)
         awaited = f"a live image's call on channel {channel}"
         try:
@@ -3671,7 +3720,7 @@ class Station:
             opening.done.set()
             opens.remove(opening)
             if not opens:
-                del self._rtc_view_opens[channel]
+                del self._rtc_view_opens[opens_of]
 
     def _rtc_teardowns(self) -> list[_ViewOpen]:
         """The live view opens that were cancelled or failed and are still torn down."""
@@ -3688,7 +3737,7 @@ class Station:
         self,
         device: CloudDevice,
         channel: int,
-        lens_view: LensView | None,
+        lens_view: LensView | LiveView | None,
         hold: LiveHold | None = None,
     ) -> LiveStream:
         """The live view of ``device`` on a WebRTC live call (:meth:`_rtc_route`), in the
@@ -3711,20 +3760,23 @@ class Station:
         self,
         device: CloudDevice,
         channel: int,
-        lens_view: LensView | None,
+        lens_view: LensView | LiveView | None,
         hold: LiveHold | None,
     ) -> LiveStream:
-        """:meth:`_rtc_open` on the login as it is."""
+        """:meth:`_rtc_open` on the login as it is. A grid takes the open and stop of the
+        station's own handler, not those of a camera in it."""
         from ..rtc.live_call import (  # noqa: PLC0415 - the rtc package, on use only
             ENCRYPTING_STATIONS,
             rtc_open_command,
             rtc_stop_command,
         )
 
-        opener, route = self._rtc_live, self._rtc_route(device.device_sn)
-        marks = rtc_live_marks(
-            self._product_code(device.device_sn), self._connect_type_of(device.device_sn)
-        )
+        grid = lens_view if isinstance(lens_view, LiveView) else None
+        code = self._product_code(device.device_sn if grid is None else self.serial)
+        connect = self._connect_type_of(device.device_sn)
+        opener = self._rtc_live
+        route = self._rtc_route(device.device_sn) if grid is None else rtc_live_open(code, connect)
+        marks = rtc_live_marks(code, connect)
         if opener is None or route is None or marks is None:
             raise UnsupportedError(
                 self._live_refusal(device.device_sn, rtc=True)
@@ -3746,8 +3798,11 @@ class Station:
             return decide
 
         account_id = await opener.account_id()
-        lenses, _source = self._lens_list(device)
-        view = self._app_live_view(device, channel, lenses, lens_view)
+        if isinstance(lens_view, LiveView):
+            view = lens_view
+        else:
+            lenses, _source = self._lens_list(device)
+            view = self._app_live_view(device, channel, lenses, lens_view)
         _LOGGER.debug(
             "%s: live open %s on a WebRTC live call, channel %d, %s stop",
             self._log_name,
@@ -3783,7 +3838,8 @@ class Station:
             sealed=seals_commands(self.serial, firmware),
             **on_slot,
         )
-        self._record_view(channel, order, stream, view.view)
+        if grid is None:
+            self._record_view(channel, order, stream, view.view)
         return stream
 
     def _live_refusal(self, device_sn: str, *, rtc: bool = False) -> str | None:

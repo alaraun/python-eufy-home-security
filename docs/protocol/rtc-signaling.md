@@ -1140,6 +1140,15 @@ are those above; these points differ:
   on its own then has no live view, live image or live snapshot until the client
   is built again: `live_route` reads `NONE`, `live_support` is `UNKNOWN` with that
   reason, and an open raises `UnsupportedError` before anything is sent.
+- **One picture of several cameras.** A station whose model declares
+  `support_multiple_live_stream` (T8N00, T9000, T7000, T8040) has a multi-camera page in the
+  app: one live call whose open names up to three cameras in `chn_list`, one entry each, with
+  `stitch_mode` 6. `Station.async_open_live_grid` sends the station's own open and stop
+  (`rtc_live_open` of its product code), whatever cameras it names, with `audio_chn` -1. A
+  T8N00 also takes `stitch_mode` 2 (2x2), 3 (3x3) and 4 (4x4) for up to 16 cameras; reported
+  by a user, not verified ([hardware-verification.md § Reported by
+  users](../reference/hardware-verification.md#reported-by-users)). The library offers those
+  layouts on a T8N00 only, and the app's on the other three (declared).
 - **One live call at a time**, as the app has one slot for it. A live view asked while another
   one is open or opening there raises `LiveCallBusyError` (a `DeviceBusyError`) at once and
   leaves the open one alone, for the same camera too: several viewers read one stream. A live
