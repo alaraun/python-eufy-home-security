@@ -457,6 +457,57 @@ async def test_a_re_login_that_meets_a_challenge_asks_for_no_code(
     assert cache.cloud_session("eu")["ab_wanted"] == "EE"
 
 
+@pytest.mark.parametrize(
+    ("answer", "forced"),
+    [
+        ((200, {"code": int(const.CloudCode.NEED_VERIFY_CODE), "msg": "x"}), "EE"),
+        ((200, {"code": int(const.CloudCode.LOGIN_NEED_CAPTCHA), "msg": "x"}), "EE"),
+        ((401, {"code": 401, "msg": "x"}), "EE"),
+        ((200, {"code": _PLAIN_REFUSAL, "msg": "x"}), "eu"),
+    ],
+    ids=["code", "captcha", "http-401", "body-code"],
+)
+async def test_only_a_plain_body_code_settles_the_ab_of_a_later_login(
+    fake_mega: FakeMega,
+    http: aiohttp.ClientSession,
+    answer: tuple[int, dict[str, Any]],
+    forced: str,
+) -> None:
+    """A question nobody was asked is no refusal of the country: the library does not log
+    in for it again, and a login the user asks for sends it."""
+    store = MemoryStore()
+    cache = await _reloaded(store)
+    await _logged_in_by_region(fake_mega, cache, http)
+    fake_mega.client_country = "EE"
+    fake_mega.country_regions = {"EE": "eu"}
+    fake_mega.error_bodies["login"] = [answer]
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        await _api(http, cache).async_login()
+        assert (_login_abs(fake_mega), fake_mega.error_bodies["login"]) == (["EE"], [])
+        await _api(http, await _reloaded(store)).async_login()  # a restart
+        assert _login_abs(fake_mega) == ["EE"]
+        cache = await _reloaded(store)
+        await _api(http, cache).async_login(force=True)
+    assert _login_abs(fake_mega) == ["EE", forced]
+    assert "ab_open" not in cache.cloud_session("eu")
+
+
+async def test_a_later_body_code_settles_the_ab_a_question_left_open(
+    fake_mega: FakeMega, cache: SessionCache, http: aiohttp.ClientSession
+) -> None:
+    await _logged_in_by_region(fake_mega, cache, http)
+    cache.cloud_session("eu").update({"ab_wanted": "CH", "ab_open": True})
+    fake_mega.client_country = "EE"
+    fake_mega.country_regions = {"EE": "eu"}
+    fake_mega.code_once["login"] = _PLAIN_REFUSAL
+    with aioresponses() as mock:
+        fake_mega.install(mock)
+        await _api(http, cache).async_login()
+        await _api(http, cache).async_login(force=True)
+    assert _login_abs(fake_mega) == ["EE", "eu"]
+
+
 async def test_no_re_login_while_the_budget_is_spent_or_without_a_password(
     fake_mega: FakeMega, cache: SessionCache, http: aiohttp.ClientSession
 ) -> None:

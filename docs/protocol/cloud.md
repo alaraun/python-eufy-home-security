@@ -185,9 +185,12 @@ The eufy app logs in with the user's country, and the library does the same **[a
    the region as `ab`; either way that country is not asked again for that region: a
    later login there (an expiry, a forced login) sends the `ab` the session settled on.
    The one-time re-login runs unattended: when it meets a challenge it asks for no
-   e-mailed code and keeps the old session the same way. One that does not get through
-   (a hold-off, no network, or a lapsed key identity the re-key resend did not restore:
-   `KeyExchangeRefusedError`) keeps the old session and is asked again at a later login.
+   e-mailed code and keeps the old session. That, and any refusal without a plain body
+   code (HTTP 401), is not repeated by the library either, but settles nothing: a later
+   login there sends the country (`ab_open` in the cached session). One that does not get
+   through (a hold-off, no network, or a lapsed key identity the re-key resend did not
+   restore: `KeyExchangeRefusedError`) keeps the old session and is asked again at a later
+   login.
 
 `POST app-passport-{region}-pr.eufy.com/passport/get_last_login_code`, body `{"email":
 …}`, answers `{"ab_code": …}`: the `ab` of the account's last login on that cluster, by

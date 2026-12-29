@@ -399,6 +399,10 @@ _AB_KEY: Final = "ab"
 """A cached session's ``ab``: what its login sent."""
 _AB_WANTED_KEY: Final = "ab_wanted"
 """A cached session's settled ``ab``: what was asked for (differs after a refused country login)."""
+_AB_OPEN_KEY: Final = "ab_open"
+"""True while the login that asked for ``ab_wanted`` was refused otherwise than with a plain
+body code (an unanswered challenge, HTTP 401): the library does not ask again by itself, and
+a login a caller asks for sends it."""
 _ENDED_KEY: Final = "ended"
 """A cached session section's record of why its session was dropped (a :class:`SessionState`)."""
 _UNTRIED_KEY: Final = "untried_until"
@@ -1430,7 +1434,8 @@ class EufyCloudApi:
         spent budget, no network or a lapsed key identity
         (:class:`KeyExchangeRefusedError`) leaves it for the next :meth:`async_login`;
         any other refusal (a challenge, a credential or body-code error) is recorded so
-        it is not asked again for this country; a :class:`StorageError` (the cache, not
+        it is not asked again for this country; only a plain body code settles the scope on
+        the ``ab`` it has (:meth:`_settled_ab`). A :class:`StorageError` (the cache, not
         the cloud) propagates and records nothing. The re-login runs unattended: a
         challenge it meets asks eufy for no e-mailed code and no captcha.
         """
@@ -1471,7 +1476,11 @@ class EufyCloudApi:
                 err,
                 made,
             )
-            self._cache.cloud_session(region)[_AB_WANTED_KEY] = wanted
+            section = self._cache.cloud_session(region)
+            section[_AB_WANTED_KEY] = wanted
+            section.pop(_AB_OPEN_KEY, None)
+            if type(err) is not CloudApiError:
+                section[_AB_OPEN_KEY] = True
             await self._cache.async_save()
 
     async def _do_login(
@@ -1871,9 +1880,14 @@ class EufyCloudApi:
 
     def _settled_ab(self, region: str, wanted: str) -> str:
         """The ``ab`` a new login to ``region`` sends: ``wanted``, or the ``ab`` the
-        scope's cached session settled on after the cloud refused ``wanted`` there."""
+        scope's cached session settled on after the cloud refused ``wanted`` there with a
+        plain body code."""
         settled = self._cache.cloud_sessions().get(region, {})
-        if settled.get(_AB_WANTED_KEY) == wanted and settled.get(_AB_KEY) not in (None, wanted):
+        if (
+            settled.get(_AB_WANTED_KEY) == wanted
+            and settled.get(_AB_KEY) not in (None, wanted)
+            and _AB_OPEN_KEY not in settled
+        ):
             # The cloud refused this country for the scope before: send the ab it took.
             ab = str(settled[_AB_KEY])
             _LOGGER.info("%s login with ab %s, as the refused ab %s settled", region, ab, wanted)
