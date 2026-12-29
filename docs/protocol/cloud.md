@@ -668,7 +668,7 @@ Whether a guest (`member_type` 0) is served is untested **[open]**.
 | group | codes (`cloud/const.py: CloudCode`) | client action |
 |---|---|---|
 | success | 0 | read `data` if present |
-| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login. On a session the cloud has accepted no call on since its login: `SessionRejectedError`, no login (see [Caching and rate limits](#caching-and-rate-limits)) |
+| session expired | 401, or HTTP 401 with any body code but 26084 | one re-login. On a session the cloud has accepted no call on since its login: `SessionRejectedError`, no login (see [Caching and rate limits](#caching-and-rate-limits)). As the answer to a login: `LoginRefusedError`, the password kept |
 | session replaced | 26084 `SESSION_REPLACED`, as body code or with HTTP 401 **[verified: HTTP 401 + 26084 after another client logged in]** | stop: never log in again automatically, or two clients on one account kick each other out into the login lock. The app logs out on it too. |
 | re-key | HTTP status 463, or body 463 `NEED_EXCHANGED_KEY` / 4404 `NEED_NEGOTIATE_KEY` under any status. Live: `HTTP 463 {"code":4404,"msg":"get identity error"}` on `get_devs_list`, starting 72 h after the session's key exchange on one account **[verified, one sample]** | a new key exchange on the login realm, then the same request with the **same auth token** under the new `key_ident` / shared key; no login. **[verified]**: this restored the device list on a session refused for 18 h. The app does the same (its HTTP-463 handler re-keys and retries). A second refusal is `KeyExchangeRefusedError`. A login (its account check included) is re-keyed and sent once more the same way, with no token to keep (*Account check*). On `get_ciphers` 463 also means a wrong-realm identity. |
 | signature / clock | 4416, 461 `TS_NOT_MATCH` | a client bug or clock skew, so do not retry blindly |
@@ -749,11 +749,8 @@ per start.
 Rules the library follows: at most one automatic re-login per call, and only on a
 session-expired code (a login-free call raises `NoCachedSessionError` instead) — never
 on a re-key answer (a key exchange instead) and never after a kick-out (26084), which
-blocks automatic logins until a forced one; a session refused before the cloud
-accepted any call on it is kept and raises `SessionRejectedError` on each call, with
-no automatic login for 6 h after its login (`UNTRIED_SESSION_SECONDS`), since the next
-login would get the same answer and may need another e-mailed code (a forced login or
-a reauthentication still goes out); concurrent calls share one login; a cooldown (15
+blocks automatic logins until a forced one; growing waits while eufy keeps
+refusing (*Refused logins and sessions*, below); concurrent calls share one login; a cooldown (15
 min) on forced cipher re-fetches and, separately, on the forced device-list re-read
 behind an owner-id refresh (inside it the cached owner id is used); no retries on
 throttle or credential codes; no cloud call on a timer except the device-list refresh
@@ -765,6 +762,26 @@ outage (none while no usable session is held or a hold-off runs). The cipher fet
 retry as every other authenticated call. Every session change is saved to the store
 immediately, but for the first accepted call on a new session: when that call saves
 nothing itself, a save of its own follows within 5 s, and the call does not wait for it.
+
+**Refused logins and sessions.** The eufy app never logs in by itself: after a refused
+session it returns to its login screen. The library's own logins, and these limits on
+them, are its own rule.
+
+- A session refused before the cloud accepted any call on it is kept and tried by every
+  later call, which raises `SessionRejectedError`: another login would get the same answer.
+- A login that is itself answered as an expired session raises `LoginRefusedError`; there
+  is no session.
+- After either, the library's next own login in that login scope comes no sooner than 6 h
+  after the last (`UNTRIED_SESSION_SECONDS`), and each one refused in turn doubles the
+  wait: 12 h, then 24 h (`UNTRIED_SESSION_MAX_SECONDS`) for as long as it lasts, across
+  restarts. `next_login_in` on both errors is what is left. The first accepted call and
+  every login the caller asks for with `async_login(force=True)`, a challenge answer or
+  `async_reauthenticate` start it over. Those and a plain `async_login()` without a cached
+  session are sent whatever the wait.
+- A session never accepted whose login needed an e-mailed code is not replaced by a login
+  of the library's own, which would only have another code e-mailed: `next_login_in` is
+  None. Once the cloud has accepted a call on it, or the token has run out, the ordinary
+  renewal applies.
 
 **Stale cipher keys.** A P2P handshake whose session key does not unwrap asks for the
 station's cipher again. The cipher cooldown is per station, so one base's refresh
