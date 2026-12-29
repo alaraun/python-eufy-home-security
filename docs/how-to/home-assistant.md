@@ -358,8 +358,9 @@ the integration is the device list:
   `left_out` names the login scopes the list has no new answer of; their devices are the
   ones listed last.
 - `async_discover()` and `async_refresh_cloud_state()` may overlap (a "refresh" button during
-  the hourly refresh); the integration needs no lock. The list obtained last stands: a call
-  that finds a newer one taken before it applied its own applies the newer one.
+  the hourly refresh); the integration needs no lock. The answer asked for last stands, for
+  each login scope, however late an earlier request is answered, and a call that finds a newer
+  list taken before it applied its own applies the newer one.
 - Serials come from the cloud device list only (`SubDeviceState.serial_source` is
   `"cloud"`). A device paired after the last device-list refresh, or a channel whose
   identity is ambiguous, has `serial=None`: build no entities for it until a refresh

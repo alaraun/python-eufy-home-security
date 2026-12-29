@@ -261,6 +261,9 @@ class _LoginRequest:
     """The challenge answer fields."""
 
 
+type _ScopeAnswer = tuple[int, list[Mapping[str, Any]]]
+"""One login scope's raw device entries after the number they were asked for under."""
+
 type _LoginAnswer = tuple[int, dict[str, Any], Any]
 """A login's ``(code, full response, decrypted data)`` (:meth:`EufyCloudApi._call`)."""
 
@@ -555,8 +558,12 @@ class EufyCloudApi:
         None before the first."""
         self.device_list_order = 0
         """The number the last device list was stored under, read like
-        :attr:`device_list_source`: a higher one is a newer list, 0 one of an earlier run."""
+        :attr:`device_list_source`: a higher one is a newer list, 0 one of an earlier run. A
+        list stored later never holds an older answer of a scope."""
         self._lists_stored = 0
+        self._lists_asked = 0
+        self._answers: dict[str, _ScopeAnswer] = {}
+        """The device entries each login scope answered in this process, asked for last."""
         self._scopes_dropped_logged: set[str] = set()
         self._login_country: LoginCountry | None = None
         self._country_resolved = False
@@ -2664,6 +2671,8 @@ class EufyCloudApi:
         a serial two scopes list keeps the first scope's entry). A scope whose lists
         name no device is suspended. With every scope suspended nothing is sent and the cached
         (empty) list is returned. Nothing is cached unless every scope asked answered.
+        Of two overlapping calls each scope's part is the answer asked for last, however
+        late the other one comes.
         Sets :attr:`device_list_source` (``"fetched"``, or ``"unsent"`` when nothing
         was sent) and :attr:`device_list_order`.
         """
@@ -2687,44 +2696,26 @@ class EufyCloudApi:
             return [
                 CloudDevice.from_api(d) for d in self._in_scope(self._cache.cached_devices() or ())
             ]
-        entries: list[dict[str, Any]] = []
-        counts: dict[str, int] = {}
-        listed_by: dict[str, str] = {}
+        answers: dict[str, _ScopeAnswer] = {}
         for region in regions:
+            self._lists_asked = asked = self._lists_asked + 1
             try:
                 raw = await self._account_entries(region)
             except _ScopeRefusedError:
                 continue  # skipped until a rescan; the other scopes carry on
-            counts[region] = len(raw)
+            answers[region] = asked, raw
             _LOGGER.info("the %s region lists %d device(s)", region, len(raw))
-            for entry in raw:
-                serial = str(entry.get("device_sn") or "")
-                if serial and serial in listed_by:
-                    _LOGGER.warning(
-                        "%s is listed by the %s and the %s region; using the %s entry",
-                        redact_serial(serial),
-                        listed_by[serial],
-                        region,
-                        listed_by[serial],
-                    )
-                    continue
-                listed_by[serial] = region
-                entries.append({**entry, REGION_KEY: region})
-        # A refused scope keeps the devices it listed last, for its stations' LAN use.
-        refused = self.refused_regions()
-        entries.extend(
-            dict(entry)
-            for entry in self._cache.cached_devices() or ()
-            if entry.get(REGION_KEY) in refused and entry.get("device_sn") not in listed_by
-        )
+        listed = self._cache.section("cloud").setdefault("listed", {})
+        for region, answer in answers.items():
+            held = self._answers.get(region)
+            if held is None or held[0] < answer[0]:
+                self._answers[region] = answer
+                listed[region] = {"devices": len(answer[1]), "at": time.time()}
+        entries = self._listed_entries(list(answers))
         self._cache.set_devices(entries)
         self._lists_stored = order = self._lists_stored + 1
-        listed = self._cache.section("cloud").setdefault("listed", {})
-        now = time.time()
-        for region, count in counts.items():
-            listed[region] = {"devices": count, "at": now}
         await self._cache.async_save()
-        empty = [region for region, count in counts.items() if not count]
+        empty = [region for region, (_, raw) in answers.items() if not raw]
         if not entries:
             _LOGGER.warning(
                 "the account lists no devices in the %s region(s); not asked again until a rescan",
@@ -2739,6 +2730,33 @@ class EufyCloudApi:
             _LOGGER.debug("  %r", device)
         self.device_list_source, self.device_list_order = "fetched", order
         return devices
+
+    def _listed_entries(self, answered: Sequence[str]) -> list[dict[str, Any]]:
+        """The device entries of every login scope, each tagged with its scope: the scope's
+        answer asked for last (:attr:`_answers`), else, for a scope that gave none in this
+        process, the cached ones, for its stations' LAN use. A serial two scopes list keeps the
+        first one's entry, the ``answered`` scopes first."""
+        entries: list[dict[str, Any]] = []
+        listed_by: dict[str, str] = {}
+        cached = self._cache.cached_devices() or ()
+        for region in dict.fromkeys((*answered, *self.login_scopes())):
+            held = self._answers.get(region)
+            raw = held[1] if held else [e for e in cached if e.get(REGION_KEY) == region]
+            for entry in raw:
+                serial = str(entry.get("device_sn") or "")
+                if serial and serial in listed_by:
+                    if region in answered:
+                        _LOGGER.warning(
+                            "%s is listed by the %s and the %s region; using the %s entry",
+                            redact_serial(serial),
+                            listed_by[serial],
+                            region,
+                            listed_by[serial],
+                        )
+                    continue
+                listed_by[serial] = region
+                entries.append({**entry, REGION_KEY: region})
+        return entries
 
     async def _account_entries(self, region: str) -> list[Mapping[str, Any]]:
         """Every raw device entry ``region`` lists for the account, the way the eufy app's

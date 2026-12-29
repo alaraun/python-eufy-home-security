@@ -1,5 +1,5 @@
 """Overlapping device lists: of two that a discovery or a cloud-state refresh obtained, the one
-obtained first is never applied over the other."""
+obtained or asked for first is never applied over the other."""
 
 from __future__ import annotations
 
@@ -181,6 +181,27 @@ async def test_a_list_obtained_earlier_is_not_applied_over_a_newer_one(
         DevicesChanged(station_sn=HOME, added=(NEW_CAMERA,), firmware=(CAMERA,))
     ]
     assert answer == (0 if older == "refresh" else [home.eufy.stations[HOME]])
+    await home.eufy.async_close()
+
+
+@pytest.mark.parametrize("newer", CALLS)
+@pytest.mark.parametrize("older", CALLS)
+async def test_a_list_asked_for_earlier_and_answered_last_changes_nothing(
+    older: str, newer: str
+) -> None:
+    home = Home()
+    await home.eufy.async_discover()
+    held = home.cloud.hold()
+    first = home.start(older)
+    await reached(held.read)
+    home.rename("Back")
+    await home.call(newer)
+    changes = home.changes()
+    assert changes == [DevicesChanged(station_sn=HOME, firmware=(CAMERA,))]
+    held.release()
+    await within(first)
+    assert home.names() == {"Back"}
+    assert home.changes() == changes
     await home.eufy.async_close()
 
 
